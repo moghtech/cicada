@@ -69,12 +69,13 @@ pub fn cicada() -> anyhow::Result<&'static CicadaClient> {
 
   let env = envy::from_env::<Env>()?;
 
-  let cicada = CicadaClient::new(
+  let cicada = CicadaClient::builder(
     env.cicada_core_address.clone(),
     ClientType::Device,
     &cperiphery_keys(&env.cicada_private_key).load().private,
-    core_public_key(&env.cicada_core_public_key),
-  )?;
+  )
+  .core_public_key(core_public_key(&env.cicada_core_public_key))
+  .build()?;
 
   ensure_onboarded(&cicada, &env)?;
 
@@ -114,12 +115,13 @@ fn ensure_onboarded(
 
   let onboarding_key =
     Pkcs8PrivateKey::from_maybe_raw_bytes(onboarding_key)?;
-  let onboarding_client = CicadaClient::new(
+  let onboarding_client = CicadaClient::builder(
     &env.cicada_core_address,
     ClientType::OnboardingKey,
     &onboarding_key,
-    core_public_key(&env.cicada_core_public_key),
-  )?;
+  )
+  .core_public_key(core_public_key(&env.cicada_core_public_key))
+  .build()?;
 
   onboarding_client
     .write(CreateDevice {

@@ -516,7 +516,7 @@ dependencies = [
  "bitflags",
  "cexpr",
  "clang-sys",
- "itertools 0.13.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "regex",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.0.0"
+version = "0.7.0"
 dependencies = [
  "async_timing_util",
  "http",
@@ -865,34 +865,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "cicada_client"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33d3b757ad0af0614d7a754287e9e7a38fc9bbeb5bf1fc002ab0df671450d759"
-dependencies = [
- "async_timing_util",
- "http",
- "mogh_auth_client",
- "mogh_error",
- "mogh_pki",
- "mogh_resolver",
- "reqwest 0.13.4",
- "serde",
- "serde_json",
- "strum",
- "surrealdb-types",
- "tracing",
- "typeshare",
-]
-
-[[package]]
 name = "cicada_core"
 version = "0.0.0"
 dependencies = [
  "async_timing_util",
  "axum",
  "bcrypt 0.19.3",
- "cicada_client 0.0.0",
+ "cicada_client",
  "colored",
  "dashmap",
  "dotenvy",
@@ -926,24 +905,10 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.0.0"
+version = "0.5.2"
 dependencies = [
  "anyhow",
- "cicada_client 0.5.1",
- "envy",
- "mogh_pki",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "cicada_loader"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bb16dc5b83f5fe25ae62f6e685b660dee3d7e7bb574485cca9edca1b171b2f8"
-dependencies = [
- "anyhow",
- "cicada_client 0.5.1",
+ "cicada_client",
  "envy",
  "mogh_pki",
  "serde",
@@ -955,7 +920,7 @@ name = "cicada_periphery"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "cicada_client 0.0.0",
+ "cicada_client",
  "colored",
  "dotenvy",
  "envy",
@@ -3099,7 +3064,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "70d00b483483f4d245c64cd19b34efab9d1f6bc952acafe5d9e2b7fe60bc4758"
 dependencies = [
- "cicada_loader 0.5.1",
+ "cicada_loader",
  "colored",
  "indexmap 2.14.0",
  "regex",
@@ -4173,7 +4138,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9120690fafc389a67ba3803df527d0ec9cbbc9cc45e4cc20b332996dfb672425"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.10.5",
  "proc-macro2",
  "quote",
  "syn 2.0.114",
