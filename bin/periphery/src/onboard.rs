@@ -32,12 +32,13 @@ pub async fn ensure_onboarded() -> anyhow::Result<()> {
     };
 
     let onboarding_key = Pkcs8PrivateKey::from_maybe_raw_bytes(onboarding_key)?;
-    let onboarding_client = CicadaClient::new(
+    let onboarding_client = CicadaClient::builder(
       &config.core_address,
       ClientType::OnboardingKey,
       &onboarding_key,
-      core_public_key(),
-    )?;
+    )
+    .core_public_key(core_public_key())
+    .build()?;
 
     onboarding_client.write(
       CreateDevice {

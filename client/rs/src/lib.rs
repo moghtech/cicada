@@ -23,11 +23,13 @@ pub mod openapi;
 
 mod request;
 
+#[cfg(not(feature = "blocking"))]
+type ReqwestClient = reqwest::Client;
+#[cfg(feature = "blocking")]
+type ReqwestClient = reqwest::blocking::Client;
+
 pub struct CicadaClient {
-  #[cfg(not(feature = "blocking"))]
-  reqwest: reqwest::Client,
-  #[cfg(feature = "blocking")]
-  reqwest: reqwest::blocking::Client,
+  reqwest: ReqwestClient,
   address: String,
   auth_address: String,
   client_type: ClientType,
@@ -38,26 +40,77 @@ pub struct CicadaClient {
 }
 
 impl CicadaClient {
-  /// Create a new cicada client with given configuration.
-  /// If the core_public_key not provided, will query the given cicada address for it.
-  #[cfg(not(feature = "blocking"))]
-  pub async fn new(
+  /// Configure a new cicada client for the given
+  /// address / client type / private key,
+  /// then finish with [CicadaClientBuilder::build].
+  pub fn builder(
     address: impl Into<String>,
     client_type: ClientType,
     private_key: &Pkcs8PrivateKey,
-    core_public_key: Option<&SpkiPublicKey>,
-  ) -> anyhow::Result<CicadaClient> {
-    let address = address.into();
+  ) -> CicadaClientBuilder<'_> {
+    CicadaClientBuilder {
+      address: address.into(),
+      client_type,
+      private_key,
+      core_public_key: None,
+      reqwest: None,
+    }
+  }
+}
+
+/// Builder for [CicadaClient], created with [CicadaClient::builder].
+pub struct CicadaClientBuilder<'a> {
+  address: String,
+  client_type: ClientType,
+  private_key: &'a Pkcs8PrivateKey,
+  core_public_key: Option<&'a SpkiPublicKey>,
+  reqwest: Option<ReqwestClient>,
+}
+
+impl<'a> CicadaClientBuilder<'a> {
+  /// Provide the core public key up front.
+  /// If not provided (or None), [build][Self::build]
+  /// will query the cicada address for it.
+  pub fn core_public_key(
+    mut self,
+    core_public_key: impl Into<Option<&'a SpkiPublicKey>>,
+  ) -> Self {
+    self.core_public_key = core_public_key.into();
+    self
+  }
+
+  /// Use a custom reqwest client instead of the default.
+  pub fn reqwest(mut self, reqwest: ReqwestClient) -> Self {
+    self.reqwest = Some(reqwest);
+    self
+  }
+
+  fn init(
+    self,
+  ) -> anyhow::Result<(CicadaClient, Option<&'a SpkiPublicKey>)> {
+    let CicadaClientBuilder {
+      address,
+      client_type,
+      private_key,
+      core_public_key,
+      reqwest,
+    } = self;
     let private_key =
       Pkcs8PrivateKey::maybe_raw_bytes(private_key.as_str())?;
-    let mut cicada = CicadaClient {
-      reqwest: Default::default(),
+    let cicada = CicadaClient {
+      reqwest: reqwest.unwrap_or_default(),
       auth_address: format!("{address}/auth"),
       address,
       client_type,
       private_key,
       core_public_key: Default::default(),
     };
+    Ok((cicada, core_public_key))
+  }
+
+  #[cfg(not(feature = "blocking"))]
+  pub async fn build(self) -> anyhow::Result<CicadaClient> {
+    let (mut cicada, core_public_key) = self.init()?;
     // maybe load public key
     cicada.core_public_key = if let Some(pk) = core_public_key {
       SpkiPublicKey::maybe_pem_to_raw_bytes(pk.as_str())?
@@ -69,26 +122,9 @@ impl CicadaClient {
     Ok(cicada)
   }
 
-  /// Create a new cicada client with given configuration.
-  /// If the core_public_key not provided, will query the given cicada address for it.
   #[cfg(feature = "blocking")]
-  pub fn new(
-    address: impl Into<String>,
-    client_type: ClientType,
-    private_key: &Pkcs8PrivateKey,
-    core_public_key: Option<&SpkiPublicKey>,
-  ) -> anyhow::Result<CicadaClient> {
-    let address = address.into();
-    let private_key =
-      Pkcs8PrivateKey::maybe_raw_bytes(private_key.as_str())?;
-    let mut cicada = CicadaClient {
-      reqwest: Default::default(),
-      auth_address: format!("{address}/auth"),
-      address,
-      client_type,
-      private_key,
-      core_public_key: Default::default(),
-    };
+  pub fn build(self) -> anyhow::Result<CicadaClient> {
+    let (mut cicada, core_public_key) = self.init()?;
     // maybe load public key
     cicada.core_public_key = if let Some(pk) = core_public_key {
       SpkiPublicKey::maybe_pem_to_raw_bytes(pk.as_str())?
@@ -98,23 +134,6 @@ impl CicadaClient {
       )?
     };
     Ok(cicada)
-  }
-
-  /// Use a custom reqwest client.
-  #[cfg(not(feature = "blocking"))]
-  pub fn set_reqwest(mut self, reqwest: reqwest::Client) -> Self {
-    self.reqwest = reqwest;
-    self
-  }
-
-  /// Use a custom reqwest client.
-  #[cfg(feature = "blocking")]
-  pub fn set_reqwest(
-    mut self,
-    reqwest: reqwest::blocking::Client,
-  ) -> Self {
-    self.reqwest = reqwest;
-    self
   }
 }
 

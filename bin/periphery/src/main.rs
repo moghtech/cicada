@@ -37,14 +37,15 @@ fn cicada() -> &'static CicadaClient {
       )
       .build()
       .unwrap();
-    CicadaClient::new(
+    CicadaClient::builder(
       &config.core_address,
       ClientType::Device,
       &periphery_keys().load().private,
-      core_public_key(),
     )
+    .core_public_key(core_public_key())
+    .reqwest(reqwest)
+    .build()
     .unwrap()
-    .set_reqwest(reqwest)
   })
 }
 
