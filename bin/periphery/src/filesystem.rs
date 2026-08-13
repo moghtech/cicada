@@ -1,6 +1,6 @@
 use std::{
   collections::HashSet,
-  time::{Duration, UNIX_EPOCH},
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context as _;
@@ -39,14 +39,19 @@ fn node_to_file_attr(
       (FileType::RegularFile, node.perm.unwrap_or(0o644))
     }
   };
+  // Real mtime is load-bearing: the kernel invalidates cached pages
+  // when it sees mtime change, so a constant mtime pins stale file
+  // contents in the page cache after backend-side updates.
+  let updated_at = SystemTime::from(*node.updated_at);
+  let created_at = SystemTime::from(*node.created_at);
   FileAttr {
     ino: INodeNo(node.inode),
     size,
     blocks: size.div_ceil(CicadaFs::BLOCK_SIZE),
-    atime: UNIX_EPOCH,
-    mtime: UNIX_EPOCH,
-    ctime: UNIX_EPOCH,
-    crtime: UNIX_EPOCH,
+    atime: updated_at,
+    mtime: updated_at,
+    ctime: updated_at,
+    crtime: created_at,
     kind,
     perm,
     nlink: 1,
@@ -66,6 +71,10 @@ pub struct CicadaFs {
   interpolated: bool,
   /// When non-empty, only these UIDs (plus the mounting user) may access files.
   allowed_uids: HashSet<u32>,
+  /// Unique per mount. If the backend ever reuses an inode number,
+  /// a distinct generation keeps stale kernel handles from
+  /// resolving to the new node.
+  generation: Generation,
 }
 
 impl CicadaFs {
@@ -88,7 +97,10 @@ impl CicadaFs {
     let uid = uid.unwrap_or_else(|| unsafe { libc::getuid() });
     let gid = gid.unwrap_or_else(|| unsafe { libc::getgid() });
 
-    info!("Mounting {mountpoint:?} as {uid}:{gid}");
+    info!(
+      "Mounting {name} ({}) to {mountpoint:?} as {uid}:{gid} with rw={rw}",
+      id.0,
+    );
 
     let root = if let Some(path) = path
       && path.components().count() > 0
@@ -100,14 +112,15 @@ impl CicadaFs {
       })?;
       node_to_file_attr(node, uid, gid)
     } else {
+      let mounted_at = SystemTime::now();
       FileAttr {
         ino: INodeNo::ROOT,
         size: 0,
         blocks: 0,
-        atime: UNIX_EPOCH,
-        mtime: UNIX_EPOCH,
-        ctime: UNIX_EPOCH,
-        crtime: UNIX_EPOCH,
+        atime: mounted_at,
+        mtime: mounted_at,
+        ctime: mounted_at,
+        crtime: mounted_at,
         kind: FileType::Directory,
         perm: 0o755,
         nlink: 2,
@@ -132,6 +145,12 @@ impl CicadaFs {
       root,
       interpolated,
       allowed_uids: allow_uids.iter().cloned().chain([uid]).collect(),
+      generation: Generation(
+        SystemTime::now()
+          .duration_since(UNIX_EPOCH)
+          .unwrap_or_default()
+          .as_secs(),
+      ),
     };
 
     // Before mount, make sure any existing mount is cleaned up.
@@ -139,7 +158,16 @@ impl CicadaFs {
     // Without this, the situation would cause the mount to fail.
     // Failed output is ignored, it is expected to fail because
     // usually the mount won't exist.
-    crate::unmount::unmount(&mountpoint, true).ok();
+    //
+    // If the normal unmount fails (EBUSY when processes still hold
+    // files inside a dead mount), fall back to a lazy unmount, which
+    // detaches the old mount and frees the path for the fresh one.
+    match crate::unmount::unmount(&mountpoint, false, true) {
+      Ok(status) if status.success() => {}
+      _ => {
+        crate::unmount::unmount(&mountpoint, true, true).ok();
+      }
+    }
 
     fuser::mount(fs, mountpoint, &config)
       .context("Failed to mount CicadaFs")
@@ -263,7 +291,7 @@ impl fuser::Filesystem for CicadaFs {
         return;
       }
     };
-    reply.entry(&CicadaFs::TTL, &attr, Generation(0));
+    reply.entry(&CicadaFs::TTL, &attr, self.generation);
   }
 
   fn getattr(
@@ -306,8 +334,8 @@ impl fuser::Filesystem for CicadaFs {
     req: &fuser::Request,
     INodeNo(ino): INodeNo,
     _fh: FileHandle,
-    _offset: u64,
-    _size: u32,
+    offset: u64,
+    size: u32,
     _flags: OpenFlags,
     _lock_owner: Option<LockOwner>,
     reply: fuser::ReplyData,
@@ -339,7 +367,15 @@ impl fuser::Filesystem for CicadaFs {
     };
     match node.data {
       Some(data) => {
-        reply.data(data.as_bytes());
+        // Reply with exactly the requested range. The kernel reads
+        // in chunks, so replying with the full contents corrupts
+        // any read at a nonzero offset.
+        let bytes = data.as_bytes();
+        let start = offset.min(bytes.len() as u64) as usize;
+        let end = offset
+          .saturating_add(size as u64)
+          .min(bytes.len() as u64) as usize;
+        reply.data(&bytes[start..end]);
       }
       None => {
         error!("READ FAILED: No data found for node | inode: {ino}");
@@ -423,7 +459,7 @@ impl fuser::Filesystem for CicadaFs {
         reply.created(
           &CicadaFs::TTL,
           &attr,
-          Generation(0),
+          self.generation,
           FileHandle(0),
           FopenFlags::empty(),
         );
@@ -469,7 +505,7 @@ impl fuser::Filesystem for CicadaFs {
     }) {
       Ok(node) => {
         let attr = self.node_to_file_attr(node);
-        reply.entry(&CicadaFs::TTL, &attr, Generation(0));
+        reply.entry(&CicadaFs::TTL, &attr, self.generation);
       }
       Err(e) => {
         error!(

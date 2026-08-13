@@ -13,6 +13,8 @@ use mogh_pki::{Pkcs8PrivateKey, SpkiPublicKey};
 
 use crate::entities::ClientType;
 
+pub use reqwest;
+
 pub mod api;
 pub mod entities;
 

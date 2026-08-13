@@ -11,18 +11,29 @@ pub async fn filesystems() -> anyhow::Result<()> {
 
   let config = periphery_config();
 
-  for options in
-    tokio::task::spawn_blocking(filesystem_mount_options).await?
-  {
+  let all_options =
+    tokio::task::spawn_blocking(filesystem_mount_options).await?;
+
+  for (i, options) in all_options.iter().enumerate() {
+    if let Some(other) = all_options.iter().enumerate().find(
+      |(other_i, other)| {
+        *other_i != i
+          && options.mountpoint.starts_with(&other.mountpoint)
+          && (options.mountpoint != other.mountpoint || *other_i < i)
+      },
+    ) {
+      error!(
+        "Refusing to mount filesystem {} at {:?} | It is nested inside (or duplicates) the mountpoint {:?} of filesystem {}",
+        options.name, options.mountpoint, other.1.mountpoint, other.1.name
+      );
+      continue;
+    }
+
     if !options.mountpoint.exists() {
       let _ = std::fs::create_dir_all(&options.mountpoint);
     }
 
     handles.push(tokio::task::spawn_blocking(move || {
-      info!(
-        "Mounting {} ({}) to {:?} with rw={}",
-        options.name, options.id.0, options.mountpoint, options.rw
-      );
       if let Err(e) =
         CicadaFs::mount(options.clone(), &config.allow_uids)
       {

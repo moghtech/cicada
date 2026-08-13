@@ -26,6 +26,20 @@ core_address = "https://cicada.example.com"
 ## Default: false
 core_tls_insecure_skip_verify = false
 
+## Timeout in seconds for establishing connections to Cicada Core.
+## Keep this low, filesystem operations hang for up to this long
+## when Core is unreachable.
+## Env: CICADA_CORE_CONNECT_TIMEOUT_SECS
+## Default: 5
+# core_connect_timeout_secs = 5
+
+## Timeout in seconds for requests to Cicada Core.
+## Keep this low, filesystem operations hang for up to this long
+## when Core is unresponsive.
+## Env: CICADA_CORE_REQUEST_TIMEOUT_SECS
+## Default: 10
+# core_request_timeout_secs = 10
+
 ## The private key used with Cicada Core authentication.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Periphery will generate and write new key to the path.

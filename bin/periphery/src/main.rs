@@ -6,7 +6,7 @@ use std::{
   time::Duration,
 };
 
-use cicada_client::{CicadaClient, entities::ClientType};
+use cicada_client::{CicadaClient, entities::ClientType, reqwest};
 use tracing::Instrument;
 
 use crate::config::{
@@ -23,13 +23,28 @@ mod unmount;
 fn cicada() -> &'static CicadaClient {
   static CICADA: OnceLock<CicadaClient> = OnceLock::new();
   CICADA.get_or_init(|| {
+    let config = periphery_config();
+    // Filesystem requests are served by synchronous calls to Core,
+    // so bound them: a hung Core must degrade into fast EIOs instead
+    // of leaving filesystem users in uninterruptible sleep.
+    let reqwest = reqwest::blocking::Client::builder()
+      .connect_timeout(Duration::from_secs(
+        config.core_connect_timeout_secs,
+      ))
+      .timeout(Duration::from_secs(config.core_request_timeout_secs))
+      .danger_accept_invalid_certs(
+        config.core_tls_insecure_skip_verify,
+      )
+      .build()
+      .unwrap();
     CicadaClient::new(
-      &periphery_config().core_address,
+      &config.core_address,
       ClientType::Device,
       &periphery_keys().load().private,
       core_public_key(),
     )
     .unwrap()
+    .set_reqwest(reqwest)
   })
 }
 

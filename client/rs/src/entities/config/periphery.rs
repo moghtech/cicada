@@ -64,6 +64,10 @@ pub struct Env {
   pub cicada_core_address: Option<String>,
   /// Override `core_tls_insecure_skip_verify`
   pub cicada_core_tls_insecure_skip_verify: Option<bool>,
+  /// Override `core_connect_timeout_secs`
+  pub cicada_core_connect_timeout_secs: Option<u64>,
+  /// Override `core_request_timeout_secs`
+  pub cicada_core_request_timeout_secs: Option<u64>,
 
   /// Override `private_key`
   pub cicada_private_key: Option<String>,
@@ -125,6 +129,26 @@ pub struct PeripheryConfig {
   /// without validating the Core certs
   #[serde(default)]
   pub core_tls_insecure_skip_verify: bool,
+
+  /// Timeout in seconds for establishing connections to Cicada Core.
+  ///
+  /// Keep this low. Filesystem requests are served by synchronous calls
+  /// to Core, and a long timeout means every filesystem operation
+  /// hangs that long when Core is unreachable.
+  ///
+  /// Default: `5`
+  #[serde(default = "default_core_connect_timeout_secs")]
+  pub core_connect_timeout_secs: u64,
+
+  /// Timeout in seconds for requests to Cicada Core.
+  ///
+  /// Keep this low. Filesystem requests are served by synchronous calls
+  /// to Core, and a long timeout means every filesystem operation
+  /// hangs that long when Core is unresponsive.
+  ///
+  /// Default: `10`
+  #[serde(default = "default_core_request_timeout_secs")]
+  pub core_request_timeout_secs: u64,
 
   /// Private key to use with Noise handshake to authenticate with Cicada Core.
   ///
@@ -214,6 +238,14 @@ pub struct PeripheryConfig {
   pub unsafe_unsanitized_startup_config: bool,
 }
 
+fn default_core_connect_timeout_secs() -> u64 {
+  5
+}
+
+fn default_core_request_timeout_secs() -> u64 {
+  10
+}
+
 fn default_private_key() -> String {
   String::from("file:/config/keys/cperiphery.key")
 }
@@ -227,6 +259,8 @@ impl Default for PeripheryConfig {
     Self {
       core_address: Default::default(),
       core_tls_insecure_skip_verify: Default::default(),
+      core_connect_timeout_secs: default_core_connect_timeout_secs(),
+      core_request_timeout_secs: default_core_request_timeout_secs(),
       private_key: default_private_key(),
       onboarding_key: Default::default(),
       device_name: Default::default(),
@@ -247,6 +281,8 @@ impl PeripheryConfig {
       core_address: self.core_address.clone(),
       core_tls_insecure_skip_verify: self
         .core_tls_insecure_skip_verify,
+      core_connect_timeout_secs: self.core_connect_timeout_secs,
+      core_request_timeout_secs: self.core_request_timeout_secs,
       private_key: if self.private_key.starts_with("file:") {
         self.private_key.clone()
       } else {

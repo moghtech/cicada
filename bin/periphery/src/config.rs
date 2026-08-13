@@ -116,6 +116,12 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       core_tls_insecure_skip_verify: env
         .cicada_core_tls_insecure_skip_verify
         .unwrap_or(config.core_tls_insecure_skip_verify),
+      core_connect_timeout_secs: env
+        .cicada_core_connect_timeout_secs
+        .unwrap_or(config.core_connect_timeout_secs),
+      core_request_timeout_secs: env
+        .cicada_core_request_timeout_secs
+        .unwrap_or(config.core_request_timeout_secs),
       private_key: maybe_read_item_from_file(
         env.cicada_private_key_file,
         env.cicada_private_key,

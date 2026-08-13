@@ -11,37 +11,51 @@ pub fn all() {
 }
 
 fn unmount_with_retries(mountpoint: &Path) {
-  let mut attempt = 1;
-  loop {
+  for attempt in 1..=3 {
     info!("Unmounting {mountpoint:?} (attempt {attempt})");
-    match unmount(mountpoint, false) {
+    match unmount(mountpoint, false, false) {
       Ok(status) if status.success() => return,
       Ok(status) => {
         error!("fusermount3 exited with {status} for {mountpoint:?}");
-        info!("waiting 2s for retry...");
-        std::thread::sleep(Duration::from_secs(2));
-        attempt += 1;
       }
       Err(e) => {
-        error!("[FATAL] Failed to unmount {mountpoint:?} | {e:#}");
-        return;
+        error!("Failed to unmount {mountpoint:?} | {e:#}");
       }
     }
-    if attempt > 3 {
-      error!(
-        "Failed to unmount {mountpoint:?} | Too many retries, exiting."
-      );
-      return;
+    if attempt < 3 {
+      info!("waiting 2s for retry...");
+      std::thread::sleep(Duration::from_secs(2));
+    }
+  }
+  // A normal unmount fails EBUSY while processes hold files inside the
+  // mount. Exiting anyway would leave a dead endpoint mounted, so lazily
+  // detach it: existing users keep their handles until released, and the
+  // mountpoint is immediately free for the next mount.
+  warn!(
+    "Failed to unmount {mountpoint:?} | Falling back to lazy unmount"
+  );
+  match unmount(mountpoint, true, false) {
+    Ok(status) if status.success() => {}
+    Ok(status) => error!(
+      "[FATAL] Lazy unmount exited with {status} for {mountpoint:?}"
+    ),
+    Err(e) => {
+      error!("[FATAL] Failed to lazy unmount {mountpoint:?} | {e:#}")
     }
   }
 }
 
 pub fn unmount(
   mountpoint: &Path,
+  lazy: bool,
   suppress_output: bool,
 ) -> std::io::Result<std::process::ExitStatus> {
   let mut child = std::process::Command::new("fusermount3");
-  child.arg("-u").arg(mountpoint);
+  if lazy {
+    child.arg("-uz").arg(mountpoint);
+  } else {
+    child.arg("-u").arg(mountpoint);
+  }
   if suppress_output {
     child
       .stdout(std::process::Stdio::null())
