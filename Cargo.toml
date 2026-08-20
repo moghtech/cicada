@@ -14,7 +14,7 @@ repository = "https://github.com/moghtech/cicada"
 homepage = "https://mogh.tech/cicada"
 
 [workspace.dependencies]
-cicada_client = "0.7.1"
+cicada_client = "0.8.0"
 
 # MOGH
 mogh_error = { version = "1.0.4", default-features = false }
@@ -63,10 +63,14 @@ bcrypt = "0.19.3"
 anyhow = "1.0.104"
 
 # DATABASE
-surrealdb = { version = "3.2.4", features = ["native-tls", "kv-rocksdb", "kv-tikv"] }
-surrealdb-types = { version = "3.2.4" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "json", "migrate", "macros", "derive"] }
+
+# TIME
+chrono = { version = "0.4.42", features = ["serde"] }
 
 # MISC
+ulid = "1.2.1"
+fuzzy-matcher = "0.3.7"
 typeshare = "1.0.5"
 colored = "3.1.1"
 dashmap = "6.2.1"

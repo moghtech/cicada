@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::entities::{
@@ -9,8 +8,7 @@ use crate::entities::{
 
 /// Users list item queryable from the API
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserListItem {
   /// The unique user id
@@ -26,13 +24,10 @@ pub struct UserListItem {
   // = PERMISSIONS =
   // ===============
   /// The groups to which this user belongs.
-  #[surreal(default)]
   pub groups: Vec<String>,
   /// User has full API access as an administrator.
-  #[surreal(default)]
   pub admin: bool,
   /// User can elevate or demote other users admin and super_admin properties.
-  #[surreal(default)]
   pub super_admin: bool,
   // ===============
   // = TIMESTAMPS =
@@ -47,8 +42,7 @@ pub struct UserListItem {
 
 /// Users queryable from the API
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserEntity {
   /// The unique user id
@@ -77,13 +71,10 @@ pub struct UserEntity {
   // = PERMISSIONS =
   // ===============
   /// The groups to which this user belongs.
-  #[surreal(default)]
   pub groups: Vec<String>,
   /// User has full API access as an administrator.
-  #[surreal(default)]
   pub admin: bool,
   /// User can elevate or demote other users admin and super_admin properties.
-  #[surreal(default)]
   pub super_admin: bool,
   // ===============
   // = TIMESTAMPS =
@@ -98,8 +89,7 @@ pub struct UserEntity {
 
 /// Users on the database
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserRecord {
   /// The unique user id
@@ -128,13 +118,10 @@ pub struct UserRecord {
   // = PERMISSIONS =
   // ===============
   /// The groups to which this user belongs.
-  #[surreal(default)]
   pub groups: Vec<String>,
   /// User has full API access as an administrator.
-  #[surreal(default)]
   pub admin: bool,
   /// User can elevate other users to admin
-  #[surreal(default)]
   pub super_admin: bool,
   // ===============
   // = TIMESTAMPS =
@@ -166,4 +153,4 @@ impl UserRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserId(pub String);
 
-crate::surreal_id!(UserId, "User");
+crate::resource_id!(UserId);

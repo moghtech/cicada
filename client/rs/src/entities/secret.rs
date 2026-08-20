@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::entities::{
@@ -7,8 +6,7 @@ use crate::entities::{
 };
 
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SecretListItem {
   /// The unique secret id
@@ -29,8 +27,7 @@ pub struct SecretListItem {
 
 /// Secrets over the API, with unencrypted data
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SecretEntity {
   /// The unique secret id
@@ -55,8 +52,7 @@ pub struct SecretEntity {
 
 /// Secrets stored on the database, with encrypted data
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SecretRecord {
   /// The unique secret id.
@@ -82,4 +78,4 @@ pub struct SecretRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SecretId(pub String);
 
-crate::surreal_id!(SecretId, "Secret");
+crate::resource_id!(SecretId);

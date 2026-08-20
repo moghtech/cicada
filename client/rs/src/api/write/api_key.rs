@@ -1,6 +1,5 @@
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::{
@@ -25,10 +24,7 @@ pub fn update_api_key() {}
 
 /// Update an api key. Response: [UpdateApiKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateApiKeyResponse)]
@@ -63,10 +59,7 @@ pub fn batch_delete_api_keys() {}
 
 /// Batch delete api keys. Response: [BatchDeleteApiKeysResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(BatchDeleteApiKeysResponse)]

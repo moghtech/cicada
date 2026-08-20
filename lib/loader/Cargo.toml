@@ -1,7 +1,7 @@
 [package]
 name = "cicada_loader"
 description = "Enable apps to load configurations from Cicada"
-version = "0.7.1"
+version = "0.8.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

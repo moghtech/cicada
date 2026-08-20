@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::entities::{
@@ -9,8 +8,7 @@ use crate::entities::{
 
 /// Give groups access to filesystems and nodes
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PolicyRecord {
   /// The unique policy id
@@ -43,4 +41,4 @@ pub struct PolicyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PolicyId(pub String);
 
-crate::surreal_id!(PolicyId, "Policy");
+crate::resource_id!(PolicyId);

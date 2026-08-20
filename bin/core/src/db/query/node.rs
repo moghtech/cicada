@@ -1,4 +1,3 @@
-use axum::http::StatusCode;
 use cicada_client::{
   api::{
     read::{FindNode, FindNodeWithPath},
@@ -11,63 +10,86 @@ use cicada_client::{
     node::{NodeId, NodeKind, NodeListItem, NodeRecord},
   },
 };
-use mogh_error::AddStatusCode as _;
-use mogh_error::anyhow::Context as _;
-use surrealdb_types::SurrealValue;
+use mogh_error::{
+  AddStatusCode as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
+use sqlx::{Postgres, QueryBuilder, Transaction};
 
-use crate::db::DB;
+use crate::db::{
+  pool,
+  row::{node_list_item, node_record},
+  sql::{UpdateBuilder, unique_violation},
+};
 
 pub async fn list_child_nodes(
   filesystem: FilesystemId,
   parent: u64,
 ) -> mogh_error::Result<Vec<NodeListItem>> {
-  DB.query("fn::list_child_nodes($filesystem, $parent);")
-    .bind(("filesystem", filesystem))
-    .bind(("parent", parent))
-    .await
-    .context("Failed to query database for nodes")?
-    .take(0)
-    .context("Failed to get node query result")
-    .map_err(Into::into)
+  sqlx::query(
+    "SELECT * FROM nodes WHERE filesystem = $1 AND parent = $2
+     ORDER BY kind DESC, LOWER(name), name",
+  )
+  .bind(filesystem.0)
+  .bind(parent as i64)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for nodes")?
+  .iter()
+  .map(node_list_item)
+  .collect()
 }
 
 pub async fn get_node(
   node_id: &str,
 ) -> mogh_error::Result<NodeRecord> {
-  DB.select::<Option<NodeRecord>>(("Node", node_id))
+  sqlx::query("SELECT * FROM nodes WHERE id = $1")
+    .bind(node_id)
+    .fetch_optional(pool())
     .await
     .context("Failed to query database for node")?
+    .as_ref()
+    .map(node_record)
     .context("No node found with given ID")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn get_node_list_item(
   id: NodeId,
 ) -> mogh_error::Result<NodeListItem> {
-  DB.query("SELECT * OMIT data FROM $id")
-    .bind(("id", id))
+  sqlx::query("SELECT * FROM nodes WHERE id = $1")
+    .bind(id.0)
+    .fetch_optional(pool())
     .await
     .context("Failed to query database for node")?
-    .take::<Option<NodeListItem>>(0)
-    .context("Invalid get node list item query response")?
+    .as_ref()
+    .map(node_list_item)
     .context("No node found with given ID")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn find_node(
   body: FindNode,
 ) -> mogh_error::Result<NodeRecord> {
-  DB.query("fn::find_node($filesystem, $inode, $parent, $name);")
-    .bind(("filesystem", body.filesystem))
-    .bind(("inode", body.inode))
-    .bind(("parent", body.parent))
-    .bind(("name", body.name))
-    .await
-    .context("Failed to query database")?
-    .take::<Option<NodeRecord>>(0)
-    .context("Failed to get query result")?
-    .context("Failed to find Node with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)
+  sqlx::query(
+    "SELECT * FROM nodes
+     WHERE filesystem = $1
+       AND ($2::bigint IS NULL OR inode = $2)
+       AND ($3::bigint IS NULL OR parent = $3)
+       AND ($4::text IS NULL OR name = $4)
+     LIMIT 1",
+  )
+  .bind(body.filesystem.0)
+  .bind(body.inode.map(|i| i as i64))
+  .bind(body.parent.map(|p| p as i64))
+  .bind(body.name)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database")?
+  .as_ref()
+  .map(node_record)
+  .context("Failed to find Node with given parameters.")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn find_node_with_path(
@@ -86,25 +108,43 @@ pub async fn find_node_with_path(
 
   if components.is_empty() {
     return Err(
-      mogh_error::Error::from(mogh_error::anyhow::anyhow!(
-        "Path has no components"
-      ))
-      .status_code(StatusCode::BAD_REQUEST),
+      mogh_error::Error::from(anyhow!("Path has no components"))
+        .status_code(StatusCode::BAD_REQUEST),
     );
   }
 
-  DB.query("fn::node_by_path_components($filesystem, $components);")
-    .bind(("filesystem", body.filesystem))
-    .bind(("components", components))
+  // Walk the path from the root inode (1), one component at a time.
+  let mut parent: i64 = 1;
+  let last = components.len() - 1;
+  for (i, component) in components.into_iter().enumerate() {
+    let row = sqlx::query(
+      "SELECT * FROM nodes
+       WHERE filesystem = $1 AND parent = $2 AND name = $3
+       LIMIT 1",
+    )
+    .bind(&body.filesystem.0)
+    .bind(parent)
+    .bind(component)
+    .fetch_optional(pool())
     .await
-    .context("Failed to query database")?
-    .take::<Option<NodeRecord>>(0)
-    .context("Failed to get query result")?
-    .context("No node found at given path")
-    .status_code(StatusCode::NOT_FOUND)
+    .context("Failed to query database")?;
+    let Some(row) = row else {
+      return Err(
+        mogh_error::Error::from(anyhow!(
+          "No node found at given path"
+        ))
+        .status_code(StatusCode::NOT_FOUND),
+      );
+    };
+    let node = node_record(&row)?;
+    if i == last {
+      return Ok(node);
+    }
+    parent = node.inode as i64;
+  }
+  unreachable!("components is non-empty")
 }
 
-#[derive(SurrealValue)]
 pub struct CreateNodeQuery {
   pub filesystem: FilesystemId,
   pub parent: u64,
@@ -118,26 +158,78 @@ pub struct CreateNodeQuery {
 pub async fn create_node(
   body: CreateNodeQuery,
 ) -> mogh_error::Result<NodeRecord> {
-  DB.create("Node")
-    .content(body)
-    .await
-    .context("Failed to create Node on database")?
-    .context("Failed to create Node on database: No creation result")
-    .map_err(Into::into)
+  let now = chrono::Utc::now();
+  // The inode is allocated atomically in the insert statement
+  // (per-filesystem max + 1, starting at 2 — the root inode 1 has
+  // no row). Retry a few times in case a concurrent create for the
+  // same filesystem wins the (filesystem, inode) unique race.
+  for _ in 0..5 {
+    let res = sqlx::query(
+      "INSERT INTO nodes
+        (id, filesystem, inode, parent, name, perm, kind, checkpointing, interpolation, created_at, updated_at)
+       VALUES (
+        $1, $2,
+        (SELECT COALESCE(MAX(inode), 1) + 1 FROM nodes WHERE filesystem = $2),
+        $3, $4, $5, $6, $7, $8, $9, $9
+       )
+       RETURNING *",
+    )
+    .bind(ulid::Ulid::new().to_string())
+    .bind(&body.filesystem.0)
+    .bind(body.parent as i64)
+    .bind(&body.name)
+    .bind(body.perm.map(|p| p as i32))
+    .bind(body.kind.as_ref())
+    .bind(body.checkpointing.unwrap_or_default().as_ref())
+    .bind(body.interpolation.unwrap_or_default().as_ref())
+    .bind(now)
+    .fetch_one(pool())
+    .await;
+    match res {
+      Ok(row) => return node_record(&row),
+      Err(e)
+        if unique_violation(&e)
+          .is_some_and(|constraint| constraint.contains("inode")) =>
+      {
+        // (filesystem, inode) race — re-derive the max inode.
+        continue;
+      }
+      Err(e) => {
+        return Err(e)
+          .context("Failed to create Node on database")?;
+      }
+    }
+  }
+  Err(
+    anyhow!("Failed to allocate inode for new Node after retries")
+      .into(),
+  )
 }
 
 pub async fn update_node(
   body: UpdateNode,
 ) -> mogh_error::Result<NodeRecord> {
-  DB.query("UPDATE $id MERGE fn::object_strip_none($body);")
-    .bind(("id", body.id.clone()))
-    .bind(("body", body))
+  let mut update = UpdateBuilder::new("nodes");
+  update
+    .set_opt("parent", body.parent.map(|p| p as i64))
+    .set_opt("name", body.name)
+    .set_opt("perm", body.perm.map(|p| p as i32))
+    .set_opt(
+      "checkpointing",
+      body.checkpointing.map(|c| c.as_ref().to_string()),
+    )
+    .set_opt(
+      "interpolation",
+      body.interpolation.map(|i| i.as_ref().to_string()),
+    );
+  update
+    .fetch_updated(body.id.0, pool())
     .await
-    .context("Failed to query database")?
-    .take::<Option<NodeRecord>>(0)
-    .context("Failed to get query result")?
+    .context("Failed to update node")?
+    .as_ref()
+    .map(node_record)
     .context("Failed to find node with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn update_node_data(
@@ -145,35 +237,139 @@ pub async fn update_node_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<NodeRecord> {
-  #[derive(SurrealValue)]
-  struct UpdateNodeDataQuery {
-    encryption_key: EncryptionKeyId,
-    data: EncryptedData,
-  }
-  DB.update(id.as_record_id())
-    .merge(UpdateNodeDataQuery {
-      encryption_key,
-      data,
-    })
-    .await
-    .context("Failed to update Node on database")?
-    .context("Failed to update Node on database: No update result")
-    .map_err(Into::into)
+  sqlx::query(
+    "UPDATE nodes SET
+      encryption_key = $1,
+      data_key = $2,
+      data_key_nonce = $3,
+      data_data = $4,
+      data_data_nonce = $5,
+      updated_at = $6
+     WHERE id = $7
+     RETURNING *",
+  )
+  .bind(encryption_key.0)
+  .bind(data.key)
+  .bind(data.key_nonce)
+  .bind(data.data)
+  .bind(data.data_nonce)
+  .bind(chrono::Utc::now())
+  .bind(id.0)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to update Node on database")?
+  .as_ref()
+  .map(node_record)
+  .context("Failed to update Node on database: No update result")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn move_node(
   body: MoveNode,
 ) -> mogh_error::Result<NodeRecord> {
-  DB.query("fn::move_node($node, $filesystem, $parent);")
-    .bind(("node", body.id))
-    .bind(("filesystem", body.filesystem))
-    .bind(("parent", body.parent.unwrap_or(1)))
+  let new_parent = body.parent.unwrap_or(1) as i64;
+  let now = chrono::Utc::now();
+
+  // Simple reparent within the same filesystem.
+  let Some(filesystem) = body.filesystem else {
+    return sqlx::query(
+      "UPDATE nodes SET parent = $1, updated_at = $2
+       WHERE id = $3 RETURNING *",
+    )
+    .bind(new_parent)
+    .bind(now)
+    .bind(body.id.0)
+    .fetch_optional(pool())
     .await
-    .context("Failed to query database")?
-    .take::<Option<NodeRecord>>(0)
-    .context("Failed to get query result")?
+    .context("Failed to move node")?
+    .as_ref()
+    .map(node_record)
     .context("No node found at given id")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?;
+  };
+
+  // Move into a (potentially different) filesystem: the node and all
+  // of its descendants get fresh inodes in the target filesystem,
+  // allocated within a single transaction.
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+
+  let orig =
+    sqlx::query("SELECT * FROM nodes WHERE id = $1 FOR UPDATE")
+      .bind(&body.id.0)
+      .fetch_optional(&mut *tx)
+      .await
+      .context("Failed to query database for node")?
+      .as_ref()
+      .map(node_list_item)
+      .context("No node found at given id")
+      .status_code(StatusCode::NOT_FOUND)??;
+
+  let mut next_inode: i64 = sqlx::query_scalar(
+    "SELECT COALESCE(MAX(inode), 1) FROM nodes WHERE filesystem = $1",
+  )
+  .bind(&filesystem.0)
+  .fetch_one(&mut *tx)
+  .await
+  .context("Failed to query database for max inode")?;
+
+  next_inode += 1;
+  let root_row = sqlx::query(
+    "UPDATE nodes
+     SET filesystem = $1, parent = $2, inode = $3, updated_at = $4
+     WHERE id = $5 RETURNING *",
+  )
+  .bind(&filesystem.0)
+  .bind(new_parent)
+  .bind(next_inode)
+  .bind(now)
+  .bind(&body.id.0)
+  .fetch_one(&mut *tx)
+  .await
+  .context("Failed to move node")?;
+  let moved = node_record(&root_row)?;
+
+  // Breadth-first re-home of all descendants, keyed by their
+  // pre-move (filesystem, parent inode).
+  let mut queue =
+    vec![(orig.filesystem.0.clone(), orig.inode as i64, next_inode)];
+  while let Some((old_fs, old_parent, new_parent_inode)) = queue.pop()
+  {
+    let children: Vec<(String, i64)> = sqlx::query_as(
+      "SELECT id, inode FROM nodes
+       WHERE filesystem = $1 AND parent = $2",
+    )
+    .bind(&old_fs)
+    .bind(old_parent)
+    .fetch_all(&mut *tx)
+    .await
+    .context("Failed to query database for child nodes")?;
+    for (child_id, child_old_inode) in children {
+      next_inode += 1;
+      sqlx::query(
+        "UPDATE nodes
+         SET filesystem = $1, parent = $2, inode = $3, updated_at = $4
+         WHERE id = $5",
+      )
+      .bind(&filesystem.0)
+      .bind(new_parent_inode)
+      .bind(next_inode)
+      .bind(now)
+      .bind(child_id)
+      .execute(&mut *tx)
+      .await
+      .context("Failed to move child node")?;
+      queue.push((old_fs.clone(), child_old_inode, next_inode));
+    }
+  }
+
+  tx.commit()
+    .await
+    .context("Failed to commit node move transaction")?;
+
+  Ok(moved)
 }
 
 pub async fn delete_node(
@@ -181,28 +377,54 @@ pub async fn delete_node(
   move_children: Option<u64>,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
   let node = get_node_list_item(id).await?;
+
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+
   if matches!(node.kind, NodeKind::Folder) {
     if let Some(parent) = move_children {
       // Moves children of this node to the new parent
-      DB.query("UPDATE Node SET parent = $new_parent WHERE parent = $old_parent RETURN NONE;")
-        .bind(("old_parent", node.inode))
-        .bind(("new_parent", parent))
-        .await
-        .context("Failed to move children nodes to new parent")?;
+      sqlx::query(
+        "UPDATE nodes SET parent = $1, updated_at = $2
+         WHERE filesystem = $3 AND parent = $4",
+      )
+      .bind(parent as i64)
+      .bind(chrono::Utc::now())
+      .bind(&node.filesystem.0)
+      .bind(node.inode as i64)
+      .execute(&mut *tx)
+      .await
+      .context("Failed to move children nodes to new parent")?;
     } else {
       // Do standard recursive batch delete
       let mut deleted = Vec::new();
-      batch_delete_nodes_rec(vec![node], &mut deleted).await?;
+      delete_subtrees(&mut tx, vec![node], &mut deleted).await?;
+      tx.commit()
+        .await
+        .context("Failed to commit node delete transaction")?;
       return Ok(deleted);
     }
   }
+
   // Node is either file, or move_children is passed.
   // In either case, only one deleted node.
-  let deleted = DB
-    .delete(node.id.as_record_id())
-    .await?
-    .context("No node matching given ID")
-    .status_code(StatusCode::NOT_FOUND)?;
+  let deleted =
+    sqlx::query("DELETE FROM nodes WHERE id = $1 RETURNING *")
+      .bind(node.id.0)
+      .fetch_optional(&mut *tx)
+      .await
+      .context("Failed to delete node")?
+      .as_ref()
+      .map(node_record)
+      .context("No node matching given ID")
+      .status_code(StatusCode::NOT_FOUND)??;
+
+  tx.commit()
+    .await
+    .context("Failed to commit node delete transaction")?;
+
   Ok(vec![deleted])
 }
 
@@ -213,70 +435,95 @@ pub async fn batch_delete_nodes(
     return Ok(Vec::new());
   }
 
-  // Start recursive delete from top layer of nodes,
-  // collecting any deleted records.
-  let mut deleted = Vec::new();
-  let nodes = DB
-    .query("SELECT * OMIT data FROM Node WHERE id IN $ids;")
-    .bind(("ids", ids.clone()))
+  let ids = ids.into_iter().map(|id| id.0).collect::<Vec<_>>();
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+
+  let nodes = sqlx::query("SELECT * FROM nodes WHERE id = ANY($1)")
+    .bind(ids)
+    .fetch_all(&mut *tx)
     .await
     .context("Failed to select nodes")?
-    .take::<Vec<NodeListItem>>(0)
-    .context("Invalid node query response")?;
+    .iter()
+    .map(node_list_item)
+    .collect::<mogh_error::Result<Vec<_>>>()?;
 
-  batch_delete_nodes_rec(nodes, &mut deleted).await?;
+  let mut deleted = Vec::new();
+  delete_subtrees(&mut tx, nodes, &mut deleted).await?;
+
+  tx.commit()
+    .await
+    .context("Failed to commit node delete transaction")?;
+
   Ok(deleted)
 }
 
-/// Queries for children of given nodes,
-/// deletes the children recursively,
-/// then deletes given nodes themselves.
+/// Deletes the given nodes and all their descendants.
 ///
-/// This ordering ensured no dangling children are left,
-/// as parents won't be deleted until after their children.
-pub fn batch_delete_nodes_rec(
+/// Layers are collected top-down, then deleted bottom-up so parents
+/// are never deleted before their children (no dangling children at
+/// any point), all within the caller's transaction.
+async fn delete_subtrees(
+  tx: &mut Transaction<'_, Postgres>,
   nodes: Vec<NodeListItem>,
   deleted: &mut Vec<NodeRecord>,
-) -> std::pin::Pin<Box<impl Future<Output = mogh_error::Result<()>>>>
-{
-  Box::pin(async {
-    if nodes.is_empty() {
-      return Ok(());
-    }
+) -> mogh_error::Result<()> {
+  if nodes.is_empty() {
+    return Ok(());
+  }
 
-    let folder_inodes = nodes
+  let mut layers: Vec<Vec<NodeListItem>> = vec![nodes];
+
+  loop {
+    let folder_inodes = layers
+      .last()
+      .unwrap()
       .iter()
       .filter(|node| matches!(node.kind, NodeKind::Folder))
-      .map(|node| (node.filesystem.clone(), node.inode))
+      .map(|node| (node.filesystem.0.clone(), node.inode as i64))
       .collect::<Vec<_>>();
-
-    // If theres any folder included, check to delete children
-    if !folder_inodes.is_empty() {
-      // Get the children of top layer by querying for nodes with deleted node as parent.
-      let children = DB
-      .query("SELECT * OMIT data FROM Node WHERE $folder_inodes.any(|$var| $var == [filesystem, parent]);")
-      .bind(("folder_inodes", folder_inodes))
-      .await
-      .context("Failed to select children nodes")?
-      .take::<Vec<NodeListItem>>(0)
-      .context("Invalid children node query response")?;
-      // Delete children layer if necessary
-      if !children.is_empty() {
-        batch_delete_nodes_rec(children, deleted).await?;
-      }
+    if folder_inodes.is_empty() {
+      break;
     }
 
-    // Delete top layer
-    let ids =
-      nodes.into_iter().map(|node| node.id).collect::<Vec<_>>();
-    let more = DB
-      .query("DELETE Node WHERE id IN $ids RETURN BEFORE;")
-      .bind(("ids", ids))
+    let mut query = QueryBuilder::<Postgres>::new(
+      "SELECT * FROM nodes WHERE (filesystem, parent) IN ",
+    );
+    query.push_tuples(folder_inodes, |mut b, (filesystem, inode)| {
+      b.push_bind(filesystem).push_bind(inode);
+    });
+    let children = query
+      .build()
+      .fetch_all(&mut **tx)
       .await
-      .context("Failed to delete nodes")?
-      .take::<Vec<NodeRecord>>(0)
-      .context("Invalid delete node query response")?;
+      .context("Failed to select children nodes")?
+      .iter()
+      .map(node_list_item)
+      .collect::<mogh_error::Result<Vec<_>>>()?;
+
+    if children.is_empty() {
+      break;
+    }
+    layers.push(children);
+  }
+
+  // Delete deepest layers first.
+  for layer in layers.into_iter().rev() {
+    let ids =
+      layer.into_iter().map(|node| node.id.0).collect::<Vec<_>>();
+    let more =
+      sqlx::query("DELETE FROM nodes WHERE id = ANY($1) RETURNING *")
+        .bind(ids)
+        .fetch_all(&mut **tx)
+        .await
+        .context("Failed to delete nodes")?
+        .iter()
+        .map(node_record)
+        .collect::<mogh_error::Result<Vec<_>>>()?;
     deleted.extend(more);
-    Ok(())
-  })
+  }
+
+  Ok(())
 }

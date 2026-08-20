@@ -1,40 +1,40 @@
-use axum::http::StatusCode;
 use cicada_client::{
   api::write::UpdateEncryptionKey,
   entities::encryption_key::{
     EncryptionKeyId, EncryptionKeyKind, EncryptionKeyRecord,
   },
 };
-use mogh_error::AddStatusCode as _;
-use mogh_error::anyhow::Context as _;
-use surrealdb_types::SurrealValue;
+use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
-use crate::db::DB;
+use crate::db::{
+  pool, row::encryption_key_record, sql::UpdateBuilder,
+};
 
 pub async fn list_all_encryption_keys()
 -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
-  DB.query("SELECT * FROM EncryptionKey ORDER BY created_at ASC;")
+  sqlx::query("SELECT * FROM encryption_keys ORDER BY created_at ASC")
+    .fetch_all(pool())
     .await
     .context("Failed to query for EncryptionKeys")?
-    .take(0)
-    .context("Failed to get EncryptionKey query result")
-    .map_err(Into::into)
+    .iter()
+    .map(encryption_key_record)
+    .collect()
 }
 
 pub async fn get_encryption_key(
   encryption_key_id: &str,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  DB.select::<Option<EncryptionKeyRecord>>((
-    "EncryptionKey",
-    encryption_key_id,
-  ))
-  .await
-  .context("Failed to query database for encryption key")?
-  .context("No encryption key found with given ID")
-  .status_code(StatusCode::NOT_FOUND)
+  sqlx::query("SELECT * FROM encryption_keys WHERE id = $1")
+    .bind(encryption_key_id)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query database for encryption key")?
+    .as_ref()
+    .map(encryption_key_record)
+    .context("No encryption key found with given ID")
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
-#[derive(SurrealValue)]
 pub struct CreateEncryptionKeyQuery {
   pub name: String,
   pub kind: EncryptionKeyKind,
@@ -47,47 +47,67 @@ pub struct CreateEncryptionKeyQuery {
 pub async fn create_encryption_key(
   body: CreateEncryptionKeyQuery,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  DB.create("EncryptionKey")
-    .content(body)
-    .await
-    .context("Failed to create EncryptionKey on database")?
-    .context(
-      "Failed to create EncryptionKey on database: No creation result",
-    )
-    .map_err(Into::into)
+  sqlx::query(
+    "INSERT INTO encryption_keys
+      (id, name, kind, key, verification, verification_encrypted, verification_nonce, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+     RETURNING *",
+  )
+  .bind(ulid::Ulid::new().to_string())
+  .bind(body.name)
+  .bind(body.kind.as_ref())
+  .bind(body.key)
+  .bind(body.verification)
+  .bind(body.verification_encrypted)
+  .bind(body.verification_nonce)
+  .bind(chrono::Utc::now())
+  .fetch_one(pool())
+  .await
+  .context("Failed to create EncryptionKey on database")
+  .map(|row| encryption_key_record(&row))?
 }
 
 pub async fn update_encryption_key(
   body: UpdateEncryptionKey,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  DB.query("UPDATE $id MERGE fn::object_strip_none($body);")
-    .bind(("id", body.id.clone()))
-    .bind(("body", body))
+  let mut update = UpdateBuilder::new("encryption_keys");
+  update.set_opt("name", body.name);
+  update
+    .fetch_updated(body.id.0, pool())
     .await
-    .context("Failed to query database")?
-    .take::<Option<EncryptionKeyRecord>>(0)
-    .context("Failed to get query result")?
+    .context("Failed to update encryption key")?
+    .as_ref()
+    .map(encryption_key_record)
     .context("Failed to find encryption key with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn delete_encryption_key(
   id: String,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  DB.delete(("EncryptionKey", id))
-    .await?
+  sqlx::query("DELETE FROM encryption_keys WHERE id = $1 RETURNING *")
+    .bind(id)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to delete encryption key")?
+    .as_ref()
+    .map(encryption_key_record)
     .context("No EncryptionKey matching given ID")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn batch_delete_encryption_keys(
   ids: Vec<EncryptionKeyId>,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
-  DB.query("DELETE EncryptionKey WHERE id IN $ids RETURN BEFORE;")
-    .bind(("ids", ids))
-    .await
-    .context("Failed to delete encryption keys")?
-    .take(0)
-    .context("Invalid delete encryption keys query response")
-    .map_err(Into::into)
+  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  sqlx::query(
+    "DELETE FROM encryption_keys WHERE id = ANY($1) RETURNING *",
+  )
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to delete encryption keys")?
+  .iter()
+  .map(encryption_key_record)
+  .collect()
 }

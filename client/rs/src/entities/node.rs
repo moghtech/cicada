@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
+use strum::{AsRefStr, Display, EnumString};
 use typeshare::typeshare;
 
 use crate::entities::{
@@ -9,8 +9,7 @@ use crate::entities::{
 };
 
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NodeListItem {
   /// The unique node id
@@ -52,8 +51,7 @@ pub struct NodeListItem {
 
 /// Nodes over the API, with unencrypted data
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NodeEntity {
   /// The unique node id
@@ -100,8 +98,7 @@ pub struct NodeEntity {
 
 /// Nodes stored on the database, with encrypted data
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NodeRecord {
   /// The unique node id
@@ -167,10 +164,18 @@ impl NodeRecord {
 /// Nodes can be either folders or files.
 #[typeshare]
 #[derive(
-  Debug, Clone, Copy, Default, Serialize, Deserialize, SurrealValue,
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Default,
+  Serialize,
+  Deserialize,
+  Display,
+  EnumString,
+  AsRefStr,
 )]
-#[surreal(crate = "surrealdb_types")]
-#[surreal(untagged)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum NodeKind {
   #[default]
@@ -183,4 +188,4 @@ pub enum NodeKind {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NodeId(pub String);
 
-crate::surreal_id!(NodeId, "Node");
+crate::resource_id!(NodeId);

@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumString};
-use surrealdb_types::{SerializationError, SurrealValue};
 use typeshare::typeshare;
 
 use crate::entities::Iso8601Timestamp;
@@ -9,8 +8,7 @@ use crate::entities::Iso8601Timestamp;
 /// These keys are themselves encrypted using an [EncryptionKeyRecord],
 /// which can point to an in-memory key or a remote KMS.
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EncryptionKeyEntity {
   /// The unique encryption key id
@@ -36,8 +34,7 @@ pub struct EncryptionKeyEntity {
 /// These keys are themselves encrypted using an [EncryptionKeyRecord],
 /// which can point to an in-memory key or a remote KMS.
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EncryptionKeyRecord {
   /// The unique encryption key id
@@ -72,7 +69,7 @@ pub struct EncryptionKeyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EncryptionKeyId(pub String);
 
-crate::surreal_id!(EncryptionKeyId, "EncryptionKey");
+crate::resource_id!(EncryptionKeyId);
 
 /// The available kinds external of encryption keys.
 #[typeshare]
@@ -97,34 +94,4 @@ pub enum EncryptionKeyKind {
   /// UNSAFE DEVELOPMENT OPTION, DO NOT USE IN PRODUCTION.
   /// Load the key from a base64 encoded file on local disk.
   Disk,
-}
-
-impl SurrealValue for EncryptionKeyKind {
-  fn kind_of() -> surrealdb_types::Kind {
-    surrealdb_types::Kind::String
-  }
-
-  fn into_value(self) -> surrealdb_types::Value {
-    surrealdb_types::Value::String(self.to_string())
-  }
-
-  fn from_value(
-    value: surrealdb_types::Value,
-  ) -> Result<Self, surrealdb_types::Error>
-  where
-    Self: Sized,
-  {
-    let surrealdb_types::Value::String(kind) = value else {
-      return Err(surrealdb_types::Error::serialization(
-        String::from("Value is not String"),
-        SerializationError::Deserialization,
-      ));
-    };
-    kind.parse().map_err(|e| {
-      surrealdb_types::Error::serialization(
-        format!("Invalid EncryptionKeyKind: {e:?}"),
-        SerializationError::Deserialization,
-      )
-    })
-  }
 }

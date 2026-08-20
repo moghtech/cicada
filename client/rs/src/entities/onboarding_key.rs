@@ -1,12 +1,10 @@
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::entities::Iso8601Timestamp;
 
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct OnboardingKeyRecord {
   /// The unique onboarding key id
@@ -42,4 +40,4 @@ impl OnboardingKeyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct OnboardingKeyId(pub String);
 
-crate::surreal_id!(OnboardingKeyId, "OnboardingKey");
+crate::resource_id!(OnboardingKeyId);

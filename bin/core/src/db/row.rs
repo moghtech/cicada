@@ -1,0 +1,347 @@
+//! Mapping from Postgres rows to the client entity types.
+//!
+//! These live here (not as trait impls) because both sqlx's traits and
+//! the entity types are foreign to this crate.
+
+use chrono::{DateTime, Utc};
+use cicada_client::entities::{
+  EncryptedData, Iso8601Timestamp,
+  api_key::{ApiKeyId, ApiKeyRecord},
+  checkpoint::{
+    CheckpointId, CheckpointListItem, CheckpointRecord,
+    CheckpointTarget,
+  },
+  device::{DeviceId, DeviceRecord},
+  encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
+  external_login::{ExternalLoginId, ExternalLoginRecord},
+  filesystem::{FilesystemId, FilesystemRecord},
+  node::{NodeId, NodeListItem, NodeRecord},
+  onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
+  policy::{PolicyId, PolicyRecord},
+  secret::{SecretId, SecretListItem, SecretRecord},
+  user::{UserId, UserListItem, UserRecord},
+};
+use mogh_error::anyhow::{Context as _, anyhow};
+use sqlx::{Row as _, postgres::PgRow};
+
+/// Convert a database timestamp into the client timestamp type.
+pub fn ts(dt: DateTime<Utc>) -> Iso8601Timestamp {
+  dt.into()
+}
+
+fn get_ts(r: &PgRow, col: &str) -> sqlx::Result<Iso8601Timestamp> {
+  Ok(ts(r.try_get::<DateTime<Utc>, _>(col)?))
+}
+
+fn get_opt_ts(
+  r: &PgRow,
+  col: &str,
+) -> sqlx::Result<Option<Iso8601Timestamp>> {
+  Ok(r.try_get::<Option<DateTime<Utc>>, _>(col)?.map(ts))
+}
+
+/// Read the encrypted data envelope columns, if set (all-or-none
+/// enforced by a CHECK constraint).
+fn opt_encrypted_data(
+  r: &PgRow,
+) -> sqlx::Result<Option<EncryptedData>> {
+  let Some(key) = r.try_get::<Option<String>, _>("data_key")? else {
+    return Ok(None);
+  };
+  Ok(Some(EncryptedData {
+    key,
+    key_nonce: r.try_get("data_key_nonce")?,
+    data: r.try_get("data_data")?,
+    data_nonce: r.try_get("data_data_nonce")?,
+  }))
+}
+
+pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
+  Ok(UserRecord {
+    id: UserId(r.try_get("id")?),
+    username: r.try_get("username")?,
+    avatar: r.try_get("avatar")?,
+    enabled: r.try_get("enabled")?,
+    password: r.try_get("password")?,
+    passkey: r.try_get::<Option<serde_json::Value>, _>("passkey")?,
+    totp_secret: r.try_get("totp_secret")?,
+    external_skip_2fa: r.try_get("external_skip_2fa")?,
+    groups: r.try_get("groups")?,
+    admin: r.try_get("admin")?,
+    super_admin: r.try_get("super_admin")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn user_list_item(r: &PgRow) -> mogh_error::Result<UserListItem> {
+  Ok(UserListItem {
+    id: UserId(r.try_get("id")?),
+    username: r.try_get("username")?,
+    avatar: r.try_get("avatar")?,
+    enabled: r.try_get("enabled")?,
+    groups: r.try_get("groups")?,
+    admin: r.try_get("admin")?,
+    super_admin: r.try_get("super_admin")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn external_login_record(
+  r: &PgRow,
+) -> mogh_error::Result<ExternalLoginRecord> {
+  Ok(ExternalLoginRecord {
+    id: ExternalLoginId(r.try_get("id")?),
+    user: UserId(r.try_get("user_id")?),
+    kind: r
+      .try_get::<String, _>("kind")?
+      .parse()
+      .context("Invalid ExternalLoginKind in database")?,
+    external_id: r.try_get("external_id")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn api_key_record(r: &PgRow) -> mogh_error::Result<ApiKeyRecord> {
+  Ok(ApiKeyRecord {
+    id: ApiKeyId(r.try_get("id")?),
+    user: UserId(r.try_get("user_id")?),
+    name: r.try_get("name")?,
+    key: r.try_get("key")?,
+    secret: r.try_get("secret")?,
+    enabled: r.try_get("enabled")?,
+    expires: get_opt_ts(r, "expires")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+/// Api key row without exposing the secret
+/// (replaces `SELECT * OMIT secret`).
+pub fn api_key_record_no_secret(
+  r: &PgRow,
+) -> mogh_error::Result<ApiKeyRecord> {
+  let mut record = api_key_record(r)?;
+  record.secret = None;
+  Ok(record)
+}
+
+pub fn device_record(r: &PgRow) -> mogh_error::Result<DeviceRecord> {
+  Ok(DeviceRecord {
+    id: DeviceId(r.try_get("id")?),
+    name: r.try_get("name")?,
+    public_key: r.try_get("public_key")?,
+    enabled: r.try_get("enabled")?,
+    groups: r.try_get("groups")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn onboarding_key_record(
+  r: &PgRow,
+) -> mogh_error::Result<OnboardingKeyRecord> {
+  Ok(OnboardingKeyRecord {
+    id: OnboardingKeyId(r.try_get("id")?),
+    name: r.try_get("name")?,
+    public_key: r.try_get("public_key")?,
+    enabled: r.try_get("enabled")?,
+    groups: r.try_get("groups")?,
+    expires: get_opt_ts(r, "expires")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn encryption_key_record(
+  r: &PgRow,
+) -> mogh_error::Result<EncryptionKeyRecord> {
+  Ok(EncryptionKeyRecord {
+    id: EncryptionKeyId(r.try_get("id")?),
+    name: r.try_get("name")?,
+    kind: r
+      .try_get::<String, _>("kind")?
+      .parse()
+      .context("Invalid EncryptionKeyKind in database")?,
+    key: r.try_get("key")?,
+    verification: r.try_get("verification")?,
+    verification_encrypted: r.try_get("verification_encrypted")?,
+    verification_nonce: r.try_get("verification_nonce")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn filesystem_record(
+  r: &PgRow,
+) -> mogh_error::Result<FilesystemRecord> {
+  Ok(FilesystemRecord {
+    id: FilesystemId(r.try_get("id")?),
+    name: r.try_get("name")?,
+    checkpointing: r
+      .try_get::<String, _>("checkpointing")?
+      .parse()
+      .context(
+      "Invalid CheckpointingMode in database",
+    )?,
+    interpolation: r
+      .try_get::<String, _>("interpolation")?
+      .parse()
+      .context(
+      "Invalid InterpolationMode in database",
+    )?,
+    encryption_key: r
+      .try_get::<Option<String>, _>("encryption_key")?
+      .map(EncryptionKeyId),
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
+  Ok(NodeListItem {
+    id: NodeId(r.try_get("id")?),
+    filesystem: FilesystemId(r.try_get("filesystem")?),
+    inode: r.try_get::<i64, _>("inode")? as u64,
+    parent: r.try_get::<i64, _>("parent")? as u64,
+    name: r.try_get("name")?,
+    perm: r.try_get::<Option<i32>, _>("perm")?.map(|p| p as u16),
+    kind: r
+      .try_get::<String, _>("kind")?
+      .parse()
+      .context("Invalid NodeKind in database")?,
+    checkpointing: r
+      .try_get::<String, _>("checkpointing")?
+      .parse()
+      .context(
+      "Invalid CheckpointingMode in database",
+    )?,
+    interpolation: r
+      .try_get::<String, _>("interpolation")?
+      .parse()
+      .context(
+      "Invalid InterpolationMode in database",
+    )?,
+    encryption_key: r
+      .try_get::<Option<String>, _>("encryption_key")?
+      .map(EncryptionKeyId),
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
+  let item = node_list_item(r)?;
+  Ok(NodeRecord {
+    id: item.id,
+    filesystem: item.filesystem,
+    inode: item.inode,
+    parent: item.parent,
+    name: item.name,
+    perm: item.perm,
+    kind: item.kind,
+    checkpointing: item.checkpointing,
+    interpolation: item.interpolation,
+    encryption_key: item.encryption_key,
+    data: opt_encrypted_data(r)?,
+    created_at: item.created_at,
+    updated_at: item.updated_at,
+  })
+}
+
+pub fn secret_list_item(
+  r: &PgRow,
+) -> mogh_error::Result<SecretListItem> {
+  Ok(SecretListItem {
+    id: SecretId(r.try_get("id")?),
+    name: r.try_get("name")?,
+    description: r.try_get("description")?,
+    encryption_key: r
+      .try_get::<Option<String>, _>("encryption_key")?
+      .map(EncryptionKeyId),
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
+  let item = secret_list_item(r)?;
+  Ok(SecretRecord {
+    id: item.id,
+    name: item.name,
+    description: item.description,
+    encryption_key: item.encryption_key,
+    data: opt_encrypted_data(r)?,
+    created_at: item.created_at,
+    updated_at: item.updated_at,
+  })
+}
+
+fn checkpoint_target(
+  r: &PgRow,
+) -> mogh_error::Result<CheckpointTarget> {
+  if let Some(node_id) = r.try_get::<Option<String>, _>("node_id")? {
+    return Ok(CheckpointTarget::Node(NodeId(node_id)));
+  }
+  if let Some(secret_id) =
+    r.try_get::<Option<String>, _>("secret_id")?
+  {
+    return Ok(CheckpointTarget::Secret(SecretId(secret_id)));
+  }
+  Err(anyhow!("Checkpoint row has no target set").into())
+}
+
+pub fn checkpoint_list_item(
+  r: &PgRow,
+) -> mogh_error::Result<CheckpointListItem> {
+  Ok(CheckpointListItem {
+    id: CheckpointId(r.try_get("id")?),
+    target: checkpoint_target(r)?,
+    name: r.try_get("name")?,
+    description: r.try_get("description")?,
+    encryption_key: EncryptionKeyId(r.try_get("encryption_key")?),
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn checkpoint_record(
+  r: &PgRow,
+) -> mogh_error::Result<CheckpointRecord> {
+  let item = checkpoint_list_item(r)?;
+  Ok(CheckpointRecord {
+    id: item.id,
+    target: item.target,
+    name: item.name,
+    description: item.description,
+    encryption_key: item.encryption_key,
+    data: opt_encrypted_data(r)?
+      .context("Checkpoint row missing encrypted data")?,
+    created_at: item.created_at,
+    updated_at: item.updated_at,
+  })
+}
+
+/// Policy member id vecs live in join tables and are hydrated
+/// separately by the policy query module.
+pub fn policy_record(
+  r: &PgRow,
+  users: Vec<UserId>,
+  devices: Vec<DeviceId>,
+  filesystems: Vec<FilesystemId>,
+) -> mogh_error::Result<PolicyRecord> {
+  Ok(PolicyRecord {
+    id: PolicyId(r.try_get("id")?),
+    name: r.try_get("name")?,
+    enabled: r.try_get("enabled")?,
+    users,
+    devices,
+    groups: r.try_get("groups")?,
+    filesystems,
+    filesystem_write: r.try_get("filesystem_write")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}

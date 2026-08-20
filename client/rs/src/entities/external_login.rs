@@ -1,14 +1,12 @@
 use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumString};
-use surrealdb_types::{SerializationError, SurrealValue};
 use typeshare::typeshare;
 
 use crate::entities::{Iso8601Timestamp, user::UserId};
 
 /// Stores external user logins
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExternalLoginRecord {
   /// The unique user login id
@@ -41,7 +39,7 @@ pub struct ExternalLoginRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExternalLoginId(pub String);
 
-crate::surreal_id!(ExternalLoginId, "ExternalLogin");
+crate::resource_id!(ExternalLoginId);
 
 /// The available kinds external of user logins.
 #[typeshare]
@@ -63,34 +61,4 @@ pub enum ExternalLoginKind {
   Oidc,
   Github,
   Google,
-}
-
-impl SurrealValue for ExternalLoginKind {
-  fn kind_of() -> surrealdb_types::Kind {
-    surrealdb_types::Kind::String
-  }
-
-  fn into_value(self) -> surrealdb_types::Value {
-    surrealdb_types::Value::String(self.to_string())
-  }
-
-  fn from_value(
-    value: surrealdb_types::Value,
-  ) -> Result<Self, surrealdb_types::Error>
-  where
-    Self: Sized,
-  {
-    let surrealdb_types::Value::String(kind) = value else {
-      return Err(surrealdb_types::Error::serialization(
-        String::from("Value is not String"),
-        SerializationError::Deserialization,
-      ));
-    };
-    kind.parse().map_err(|e| {
-      surrealdb_types::Error::serialization(
-        format!("Invalid ExternalLoginKind: {e:?}"),
-        SerializationError::Deserialization,
-      )
-    })
-  }
 }

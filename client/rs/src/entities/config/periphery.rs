@@ -196,7 +196,7 @@ pub struct PeripheryConfig {
   /// ```
   #[serde(default)]
   pub filesystems: Vec<String>,
-  
+
   /// Specify the default filesystem mount root when
   /// mount points are ommitted or relative.
   ///

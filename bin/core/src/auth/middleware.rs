@@ -1,6 +1,6 @@
 use axum::http::{HeaderMap, StatusCode};
 use cicada_client::entities::{
-  ClientType, Iso8601Timestamp, device::DeviceRecord,
+  ClientType, device::DeviceRecord,
   onboarding_key::OnboardingKeyRecord, user::UserEntity,
 };
 use mogh_auth_server::RequestAuthentication;
@@ -163,7 +163,7 @@ pub async fn get_client_from_auth(
       }
 
       if let Some(expires) = key.expires
-        && expires < Iso8601Timestamp::now()
+        && expires < chrono::Utc::now()
       {
         return Err(
           anyhow!("Invalid client credentials")
@@ -210,9 +210,7 @@ pub async fn get_client_from_auth(
         .parse::<ClientType>()
         .context("X-API-TYPE is invalid")?;
       match client_type {
-        ClientType::User => {
-          Err(anyhow!("Not implemented").into())
-        }
+        ClientType::User => Err(anyhow!("Not implemented").into()),
         ClientType::Device => {
           let device =
             query::device::find_device_with_public_key(public_key)
@@ -241,7 +239,7 @@ pub async fn get_client_from_auth(
           }
 
           if let Some(expires) = onboarding_key.expires
-            && expires < Iso8601Timestamp::now()
+            && expires < chrono::Utc::now()
           {
             return Err(
               anyhow!("Invalid client credentials")

@@ -1,13 +1,11 @@
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::entities::{Iso8601Timestamp, user::UserId};
 
 /// Call the Cicada API using API keys.
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ApiKeyRecord {
   /// The unique user login id
@@ -42,4 +40,4 @@ pub struct ApiKeyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ApiKeyId(pub String);
 
-crate::surreal_id!(ApiKeyId, "ApiKey");
+crate::resource_id!(ApiKeyId);
