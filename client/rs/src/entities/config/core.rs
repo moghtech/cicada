@@ -75,6 +75,8 @@ pub struct Env {
 
   /// Override `database.uri`
   pub cicada_database_uri: Option<String>,
+  /// Override `database.uri` with file
+  pub cicada_database_uri_file: Option<PathBuf>,
   /// Override `database.username`
   pub cicada_database_username: Option<String>,
   /// Override `database.username` with file
@@ -83,8 +85,6 @@ pub struct Env {
   pub cicada_database_password: Option<String>,
   /// Override `database.password` with file
   pub cicada_database_password_file: Option<PathBuf>,
-  /// Override `database.namespace`
-  pub cicada_database_namespace: Option<String>,
   /// Override `database.db_name`
   pub cicada_database_db_name: Option<String>,
 
@@ -545,10 +545,6 @@ pub struct DatabaseConfig {
   /// Overrides any password given in the uri.
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub password: String,
-  /// DEPRECATED: Namespaces were a SurrealDB concept,
-  /// this field is no longer used.
-  #[serde(default = "default_database_namespace")]
-  pub namespace: String,
   /// Database name. Which database to create the tables in.
   /// Only used when the uri does not already specify a database.
   /// Default: `cicada`.
@@ -558,10 +554,6 @@ pub struct DatabaseConfig {
 
 fn default_database_uri() -> String {
   String::from("postgres://localhost:5432/cicada")
-}
-
-fn default_database_namespace() -> String {
-  "cicada".to_string()
 }
 
 fn default_database_db_name() -> String {
@@ -574,7 +566,6 @@ impl Default for DatabaseConfig {
       uri: default_database_uri(),
       username: Default::default(),
       password: Default::default(),
-      namespace: default_database_namespace(),
       db_name: default_database_db_name(),
     }
   }
@@ -592,7 +583,6 @@ impl DatabaseConfig {
       uri: sanitize_uri(&self.uri),
       username: empty_or_redacted(&self.username),
       password: empty_or_redacted(&self.password),
-      namespace: self.namespace.clone(),
       db_name: self.db_name.clone(),
     }
   }

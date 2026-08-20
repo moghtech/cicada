@@ -88,7 +88,11 @@ pub fn core_config() -> &'static CoreConfig {
       )
       .unwrap_or(config.private_key),
       database: DatabaseConfig {
-        uri: env.cicada_database_uri.unwrap_or(config.database.uri),
+        uri: maybe_read_item_from_file(
+          env.cicada_database_uri_file,
+          env.cicada_database_uri,
+        )
+        .unwrap_or(config.database.uri),
         username: maybe_read_item_from_file(
           env.cicada_database_username_file,
           env.cicada_database_username,
@@ -99,9 +103,6 @@ pub fn core_config() -> &'static CoreConfig {
           env.cicada_database_password,
         )
         .unwrap_or(config.database.password),
-        namespace: env
-          .cicada_database_namespace
-          .unwrap_or(config.database.namespace),
         db_name: env
           .cicada_database_db_name
           .unwrap_or(config.database.db_name),
