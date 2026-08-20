@@ -1,5 +1,5 @@
 use std::{
-  collections::HashSet,
+  collections::HashMap,
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -70,7 +70,8 @@ pub struct CicadaFs {
   /// Whether working with filesystem pre or post secret interpolation.
   interpolated: bool,
   /// When non-empty, only these UIDs (plus the mounting user) may access files.
-  allowed_uids: HashSet<u32>,
+  /// The associated bool for each uid indicates whether user has write access.
+  allowed_uids: HashMap<u32, bool>,
   /// Unique per mount. If the backend ever reuses an inode number,
   /// a distinct generation keeps stale kernel handles from
   /// resolving to the new node.
@@ -91,8 +92,8 @@ impl CicadaFs {
       interpolated,
       uid,
       gid,
+      allow,
     }: FilesystemMountOptions,
-    allow_uids: &[u32],
   ) -> anyhow::Result<()> {
     let uid = uid.unwrap_or_else(|| unsafe { libc::getuid() });
     let gid = gid.unwrap_or_else(|| unsafe { libc::getgid() });
@@ -144,7 +145,11 @@ impl CicadaFs {
       filesystem: id,
       root,
       interpolated,
-      allowed_uids: allow_uids.iter().cloned().chain([uid]).collect(),
+      allowed_uids: allow
+        .iter()
+        .cloned()
+        .chain([(uid, rw)])
+        .collect(),
       generation: Generation(
         SystemTime::now()
           .duration_since(UNIX_EPOCH)
@@ -173,10 +178,17 @@ impl CicadaFs {
       .context("Failed to mount CicadaFs")
   }
 
-  fn check_access(&self, req: &fuser::Request) -> bool {
+  fn check_access(
+    &self,
+    req: &fuser::Request,
+    write_required: bool,
+  ) -> bool {
     trace!("GOT CHECK ACCESS FROM UID: {}", req.uid());
-    self.allowed_uids.is_empty()
-      || self.allowed_uids.contains(&req.uid())
+    match (self.allowed_uids.get(&req.uid()), write_required) {
+      (None, _) => false,
+      (Some(_), false) => true,
+      (Some(rw), true) => *rw,
+    }
   }
 
   fn node_to_file_attr(&self, node: NodeEntity) -> FileAttr {
@@ -193,7 +205,7 @@ impl fuser::Filesystem for CicadaFs {
     reply: fuser::ReplyEmpty,
   ) {
     trace!("GOT ACCESS FROM UID: {}", req.uid());
-    if self.check_access(req) {
+    if self.check_access(req, false) {
       reply.ok();
     } else {
       debug!("DENY ACCESS to {}", req.uid());
@@ -213,7 +225,7 @@ impl fuser::Filesystem for CicadaFs {
     offset: u64,
     mut reply: fuser::ReplyDirectory,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, false) {
       debug!("DENY READDIR to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -265,7 +277,7 @@ impl fuser::Filesystem for CicadaFs {
     name: &std::ffi::OsStr,
     reply: fuser::ReplyEntry,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, false) {
       debug!("DENY LOOKUP to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -301,7 +313,7 @@ impl fuser::Filesystem for CicadaFs {
     _fh: Option<FileHandle>,
     reply: fuser::ReplyAttr,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, false) {
       debug!("DENY GETATTR to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -340,7 +352,7 @@ impl fuser::Filesystem for CicadaFs {
     _lock_owner: Option<LockOwner>,
     reply: fuser::ReplyData,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, false) {
       debug!("DENY READ to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -391,7 +403,7 @@ impl fuser::Filesystem for CicadaFs {
     _flags: OpenFlags,
     reply: ReplyOpen,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, false) {
       debug!("DENY OPEN to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -432,7 +444,7 @@ impl fuser::Filesystem for CicadaFs {
     _flags: i32,
     reply: ReplyCreate,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, true) {
       debug!("DENY CREATE to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -482,7 +494,7 @@ impl fuser::Filesystem for CicadaFs {
     _umask: u32,
     reply: fuser::ReplyEntry,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, true) {
       debug!("DENY MKDIR to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -528,7 +540,7 @@ impl fuser::Filesystem for CicadaFs {
     _lock_owner: Option<LockOwner>,
     reply: ReplyWrite,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, true) {
       debug!("DENY WRITE to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -571,7 +583,7 @@ impl fuser::Filesystem for CicadaFs {
     _flags: Option<fuser::BsdFileFlags>,
     reply: fuser::ReplyAttr,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, true) {
       debug!("DENY SETATTR to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -678,7 +690,7 @@ impl fuser::Filesystem for CicadaFs {
     name: &std::ffi::OsStr,
     reply: fuser::ReplyEmpty,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, true) {
       debug!("DENY UNLINK to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -726,7 +738,7 @@ impl fuser::Filesystem for CicadaFs {
     name: &std::ffi::OsStr,
     reply: fuser::ReplyEmpty,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, true) {
       debug!("DENY RMDIR to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -777,7 +789,7 @@ impl fuser::Filesystem for CicadaFs {
     _flags: RenameFlags,
     reply: fuser::ReplyEmpty,
   ) {
-    if !self.check_access(req) {
+    if !self.check_access(req, true) {
       debug!("DENY RENAME to {}", req.uid());
       reply.error(Errno::EACCES);
       return;

@@ -21,8 +21,7 @@ services:
       # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
     environment:
       CICADA_CORE_ADDRESS: https://cicada.example.com
-      CICADA_FILESYSTEMS: "my-filesystem|rw=true"
-      CICADA_ALLOW_UIDS: 1000
+      CICADA_FILESYSTEMS: "my-filesystem|rw=true|allow=1000"
       CICADA_ONBOARDING_KEY: my-onboarding-key
       CICADA_DEVICE_NAME: my-device-name
     # Let containers know when filesystem is ready through health check

@@ -144,7 +144,6 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       filesystems: env
         .cicada_filesystems
         .unwrap_or(config.filesystems),
-      allow_uids: env.cicada_allow_uids.unwrap_or(config.allow_uids),
       logging: LogConfig {
         level: env
           .cicada_logging_level

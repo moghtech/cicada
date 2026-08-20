@@ -85,9 +85,6 @@ pub struct Env {
   /// Override `filesystems`
   #[serde(alias = "cicada_filesystem")]
   pub cicada_filesystems: Option<Vec<String>>,
-  /// Override `allow_uids`
-  #[serde(alias = "cicada_allow_uid")]
-  pub cicada_allow_uids: Option<Vec<u32>>,
   /// Override `default_mount_root`
   pub cicada_default_mount_root: Option<PathBuf>,
 
@@ -199,22 +196,7 @@ pub struct PeripheryConfig {
   /// ```
   #[serde(default)]
   pub filesystems: Vec<String>,
-
-  /// Allow specific UIDs to access the mounted filesystems.
-  ///
-  /// To allow user other than mount owner rw, must also specify rw=true.
-  ///
-  /// Example:
-  ///
-  /// ```toml
-  /// allow_uids = [
-  ///   "1001",
-  ///   "1002|rw=true"
-  /// ]
-  /// ```
-  #[serde(default)]
-  pub allow_uids: Vec<u32>,
-
+  
   /// Specify the default filesystem mount root when
   /// mount points are ommitted or relative.
   ///
@@ -267,7 +249,6 @@ impl Default for PeripheryConfig {
       core_public_key: Default::default(),
       default_mount_root: default_mount_root(),
       filesystems: Default::default(),
-      allow_uids: Default::default(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       unsafe_unsanitized_startup_config: Default::default(),
@@ -296,7 +277,6 @@ impl PeripheryConfig {
       core_public_key: self.core_public_key.clone(),
       default_mount_root: self.default_mount_root.clone(),
       filesystems: self.filesystems.clone(),
-      allow_uids: self.allow_uids.clone(),
       logging: self.logging.clone(),
       pretty_startup_config: self.pretty_startup_config,
       unsafe_unsanitized_startup_config: self

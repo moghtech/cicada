@@ -17,6 +17,12 @@ pub struct FilesystemMountOptions {
   pub interpolated: bool,
   pub uid: Option<u32>,
   pub gid: Option<u32>,
+  /// Additional allowed uids,
+  /// in comma seperated list.
+  ///
+  /// By default these users are read only.
+  /// To give user rw, add ':rw' to a uid entry.
+  pub allow: Vec<(u32, bool)>,
 }
 
 impl FilesystemMountOptions {
@@ -50,6 +56,7 @@ impl FilesystemMountOptions {
         interpolated: true,
         uid: None,
         gid: None,
+        allow: Vec::new(),
       });
     };
 
@@ -97,6 +104,32 @@ impl FilesystemMountOptions {
 
     let rw = *kv_map.get("rw").unwrap_or(&"false") == "true";
 
+    let allow = kv_map
+      .get("allow")
+      .map(|allow| {
+        allow
+          .split(',')
+          .filter_map(|uid| {
+            let (uid, rw) = uid
+              .split_once(':')
+              .map(|(uid, rw)| (uid, rw == "rw"))
+              .unwrap_or((uid, false));
+            Some((
+              uid
+                .parse()
+                .inspect_err(|_| {
+                  warn!(
+                    "Invalid filesystem config allow list uid: {uid}"
+                  )
+                })
+                .ok()?,
+              rw,
+            ))
+          })
+          .collect()
+      })
+      .unwrap_or_default();
+
     Ok(FilesystemMountOptions {
       name: filesystem.name.clone(),
       id: filesystem.id.clone(),
@@ -115,6 +148,7 @@ impl FilesystemMountOptions {
       rw,
       uid,
       gid,
+      allow,
     })
   }
 }

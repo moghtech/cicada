@@ -7,10 +7,7 @@ use std::{
 use anyhow::Context as _;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 
-use crate::{
-  config::{filesystem_mount_options, periphery_config},
-  filesystem::CicadaFs,
-};
+use crate::{config::filesystem_mount_options, filesystem::CicadaFs};
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -21,8 +18,6 @@ const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(15);
 pub async fn filesystems() -> anyhow::Result<()> {
   let mut handles =
     FuturesUnordered::<tokio::task::JoinHandle<()>>::new();
-
-  let config = periphery_config();
 
   let all_options =
     tokio::task::spawn_blocking(filesystem_mount_options).await?;
@@ -51,9 +46,7 @@ pub async fn filesystems() -> anyhow::Result<()> {
         let mounted_at = Instant::now();
 
         if let Err(e) = ensure_mountpoint_dir(&options.mountpoint)
-          .and_then(|()| {
-            CicadaFs::mount(options.clone(), &config.allow_uids)
-          })
+          .and_then(|()| CicadaFs::mount(options.clone()))
         {
           error!(
             "Failed to mount filesystem {} | {e:#}",
