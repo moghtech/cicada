@@ -8,7 +8,9 @@ use cicada_client::{
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
 use crate::db::{
-  pool, row::onboarding_key_record, sql::UpdateBuilder,
+  pool,
+  row::onboarding_key_record,
+  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
 
 pub async fn list_all_onboarding_keys()
@@ -62,34 +64,26 @@ pub struct CreateOnboardingKeyQuery {
 pub async fn create_onboarding_key(
   query: CreateOnboardingKeyQuery,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
-  sqlx::query(
-    "INSERT INTO onboarding_keys
-      (id, name, public_key, enabled, expires, groups, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
-     RETURNING *",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(query.name)
-  .bind(query.public_key)
-  .bind(query.enabled)
-  .bind(query.expires.map(chrono::DateTime::<chrono::Utc>::from))
-  .bind(query.groups.unwrap_or_default())
-  .bind(chrono::Utc::now())
-  .fetch_one(pool())
-  .await
-  .context("Failed to create OnboardingKey on database")
-  .map(|row| onboarding_key_record(&row))?
+  let mut insert = InsertBuilder::new("onboarding_keys");
+  set_fields!(insert, query: {
+    name,
+    public_key,
+    enabled,
+    expires => query.expires.map(chrono::DateTime::<chrono::Utc>::from),
+    groups => query.groups.unwrap_or_default(),
+  });
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create OnboardingKey on database")
+    .map(|row| onboarding_key_record(&row))?
 }
 
 pub async fn update_onboarding_key(
   body: UpdateOnboardingKey,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
   let mut update = UpdateBuilder::new("onboarding_keys");
-  update
-    .set_opt("name", body.name)
-    .set_opt("public_key", body.public_key)
-    .set_opt("enabled", body.enabled)
-    .set_opt("groups", body.groups);
+  set_opt_fields!(update, body: { name, public_key, enabled, groups });
   update
     .fetch_updated(body.id.0, pool())
     .await

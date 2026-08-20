@@ -333,6 +333,23 @@ async fn checkpoints_suite(
     .await
     .unwrap();
 
+  // Data updates go through the shared encrypted_data_update helper
+  let with_data = query::secret::update_secret_data(
+    secret.id.clone(),
+    encryption_key.id.clone(),
+    encrypted_data("secret"),
+  )
+  .await
+  .unwrap();
+  let envelope = with_data.data.expect("secret data should be set");
+  assert_eq!(envelope.key, "secret-key");
+  assert_eq!(envelope.data_nonce, "secret-data-nonce");
+  assert_eq!(
+    with_data.encryption_key.as_ref().map(|k| k.0.as_str()),
+    Some(encryption_key.id.0.as_str()),
+  );
+  assert!(with_data.updated_at > secret.updated_at);
+
   let checkpoint = query::checkpoint::create_checkpoint(
     query::checkpoint::CreateCheckpointQuery {
       target: CheckpointTarget::Secret(secret.id.clone()),

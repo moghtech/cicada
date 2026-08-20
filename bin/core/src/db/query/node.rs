@@ -19,7 +19,10 @@ use sqlx::{Postgres, QueryBuilder, Transaction};
 use crate::db::{
   pool,
   row::{node_list_item, node_record},
-  sql::{UpdateBuilder, unique_violation},
+  sql::{
+    UpdateBuilder, encrypted_data_update, set_opt_fields,
+    unique_violation,
+  },
 };
 
 pub async fn list_child_nodes(
@@ -159,7 +162,8 @@ pub async fn create_node(
   body: CreateNodeQuery,
 ) -> mogh_error::Result<NodeRecord> {
   let now = chrono::Utc::now();
-  // The inode is allocated atomically in the insert statement
+  // Handwritten instead of InsertBuilder: the inode value is a
+  // subquery, allocated atomically in the insert statement
   // (per-filesystem max + 1, starting at 2 — the root inode 1 has
   // no row). Retry a few times in case a concurrent create for the
   // same filesystem wins the (filesystem, inode) unique race.
@@ -210,18 +214,13 @@ pub async fn update_node(
   body: UpdateNode,
 ) -> mogh_error::Result<NodeRecord> {
   let mut update = UpdateBuilder::new("nodes");
-  update
-    .set_opt("parent", body.parent.map(|p| p as i64))
-    .set_opt("name", body.name)
-    .set_opt("perm", body.perm.map(|p| p as i32))
-    .set_opt(
-      "checkpointing",
-      body.checkpointing.map(|c| c.as_ref().to_string()),
-    )
-    .set_opt(
-      "interpolation",
-      body.interpolation.map(|i| i.as_ref().to_string()),
-    );
+  set_opt_fields!(update, body: {
+    parent => body.parent.map(|p| p as i64),
+    name,
+    perm => body.perm.map(|p| p as i32),
+    checkpointing => body.checkpointing.map(|c| c.as_ref().to_string()),
+    interpolation => body.interpolation.map(|i| i.as_ref().to_string()),
+  });
   update
     .fetch_updated(body.id.0, pool())
     .await
@@ -237,31 +236,14 @@ pub async fn update_node_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<NodeRecord> {
-  sqlx::query(
-    "UPDATE nodes SET
-      encryption_key = $1,
-      data_key = $2,
-      data_key_nonce = $3,
-      data_data = $4,
-      data_data_nonce = $5,
-      updated_at = $6
-     WHERE id = $7
-     RETURNING *",
-  )
-  .bind(encryption_key.0)
-  .bind(data.key)
-  .bind(data.key_nonce)
-  .bind(data.data)
-  .bind(data.data_nonce)
-  .bind(chrono::Utc::now())
-  .bind(id.0)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to update Node on database")?
-  .as_ref()
-  .map(node_record)
-  .context("Failed to update Node on database: No update result")
-  .status_code(StatusCode::NOT_FOUND)?
+  encrypted_data_update("nodes", encryption_key.0, data)
+    .fetch_updated(id.0, pool())
+    .await
+    .context("Failed to update Node on database")?
+    .as_ref()
+    .map(node_record)
+    .context("Failed to update Node on database: No update result")
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn move_node(

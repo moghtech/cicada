@@ -14,7 +14,10 @@ use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 use crate::db::{
   pool,
   row::{checkpoint_list_item, checkpoint_record},
-  sql::UpdateBuilder,
+  sql::{
+    InsertBuilder, UpdateBuilder, encrypted_data_update, set_fields,
+    set_opt_fields,
+  },
 };
 
 pub async fn list_checkpoints(
@@ -71,38 +74,30 @@ pub async fn create_checkpoint(
     CheckpointTarget::Node(id) => (Some(id.0), None),
     CheckpointTarget::Secret(id) => (None, Some(id.0)),
   };
-  sqlx::query(
-    "INSERT INTO checkpoints
-      (id, node_id, secret_id, name, description, encryption_key,
-       data_key, data_key_nonce, data_data, data_data_nonce,
-       created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
-     RETURNING *",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(node_id)
-  .bind(secret_id)
-  .bind(body.name.unwrap_or_default())
-  .bind(body.description.unwrap_or_default())
-  .bind(body.encryption_key.0)
-  .bind(body.data.key)
-  .bind(body.data.key_nonce)
-  .bind(body.data.data)
-  .bind(body.data.data_nonce)
-  .bind(chrono::Utc::now())
-  .fetch_one(pool())
-  .await
-  .context("Failed to create Checkpoint on database")
-  .map(|row| checkpoint_record(&row))?
+  let mut insert = InsertBuilder::new("checkpoints");
+  set_fields!(insert, body: {
+    node_id => node_id,
+    secret_id => secret_id,
+    name => body.name.unwrap_or_default(),
+    description => body.description.unwrap_or_default(),
+    encryption_key => body.encryption_key.0,
+    data_key => body.data.key,
+    data_key_nonce => body.data.key_nonce,
+    data_data => body.data.data,
+    data_data_nonce => body.data.data_nonce,
+  });
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create Checkpoint on database")
+    .map(|row| checkpoint_record(&row))?
 }
 
 pub async fn update_checkpoint(
   body: UpdateCheckpoint,
 ) -> mogh_error::Result<CheckpointRecord> {
   let mut update = UpdateBuilder::new("checkpoints");
-  update
-    .set_opt("name", body.name)
-    .set_opt("description", body.description);
+  set_opt_fields!(update, body: { name, description });
   update
     .fetch_updated(body.id.0, pool())
     .await
@@ -118,31 +113,15 @@ pub async fn update_checkpoint_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<CheckpointRecord> {
-  sqlx::query(
-    "UPDATE checkpoints SET
-      encryption_key = $1,
-      data_key = $2,
-      data_key_nonce = $3,
-      data_data = $4,
-      data_data_nonce = $5,
-      updated_at = $6
-     WHERE id = $7 RETURNING *",
-  )
-  .bind(encryption_key.0)
-  .bind(data.key)
-  .bind(data.key_nonce)
-  .bind(data.data)
-  .bind(data.data_nonce)
-  .bind(chrono::Utc::now())
-  .bind(id.0)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to update Checkpoint on database")?
-  .as_ref()
-  .map(checkpoint_record)
-  .context(
-    "Failed to update Checkpoint on database: No update result",
-  )?
+  encrypted_data_update("checkpoints", encryption_key.0, data)
+    .fetch_updated(id.0, pool())
+    .await
+    .context("Failed to update Checkpoint on database")?
+    .as_ref()
+    .map(checkpoint_record)
+    .context(
+      "Failed to update Checkpoint on database: No update result",
+    )?
 }
 
 pub async fn delete_checkpoint(

@@ -7,7 +7,9 @@ use cicada_client::{
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
 use crate::db::{
-  pool, row::encryption_key_record, sql::UpdateBuilder,
+  pool,
+  row::encryption_key_record,
+  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
 
 pub async fn list_all_encryption_keys()
@@ -47,31 +49,27 @@ pub struct CreateEncryptionKeyQuery {
 pub async fn create_encryption_key(
   body: CreateEncryptionKeyQuery,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  sqlx::query(
-    "INSERT INTO encryption_keys
-      (id, name, kind, key, verification, verification_encrypted, verification_nonce, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
-     RETURNING *",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(body.name)
-  .bind(body.kind.as_ref())
-  .bind(body.key)
-  .bind(body.verification)
-  .bind(body.verification_encrypted)
-  .bind(body.verification_nonce)
-  .bind(chrono::Utc::now())
-  .fetch_one(pool())
-  .await
-  .context("Failed to create EncryptionKey on database")
-  .map(|row| encryption_key_record(&row))?
+  let mut insert = InsertBuilder::new("encryption_keys");
+  set_fields!(insert, body: {
+    name,
+    kind => body.kind.as_ref().to_string(),
+    key,
+    verification,
+    verification_encrypted,
+    verification_nonce,
+  });
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create EncryptionKey on database")
+    .map(|row| encryption_key_record(&row))?
 }
 
 pub async fn update_encryption_key(
   body: UpdateEncryptionKey,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
   let mut update = UpdateBuilder::new("encryption_keys");
-  update.set_opt("name", body.name);
+  set_opt_fields!(update, body: { name });
   update
     .fetch_updated(body.id.0, pool())
     .await

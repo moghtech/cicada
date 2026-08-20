@@ -19,11 +19,13 @@ services:
       CICADA_DISABLE_USER_REGISTRATION: false
 
   cicada-database:
-    image: postgres:17
+    image: postgres:18
     restart: unless-stopped
     volumes:
-      # Store database files
-      - database:/var/lib/postgresql/data
+      # Store database files.
+      # Note: postgres 18+ images keep data under /var/lib/postgresql
+      # (not /var/lib/postgresql/data like 17 and older).
+      - database:/var/lib/postgresql
     environment:
       POSTGRES_USER: cicada
       POSTGRES_PASSWORD: cicada-db-password

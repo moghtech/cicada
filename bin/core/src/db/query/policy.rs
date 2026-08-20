@@ -17,7 +17,11 @@ use sqlx::{PgConnection, Postgres, Transaction, postgres::PgRow};
 
 use crate::{
   auth::middleware::Client,
-  db::{pool, row::policy_record, sql::UpdateBuilder},
+  db::{
+    pool,
+    row::policy_record,
+    sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+  },
 };
 
 /// The member id vecs on [PolicyRecord] live in join tables.
@@ -212,22 +216,19 @@ pub async fn create_policy(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
-  let id = ulid::Ulid::new().to_string();
-  let row = sqlx::query(
-    "INSERT INTO policies
-      (id, name, enabled, groups, filesystem_write, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $6)
-     RETURNING *",
-  )
-  .bind(&id)
-  .bind(body.name)
-  .bind(body.enabled)
-  .bind(body.groups.unwrap_or_default())
-  .bind(body.filesystem_write)
-  .bind(chrono::Utc::now())
-  .fetch_one(&mut *tx)
-  .await
-  .context("Failed to create Policy on database")?;
+  let mut insert = InsertBuilder::new("policies");
+  set_fields!(insert, body: {
+    name,
+    enabled,
+    groups => body.groups.unwrap_or_default(),
+    filesystem_write,
+  });
+  let row = insert
+    .fetch_created(&mut *tx)
+    .await
+    .context("Failed to create Policy on database")?;
+  let id: String = sqlx::Row::try_get(&row, "id")
+    .context("Failed to read created policy id")?;
 
   let users = body.users.unwrap_or_default();
   let devices = body.devices.unwrap_or_default();
@@ -273,11 +274,12 @@ pub async fn update_policy(
     .context("Failed to begin database transaction")?;
 
   let mut update = UpdateBuilder::new("policies");
-  update
-    .set_opt("name", body.name)
-    .set_opt("enabled", body.enabled)
-    .set_opt("groups", body.groups)
-    .set_opt("filesystem_write", body.filesystem_write);
+  set_opt_fields!(update, body: {
+    name,
+    enabled,
+    groups,
+    filesystem_write,
+  });
   let row = update
     .fetch_updated(body.id.0.clone(), &mut *tx)
     .await

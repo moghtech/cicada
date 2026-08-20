@@ -11,7 +11,7 @@ use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 use crate::db::{
   pool,
   row::{api_key_record, api_key_record_no_secret},
-  sql::UpdateBuilder,
+  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
 
 pub async fn list_api_keys(
@@ -56,33 +56,27 @@ pub struct CreateApiKeyQuery {
 pub async fn create_api_key(
   query: CreateApiKeyQuery,
 ) -> mogh_error::Result<ApiKeyRecord> {
-  sqlx::query(
-    "INSERT INTO api_keys
-      (id, user_id, name, key, secret, enabled, expires, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
-     RETURNING *",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(query.user.0)
-  .bind(query.name)
-  .bind(query.key)
-  .bind(query.secret)
-  .bind(query.enabled)
-  .bind(query.expires.map(chrono::DateTime::<chrono::Utc>::from))
-  .bind(chrono::Utc::now())
-  .fetch_one(pool())
-  .await
-  .context("Failed to create ApiKey on database")
-  .map(|row| api_key_record(&row))?
+  let mut insert = InsertBuilder::new("api_keys");
+  set_fields!(insert, query: {
+    user_id => query.user.0,
+    name,
+    key,
+    secret,
+    enabled,
+    expires => query.expires.map(chrono::DateTime::<chrono::Utc>::from),
+  });
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create ApiKey on database")
+    .map(|row| api_key_record(&row))?
 }
 
 pub async fn update_api_key(
   body: UpdateApiKey,
 ) -> mogh_error::Result<ApiKeyRecord> {
   let mut update = UpdateBuilder::new("api_keys");
-  update
-    .set_opt("name", body.name)
-    .set_opt("enabled", body.enabled);
+  set_opt_fields!(update, body: { name, enabled });
   update
     .fetch_updated(body.id.0, pool())
     .await

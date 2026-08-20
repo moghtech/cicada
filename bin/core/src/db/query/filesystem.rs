@@ -4,7 +4,11 @@ use cicada_client::{
 };
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
-use crate::db::{pool, row::filesystem_record, sql::UpdateBuilder};
+use crate::db::{
+  pool,
+  row::filesystem_record,
+  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+};
 
 pub async fn list_all_filesystems()
 -> mogh_error::Result<Vec<FilesystemRecord>> {
@@ -34,39 +38,32 @@ pub async fn get_filesystem(
 pub async fn create_filesystem(
   body: CreateFilesystem,
 ) -> mogh_error::Result<FilesystemRecord> {
-  sqlx::query(
-    "INSERT INTO filesystems
-      (id, name, checkpointing, interpolation, encryption_key, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $6)
-     RETURNING *",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(body.name)
-  .bind(body.checkpointing.unwrap_or_default().as_ref())
-  .bind(body.interpolation.unwrap_or_default().as_ref())
-  .bind(body.encryption_key.map(|k| k.0))
-  .bind(chrono::Utc::now())
-  .fetch_one(pool())
-  .await
-  .context("Failed to create Filesystem on database")
-  .map(|row| filesystem_record(&row))?
+  let mut insert = InsertBuilder::new("filesystems");
+  set_fields!(insert, body: {
+    name,
+    checkpointing =>
+      body.checkpointing.unwrap_or_default().as_ref().to_string(),
+    interpolation =>
+      body.interpolation.unwrap_or_default().as_ref().to_string(),
+    encryption_key => body.encryption_key.map(|k| k.0),
+  });
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create Filesystem on database")
+    .map(|row| filesystem_record(&row))?
 }
 
 pub async fn update_filesystem(
   body: UpdateFilesystem,
 ) -> mogh_error::Result<FilesystemRecord> {
   let mut update = UpdateBuilder::new("filesystems");
-  update
-    .set_opt("name", body.name)
-    .set_opt(
-      "checkpointing",
-      body.checkpointing.map(|v| v.as_ref().to_string()),
-    )
-    .set_opt(
-      "interpolation",
-      body.interpolation.map(|v| v.as_ref().to_string()),
-    )
-    .set_opt("encryption_key", body.encryption_key.map(|k| k.0));
+  set_opt_fields!(update, body: {
+    name,
+    checkpointing => body.checkpointing.map(|v| v.as_ref().to_string()),
+    interpolation => body.interpolation.map(|v| v.as_ref().to_string()),
+    encryption_key => body.encryption_key.map(|k| k.0),
+  });
   update
     .fetch_updated(body.id.0, pool())
     .await

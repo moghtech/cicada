@@ -11,7 +11,10 @@ use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 use crate::db::{
   pool,
   row::{secret_list_item, secret_record},
-  sql::UpdateBuilder,
+  sql::{
+    InsertBuilder, UpdateBuilder, encrypted_data_update, set_fields,
+    set_opt_fields,
+  },
 };
 
 pub async fn list_secrets() -> mogh_error::Result<Vec<SecretListItem>>
@@ -80,29 +83,20 @@ pub struct CreateSecretQuery {
 pub async fn create_secret(
   body: CreateSecretQuery,
 ) -> mogh_error::Result<SecretRecord> {
-  sqlx::query(
-    "INSERT INTO secrets
-      (id, name, description, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $4)
-     RETURNING *",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(body.name)
-  .bind(body.description)
-  .bind(chrono::Utc::now())
-  .fetch_one(pool())
-  .await
-  .context("Failed to create Secret on database")
-  .map(|row| secret_record(&row))?
+  let mut insert = InsertBuilder::new("secrets");
+  set_fields!(insert, body: { name, description });
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create Secret on database")
+    .map(|row| secret_record(&row))?
 }
 
 pub async fn update_secret(
   body: UpdateSecret,
 ) -> mogh_error::Result<SecretRecord> {
   let mut update = UpdateBuilder::new("secrets");
-  update
-    .set_opt("name", body.name)
-    .set_opt("description", body.description);
+  set_opt_fields!(update, body: { name, description });
   update
     .fetch_updated(body.id.0, pool())
     .await
@@ -118,30 +112,14 @@ pub async fn update_secret_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<SecretRecord> {
-  sqlx::query(
-    "UPDATE secrets SET
-      encryption_key = $1,
-      data_key = $2,
-      data_key_nonce = $3,
-      data_data = $4,
-      data_data_nonce = $5,
-      updated_at = $6
-     WHERE id = $7 RETURNING *",
-  )
-  .bind(encryption_key.0)
-  .bind(data.key)
-  .bind(data.key_nonce)
-  .bind(data.data)
-  .bind(data.data_nonce)
-  .bind(chrono::Utc::now())
-  .bind(id.0)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to update Secret on database")?
-  .as_ref()
-  .map(secret_record)
-  .context("Failed to update Secret on database: No update result")
-  .status_code(StatusCode::NOT_FOUND)?
+  encrypted_data_update("secrets", encryption_key.0, data)
+    .fetch_updated(id.0, pool())
+    .await
+    .context("Failed to update Secret on database")?
+    .as_ref()
+    .map(secret_record)
+    .context("Failed to update Secret on database: No update result")
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn delete_secret(

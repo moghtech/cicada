@@ -11,7 +11,7 @@ use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 use crate::db::{
   pool,
   row::{external_login_record, user_list_item, user_record},
-  sql::UpdateBuilder,
+  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
 
 pub async fn list_all_users() -> mogh_error::Result<Vec<UserListItem>>
@@ -121,38 +121,31 @@ pub async fn sign_up_external_user(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
-  let user_id = ulid::Ulid::new().to_string();
-  let now = chrono::Utc::now();
-  sqlx::query(
-    "INSERT INTO users
-      (id, username, avatar, enabled, password, groups, admin, super_admin, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
-  )
-  .bind(&user_id)
-  .bind(&body.username)
-  .bind(body.avatar.as_deref().unwrap_or_default())
-  .bind(body.enabled)
-  .bind(body.password.as_deref().unwrap_or_default())
-  .bind(body.groups.clone().unwrap_or_default())
-  .bind(body.admin.unwrap_or_default())
-  .bind(body.super_admin.unwrap_or_default())
-  .bind(now)
-  .execute(&mut *tx)
-  .await
-  .context("Failed to create User on database")?;
-  sqlx::query(
-    "INSERT INTO external_logins
-      (id, user_id, kind, external_id, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $5)",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(&user_id)
-  .bind(kind.as_ref())
-  .bind(external_id)
-  .bind(now)
-  .execute(&mut *tx)
-  .await
-  .context("Failed to create ExternalLogin on database")?;
+  let mut insert = InsertBuilder::new("users");
+  set_fields!(insert, body: {
+    username,
+    avatar => body.avatar.unwrap_or_default(),
+    enabled,
+    password => body.password.unwrap_or_default(),
+    groups => body.groups.unwrap_or_default(),
+    admin => body.admin.unwrap_or_default(),
+    super_admin => body.super_admin.unwrap_or_default(),
+  });
+  let user_row = insert
+    .fetch_created(&mut *tx)
+    .await
+    .context("Failed to create User on database")?;
+  let user_id: String = sqlx::Row::try_get(&user_row, "id")
+    .context("Failed to read created user id")?;
+  let mut insert = InsertBuilder::new("external_logins");
+  insert
+    .set("user_id", user_id.clone())
+    .set("kind", kind.as_ref().to_string())
+    .set("external_id", external_id);
+  insert
+    .fetch_created(&mut *tx)
+    .await
+    .context("Failed to create ExternalLogin on database")?;
   tx.commit()
     .await
     .context("Failed to commit external user sign up")?;
@@ -164,21 +157,16 @@ pub async fn link_external_login(
   kind: ExternalLoginKind,
   external_id: String,
 ) -> mogh_error::Result<ExternalLoginRecord> {
-  sqlx::query(
-    "INSERT INTO external_logins
-      (id, user_id, kind, external_id, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $5)
-     RETURNING *",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(user.0)
-  .bind(kind.as_ref())
-  .bind(external_id)
-  .bind(chrono::Utc::now())
-  .fetch_one(pool())
-  .await
-  .context("Failed to create external login")
-  .map(|row| external_login_record(&row))?
+  let mut insert = InsertBuilder::new("external_logins");
+  insert
+    .set("user_id", user.0)
+    .set("kind", kind.as_ref().to_string())
+    .set("external_id", external_id);
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create external login")
+    .map(|row| external_login_record(&row))?
 }
 
 pub async fn unlink_external_login(
@@ -215,12 +203,13 @@ pub async fn update_user_fields(
   body: UpdateUserFields,
 ) -> mogh_error::Result<UserRecord> {
   let mut update = UpdateBuilder::new("users");
-  update
-    .set_opt("username", body.name)
-    .set_opt("enabled", body.enabled)
-    .set_opt("password", body.password)
-    .set_opt("totp_secret", body.totp_secret)
-    .set_opt("external_skip_2fa", body.external_skip_2fa);
+  set_opt_fields!(update, body: {
+    username => body.name,
+    enabled,
+    password,
+    totp_secret,
+    external_skip_2fa,
+  });
   update
     .fetch_updated(id, pool())
     .await
@@ -260,37 +249,34 @@ pub async fn update_user_passkey(
 pub async fn create_user(
   body: CreateUser,
 ) -> mogh_error::Result<UserRecord> {
-  sqlx::query(
-    "INSERT INTO users
-      (id, username, avatar, enabled, password, groups, admin, super_admin, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
-     RETURNING *",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(body.username)
-  .bind(body.avatar.unwrap_or_default())
-  .bind(body.enabled)
-  .bind(body.password.unwrap_or_default())
-  .bind(body.groups.unwrap_or_default())
-  .bind(body.admin.unwrap_or_default())
-  .bind(body.super_admin.unwrap_or_default())
-  .bind(chrono::Utc::now())
-  .fetch_one(pool())
-  .await
-  .context("Failed to create User on database")
-  .map(|row| user_record(&row))?
+  let mut insert = InsertBuilder::new("users");
+  set_fields!(insert, body: {
+    username,
+    avatar => body.avatar.unwrap_or_default(),
+    enabled,
+    password => body.password.unwrap_or_default(),
+    groups => body.groups.unwrap_or_default(),
+    admin => body.admin.unwrap_or_default(),
+    super_admin => body.super_admin.unwrap_or_default(),
+  });
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create User on database")
+    .map(|row| user_record(&row))?
 }
 
 pub async fn update_user(
   body: UpdateUser,
 ) -> mogh_error::Result<UserRecord> {
   let mut update = UpdateBuilder::new("users");
-  update
-    .set_opt("username", body.username)
-    .set_opt("enabled", body.enabled)
-    .set_opt("groups", body.groups)
-    .set_opt("admin", body.admin)
-    .set_opt("super_admin", body.super_admin);
+  set_opt_fields!(update, body: {
+    username,
+    enabled,
+    groups,
+    admin,
+    super_admin,
+  });
   update
     .fetch_updated(body.id.0, pool())
     .await

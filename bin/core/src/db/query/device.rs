@@ -4,7 +4,11 @@ use cicada_client::{
 };
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
-use crate::db::{pool, row::device_record, sql::UpdateBuilder};
+use crate::db::{
+  pool,
+  row::device_record,
+  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+};
 
 pub async fn list_all_devices()
 -> mogh_error::Result<Vec<DeviceRecord>> {
@@ -47,33 +51,20 @@ pub async fn find_device_with_public_key(
 pub async fn create_device(
   body: CreateDevice,
 ) -> mogh_error::Result<DeviceRecord> {
-  sqlx::query(
-    "INSERT INTO devices
-      (id, name, public_key, enabled, groups, created_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $6)
-     RETURNING *",
-  )
-  .bind(ulid::Ulid::new().to_string())
-  .bind(body.name)
-  .bind(body.public_key)
-  .bind(body.enabled)
-  .bind(body.groups)
-  .bind(chrono::Utc::now())
-  .fetch_one(pool())
-  .await
-  .context("Failed to create Device on database")
-  .map(|row| device_record(&row))?
+  let mut insert = InsertBuilder::new("devices");
+  set_fields!(insert, body: { name, public_key, enabled, groups });
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create Device on database")
+    .map(|row| device_record(&row))?
 }
 
 pub async fn update_device(
   body: UpdateDevice,
 ) -> mogh_error::Result<DeviceRecord> {
   let mut update = UpdateBuilder::new("devices");
-  update
-    .set_opt("name", body.name)
-    .set_opt("public_key", body.public_key)
-    .set_opt("enabled", body.enabled)
-    .set_opt("groups", body.groups);
+  set_opt_fields!(update, body: { name, public_key, enabled, groups });
   update
     .fetch_updated(body.id.0, pool())
     .await
