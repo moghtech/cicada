@@ -54,9 +54,9 @@ impl UpdateBuilder {
   where
     E: sqlx::Executor<'e, Database = Postgres>,
   {
-    // Always bump updated_at, even for otherwise-empty updates.
-    // This matches the previous `VALUE time::now()` behavior, and
-    // guarantees valid SQL when no other field was set.
+    // updated_at is enforced by a database trigger on every UPDATE;
+    // setting it here just guarantees valid SQL when no other field
+    // was set (the trigger overwrites the value anyway).
     self.set("updated_at", chrono::Utc::now());
     self
       .qb

@@ -524,7 +524,9 @@ impl CoreConfig {
 /// Provide database connection information.
 ///
 /// Cicada uses [PostgreSQL](https://www.postgresql.org/)
-/// for persistance.
+/// for persistance. If the configured database does not exist yet,
+/// Cicada creates it on startup (the configured user needs the
+/// CREATEDB privilege, or create the database manually).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DatabaseConfig {
   /// Postgres connection string, eg.

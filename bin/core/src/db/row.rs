@@ -200,6 +200,13 @@ pub fn filesystem_record(
   })
 }
 
+/// Columns for [node_list_item] selects. Excludes the data envelope,
+/// which can hold large file contents — list queries must not ship
+/// it over the wire just to discard it (the old `OMIT data`).
+pub const NODE_LIST_COLS: &str = "id, filesystem, inode, parent, \
+  name, perm, kind, checkpointing, interpolation, encryption_key, \
+  created_at, updated_at";
+
 pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
   Ok(NodeListItem {
     id: NodeId(r.try_get("id")?),
@@ -251,6 +258,11 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
   })
 }
 
+/// Columns for [secret_list_item] selects, excluding the
+/// data envelope (the old `OMIT data`).
+pub const SECRET_LIST_COLS: &str =
+  "id, name, description, encryption_key, created_at, updated_at";
+
 pub fn secret_list_item(
   r: &PgRow,
 ) -> mogh_error::Result<SecretListItem> {
@@ -292,6 +304,11 @@ fn checkpoint_target(
   }
   Err(anyhow!("Checkpoint row has no target set").into())
 }
+
+/// Columns for [checkpoint_list_item] selects, excluding the
+/// data envelope (the old `OMIT data`).
+pub const CHECKPOINT_LIST_COLS: &str = "id, node_id, secret_id, \
+  name, description, encryption_key, created_at, updated_at";
 
 pub fn checkpoint_list_item(
   r: &PgRow,

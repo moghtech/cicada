@@ -13,7 +13,9 @@ use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
 use crate::db::{
   pool,
-  row::{checkpoint_list_item, checkpoint_record},
+  row::{
+    CHECKPOINT_LIST_COLS, checkpoint_list_item, checkpoint_record,
+  },
   sql::{
     InsertBuilder, UpdateBuilder, encrypted_data_update, set_fields,
     set_opt_fields,
@@ -23,26 +25,22 @@ use crate::db::{
 pub async fn list_checkpoints(
   target: CheckpointTarget,
 ) -> mogh_error::Result<Vec<CheckpointListItem>> {
-  let (sql, id) = match target {
-    CheckpointTarget::Node(id) => (
-      "SELECT * FROM checkpoints WHERE node_id = $1
-       ORDER BY created_at DESC",
-      id.0,
-    ),
-    CheckpointTarget::Secret(id) => (
-      "SELECT * FROM checkpoints WHERE secret_id = $1
-       ORDER BY created_at DESC",
-      id.0,
-    ),
+  let (target_column, id) = match target {
+    CheckpointTarget::Node(id) => ("node_id", id.0),
+    CheckpointTarget::Secret(id) => ("secret_id", id.0),
   };
-  sqlx::query(sql)
-    .bind(id)
-    .fetch_all(pool())
-    .await
-    .context("Failed to query database for checkpoints")?
-    .iter()
-    .map(checkpoint_list_item)
-    .collect()
+  sqlx::query(&format!(
+    "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints
+     WHERE {target_column} = $1
+     ORDER BY created_at DESC"
+  ))
+  .bind(id)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for checkpoints")?
+  .iter()
+  .map(checkpoint_list_item)
+  .collect()
 }
 
 pub async fn get_checkpoint(

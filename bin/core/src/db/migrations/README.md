@@ -31,10 +31,18 @@ table, each file checksummed.
 
 - **ids**: `TEXT PRIMARY KEY`, ULID generated in Rust
   (`ulid::Ulid::new().to_string()`) — never database-generated.
-- **Timestamps**: `TIMESTAMPTZ NOT NULL`, set explicitly in Rust.
-  Every UPDATE must bump `updated_at` (periphery surfaces it as
-  file mtime). The `UpdateBuilder` in `db/sql.rs` does this
-  automatically; hand-written UPDATE statements must remember it.
+- **Timestamps**: `TIMESTAMPTZ NOT NULL`. `created_at`/`updated_at`
+  are set in Rust on INSERT (`InsertBuilder` does it), and
+  `updated_at` is bumped by the `bump_updated_at` trigger on every
+  UPDATE — queries cannot forget it (it is user-visible: periphery
+  surfaces node `updated_at` as file mtime). New tables with
+  timestamps must add the trigger in their migration.
+- **Data envelopes stay out of list queries**: tables with encrypted
+  envelopes (nodes, secrets, checkpoints) have `*_LIST_COLS` column
+  lists in `db/row.rs` — list/search selects must use them instead
+  of `SELECT *`, or Postgres ships (potentially large) file payloads
+  that the mappers discard. Adding a column to one of these tables
+  means updating its `*_LIST_COLS` and mapper together.
 - **Enums**: `TEXT` + `CHECK (col IN (...))`, values matching the
   Rust enum's serde/strum strings. Adding a variant = drop and
   re-add the constraint (auto-named `<table>_<column>_check`) in a
@@ -49,6 +57,19 @@ table, each file checksummed.
   `ON DELETE RESTRICT` for encryption keys.
 - Table and column names are snake_case; avoid reserved words
   (`users` not `user`, `user_id` for FK columns).
+
+## Postgres options deliberately not (yet) taken
+
+- The recursive node delete / cross-filesystem move walk the tree in
+  Rust (transactional, N queries per tree level). Both could become
+  single `WITH RECURSIVE` statements; the same goes for collapsing
+  `list_groups`' four queries and the policy member hydration into
+  one query each. Worth doing if tree depth / round trips ever show
+  up in profiles.
+- Fuzzy search scores names in Rust (`fuzzy-matcher`) over full
+  table scans. The `pg_trgm` extension + a GIN index would push
+  scoring into SQL, at the cost of requiring the extension in every
+  deployment. Revisit if searched tables stop being small.
 
 ## Changing row shapes
 

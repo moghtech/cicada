@@ -18,7 +18,7 @@ use sqlx::{Postgres, QueryBuilder, Transaction};
 
 use crate::db::{
   pool,
-  row::{node_list_item, node_record},
+  row::{NODE_LIST_COLS, node_list_item, node_record},
   sql::{
     UpdateBuilder, encrypted_data_update, set_opt_fields,
     unique_violation,
@@ -29,10 +29,11 @@ pub async fn list_child_nodes(
   filesystem: FilesystemId,
   parent: u64,
 ) -> mogh_error::Result<Vec<NodeListItem>> {
-  sqlx::query(
-    "SELECT * FROM nodes WHERE filesystem = $1 AND parent = $2
-     ORDER BY kind DESC, LOWER(name), name",
-  )
+  sqlx::query(&format!(
+    "SELECT {NODE_LIST_COLS} FROM nodes
+     WHERE filesystem = $1 AND parent = $2
+     ORDER BY kind DESC, LOWER(name), name"
+  ))
   .bind(filesystem.0)
   .bind(parent as i64)
   .fetch_all(pool())
@@ -60,15 +61,17 @@ pub async fn get_node(
 pub async fn get_node_list_item(
   id: NodeId,
 ) -> mogh_error::Result<NodeListItem> {
-  sqlx::query("SELECT * FROM nodes WHERE id = $1")
-    .bind(id.0)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query database for node")?
-    .as_ref()
-    .map(node_list_item)
-    .context("No node found with given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+  sqlx::query(&format!(
+    "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = $1"
+  ))
+  .bind(id.0)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for node")?
+  .as_ref()
+  .map(node_list_item)
+  .context("No node found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn find_node(
@@ -250,16 +253,13 @@ pub async fn move_node(
   body: MoveNode,
 ) -> mogh_error::Result<NodeRecord> {
   let new_parent = body.parent.unwrap_or(1) as i64;
-  let now = chrono::Utc::now();
 
   // Simple reparent within the same filesystem.
   let Some(filesystem) = body.filesystem else {
     return sqlx::query(
-      "UPDATE nodes SET parent = $1, updated_at = $2
-       WHERE id = $3 RETURNING *",
+      "UPDATE nodes SET parent = $1 WHERE id = $2 RETURNING *",
     )
     .bind(new_parent)
-    .bind(now)
     .bind(body.id.0)
     .fetch_optional(pool())
     .await
@@ -300,13 +300,12 @@ pub async fn move_node(
   next_inode += 1;
   let root_row = sqlx::query(
     "UPDATE nodes
-     SET filesystem = $1, parent = $2, inode = $3, updated_at = $4
-     WHERE id = $5 RETURNING *",
+     SET filesystem = $1, parent = $2, inode = $3
+     WHERE id = $4 RETURNING *",
   )
   .bind(&filesystem.0)
   .bind(new_parent)
   .bind(next_inode)
-  .bind(now)
   .bind(&body.id.0)
   .fetch_one(&mut *tx)
   .await
@@ -332,13 +331,12 @@ pub async fn move_node(
       next_inode += 1;
       sqlx::query(
         "UPDATE nodes
-         SET filesystem = $1, parent = $2, inode = $3, updated_at = $4
-         WHERE id = $5",
+         SET filesystem = $1, parent = $2, inode = $3
+         WHERE id = $4",
       )
       .bind(&filesystem.0)
       .bind(new_parent_inode)
       .bind(next_inode)
-      .bind(now)
       .bind(child_id)
       .execute(&mut *tx)
       .await
@@ -369,11 +367,10 @@ pub async fn delete_node(
     if let Some(parent) = move_children {
       // Moves children of this node to the new parent
       sqlx::query(
-        "UPDATE nodes SET parent = $1, updated_at = $2
-         WHERE filesystem = $3 AND parent = $4",
+        "UPDATE nodes SET parent = $1
+         WHERE filesystem = $2 AND parent = $3",
       )
       .bind(parent as i64)
-      .bind(chrono::Utc::now())
       .bind(&node.filesystem.0)
       .bind(node.inode as i64)
       .execute(&mut *tx)
@@ -423,14 +420,16 @@ pub async fn batch_delete_nodes(
     .await
     .context("Failed to begin database transaction")?;
 
-  let nodes = sqlx::query("SELECT * FROM nodes WHERE id = ANY($1)")
-    .bind(ids)
-    .fetch_all(&mut *tx)
-    .await
-    .context("Failed to select nodes")?
-    .iter()
-    .map(node_list_item)
-    .collect::<mogh_error::Result<Vec<_>>>()?;
+  let nodes = sqlx::query(&format!(
+    "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = ANY($1)"
+  ))
+  .bind(ids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to select nodes")?
+  .iter()
+  .map(node_list_item)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
 
   let mut deleted = Vec::new();
   delete_subtrees(&mut tx, nodes, &mut deleted).await?;
@@ -470,9 +469,9 @@ async fn delete_subtrees(
       break;
     }
 
-    let mut query = QueryBuilder::<Postgres>::new(
-      "SELECT * FROM nodes WHERE (filesystem, parent) IN ",
-    );
+    let mut query = QueryBuilder::<Postgres>::new(format!(
+      "SELECT {NODE_LIST_COLS} FROM nodes WHERE (filesystem, parent) IN "
+    ));
     query.push_tuples(folder_inodes, |mut b, (filesystem, inode)| {
       b.push_bind(filesystem).push_bind(inode);
     });

@@ -285,6 +285,9 @@ async fn nodes_suite()
     .unwrap();
   assert_eq!(moved.filesystem.0, fs2.id.0);
   assert_eq!(moved.parent, 1);
+  // The move UPDATE sets no updated_at itself — the database
+  // trigger must bump it (periphery surfaces it as mtime).
+  assert!(moved.updated_at > folder.updated_at);
   let remaining: i64 = sqlx::query_scalar(
     "SELECT COUNT(*) FROM nodes WHERE filesystem = $1",
   )

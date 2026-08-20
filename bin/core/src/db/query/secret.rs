@@ -10,7 +10,7 @@ use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
 use crate::db::{
   pool,
-  row::{secret_list_item, secret_record},
+  row::{SECRET_LIST_COLS, secret_list_item, secret_record},
   sql::{
     InsertBuilder, UpdateBuilder, encrypted_data_update, set_fields,
     set_opt_fields,
@@ -19,13 +19,16 @@ use crate::db::{
 
 pub async fn list_secrets() -> mogh_error::Result<Vec<SecretListItem>>
 {
-  sqlx::query("SELECT * FROM secrets ORDER BY LOWER(name), name")
-    .fetch_all(pool())
-    .await
-    .context("Failed to query database for secrets")?
-    .iter()
-    .map(secret_list_item)
-    .collect()
+  sqlx::query(&format!(
+    "SELECT {SECRET_LIST_COLS} FROM secrets
+       ORDER BY LOWER(name), name"
+  ))
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for secrets")?
+  .iter()
+  .map(secret_list_item)
+  .collect()
 }
 
 pub async fn list_secrets_matching(

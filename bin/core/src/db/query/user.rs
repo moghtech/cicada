@@ -231,11 +231,9 @@ pub async fn update_user_passkey(
       None
     };
   sqlx::query(
-    "UPDATE users SET passkey = $1, updated_at = $2
-     WHERE id = $3 RETURNING *",
+    "UPDATE users SET passkey = $1 WHERE id = $2 RETURNING *",
   )
   .bind(passkey)
-  .bind(chrono::Utc::now())
   .bind(id)
   .fetch_optional(pool())
   .await

@@ -18,8 +18,9 @@ use sqlx::{Row as _, postgres::PgRow};
 use crate::db::{
   pool,
   row::{
-    encryption_key_record, filesystem_record, node_list_item,
-    policy_record, secret_list_item,
+    NODE_LIST_COLS, SECRET_LIST_COLS, encryption_key_record,
+    filesystem_record, node_list_item, policy_record,
+    secret_list_item,
   },
 };
 
@@ -29,7 +30,7 @@ pub async fn search(
   let matcher = SkimMatcherV2::default();
 
   let encryption_keys =
-    top_matches("encryption_keys", &matcher, &keyword)
+    top_matches("encryption_keys", "*", &matcher, &keyword)
       .await?
       .iter()
       .map(encryption_key_record)
@@ -38,23 +39,26 @@ pub async fn search(
       .map(encryption_key_entity)
       .collect();
 
-  let secrets = top_matches("secrets", &matcher, &keyword)
-    .await?
-    .iter()
-    .map(secret_list_item)
-    .collect::<mogh_error::Result<Vec<_>>>()?;
+  let secrets =
+    top_matches("secrets", SECRET_LIST_COLS, &matcher, &keyword)
+      .await?
+      .iter()
+      .map(secret_list_item)
+      .collect::<mogh_error::Result<Vec<_>>>()?;
 
-  let filesystems = top_matches("filesystems", &matcher, &keyword)
-    .await?
-    .iter()
-    .map(filesystem_record)
-    .collect::<mogh_error::Result<Vec<_>>>()?;
+  let filesystems =
+    top_matches("filesystems", "*", &matcher, &keyword)
+      .await?
+      .iter()
+      .map(filesystem_record)
+      .collect::<mogh_error::Result<Vec<_>>>()?;
 
-  let nodes = top_matches("nodes", &matcher, &keyword)
-    .await?
-    .iter()
-    .map(node_list_item)
-    .collect::<mogh_error::Result<Vec<_>>>()?;
+  let nodes =
+    top_matches("nodes", NODE_LIST_COLS, &matcher, &keyword)
+      .await?
+      .iter()
+      .map(node_list_item)
+      .collect::<mogh_error::Result<Vec<_>>>()?;
 
   let policies = matched_policies(&matcher, &keyword).await?;
 
@@ -88,13 +92,15 @@ fn encryption_key_entity(
 }
 
 /// Fetch all rows from a table and return the top 5 fuzzy matches
-/// on `name` against the keyword.
+/// on `name` against the keyword. `columns` excludes data envelopes
+/// from tables that carry them.
 async fn top_matches(
   table: &str,
+  columns: &str,
   matcher: &SkimMatcherV2,
   keyword: &str,
 ) -> mogh_error::Result<Vec<PgRow>> {
-  let rows = sqlx::query(&format!("SELECT * FROM {table}"))
+  let rows = sqlx::query(&format!("SELECT {columns} FROM {table}"))
     .fetch_all(pool())
     .await
     .with_context(|| format!("Failed to query {table} for search"))?;
@@ -118,7 +124,7 @@ async fn matched_policies(
 ) -> mogh_error::Result<
   Vec<cicada_client::entities::policy::PolicyRecord>,
 > {
-  let rows = top_matches("policies", matcher, keyword).await?;
+  let rows = top_matches("policies", "*", matcher, keyword).await?;
   let ids = rows
     .iter()
     .map(|row| row.try_get::<String, _>("id"))

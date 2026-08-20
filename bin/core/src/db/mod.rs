@@ -3,9 +3,10 @@ use std::sync::OnceLock;
 
 use mogh_error::anyhow::Context as _;
 use sqlx::{
-  PgPool,
-  postgres::{PgConnectOptions, PgPoolOptions},
+  Connection as _, Executor as _, PgPool,
+  postgres::{PgConnectOptions, PgConnection, PgPoolOptions},
 };
+use tracing::info;
 
 use crate::config::core_config;
 
@@ -50,11 +51,7 @@ pub async fn init() -> mogh_error::Result<()> {
     options = options.database(&config.database.db_name);
   }
 
-  let pool = PgPoolOptions::new()
-    .max_connections(10)
-    .connect_with(options)
-    .await
-    .context("Failed to connect to database")?;
+  let pool = connect(options).await?;
 
   MIGRATOR
     .run(&pool)
@@ -63,5 +60,66 @@ pub async fn init() -> mogh_error::Result<()> {
 
   let _ = POOL.set(pool);
 
+  Ok(())
+}
+
+/// Connects the pool, creating the configured database first
+/// if it does not exist yet.
+async fn connect(
+  options: PgConnectOptions,
+) -> mogh_error::Result<PgPool> {
+  let pool_options = || PgPoolOptions::new().max_connections(10);
+  match pool_options().connect_with(options.clone()).await {
+    Ok(pool) => Ok(pool),
+    Err(e) if database_missing(&e) => {
+      create_database(&options).await?;
+      pool_options()
+        .connect_with(options)
+        .await
+        .context("Failed to connect to database")
+        .map_err(Into::into)
+    }
+    Err(e) => Err(e).context("Failed to connect to database")?,
+  }
+}
+
+/// Whether the error is Postgres `invalid_catalog_name` (3D000),
+/// ie. the configured database does not exist.
+fn database_missing(e: &sqlx::Error) -> bool {
+  matches!(
+    e,
+    sqlx::Error::Database(db) if db.code().as_deref() == Some("3D000")
+  )
+}
+
+/// Creates the configured database via the `postgres` maintenance
+/// database, using the same credentials. Postgres does not create
+/// databases on connect (unlike the previous SurrealDB setup),
+/// so first startup against a fresh server lands here.
+async fn create_database(
+  options: &PgConnectOptions,
+) -> mogh_error::Result<()> {
+  let name = options.get_database().unwrap_or("cicada").to_string();
+  info!("Database '{name}' does not exist, creating it");
+  let mut conn =
+    PgConnection::connect_with(&options.clone().database("postgres"))
+      .await
+      .with_context(|| {
+        format!(
+          "Database '{name}' does not exist, and connecting to the 'postgres' maintenance database to create it failed"
+        )
+      })?;
+  conn
+    .execute(
+      format!("CREATE DATABASE \"{}\"", name.replace('"', "\"\""))
+        .as_str(),
+    )
+    .await
+    .with_context(|| {
+      format!(
+        "Failed to create database '{name}'. Create it manually, or grant the configured database user the CREATEDB privilege."
+      )
+    })?;
+  let _ = conn.close().await;
   Ok(())
 }

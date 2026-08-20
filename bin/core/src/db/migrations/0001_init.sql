@@ -182,3 +182,49 @@ CREATE TABLE policy_filesystems (
   filesystem_id  TEXT NOT NULL REFERENCES filesystems(id) ON DELETE CASCADE,
   PRIMARY KEY (policy_id, filesystem_id)
 );
+
+-- updated_at is enforced database-side on every UPDATE, so
+-- application queries cannot forget to bump it (it is user-visible:
+-- periphery surfaces node updated_at as file mtime).
+
+CREATE FUNCTION bump_updated_at() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER encryption_keys_updated_at
+  BEFORE UPDATE ON encryption_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER users_updated_at
+  BEFORE UPDATE ON users
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER external_logins_updated_at
+  BEFORE UPDATE ON external_logins
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER api_keys_updated_at
+  BEFORE UPDATE ON api_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER devices_updated_at
+  BEFORE UPDATE ON devices
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER onboarding_keys_updated_at
+  BEFORE UPDATE ON onboarding_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER filesystems_updated_at
+  BEFORE UPDATE ON filesystems
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER nodes_updated_at
+  BEFORE UPDATE ON nodes
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER secrets_updated_at
+  BEFORE UPDATE ON secrets
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER checkpoints_updated_at
+  BEFORE UPDATE ON checkpoints
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER policies_updated_at
+  BEFORE UPDATE ON policies
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
