@@ -144,3 +144,18 @@ pub fn pki_auth_prologue(
 ) -> String {
   format!("{method}|{uri}|{timestamp}")
 }
+
+/// Possible client states based on
+/// authenticated call to [api::read::GetVersion].
+pub enum CicadaClientState {
+  /// Client is authenticated
+  Ok,
+  /// Client is being rate limited by IP,
+  /// not necessarily with invalid credentials.
+  RateLimited,
+  /// Client is failing with unauthenticated
+  /// credentials.
+  NotAuthenticated,
+  /// Other error
+  OtherError(anyhow::Error),
+}

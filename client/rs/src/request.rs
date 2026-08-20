@@ -3,7 +3,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use http::{Method, Uri};
+use http::{Method, StatusCode, Uri};
 use mogh_auth_client::api::{
   login::MoghAuthLoginRequest, manage::MoghAuthManageRequest,
 };
@@ -305,6 +305,157 @@ impl CicadaClient {
         Ok(res) => Err(deserialize_error(res).context(status)),
         Err(e) => Err(anyhow!("{e:?}").context(status)),
       }
+    }
+  }
+
+  /// Get client state based on
+  /// authenticated call to [api::read::GetVersion].
+  #[cfg(not(feature = "blocking"))]
+  pub async fn get_client_state(&self) -> crate::CicadaClientState {
+    let timestamp = match SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .context("Failed to get system timestamp, which is required for request signature")
+    {
+      Ok(ts) => ts.as_millis() as i64,
+      Err(e) => return crate::CicadaClientState::OtherError(e),
+    };
+
+    let prologue = pki_auth_prologue(
+      &Method::POST,
+      // Safe unwrap, /read is valid Uri
+      &Uri::from_str("/read").unwrap(),
+      timestamp,
+    );
+
+    let signature = match OneWayNoiseHandshake::new_initiator(
+      &self.private_key,
+      &self.core_public_key,
+      prologue.as_bytes(),
+    )
+    .context("Failed to generate request handshake")
+    .and_then(|mut handshake| {
+      handshake
+        .generate_signature()
+        .context("Failed to generate request signature")
+    }) {
+      Ok(signature) => signature,
+      Err(e) => return crate::CicadaClientState::OtherError(e),
+    };
+
+    let req = self
+      .reqwest
+      .post(format!("{}/read", self.address))
+      .header("x-api-type", self.client_type.as_ref())
+      .header("x-api-signature", signature)
+      .header("x-api-timestamp", timestamp)
+      .header("content-type", "application/json")
+      .json(&json!({
+        "type": "GetVersion",
+        "params": {},
+      }));
+
+    let res =
+      match req.send().await.context("Failed to reach Cicada API") {
+        Ok(res) => res,
+        Err(e) => return crate::CicadaClientState::OtherError(e),
+      };
+
+    let status = res.status();
+
+    if status.is_success() {
+      return crate::CicadaClientState::Ok;
+    }
+
+    match status {
+      StatusCode::TOO_MANY_REQUESTS => {
+        crate::CicadaClientState::RateLimited
+      }
+      StatusCode::UNAUTHORIZED => {
+        crate::CicadaClientState::NotAuthenticated
+      }
+      _ => match res.text().await {
+        Ok(res) => crate::CicadaClientState::OtherError(
+          deserialize_error(res).context(status),
+        ),
+        Err(e) => crate::CicadaClientState::OtherError(
+          anyhow!("{e:?}").context(status),
+        ),
+      },
+    }
+  }
+
+  /// Get client state based on
+  /// authenticated call to [api::read::GetVersion].
+  #[cfg(feature = "blocking")]
+  pub fn get_client_state(&self) -> crate::CicadaClientState {
+    let timestamp = match SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .context("Failed to get system timestamp, which is required for request signature")
+    {
+      Ok(ts) => ts.as_millis() as i64,
+      Err(e) => return crate::CicadaClientState::OtherError(e),
+    };
+
+    let prologue = pki_auth_prologue(
+      &Method::POST,
+      // Safe unwrap, /read is valid Uri
+      &Uri::from_str("/read").unwrap(),
+      timestamp,
+    );
+
+    let signature = match OneWayNoiseHandshake::new_initiator(
+      &self.private_key,
+      &self.core_public_key,
+      prologue.as_bytes(),
+    )
+    .context("Failed to generate request handshake")
+    .and_then(|mut handshake| {
+      handshake
+        .generate_signature()
+        .context("Failed to generate request signature")
+    }) {
+      Ok(signature) => signature,
+      Err(e) => return crate::CicadaClientState::OtherError(e),
+    };
+
+    let req = self
+      .reqwest
+      .post(format!("{}/read", self.address))
+      .header("x-api-type", self.client_type.as_ref())
+      .header("x-api-signature", signature)
+      .header("x-api-timestamp", timestamp)
+      .header("content-type", "application/json")
+      .json(&json!({
+        "type": "GetVersion",
+        "params": {},
+      }));
+
+    let res = match req.send().context("Failed to reach Cicada API") {
+      Ok(res) => res,
+      Err(e) => return crate::CicadaClientState::OtherError(e),
+    };
+
+    let status = res.status();
+
+    if status.is_success() {
+      return crate::CicadaClientState::Ok;
+    }
+
+    match status {
+      StatusCode::TOO_MANY_REQUESTS => {
+        crate::CicadaClientState::RateLimited
+      }
+      StatusCode::UNAUTHORIZED => {
+        crate::CicadaClientState::NotAuthenticated
+      }
+      _ => match res.text() {
+        Ok(res) => crate::CicadaClientState::OtherError(
+          deserialize_error(res).context(status),
+        ),
+        Err(e) => crate::CicadaClientState::OtherError(
+          anyhow!("{e:?}").context(status),
+        ),
+      },
     }
   }
 }
