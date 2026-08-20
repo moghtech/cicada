@@ -2,7 +2,8 @@ import FilesystemTree from "@/components/filesystem-tree";
 import { useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Button, Divider, Group, ScrollArea, Stack, Text } from "@mantine/core";
-import { ReactNode } from "react";
+import { filterBySplit, SearchInput } from "mogh_ui";
+import { ReactNode, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 export default function Sidebar({ close }: { close: () => void }) {
@@ -21,7 +22,12 @@ export default function Sidebar({ close }: { close: () => void }) {
       inode?: string;
     };
 
+  const [search, setSearch] = useState("");
   const filesystems = useRead("ListFilesystems", {}).data;
+  const filteredFs = useMemo(
+    () => filterBySplit(filesystems, search, (fs) => fs.name),
+    [search, filesystems],
+  );
 
   const nSelectedInode = _selectedInode ? Number(_selectedInode) : undefined;
   const selectedInode = nSelectedInode ? nSelectedInode : undefined;
@@ -73,7 +79,15 @@ export default function Sidebar({ close }: { close: () => void }) {
             }
           />
 
-          {filesystems?.map((filesystem) => (
+          <SearchInput
+            value={search}
+            onSearch={setSearch}
+            w="100%"
+            mt="0.2rem"
+            mb="0.2rem"
+          />
+
+          {filteredFs?.map((filesystem) => (
             <FilesystemTree
               key={filesystem.id}
               filesystem={filesystem.id}
