@@ -33,6 +33,7 @@ pub fn set_pool(pool: PgPool) {
 pub static MIGRATOR: sqlx::migrate::Migrator =
   sqlx::migrate!("src/db/migrations");
 
+#[instrument("ConnectDatabase")]
 pub async fn init() -> mogh_error::Result<()> {
   let config = core_config();
 
@@ -51,12 +52,18 @@ pub async fn init() -> mogh_error::Result<()> {
     options = options.database(&config.database.db_name);
   }
 
+  info!("Connecting to database...");
+
   let pool = connect(options).await?;
+
+  info!("Connected to database. Running migrations...");
 
   MIGRATOR
     .run(&pool)
     .await
     .context("Failed to run database migrations")?;
+
+  info!("Migrations complete. Database is ready to use.");
 
   let _ = POOL.set(pool);
 
@@ -96,6 +103,7 @@ fn database_missing(e: &sqlx::Error) -> bool {
 /// database, using the same credentials. Postgres does not create
 /// databases on connect (unlike the previous SurrealDB setup),
 /// so first startup against a fresh server lands here.
+#[instrument("CreateDatabase")]
 async fn create_database(
   options: &PgConnectOptions,
 ) -> mogh_error::Result<()> {
