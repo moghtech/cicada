@@ -21,7 +21,7 @@ export default function CreateDevice() {
     >
       <Popover.Target>
         <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
-          Create Onboarding Key
+          Create Device
         </Button>
       </Popover.Target>
       <Popover.Dropdown p="1rem">
