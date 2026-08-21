@@ -3,12 +3,10 @@ use std::collections::HashMap;
 use cicada_client::{
   api::read::SearchResponse,
   entities::{
-    device::DeviceId,
     encryption_key::{
       EncryptionKeyEntity, EncryptionKeyKind, EncryptionKeyRecord,
     },
     filesystem::FilesystemId,
-    user::UserId,
   },
 };
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
@@ -117,8 +115,8 @@ async fn top_matches(
   Ok(scored.into_iter().take(5).map(|(_, row)| row).collect())
 }
 
-/// Top 5 policy matches, with member id vecs hydrated
-/// from the policy join tables.
+/// Top 5 policy matches, with filesystem id vecs hydrated
+/// from the policy join table.
 async fn matched_policies(
   matcher: &SkimMatcherV2,
   keyword: &str,
@@ -131,35 +129,6 @@ async fn matched_policies(
     .map(|row| row.try_get::<String, _>("id"))
     .collect::<sqlx::Result<Vec<_>>>()
     .context("Failed to read policy ids from search rows")?;
-
-  let mut users: HashMap<String, Vec<UserId>> = HashMap::new();
-  for (policy_id, user_id) in
-    sqlx::query_as::<_, (String, String)>(
-      "SELECT policy_id, user_id FROM policy_users WHERE policy_id = ANY($1)",
-    )
-    .bind(&ids)
-    .fetch_all(pool())
-    .await
-    .context("Failed to query policy users for search")?
-  {
-    users.entry(policy_id).or_default().push(UserId(user_id));
-  }
-
-  let mut devices: HashMap<String, Vec<DeviceId>> = HashMap::new();
-  for (policy_id, device_id) in
-    sqlx::query_as::<_, (String, String)>(
-      "SELECT policy_id, device_id FROM policy_devices WHERE policy_id = ANY($1)",
-    )
-    .bind(&ids)
-    .fetch_all(pool())
-    .await
-    .context("Failed to query policy devices for search")?
-  {
-    devices
-      .entry(policy_id)
-      .or_default()
-      .push(DeviceId(device_id));
-  }
 
   let mut filesystems: HashMap<String, Vec<FilesystemId>> =
     HashMap::new();
@@ -182,12 +151,7 @@ async fn matched_policies(
     .iter()
     .zip(ids)
     .map(|(row, id)| {
-      policy_record(
-        row,
-        users.remove(&id).unwrap_or_default(),
-        devices.remove(&id).unwrap_or_default(),
-        filesystems.remove(&id).unwrap_or_default(),
-      )
+      policy_record(row, filesystems.remove(&id).unwrap_or_default())
     })
     .collect()
 }

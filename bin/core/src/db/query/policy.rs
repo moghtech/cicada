@@ -3,10 +3,8 @@ use std::collections::HashMap;
 use cicada_client::{
   api::write::{CreatePolicy, UpdatePolicy},
   entities::{
-    device::DeviceId,
     filesystem::FilesystemId,
     policy::{PolicyId, PolicyRecord},
-    user::UserId,
   },
 };
 use mogh_error::{
@@ -21,14 +19,13 @@ use crate::{
     pool,
     row::policy_record,
     sql::{
-      InsertBuilder, UpdateBuilder, query_dyn, set_fields,
-      set_opt_fields,
+      InsertBuilder, UpdateBuilder, set_fields, set_opt_fields,
     },
   },
 };
 
-/// The member id vecs on [PolicyRecord] live in join tables.
-/// Fetches them for the given policy rows and assembles the records.
+/// The filesystem id vec on [PolicyRecord] lives in a join table.
+/// Fetches it for the given policy rows and assembles the records.
 async fn hydrate_policies(
   conn: &mut PgConnection,
   rows: Vec<PgRow>,
@@ -42,35 +39,6 @@ async fn hydrate_policies(
     .map(|r| r.try_get::<String, _>("id"))
     .collect::<Result<Vec<_>, _>>()
     .context("Failed to read policy ids")?;
-
-  let mut users: HashMap<String, Vec<UserId>> = HashMap::new();
-  for (policy_id, user_id) in sqlx::query_as::<_, (String, String)>(
-    "SELECT policy_id, user_id FROM policy_users
-       WHERE policy_id = ANY($1)",
-  )
-  .bind(&ids)
-  .fetch_all(&mut *conn)
-  .await
-  .context("Failed to query policy users")?
-  {
-    users.entry(policy_id).or_default().push(UserId(user_id));
-  }
-
-  let mut devices: HashMap<String, Vec<DeviceId>> = HashMap::new();
-  for (policy_id, device_id) in sqlx::query_as::<_, (String, String)>(
-    "SELECT policy_id, device_id FROM policy_devices
-       WHERE policy_id = ANY($1)",
-  )
-  .bind(&ids)
-  .fetch_all(&mut *conn)
-  .await
-  .context("Failed to query policy devices")?
-  {
-    devices
-      .entry(policy_id)
-      .or_default()
-      .push(DeviceId(device_id));
-  }
 
   let mut filesystems: HashMap<String, Vec<FilesystemId>> =
     HashMap::new();
@@ -94,41 +62,34 @@ async fn hydrate_policies(
     .iter()
     .zip(ids)
     .map(|(row, id)| {
-      policy_record(
-        row,
-        users.remove(&id).unwrap_or_default(),
-        devices.remove(&id).unwrap_or_default(),
-        filesystems.remove(&id).unwrap_or_default(),
-      )
+      policy_record(row, filesystems.remove(&id).unwrap_or_default())
     })
     .collect()
 }
 
-/// Replace a policy's rows in one member join table.
-async fn replace_members(
+/// Replace a policy's rows in the filesystem join table.
+async fn replace_filesystems(
   tx: &mut Transaction<'_, Postgres>,
-  table: &str,
-  id_column: &str,
   policy_id: &str,
-  member_ids: Vec<String>,
+  filesystem_ids: Vec<String>,
 ) -> mogh_error::Result<()> {
-  query_dyn(format!("DELETE FROM {table} WHERE policy_id = $1"))
+  sqlx::query("DELETE FROM policy_filesystems WHERE policy_id = $1")
     .bind(policy_id)
     .execute(&mut **tx)
     .await
-    .with_context(|| format!("Failed to clear {table}"))?;
-  if member_ids.is_empty() {
+    .context("Failed to clear policy_filesystems")?;
+  if filesystem_ids.is_empty() {
     return Ok(());
   }
-  query_dyn(format!(
-    "INSERT INTO {table} (policy_id, {id_column})
-     SELECT $1, unnest($2::text[])"
-  ))
+  sqlx::query(
+    "INSERT INTO policy_filesystems (policy_id, filesystem_id)
+     SELECT $1, unnest($2::text[])",
+  )
   .bind(policy_id)
-  .bind(member_ids)
+  .bind(filesystem_ids)
   .execute(&mut **tx)
   .await
-  .with_context(|| format!("Failed to insert {table}"))?;
+  .context("Failed to insert policy_filesystems")?;
   Ok(())
 }
 
@@ -149,16 +110,9 @@ pub async fn list_all_policies()
 pub async fn list_policies_for_client(
   client: &Client,
 ) -> mogh_error::Result<Vec<PolicyRecord>> {
-  let (join_table, id_column, id, groups) = match client {
-    Client::User(user) => {
-      ("policy_users", "user_id", user.id.0.clone(), &user.groups)
-    }
-    Client::Device(device) => (
-      "policy_devices",
-      "device_id",
-      device.id.0.clone(),
-      &device.groups,
-    ),
+  let groups = match client {
+    Client::User(user) => &user.groups,
+    Client::Device(device) => &device.groups,
     Client::OnboardingKey(_) => {
       return Err(
         mogh_error::anyhow::anyhow!(
@@ -172,17 +126,10 @@ pub async fn list_policies_for_client(
     .acquire()
     .await
     .context("Failed to acquire database connection")?;
-  let rows = query_dyn(format!(
-    "SELECT * FROM policies p
-     WHERE p.enabled = TRUE AND (
-       EXISTS (
-         SELECT 1 FROM {join_table} j
-         WHERE j.policy_id = p.id AND j.{id_column} = $1
-       )
-       OR p.groups && $2
-     )"
-  ))
-  .bind(id)
+  let rows = sqlx::query(
+    "SELECT * FROM policies
+     WHERE enabled = TRUE AND groups && $1",
+  )
   .bind(groups.clone())
   .fetch_all(&mut *conn)
   .await
@@ -233,29 +180,9 @@ pub async fn create_policy(
   let id: String = sqlx::Row::try_get(&row, "id")
     .context("Failed to read created policy id")?;
 
-  let users = body.users.unwrap_or_default();
-  let devices = body.devices.unwrap_or_default();
   let filesystems = body.filesystems.unwrap_or_default();
-  replace_members(
+  replace_filesystems(
     &mut tx,
-    "policy_users",
-    "user_id",
-    &id,
-    users.iter().map(|u| u.0.clone()).collect(),
-  )
-  .await?;
-  replace_members(
-    &mut tx,
-    "policy_devices",
-    "device_id",
-    &id,
-    devices.iter().map(|d| d.0.clone()).collect(),
-  )
-  .await?;
-  replace_members(
-    &mut tx,
-    "policy_filesystems",
-    "filesystem_id",
     &id,
     filesystems.iter().map(|f| f.0.clone()).collect(),
   )
@@ -265,7 +192,7 @@ pub async fn create_policy(
     .await
     .context("Failed to commit policy creation")?;
 
-  policy_record(&row, users, devices, filesystems)
+  policy_record(&row, filesystems)
 }
 
 pub async fn update_policy(
@@ -290,33 +217,11 @@ pub async fn update_policy(
     .context("Failed to find policy with given parameters.")
     .status_code(StatusCode::NOT_FOUND)?;
 
-  // `None` member lists leave the join tables untouched,
+  // A `None` filesystem list leaves the join table untouched,
   // matching the partial update semantics of the other fields.
-  if let Some(users) = body.users {
-    replace_members(
-      &mut tx,
-      "policy_users",
-      "user_id",
-      &body.id.0,
-      users.into_iter().map(|u| u.0).collect(),
-    )
-    .await?;
-  }
-  if let Some(devices) = body.devices {
-    replace_members(
-      &mut tx,
-      "policy_devices",
-      "device_id",
-      &body.id.0,
-      devices.into_iter().map(|d| d.0).collect(),
-    )
-    .await?;
-  }
   if let Some(filesystems) = body.filesystems {
-    replace_members(
+    replace_filesystems(
       &mut tx,
-      "policy_filesystems",
-      "filesystem_id",
       &body.id.0,
       filesystems.into_iter().map(|f| f.0).collect(),
     )
@@ -342,7 +247,7 @@ pub async fn delete_policy(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
-  // Capture the member lists before the join rows cascade away.
+  // Capture the filesystem list before the join rows cascade away.
   let row = sqlx::query("SELECT * FROM policies WHERE id = $1")
     .bind(&id.0)
     .fetch_optional(&mut *tx)

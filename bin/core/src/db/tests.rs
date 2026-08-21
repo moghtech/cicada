@@ -391,60 +391,36 @@ async fn checkpoints_suite(
 async fn policies_suite(
   filesystem: &cicada_client::entities::filesystem::FilesystemRecord,
 ) {
-  let user = query::user::create_user(CreateUser {
-    username: String::from("carol"),
-    password: None,
-    avatar: None,
-    enabled: true,
-    groups: Some(vec![String::from("devs")]),
-    admin: None,
-    super_admin: None,
-  })
-  .await
-  .unwrap();
-
   let policy = query::policy::create_policy(CreatePolicy {
     name: String::from("dev-access"),
     enabled: true,
-    users: Some(vec![user.id.clone()]),
-    devices: None,
     groups: Some(vec![String::from("devs")]),
     filesystems: Some(vec![filesystem.id.clone()]),
     filesystem_write: true,
   })
   .await
   .unwrap();
-  assert_eq!(policy.users.len(), 1);
+  assert_eq!(policy.groups.len(), 1);
   assert_eq!(policy.filesystems.len(), 1);
 
   let fetched = query::policy::get_policy(String::from("dev-access"))
     .await
     .unwrap();
-  assert_eq!(fetched.users.len(), 1);
+  assert_eq!(fetched.filesystems.len(), 1);
 
-  // None member lists leave join tables untouched
+  // A None filesystem list leaves the join table untouched
   let updated = query::policy::update_policy(UpdatePolicy {
     id: policy.id.clone(),
     name: None,
     enabled: None,
-    users: None,
-    devices: None,
     groups: None,
     filesystems: None,
     filesystem_write: Some(false),
   })
   .await
   .unwrap();
-  assert_eq!(updated.users.len(), 1);
+  assert_eq!(updated.filesystems.len(), 1);
   assert!(!updated.filesystem_write);
-
-  // Deleting a member user removes it from the policy,
-  // but the policy survives (old ON DELETE UNSET semantics).
-  query::user::delete_user(user.id.clone()).await.unwrap();
-  let after = query::policy::get_policy(policy.id.0.clone())
-    .await
-    .unwrap();
-  assert!(after.users.is_empty());
 
   let deleted = query::policy::delete_policy(policy.id.clone())
     .await
@@ -453,7 +429,8 @@ async fn policies_suite(
 }
 
 async fn groups_suite() {
-  // alice (admins) exists from users_suite, carol was deleted.
+  // alice (admins) exists from users_suite; the dev-access
+  // policy (devs) was deleted in policies_suite.
   let groups = query::group::list_groups().await.unwrap();
   let admins = groups
     .iter()

@@ -5,10 +5,8 @@ use typeshare::typeshare;
 use crate::{
   api::write::CicadaWriteRequest,
   entities::{
-    device::DeviceId,
     filesystem::FilesystemId,
     policy::{PolicyId, PolicyRecord},
-    user::UserId,
   },
 };
 
@@ -40,13 +38,9 @@ pub struct CreatePolicy {
   /// Whether the policy is enabled / active.
   #[serde(default = "default_enabled")]
   pub enabled: bool,
-  /// The users to which this policy applies
-  pub users: Option<Vec<UserId>>,
-  /// The devices to which this policy applies
-  pub devices: Option<Vec<DeviceId>>,
   /// The groups to which this policy applies.
   pub groups: Option<Vec<String>>,
-  /// Filesystems the users / devices / groups can access.
+  /// Filesystems the groups can access.
   pub filesystems: Option<Vec<FilesystemId>>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
@@ -91,13 +85,9 @@ pub struct UpdatePolicy {
   pub name: Option<String>,
   /// Whether the policy is enabled / active
   pub enabled: Option<bool>,
-  /// The users to which this policy applies
-  pub users: Option<Vec<UserId>>,
-  /// The devices to which this policy applies
-  pub devices: Option<Vec<DeviceId>>,
   /// The groups to which this policy applies.
   pub groups: Option<Vec<String>>,
-  /// Filesystems the users / devices / groups can access.
+  /// Filesystems the groups can access.
   pub filesystems: Option<Vec<FilesystemId>>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.

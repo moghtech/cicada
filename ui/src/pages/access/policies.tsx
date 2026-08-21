@@ -1,8 +1,6 @@
 import ConfirmDelete from "@/components/confirm-delete";
-import DeviceMultiSelector from "@/components/device-multi-selector";
 import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
 import GroupMultiSelector from "@/components/group-multi-selector";
-import UserMultiSelector from "@/components/user-multi-selector";
 import {
   DataTable,
   EnableSwitch,
@@ -126,32 +124,6 @@ export default function PoliciesPage() {
                 value={row.original.groups}
                 onChange={(groups) =>
                   updatePolicy({ id: row.original.id, groups })
-                }
-                onClick={(e) => e.stopPropagation()}
-              />
-            ),
-          },
-          {
-            header: "Users",
-            accessorKey: "users",
-            cell: ({ row }) => (
-              <UserMultiSelector
-                value={row.original.users}
-                onChange={(users) =>
-                  updatePolicy({ id: row.original.id, users })
-                }
-                onClick={(e) => e.stopPropagation()}
-              />
-            ),
-          },
-          {
-            header: "Devices",
-            accessorKey: "devices",
-            cell: ({ row }) => (
-              <DeviceMultiSelector
-                value={row.original.devices}
-                onChange={(devices) =>
-                  updatePolicy({ id: row.original.id, devices })
                 }
                 onClick={(e) => e.stopPropagation()}
               />

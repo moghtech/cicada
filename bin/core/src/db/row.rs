@@ -341,20 +341,16 @@ pub fn checkpoint_record(
   })
 }
 
-/// Policy member id vecs live in join tables and are hydrated
-/// separately by the policy query module.
+/// The policy filesystem id vec lives in a join table and is
+/// hydrated separately by the policy query module.
 pub fn policy_record(
   r: &PgRow,
-  users: Vec<UserId>,
-  devices: Vec<DeviceId>,
   filesystems: Vec<FilesystemId>,
 ) -> mogh_error::Result<PolicyRecord> {
   Ok(PolicyRecord {
     id: PolicyId(r.try_get("id")?),
     name: r.try_get("name")?,
     enabled: r.try_get("enabled")?,
-    users,
-    devices,
     groups: r.try_get("groups")?,
     filesystems,
     filesystem_write: r.try_get("filesystem_write")?,
