@@ -22,6 +22,7 @@ use crate::db::{
     filesystem_record, node_list_item, policy_record,
     secret_list_item,
   },
+  sql::query_dyn,
 };
 
 pub async fn search(
@@ -100,7 +101,7 @@ async fn top_matches(
   matcher: &SkimMatcherV2,
   keyword: &str,
 ) -> mogh_error::Result<Vec<PgRow>> {
-  let rows = sqlx::query(&format!("SELECT {columns} FROM {table}"))
+  let rows = query_dyn(format!("SELECT {columns} FROM {table}"))
     .fetch_all(pool())
     .await
     .with_context(|| format!("Failed to query {table} for search"))?;

@@ -146,7 +146,7 @@ async fn task(
   request: WriteRequest,
   client: Client,
 ) -> mogh_error::Result<axum::response::Response> {
-  let req_id = Ulid::new();
+  let req_id = Ulid::generate();
   let method: WriteRequestMethod = (&request).into();
 
   info!("WRITE REQUEST {req_id} | METHOD: {method} | {client}",);

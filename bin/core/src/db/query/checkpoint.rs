@@ -17,8 +17,8 @@ use crate::db::{
     CHECKPOINT_LIST_COLS, checkpoint_list_item, checkpoint_record,
   },
   sql::{
-    InsertBuilder, UpdateBuilder, encrypted_data_update, set_fields,
-    set_opt_fields,
+    InsertBuilder, UpdateBuilder, encrypted_data_update, query_dyn,
+    set_fields, set_opt_fields,
   },
 };
 
@@ -29,7 +29,7 @@ pub async fn list_checkpoints(
     CheckpointTarget::Node(id) => ("node_id", id.0),
     CheckpointTarget::Secret(id) => ("secret_id", id.0),
   };
-  sqlx::query(&format!(
+  query_dyn(format!(
     "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints
      WHERE {target_column} = $1
      ORDER BY created_at DESC"

@@ -5,7 +5,7 @@ use sqlx::{Postgres, QueryBuilder, postgres::PgRow};
 /// `UPDATE $id MERGE fn::object_strip_none($body)` idiom.
 /// `None` fields are left untouched. `updated_at` is always bumped.
 pub struct UpdateBuilder {
-  qb: QueryBuilder<'static, Postgres>,
+  qb: QueryBuilder<Postgres>,
   any_set: bool,
 }
 
@@ -67,8 +67,7 @@ impl UpdateBuilder {
   }
 }
 
-type BindFn =
-  Box<dyn FnOnce(&mut QueryBuilder<'static, Postgres>) + Send>;
+type BindFn = Box<dyn FnOnce(&mut QueryBuilder<Postgres>) + Send>;
 
 /// Builder for INSERT statements, keeping each column name and its
 /// value at a single call site (no positional `$N` alignment).
@@ -92,7 +91,7 @@ impl InsertBuilder {
     };
     let now = chrono::Utc::now();
     builder
-      .set("id", ulid::Ulid::new().to_string())
+      .set("id", ulid::Ulid::generate().to_string())
       .set("created_at", now)
       .set("updated_at", now);
     builder
@@ -199,6 +198,18 @@ macro_rules! set_opt_fields {
   };
 }
 pub(crate) use set_opt_fields;
+
+/// [sqlx::query] for SQL assembled with `format!`. sqlx 0.9
+/// requires explicitly asserting that dynamic SQL is injection
+/// safe: everything cicada interpolates into query strings is a
+/// compile-time constant (table names, column lists), never
+/// user input — user values always go through bind parameters.
+pub fn query_dyn(
+  sql: String,
+) -> sqlx::query::Query<'static, Postgres, sqlx::postgres::PgArguments>
+{
+  sqlx::query(sqlx::AssertSqlSafe(sql))
+}
 
 /// If the error is a unique constraint violation, returns the
 /// violated constraint's name (empty string if the driver

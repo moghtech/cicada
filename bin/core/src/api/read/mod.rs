@@ -120,7 +120,7 @@ async fn handler(
   // Onboarding keys can't be used to directly access read api.
   client.not_onboarding_key()?;
 
-  let req_id = Ulid::new();
+  let req_id = Ulid::generate();
   let method: ReadRequestMethod = (&request).into();
 
   debug!("READ REQUEST {req_id} | METHOD: {method} | {client}");

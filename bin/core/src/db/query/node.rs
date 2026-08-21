@@ -20,7 +20,7 @@ use crate::db::{
   pool,
   row::{NODE_LIST_COLS, node_list_item, node_record},
   sql::{
-    UpdateBuilder, encrypted_data_update, set_opt_fields,
+    UpdateBuilder, encrypted_data_update, query_dyn, set_opt_fields,
     unique_violation,
   },
 };
@@ -29,7 +29,7 @@ pub async fn list_child_nodes(
   filesystem: FilesystemId,
   parent: u64,
 ) -> mogh_error::Result<Vec<NodeListItem>> {
-  sqlx::query(&format!(
+  query_dyn(format!(
     "SELECT {NODE_LIST_COLS} FROM nodes
      WHERE filesystem = $1 AND parent = $2
      ORDER BY kind DESC, LOWER(name), name"
@@ -61,7 +61,7 @@ pub async fn get_node(
 pub async fn get_node_list_item(
   id: NodeId,
 ) -> mogh_error::Result<NodeListItem> {
-  sqlx::query(&format!(
+  query_dyn(format!(
     "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = $1"
   ))
   .bind(id.0)
@@ -181,7 +181,7 @@ pub async fn create_node(
        )
        RETURNING *",
     )
-    .bind(ulid::Ulid::new().to_string())
+    .bind(ulid::Ulid::generate().to_string())
     .bind(&body.filesystem.0)
     .bind(body.parent as i64)
     .bind(&body.name)
@@ -420,7 +420,7 @@ pub async fn batch_delete_nodes(
     .await
     .context("Failed to begin database transaction")?;
 
-  let nodes = sqlx::query(&format!(
+  let nodes = query_dyn(format!(
     "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = ANY($1)"
   ))
   .bind(ids)

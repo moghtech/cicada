@@ -12,14 +12,14 @@ use crate::db::{
   pool,
   row::{SECRET_LIST_COLS, secret_list_item, secret_record},
   sql::{
-    InsertBuilder, UpdateBuilder, encrypted_data_update, set_fields,
-    set_opt_fields,
+    InsertBuilder, UpdateBuilder, encrypted_data_update, query_dyn,
+    set_fields, set_opt_fields,
   },
 };
 
 pub async fn list_secrets() -> mogh_error::Result<Vec<SecretListItem>>
 {
-  sqlx::query(&format!(
+  query_dyn(format!(
     "SELECT {SECRET_LIST_COLS} FROM secrets
        ORDER BY LOWER(name), name"
   ))

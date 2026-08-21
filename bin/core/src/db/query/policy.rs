@@ -20,7 +20,10 @@ use crate::{
   db::{
     pool,
     row::policy_record,
-    sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+    sql::{
+      InsertBuilder, UpdateBuilder, query_dyn, set_fields,
+      set_opt_fields,
+    },
   },
 };
 
@@ -109,7 +112,7 @@ async fn replace_members(
   policy_id: &str,
   member_ids: Vec<String>,
 ) -> mogh_error::Result<()> {
-  sqlx::query(&format!("DELETE FROM {table} WHERE policy_id = $1"))
+  query_dyn(format!("DELETE FROM {table} WHERE policy_id = $1"))
     .bind(policy_id)
     .execute(&mut **tx)
     .await
@@ -117,7 +120,7 @@ async fn replace_members(
   if member_ids.is_empty() {
     return Ok(());
   }
-  sqlx::query(&format!(
+  query_dyn(format!(
     "INSERT INTO {table} (policy_id, {id_column})
      SELECT $1, unnest($2::text[])"
   ))
@@ -169,7 +172,7 @@ pub async fn list_policies_for_client(
     .acquire()
     .await
     .context("Failed to acquire database connection")?;
-  let rows = sqlx::query(&format!(
+  let rows = query_dyn(format!(
     "SELECT * FROM policies p
      WHERE p.enabled = TRUE AND (
        EXISTS (

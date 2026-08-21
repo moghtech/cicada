@@ -110,10 +110,10 @@ async fn create_database(
         )
       })?;
   conn
-    .execute(
-      format!("CREATE DATABASE \"{}\"", name.replace('"', "\"\""))
-        .as_str(),
-    )
+    .execute(sqlx::AssertSqlSafe(format!(
+      "CREATE DATABASE \"{}\"",
+      name.replace('"', "\"\"")
+    )))
     .await
     .with_context(|| {
       format!(
