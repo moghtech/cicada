@@ -1,12 +1,10 @@
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::entities::Iso8601Timestamp;
 
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct DeviceRecord {
   /// The unique Device id
@@ -20,7 +18,6 @@ pub struct DeviceRecord {
   /// Disabled devices cannot access any files.
   pub enabled: bool,
   /// The groups to which this device belongs.
-  #[surreal(default)]
   pub groups: Vec<String>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
@@ -39,4 +36,4 @@ impl DeviceRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct DeviceId(pub String);
 
-crate::surreal_id!(DeviceId, "Device");
+crate::resource_id!(DeviceId);

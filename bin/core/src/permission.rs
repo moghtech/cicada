@@ -10,11 +10,12 @@ use mogh_error::{AddStatusCodeError as _, anyhow::Context as _};
 use crate::{
   auth::middleware::Client,
   db::{
-    DB,
+    pool,
     query::{
       filesystem::list_all_filesystems,
       policy::list_policies_for_client,
     },
+    row::filesystem_record,
   },
 };
 
@@ -31,19 +32,19 @@ pub async fn list_filesystems_for_client(
     .await?
     .into_iter()
     .flat_map(|p| p.filesystems)
+    .map(|id| id.0)
     .collect::<HashSet<_>>();
 
-  DB.query(
-    "
-SELECT * FROM Filesystem WHERE id IN $ids
-ORDER BY name COLLATE ASC;",
+  sqlx::query(
+    "SELECT * FROM filesystems WHERE id = ANY($1) ORDER BY LOWER(name), name",
   )
-  .bind(("ids", filesystem_ids))
+  .bind(filesystem_ids.into_iter().collect::<Vec<String>>())
+  .fetch_all(pool())
   .await
   .context("Failed to query database for filesystems")?
-  .take::<Vec<FilesystemRecord>>(0)
-  .context("Failed to get filesystem query result")
-  .map_err(Into::into)
+  .iter()
+  .map(filesystem_record)
+  .collect()
 }
 
 pub async fn ensure_client_filesystem_permission(

@@ -42,8 +42,8 @@ fn node_to_file_attr(
   // Real mtime is load-bearing: the kernel invalidates cached pages
   // when it sees mtime change, so a constant mtime pins stale file
   // contents in the page cache after backend-side updates.
-  let updated_at = SystemTime::from(*node.updated_at);
-  let created_at = SystemTime::from(*node.created_at);
+  let updated_at = SystemTime::from(node.updated_at);
+  let created_at = SystemTime::from(node.created_at);
   FileAttr {
     ino: INodeNo(node.inode),
     size,

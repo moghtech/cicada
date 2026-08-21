@@ -13,10 +13,11 @@ import { RowSelectionState } from "@tanstack/react-table";
 import { useMemo, useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
+import CreateDevice from "@/create/device";
 
 export default function DevicesPage() {
   useSetTitle("Devices");
-  
+
   const inv = useInvalidate();
   const { data } = useRead("ListDevices", {});
   const byId = useMemo(
@@ -45,6 +46,7 @@ export default function DevicesPage() {
   return (
     <>
       <Group>
+        <CreateDevice />
         <ConfirmDelete
           name=""
           entityType={"Device" + (selectedIds.length === 1 ? "" : "s")}

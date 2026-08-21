@@ -1,6 +1,5 @@
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::{
@@ -28,10 +27,7 @@ pub fn create_onboarding_key() {}
 
 /// Create an onboarding key. Response: [CreateOnboardingKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateOnboardingKeyResponse)]
@@ -88,10 +84,7 @@ pub fn update_onboarding_key() {}
 
 /// Update an onboarding key. Response: [UpdateOnboardingKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateOnboardingKeyResponse)]
@@ -132,10 +125,7 @@ pub fn delete_onboarding_key() {}
 
 /// Delete a onboarding_key. Response: [DeleteOnboardingKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(DeleteOnboardingKeyResponse)]
@@ -166,10 +156,7 @@ pub fn batch_delete_onboarding_keys() {}
 
 /// Batch delete onboarding keys. Response: [BatchDeleteOnboardingKeysResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(BatchDeleteOnboardingKeysResponse)]

@@ -7,8 +7,8 @@ use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use strum::{Display, EnumDiscriminants};
-use surrealdb::types::Uuid;
 use typeshare::typeshare;
+use ulid::Ulid;
 
 use crate::auth::CicadaAuthImpl;
 use crate::{api::Variant, auth::middleware::Client};
@@ -146,7 +146,7 @@ async fn task(
   request: WriteRequest,
   client: Client,
 ) -> mogh_error::Result<axum::response::Response> {
-  let req_id = Uuid::new_v4();
+  let req_id = Ulid::generate();
   let method: WriteRequestMethod = (&request).into();
 
   info!("WRITE REQUEST {req_id} | METHOD: {method} | {client}",);

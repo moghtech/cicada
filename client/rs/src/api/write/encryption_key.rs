@@ -1,13 +1,13 @@
 use mogh_auth_client::api::NoData;
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::{
   api::write::CicadaWriteRequest,
   entities::encryption_key::{
-    EncryptionKeyEntity, EncryptionKeyId, EncryptionKeyKind, EncryptionKeyRecord
+    EncryptionKeyEntity, EncryptionKeyId, EncryptionKeyKind,
+    EncryptionKeyRecord,
   },
 };
 
@@ -28,10 +28,7 @@ pub fn create_encryption_key() {}
 
 /// Create an encryption key. Response: [CreateEncryptionKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateEncryptionKeyResponse)]
@@ -67,10 +64,7 @@ pub fn update_encryption_key() {}
 
 /// Update an encryption key. Response: [UpdateEncryptionKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateEncryptionKeyResponse)]
@@ -105,10 +99,7 @@ pub fn initialize_encryption_key() {}
 /// Initialize an uninitialized in-memory encryption key.
 /// Response: [InitializeEncryptionKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(InitializeEncryptionKeyResponse)]
@@ -142,10 +133,7 @@ pub fn uninitialize_encryption_key() {}
 /// Uninitialize an in-memory encryption key after it has been initialized.
 /// Response: [UninitializeEncryptionKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UninitializeEncryptionKeyResponse)]
@@ -185,10 +173,7 @@ pub fn delete_encryption_key() {}
 
 /// Delete an encryption key. Response: [DeleteEncryptionKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(DeleteEncryptionKeyResponse)]
@@ -219,10 +204,7 @@ pub fn batch_delete_encryption_keys() {}
 
 /// Batch delete encryption_keys. Response: [BatchDeleteEncryptionKeysResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(BatchDeleteEncryptionKeysResponse)]

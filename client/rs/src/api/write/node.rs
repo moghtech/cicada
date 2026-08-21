@@ -1,6 +1,5 @@
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::{
@@ -30,10 +29,7 @@ pub fn create_node() {}
 
 /// Create filesystem node. Response: [CreateNodeResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Default, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreateNodeResponse)]
@@ -118,10 +114,7 @@ pub fn update_node() {}
 
 /// Update a filesystem node. Response: [UpdateNodeResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Default, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateNodeResponse)]
@@ -176,10 +169,7 @@ pub fn update_node_data() {}
 
 /// Update a filesystem node's encrypted data. Response: [UpdateNodeDataResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Default, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateNodeResponse)]
@@ -226,10 +216,7 @@ pub fn update_node_data_bytes() {}
 /// This is more efficient method than sending entire new data for every write.
 /// Response: [UpdateNodeDataBytesResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Default, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateNodeResponse)]
@@ -278,10 +265,7 @@ pub fn update_node_encryption_key() {}
 
 /// Update a filesystem node's encryption key. Response: [UpdateNodeEncryptionKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateNodeEncryptionKeyResponse)]
@@ -317,10 +301,7 @@ pub fn rotate_node_envelope_key() {}
 
 /// Rotate a filesystem node's envelope encryption key. Response: [RotateNodeEnvelopeKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(RotateNodeEnvelopeKeyResponse)]
@@ -354,10 +335,7 @@ pub fn move_node() {}
 
 /// Move a filesystem node, including between filesystems. Response: [MoveNodeResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Default, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(MoveNodeResponse)]
@@ -398,10 +376,7 @@ pub fn delete_node() {}
 /// WARNING: If the node is a folder and `move_children`
 /// is not passed, all children nodes will be recursively deleted.
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(DeleteNodeResponse)]
@@ -440,10 +415,7 @@ pub fn batch_delete_nodes() {}
 ///
 /// Note. Not compatible with 'move_children'.
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(BatchDeleteNodesResponse)]

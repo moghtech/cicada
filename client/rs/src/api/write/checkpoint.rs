@@ -1,6 +1,5 @@
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::{
@@ -28,10 +27,7 @@ pub fn update_checkpoint() {}
 
 /// Update a checkpoint. Response: [UpdateCheckpointResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateCheckpointResponse)]
@@ -66,10 +62,7 @@ pub fn update_checkpoint_encryption_key() {}
 
 /// Update a checkpoint's encryption key. Response: [UpdateCheckpointEncryptionKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdateCheckpointEncryptionKeyResponse)]
@@ -105,10 +98,7 @@ pub fn rotate_checkpoint_envelope_key() {}
 
 /// Rotate a checkpoint's envelope encryption key. Response: [RotateCheckpointEnvelopeKeyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(RotateCheckpointEnvelopeKeyResponse)]
@@ -143,10 +133,7 @@ pub fn delete_checkpoint() {}
 
 /// Delete a checkpoint. Response: [DeleteCheckpointResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(DeleteCheckpointResponse)]
@@ -177,10 +164,7 @@ pub fn batch_delete_checkpoints() {}
 
 /// Batch delete checkpoints. Response: [BatchDeleteCheckpointsResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(BatchDeleteCheckpointsResponse)]

@@ -1,4 +1,3 @@
-use axum::http::StatusCode;
 use cicada_client::{
   api::write::UpdateCheckpoint,
   entities::{
@@ -10,35 +9,54 @@ use cicada_client::{
     encryption_key::EncryptionKeyId,
   },
 };
-use mogh_error::AddStatusCode as _;
-use mogh_error::anyhow::Context as _;
-use surrealdb_types::SurrealValue;
+use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
-use crate::db::DB;
+use crate::db::{
+  pool,
+  row::{
+    CHECKPOINT_LIST_COLS, checkpoint_list_item, checkpoint_record,
+  },
+  sql::{
+    InsertBuilder, UpdateBuilder, encrypted_data_update, query_dyn,
+    set_fields, set_opt_fields,
+  },
+};
 
 pub async fn list_checkpoints(
   target: CheckpointTarget,
 ) -> mogh_error::Result<Vec<CheckpointListItem>> {
-  DB.query("fn::list_checkpoints($target);")
-    .bind(("target", target))
-    .await
-    .context("Failed to query database for checkpoints")?
-    .take(0)
-    .context("Failed to get checkpoint query result")
-    .map_err(Into::into)
+  let (target_column, id) = match target {
+    CheckpointTarget::Node(id) => ("node_id", id.0),
+    CheckpointTarget::Secret(id) => ("secret_id", id.0),
+  };
+  query_dyn(format!(
+    "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints
+     WHERE {target_column} = $1
+     ORDER BY created_at DESC"
+  ))
+  .bind(id)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for checkpoints")?
+  .iter()
+  .map(checkpoint_list_item)
+  .collect()
 }
 
 pub async fn get_checkpoint(
   checkpoint_id: &str,
 ) -> mogh_error::Result<CheckpointRecord> {
-  DB.select::<Option<CheckpointRecord>>(("Checkpoint", checkpoint_id))
+  sqlx::query("SELECT * FROM checkpoints WHERE id = $1")
+    .bind(checkpoint_id)
+    .fetch_optional(pool())
     .await
     .context("Failed to query database for checkpoint")?
+    .as_ref()
+    .map(checkpoint_record)
     .context("No checkpoint found with given ID")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
-#[derive(SurrealValue)]
 pub struct CreateCheckpointQuery {
   pub target: CheckpointTarget,
   pub name: Option<String>,
@@ -50,28 +68,42 @@ pub struct CreateCheckpointQuery {
 pub async fn create_checkpoint(
   body: CreateCheckpointQuery,
 ) -> mogh_error::Result<CheckpointRecord> {
-  DB.create("Checkpoint")
-    .content(body)
+  let (node_id, secret_id) = match body.target {
+    CheckpointTarget::Node(id) => (Some(id.0), None),
+    CheckpointTarget::Secret(id) => (None, Some(id.0)),
+  };
+  let mut insert = InsertBuilder::new("checkpoints");
+  set_fields!(insert, body: {
+    node_id => node_id,
+    secret_id => secret_id,
+    name => body.name.unwrap_or_default(),
+    description => body.description.unwrap_or_default(),
+    encryption_key => body.encryption_key.0,
+    data_key => body.data.key,
+    data_key_nonce => body.data.key_nonce,
+    data_data => body.data.data,
+    data_data_nonce => body.data.data_nonce,
+  });
+  insert
+    .fetch_created(pool())
     .await
-    .context("Failed to create Checkpoint on database")?
-    .context(
-      "Failed to create Checkpoint on database: No creation result",
-    )
-    .map_err(Into::into)
+    .context("Failed to create Checkpoint on database")
+    .map(|row| checkpoint_record(&row))?
 }
 
 pub async fn update_checkpoint(
   body: UpdateCheckpoint,
 ) -> mogh_error::Result<CheckpointRecord> {
-  DB.query("UPDATE $id MERGE fn::object_strip_none($body);")
-    .bind(("id", body.id.clone()))
-    .bind(("body", body))
+  let mut update = UpdateBuilder::new("checkpoints");
+  set_opt_fields!(update, body: { name, description });
+  update
+    .fetch_updated(body.id.0, pool())
     .await
-    .context("Failed to query database")?
-    .take::<Option<CheckpointRecord>>(0)
-    .context("Failed to get query result")?
+    .context("Failed to update checkpoint")?
+    .as_ref()
+    .map(checkpoint_record)
     .context("Failed to find checkpoint with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn update_checkpoint_data(
@@ -79,41 +111,43 @@ pub async fn update_checkpoint_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<CheckpointRecord> {
-  #[derive(SurrealValue)]
-  struct UpdateCheckpointDataQuery {
-    encryption_key: EncryptionKeyId,
-    data: EncryptedData,
-  }
-  DB.update(id.as_record_id())
-    .merge(UpdateCheckpointDataQuery {
-      encryption_key,
-      data,
-    })
+  encrypted_data_update("checkpoints", encryption_key.0, data)
+    .fetch_updated(id.0, pool())
     .await
     .context("Failed to update Checkpoint on database")?
+    .as_ref()
+    .map(checkpoint_record)
     .context(
       "Failed to update Checkpoint on database: No update result",
-    )
-    .map_err(Into::into)
+    )?
 }
 
 pub async fn delete_checkpoint(
   id: String,
 ) -> mogh_error::Result<CheckpointRecord> {
-  DB.delete(("Checkpoint", id))
-    .await?
+  sqlx::query("DELETE FROM checkpoints WHERE id = $1 RETURNING *")
+    .bind(id)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to delete checkpoint")?
+    .as_ref()
+    .map(checkpoint_record)
     .context("No Checkpoint matching given ID")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn batch_delete_checkpoints(
   ids: Vec<CheckpointId>,
 ) -> mogh_error::Result<Vec<CheckpointRecord>> {
-  DB.query("DELETE Checkpoint WHERE id IN $ids RETURN BEFORE;")
-    .bind(("ids", ids))
-    .await
-    .context("Failed to delete checkpoints")?
-    .take(0)
-    .context("Invalid delete checkpoints query response")
-    .map_err(Into::into)
+  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  sqlx::query(
+    "DELETE FROM checkpoints WHERE id = ANY($1) RETURNING *",
+  )
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to delete checkpoints")?
+  .iter()
+  .map(checkpoint_record)
+  .collect()
 }

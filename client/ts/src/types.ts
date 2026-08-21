@@ -316,13 +316,9 @@ export interface PolicyRecord {
 	name: string;
 	/** Whether the policy is enabled. */
 	enabled: boolean;
-	/** The users to which this policy applies */
-	users: UserId[];
-	/** The devices to which this policy applies */
-	devices: DeviceId[];
 	/** The groups to which this policy applies. */
 	groups: string[];
-	/** Filesystems the users / devices / groups can access. */
+	/** Filesystems the groups can access. */
 	filesystems: FilesystemId[];
 	/**
 	 * Give the groups write access to configured filesystems.
@@ -1088,13 +1084,9 @@ export interface CreatePolicy {
 	name: string;
 	/** Whether the policy is enabled / active. */
 	enabled: boolean;
-	/** The users to which this policy applies */
-	users?: UserId[];
-	/** The devices to which this policy applies */
-	devices?: DeviceId[];
 	/** The groups to which this policy applies. */
 	groups?: string[];
-	/** Filesystems the users / devices / groups can access. */
+	/** Filesystems the groups can access. */
 	filesystems?: FilesystemId[];
 	/**
 	 * Give the groups write access to configured filesystems.
@@ -1751,13 +1743,9 @@ export interface UpdatePolicy {
 	name?: string;
 	/** Whether the policy is enabled / active */
 	enabled?: boolean;
-	/** The users to which this policy applies */
-	users?: UserId[];
-	/** The devices to which this policy applies */
-	devices?: DeviceId[];
 	/** The groups to which this policy applies. */
 	groups?: string[];
-	/** Filesystems the users / devices / groups can access. */
+	/** Filesystems the groups can access. */
 	filesystems?: FilesystemId[];
 	/**
 	 * Give the groups write access to configured filesystems.

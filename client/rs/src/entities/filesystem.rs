@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::entities::{
@@ -8,8 +7,7 @@ use crate::entities::{
 };
 
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FilesystemRecord {
   /// The unique filesystem id
@@ -37,4 +35,4 @@ pub struct FilesystemRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FilesystemId(pub String);
 
-crate::surreal_id!(FilesystemId, "Filesystem");
+crate::resource_id!(FilesystemId);

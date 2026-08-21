@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::entities::{
@@ -9,8 +8,7 @@ use crate::entities::{
 
 /// Checkpoints queryable as a list
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CheckpointListItem {
   /// The unique checkpoint id
@@ -33,8 +31,7 @@ pub struct CheckpointListItem {
 
 /// Checkpoints over the API, with unencrypted data
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CheckpointEntity {
   /// The unique checkpoint id
@@ -61,8 +58,7 @@ pub struct CheckpointEntity {
 
 /// Checkpoints stored on the database, with encrypted data
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CheckpointRecord {
   /// The unique checkpoint id
@@ -92,7 +88,7 @@ pub struct CheckpointRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CheckpointId(pub String);
 
-crate::surreal_id!(CheckpointId, "Checkpoint");
+crate::resource_id!(CheckpointId);
 
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,49 +104,6 @@ impl CheckpointTarget {
     match self {
       CheckpointTarget::Node(id) => &id.0,
       CheckpointTarget::Secret(id) => &id.0,
-    }
-  }
-}
-
-impl surrealdb_types::SurrealValue for CheckpointTarget {
-  fn kind_of() -> surrealdb_types::Kind {
-    surrealdb_types::Kind::Record(vec![])
-  }
-
-  fn into_value(self) -> surrealdb_types::Value {
-    let record_id = match self {
-      CheckpointTarget::Node(id) => id.as_record_id(),
-      CheckpointTarget::Secret(id) => id.as_record_id(),
-    };
-    surrealdb_types::Value::RecordId(record_id)
-  }
-
-  fn from_value(
-    value: surrealdb_types::Value,
-  ) -> Result<Self, surrealdb_types::Error>
-  where
-    Self: Sized,
-  {
-    let surrealdb_types::Value::RecordId(record_id) = value else {
-      return Err(surrealdb_types::Error::serialization(
-        String::from("Value is not RecordId"),
-        surrealdb_types::SerializationError::Deserialization,
-      ));
-    };
-    let surrealdb_types::RecordIdKey::String(id) = record_id.key
-    else {
-      return Err(surrealdb_types::Error::serialization(
-        String::from("RecordIdKey is not String"),
-        surrealdb_types::SerializationError::Deserialization,
-      ));
-    };
-    match record_id.table.as_str() {
-      "Node" => Ok(Self::Node(NodeId(id))),
-      "Secret" => Ok(Self::Secret(SecretId(id))),
-      other => Err(surrealdb_types::Error::serialization(
-        format!("Unknown table: {other}"),
-        surrealdb_types::SerializationError::Deserialization,
-      )),
     }
   }
 }

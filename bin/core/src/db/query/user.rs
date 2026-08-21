@@ -7,38 +7,39 @@ use cicada_client::{
 };
 use mogh_auth_client::passkey::Passkey;
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
-use surrealdb_types::{SurrealValue, object};
 
-use crate::db::DB;
+use crate::db::{
+  pool,
+  row::{external_login_record, user_list_item, user_record},
+  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+};
 
 pub async fn list_all_users() -> mogh_error::Result<Vec<UserListItem>>
 {
-  DB.select("User")
-    .await
-    .context("Failed to query for Users")
-    .map_err(Into::into)
+  sqlx::query(
+    "SELECT * FROM users ORDER BY LOWER(username), username",
+  )
+  .fetch_all(pool())
+  .await
+  .context("Failed to query for Users")?
+  .iter()
+  .map(user_list_item)
+  .collect()
 }
 
 pub async fn get_user_entity(
   user_id: String,
 ) -> mogh_error::Result<UserEntity> {
-  let mut res = DB
-    .query(
-      "
-  SELECT * FROM ONLY $user;
-  SELECT * FROM ExternalLogin WHERE user = $user;",
-    )
-    .bind(("user", UserId(user_id)))
-    .await
-    .context("Failed to query database for user entity")?;
-  let user = res
-    .take::<Option<UserRecord>>(0)
-    .context("Invalid user query response")?
-    .context("No user found at given ID")
-    .status_code(StatusCode::NOT_FOUND)?;
-  let external_logins = res
-    .take::<Vec<ExternalLoginRecord>>(1)
-    .context("Invalid external login query response")?;
+  let user = get_user(&user_id).await?;
+  let external_logins =
+    sqlx::query("SELECT * FROM external_logins WHERE user_id = $1")
+      .bind(&user_id)
+      .fetch_all(pool())
+      .await
+      .context("Failed to query database for external logins")?
+      .iter()
+      .map(external_login_record)
+      .collect::<mogh_error::Result<Vec<ExternalLoginRecord>>>()?;
   Ok(UserEntity {
     id: user.id,
     username: user.username,
@@ -60,48 +61,55 @@ pub async fn get_user_entity(
 pub async fn get_user(
   user_id: &str,
 ) -> mogh_error::Result<UserRecord> {
-  DB.select::<Option<UserRecord>>(("User", user_id))
+  sqlx::query("SELECT * FROM users WHERE id = $1")
+    .bind(user_id)
+    .fetch_optional(pool())
     .await
     .context("Failed to query database for user")?
+    .as_ref()
+    .map(user_record)
     .context("No user found with given ID")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn no_users_exist() -> mogh_error::Result<bool> {
-  let no_users = DB
-    .query("SELECT * FROM ONLY User LIMIT 1;")
+  let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+    .fetch_one(pool())
     .await
-    .context("Failed to query database for user")?
-    .take::<Option<UserRecord>>(0)
-    .context("Failed to deserialize UserRecord")?
-    .is_none();
-  Ok(no_users)
+    .context("Failed to query database for user")?;
+  Ok(count == 0)
 }
 
 pub async fn find_user_with_username(
   username: String,
 ) -> mogh_error::Result<Option<UserRecord>> {
-  DB.query("SELECT * FROM ONLY User WHERE username = $username;")
-    .bind(("username", username))
+  sqlx::query("SELECT * FROM users WHERE username = $1")
+    .bind(username)
+    .fetch_optional(pool())
     .await
     .context("Failed to query database for user")?
-    .take(0)
-    .context("Failed to deserialize UserRecord")
-    .map_err(Into::into)
+    .as_ref()
+    .map(user_record)
+    .transpose()
 }
 
 pub async fn find_user_with_external_login(
   kind: ExternalLoginKind,
   external_id: String,
 ) -> mogh_error::Result<Option<UserRecord>> {
-  DB.query("fn::find_user_with_external_login($kind, $external_id);")
-    .bind(("kind", kind))
-    .bind(("external_id", external_id))
-    .await
-    .context("Failed to query database for user")?
-    .take(0)
-    .context("Failed to deserialize UserRecord")
-    .map_err(Into::into)
+  sqlx::query(
+    "SELECT u.* FROM users u
+     JOIN external_logins e ON e.user_id = u.id
+     WHERE e.kind = $1 AND e.external_id = $2",
+  )
+  .bind(kind.as_ref())
+  .bind(external_id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for user")?
+  .as_ref()
+  .map(user_record)
+  .transpose()
 }
 
 pub async fn sign_up_external_user(
@@ -109,17 +117,39 @@ pub async fn sign_up_external_user(
   kind: ExternalLoginKind,
   external_id: String,
 ) -> mogh_error::Result<String> {
-  let user = DB
-    .query("fn::sign_up_external_user($body, $kind, $external_id);")
-    .bind(("body", body))
-    .bind(("kind", kind))
-    .bind(("external_id", external_id))
+  let mut tx = pool()
+    .begin()
     .await
-    .context("Failed to query database to sign up external user")?
-    .take::<Option<UserRecord>>(0)
-    .context("Failed to deserialize UserRecord")?
-    .context("Query response missing created UserRecord")?;
-  Ok(user.id.0)
+    .context("Failed to begin database transaction")?;
+  let mut insert = InsertBuilder::new("users");
+  set_fields!(insert, body: {
+    username,
+    avatar => body.avatar.unwrap_or_default(),
+    enabled,
+    password => body.password.unwrap_or_default(),
+    groups => body.groups.unwrap_or_default(),
+    admin => body.admin.unwrap_or_default(),
+    super_admin => body.super_admin.unwrap_or_default(),
+  });
+  let user_row = insert
+    .fetch_created(&mut *tx)
+    .await
+    .context("Failed to create User on database")?;
+  let user_id: String = sqlx::Row::try_get(&user_row, "id")
+    .context("Failed to read created user id")?;
+  let mut insert = InsertBuilder::new("external_logins");
+  insert
+    .set("user_id", user_id.clone())
+    .set("kind", kind.as_ref().to_string())
+    .set("external_id", external_id);
+  insert
+    .fetch_created(&mut *tx)
+    .await
+    .context("Failed to create ExternalLogin on database")?;
+  tx.commit()
+    .await
+    .context("Failed to commit external user sign up")?;
+  Ok(user_id)
 }
 
 pub async fn link_external_login(
@@ -127,35 +157,39 @@ pub async fn link_external_login(
   kind: ExternalLoginKind,
   external_id: String,
 ) -> mogh_error::Result<ExternalLoginRecord> {
-  DB.query("fn::link_external_login($user, $kind, $external_id);")
-    .bind(("user", user))
-    .bind(("kind", kind))
-    .bind(("external_id", external_id))
+  let mut insert = InsertBuilder::new("external_logins");
+  insert
+    .set("user_id", user.0)
+    .set("kind", kind.as_ref().to_string())
+    .set("external_id", external_id);
+  insert
+    .fetch_created(pool())
     .await
-    .context("Failed to query database for external login")?
-    .take::<Option<ExternalLoginRecord>>(0)
-    .context("Failed to deserialize ExternalLoginRecord")?
-    .context("Missing external login creation response.")
-    .status_code(StatusCode::NOT_FOUND)
+    .context("Failed to create external login")
+    .map(|row| external_login_record(&row))?
 }
 
 pub async fn unlink_external_login(
   user_id: String,
   kind: ExternalLoginKind,
 ) -> mogh_error::Result<ExternalLoginRecord> {
-  DB.query("DELETE ExternalLogin WHERE user = $user AND kind = $kind RETURN BEFORE;")
-    .bind(("user", UserId(user_id)))
-    .bind(("kind", kind))
-    .await
-    .context("Failed to query database for external login")?
-    .take::<Vec<ExternalLoginRecord>>(0)
-    .context("Failed to deserialize ExternalLoginRecord")?
-    .pop()
-    .context("Missing external login deletion response.")
-    .status_code(StatusCode::NOT_FOUND)
+  sqlx::query(
+    "DELETE FROM external_logins
+     WHERE user_id = $1 AND kind = $2
+     RETURNING *",
+  )
+  .bind(user_id)
+  .bind(kind.as_ref())
+  .fetch_optional(pool())
+  .await
+  .context("Failed to delete external login")?
+  .as_ref()
+  .map(external_login_record)
+  .context("Missing external login deletion response.")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
-#[derive(Default, SurrealValue)]
+#[derive(Default)]
 pub struct UpdateUserFields {
   pub name: Option<String>,
   pub enabled: Option<bool>,
@@ -168,15 +202,22 @@ pub async fn update_user_fields(
   id: String,
   body: UpdateUserFields,
 ) -> mogh_error::Result<UserRecord> {
-  DB.query("UPDATE $id MERGE fn::object_strip_none($body);")
-    .bind(("id", UserId(id)))
-    .bind(("body", body))
+  let mut update = UpdateBuilder::new("users");
+  set_opt_fields!(update, body: {
+    username => body.name,
+    enabled,
+    password,
+    totp_secret,
+    external_skip_2fa,
+  });
+  update
+    .fetch_updated(id, pool())
     .await
-    .context("Failed to query database")?
-    .take::<Option<UserRecord>>(0)
-    .context("Failed to get query result")?
+    .context("Failed to update user")?
+    .as_ref()
+    .map(user_record)
     .context("Failed to find user with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn update_user_passkey(
@@ -189,56 +230,85 @@ pub async fn update_user_passkey(
     } else {
       None
     };
-  DB.update(("User", id))
-    .merge(object! { "passkey": passkey })
-    .await
-    .context("Failed to query database")?
-    .context("No user update result")
-    .status_code(StatusCode::NOT_FOUND)
+  sqlx::query(
+    "UPDATE users SET passkey = $1 WHERE id = $2 RETURNING *",
+  )
+  .bind(passkey)
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to update user passkey")?
+  .as_ref()
+  .map(user_record)
+  .context("No user update result")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn create_user(
   body: CreateUser,
 ) -> mogh_error::Result<UserRecord> {
-  DB.create("User")
-    .content(body)
+  let mut insert = InsertBuilder::new("users");
+  set_fields!(insert, body: {
+    username,
+    avatar => body.avatar.unwrap_or_default(),
+    enabled,
+    password => body.password.unwrap_or_default(),
+    groups => body.groups.unwrap_or_default(),
+    admin => body.admin.unwrap_or_default(),
+    super_admin => body.super_admin.unwrap_or_default(),
+  });
+  insert
+    .fetch_created(pool())
     .await
-    .context("Failed to create User on database")?
-    .context("Failed to create User on database: No creation result")
-    .map_err(Into::into)
+    .context("Failed to create User on database")
+    .map(|row| user_record(&row))?
 }
 
 pub async fn update_user(
   body: UpdateUser,
 ) -> mogh_error::Result<UserRecord> {
-  DB.query("UPDATE $id MERGE fn::object_strip_none($body);")
-    .bind(("id", body.id.clone()))
-    .bind(("body", body))
+  let mut update = UpdateBuilder::new("users");
+  set_opt_fields!(update, body: {
+    username,
+    enabled,
+    groups,
+    admin,
+    super_admin,
+  });
+  update
+    .fetch_updated(body.id.0, pool())
     .await
-    .context("Failed to query database")?
-    .take::<Option<UserRecord>>(0)
-    .context("Failed to get query result")?
+    .context("Failed to update user")?
+    .as_ref()
+    .map(user_record)
     .context("Failed to find user with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn delete_user(
   id: UserId,
 ) -> mogh_error::Result<UserRecord> {
-  DB.delete(id.as_record_id())
-    .await?
+  sqlx::query("DELETE FROM users WHERE id = $1 RETURNING *")
+    .bind(id.0)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to delete user")?
+    .as_ref()
+    .map(user_record)
     .context("No User matching given ID")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn batch_delete_users(
   ids: Vec<UserId>,
 ) -> mogh_error::Result<Vec<UserRecord>> {
-  DB.query("DELETE User WHERE id IN $ids RETURN BEFORE;")
-    .bind(("ids", ids))
+  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  sqlx::query("DELETE FROM users WHERE id = ANY($1) RETURNING *")
+    .bind(ids)
+    .fetch_all(pool())
     .await
     .context("Failed to delete users")?
-    .take(0)
-    .context("Invalid delete users query response")
-    .map_err(Into::into)
+    .iter()
+    .map(user_record)
+    .collect()
 }

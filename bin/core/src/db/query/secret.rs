@@ -1,4 +1,3 @@
-use axum::http::StatusCode;
 use cicada_client::{
   api::{read::FindSecret, write::UpdateSecret},
   entities::{
@@ -7,22 +6,29 @@ use cicada_client::{
     secret::{SecretId, SecretListItem, SecretRecord},
   },
 };
-use mogh_error::AddStatusCode as _;
-use mogh_error::anyhow::Context as _;
-use surrealdb_types::SurrealValue;
+use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
-use crate::db::DB;
+use crate::db::{
+  pool,
+  row::{SECRET_LIST_COLS, secret_list_item, secret_record},
+  sql::{
+    InsertBuilder, UpdateBuilder, encrypted_data_update, query_dyn,
+    set_fields, set_opt_fields,
+  },
+};
 
 pub async fn list_secrets() -> mogh_error::Result<Vec<SecretListItem>>
 {
-  DB.query(
-    "SELECT * OMIT data FROM Secret ORDER BY name COLLATE ASC;",
-  )
+  query_dyn(format!(
+    "SELECT {SECRET_LIST_COLS} FROM secrets
+       ORDER BY LOWER(name), name"
+  ))
+  .fetch_all(pool())
   .await
   .context("Failed to query database for secrets")?
-  .take(0)
-  .context("Failed to get secret query result")
-  .map_err(Into::into)
+  .iter()
+  .map(secret_list_item)
+  .collect()
 }
 
 pub async fn list_secrets_matching(
@@ -31,39 +37,47 @@ pub async fn list_secrets_matching(
   if names.is_empty() {
     return Ok(Vec::new());
   }
-  DB.query("fn::list_secrets_matching($names);")
-    .bind(("names", names))
-    .await
-    .context("Failed to query database for secrets")?
-    .take(0)
-    .context("Failed to get secret query result")
-    .map_err(Into::into)
+  sqlx::query(
+    "SELECT * FROM secrets WHERE name = ANY($1)
+     ORDER BY LOWER(name), name",
+  )
+  .bind(names)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for secrets")?
+  .iter()
+  .map(secret_record)
+  .collect()
 }
 
 pub async fn get_secret(
   secret_id: &str,
 ) -> mogh_error::Result<SecretRecord> {
-  DB.select::<Option<SecretRecord>>(("Secret", secret_id))
+  sqlx::query("SELECT * FROM secrets WHERE id = $1")
+    .bind(secret_id)
+    .fetch_optional(pool())
     .await
     .context("Failed to query database for secret")?
+    .as_ref()
+    .map(secret_record)
     .context("No secret found with given ID")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn find_secret(
   body: FindSecret,
 ) -> mogh_error::Result<SecretRecord> {
-  DB.query("SELECT * FROM Secret WHERE name = $name")
-    .bind(("name", body.name))
+  sqlx::query("SELECT * FROM secrets WHERE name = $1")
+    .bind(body.name)
+    .fetch_optional(pool())
     .await
     .context("Failed to query database")?
-    .take::<Option<SecretRecord>>(0)
-    .context("Failed to get query result")?
+    .as_ref()
+    .map(secret_record)
     .context("Failed to find Secret with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
-#[derive(SurrealValue)]
 pub struct CreateSecretQuery {
   pub name: String,
   pub description: String,
@@ -72,28 +86,28 @@ pub struct CreateSecretQuery {
 pub async fn create_secret(
   body: CreateSecretQuery,
 ) -> mogh_error::Result<SecretRecord> {
-  DB.create("Secret")
-    .content(body)
+  let mut insert = InsertBuilder::new("secrets");
+  set_fields!(insert, body: { name, description });
+  insert
+    .fetch_created(pool())
     .await
-    .context("Failed to create Secret on database")?
-    .context(
-      "Failed to create Secret on database: No creation result",
-    )
-    .map_err(Into::into)
+    .context("Failed to create Secret on database")
+    .map(|row| secret_record(&row))?
 }
 
 pub async fn update_secret(
   body: UpdateSecret,
 ) -> mogh_error::Result<SecretRecord> {
-  DB.query("UPDATE $id MERGE fn::object_strip_none($body);")
-    .bind(("id", body.id.clone()))
-    .bind(("body", body))
+  let mut update = UpdateBuilder::new("secrets");
+  set_opt_fields!(update, body: { name, description });
+  update
+    .fetch_updated(body.id.0, pool())
     .await
-    .context("Failed to query database")?
-    .take::<Option<SecretRecord>>(0)
-    .context("Failed to get query result")?
+    .context("Failed to update secret")?
+    .as_ref()
+    .map(secret_record)
     .context("Failed to find secret with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn update_secret_data(
@@ -101,39 +115,40 @@ pub async fn update_secret_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<SecretRecord> {
-  #[derive(SurrealValue)]
-  struct UpdateSecretDataQuery {
-    encryption_key: EncryptionKeyId,
-    data: EncryptedData,
-  }
-  DB.update(id.as_record_id())
-    .merge(UpdateSecretDataQuery {
-      encryption_key,
-      data,
-    })
+  encrypted_data_update("secrets", encryption_key.0, data)
+    .fetch_updated(id.0, pool())
     .await
     .context("Failed to update Secret on database")?
+    .as_ref()
+    .map(secret_record)
     .context("Failed to update Secret on database: No update result")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn delete_secret(
   id: String,
 ) -> mogh_error::Result<SecretRecord> {
-  DB.delete(("Secret", id))
-    .await?
+  sqlx::query("DELETE FROM secrets WHERE id = $1 RETURNING *")
+    .bind(id)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to delete secret")?
+    .as_ref()
+    .map(secret_record)
     .context("No Secret matching given ID")
-    .status_code(StatusCode::NOT_FOUND)
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn batch_delete_secrets(
   ids: Vec<SecretId>,
 ) -> mogh_error::Result<Vec<SecretRecord>> {
-  DB.query("DELETE Secret WHERE id IN $ids RETURN BEFORE;")
-    .bind(("ids", ids))
+  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  sqlx::query("DELETE FROM secrets WHERE id = ANY($1) RETURNING *")
+    .bind(ids)
+    .fetch_all(pool())
     .await
     .context("Failed to delete secrets")?
-    .take(0)
-    .context("Invalid delete secrets query response")
-    .map_err(Into::into)
+    .iter()
+    .map(secret_record)
+    .collect()
 }

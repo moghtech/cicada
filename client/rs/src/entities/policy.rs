@@ -1,16 +1,11 @@
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
-use crate::entities::{
-  Iso8601Timestamp, device::DeviceId, filesystem::FilesystemId,
-  user::UserId,
-};
+use crate::entities::{Iso8601Timestamp, filesystem::FilesystemId};
 
 /// Give groups access to filesystems and nodes
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PolicyRecord {
   /// The unique policy id
@@ -19,13 +14,9 @@ pub struct PolicyRecord {
   pub name: String,
   /// Whether the policy is enabled.
   pub enabled: bool,
-  /// The users to which this policy applies
-  pub users: Vec<UserId>,
-  /// The devices to which this policy applies
-  pub devices: Vec<DeviceId>,
   /// The groups to which this policy applies.
   pub groups: Vec<String>,
-  /// Filesystems the users / devices / groups can access.
+  /// Filesystems the groups can access.
   pub filesystems: Vec<FilesystemId>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
@@ -43,4 +34,4 @@ pub struct PolicyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PolicyId(pub String);
 
-crate::surreal_id!(PolicyId, "Policy");
+crate::resource_id!(PolicyId);

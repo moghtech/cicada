@@ -259,13 +259,16 @@ ssl_cert_file = "/config/ssl/cert.pem"
 # DATABASE #
 ############
 
-## Configure the database connection in one of the following ways:
+## Cicada uses PostgreSQL for persistence.
 
-## Pass a full Mongo URI to the database.
-## Example: mongodb://username:password@localhost:27017
-## Env: CICADA_DATABASE_URI or CICADA_DATABASE_URI_FILE
-## Optional, can usually use `address`, `username`, `password` instead.
-database.uri = ""
+## Pass a full Postgres connection string.
+## Example: postgres://username:password@localhost:5432/cicada
+## Env: CICADA_DATABASE_URI
+## Default: postgres://localhost:5432/cicada
+database.uri = "postgres://localhost:5432/cicada"
+
+## Credentials can also be passed separately from the uri.
+## When set, they override any credentials given in the uri.
 ## Env: CICADA_DATABASE_USERNAME or CICADA_DATABASE_USERNAME_FILE
 database.username = ""
 ## Env: CICADA_DATABASE_PASSWORD or CICADA_DATABASE_PASSWORD_FILE
@@ -273,13 +276,8 @@ database.password = ""
 
 ## ==== other ====
 
-## Cicada will create its database under this namespace.
-## Env: CICADA_DATABASE_NAMESPACE
-## Default: cicada.
-database.namespace = "cicada"
-
 ## Cicada will create its tables under this database name.
-## The only reason to change this is if multiple Cicada Cores share the same db.
+## Only used when the uri does not already specify a database.
 ## Env: CICADA_DATABASE_DB_NAME
 ## Default: cicada.
 database.db_name = "cicada"

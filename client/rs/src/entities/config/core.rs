@@ -75,6 +75,8 @@ pub struct Env {
 
   /// Override `database.uri`
   pub cicada_database_uri: Option<String>,
+  /// Override `database.uri` with file
+  pub cicada_database_uri_file: Option<PathBuf>,
   /// Override `database.username`
   pub cicada_database_username: Option<String>,
   /// Override `database.username` with file
@@ -83,8 +85,6 @@ pub struct Env {
   pub cicada_database_password: Option<String>,
   /// Override `database.password` with file
   pub cicada_database_password_file: Option<PathBuf>,
-  /// Override `database.namespace`
-  pub cicada_database_namespace: Option<String>,
   /// Override `database.db_name`
   pub cicada_database_db_name: Option<String>,
 
@@ -523,39 +523,39 @@ impl CoreConfig {
 
 /// Provide database connection information.
 ///
-/// Cicada uses [SurrealDB](https://surrealdb.com/)
-/// for persistance.
+/// Cicada uses [PostgreSQL](https://www.postgresql.org/)
+/// for persistance. If the configured database does not exist yet,
+/// Cicada creates it on startup (the configured user needs the
+/// CREATEDB privilege, or create the database manually).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DatabaseConfig {
-  /// Surreal uri string:
-  /// - Local: `rocksdb:/database`
-  /// - Remote: `wss://my.surreal.db`
+  /// Postgres connection string, eg.
+  /// `postgres://username:password@localhost:5432/cicada`.
+  ///
+  /// The username / password can also be given
+  /// using the dedicated fields.
   #[serde(
     default = "default_database_uri",
     skip_serializing_if = "String::is_empty"
   )]
   pub uri: String,
-  /// Database user username
+  /// Database user username.
+  /// Overrides any username given in the uri.
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub username: String,
-  /// Database user password
+  /// Database user password.
+  /// Overrides any password given in the uri.
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub password: String,
-  /// Namespace to use. default: `cicada`
-  #[serde(default = "default_database_namespace")]
-  pub namespace: String,
   /// Database name. Which database to create the tables in.
+  /// Only used when the uri does not already specify a database.
   /// Default: `cicada`.
   #[serde(default = "default_database_db_name")]
   pub db_name: String,
 }
 
 fn default_database_uri() -> String {
-  String::from("rocksdb:/database")
-}
-
-fn default_database_namespace() -> String {
-  "cicada".to_string()
+  String::from("postgres://localhost:5432/cicada")
 }
 
 fn default_database_db_name() -> String {
@@ -568,7 +568,6 @@ impl Default for DatabaseConfig {
       uri: default_database_uri(),
       username: Default::default(),
       password: Default::default(),
-      namespace: default_database_namespace(),
       db_name: default_database_db_name(),
     }
   }
@@ -583,16 +582,30 @@ fn default_database_config() -> &'static DatabaseConfig {
 impl DatabaseConfig {
   pub fn sanitized(&self) -> DatabaseConfig {
     DatabaseConfig {
-      uri: self.uri.clone(),
+      uri: sanitize_uri(&self.uri),
       username: empty_or_redacted(&self.username),
       password: empty_or_redacted(&self.password),
-      namespace: self.namespace.clone(),
       db_name: self.db_name.clone(),
     }
   }
 
   pub fn is_default(&self) -> bool {
     self == default_database_config()
+  }
+}
+
+/// Redacts the password from a `scheme://user:password@host/...`
+/// style connection string.
+fn sanitize_uri(uri: &str) -> String {
+  let Some((scheme, rest)) = uri.split_once("://") else {
+    return uri.to_string();
+  };
+  let Some((userinfo, host)) = rest.rsplit_once('@') else {
+    return uri.to_string();
+  };
+  match userinfo.split_once(':') {
+    Some((user, _)) => format!("{scheme}://{user}:#####@{host}"),
+    None => uri.to_string(),
   }
 }
 

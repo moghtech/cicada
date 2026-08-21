@@ -3,7 +3,6 @@ use std::str::FromStr as _;
 use mogh_error::anyhow::{self, Context as _};
 use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumString};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 /// Call the Cicada API using API keys.
@@ -38,7 +37,7 @@ pub mod user;
 #[typeshare(serialized_as = "number")]
 pub type U64 = u64;
 #[typeshare(serialized_as = "string")]
-pub type Iso8601Timestamp = surrealdb_types::Datetime;
+pub type Iso8601Timestamp = chrono::DateTime<chrono::Utc>;
 #[typeshare(serialized_as = "any")]
 pub type JsonValue = serde_json::Value;
 
@@ -52,8 +51,7 @@ pub struct NoData {}
 /// Implements envelope encryption, ensuring encryption master key rotation
 /// doesn't require re-encrypting the data itself.
 #[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, SurrealValue)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EncryptedData {
   /// The field key, encrypted with encryption key,
@@ -111,10 +109,7 @@ pub enum ClientType {
   Display,
   EnumString,
   AsRefStr,
-  SurrealValue,
 )]
-#[surreal(crate = "surrealdb_types")]
-#[surreal(untagged)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum CheckpointingMode {
   #[default]
@@ -160,10 +155,7 @@ impl CheckpointingMode {
   Display,
   EnumString,
   AsRefStr,
-  SurrealValue,
 )]
-#[surreal(crate = "surrealdb_types")]
-#[surreal(untagged)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum InterpolationMode {
   #[default]
@@ -321,45 +313,28 @@ impl TryInto<async_timing_util::Timelength> for Timelength {
   }
 }
 
+/// Implements common conveniences for resource id newtypes.
 #[macro_export]
-macro_rules! surreal_id {
-  ($typ:ident, $table:expr) => {
-    impl $typ {
-      pub fn as_record_id(&self) -> surrealdb_types::RecordId {
-        surrealdb_types::RecordId::new($table, self.0.as_str())
+macro_rules! resource_id {
+  ($typ:ident) => {
+    impl std::fmt::Display for $typ {
+      fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+      ) -> std::fmt::Result {
+        self.0.fmt(f)
       }
     }
 
-    impl surrealdb_types::SurrealValue for $typ {
-      fn kind_of() -> surrealdb_types::Kind {
-        surrealdb_types::Kind::Record(vec![])
+    impl From<String> for $typ {
+      fn from(id: String) -> Self {
+        Self(id)
       }
+    }
 
-      fn into_value(self) -> surrealdb_types::Value {
-        surrealdb_types::Value::RecordId(
-          surrealdb_types::RecordId::new($table, self.0),
-        )
-      }
-
-      fn from_value(
-        value: surrealdb_types::Value,
-      ) -> Result<Self, surrealdb_types::Error>
-      where
-        Self: Sized,
-      {
-        let surrealdb_types::Value::RecordId(id) = value else {
-          return Err(surrealdb_types::Error::serialization(
-            String::from("Value is not RecordId"),
-            surrealdb_types::SerializationError::Deserialization,
-          ));
-        };
-        let surrealdb_types::RecordIdKey::String(id) = id.key else {
-          return Err(surrealdb_types::Error::serialization(
-            String::from("RecordIdKey is not String"),
-            surrealdb_types::SerializationError::Deserialization,
-          ));
-        };
-        Ok(Self(id))
+    impl AsRef<str> for $typ {
+      fn as_ref(&self) -> &str {
+        &self.0
       }
     }
   };

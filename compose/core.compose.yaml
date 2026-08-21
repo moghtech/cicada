@@ -3,19 +3,38 @@ services:
   cicada-core:
     image: ghcr.io/moghtech/cicada-core:0
     restart: unless-stopped
+    depends_on:
+      cicada-database:
+        condition: service_healthy
     ports:
       - 9220:9220
     volumes:
       # Store the auto generated key pair
       - keys:/config/keys
-      # Store database files
-      - database:/database
     environment:
       CICADA_TITLE: Cicada
       CICADA_HOST: https://cicada.example.com
-      CICADA_DATABASE_URI: rocksdb:/database
+      CICADA_DATABASE_URI: postgres://cicada:cicada-db-password@cicada-database:5432/cicada
       CICADA_LOCAL_AUTH: true
       CICADA_DISABLE_USER_REGISTRATION: false
+
+  cicada-database:
+    image: postgres:18
+    restart: unless-stopped
+    volumes:
+      # Store database files.
+      # Note: postgres 18+ images keep data under /var/lib/postgresql
+      # (not /var/lib/postgresql/data like 17 and older).
+      - database:/var/lib/postgresql
+    environment:
+      POSTGRES_USER: cicada
+      POSTGRES_PASSWORD: cicada-db-password
+      POSTGRES_DB: cicada
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cicada -d cicada"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
 volumes:
   keys:

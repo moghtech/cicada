@@ -1,15 +1,12 @@
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
-use surrealdb_types::SurrealValue;
 use typeshare::typeshare;
 
 use crate::{
   api::write::CicadaWriteRequest,
   entities::{
-    device::DeviceId,
     filesystem::FilesystemId,
     policy::{PolicyId, PolicyRecord},
-    user::UserId,
   },
 };
 
@@ -30,10 +27,7 @@ pub fn create_policy() {}
 
 /// Create a policy. Response: [CreatePolicyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(CreatePolicyResponse)]
@@ -44,13 +38,9 @@ pub struct CreatePolicy {
   /// Whether the policy is enabled / active.
   #[serde(default = "default_enabled")]
   pub enabled: bool,
-  /// The users to which this policy applies
-  pub users: Option<Vec<UserId>>,
-  /// The devices to which this policy applies
-  pub devices: Option<Vec<DeviceId>>,
   /// The groups to which this policy applies.
   pub groups: Option<Vec<String>>,
-  /// Filesystems the users / devices / groups can access.
+  /// Filesystems the groups can access.
   pub filesystems: Option<Vec<FilesystemId>>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
@@ -83,10 +73,7 @@ pub fn update_policy() {}
 
 /// Update a policy. Response: [UpdatePolicyResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(UpdatePolicyResponse)]
@@ -98,13 +85,9 @@ pub struct UpdatePolicy {
   pub name: Option<String>,
   /// Whether the policy is enabled / active
   pub enabled: Option<bool>,
-  /// The users to which this policy applies
-  pub users: Option<Vec<UserId>>,
-  /// The devices to which this policy applies
-  pub devices: Option<Vec<DeviceId>>,
   /// The groups to which this policy applies.
   pub groups: Option<Vec<String>>,
-  /// Filesystems the users / devices / groups can access.
+  /// Filesystems the groups can access.
   pub filesystems: Option<Vec<FilesystemId>>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
@@ -135,10 +118,7 @@ pub fn delete_policy() {}
 ///
 /// WARNING. This will also delete all nodes on the policy.
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(DeletePolicyResponse)]
@@ -169,10 +149,7 @@ pub fn batch_delete_policies() {}
 
 /// Batch delete policies. Response: [BatchDeletePoliciesResponse].
 #[typeshare]
-#[derive(
-  Debug, Clone, Serialize, Deserialize, SurrealValue, Resolve,
-)]
-#[surreal(crate = "surrealdb_types")]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
 #[response(BatchDeletePoliciesResponse)]

@@ -6,8 +6,8 @@ use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use strum::{Display, EnumDiscriminants};
-use surrealdb::types::Uuid;
 use typeshare::typeshare;
+use ulid::Ulid;
 
 use crate::auth::CicadaAuthImpl;
 use crate::config::{core_config, core_keys};
@@ -120,7 +120,7 @@ async fn handler(
   // Onboarding keys can't be used to directly access read api.
   client.not_onboarding_key()?;
 
-  let req_id = Uuid::new_v4();
+  let req_id = Ulid::generate();
   let method: ReadRequestMethod = (&request).into();
 
   debug!("READ REQUEST {req_id} | METHOD: {method} | {client}");
