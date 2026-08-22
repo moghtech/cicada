@@ -19,9 +19,17 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
   }
 }
 
+/// Unmounts every configured filesystem. Blocking.
 pub fn unmount_all() {
+  // If the mount options were never loaded, nothing was mounted.
+  // Loading them here would also make a blocking request to Core.
+  let Some(all_options) =
+    crate::config::loaded_filesystem_mount_options()
+  else {
+    return;
+  };
   std::thread::scope(|s| {
-    for options in crate::config::filesystem_mount_options() {
+    for options in all_options {
       s.spawn(|| match options.kind {
         MountKind::Fuse => {
           fuse::unmount::with_retries(&options.mountpoint)

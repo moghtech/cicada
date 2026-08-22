@@ -71,14 +71,8 @@ pub async fn filesystems() -> anyhow::Result<()> {
           backoff.as_secs()
         );
 
-        // Sleep in short increments so shutdown
-        // is not delayed by a long backoff.
-        let deadline = Instant::now() + backoff;
-        while Instant::now() < deadline {
-          if crate::SHOULD_SHUTDOWN.load(Ordering::SeqCst) {
-            return;
-          }
-          std::thread::sleep(Duration::from_millis(250));
+        if crate::sleep_unless_shutdown(backoff) {
+          return;
         }
 
         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -93,7 +87,11 @@ pub async fn filesystems() -> anyhow::Result<()> {
     }
   }
 
-  info!("No mounts are active, exiting...");
+  if crate::should_shutdown() {
+    info!("All filesystem tasks have stopped");
+  } else {
+    info!("No mounts are active, exiting...");
+  }
 
   Ok(())
 }

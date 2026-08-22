@@ -3,7 +3,6 @@ use std::{
   os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
   path::Path,
   sync::atomic::Ordering,
-  time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -25,13 +24,13 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
 
   if !options.allow.is_empty() {
     warn!(
-      "Filesystem {}: 'allow' uids cannot be enforced on tmpfs mounts and are ignored | use kind=fuse for per-uid access control",
+      "[TMPFS] Filesystem {}: 'allow' uids cannot be enforced on tmpfs mounts and are ignored | use kind=fuse for per-uid access control",
       options.name
     );
   }
 
   info!(
-    "Mounting {} ({}) to {:?} as tmpfs as {uid}:{gid} with rw={} sync={}s",
+    "[TMPFS] Mounting {} ({}) to {:?} as {uid}:{gid} with rw={}, sync={}s",
     options.name,
     options.id.0,
     options.mountpoint,
@@ -39,6 +38,7 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
     options.sync_interval.as_secs()
   );
 
+  let mut syncer = sync::Syncer::new(&options, uid, gid);
   let mut synced = false;
 
   loop {
@@ -47,7 +47,12 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
     }
 
     if let Err(e) = ensure_mounted(&options, uid, gid)
-      .and_then(|()| sync::sync(&options, uid, gid))
+      .and_then(|fresh| {
+        if fresh {
+          syncer.reset();
+        }
+        syncer.sync()
+      })
     {
       // Until the first successful sync the tmpfs may be empty, so
       // fail out to the caller's backoff loop instead of exposing an
@@ -55,34 +60,30 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
       if !synced {
         return Err(e);
       }
-      error!("Failed to sync filesystem {} | {e:#}", options.name);
+      error!("[TMPFS] Failed to sync filesystem {} | {e:#}", options.name);
     } else {
       synced = true;
     }
 
-    // Sleep in short increments so shutdown
-    // is not delayed by a long sync interval.
-    let deadline = Instant::now() + options.sync_interval;
-    while Instant::now() < deadline {
-      if crate::SHOULD_SHUTDOWN.load(Ordering::SeqCst) {
-        return Ok(());
-      }
-      std::thread::sleep(Duration::from_millis(250));
+    if crate::sleep_unless_shutdown(options.sync_interval) {
+      return Ok(());
     }
   }
 }
 
+/// Returns whether a fresh (empty) tmpfs was mounted,
+/// as opposed to an existing one being reused.
 fn ensure_mounted(
   options: &FilesystemMountOptions,
   uid: u32,
   gid: u32,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
   let mountpoint = &options.mountpoint;
 
   crate::filesystem::ensure_mountpoint_dir(mountpoint)?;
 
   if is_tmpfs_mountpoint(mountpoint)? {
-    return Ok(());
+    return Ok(false);
   }
 
   let source = CString::new(options.name.as_str())
@@ -106,20 +107,20 @@ fn ensure_mounted(
   if result != 0 {
     return Err(std::io::Error::last_os_error()).with_context(|| {
       format!(
-        "Failed to mount tmpfs at {mountpoint:?} | mounting tmpfs requires root or CAP_SYS_ADMIN"
+        "[TMPFS] Failed to mount tmpfs at {mountpoint:?} | mounting tmpfs requires root or CAP_SYS_ADMIN"
       )
     });
   }
 
-  info!("Mounted tmpfs for {} at {mountpoint:?}", options.name);
+  info!("[TMPFS] Mounted tmpfs for {} at {mountpoint:?}", options.name);
 
-  Ok(())
+  Ok(true)
 }
 
 /// A path merely living on a tmpfs (e.g. nested under another mount)
 /// is not enough: it only counts as mounted if the path itself is a
 /// mountpoint, i.e. sits on a different device than its parent.
-fn is_tmpfs_mountpoint(path: &Path) -> anyhow::Result<bool> {
+pub fn is_tmpfs_mountpoint(path: &Path) -> anyhow::Result<bool> {
   let cpath = CString::new(path.as_os_str().as_bytes())
     .context("Mountpoint contains a null byte")?;
   let mut stat: libc::statfs = unsafe { std::mem::zeroed() };

@@ -2,18 +2,18 @@ use std::{path::Path, time::Duration};
 
 pub fn with_retries(mountpoint: &Path) {
   for attempt in 1..=3 {
-    info!("Unmounting {mountpoint:?} (attempt {attempt})");
+    info!("[FUSE] Unmounting {mountpoint:?} (attempt {attempt})");
     match unmount(mountpoint, false, false) {
       Ok(status) if status.success() => return,
       Ok(status) => {
-        error!("fusermount3 exited with {status} for {mountpoint:?}");
+        error!("[FUSE] fusermount3 exited with {status} for {mountpoint:?}");
       }
       Err(e) => {
-        error!("Failed to unmount {mountpoint:?} | {e:#}");
+        error!("[FUSE] Failed to unmount {mountpoint:?} | {e:#}");
       }
     }
     if attempt < 3 {
-      info!("waiting 2s for retry...");
+      info!("[FUSE] Waiting 2s for retry...");
       std::thread::sleep(Duration::from_secs(2));
     }
   }
@@ -22,15 +22,15 @@ pub fn with_retries(mountpoint: &Path) {
   // detach it: existing users keep their handles until released, and the
   // mountpoint is immediately free for the next mount.
   warn!(
-    "Failed to unmount {mountpoint:?} | Falling back to lazy unmount"
+    "[FUSE] Failed to unmount {mountpoint:?} | Falling back to lazy unmount"
   );
   match unmount(mountpoint, true, false) {
     Ok(status) if status.success() => {}
     Ok(status) => error!(
-      "[FATAL] Lazy unmount exited with {status} for {mountpoint:?}"
+      "[FUSE] Lazy unmount exited with {status} for {mountpoint:?}"
     ),
     Err(e) => {
-      error!("[FATAL] Failed to lazy unmount {mountpoint:?} | {e:#}")
+      error!("[FUSE] Failed to lazy unmount {mountpoint:?} | {e:#}")
     }
   }
 }

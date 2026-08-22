@@ -6,12 +6,10 @@ use std::{
   time::Duration,
 };
 
-use cicada_client::{CicadaClient, entities::ClientType, reqwest};
+use cicada_client::CicadaClient;
 use tracing::Instrument;
 
-use crate::config::{
-  core_public_key, periphery_config, periphery_keys,
-};
+use crate::config::{periphery_config, periphery_keys};
 
 mod config;
 mod filesystem;
@@ -19,36 +17,34 @@ mod mount;
 mod onboard;
 mod options;
 
+static CICADA: OnceLock<CicadaClient> = OnceLock::new();
+
+/// The Cicada client. Only valid once [onboard::try_cicada] has succeeded,
+/// which [onboard::ensure_onboarded] guarantees before any mounting.
 fn cicada() -> &'static CicadaClient {
-  static CICADA: OnceLock<CicadaClient> = OnceLock::new();
-  CICADA.get_or_init(|| {
-    let config = periphery_config();
-    // Filesystem requests are served by synchronous calls to Core,
-    // so bound them: a hung Core must degrade into fast EIOs instead
-    // of leaving filesystem users in uninterruptible sleep.
-    let reqwest = reqwest::blocking::Client::builder()
-      .connect_timeout(Duration::from_secs(
-        config.core_connect_timeout_secs,
-      ))
-      .timeout(Duration::from_secs(config.core_request_timeout_secs))
-      .danger_accept_invalid_certs(
-        config.core_tls_insecure_skip_verify,
-      )
-      .build()
-      .unwrap();
-    CicadaClient::builder(
-      &config.core_address,
-      ClientType::Device,
-      &periphery_keys().load().private,
-    )
-    .core_public_key(core_public_key())
-    .reqwest(reqwest)
-    .build()
-    .unwrap()
-  })
+  CICADA
+    .get()
+    .expect("Cicada client used before it was initialized")
 }
 
 static SHOULD_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+fn should_shutdown() -> bool {
+  SHOULD_SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Blocking sleep in short increments, returning early (with `true`)
+/// if shutdown is requested, so long waits never delay shutdown.
+fn sleep_unless_shutdown(duration: Duration) -> bool {
+  let deadline = std::time::Instant::now() + duration;
+  while std::time::Instant::now() < deadline {
+    if should_shutdown() {
+      return true;
+    }
+    std::thread::sleep(Duration::from_millis(250));
+  }
+  should_shutdown()
+}
 
 async fn app() -> anyhow::Result<()> {
   let startup_span = info_span!("PeripheryStartup");
@@ -110,8 +106,23 @@ async fn main() -> anyhow::Result<()> {
     res = &mut app => res?,
     _ = shutdown => {
       SHOULD_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
-      filesystem::unmount_all();
-      tokio::time::timeout(Duration::from_secs(1), app).await???;
+      // Unmounting blocks (and may talk to Core), so keep it
+      // off the async runtime threads.
+      tokio::task::spawn_blocking(filesystem::unmount_all).await?;
+      match tokio::time::timeout(Duration::from_secs(5), &mut app).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => {
+          warn!("App exited with error during shutdown | {e:#}")
+        }
+        Ok(Err(e)) => warn!("App task failed during shutdown | {e:?}"),
+        Err(_) => {
+          // Blocking threads (a FUSE session, a sync mid request) can
+          // outlive the timeout, and dropping the runtime would wait
+          // on them indefinitely. Unmounting is done, so just exit.
+          warn!("Timed out waiting for filesystems to stop, exiting");
+          std::process::exit(1);
+        }
+      }
       Ok(())
     },
   }

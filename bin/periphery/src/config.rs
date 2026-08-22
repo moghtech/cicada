@@ -42,12 +42,15 @@ pub fn core_public_key() -> Option<&'static SpkiPublicKey> {
     .as_ref()
 }
 
+static FILESYSTEM_MOUNT_OPTIONS: OnceLock<
+  Vec<FilesystemMountOptions>,
+> = OnceLock::new();
+
+/// Loads the mount options, listing filesystems from Core
+/// on first call. Must be called from a blocking context.
 pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
 {
-  static FILESYSTEM_MOUNT_MOUNTS: OnceLock<
-    Vec<FilesystemMountOptions>,
-  > = OnceLock::new();
-  FILESYSTEM_MOUNT_MOUNTS
+  FILESYSTEM_MOUNT_OPTIONS
     .get_or_init(|| {
       let Ok(filesystems) = cicada().read(ListFilesystems {})
         .inspect_err(|e| error!("[FATAL] Failed to list cicada filesystems | {e:#}"))
@@ -65,6 +68,14 @@ pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
         .collect()
     })
     .as_slice()
+}
+
+/// The mount options, only if they have already been loaded.
+/// Unlike [filesystem_mount_options], this never reaches out to Core,
+/// so it is safe to call from async context (eg. during shutdown).
+pub fn loaded_filesystem_mount_options()
+-> Option<&'static [FilesystemMountOptions]> {
+  FILESYSTEM_MOUNT_OPTIONS.get().map(Vec::as_slice)
 }
 
 pub fn periphery_config() -> &'static PeripheryConfig {

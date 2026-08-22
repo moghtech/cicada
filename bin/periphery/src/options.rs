@@ -20,15 +20,15 @@ pub struct FilesystemMountOptions {
   pub interpolated: bool,
   pub uid: Option<u32>,
   pub gid: Option<u32>,
+  /// How often tmpfs mounts re-sync contents
+  /// from the source filesystem. Unused for fuse.
+  pub sync_interval: Duration,
   /// Additional allowed uids,
   /// in comma seperated list.
   ///
   /// By default these users are read only.
   /// To give user rw, add ':rw' to a uid entry.
   pub allow: Vec<(u32, bool)>,
-  /// How often tmpfs mounts re-sync contents
-  /// from the source filesystem. Unused for fuse.
-  pub sync_interval: Duration,
 }
 
 fn default_sync_interval() -> Duration {
@@ -163,6 +163,14 @@ impl FilesystemMountOptions {
       // Otherwise the default is opposite of rw
       .unwrap_or(!rw);
 
+    // Pushing interpolated contents back would overwrite the secret
+    // templates in Cicada with the resolved secret values.
+    if matches!(kind, MountKind::Tmpfs) && rw && interpolated {
+      return Err(anyhow!(
+        "tmpfs mounts cannot combine rw=true with interpolated=true | local changes are synced back to Cicada, which would leak interpolated secrets into the source files"
+      ));
+    }
+
     let uid = kv_map.get("uid").and_then(|uid| {
       uid
         .parse::<u32>()
@@ -184,20 +192,6 @@ impl FilesystemMountOptions {
       })
       // gid inherits uid if not defined
       .or(uid);
-
-    let sync_interval = kv_map
-      .get("sync")
-      .or(kv_map.get("interval"))
-      .and_then(|interval| {
-        parse_duration(interval)
-          .inspect_err(|e| {
-            warn!(
-              "Failed to parse sync interval from {interval} | {e:#}"
-            )
-          })
-          .ok()
-      })
-      .unwrap_or_else(default_sync_interval);
 
     let allow = kv_map
       .get("allow")
@@ -224,6 +218,21 @@ impl FilesystemMountOptions {
           .collect()
       })
       .unwrap_or_default();
+
+    let sync_interval = kv_map
+      .get("sync")
+      .or(kv_map.get("interval"))
+      .and_then(|interval| {
+        parse_duration(interval)
+          .inspect_err(|e| {
+            warn!(
+              "Failed to parse sync interval from {interval}, using default ({}s) | {e:#}",
+              default_sync_interval().as_secs()
+            )
+          })
+          .ok()
+      })
+      .unwrap_or_else(default_sync_interval);
 
     Ok(FilesystemMountOptions {
       name: filesystem.name.clone(),

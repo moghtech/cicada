@@ -54,7 +54,7 @@ impl FuseFs {
     let gid = gid.unwrap_or_else(|| unsafe { libc::getgid() });
 
     info!(
-      "Mounting {name} ({}) to {mountpoint:?} as {uid}:{gid} with rw={rw}",
+      "[FUSE] Mounting {name} ({}) to {mountpoint:?} as {uid}:{gid} with rw={rw}",
       id.0,
     );
 
@@ -134,7 +134,7 @@ impl FuseFs {
     }
 
     fuser::mount(fs, mountpoint, &config)
-      .context("Failed to mount CicadaFs")
+      .context("Failed to mount FuseFs")
   }
 
   fn check_access(
@@ -142,7 +142,7 @@ impl FuseFs {
     req: &fuser::Request,
     write_required: bool,
   ) -> bool {
-    trace!("GOT CHECK ACCESS FROM UID: {}", req.uid());
+    trace!("[FUSE] GOT CHECK ACCESS FROM UID: {}", req.uid());
     match (self.allowed_uids.get(&req.uid()), write_required) {
       (None, _) => false,
       (Some(_), false) => true,

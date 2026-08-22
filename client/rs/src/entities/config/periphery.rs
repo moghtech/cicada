@@ -189,6 +189,10 @@ pub struct PeripheryConfig {
   ///   contents synced into it, initially and then every `sync` (or `interval`)
   ///   duration, eg. `sync=90` (seconds), `sync=30s`, `sync=5m`, `sync=2h`, `sync=1d`
   ///   (default: `default_sync_interval`). Requires root / CAP_SYS_ADMIN.
+  ///   With `rw=true`, local changes are pushed back to Cicada on each sync. If a file
+  ///   changed both locally and in Cicada in between, the Cicada version wins. Changes
+  ///   made while periphery is not running are lost, and `rw=true` cannot be combined
+  ///   with `interpolated=true` (it would write resolved secrets back into the source).
   /// - `fuse`: serves the filesystem live over FUSE, every read hits Cicada Core.
   ///
   /// Example:
