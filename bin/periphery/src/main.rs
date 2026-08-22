@@ -18,7 +18,6 @@ mod filesystem;
 mod mount;
 mod onboard;
 mod options;
-mod unmount;
 
 fn cicada() -> &'static CicadaClient {
   static CICADA: OnceLock<CicadaClient> = OnceLock::new();
@@ -111,7 +110,7 @@ async fn main() -> anyhow::Result<()> {
     res = &mut app => res?,
     _ = shutdown => {
       SHOULD_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
-      unmount::all();
+      filesystem::unmount_all();
       tokio::time::timeout(Duration::from_secs(1), app).await???;
       Ok(())
     },

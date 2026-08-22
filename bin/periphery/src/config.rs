@@ -141,6 +141,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       default_mount_root: env
         .cicada_default_mount_root
         .unwrap_or(config.default_mount_root),
+      default_sync_interval: env
+        .cicada_default_sync_interval
+        .unwrap_or(config.default_sync_interval),
       filesystems: env
         .cicada_filesystems
         .unwrap_or(config.filesystems),

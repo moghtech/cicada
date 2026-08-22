@@ -87,6 +87,8 @@ pub struct Env {
   pub cicada_filesystems: Option<Vec<String>>,
   /// Override `default_mount_root`
   pub cicada_default_mount_root: Option<PathBuf>,
+  /// Override `default_sync_interval`
+  pub cicada_default_sync_interval: Option<String>,
 
   // LOGGING
   /// Override `logging.level`
@@ -182,6 +184,13 @@ pub struct PeripheryConfig {
   /// For the `mount` paramter, relative paths are relative to the default mount root.
   /// If the path is ommitted, will mount to $filesystem_root/$name.
   ///
+  /// The `kind` (or `type`) parameter selects the mount implementation:
+  /// - `tmpfs` (default): mounts a RAM backed tmpfs and keeps the source filesystem
+  ///   contents synced into it, initially and then every `sync` (or `interval`)
+  ///   duration, eg. `sync=90` (seconds), `sync=30s`, `sync=5m`, `sync=2h`, `sync=1d`
+  ///   (default: `default_sync_interval`). Requires root / CAP_SYS_ADMIN.
+  /// - `fuse`: serves the filesystem live over FUSE, every read hits Cicada Core.
+  ///
   /// Example:
   ///
   /// ```toml
@@ -192,6 +201,8 @@ pub struct PeripheryConfig {
   ///   "app3|mount=/custom/app3",                   # mounts app3 to /custom/app3
   ///   "app4|mount=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
   ///   "app5|mount=/custom/app5|uid=1000|gid=999",  # mounts app5 to /custom/app5 with files owned by UID 1000 and GID 999
+  ///   "app6|kind=fuse",                            # serves app6 over FUSE at /cicada/app6
+  ///   "app7|kind=tmpfs|sync=30",                   # tmpfs at /cicada/app7, resynced every 30s
   /// ]
   /// ```
   #[serde(default)]
@@ -203,6 +214,14 @@ pub struct PeripheryConfig {
   /// Default: `/cicada`
   #[serde(default = "default_mount_root")]
   pub default_mount_root: PathBuf,
+
+  /// The sync interval for tmpfs mounts which do not
+  /// specify their own `sync` parameter.
+  /// Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
+  ///
+  /// Default: `60s`
+  #[serde(default = "default_sync_interval")]
+  pub default_sync_interval: String,
 
   /// Logging configuration
   #[serde(default)]
@@ -236,6 +255,10 @@ fn default_mount_root() -> PathBuf {
   PathBuf::from("/cicada")
 }
 
+fn default_sync_interval() -> String {
+  String::from("60s")
+}
+
 impl Default for PeripheryConfig {
   fn default() -> Self {
     Self {
@@ -248,6 +271,7 @@ impl Default for PeripheryConfig {
       device_name: Default::default(),
       core_public_key: Default::default(),
       default_mount_root: default_mount_root(),
+      default_sync_interval: default_sync_interval(),
       filesystems: Default::default(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
@@ -276,6 +300,7 @@ impl PeripheryConfig {
       device_name: self.device_name.clone(),
       core_public_key: self.core_public_key.clone(),
       default_mount_root: self.default_mount_root.clone(),
+      default_sync_interval: self.default_sync_interval.clone(),
       filesystems: self.filesystems.clone(),
       logging: self.logging.clone(),
       pretty_startup_config: self.pretty_startup_config,

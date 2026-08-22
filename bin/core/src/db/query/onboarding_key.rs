@@ -69,7 +69,7 @@ pub async fn create_onboarding_key(
     name,
     public_key,
     enabled,
-    expires => query.expires.map(chrono::DateTime::<chrono::Utc>::from),
+    expires => query.expires,
     groups => query.groups.unwrap_or_default(),
   });
   insert

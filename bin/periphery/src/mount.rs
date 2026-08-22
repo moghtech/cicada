@@ -1,13 +1,11 @@
 use std::{
-  path::Path,
   sync::atomic::Ordering,
   time::{Duration, Instant},
 };
 
-use anyhow::Context as _;
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 
-use crate::{config::filesystem_mount_options, filesystem::CicadaFs};
+use crate::config::filesystem_mount_options;
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -45,9 +43,7 @@ pub async fn filesystems() -> anyhow::Result<()> {
       loop {
         let mounted_at = Instant::now();
 
-        if let Err(e) = ensure_mountpoint_dir(&options.mountpoint)
-          .and_then(|()| CicadaFs::mount(options.clone()))
-        {
+        if let Err(e) = crate::filesystem::mount(options.clone()) {
           error!(
             "Failed to mount filesystem {} | {e:#}",
             options.name
@@ -100,44 +96,4 @@ pub async fn filesystems() -> anyhow::Result<()> {
   info!("No mounts are active, exiting...");
 
   Ok(())
-}
-
-/// FUSE will happily mount over a regular file, producing a broken
-/// filesystem, so the mountpoint must be a directory before mounting.
-fn ensure_mountpoint_dir(mountpoint: &Path) -> anyhow::Result<()> {
-  let metadata = match mountpoint.metadata() {
-    Ok(metadata) => Ok(metadata),
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-      return std::fs::create_dir_all(mountpoint).with_context(
-        || {
-          format!(
-            "Failed to create mountpoint directory {mountpoint:?}"
-          )
-        },
-      );
-    }
-    Err(_) => {
-      // A dead FUSE mount left by an unclean exit makes metadata fail
-      // (ENOTCONN). Detach it the same way CicadaFs::mount cleans up
-      // stale mounts, then check again.
-      match crate::unmount::unmount(mountpoint, false, true) {
-        Ok(status) if status.success() => {}
-        _ => {
-          crate::unmount::unmount(mountpoint, true, true).ok();
-        }
-      }
-      mountpoint.metadata().with_context(|| {
-        format!(
-          "Failed to read metadata of mountpoint {mountpoint:?}"
-        )
-      })
-    }
-  }?;
-  if metadata.is_dir() {
-    Ok(())
-  } else {
-    Err(anyhow::anyhow!(
-      "Mountpoint {mountpoint:?} exists but is not a directory"
-    ))
-  }
 }

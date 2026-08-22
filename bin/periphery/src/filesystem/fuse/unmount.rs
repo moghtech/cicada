@@ -1,16 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use crate::config::filesystem_mount_options;
-
-pub fn all() {
-  std::thread::scope(|s| {
-    for options in filesystem_mount_options() {
-      s.spawn(|| unmount_with_retries(&options.mountpoint));
-    }
-  });
-}
-
-fn unmount_with_retries(mountpoint: &Path) {
+pub fn with_retries(mountpoint: &Path) {
   for attempt in 1..=3 {
     info!("Unmounting {mountpoint:?} (attempt {attempt})");
     match unmount(mountpoint, false, false) {

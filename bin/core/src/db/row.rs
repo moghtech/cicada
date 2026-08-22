@@ -24,20 +24,15 @@ use cicada_client::entities::{
 use mogh_error::anyhow::{Context as _, anyhow};
 use sqlx::{Row as _, postgres::PgRow};
 
-/// Convert a database timestamp into the client timestamp type.
-pub fn ts(dt: DateTime<Utc>) -> Iso8601Timestamp {
-  dt.into()
-}
-
 fn get_ts(r: &PgRow, col: &str) -> sqlx::Result<Iso8601Timestamp> {
-  Ok(ts(r.try_get::<DateTime<Utc>, _>(col)?))
+  r.try_get::<DateTime<Utc>, _>(col)
 }
 
 fn get_opt_ts(
   r: &PgRow,
   col: &str,
 ) -> sqlx::Result<Option<Iso8601Timestamp>> {
-  Ok(r.try_get::<Option<DateTime<Utc>>, _>(col)?.map(ts))
+  r.try_get::<Option<DateTime<Utc>>, _>(col)
 }
 
 /// Read the encrypted data envelope columns, if set (all-or-none

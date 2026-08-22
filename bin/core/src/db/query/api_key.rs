@@ -63,7 +63,7 @@ pub async fn create_api_key(
     key,
     secret,
     enabled,
-    expires => query.expires.map(chrono::DateTime::<chrono::Utc>::from),
+    expires => query.expires,
   });
   insert
     .fetch_created(pool())

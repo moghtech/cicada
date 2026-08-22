@@ -64,6 +64,13 @@ private_key = "file:/config/keys/periphery.key"
 ## For the `mount` paramter, relative paths are relative to the default mount root.
 ## If the path is ommitted, will mount to $filesystem_root/$name.
 ##
+## The `kind` (or `type`) parameter selects the mount implementation:
+## - `tmpfs` (default): mounts a RAM backed tmpfs and keeps the source filesystem
+##   contents synced into it, initially and then every `sync` (or `interval`)
+##   duration, eg. `sync=90` (seconds), `sync=30s`, `sync=5m`, `sync=2h`, `sync=1d`
+##   (default: `default_sync_interval`). Requires root / CAP_SYS_ADMIN.
+## - `fuse`: serves the filesystem live over FUSE, every read hits Cicada Core.
+##
 ## Example:
 ##
 ## ```
@@ -75,6 +82,8 @@ private_key = "file:/config/keys/periphery.key"
 ##   "app4|mount=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
 #    # mounts app5 to /custom/app5 with files owned by UID 1000 and GID 999, with 1001 allowed write access, 1002 read only
 ##   "app5|mount=/custom/app5|uid=1000|gid=999|allow=1001:rw,1002",
+##   "app6|kind=fuse",                            # serves app6 over FUSE at /cicada/app6
+##   "app7|kind=tmpfs|sync=30s",                  # tmpfs at /cicada/app7, resynced every 30s
 ## ]
 ## ```
 ## Env: CICADA_FILESYSTEMS
@@ -86,6 +95,13 @@ filesystems = []
 ## Env: CICADA_DEFAULT_MOUNT_ROOT
 ## Default: `/cicada`
 default_mount_root = "/cicada"
+
+## The sync interval for tmpfs mounts which do not
+## specify their own `sync` parameter.
+## Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
+## Env: CICADA_DEFAULT_SYNC_INTERVAL
+## Default: `60s`
+default_sync_interval = "60s"
 
 ###########
 # LOGGING #
