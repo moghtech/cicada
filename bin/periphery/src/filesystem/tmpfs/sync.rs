@@ -179,7 +179,14 @@ fn fetch_tree(
         parent,
       })
       .with_context(|| {
-        format!("Failed to list nodes under {rel:?}")
+        format!(
+          "Failed to list nodes under {:?}",
+          if rel.is_empty() {
+            Path::new("filesystem root")
+          } else {
+            &rel
+          }
+        )
       })?;
     for item in items {
       // A name with path separators or '..' could escape the
@@ -219,7 +226,8 @@ fn fetch_tree(
           // node's encryption key is not initialized. Treating that
           // as an empty file would truncate every file in the mount,
           // so fail the sync and keep the last good contents instead.
-          if entity.data.is_none() && entity.encryption_key.is_some() {
+          if entity.data.is_none() && entity.encryption_key.is_some()
+          {
             return Err(anyhow::anyhow!(
               "Encryption key not initialized for {rel:?}, keeping current tmpfs contents"
             ));
@@ -433,25 +441,27 @@ fn execute(
     match op {
       Op::Create { rel, node } => {
         let parent = match rel.parent() {
-          Some(parent) if parent.components().count() > 0 => {
-            remote
-              .nodes
-              .get(parent)
-              .map(|r| r.inode)
-              .or_else(|| created.get(parent).copied())
-              .with_context(|| {
-                format!("Cannot create {rel:?}, parent folder is unknown")
-              })?
-          }
+          Some(parent) if parent.components().count() > 0 => remote
+            .nodes
+            .get(parent)
+            .map(|r| r.inode)
+            .or_else(|| created.get(parent).copied())
+            .with_context(|| {
+              format!(
+                "Cannot create {rel:?}, parent folder is unknown"
+              )
+            })?,
           _ => remote.root_inode,
         };
         let data = match node.kind {
           NodeKind::Folder => None,
-          NodeKind::File => Some(
-            String::from_utf8(node.data).with_context(|| {
-              format!("Cannot push {rel:?}, contents are not valid UTF-8")
-            })?,
-          ),
+          NodeKind::File => {
+            Some(String::from_utf8(node.data).with_context(|| {
+              format!(
+                "Cannot push {rel:?}, contents are not valid UTF-8"
+              )
+            })?)
+          }
         };
         let name = rel
           .file_name()
@@ -561,7 +571,9 @@ fn apply_moves(
   }
 
   // Phase 1: deepest sources first, out to temporary names.
-  moves.sort_by_key(|(old, _)| std::cmp::Reverse(old.components().count()));
+  moves.sort_by_key(|(old, _)| {
+    std::cmp::Reverse(old.components().count())
+  });
   let mut staged = Vec::new();
   for (i, (old, new)) in moves.into_iter().enumerate() {
     let tmp = mountpoint.join(format!("{MOVE_TMP_PREFIX}{i}"));
@@ -805,7 +817,10 @@ mod tests {
     let stale_ino = ino(&root.join("stale.txt"));
 
     let desired = HashMap::from([
-      (PathBuf::from("file.txt"), remote(file(0o644, "contents"), 2)),
+      (
+        PathBuf::from("file.txt"),
+        remote(file(0o644, "contents"), 2),
+      ),
       (PathBuf::from("stale.txt"), remote(file(0o600, "new"), 3)),
       (PathBuf::from("sub"), remote(folder(), 4)),
       (
@@ -828,7 +843,10 @@ mod tests {
       std::fs::read(root.join("file.txt")).unwrap(),
       b"contents"
     );
-    assert_eq!(std::fs::read(root.join("stale.txt")).unwrap(), b"new");
+    assert_eq!(
+      std::fs::read(root.join("stale.txt")).unwrap(),
+      b"new"
+    );
     assert_eq!(
       std::fs::read(root.join("sub/nested.txt")).unwrap(),
       b"nested"
@@ -861,7 +879,10 @@ mod tests {
     // The local scan sees exactly the synced tree.
     let local = scan_local(&root).unwrap();
     assert_eq!(local.len(), 4);
-    assert_eq!(local[&PathBuf::from("stale.txt")], file(0o600, "new"));
+    assert_eq!(
+      local[&PathBuf::from("stale.txt")],
+      file(0o600, "new")
+    );
 
     std::fs::remove_dir_all(&root).unwrap();
   }
@@ -891,7 +912,10 @@ mod tests {
     // Next run: pull only, refills in place.
     prune(&root, Path::new(""), &desired, true).unwrap();
     apply(&options, &desired, uid, gid).unwrap();
-    assert_eq!(std::fs::read(root.join("sub/a.txt")).unwrap(), b"aaa");
+    assert_eq!(
+      std::fs::read(root.join("sub/a.txt")).unwrap(),
+      b"aaa"
+    );
     assert_eq!(ino(&root.join("sub")), sub_ino);
     assert_eq!(ino(&root.join("sub/a.txt")), a_ino);
     assert_eq!(ino(&root.join("b.txt")), b_ino);
@@ -909,7 +933,10 @@ mod tests {
     // Last sync: dir/ with a child, plus x.txt, y.txt and swap/ pair.
     let base = HashMap::from([
       (PathBuf::from("dir"), remote(folder(), 2)),
-      (PathBuf::from("dir/child.txt"), remote(file(0o644, "child"), 3)),
+      (
+        PathBuf::from("dir/child.txt"),
+        remote(file(0o644, "child"), 3),
+      ),
       (PathBuf::from("x.txt"), remote(file(0o644, "x"), 4)),
       (PathBuf::from("one"), remote(folder(), 5)),
       (PathBuf::from("two"), remote(folder(), 6)),
@@ -933,7 +960,10 @@ mod tests {
           PathBuf::from("renamed/dir/child.txt"),
           remote(file(0o644, "child"), 3),
         ),
-        (PathBuf::from("renamed/dir/x.txt"), remote(file(0o644, "x"), 4)),
+        (
+          PathBuf::from("renamed/dir/x.txt"),
+          remote(file(0o644, "x"), 4),
+        ),
         (PathBuf::from("two"), remote(folder(), 5)),
         (PathBuf::from("one"), remote(folder(), 6)),
         (PathBuf::from("stays.txt"), remote(file(0o644, "s"), 7)),
@@ -955,9 +985,11 @@ mod tests {
       std::fs::read(root.join("renamed/dir/child.txt")).unwrap(),
       b"child"
     );
-    assert!(std::fs::read_dir(&root).unwrap().all(|e| {
-      !is_move_tmp(&e.unwrap().file_name())
-    }));
+    assert!(
+      std::fs::read_dir(&root)
+        .unwrap()
+        .all(|e| { !is_move_tmp(&e.unwrap().file_name()) })
+    );
 
     std::fs::remove_dir_all(&root).unwrap();
   }
@@ -968,11 +1000,23 @@ mod tests {
       (PathBuf::from("edited.txt"), remote(file(0o644, "base"), 2)),
       (PathBuf::from("chmod.txt"), remote(file(0o644, "same"), 3)),
       (PathBuf::from("deleted.txt"), remote(file(0o644, "gone"), 4)),
-      (PathBuf::from("conflict.txt"), remote(file(0o644, "base"), 5)),
-      (PathBuf::from("converged.txt"), remote(file(0o644, "base"), 6)),
-      (PathBuf::from("remote-edit.txt"), remote(file(0o644, "base"), 7)),
+      (
+        PathBuf::from("conflict.txt"),
+        remote(file(0o644, "base"), 5),
+      ),
+      (
+        PathBuf::from("converged.txt"),
+        remote(file(0o644, "base"), 6),
+      ),
+      (
+        PathBuf::from("remote-edit.txt"),
+        remote(file(0o644, "base"), 7),
+      ),
       (PathBuf::from("olddir"), remote(folder(), 8)),
-      (PathBuf::from("olddir/child.txt"), remote(file(0o644, "child"), 9)),
+      (
+        PathBuf::from("olddir/child.txt"),
+        remote(file(0o644, "child"), 9),
+      ),
     ]);
     let local = HashMap::from([
       (PathBuf::from("edited.txt"), file(0o644, "local")),
@@ -988,7 +1032,10 @@ mod tests {
       nodes: HashMap::from([
         (PathBuf::from("edited.txt"), remote(file(0o644, "base"), 2)),
         (PathBuf::from("chmod.txt"), remote(file(0o644, "same"), 3)),
-        (PathBuf::from("deleted.txt"), remote(file(0o644, "gone"), 4)),
+        (
+          PathBuf::from("deleted.txt"),
+          remote(file(0o644, "gone"), 4),
+        ),
         (
           PathBuf::from("conflict.txt"),
           remote(file(0o644, "remote"), 5),
