@@ -39,9 +39,9 @@ impl FuseFs {
   pub fn mount(
     FilesystemMountOptions {
       name,
-      id,
-      path,
-      mountpoint,
+      filesystem: id,
+      remote_path: path,
+      local_mountpoint: mountpoint,
       rw,
       interpolated,
       uid,

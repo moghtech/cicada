@@ -32,8 +32,9 @@ profile docker-cicada flags=(attach_disconnected,mediate_deleted) {
   deny @{PROC}/sysrq-trigger rwklx,
   deny @{PROC}/kcore rwklx,
 
-  # Allow FUSE mounts only
+  # Allow FUSE/TMPFS mounts only
   mount fstype=fuse.*,
+  mount fstype=fuse,
   mount fstype=fuse,
 
   # Allow access to the FUSE device

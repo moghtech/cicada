@@ -10,18 +10,18 @@ use anyhow::Context as _;
 /// destroying any inode a container mount may be pinned to. The next
 /// run refills the files in place.
 ///
-/// Does nothing if the path is not a mounted tmpfs: nothing was ever
+/// Does nothing if the path is not on a tmpfs: nothing was ever
 /// written there, and a regular directory must not be emptied.
 pub fn clear(mountpoint: &Path) {
-  match super::is_tmpfs_mountpoint(mountpoint) {
+  match super::is_on_tmpfs(mountpoint) {
     Ok(true) => {}
     Ok(false) => {
-      debug!("[TMPFS] {mountpoint:?} is not mounted, nothing to clear");
+      debug!("[TMPFS] {mountpoint:?} is not on a tmpfs, nothing to clear");
       return;
     }
     Err(e) => {
       warn!(
-        "[TMPFS] Failed to check whether {mountpoint:?} is mounted, not clearing | {e:#}"
+        "[TMPFS] Failed to check whether {mountpoint:?} is on a tmpfs, not clearing | {e:#}"
       );
       return;
     }
@@ -29,9 +29,27 @@ pub fn clear(mountpoint: &Path) {
 
   info!("[TMPFS] Clearing contents of {mountpoint:?}");
 
-  if let Err(e) = truncate_files(mountpoint) {
+  let result = match mountpoint.symlink_metadata() {
+    Ok(metadata) if metadata.is_file() => truncate_file(mountpoint),
+    Ok(metadata) if metadata.is_dir() => truncate_files(mountpoint),
+    Ok(_) => Ok(()),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    Err(e) => Err(e).with_context(|| {
+      format!("Failed to read metadata of {mountpoint:?}")
+    }),
+  };
+  if let Err(e) = result {
     error!("[TMPFS] Failed to clear {mountpoint:?} | {e:#}");
   }
+}
+
+fn truncate_file(path: &Path) -> anyhow::Result<()> {
+  std::fs::OpenOptions::new()
+    .write(true)
+    .truncate(true)
+    .open(path)
+    .with_context(|| format!("Failed to truncate {path:?}"))?;
+  Ok(())
 }
 
 /// Truncates every regular file under `dir` to zero length, recursing
@@ -50,11 +68,7 @@ pub fn truncate_files(dir: &Path) -> anyhow::Result<()> {
     if metadata.is_dir() {
       truncate_files(&path)?;
     } else if metadata.is_file() {
-      std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .with_context(|| format!("Failed to truncate {path:?}"))?;
+      truncate_file(&path)?;
     } else {
       std::fs::remove_file(&path)
         .with_context(|| format!("Failed to remove {path:?}"))?;

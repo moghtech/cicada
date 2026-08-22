@@ -24,7 +24,7 @@ impl std::fmt::Display for Unrecoverable {
 pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
   match options.kind {
     MountKind::Fuse => {
-      ensure_mountpoint_dir(&options.mountpoint)?;
+      ensure_mountpoint_dir(&options.local_mountpoint)?;
       fuse::FuseFs::mount(options)
     }
     MountKind::Tmpfs => tmpfs::mount(options),
@@ -50,7 +50,7 @@ pub fn unmount_all() {
     for options in all_options {
       s.spawn(|| match options.kind {
         MountKind::Fuse => {
-          fuse::unmount::with_retries(&options.mountpoint)
+          fuse::unmount::with_retries(&options.local_mountpoint)
         }
         MountKind::Tmpfs => {}
       });

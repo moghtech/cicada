@@ -57,7 +57,7 @@ private_key = "file:/config/keys/periphery.key"
 ## Env: CICADA_DEVICE_NAME
 # device_name = "my-device"
 
-## Specify the filesystems to mount using `filesystem_name|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
+## Specify the filesystems to mount using `filesystem_name|kind=tmpfs|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
 ##
 ## After the `filesystem_name`, the order of the parameters does not matter.
 ##
@@ -65,10 +65,15 @@ private_key = "file:/config/keys/periphery.key"
 ## If the path is ommitted, will mount to $filesystem_root/$name.
 ##
 ## The `kind` (or `type`) parameter selects the mount implementation:
-## - `tmpfs` (default): mounts a RAM backed tmpfs and keeps the source filesystem
+## - `tmpfs` (default): Uses a RAM backed tmpfs and keeps the source filesystem
 ##   contents synced into it, initially and then every `sync` (or `interval`)
 ##   duration, eg. `sync=90` (seconds), `sync=30s`, `sync=5m`, `sync=2h`, `sync=1d`
-##   (default: `default_sync_interval`). Requires root / CAP_SYS_ADMIN.
+##   (default: `default_sync_interval`). If the mountpoint is already on a tmpfs
+##   (eg. `default_mount_root = "/run/cicada"`) it is used as is, no privileges needed.
+##   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN.
+##   When `path` names a single file, the mount target is that file rather than a
+##   directory, eg. `netbird|path=config.yaml|mount=netbird/config.yaml`. This
+##   requires the target to be under an existing tmpfs.
 ##   The tmpfs lifecycle is independent of periphery (so it can be mounted into
 ##   containers): an existing tmpfs is reused on start, and on shutdown its contents
 ##   are cleared while the mount itself is left in place.
@@ -81,7 +86,6 @@ private_key = "file:/config/keys/periphery.key"
 ## Example:
 ##
 ## ```
-## default_mount_root = "/cicada"
 ## filesystems = [
 ##   "app1",                                      # mounts app1 to /cicada/app1
 ##   "app2|mount=relative/path",                  # mounts app2 to /cicada/relative/path
@@ -97,18 +101,43 @@ private_key = "file:/config/keys/periphery.key"
 ## Default: []
 filesystems = []
 
-## Specify the default filesystem mount root when
-## mount points are ommitted or relative.
-## Env: CICADA_DEFAULT_MOUNT_ROOT
-## Default: `/cicada`
-default_mount_root = "/cicada"
-
 ## The sync interval for tmpfs mounts which do not
 ## specify their own `sync` parameter.
 ## Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
 ## Env: CICADA_DEFAULT_SYNC_INTERVAL
 ## Default: `60s`
 default_sync_interval = "60s"
+
+## Specify the default filesystem mount root when
+## mount points are ommitted or relative.
+## Env: CICADA_DEFAULT_MOUNT_ROOT
+## Default: `/cicada`
+default_mount_root = "/cicada"
+
+## Permissions to ensure on the default mount root at startup,
+## as an octal mode. The root is created if missing.
+## The default only lets the periphery user (and root, eg. the
+## container runtime bind mounting sub paths) traverse it. Mounts
+## which configure another `uid` for access by host processes
+## need a traversable root, eg. `0711`.
+## Env: CICADA_DEFAULT_MOUNT_ROOT_PERM
+## Default: `0700`
+default_mount_root_perm = "0700"
+
+## User to ensure as owner of the default mount root at startup,
+## as a name or numeric uid. Empty leaves the owner unchanged.
+## Changing ownership to another user requires root.
+## Env: CICADA_DEFAULT_MOUNT_ROOT_USER
+## Default: empty
+# default_mount_root_user = "cicada"
+
+## Group to ensure on the default mount root at startup,
+## as a name or numeric gid. Empty uses the primary group of
+## `default_mount_root_user` when that is set, otherwise leaves
+## the group unchanged.
+## Env: CICADA_DEFAULT_MOUNT_ROOT_GROUP
+## Default: empty
+# default_mount_root_group = "cicada"
 
 ###########
 # LOGGING #

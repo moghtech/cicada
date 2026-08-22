@@ -87,6 +87,12 @@ pub struct Env {
   pub cicada_filesystems: Option<Vec<String>>,
   /// Override `default_mount_root`
   pub cicada_default_mount_root: Option<PathBuf>,
+  /// Override `default_mount_root_perm`
+  pub cicada_default_mount_root_perm: Option<String>,
+  /// Override `default_mount_root_user`
+  pub cicada_default_mount_root_user: Option<String>,
+  /// Override `default_mount_root_group`
+  pub cicada_default_mount_root_group: Option<String>,
   /// Override `default_sync_interval`
   pub cicada_default_sync_interval: Option<String>,
 
@@ -188,7 +194,12 @@ pub struct PeripheryConfig {
   /// - `tmpfs` (default): mounts a RAM backed tmpfs and keeps the source filesystem
   ///   contents synced into it, initially and then every `sync` (or `interval`)
   ///   duration, eg. `sync=90` (seconds), `sync=30s`, `sync=5m`, `sync=2h`, `sync=1d`
-  ///   (default: `default_sync_interval`). Requires root / CAP_SYS_ADMIN.
+  ///   (default: `default_sync_interval`). If the mountpoint is already on a tmpfs
+  ///   (eg. `default_mount_root = "/run/cicada"`) it is used as is, no privileges needed.
+  ///   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN.
+  ///   When `path` names a single file, the mount target is that file rather than a
+  ///   directory, eg. `netbird|path=config.yaml|mount=netbird/config.yaml`. This
+  ///   requires the target to be under an existing tmpfs.
   ///   The tmpfs lifecycle is independent of periphery (so it can be mounted into
   ///   containers): an existing tmpfs is reused on start, and on shutdown its contents
   ///   are cleared while the mount itself is left in place.
@@ -221,6 +232,35 @@ pub struct PeripheryConfig {
   /// Default: `/cicada`
   #[serde(default = "default_mount_root")]
   pub default_mount_root: PathBuf,
+
+  /// Permissions to ensure on the default mount root at startup,
+  /// as an octal mode. The root is created if missing.
+  ///
+  /// The default only lets the periphery user (and root, eg. the
+  /// container runtime bind mounting sub paths) traverse it. Mounts
+  /// which configure another `uid` for access by host processes
+  /// need a traversable root, eg. `0711`.
+  ///
+  /// Default: `0700`
+  #[serde(default = "default_mount_root_perm")]
+  pub default_mount_root_perm: String,
+
+  /// User to ensure as owner of the default mount root at startup,
+  /// as a name or numeric uid. Empty leaves the owner unchanged.
+  /// Changing ownership to another user requires root.
+  ///
+  /// Default: empty
+  #[serde(default)]
+  pub default_mount_root_user: String,
+
+  /// Group to ensure on the default mount root at startup,
+  /// as a name or numeric gid. Empty uses the primary group of
+  /// `default_mount_root_user` when that is set, otherwise leaves
+  /// the group unchanged.
+  ///
+  /// Default: empty
+  #[serde(default)]
+  pub default_mount_root_group: String,
 
   /// The sync interval for tmpfs mounts which do not
   /// specify their own `sync` parameter.
@@ -259,7 +299,11 @@ fn default_private_key() -> String {
 }
 
 fn default_mount_root() -> PathBuf {
-  PathBuf::from("/cicada")
+  PathBuf::from("/run/cicada")
+}
+
+fn default_mount_root_perm() -> String {
+  String::from("0700")
 }
 
 fn default_sync_interval() -> String {
@@ -278,6 +322,9 @@ impl Default for PeripheryConfig {
       device_name: Default::default(),
       core_public_key: Default::default(),
       default_mount_root: default_mount_root(),
+      default_mount_root_perm: default_mount_root_perm(),
+      default_mount_root_user: Default::default(),
+      default_mount_root_group: Default::default(),
       default_sync_interval: default_sync_interval(),
       filesystems: Default::default(),
       logging: Default::default(),
@@ -307,6 +354,9 @@ impl PeripheryConfig {
       device_name: self.device_name.clone(),
       core_public_key: self.core_public_key.clone(),
       default_mount_root: self.default_mount_root.clone(),
+      default_mount_root_perm: self.default_mount_root_perm.clone(),
+      default_mount_root_user: self.default_mount_root_user.clone(),
+      default_mount_root_group: self.default_mount_root_group.clone(),
       default_sync_interval: self.default_sync_interval.clone(),
       filesystems: self.filesystems.clone(),
       logging: self.logging.clone(),

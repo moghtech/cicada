@@ -12,9 +12,9 @@ use crate::config::periphery_config;
 #[derive(Debug, Clone)]
 pub struct FilesystemMountOptions {
   pub name: String,
-  pub id: FilesystemId,
-  pub path: Option<PathBuf>,
-  pub mountpoint: PathBuf,
+  pub filesystem: FilesystemId,
+  pub remote_path: Option<PathBuf>,
+  pub local_mountpoint: PathBuf,
   pub kind: MountKind,
   pub rw: bool,
   pub interpolated: bool,
@@ -106,9 +106,9 @@ impl FilesystemMountOptions {
 
       return Ok(FilesystemMountOptions {
         name: filesystem.name.clone(),
-        id: filesystem.id.clone(),
-        path: None,
-        mountpoint: periphery_config()
+        filesystem: filesystem.id.clone(),
+        remote_path: None,
+        local_mountpoint: periphery_config()
           .default_mount_root
           .join(filesystem_spec),
         kind: MountKind::Tmpfs,
@@ -142,6 +142,8 @@ impl FilesystemMountOptions {
     let path = kv_map
       .get("path")
       .or(kv_map.get("folder"))
+      .or(kv_map.get("file"))
+      .or(kv_map.get("remote"))
       .map(PathBuf::from);
 
     let kind = MountKind::from_str(
@@ -152,7 +154,10 @@ impl FilesystemMountOptions {
     )?;
 
     let mountpoint = periphery_config().default_mount_root.join(
-      *kv_map.get("mount").unwrap_or(&filesystem.name.as_str()),
+      *kv_map
+        .get("mount")
+        .or(kv_map.get("local"))
+        .unwrap_or(&filesystem.name.as_str()),
     );
 
     let rw = *kv_map.get("rw").unwrap_or(&"false") == "true";
@@ -236,9 +241,9 @@ impl FilesystemMountOptions {
 
     Ok(FilesystemMountOptions {
       name: filesystem.name.clone(),
-      id: filesystem.id.clone(),
-      path,
-      mountpoint,
+      filesystem: filesystem.id.clone(),
+      remote_path: path,
+      local_mountpoint: mountpoint,
       kind,
       interpolated,
       rw,

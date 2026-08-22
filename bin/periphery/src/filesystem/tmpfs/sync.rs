@@ -39,6 +39,13 @@ struct RemoteTree {
   nodes: HashMap<PathBuf, RemoteNode>,
 }
 
+/// What the mount options resolve to in Cicada: a folder, mirrored
+/// as a directory tree, or (with `path` naming a file) a single file.
+enum Remote {
+  Tree(RemoteTree),
+  File(RemoteNode),
+}
+
 /// Keeps a tmpfs mount in sync with its source filesystem.
 ///
 /// Pull is always on: the remote tree is mirrored into the tmpfs
@@ -55,11 +62,11 @@ pub struct Syncer<'a> {
   options: &'a FilesystemMountOptions,
   uid: u32,
   gid: u32,
-  /// Tree as of the last successful sync, with node ids so moves in
+  /// State as of the last successful sync, with node ids so moves in
   /// Cicada can be detected. None until the first sync completes
   /// (and after a fresh mount), which makes that sync pull only:
   /// there is no base to diff local against.
-  base: Option<HashMap<PathBuf, RemoteNode>>,
+  base: Option<Remote>,
 }
 
 impl<'a> Syncer<'a> {
@@ -76,34 +83,79 @@ impl<'a> Syncer<'a> {
     }
   }
 
-  /// Forget the last synced tree. Must be called when the tmpfs was
-  /// (re)mounted fresh, otherwise its empty contents would look like
-  /// every file was deleted locally and be pushed as deletions.
-  pub fn reset(&mut self) {
-    self.base = None;
-  }
-
   pub fn sync(&mut self) -> anyhow::Result<()> {
-    let mut remote = fetch_tree(self.options)?;
+    let remote = fetch(self.options)?;
 
-    if self.push(&remote)? {
-      // Re-fetch so server assigned ids / inodes
-      // of pushed nodes are reflected.
-      remote = fetch_tree(self.options)?;
+    // The kind of target (directory or file) is only known from the
+    // source, so the target is ensured here, after fetching. A fresh
+    // (empty) target must forget the base, otherwise its emptiness
+    // would look like everything was deleted locally and be pushed.
+    let fresh = match &remote {
+      Remote::Tree(_) => {
+        super::ensure_dir_target(self.options, self.uid, self.gid)?
+      }
+      Remote::File(_) => super::ensure_file_target(self.options)?,
+    };
+    if fresh {
+      self.base = None;
     }
 
-    if let Some(base) = &self.base {
-      apply_moves(&self.options.mountpoint, base, &remote)?;
-    }
-    prune(
-      &self.options.mountpoint,
-      Path::new(""),
-      &remote.nodes,
-      self.options.rw,
-    )?;
-    apply(self.options, &remote.nodes, self.uid, self.gid)?;
+    match remote {
+      Remote::Tree(mut tree) => {
+        let base = match &self.base {
+          Some(Remote::Tree(base)) => Some(&base.nodes),
+          // Source changed kind since last sync, nothing to diff.
+          _ => None,
+        };
 
-    self.base = Some(remote.nodes);
+        if self.push_tree(base, &tree)? {
+          // Re-fetch so server assigned ids / inodes
+          // of pushed nodes are reflected.
+          tree = match fetch(self.options)? {
+            Remote::Tree(tree) => tree,
+            Remote::File(_) => {
+              return Err(anyhow::anyhow!(
+                "Source changed from folder to file during sync"
+              ));
+            }
+          };
+        }
+
+        if let Some(base) = base {
+          apply_moves(&self.options.local_mountpoint, base, &tree)?;
+        }
+        prune(
+          &self.options.local_mountpoint,
+          Path::new(""),
+          &tree.nodes,
+          self.options.rw,
+        )?;
+        apply(self.options, &tree.nodes, self.uid, self.gid)?;
+
+        self.base = Some(Remote::Tree(tree));
+      }
+      Remote::File(mut node) => {
+        let base = match &self.base {
+          Some(Remote::File(base)) => Some(base),
+          _ => None,
+        };
+
+        if self.push_file(base, &node)? {
+          node = match fetch(self.options)? {
+            Remote::File(node) => node,
+            Remote::Tree(_) => {
+              return Err(anyhow::anyhow!(
+                "Source changed from file to folder during sync"
+              ));
+            }
+          };
+        }
+
+        apply_file(self.options, &node, self.uid, self.gid)?;
+
+        self.base = Some(Remote::File(node));
+      }
+    }
 
     Ok(())
   }
@@ -112,11 +164,18 @@ impl<'a> Syncer<'a> {
   /// Used on shutdown so rw edits made since the last sync are not
   /// lost when the tmpfs is cleared.
   pub fn flush(&mut self) -> anyhow::Result<()> {
-    if !self.options.rw || self.base.is_none() {
+    if !self.options.rw {
       return Ok(());
     }
-    let remote = fetch_tree(self.options)?;
-    self.push(&remote)?;
+    match (&self.base, fetch(self.options)?) {
+      (Some(Remote::Tree(base)), Remote::Tree(remote)) => {
+        self.push_tree(Some(&base.nodes), &remote)?;
+      }
+      (Some(Remote::File(base)), Remote::File(remote)) => {
+        self.push_file(Some(base), &remote)?;
+      }
+      _ => {}
+    }
     Ok(())
   }
 
@@ -124,15 +183,49 @@ impl<'a> Syncer<'a> {
   /// Cicada. Returns whether anything was pushed. Any push failure
   /// aborts before prune/apply, so local edits survive and are
   /// retried next cycle.
-  fn push(&self, remote: &RemoteTree) -> anyhow::Result<bool> {
+  fn push_tree(
+    &self,
+    base: Option<&HashMap<PathBuf, RemoteNode>>,
+    remote: &RemoteTree,
+  ) -> anyhow::Result<bool> {
     if !self.options.rw {
       return Ok(false);
     }
-    let Some(base) = &self.base else {
+    let Some(base) = base else {
       return Ok(false);
     };
-    let local = scan_local(&self.options.mountpoint)?;
+    let local = scan_local(&self.options.local_mountpoint)?;
     let ops = plan(base, &local, remote);
+    self.execute_ops(remote, ops)
+  }
+
+  /// Single file equivalent of [Syncer::push_tree].
+  fn push_file(
+    &self,
+    base: Option<&RemoteNode>,
+    remote: &RemoteNode,
+  ) -> anyhow::Result<bool> {
+    if !self.options.rw {
+      return Ok(false);
+    }
+    let Some(base) = base else {
+      return Ok(false);
+    };
+    let local = scan_local_file(&self.options.local_mountpoint)?;
+    let ops = plan_file(base, local.as_ref(), remote);
+    // File ops only update by id, the tree is not consulted.
+    let tree = RemoteTree {
+      root_inode: 0,
+      nodes: HashMap::new(),
+    };
+    self.execute_ops(&tree, ops)
+  }
+
+  fn execute_ops(
+    &self,
+    remote: &RemoteTree,
+    ops: Vec<Op>,
+  ) -> anyhow::Result<bool> {
     if ops.is_empty() {
       return Ok(false);
     }
@@ -146,23 +239,28 @@ impl<'a> Syncer<'a> {
   }
 }
 
-fn fetch_tree(
-  options: &FilesystemMountOptions,
-) -> anyhow::Result<RemoteTree> {
-  let root_inode = if let Some(path) = &options.path
+fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
+  let root_inode = if let Some(path) = &options.remote_path
     && path.components().count() > 0
   {
     let node = cicada()
       .read(FindNodeWithPath {
-        filesystem: options.id.clone(),
+        filesystem: options.filesystem.clone(),
         path: path.clone(),
         interpolated: options.interpolated,
       })
       .with_context(|| format!("Failed to find node at {path:?}"))?;
-    if !matches!(node.kind, NodeKind::Folder) {
-      return Err(anyhow::anyhow!(
-        "Path {path:?} resolves to a file | tmpfs mounts require a folder, use kind=fuse or mount the parent folder"
-      ));
+    if matches!(node.kind, NodeKind::File) {
+      check_decrypted(&node.data, &node.encryption_key, path)?;
+      return Ok(Remote::File(RemoteNode {
+        id: node.id,
+        inode: node.inode,
+        node: Node {
+          kind: NodeKind::File,
+          perm: node.perm.unwrap_or(0o644) as u32,
+          data: node.data.map(String::into_bytes).unwrap_or_default(),
+        },
+      }));
     }
     node.inode
   } else {
@@ -175,7 +273,7 @@ fn fetch_tree(
   while let Some((parent, rel)) = stack.pop() {
     let items = cicada()
       .read(ListNodes {
-        filesystem: options.id.clone(),
+        filesystem: options.filesystem.clone(),
         parent,
       })
       .with_context(|| {
@@ -222,16 +320,11 @@ fn fetch_tree(
             .with_context(|| {
               format!("Failed to get node data for {rel:?}")
             })?;
-          // Core returns no data (rather than an error) when the
-          // node's encryption key is not initialized. Treating that
-          // as an empty file would truncate every file in the mount,
-          // so fail the sync and keep the last good contents instead.
-          if entity.data.is_none() && entity.encryption_key.is_some()
-          {
-            return Err(anyhow::anyhow!(
-              "Encryption key not initialized for {rel:?}, keeping current tmpfs contents"
-            ));
-          }
+          check_decrypted(
+            &entity.data,
+            &entity.encryption_key,
+            &rel,
+          )?;
           Node {
             kind: NodeKind::File,
             perm: item.perm.unwrap_or(0o644) as u32,
@@ -253,7 +346,42 @@ fn fetch_tree(
     }
   }
 
-  Ok(RemoteTree { root_inode, nodes })
+  Ok(Remote::Tree(RemoteTree { root_inode, nodes }))
+}
+
+/// Core returns no data (rather than an error) when the node's
+/// encryption key is not initialized. Treating that as an empty file
+/// would truncate files in the mount, so fail the sync and keep the
+/// last good contents instead.
+fn check_decrypted(
+  data: &Option<String>,
+  encryption_key: &Option<
+    cicada_client::entities::encryption_key::EncryptionKeyId,
+  >,
+  rel: &Path,
+) -> anyhow::Result<()> {
+  if data.is_none() && encryption_key.is_some() {
+    return Err(anyhow::anyhow!(
+      "Encryption key not initialized for {rel:?}, keeping current tmpfs contents"
+    ));
+  }
+  Ok(())
+}
+
+fn scan_local_file(path: &Path) -> anyhow::Result<Option<Node>> {
+  match path.symlink_metadata() {
+    Ok(metadata) if metadata.is_file() => Ok(Some(Node {
+      kind: NodeKind::File,
+      perm: metadata.permissions().mode() & 0o777,
+      data: std::fs::read(path)
+        .with_context(|| format!("Failed to read {path:?}"))?,
+    })),
+    Ok(_) => Ok(None),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    Err(e) => Err(e).with_context(|| {
+      format!("Failed to read metadata of {path:?}")
+    }),
+  }
 }
 
 /// Scratch files which should never be pushed to Cicada,
@@ -428,6 +556,46 @@ fn plan(
   ops
 }
 
+/// Single file equivalent of [plan]. A locally deleted file is not
+/// pushed as a deletion, the target is recreated by apply instead.
+fn plan_file(
+  base: &RemoteNode,
+  local: Option<&Node>,
+  remote: &RemoteNode,
+) -> Vec<Op> {
+  let rel = PathBuf::from(".");
+  let Some(local) = local else {
+    return Vec::new();
+  };
+  if *local == base.node {
+    return Vec::new();
+  }
+  if remote.node != base.node {
+    if *local != remote.node {
+      warn!(
+        "Conflict: file changed both locally and in Cicada | keeping the Cicada version"
+      );
+    }
+    return Vec::new();
+  }
+  let mut ops = Vec::new();
+  if local.data != remote.node.data {
+    ops.push(Op::UpdateData {
+      rel: rel.clone(),
+      id: remote.id.clone(),
+      data: local.data.clone(),
+    });
+  }
+  if local.perm != remote.node.perm {
+    ops.push(Op::UpdatePerm {
+      rel,
+      id: remote.id.clone(),
+      perm: local.perm,
+    });
+  }
+  ops
+}
+
 fn execute(
   options: &FilesystemMountOptions,
   remote: &RemoteTree,
@@ -471,7 +639,7 @@ fn execute(
         info!("Creating {rel:?} in Cicada");
         let entity = cicada()
           .write(CreateNode {
-            filesystem: options.id.clone(),
+            filesystem: options.filesystem.clone(),
             parent,
             name,
             perm: Some(node.perm as u16),
@@ -665,7 +833,7 @@ fn apply(
   // Re-assert root dir ownership in case the tmpfs
   // was mounted by an earlier run with other options.
   set_owner_perm(
-    &options.mountpoint,
+    &options.local_mountpoint,
     uid,
     gid,
     super::root_mode(options.rw),
@@ -677,7 +845,7 @@ fn apply(
 
   for rel in paths {
     let node = &desired[rel].node;
-    let abs = options.mountpoint.join(rel);
+    let abs = options.local_mountpoint.join(rel);
     let perm = super::mask_rw(node.perm, options.rw);
     match node.kind {
       NodeKind::Folder => {
@@ -724,6 +892,38 @@ fn apply(
   }
 
   Ok(())
+}
+
+/// Single file equivalent of [apply]: writes the target in place
+/// when it exists (keeping its inode), creates it atomically otherwise.
+fn apply_file(
+  options: &FilesystemMountOptions,
+  remote: &RemoteNode,
+  uid: u32,
+  gid: u32,
+) -> anyhow::Result<()> {
+  let abs = &options.local_mountpoint;
+  let perm = super::mask_rw(remote.node.perm, options.rw);
+  if let Ok(current) = std::fs::read(abs) {
+    if current != remote.node.data {
+      std::fs::write(abs, &remote.node.data)
+        .with_context(|| format!("Failed to write {abs:?}"))?;
+    }
+    return set_owner_perm(abs, uid, gid, perm);
+  }
+  let name = abs
+    .file_name()
+    .context("File target has no file name")?
+    .to_string_lossy();
+  let tmp = abs
+    .parent()
+    .context("File target has no parent")?
+    .join(format!(".{name}.cicada-sync"));
+  std::fs::write(&tmp, &remote.node.data)
+    .with_context(|| format!("Failed to write {tmp:?}"))?;
+  set_owner_perm(&tmp, uid, gid, perm)?;
+  std::fs::rename(&tmp, abs)
+    .with_context(|| format!("Failed to rename {tmp:?} to {abs:?}"))
 }
 
 fn set_owner_perm(
@@ -777,9 +977,9 @@ mod tests {
   fn options(mountpoint: PathBuf) -> FilesystemMountOptions {
     FilesystemMountOptions {
       name: "test".into(),
-      id: FilesystemId("test".into()),
-      path: None,
-      mountpoint,
+      filesystem: FilesystemId("test".into()),
+      remote_path: None,
+      local_mountpoint: mountpoint,
       kind: MountKind::Tmpfs,
       rw: true,
       interpolated: false,
@@ -990,6 +1190,56 @@ mod tests {
         .unwrap()
         .all(|e| { !is_move_tmp(&e.unwrap().file_name()) })
     );
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn single_file_target_syncs_in_place_and_pushes_edits() {
+    let root = temp_root("file");
+    let target = root.join("config.yaml");
+    let mut options = options(target.clone());
+    options.remote_path = Some(PathBuf::from("config.yaml"));
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+
+    // Created atomically, then updated in place.
+    let v1 = remote(file(0o600, "a: 1"), 9);
+    apply_file(&options, &v1, uid, gid).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"a: 1");
+    assert_eq!(
+      target.metadata().unwrap().permissions().mode() & 0o777,
+      0o600
+    );
+    let first_ino = ino(&target);
+    let v2 = remote(file(0o600, "a: 2"), 9);
+    apply_file(&options, &v2, uid, gid).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"a: 2");
+    assert_eq!(ino(&target), first_ino);
+
+    // Shutdown clear keeps the inode, refill restores it.
+    super::super::clear::truncate_files(&root).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"");
+    apply_file(&options, &v2, uid, gid).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"a: 2");
+    assert_eq!(ino(&target), first_ino);
+
+    // A local edit against an unchanged remote is pushed.
+    std::fs::write(&target, "a: 3").unwrap();
+    let local = scan_local_file(&target).unwrap();
+    let ops = plan_file(&v2, local.as_ref(), &v2);
+    assert!(matches!(
+      ops.as_slice(),
+      [Op::UpdateData { data, .. }] if data == b"a: 3"
+    ));
+
+    // Changed on both sides: Cicada wins, nothing pushed.
+    let v3 = remote(file(0o600, "a: remote"), 9);
+    assert!(plan_file(&v2, local.as_ref(), &v3).is_empty());
+
+    // No local file: nothing to push (apply recreates it).
+    std::fs::remove_file(&target).unwrap();
+    assert!(plan_file(&v2, None, &v2).is_empty());
 
     std::fs::remove_dir_all(&root).unwrap();
   }

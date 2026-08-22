@@ -1,8 +1,4 @@
-use std::{
-  ffi::CString,
-  os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
-  path::Path,
-};
+use std::{ffi::CString, os::unix::ffi::OsStrExt as _, path::Path};
 
 use anyhow::Context as _;
 
@@ -14,9 +10,10 @@ pub mod sync;
 /// TMPFS_MAGIC from linux/magic.h
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 
-/// Mounts a tmpfs at the mountpoint (reusing one that is already
-/// mounted, eg. from a previous run) and keeps its contents synced to
-/// the source filesystem. Blocks until shutdown, re-checking the mount
+/// Keeps a RAM backed directory synced to the source filesystem.
+/// The mountpoint is used as is when it is already on a tmpfs (one
+/// from a previous run, or a directory under a system tmpfs such as
+/// /run), otherwise a tmpfs is mounted there. Blocks until shutdown, re-checking the mount
 /// and re-syncing contents every `sync_interval`. On shutdown the
 /// contents are cleared but the tmpfs itself is left mounted.
 pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
@@ -33,8 +30,8 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
   info!(
     "[TMPFS] Mounting {} ({}) to {:?} as {uid}:{gid} with rw={}, sync={}s",
     options.name,
-    options.id.0,
-    options.mountpoint,
+    options.filesystem.0,
+    options.local_mountpoint,
     options.rw,
     options.sync_interval.as_secs()
   );
@@ -47,14 +44,7 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
       break;
     }
 
-    if let Err(e) =
-      ensure_mounted(&options, uid, gid).and_then(|fresh| {
-        if fresh {
-          syncer.reset();
-        }
-        syncer.sync()
-      })
-    {
+    if let Err(e) = syncer.sync() {
       // Until the first successful sync the tmpfs may be empty, so
       // fail out to the caller's backoff loop instead of exposing an
       // empty filesystem for a full sync interval.
@@ -86,24 +76,36 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
       );
     }
   }
-  clear::clear(&options.mountpoint);
+  clear::clear(&options.local_mountpoint);
 
   Ok(())
 }
 
-/// Returns whether a fresh (empty) tmpfs was mounted,
-/// as opposed to an existing one being reused.
-fn ensure_mounted(
+/// Ensures the mountpoint is a RAM backed directory, mounting a
+/// tmpfs if needed. Returns whether it is fresh (empty): a new mount
+/// or a directory just created, as opposed to one being reused.
+pub(super) fn ensure_dir_target(
   options: &FilesystemMountOptions,
   uid: u32,
   gid: u32,
 ) -> anyhow::Result<bool> {
-  let mountpoint = &options.mountpoint;
+  let mountpoint = &options.local_mountpoint;
 
+  let existed = mountpoint.exists();
   crate::filesystem::ensure_mountpoint_dir(mountpoint)?;
 
-  if is_tmpfs_mountpoint(mountpoint)? {
-    return Ok(false);
+  // Already RAM backed: either a tmpfs from a previous run, or a
+  // directory under an existing tmpfs such as /run. Use it as is,
+  // no privileges needed. A directory just created under a parent
+  // tmpfs is as fresh (empty) as a new mount.
+  if is_on_tmpfs(mountpoint)? {
+    if !existed {
+      info!(
+        "[TMPFS] Created {mountpoint:?} on existing tmpfs for {}",
+        options.name
+      );
+    }
+    return Ok(!existed);
   }
 
   let source = CString::new(options.name.as_str())
@@ -133,7 +135,7 @@ fn ensure_mounted(
       e = e.context(crate::filesystem::Unrecoverable);
     }
     return Err(e.context(format!(
-      "[TMPFS] Failed to mount tmpfs at {mountpoint:?} | mounting tmpfs requires root or CAP_SYS_ADMIN"
+      "[TMPFS] Failed to mount tmpfs at {mountpoint:?} | mounting tmpfs requires root or CAP_SYS_ADMIN, or use a mount root on an existing tmpfs such as /run/cicada"
     )));
   }
 
@@ -145,10 +147,53 @@ fn ensure_mounted(
   Ok(true)
 }
 
-/// A path merely living on a tmpfs (e.g. nested under another mount)
-/// is not enough: it only counts as mounted if the path itself is a
-/// mountpoint, i.e. sits on a different device than its parent.
-pub fn is_tmpfs_mountpoint(path: &Path) -> anyhow::Result<bool> {
+/// Ensures the parent of a single file target is a RAM backed
+/// directory. A tmpfs can only be mounted on a directory, so file
+/// targets must live on an existing tmpfs such as /run. Returns
+/// whether the target is fresh (did not exist yet).
+pub(super) fn ensure_file_target(
+  options: &FilesystemMountOptions,
+) -> anyhow::Result<bool> {
+  let mountpoint = &options.local_mountpoint;
+  let parent = mountpoint
+    .parent()
+    .filter(|parent| !parent.as_os_str().is_empty())
+    .with_context(|| {
+      format!("File target {mountpoint:?} has no parent directory")
+    })?;
+  std::fs::create_dir_all(parent).with_context(|| {
+    format!("Failed to create directory {parent:?}")
+  })?;
+  if !is_on_tmpfs(parent)? {
+    return Err(
+      anyhow::anyhow!(
+        "[TMPFS] {parent:?} is not on a tmpfs | a single file target must be under an existing tmpfs, eg. default_mount_root = \"/run/cicada\""
+      )
+      .context(crate::filesystem::Unrecoverable),
+    );
+  }
+  match mountpoint.symlink_metadata() {
+    Ok(metadata) if metadata.is_file() => Ok(false),
+    Ok(metadata) if metadata.is_dir() => Err(anyhow::anyhow!(
+      "[TMPFS] {mountpoint:?} is a directory, but the source path is a file"
+    )),
+    Ok(_) => {
+      // Symlink or special file: not ours, replace it.
+      std::fs::remove_file(mountpoint).with_context(|| {
+        format!("Failed to remove {mountpoint:?}")
+      })?;
+      Ok(true)
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+    Err(e) => Err(e).with_context(|| {
+      format!("Failed to read metadata of {mountpoint:?}")
+    }),
+  }
+}
+
+/// Whether the path is RAM backed: its own tmpfs mount, or a
+/// directory inside a larger tmpfs (eg. under /run or /dev/shm).
+pub fn is_on_tmpfs(path: &Path) -> anyhow::Result<bool> {
   let cpath = CString::new(path.as_os_str().as_bytes())
     .context("Mountpoint contains a null byte")?;
   let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
@@ -156,23 +201,7 @@ pub fn is_tmpfs_mountpoint(path: &Path) -> anyhow::Result<bool> {
     return Err(std::io::Error::last_os_error())
       .with_context(|| format!("Failed to statfs {path:?}"));
   }
-  if stat.f_type as i64 != TMPFS_MAGIC {
-    return Ok(false);
-  }
-  let Some(parent) = path.parent() else {
-    return Ok(true);
-  };
-  let dev = path
-    .metadata()
-    .with_context(|| format!("Failed to read metadata of {path:?}"))?
-    .dev();
-  let parent_dev = parent
-    .metadata()
-    .with_context(|| {
-      format!("Failed to read metadata of {parent:?}")
-    })?
-    .dev();
-  Ok(dev != parent_dev)
+  Ok(stat.f_type as i64 == TMPFS_MAGIC)
 }
 
 fn root_mode(rw: bool) -> u32 {
