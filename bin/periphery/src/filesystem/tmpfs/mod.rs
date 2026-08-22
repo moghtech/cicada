@@ -2,22 +2,23 @@ use std::{
   ffi::CString,
   os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
   path::Path,
-  sync::atomic::Ordering,
 };
 
 use anyhow::Context as _;
 
 use crate::options::FilesystemMountOptions;
 
+pub mod clear;
 pub mod sync;
-pub mod unmount;
 
 /// TMPFS_MAGIC from linux/magic.h
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 
-/// Mounts a tmpfs at the mountpoint and keeps its contents synced to
+/// Mounts a tmpfs at the mountpoint (reusing one that is already
+/// mounted, eg. from a previous run) and keeps its contents synced to
 /// the source filesystem. Blocks until shutdown, re-checking the mount
-/// and re-syncing contents every `sync_interval`.
+/// and re-syncing contents every `sync_interval`. On shutdown the
+/// contents are cleared but the tmpfs itself is left mounted.
 pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
   let uid = options.uid.unwrap_or_else(|| unsafe { libc::getuid() });
   let gid = options.gid.unwrap_or_else(|| unsafe { libc::getgid() });
@@ -42,12 +43,12 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
   let mut synced = false;
 
   loop {
-    if crate::SHOULD_SHUTDOWN.load(Ordering::SeqCst) {
-      return Ok(());
+    if crate::should_shutdown() {
+      break;
     }
 
-    if let Err(e) = ensure_mounted(&options, uid, gid)
-      .and_then(|fresh| {
+    if let Err(e) =
+      ensure_mounted(&options, uid, gid).and_then(|fresh| {
         if fresh {
           syncer.reset();
         }
@@ -60,15 +61,34 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
       if !synced {
         return Err(e);
       }
-      error!("[TMPFS] Failed to sync filesystem {} | {e:#}", options.name);
+      error!(
+        "[TMPFS] Failed to sync filesystem {} | {e:#}",
+        options.name
+      );
     } else {
       synced = true;
     }
 
     if crate::sleep_unless_shutdown(options.sync_interval) {
-      return Ok(());
+      break;
     }
   }
+
+  // Shutdown cleanup is owned by this thread, strictly after the last
+  // sync: a concurrent clear while the flush scans local state would
+  // look like every file was deleted locally and push deletions.
+  if options.rw {
+    info!("[TMPFS] Pushing final local changes for {}", options.name);
+    if let Err(e) = syncer.flush() {
+      error!(
+        "[TMPFS] Failed to push final local changes for {} | {e:#}",
+        options.name
+      );
+    }
+  }
+  clear::clear(&options.mountpoint);
+
+  Ok(())
 }
 
 /// Returns whether a fresh (empty) tmpfs was mounted,
@@ -117,7 +137,10 @@ fn ensure_mounted(
     )));
   }
 
-  info!("[TMPFS] Mounted tmpfs for {} at {mountpoint:?}", options.name);
+  info!(
+    "[TMPFS] Mounted tmpfs for {} at {mountpoint:?}",
+    options.name
+  );
 
   Ok(true)
 }

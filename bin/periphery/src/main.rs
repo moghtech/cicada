@@ -109,7 +109,9 @@ async fn main() -> anyhow::Result<()> {
       // Unmounting blocks (and may talk to Core), so keep it
       // off the async runtime threads.
       tokio::task::spawn_blocking(filesystem::unmount_all).await?;
-      match tokio::time::timeout(Duration::from_secs(5), &mut app).await {
+      // Tmpfs mounts push pending rw changes to Core and clear
+      // themselves during this wait, so allow for a few requests.
+      match tokio::time::timeout(Duration::from_secs(15), &mut app).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(e))) => {
           warn!("App exited with error during shutdown | {e:#}")
@@ -119,7 +121,9 @@ async fn main() -> anyhow::Result<()> {
           // Blocking threads (a FUSE session, a sync mid request) can
           // outlive the timeout, and dropping the runtime would wait
           // on them indefinitely. Unmounting is done, so just exit.
-          warn!("Timed out waiting for filesystems to stop, exiting");
+          warn!(
+            "Timed out waiting for filesystems to stop, exiting | tmpfs contents may not have been cleared"
+          );
           std::process::exit(1);
         }
       }

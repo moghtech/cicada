@@ -31,7 +31,13 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
   }
 }
 
-/// Unmounts every configured filesystem. Blocking.
+/// Unmounts every configured FUSE filesystem, which also ends their
+/// blocked mount threads. Blocking.
+///
+/// Tmpfs mounts are left in place (their lifecycle is independent of
+/// this process). Their final push and clear is done by their own
+/// mount thread once it observes shutdown, so nothing races the
+/// sync state here.
 pub fn unmount_all() {
   // If the mount options were never loaded, nothing was mounted.
   // Loading them here would also make a blocking request to Core.
@@ -46,9 +52,7 @@ pub fn unmount_all() {
         MountKind::Fuse => {
           fuse::unmount::with_retries(&options.mountpoint)
         }
-        MountKind::Tmpfs => {
-          tmpfs::unmount::with_retries(&options.mountpoint)
-        }
+        MountKind::Tmpfs => {}
       });
     }
   });

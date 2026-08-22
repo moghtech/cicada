@@ -1,0 +1,64 @@
+use std::path::Path;
+
+use anyhow::Context as _;
+
+/// Empties every file inside the tmpfs, leaving the mount, the folder
+/// tree and the files themselves in place. The tmpfs lifecycle is
+/// intentionally independent of this process (it may be bind mounted
+/// into containers, as may its sub folders and files), so shutdown
+/// only takes the synced contents and secrets out of RAM without
+/// destroying any inode a container mount may be pinned to. The next
+/// run refills the files in place.
+///
+/// Does nothing if the path is not a mounted tmpfs: nothing was ever
+/// written there, and a regular directory must not be emptied.
+pub fn clear(mountpoint: &Path) {
+  match super::is_tmpfs_mountpoint(mountpoint) {
+    Ok(true) => {}
+    Ok(false) => {
+      debug!("[TMPFS] {mountpoint:?} is not mounted, nothing to clear");
+      return;
+    }
+    Err(e) => {
+      warn!(
+        "[TMPFS] Failed to check whether {mountpoint:?} is mounted, not clearing | {e:#}"
+      );
+      return;
+    }
+  }
+
+  info!("[TMPFS] Clearing contents of {mountpoint:?}");
+
+  if let Err(e) = truncate_files(mountpoint) {
+    error!("[TMPFS] Failed to clear {mountpoint:?} | {e:#}");
+  }
+}
+
+/// Truncates every regular file under `dir` to zero length, recursing
+/// into folders. Symlinks and special files are removed, they cannot
+/// hold synced contents and are not preserved by sync anyway.
+pub fn truncate_files(dir: &Path) -> anyhow::Result<()> {
+  let entries = std::fs::read_dir(dir)
+    .with_context(|| format!("Failed to read directory {dir:?}"))?;
+  for entry in entries {
+    let entry = entry
+      .with_context(|| format!("Failed to read entry in {dir:?}"))?;
+    let path = entry.path();
+    let metadata = entry
+      .metadata()
+      .with_context(|| format!("Failed to read metadata of {path:?}"))?;
+    if metadata.is_dir() {
+      truncate_files(&path)?;
+    } else if metadata.is_file() {
+      std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .with_context(|| format!("Failed to truncate {path:?}"))?;
+    } else {
+      std::fs::remove_file(&path)
+        .with_context(|| format!("Failed to remove {path:?}"))?;
+    }
+  }
+  Ok(())
+}

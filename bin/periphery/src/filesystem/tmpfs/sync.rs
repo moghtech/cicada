@@ -5,6 +5,9 @@ use std::{
   path::{Path, PathBuf},
 };
 
+/// Prefix of the temporary names used while moving entries.
+const MOVE_TMP_PREFIX: &str = ".cicada-move-";
+
 use anyhow::Context as _;
 use cicada_client::{
   api::{
@@ -43,14 +46,20 @@ struct RemoteTree {
 /// pushed to Cicada first, using a three way comparison against
 /// the tree as of the last sync. When a path changed on both sides,
 /// the Cicada version wins.
+///
+/// Local files and folders are modified in place wherever possible
+/// (in place writes, renames for nodes moved in Cicada) so their
+/// kernel inodes stay stable, keeping bind mounts of sub paths into
+/// containers valid across syncs and restarts.
 pub struct Syncer<'a> {
   options: &'a FilesystemMountOptions,
   uid: u32,
   gid: u32,
-  /// Tree contents as of the last successful sync. None until the
-  /// first sync completes (and after a fresh mount), which makes
-  /// that sync pull only: there is no base to diff local against.
-  base: Option<HashMap<PathBuf, Node>>,
+  /// Tree as of the last successful sync, with node ids so moves in
+  /// Cicada can be detected. None until the first sync completes
+  /// (and after a fresh mount), which makes that sync pull only:
+  /// there is no base to diff local against.
+  base: Option<HashMap<PathBuf, RemoteNode>>,
 }
 
 impl<'a> Syncer<'a> {
@@ -77,26 +86,15 @@ impl<'a> Syncer<'a> {
   pub fn sync(&mut self) -> anyhow::Result<()> {
     let mut remote = fetch_tree(self.options)?;
 
-    if self.options.rw
-      && let Some(base) = &self.base
-    {
-      let local = scan_local(&self.options.mountpoint)?;
-      let ops = plan(base, &local, &remote);
-      if !ops.is_empty() {
-        info!(
-          "Filesystem {}: pushing {} local change(s) to Cicada",
-          self.options.name,
-          ops.len()
-        );
-        // Any push failure aborts the sync before prune/apply, so
-        // the local edits survive and are retried next cycle.
-        execute(self.options, &remote, ops)?;
-        // Re-fetch so server assigned ids / inodes
-        // of pushed nodes are reflected.
-        remote = fetch_tree(self.options)?;
-      }
+    if self.push(&remote)? {
+      // Re-fetch so server assigned ids / inodes
+      // of pushed nodes are reflected.
+      remote = fetch_tree(self.options)?;
     }
 
+    if let Some(base) = &self.base {
+      apply_moves(&self.options.mountpoint, base, &remote)?;
+    }
     prune(
       &self.options.mountpoint,
       Path::new(""),
@@ -105,15 +103,46 @@ impl<'a> Syncer<'a> {
     )?;
     apply(self.options, &remote.nodes, self.uid, self.gid)?;
 
-    self.base = Some(
-      remote
-        .nodes
-        .into_iter()
-        .map(|(rel, remote)| (rel, remote.node))
-        .collect(),
-    );
+    self.base = Some(remote.nodes);
 
     Ok(())
+  }
+
+  /// Pushes local changes to Cicada without pulling anything back.
+  /// Used on shutdown so rw edits made since the last sync are not
+  /// lost when the tmpfs is cleared.
+  pub fn flush(&mut self) -> anyhow::Result<()> {
+    if !self.options.rw || self.base.is_none() {
+      return Ok(());
+    }
+    let remote = fetch_tree(self.options)?;
+    self.push(&remote)?;
+    Ok(())
+  }
+
+  /// With `rw` and a base to diff against, pushes local changes to
+  /// Cicada. Returns whether anything was pushed. Any push failure
+  /// aborts before prune/apply, so local edits survive and are
+  /// retried next cycle.
+  fn push(&self, remote: &RemoteTree) -> anyhow::Result<bool> {
+    if !self.options.rw {
+      return Ok(false);
+    }
+    let Some(base) = &self.base else {
+      return Ok(false);
+    };
+    let local = scan_local(&self.options.mountpoint)?;
+    let ops = plan(base, &local, remote);
+    if ops.is_empty() {
+      return Ok(false);
+    }
+    info!(
+      "Filesystem {}: pushing {} local change(s) to Cicada",
+      self.options.name,
+      ops.len()
+    );
+    execute(self.options, remote, ops)?;
+    Ok(true)
   }
 }
 
@@ -212,13 +241,19 @@ fn fetch_tree(
 
 /// Scratch files which should never be pushed to Cicada,
 /// nor pruned out from under a running editor.
-fn is_ignored(name: &OsStr) -> bool {
+fn is_scratch(name: &OsStr) -> bool {
   let name = name.to_string_lossy();
   name.ends_with(".cicada-sync")
     || name.ends_with('~')
     || name.ends_with(".swp")
     || name.ends_with(".swx")
     || name.starts_with(".#")
+}
+
+/// Temporary names from an interrupted move. Never pushed to
+/// Cicada, but pruned like anything else not in the source.
+fn is_move_tmp(name: &OsStr) -> bool {
+  name.to_string_lossy().starts_with(MOVE_TMP_PREFIX)
 }
 
 fn scan_local(
@@ -235,7 +270,9 @@ fn scan_local(
       let entry = entry.with_context(|| {
         format!("Failed to read entry in {abs_dir:?}")
       })?;
-      if is_ignored(&entry.file_name()) {
+      if is_scratch(&entry.file_name())
+        || is_move_tmp(&entry.file_name())
+      {
         continue;
       }
       let rel = rel_dir.join(entry.file_name());
@@ -300,7 +337,7 @@ enum Op {
 /// local changes. Creates / updates come parents first, deletes come
 /// children first.
 fn plan(
-  base: &HashMap<PathBuf, Node>,
+  base: &HashMap<PathBuf, RemoteNode>,
   local: &HashMap<PathBuf, Node>,
   remote: &RemoteTree,
 ) -> Vec<Op> {
@@ -315,7 +352,7 @@ fn plan(
   let mut deletes = Vec::new();
 
   for (_, rel) in paths {
-    let b = base.get(&rel);
+    let b = base.get(&rel).map(|b| &b.node);
     let l = local.get(&rel);
     let r = remote.nodes.get(&rel);
     let r_node = r.map(|r| &r.node);
@@ -469,6 +506,91 @@ fn execute(
   Ok(())
 }
 
+/// Renames local entries whose node moved to a different path in
+/// Cicada since the last sync, instead of letting prune/apply delete
+/// and recreate them. A rename keeps the kernel inode, so a bind
+/// mount of that folder or file into a container stays valid.
+///
+/// Moves go through temporary names in two phases: first every
+/// source is moved out (deepest first, so children leave a folder
+/// before the folder itself moves), then each is moved to its
+/// destination (shallowest first, so parents exist). This handles
+/// nested moves, chains and swaps without special casing.
+fn apply_moves(
+  mountpoint: &Path,
+  base: &HashMap<PathBuf, RemoteNode>,
+  remote: &RemoteTree,
+) -> anyhow::Result<()> {
+  let remote_by_id = remote
+    .nodes
+    .iter()
+    .map(|(rel, node)| (node.id.0.as_str(), (rel, node)))
+    .collect::<HashMap<_, _>>();
+
+  let mut moves = Vec::new();
+  for (old, b) in base {
+    let Some((new, r)) = remote_by_id.get(b.id.0.as_str()) else {
+      continue;
+    };
+    if *new == old || r.node.kind != b.node.kind {
+      continue;
+    }
+    // Only move what is still the entry we synced there.
+    let Ok(metadata) = mountpoint.join(old).symlink_metadata() else {
+      continue;
+    };
+    let same_kind = match b.node.kind {
+      NodeKind::Folder => metadata.is_dir(),
+      NodeKind::File => metadata.is_file(),
+    };
+    if same_kind {
+      moves.push((old.clone(), (*new).clone()));
+    }
+  }
+  if moves.is_empty() {
+    return Ok(());
+  }
+
+  // Phase 1: deepest sources first, out to temporary names.
+  moves.sort_by_key(|(old, _)| std::cmp::Reverse(old.components().count()));
+  let mut staged = Vec::new();
+  for (i, (old, new)) in moves.into_iter().enumerate() {
+    let tmp = mountpoint.join(format!("{MOVE_TMP_PREFIX}{i}"));
+    let abs_old = mountpoint.join(&old);
+    std::fs::rename(&abs_old, &tmp).with_context(|| {
+      format!("Failed to move {abs_old:?} to {tmp:?}")
+    })?;
+    info!("Moving {old:?} to {new:?}");
+    staged.push((tmp, new));
+  }
+
+  // Phase 2: shallowest destinations first, into place.
+  staged.sort_by_key(|(_, new)| new.components().count());
+  for (tmp, new) in staged {
+    let abs_new = mountpoint.join(&new);
+    if let Some(parent) = abs_new.parent() {
+      std::fs::create_dir_all(parent).with_context(|| {
+        format!("Failed to create directory {parent:?}")
+      })?;
+    }
+    // Whatever sits at the destination is not in the source at this
+    // path any more (the moved node is), so it would be pruned.
+    if let Ok(metadata) = abs_new.symlink_metadata() {
+      if metadata.is_dir() {
+        std::fs::remove_dir_all(&abs_new)
+      } else {
+        std::fs::remove_file(&abs_new)
+      }
+      .with_context(|| format!("Failed to remove {abs_new:?}"))?;
+    }
+    std::fs::rename(&tmp, &abs_new).with_context(|| {
+      format!("Failed to move {tmp:?} to {abs_new:?}")
+    })?;
+  }
+
+  Ok(())
+}
+
 /// Removes local entries that are not in the desired tree, or whose
 /// kind (file vs folder) does not match. Mismatches are recreated by
 /// [apply]. With `rw`, editor scratch files are left alone.
@@ -485,7 +607,7 @@ fn prune(
     let entry = entry.with_context(|| {
       format!("Failed to read entry in {abs_dir:?}")
     })?;
-    if rw && is_ignored(&entry.file_name()) {
+    if rw && is_scratch(&entry.file_name()) {
       continue;
     }
     let abs = entry.path();
@@ -546,14 +668,20 @@ fn apply(
         set_owner_perm(&abs, uid, gid, perm)?;
       }
       NodeKind::File => {
-        let unchanged = std::fs::read(&abs)
-          .map(|current| current == node.data)
-          .unwrap_or(false);
-        if unchanged {
+        // Prune already removed anything at this path which is
+        // not a regular file, so an existing entry is one.
+        if let Ok(current) = std::fs::read(&abs) {
+          if current != node.data {
+            // In place, so the inode (and any bind mount of this
+            // file into a container) is preserved. Readers may
+            // briefly observe a truncated file.
+            std::fs::write(&abs, &node.data)
+              .with_context(|| format!("Failed to write {abs:?}"))?;
+          }
           set_owner_perm(&abs, uid, gid, perm)?;
           continue;
         }
-        // Write to a temp file and rename over the target so
+        // New file: write to a temp file and rename into place so
         // readers never observe partial contents. Stray temp
         // files from a crash are cleaned up by the next prune.
         let name = rel
@@ -594,7 +722,7 @@ fn set_owner_perm(
 
 #[cfg(test)]
 mod tests {
-  use std::time::Duration;
+  use std::{os::unix::fs::MetadataExt as _, time::Duration};
 
   use cicada_client::entities::filesystem::FilesystemId;
 
@@ -641,12 +769,21 @@ mod tests {
     }
   }
 
-  #[test]
-  fn prune_and_apply_mirror_source_exactly() {
+  fn temp_root(name: &str) -> PathBuf {
     let root = std::env::temp_dir()
-      .join(format!("cicada-tmpfs-test-{}", std::process::id()));
+      .join(format!("cicada-tmpfs-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
+    root
+  }
+
+  fn ino(path: &Path) -> u64 {
+    path.metadata().unwrap().ino()
+  }
+
+  #[test]
+  fn prune_and_apply_mirror_source_exactly() {
+    let root = temp_root("mirror");
 
     // Entries not in the source, a folder where a file
     // is expected, a file with stale contents, and an
@@ -656,6 +793,7 @@ mod tests {
     std::fs::create_dir(root.join("file.txt")).unwrap();
     std::fs::write(root.join("stale.txt"), "old").unwrap();
     std::fs::write(root.join(".stale.txt.swp"), "swap").unwrap();
+    let stale_ino = ino(&root.join("stale.txt"));
 
     let desired = HashMap::from([
       (PathBuf::from("file.txt"), remote(file(0o644, "contents"), 2)),
@@ -681,10 +819,7 @@ mod tests {
       std::fs::read(root.join("file.txt")).unwrap(),
       b"contents"
     );
-    assert_eq!(
-      std::fs::read(root.join("stale.txt")).unwrap(),
-      b"new"
-    );
+    assert_eq!(std::fs::read(root.join("stale.txt")).unwrap(), b"new");
     assert_eq!(
       std::fs::read(root.join("sub/nested.txt")).unwrap(),
       b"nested"
@@ -699,6 +834,8 @@ mod tests {
         & 0o777,
       0o600
     );
+    // Updated in place: same inode as before the sync.
+    assert_eq!(ino(&root.join("stale.txt")), stale_ino);
 
     // A second pass over an in-sync tree changes nothing.
     prune(&root, Path::new(""), &desired, true).unwrap();
@@ -721,16 +858,112 @@ mod tests {
   }
 
   #[test]
+  fn clear_and_refill_keep_inodes() {
+    let root = temp_root("clear");
+    let desired = HashMap::from([
+      (PathBuf::from("sub"), remote(folder(), 2)),
+      (PathBuf::from("sub/a.txt"), remote(file(0o644, "aaa"), 3)),
+      (PathBuf::from("b.txt"), remote(file(0o644, "bbb"), 4)),
+    ]);
+    let options = options(root.clone());
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+
+    apply(&options, &desired, uid, gid).unwrap();
+    let sub_ino = ino(&root.join("sub"));
+    let a_ino = ino(&root.join("sub/a.txt"));
+    let b_ino = ino(&root.join("b.txt"));
+
+    super::super::clear::truncate_files(&root).unwrap();
+    assert!(root.join("sub").is_dir());
+    assert_eq!(std::fs::read(root.join("sub/a.txt")).unwrap(), b"");
+    assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"");
+
+    // Next run: pull only, refills in place.
+    prune(&root, Path::new(""), &desired, true).unwrap();
+    apply(&options, &desired, uid, gid).unwrap();
+    assert_eq!(std::fs::read(root.join("sub/a.txt")).unwrap(), b"aaa");
+    assert_eq!(ino(&root.join("sub")), sub_ino);
+    assert_eq!(ino(&root.join("sub/a.txt")), a_ino);
+    assert_eq!(ino(&root.join("b.txt")), b_ino);
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn moves_in_cicada_rename_locally_keeping_inodes() {
+    let root = temp_root("moves");
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let options = options(root.clone());
+
+    // Last sync: dir/ with a child, plus x.txt, y.txt and swap/ pair.
+    let base = HashMap::from([
+      (PathBuf::from("dir"), remote(folder(), 2)),
+      (PathBuf::from("dir/child.txt"), remote(file(0o644, "child"), 3)),
+      (PathBuf::from("x.txt"), remote(file(0o644, "x"), 4)),
+      (PathBuf::from("one"), remote(folder(), 5)),
+      (PathBuf::from("two"), remote(folder(), 6)),
+      (PathBuf::from("stays.txt"), remote(file(0o644, "s"), 7)),
+    ]);
+    apply(&options, &base, uid, gid).unwrap();
+    let dir_ino = ino(&root.join("dir"));
+    let child_ino = ino(&root.join("dir/child.txt"));
+    let x_ino = ino(&root.join("x.txt"));
+    let one_ino = ino(&root.join("one"));
+    let two_ino = ino(&root.join("two"));
+
+    // In Cicada since: dir -> renamed/dir (into a new folder),
+    // x.txt -> renamed/dir/x.txt, one <-> two swapped.
+    let remote = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("renamed"), remote(folder(), 8)),
+        (PathBuf::from("renamed/dir"), remote(folder(), 2)),
+        (
+          PathBuf::from("renamed/dir/child.txt"),
+          remote(file(0o644, "child"), 3),
+        ),
+        (PathBuf::from("renamed/dir/x.txt"), remote(file(0o644, "x"), 4)),
+        (PathBuf::from("two"), remote(folder(), 5)),
+        (PathBuf::from("one"), remote(folder(), 6)),
+        (PathBuf::from("stays.txt"), remote(file(0o644, "s"), 7)),
+      ]),
+    };
+
+    apply_moves(&root, &base, &remote).unwrap();
+    prune(&root, Path::new(""), &remote.nodes, true).unwrap();
+    apply(&options, &remote.nodes, uid, gid).unwrap();
+
+    assert!(!root.join("dir").exists());
+    assert!(!root.join("x.txt").exists());
+    assert_eq!(ino(&root.join("renamed/dir")), dir_ino);
+    assert_eq!(ino(&root.join("renamed/dir/child.txt")), child_ino);
+    assert_eq!(ino(&root.join("renamed/dir/x.txt")), x_ino);
+    assert_eq!(ino(&root.join("two")), one_ino);
+    assert_eq!(ino(&root.join("one")), two_ino);
+    assert_eq!(
+      std::fs::read(root.join("renamed/dir/child.txt")).unwrap(),
+      b"child"
+    );
+    assert!(std::fs::read_dir(&root).unwrap().all(|e| {
+      !is_move_tmp(&e.unwrap().file_name())
+    }));
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
   fn plan_pushes_local_changes_and_lets_remote_win_conflicts() {
     let base = HashMap::from([
-      (PathBuf::from("edited.txt"), file(0o644, "base")),
-      (PathBuf::from("chmod.txt"), file(0o644, "same")),
-      (PathBuf::from("deleted.txt"), file(0o644, "gone")),
-      (PathBuf::from("conflict.txt"), file(0o644, "base")),
-      (PathBuf::from("converged.txt"), file(0o644, "base")),
-      (PathBuf::from("remote-edit.txt"), file(0o644, "base")),
-      (PathBuf::from("olddir"), folder()),
-      (PathBuf::from("olddir/child.txt"), file(0o644, "child")),
+      (PathBuf::from("edited.txt"), remote(file(0o644, "base"), 2)),
+      (PathBuf::from("chmod.txt"), remote(file(0o644, "same"), 3)),
+      (PathBuf::from("deleted.txt"), remote(file(0o644, "gone"), 4)),
+      (PathBuf::from("conflict.txt"), remote(file(0o644, "base"), 5)),
+      (PathBuf::from("converged.txt"), remote(file(0o644, "base"), 6)),
+      (PathBuf::from("remote-edit.txt"), remote(file(0o644, "base"), 7)),
+      (PathBuf::from("olddir"), remote(folder(), 8)),
+      (PathBuf::from("olddir/child.txt"), remote(file(0o644, "child"), 9)),
     ]);
     let local = HashMap::from([
       (PathBuf::from("edited.txt"), file(0o644, "local")),
@@ -800,9 +1033,13 @@ mod tests {
   #[test]
   fn plan_is_empty_when_nothing_changed_locally() {
     let base = HashMap::from([
-      (PathBuf::from("a.txt"), file(0o644, "a")),
-      (PathBuf::from("b.txt"), file(0o644, "b")),
+      (PathBuf::from("a.txt"), remote(file(0o644, "a"), 2)),
+      (PathBuf::from("b.txt"), remote(file(0o644, "b"), 3)),
     ]);
+    let local = base
+      .iter()
+      .map(|(rel, r)| (rel.clone(), r.node.clone()))
+      .collect();
     let remote = RemoteTree {
       root_inode: 1,
       nodes: HashMap::from([
@@ -811,6 +1048,6 @@ mod tests {
         (PathBuf::from("c.txt"), remote(file(0o644, "added"), 4)),
       ]),
     };
-    assert!(plan(&base, &base, &remote).is_empty());
+    assert!(plan(&base, &local, &remote).is_empty());
   }
 }
