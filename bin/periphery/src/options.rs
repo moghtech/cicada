@@ -153,12 +153,19 @@ impl FilesystemMountOptions {
         .unwrap_or(&"tmpfs"),
     )?;
 
-    let mountpoint = periphery_config().default_mount_root.join(
-      *kv_map
-        .get("mount")
-        .or(kv_map.get("local"))
-        .unwrap_or(&filesystem.name.as_str()),
-    );
+    // Relative mountpoints resolve under the filesystem's own
+    // directory in the mount root. Without a mountpoint, a remote
+    // path is placed there under its own name, so eg. `path=a/b.yaml`
+    // ends up at `$root/$name/b.yaml`.
+    let base =
+      periphery_config().default_mount_root.join(&filesystem.name);
+    let mountpoint = match kv_map.get("mount").or(kv_map.get("local")) {
+      Some(mount) => base.join(mount),
+      None => match path.as_ref().and_then(|path| path.file_name()) {
+        Some(name) => base.join(name),
+        None => base,
+      },
+    };
 
     let rw = *kv_map.get("rw").unwrap_or(&"false") == "true";
 
@@ -289,5 +296,40 @@ mod tests {
     assert!(parse_duration("m").is_err());
     assert!(parse_duration("5x").is_err());
     assert!(parse_duration("1.5m").is_err());
+  }
+
+  #[test]
+  fn resolves_mountpoints_under_root_and_name() {
+    let filesystems = [FilesystemRecord {
+      id: FilesystemId("id-1".into()),
+      name: "app".into(),
+      checkpointing: Default::default(),
+      interpolation: Default::default(),
+      encryption_key: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    }];
+    let root = periphery_config().default_mount_root.clone();
+    let mountpoint = |spec: &str| {
+      FilesystemMountOptions::parse(spec, &filesystems)
+        .unwrap()
+        .local_mountpoint
+    };
+
+    assert_eq!(mountpoint("app"), root.join("app"));
+    assert_eq!(mountpoint("app|rw=false"), root.join("app"));
+    assert_eq!(mountpoint("app|mount=sub/dir"), root.join("app/sub/dir"));
+    assert_eq!(
+      mountpoint("app|mount=/custom/app"),
+      PathBuf::from("/custom/app")
+    );
+    assert_eq!(
+      mountpoint("app|path=conf/config.yaml"),
+      root.join("app/config.yaml")
+    );
+    assert_eq!(
+      mountpoint("app|path=conf/config.yaml|mount=netbird.yaml"),
+      root.join("app/netbird.yaml")
+    );
   }
 }

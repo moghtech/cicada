@@ -85,6 +85,8 @@ pub struct Env {
   /// Override `filesystems`
   #[serde(alias = "cicada_filesystem")]
   pub cicada_filesystems: Option<Vec<String>>,
+  /// Override `default_sync_interval`
+  pub cicada_default_sync_interval: Option<String>,
   /// Override `default_mount_root`
   pub cicada_default_mount_root: Option<PathBuf>,
   /// Override `default_mount_root_perm`
@@ -93,8 +95,6 @@ pub struct Env {
   pub cicada_default_mount_root_user: Option<String>,
   /// Override `default_mount_root_group`
   pub cicada_default_mount_root_group: Option<String>,
-  /// Override `default_sync_interval`
-  pub cicada_default_sync_interval: Option<String>,
 
   // LOGGING
   /// Override `logging.level`
@@ -187,8 +187,9 @@ pub struct PeripheryConfig {
   ///
   /// After the `filesystem_name`, the order of the parameters does not matter.
   ///
-  /// For the `mount` paramter, relative paths are relative to the default mount root.
-  /// If the path is ommitted, will mount to $filesystem_root/$name.
+  /// For the `mount` parameter, relative paths are relative to `$default_mount_root/$name`.
+  /// If omitted, mounts to `$default_mount_root/$name`, or when a remote `path` is given,
+  /// to `$default_mount_root/$name/<last component of path>`.
   ///
   /// The `kind` (or `type`) parameter selects the mount implementation:
   /// - `tmpfs` (default): mounts a RAM backed tmpfs and keeps the source filesystem
@@ -198,8 +199,8 @@ pub struct PeripheryConfig {
   ///   (eg. `default_mount_root = "/run/cicada"`) it is used as is, no privileges needed.
   ///   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN.
   ///   When `path` names a single file, the mount target is that file rather than a
-  ///   directory, eg. `netbird|path=config.yaml|mount=netbird/config.yaml`. This
-  ///   requires the target to be under an existing tmpfs.
+  ///   directory, eg. `netbird|path=config.yaml` syncs to `/cicada/netbird/config.yaml`.
+  ///   This requires the target to be under an existing tmpfs.
   ///   The tmpfs lifecycle is independent of periphery (so it can be mounted into
   ///   containers): an existing tmpfs is reused on start, and on shutdown its contents
   ///   are cleared while the mount itself is left in place.
@@ -215,7 +216,7 @@ pub struct PeripheryConfig {
   /// default_mount_root = "/cicada"
   /// filesystems = [
   ///   "app1",                                      # mounts app1 to /cicada/app1
-  ///   "app2|mount=relative/path",                  # mounts app2 to /cicada/relative/path
+  ///   "app2|mount=relative/path",                  # mounts app2 to /cicada/app2/relative/path
   ///   "app3|mount=/custom/app3",                   # mounts app3 to /custom/app3
   ///   "app4|mount=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
   ///   "app5|mount=/custom/app5|uid=1000|gid=999",  # mounts app5 to /custom/app5 with files owned by UID 1000 and GID 999
@@ -225,6 +226,14 @@ pub struct PeripheryConfig {
   /// ```
   #[serde(default)]
   pub filesystems: Vec<String>,
+
+  /// The sync interval for tmpfs mounts which do not
+  /// specify their own `sync` parameter.
+  /// Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
+  ///
+  /// Default: `60s`
+  #[serde(default = "default_sync_interval")]
+  pub default_sync_interval: String,
 
   /// Specify the default filesystem mount root when
   /// mount points are ommitted or relative.
@@ -261,14 +270,6 @@ pub struct PeripheryConfig {
   /// Default: empty
   #[serde(default)]
   pub default_mount_root_group: String,
-
-  /// The sync interval for tmpfs mounts which do not
-  /// specify their own `sync` parameter.
-  /// Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
-  ///
-  /// Default: `60s`
-  #[serde(default = "default_sync_interval")]
-  pub default_sync_interval: String,
 
   /// Logging configuration
   #[serde(default)]

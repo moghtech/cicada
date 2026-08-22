@@ -2,7 +2,7 @@ use std::{ffi::CString, os::unix::ffi::OsStrExt as _, path::Path};
 
 use anyhow::Context as _;
 
-use crate::options::FilesystemMountOptions;
+use crate::{config::periphery_config, options::FilesystemMountOptions};
 
 pub mod clear;
 pub mod sync;
@@ -91,6 +91,11 @@ pub(super) fn ensure_dir_target(
 ) -> anyhow::Result<bool> {
   let mountpoint = &options.local_mountpoint;
 
+  clear_conflicts(
+    mountpoint,
+    true,
+    &periphery_config().default_mount_root,
+  )?;
   let existed = mountpoint.exists();
   crate::filesystem::ensure_mountpoint_dir(mountpoint)?;
 
@@ -161,6 +166,11 @@ pub(super) fn ensure_file_target(
     .with_context(|| {
       format!("File target {mountpoint:?} has no parent directory")
     })?;
+  clear_conflicts(
+    mountpoint,
+    false,
+    &periphery_config().default_mount_root,
+  )?;
   std::fs::create_dir_all(parent).with_context(|| {
     format!("Failed to create directory {parent:?}")
   })?;
@@ -191,6 +201,59 @@ pub(super) fn ensure_file_target(
   }
 }
 
+/// Removes entries left by an earlier configuration which are in the
+/// way of `target`: a file where one of its parent directories must
+/// be, or a file / directory of the wrong kind at the target itself
+/// (eg. after switching a mount between a folder and a single file,
+/// or moving a file target into a sub directory of its old name).
+///
+/// Only entries inside the default mount root are removed, as that
+/// tree is owned by periphery and holds nothing but synced copies.
+/// Anywhere else, a conflicting entry is an error.
+fn clear_conflicts(
+  target: &Path,
+  want_dir: bool,
+  root: &Path,
+) -> anyhow::Result<()> {
+  // Parents, outermost first.
+  let mut parents = target.ancestors().skip(1).collect::<Vec<_>>();
+  parents.reverse();
+  for parent in parents {
+    // Follows symlinks, a link to a directory is a fine parent.
+    if let Ok(metadata) = parent.metadata()
+      && !metadata.is_dir()
+    {
+      remove_stale(parent, root)?;
+    }
+  }
+  if let Ok(metadata) = target.metadata()
+    && metadata.is_dir() != want_dir
+  {
+    remove_stale(target, root)?;
+  }
+  Ok(())
+}
+
+fn remove_stale(path: &Path, root: &Path) -> anyhow::Result<()> {
+  if !path.starts_with(root) || path == root {
+    return Err(anyhow::anyhow!(
+      "{path:?} is in the way of the mount target and outside the mount root {root:?} | refusing to remove it, please move it out of the way"
+    ));
+  }
+  warn!(
+    "[TMPFS] Removing {path:?} left by an earlier configuration, it is in the way of the mount target"
+  );
+  let metadata = path
+    .symlink_metadata()
+    .with_context(|| format!("Failed to read metadata of {path:?}"))?;
+  if metadata.is_dir() {
+    std::fs::remove_dir_all(path)
+  } else {
+    std::fs::remove_file(path)
+  }
+  .with_context(|| format!("Failed to remove {path:?}"))
+}
+
 /// Whether the path is RAM backed: its own tmpfs mount, or a
 /// directory inside a larger tmpfs (eg. under /run or /dev/shm).
 pub fn is_on_tmpfs(path: &Path) -> anyhow::Result<bool> {
@@ -212,4 +275,49 @@ fn root_mode(rw: bool) -> u32 {
 /// the syncing (root) user can modify contents.
 fn mask_rw(perm: u32, rw: bool) -> u32 {
   if rw { perm } else { perm & !0o222 }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn clear_conflicts_replaces_stale_entries_inside_root_only() {
+    let root = std::env::temp_dir()
+      .join(format!("cicada-tmpfs-conflicts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // A file target was at root/Testo, now a directory is needed
+    // there as parent of root/Testo/config.yaml.
+    std::fs::write(root.join("Testo"), "old file target").unwrap();
+    clear_conflicts(&root.join("Testo/config.yaml"), false, &root)
+      .unwrap();
+    assert!(!root.join("Testo").exists());
+
+    // A directory mount was at root/Testo, now a file is wanted.
+    std::fs::create_dir_all(root.join("Testo/inner")).unwrap();
+    clear_conflicts(&root.join("Testo"), false, &root).unwrap();
+    assert!(!root.join("Testo").exists());
+
+    // A file is at root/Testo, now a directory is wanted.
+    std::fs::write(root.join("Testo"), "file").unwrap();
+    clear_conflicts(&root.join("Testo"), true, &root).unwrap();
+    assert!(!root.join("Testo").exists());
+
+    // Matching kinds are left alone.
+    std::fs::create_dir_all(root.join("Testo")).unwrap();
+    clear_conflicts(&root.join("Testo"), true, &root).unwrap();
+    assert!(root.join("Testo").is_dir());
+
+    // Outside the root, conflicts are errors, not removals.
+    let outside = root.join("outside");
+    std::fs::write(&outside, "keep").unwrap();
+    let err = clear_conflicts(&outside.join("x"), true, &root.join("Testo"))
+      .unwrap_err();
+    assert!(err.to_string().contains("refusing to remove"));
+    assert!(outside.exists());
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
 }
