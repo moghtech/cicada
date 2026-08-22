@@ -105,11 +105,16 @@ fn ensure_mounted(
     )
   };
   if result != 0 {
-    return Err(std::io::Error::last_os_error()).with_context(|| {
-      format!(
-        "[TMPFS] Failed to mount tmpfs at {mountpoint:?} | mounting tmpfs requires root or CAP_SYS_ADMIN"
-      )
-    });
+    let e = std::io::Error::last_os_error();
+    let permission = e.raw_os_error() == Some(libc::EPERM);
+    let mut e = anyhow::Error::from(e);
+    if permission {
+      // Privileges will not appear by retrying.
+      e = e.context(crate::filesystem::Unrecoverable);
+    }
+    return Err(e.context(format!(
+      "[TMPFS] Failed to mount tmpfs at {mountpoint:?} | mounting tmpfs requires root or CAP_SYS_ADMIN"
+    )));
   }
 
   info!("[TMPFS] Mounted tmpfs for {} at {mountpoint:?}", options.name);

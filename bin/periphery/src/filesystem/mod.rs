@@ -7,6 +7,18 @@ use crate::options::{FilesystemMountOptions, MountKind};
 pub mod fuse;
 pub mod tmpfs;
 
+/// Context marker for mount errors that retrying cannot fix
+/// (eg. missing privileges). Attach with `.context(Unrecoverable)`,
+/// the mount loop checks for it with `downcast_ref`.
+#[derive(Debug)]
+pub struct Unrecoverable;
+
+impl std::fmt::Display for Unrecoverable {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str("Unrecoverable")
+  }
+}
+
 /// Mounts the filesystem and blocks until it is
 /// unmounted (fuse) or shutdown (tmpfs).
 pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
