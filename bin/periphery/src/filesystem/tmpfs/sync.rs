@@ -215,6 +215,15 @@ fn fetch_tree(
             .with_context(|| {
               format!("Failed to get node data for {rel:?}")
             })?;
+          // Core returns no data (rather than an error) when the
+          // node's encryption key is not initialized. Treating that
+          // as an empty file would truncate every file in the mount,
+          // so fail the sync and keep the last good contents instead.
+          if entity.data.is_none() && entity.encryption_key.is_some() {
+            return Err(anyhow::anyhow!(
+              "Encryption key not initialized for {rel:?}, keeping current tmpfs contents"
+            ));
+          }
           Node {
             kind: NodeKind::File,
             perm: item.perm.unwrap_or(0o644) as u32,
