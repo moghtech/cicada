@@ -198,7 +198,7 @@ impl FilesystemMountOptions {
       .or(kv_map.get("environments"))
       .map(|environments| {
         environments
-          .split(',')
+          .split([',', '+'])
           .map(str::trim)
           .filter(|environment| !environment.is_empty())
           .map(String::from)
@@ -232,7 +232,7 @@ impl FilesystemMountOptions {
       .get("allow")
       .map(|allow| {
         allow
-          .split(',')
+          .split([',', '+'])
           .filter_map(|uid| {
             let (uid, rw) = uid
               .split_once(':')
