@@ -1,5 +1,11 @@
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useUser,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Group } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
@@ -17,6 +23,8 @@ export default function EncryptionKeyPage() {
   const { data: encryptionKey, isPending } = useRead("GetEncryptionKey", {
     id: _encryptionKey,
   });
+
+  const isAdmin = useUser().data?.admin ?? false;
 
   useSetTitle(encryptionKey?.name + " | Encryption");
 
@@ -56,13 +64,17 @@ export default function EncryptionKeyPage() {
             status={encryptionKey.kind}
             icon={ICONS.EncryptionKey}
             intent={encryptionKey.initialized ? "Good" : "Critical"}
-            onRename={async (name) =>
-              await updateEncryptionKey({ id: encryptionKey.id, name })
+            onRename={
+              isAdmin
+                ? async (name) =>
+                    await updateEncryptionKey({ id: encryptionKey.id, name })
+                : undefined
             }
           />
 
           <Group>
-            {encryptionKey.kind === Types.EncryptionKeyKind.Memory &&
+            {isAdmin &&
+              encryptionKey.kind === Types.EncryptionKeyKind.Memory &&
               (encryptionKey.initialized ? (
                 <ConfirmButton
                   icon={<ICONS.Clear size="1rem" />}

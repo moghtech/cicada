@@ -1,5 +1,5 @@
 import FilesystemTree from "@/components/filesystem-tree";
-import { useRead } from "@/lib/hooks";
+import { useRead, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Button, Divider, Group, ScrollArea, Stack, Text } from "@mantine/core";
 import { filterBySplit, SearchInput } from "mogh_ui";
@@ -7,6 +7,8 @@ import { ReactNode, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 export default function Sidebar({ close }: { close: () => void }) {
+  const isAdmin = useUser().data?.admin ?? false;
+
   const accessPage =
     location.pathname.startsWith("/access") ||
     location.pathname.startsWith("/users") ||
@@ -61,14 +63,16 @@ export default function Sidebar({ close }: { close: () => void }) {
           >
             Encryption
           </SidebarLink>
-          <SidebarLink
-            selected={accessPage}
-            to="/access"
-            icon={ICONS.Access}
-            close={close}
-          >
-            Access
-          </SidebarLink>
+          {isAdmin && (
+            <SidebarLink
+              selected={accessPage}
+              to="/access"
+              icon={ICONS.Access}
+              close={close}
+            >
+              Access
+            </SidebarLink>
+          )}
 
           <Divider
             label={

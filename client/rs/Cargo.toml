@@ -33,3 +33,6 @@ tracing.workspace = true
 serde.workspace = true
 strum.workspace = true
 http.workspace = true
+
+[dev-dependencies]
+envy.workspace = true

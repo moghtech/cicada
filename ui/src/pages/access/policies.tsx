@@ -97,6 +97,8 @@ export default function PoliciesPage() {
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   onBlur={(e) =>
+                    e.target.value &&
+                    e.target.value !== row.original.name &&
                     updatePolicy({ id: row.original.id, name: e.target.value })
                   }
                   onKeyDown={(e) => {

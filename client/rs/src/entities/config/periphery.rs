@@ -82,8 +82,16 @@ pub struct Env {
   /// Override `core_public_key`
   pub cicada_core_public_key: Option<String>,
 
-  /// Override `filesystems`
-  #[serde(alias = "cicada_filesystem")]
+  /// Override `filesystems`.
+  ///
+  /// Filesystem specs are separated by `;` (or newlines), since `,`
+  /// is used for lists inside a spec (`env=base,prod`). Eg:
+  /// `CICADA_FILESYSTEMS="app1|env=base,prod; app2|env=base,dev"`
+  #[serde(
+    alias = "cicada_filesystem",
+    default,
+    deserialize_with = "deserialize_filesystem_specs"
+  )]
   pub cicada_filesystems: Option<Vec<String>>,
   /// Override `default_sync_interval`
   pub cicada_default_sync_interval: Option<String>,
@@ -186,6 +194,9 @@ pub struct PeripheryConfig {
   /// Specify the filesystems to mount using `filesystem_name|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
   ///
   /// After the `filesystem_name`, the order of the parameters does not matter.
+  /// Parameters taking a list (`allow=`, `env=`) use `,` as separator.
+  /// When passing filesystems through the `CICADA_FILESYSTEMS` env var,
+  /// separate the specs with `;` (or newlines).
   ///
   /// For the `mount` parameter, relative paths are relative to `$default_mount_root/$name`.
   /// If omitted, mounts to `$default_mount_root/$name`, or when a remote `path` is given,
@@ -214,6 +225,12 @@ pub struct PeripheryConfig {
   ///   secrets back into the source).
   /// - `fuse`: serves the filesystem live over FUSE, every read hits Cicada Core.
   ///
+  /// Secret environments: `env=base,prod` (also `environments=`) selects the secret
+  /// environments used for interpolation. They are applied in order, so when the
+  /// same secret name exists in several, the later environment wins. The device
+  /// must be granted each environment by a policy. Without `env`, no secrets are
+  /// available to interpolate.
+  ///
   /// Example:
   ///
   /// ```toml
@@ -227,6 +244,7 @@ pub struct PeripheryConfig {
   ///   "app6|kind=fuse",                            # serves app6 over FUSE at /cicada/app6
   ///   "app7|kind=tmpfs|sync=30",                   # tmpfs at /cicada/app7, resynced every 30s
   ///   "app8|clear=false",                          # tmpfs at /cicada/app8, contents kept on shutdown
+  ///   "app9|env=base,prod",                        # tmpfs at /cicada/app9 with secrets from 'base', overlaid by 'prod'
   /// ]
   /// ```
   #[serde(default)]
@@ -370,5 +388,68 @@ impl PeripheryConfig {
       unsafe_unsanitized_startup_config: self
         .unsafe_unsanitized_startup_config,
     }
+  }
+}
+
+/// Splits the `CICADA_FILESYSTEMS` env var into filesystem specs
+/// on `;` and newlines, dropping empty entries. Specs themselves
+/// use `,` for lists (`allow=`, `env=`), so it cannot be the separator.
+fn deserialize_filesystem_specs<'de, D>(
+  deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
+where
+  D: serde::Deserializer<'de>,
+{
+  let raw = Option::<String>::deserialize(deserializer)?;
+  Ok(raw.map(|raw| split_filesystem_specs(&raw)))
+}
+
+/// See [deserialize_filesystem_specs].
+pub fn split_filesystem_specs(raw: &str) -> Vec<String> {
+  raw
+    .split([';', '\n'])
+    .map(str::trim)
+    .filter(|spec| !spec.is_empty())
+    .map(String::from)
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::split_filesystem_specs;
+
+  #[test]
+  fn env_var_parses_filesystem_specs() {
+    // envy is what periphery uses to read [super::Env].
+    let env: super::Env = envy::from_iter([(
+      "CICADA_FILESYSTEMS".to_string(),
+      "app1|env=base,prod;app2|allow=1001:rw,1002".to_string(),
+    )])
+    .unwrap();
+    assert_eq!(
+      env.cicada_filesystems.unwrap(),
+      vec![
+        "app1|env=base,prod".to_string(),
+        "app2|allow=1001:rw,1002".to_string()
+      ]
+    );
+    let env: super::Env =
+      envy::from_iter(Vec::<(String, String)>::new()).unwrap();
+    assert!(env.cicada_filesystems.is_none());
+  }
+
+  #[test]
+  fn splits_specs_on_semicolon_and_newline_only() {
+    assert_eq!(
+      split_filesystem_specs(
+        "app1|env=base,prod; app2|allow=1001:rw,1002\n\napp3;"
+      ),
+      vec![
+        "app1|env=base,prod".to_string(),
+        "app2|allow=1001:rw,1002".to_string(),
+        "app3".to_string(),
+      ]
+    );
+    assert!(split_filesystem_specs("  ").is_empty());
   }
 }

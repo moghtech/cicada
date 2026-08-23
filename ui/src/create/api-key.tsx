@@ -40,8 +40,23 @@ export default function CreateApiKey() {
   );
 }
 
-type ExpiresOptions = "90 days" | "180 days" | "1 year" | "Never";
+const EXPIRES_OPTIONS = ["90 days", "180 days", "1 year", "Never"] as const;
+type ExpiresOptions = (typeof EXPIRES_OPTIONS)[number];
 const ONE_DAY_MS = 1000 * 60 * 60 * 24;
+
+function expiresTimestamp(option: ExpiresOptions): number {
+  const now = Date.now();
+  switch (option) {
+    case "90 days":
+      return now + ONE_DAY_MS * 90;
+    case "180 days":
+      return now + ONE_DAY_MS * 180;
+    case "1 year":
+      return now + ONE_DAY_MS * 365;
+    case "Never":
+      return 0;
+  }
+}
 
 function CreateApiKeyForm({ close }: { close: () => void }) {
   const inv = useInvalidate();
@@ -57,18 +72,11 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
       setCreated(response);
     },
   });
-  const now = Date.now();
-  const expiresOptions: Record<ExpiresOptions, number> = {
-    "90 days": now + ONE_DAY_MS * 90,
-    "180 days": now + ONE_DAY_MS * 180,
-    "1 year": now + ONE_DAY_MS * 365,
-    Never: 0,
-  };
-  const form = useForm({
+  const form = useForm<{ name: string; expires: ExpiresOptions }>({
     mode: "uncontrolled",
     initialValues: {
       name: "",
-      expires: expiresOptions["90 days"],
+      expires: "90 days",
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
@@ -101,7 +109,9 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
 
   return (
     <form
-      onSubmit={form.onSubmit((form) => mutate(form))}
+      onSubmit={form.onSubmit(({ name, expires }) =>
+        mutate({ name, expires: expiresTimestamp(expires) })
+      )}
       style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
       onClick={(e) => e.stopPropagation()}
     >
@@ -115,10 +125,7 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
       <Select
         {...form.getInputProps("expires")}
         label="Expires"
-        data={Object.entries(expiresOptions).map(([label, value]) => ({
-          label,
-          value,
-        }))}
+        data={EXPIRES_OPTIONS}
         comboboxProps={{ withinPortal: false }}
         key={form.key("expires")}
       />

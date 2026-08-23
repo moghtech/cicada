@@ -31,8 +31,23 @@ export default function CreateOnboardingKey() {
   );
 }
 
-type ExpiresOptions = "1 day" | "7 days" | "30 days" | "Never";
+const EXPIRES_OPTIONS = ["1 day", "7 days", "30 days", "Never"] as const;
+type ExpiresOptions = (typeof EXPIRES_OPTIONS)[number];
 const ONE_DAY_MS = 1000 * 60 * 60 * 24;
+
+function expiresTimestamp(option: ExpiresOptions): number {
+  const now = Date.now();
+  switch (option) {
+    case "1 day":
+      return now + ONE_DAY_MS;
+    case "7 days":
+      return now + ONE_DAY_MS * 7;
+    case "30 days":
+      return now + ONE_DAY_MS * 30;
+    case "Never":
+      return 0;
+  }
+}
 
 function CreateOnboardingKeyForm({ close }: { close: () => void }) {
   const inv = useInvalidate();
@@ -53,18 +68,15 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
       }
     },
   });
-  const now = Date.now();
-  const expiresOptions: Record<ExpiresOptions, number> = {
-    "1 day": now + ONE_DAY_MS,
-    "7 days": now + ONE_DAY_MS * 7,
-    "30 days": now + ONE_DAY_MS * 90,
-    Never: 0,
-  };
-  const form = useForm({
+  const form = useForm<{
+    name: string;
+    expires: ExpiresOptions;
+    private_key: string;
+  }>({
     mode: "uncontrolled",
     initialValues: {
       name: "",
-      expires: expiresOptions["1 day"],
+      expires: "1 day",
       private_key: "",
     },
     validate: {
@@ -105,6 +117,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
       onSubmit={form.onSubmit((form) =>
         mutate({
           ...form,
+          expires: expiresTimestamp(form.expires),
           enabled: true,
         }),
       )}
@@ -121,10 +134,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
       <Select
         {...form.getInputProps("expires")}
         label="Expires"
-        data={Object.entries(expiresOptions).map(([label, value]) => ({
-          label,
-          value,
-        }))}
+        data={EXPIRES_OPTIONS}
         comboboxProps={{ withinPortal: false }}
         key={form.key("expires")}
       />
