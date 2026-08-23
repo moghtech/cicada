@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"reflect"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -23,6 +24,7 @@ var (
 	_ resource.Resource                = &nodeResource{}
 	_ resource.ResourceWithConfigure   = &nodeResource{}
 	_ resource.ResourceWithImportState = &nodeResource{}
+	_ resource.ResourceWithModifyPlan  = &nodeResource{}
 )
 
 func newNodeResource() resource.Resource { return &nodeResource{} }
@@ -37,7 +39,7 @@ type nodeModel struct {
 	Parent        types.Int64  `tfsdk:"parent"`
 	Name          types.String `tfsdk:"name"`
 	Kind          types.String `tfsdk:"kind"`
-	Perm          types.Int64  `tfsdk:"perm"`
+	Perm          types.String `tfsdk:"perm"`
 	Checkpointing types.String `tfsdk:"checkpointing"`
 	Interpolation types.String `tfsdk:"interpolation"`
 	Data          types.String `tfsdk:"data"`
@@ -58,11 +60,7 @@ func (m *nodeModel) fromApi(n *client.Node) {
 	m.Parent = types.Int64Value(int64(n.Parent))
 	m.Name = types.StringValue(n.Name)
 	m.Kind = types.StringValue(n.Kind)
-	if n.Perm != nil {
-		m.Perm = types.Int64Value(int64(*n.Perm))
-	} else {
-		m.Perm = types.Int64Null()
-	}
+	m.Perm = permString(n.Perm, m.Perm)
 	m.Checkpointing = types.StringValue(n.Checkpointing)
 	m.Interpolation = types.StringValue(n.Interpolation)
 	m.EncryptionKey = stringPtrValue(n.EncryptionKey)
@@ -116,13 +114,19 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{stringvalidator.OneOf("File", "Folder")},
 			},
-			"perm": schema.Int64Attribute{
-				MarkdownDescription: "Unix permission bits as an integer, eg. `0644` / `420`. " +
+			"perm": schema.StringAttribute{
+				MarkdownDescription: "Unix permission bits in octal notation, eg. `\"0644\"` " +
+					"(HCL numbers have no octal form, so a bare `0644` would be decimal). " +
 					"Defaults to `0755` for folders and `0644` for files.",
-				Optional:      true,
-				Computed:      true,
-				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
-				Validators:    []validator.Int64{int64validator.Between(0, 0o7777)},
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+					permSpellingInsensitive{},
+				},
+				Validators: []validator.String{stringvalidator.RegexMatches(
+					permRegex, "must be 3 or 4 octal digits, eg. \"644\" or \"0644\"",
+				)},
 			},
 			"checkpointing": schema.StringAttribute{
 				MarkdownDescription: "Checkpointing mode: `Inherit` (from the filesystem, default), `Enabled` or `Disabled`.",
@@ -171,6 +175,26 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 	}
 }
 
+// ModifyPlan turns the plan back into a no-op when the only remaining
+// difference is `updated_at` having been marked unknown — eg. when `perm`
+// was respelled ("0644" -> "644") and permSpellingInsensitive already
+// restored its state value.
+func (r *nodeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state nodeModel
+	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if res.Diagnostics.HasError() || !plan.UpdatedAt.IsUnknown() {
+		return
+	}
+	plan.UpdatedAt = state.UpdatedAt
+	if reflect.DeepEqual(plan, state) {
+		res.Diagnostics.Append(res.Plan.Set(ctx, &plan)...)
+	}
+}
+
 func (r *nodeResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
 	r.client = configureResource(req, &res.Diagnostics)
 }
@@ -192,7 +216,7 @@ func (r *nodeResource) Create(ctx context.Context, req resource.CreateRequest, r
 		"parent":         plan.Parent.ValueInt64(),
 		"name":           plan.Name.ValueString(),
 		"kind":           plan.Kind.ValueString(),
-		"perm":           optInt64(plan.Perm),
+		"perm":           permToInt(plan.Perm),
 		"checkpointing":  optString(plan.Checkpointing),
 		"interpolation":  optString(plan.Interpolation),
 		"data":           optString(plan.Data),
@@ -252,7 +276,7 @@ func (r *nodeResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		"id":            id,
 		"parent":        plan.Parent.ValueInt64(),
 		"name":          plan.Name.ValueString(),
-		"perm":          optInt64(plan.Perm),
+		"perm":          permToInt(plan.Perm),
 		"checkpointing": optString(plan.Checkpointing),
 		"interpolation": optString(plan.Interpolation),
 	}

@@ -122,7 +122,7 @@ type nodeDataSourceModel struct {
 	Parent        types.Int64  `tfsdk:"parent"`
 	Name          types.String `tfsdk:"name"`
 	Kind          types.String `tfsdk:"kind"`
-	Perm          types.Int64  `tfsdk:"perm"`
+	Perm          types.String `tfsdk:"perm"`
 	Checkpointing types.String `tfsdk:"checkpointing"`
 	Interpolation types.String `tfsdk:"interpolation"`
 	Data          types.String `tfsdk:"data"`
@@ -163,7 +163,7 @@ func (d *nodeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			"parent":         computedInt64("Parent inode number."),
 			"name":           computedString("The node name."),
 			"kind":           computedString("`File` or `Folder`."),
-			"perm":           computedInt64("Unix permission bits."),
+			"perm":           computedString("Unix permission bits in octal notation, eg. `0644`."),
 			"checkpointing":  computedString("Checkpointing mode."),
 			"interpolation":  computedString("Interpolation mode."),
 			"data":           schema.StringAttribute{MarkdownDescription: "File contents.", Computed: true, Sensitive: true},
@@ -212,11 +212,7 @@ func (d *nodeDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	m.Parent = types.Int64Value(int64(node.Parent))
 	m.Name = types.StringValue(node.Name)
 	m.Kind = types.StringValue(node.Kind)
-	if node.Perm != nil {
-		m.Perm = types.Int64Value(int64(*node.Perm))
-	} else {
-		m.Perm = types.Int64Null()
-	}
+	m.Perm = permString(node.Perm, types.StringNull())
 	m.Checkpointing = types.StringValue(node.Checkpointing)
 	m.Interpolation = types.StringValue(node.Interpolation)
 	m.Data = stringPtrValue(node.Data)

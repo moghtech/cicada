@@ -3,6 +3,10 @@ package provider
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"strconv"
+
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -119,4 +123,55 @@ func stringListToSlice(ctx context.Context, v types.List, diags *diag.Diagnostic
 // emptyStringSet is a set default of [].
 func emptyStringSet() types.Set {
 	return types.SetValueMust(types.StringType, []attr.Value{})
+}
+
+// permRegex validates file permissions: 3 or 4 octal digits.
+var permRegex = regexp.MustCompile(`^[0-7]{3,4}$`)
+
+// permToInt parses an octal permission string for a request body:
+// nil when the value is null / unknown.
+func permToInt(v types.String) *int64 {
+	if v.IsNull() || v.IsUnknown() {
+		return nil
+	}
+	// Validated by permRegex, so this cannot fail.
+	i, err := strconv.ParseInt(v.ValueString(), 8, 64)
+	if err != nil {
+		return nil
+	}
+	return &i
+}
+
+// permString converts an API permission value to an octal string. The prior
+// (config / state) spelling is kept when it denotes the same bits, so
+// "644" does not flip to "0644" in state.
+func permString(perm *uint16, prior types.String) types.String {
+	if perm == nil {
+		return types.StringNull()
+	}
+	if p := permToInt(prior); p != nil && *p == int64(*perm) {
+		return prior
+	}
+	return types.StringValue(fmt.Sprintf("%04o", *perm))
+}
+
+// permSpellingInsensitive keeps the state value for `perm` when the config
+// denotes the same permission bits with a different spelling ("644" vs
+// "0644"), so respelling never produces a diff.
+type permSpellingInsensitive struct{}
+
+func (permSpellingInsensitive) Description(context.Context) string {
+	return "Treats octal permission spellings with equal value as equal."
+}
+
+func (m permSpellingInsensitive) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (permSpellingInsensitive) PlanModifyString(_ context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	state := permToInt(req.StateValue)
+	config := permToInt(req.ConfigValue)
+	if state != nil && config != nil && *state == *config {
+		res.PlanValue = req.StateValue
+	}
 }

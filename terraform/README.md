@@ -37,7 +37,7 @@ resource "cicada_node" "env" {
   filesystem = cicada_filesystem.app.id
   name       = "app.env"
   kind       = "File"
-  perm       = 0600
+  perm       = "0600"
   data       = "DB_PASSWORD={{DB_PASSWORD}}\n"
 }
 
