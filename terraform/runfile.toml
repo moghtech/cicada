@@ -1,0 +1,5 @@
+[build-terraform-provider]
+alias = "btp"
+cmd = """
+go build -o ~/go/bin/terraform-provider-cicada .
+"""
