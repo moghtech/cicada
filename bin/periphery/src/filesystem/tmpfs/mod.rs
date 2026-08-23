@@ -28,12 +28,13 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
   }
 
   info!(
-    "[TMPFS] Mounting {} ({}) to {:?} as {uid}:{gid} with rw={}, sync={}s",
+    "[TMPFS] Mounting {} ({}) to {:?} as {uid}:{gid} with rw={}, sync={}s, clear_on_shutdown={}",
     options.name,
     options.filesystem.0,
     options.local_mountpoint,
     options.rw,
-    options.sync_interval.as_secs()
+    options.sync_interval.as_secs(),
+    options.clear_on_shutdown
   );
 
   let mut syncer = sync::Syncer::new(&options, uid, gid);
