@@ -35,26 +35,6 @@ pub struct Env {
   /// Note. This name is only used during onboarding.
   /// Every device needs a unique name paired with public key.
   pub cicada_device_name: Option<String>,
-  /// The secret environments to interpolate into loaded files,
-  /// as a comma separated list. Applied in order: later environments
-  /// win on secret name collisions. The device must be granted
-  /// each environment by policy.
-  ///
-  /// Example: `CICADA_ENVIRONMENTS=base,prod`
-  #[serde(default)]
-  pub cicada_environments: String,
-}
-
-impl Env {
-  pub fn environments(&self) -> Vec<String> {
-    self
-      .cicada_environments
-      .split(',')
-      .map(str::trim)
-      .filter(|environment| !environment.is_empty())
-      .map(String::from)
-      .collect()
-  }
 }
 
 fn default_private_key() -> String {
