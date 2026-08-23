@@ -40,4 +40,4 @@ impl OnboardingKeyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct OnboardingKeyId(pub String);
 
-crate::resource_id!(OnboardingKeyId);
+crate::resource_id!(OnboardingKeyId, "onbkey");

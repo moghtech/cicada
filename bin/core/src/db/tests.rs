@@ -291,7 +291,7 @@ async fn nodes_suite()
   let remaining: i64 = sqlx::query_scalar(
     "SELECT COUNT(*) FROM nodes WHERE filesystem = $1",
   )
-  .bind(&fs.id.0)
+  .bind(crate::db::sql::id_uuid(&fs.id).unwrap())
   .fetch_one(crate::db::pool())
   .await
   .unwrap();

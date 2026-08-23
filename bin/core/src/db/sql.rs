@@ -1,5 +1,44 @@
-use cicada_client::entities::EncryptedData;
+use cicada_client::entities::{EncryptedData, typeid::ResourceId};
+use mogh_error::{AddStatusCode as _, StatusCode, anyhow::anyhow};
 use sqlx::{Postgres, QueryBuilder, postgres::PgRow};
+use uuid::Uuid;
+
+/// A new resource id: UUIDv7, so ids sort by creation time and
+/// inserts append at the end of the primary key index.
+pub fn new_id() -> Uuid {
+  Uuid::now_v7()
+}
+
+/// The database value of a resource id. A malformed id, or one of
+/// another resource type (wrong prefix), is a bad request.
+pub fn id_uuid<T: ResourceId>(id: &T) -> mogh_error::Result<Uuid> {
+  id.to_u128()
+    .map(Uuid::from_u128)
+    .map_err(|e| anyhow!(e))
+    .status_code(StatusCode::BAD_REQUEST)
+}
+
+pub fn ids_uuid<T: ResourceId>(
+  ids: &[T],
+) -> mogh_error::Result<Vec<Uuid>> {
+  ids.iter().map(id_uuid).collect()
+}
+
+/// Parses a bare string as an id of resource type `T`.
+pub fn parse_id<T: ResourceId>(id: &str) -> mogh_error::Result<Uuid> {
+  id_uuid(&T::from_id_string(id.to_string()))
+}
+
+/// For lookups which accept either an id or a name: the database
+/// id when the string is a well formed id of type `T`, else None
+/// (so the string is matched as a name).
+pub fn maybe_id<T: ResourceId>(id_or_name: &str) -> Option<Uuid> {
+  T::from_id_string(id_or_name.to_string())
+    .to_u128()
+    .ok()
+    .map(Uuid::from_u128)
+}
+
 
 /// Builder for partial UPDATE statements, replacing the old
 /// `UPDATE $id MERGE fn::object_strip_none($body)` idiom.
@@ -48,7 +87,7 @@ impl UpdateBuilder {
   /// and fetch the updated row. Returns `Ok(None)` if no row matched.
   pub async fn fetch_updated<'e, E>(
     mut self,
-    id: String,
+    id: Uuid,
     executor: E,
   ) -> sqlx::Result<Option<PgRow>>
   where
@@ -91,7 +130,7 @@ impl InsertBuilder {
     };
     let now = chrono::Utc::now();
     builder
-      .set("id", ulid::Ulid::generate().to_string())
+      .set("id", new_id())
       .set("created_at", now)
       .set("updated_at", now);
     builder
@@ -145,7 +184,7 @@ impl InsertBuilder {
 /// the shared shape of the checkpoint / node / secret data updates.
 pub fn encrypted_data_update(
   table: &str,
-  encryption_key: String,
+  encryption_key: Uuid,
   data: EncryptedData,
 ) -> UpdateBuilder {
   let mut update = UpdateBuilder::new(table);
@@ -222,5 +261,39 @@ pub fn unique_violation(e: &sqlx::Error) -> Option<String> {
       Some(db.constraint().unwrap_or_default().to_string())
     }
     _ => None,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use cicada_client::entities::{
+    filesystem::FilesystemId, node::NodeId,
+  };
+
+  use super::*;
+
+  #[test]
+  fn ids_round_trip_and_wrong_types_are_bad_requests() {
+    let uuid = new_id();
+    let id = FilesystemId::from_u128(uuid.as_u128());
+    assert!(id.0.starts_with("fs_"), "{id}");
+    assert_eq!(id_uuid(&id).unwrap(), uuid);
+    assert_eq!(parse_id::<FilesystemId>(&id.0).unwrap(), uuid);
+
+    // A node id where a filesystem id is expected.
+    let node = NodeId::from_u128(uuid.as_u128());
+    let err = id_uuid(&FilesystemId(node.0.clone())).unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(parse_id::<FilesystemId>("not an id").is_err());
+
+    // Id or name lookups only treat well formed ids as ids.
+    assert_eq!(maybe_id::<FilesystemId>(&id.0), Some(uuid));
+    assert_eq!(maybe_id::<FilesystemId>("my-filesystem"), None);
+    assert_eq!(maybe_id::<FilesystemId>(&node.0), None);
+
+    // Later ids sort later (UUIDv7), in both forms.
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let later = FilesystemId::from_u128(new_id().as_u128());
+    assert!(later.0 > id.0);
   }
 }

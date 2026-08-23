@@ -21,8 +21,25 @@ use cicada_client::entities::{
   secret::{SecretId, SecretListItem, SecretRecord},
   user::{UserId, UserListItem, UserRecord},
 };
+use cicada_client::entities::typeid::ResourceId;
 use mogh_error::anyhow::{Context as _, anyhow};
 use sqlx::{Row as _, postgres::PgRow};
+use uuid::Uuid;
+
+/// Reads a UUID id column as its typed, TypeID formatted id.
+fn get_id<T: ResourceId>(r: &PgRow, col: &str) -> sqlx::Result<T> {
+  Ok(T::from_u128(r.try_get::<Uuid, _>(col)?.as_u128()))
+}
+
+fn get_opt_id<T: ResourceId>(
+  r: &PgRow,
+  col: &str,
+) -> sqlx::Result<Option<T>> {
+  Ok(
+    r.try_get::<Option<Uuid>, _>(col)?
+      .map(|id| T::from_u128(id.as_u128())),
+  )
+}
 
 fn get_ts(r: &PgRow, col: &str) -> sqlx::Result<Iso8601Timestamp> {
   r.try_get::<DateTime<Utc>, _>(col)
@@ -53,7 +70,7 @@ fn opt_encrypted_data(
 
 pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
   Ok(UserRecord {
-    id: UserId(r.try_get("id")?),
+    id: get_id::<UserId>(r, "id")?,
     username: r.try_get("username")?,
     avatar: r.try_get("avatar")?,
     enabled: r.try_get("enabled")?,
@@ -71,7 +88,7 @@ pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
 
 pub fn user_list_item(r: &PgRow) -> mogh_error::Result<UserListItem> {
   Ok(UserListItem {
-    id: UserId(r.try_get("id")?),
+    id: get_id::<UserId>(r, "id")?,
     username: r.try_get("username")?,
     avatar: r.try_get("avatar")?,
     enabled: r.try_get("enabled")?,
@@ -87,8 +104,8 @@ pub fn external_login_record(
   r: &PgRow,
 ) -> mogh_error::Result<ExternalLoginRecord> {
   Ok(ExternalLoginRecord {
-    id: ExternalLoginId(r.try_get("id")?),
-    user: UserId(r.try_get("user_id")?),
+    id: get_id::<ExternalLoginId>(r, "id")?,
+    user: get_id::<UserId>(r, "user_id")?,
     kind: r
       .try_get::<String, _>("kind")?
       .parse()
@@ -101,8 +118,8 @@ pub fn external_login_record(
 
 pub fn api_key_record(r: &PgRow) -> mogh_error::Result<ApiKeyRecord> {
   Ok(ApiKeyRecord {
-    id: ApiKeyId(r.try_get("id")?),
-    user: UserId(r.try_get("user_id")?),
+    id: get_id::<ApiKeyId>(r, "id")?,
+    user: get_id::<UserId>(r, "user_id")?,
     name: r.try_get("name")?,
     key: r.try_get("key")?,
     secret: r.try_get("secret")?,
@@ -125,7 +142,7 @@ pub fn api_key_record_no_secret(
 
 pub fn device_record(r: &PgRow) -> mogh_error::Result<DeviceRecord> {
   Ok(DeviceRecord {
-    id: DeviceId(r.try_get("id")?),
+    id: get_id::<DeviceId>(r, "id")?,
     name: r.try_get("name")?,
     public_key: r.try_get("public_key")?,
     enabled: r.try_get("enabled")?,
@@ -139,7 +156,7 @@ pub fn onboarding_key_record(
   r: &PgRow,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
   Ok(OnboardingKeyRecord {
-    id: OnboardingKeyId(r.try_get("id")?),
+    id: get_id::<OnboardingKeyId>(r, "id")?,
     name: r.try_get("name")?,
     public_key: r.try_get("public_key")?,
     enabled: r.try_get("enabled")?,
@@ -154,7 +171,7 @@ pub fn encryption_key_record(
   r: &PgRow,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
   Ok(EncryptionKeyRecord {
-    id: EncryptionKeyId(r.try_get("id")?),
+    id: get_id::<EncryptionKeyId>(r, "id")?,
     name: r.try_get("name")?,
     kind: r
       .try_get::<String, _>("kind")?
@@ -173,7 +190,7 @@ pub fn filesystem_record(
   r: &PgRow,
 ) -> mogh_error::Result<FilesystemRecord> {
   Ok(FilesystemRecord {
-    id: FilesystemId(r.try_get("id")?),
+    id: get_id::<FilesystemId>(r, "id")?,
     name: r.try_get("name")?,
     checkpointing: r
       .try_get::<String, _>("checkpointing")?
@@ -187,9 +204,7 @@ pub fn filesystem_record(
       .context(
       "Invalid InterpolationMode in database",
     )?,
-    encryption_key: r
-      .try_get::<Option<String>, _>("encryption_key")?
-      .map(EncryptionKeyId),
+    encryption_key: get_opt_id::<EncryptionKeyId>(r, "encryption_key")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -204,8 +219,8 @@ pub const NODE_LIST_COLS: &str = "id, filesystem, inode, parent, \
 
 pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
   Ok(NodeListItem {
-    id: NodeId(r.try_get("id")?),
-    filesystem: FilesystemId(r.try_get("filesystem")?),
+    id: get_id::<NodeId>(r, "id")?,
+    filesystem: get_id::<FilesystemId>(r, "filesystem")?,
     inode: r.try_get::<i64, _>("inode")? as u64,
     parent: r.try_get::<i64, _>("parent")? as u64,
     name: r.try_get("name")?,
@@ -226,9 +241,7 @@ pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
       .context(
       "Invalid InterpolationMode in database",
     )?,
-    encryption_key: r
-      .try_get::<Option<String>, _>("encryption_key")?
-      .map(EncryptionKeyId),
+    encryption_key: get_opt_id::<EncryptionKeyId>(r, "encryption_key")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -262,12 +275,10 @@ pub fn secret_list_item(
   r: &PgRow,
 ) -> mogh_error::Result<SecretListItem> {
   Ok(SecretListItem {
-    id: SecretId(r.try_get("id")?),
+    id: get_id::<SecretId>(r, "id")?,
     name: r.try_get("name")?,
     description: r.try_get("description")?,
-    encryption_key: r
-      .try_get::<Option<String>, _>("encryption_key")?
-      .map(EncryptionKeyId),
+    encryption_key: get_opt_id::<EncryptionKeyId>(r, "encryption_key")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -289,13 +300,11 @@ pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
 fn checkpoint_target(
   r: &PgRow,
 ) -> mogh_error::Result<CheckpointTarget> {
-  if let Some(node_id) = r.try_get::<Option<String>, _>("node_id")? {
-    return Ok(CheckpointTarget::Node(NodeId(node_id)));
+  if let Some(node_id) = get_opt_id::<NodeId>(r, "node_id")? {
+    return Ok(CheckpointTarget::Node(node_id));
   }
-  if let Some(secret_id) =
-    r.try_get::<Option<String>, _>("secret_id")?
-  {
-    return Ok(CheckpointTarget::Secret(SecretId(secret_id)));
+  if let Some(secret_id) = get_opt_id::<SecretId>(r, "secret_id")? {
+    return Ok(CheckpointTarget::Secret(secret_id));
   }
   Err(anyhow!("Checkpoint row has no target set").into())
 }
@@ -309,11 +318,11 @@ pub fn checkpoint_list_item(
   r: &PgRow,
 ) -> mogh_error::Result<CheckpointListItem> {
   Ok(CheckpointListItem {
-    id: CheckpointId(r.try_get("id")?),
+    id: get_id::<CheckpointId>(r, "id")?,
     target: checkpoint_target(r)?,
     name: r.try_get("name")?,
     description: r.try_get("description")?,
-    encryption_key: EncryptionKeyId(r.try_get("encryption_key")?),
+    encryption_key: get_id::<EncryptionKeyId>(r, "encryption_key")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -343,7 +352,7 @@ pub fn policy_record(
   filesystems: Vec<FilesystemId>,
 ) -> mogh_error::Result<PolicyRecord> {
   Ok(PolicyRecord {
-    id: PolicyId(r.try_get("id")?),
+    id: get_id::<PolicyId>(r, "id")?,
     name: r.try_get("name")?,
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,

@@ -188,4 +188,4 @@ pub enum NodeKind {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NodeId(pub String);
 
-crate::resource_id!(NodeId);
+crate::resource_id!(NodeId, "node");

@@ -32,13 +32,13 @@ pub async fn list_filesystems_for_client(
     .await?
     .into_iter()
     .flat_map(|p| p.filesystems)
-    .map(|id| id.0)
-    .collect::<HashSet<_>>();
+    .map(|id| crate::db::sql::id_uuid(&id))
+    .collect::<mogh_error::Result<HashSet<_>>>()?;
 
   sqlx::query(
     "SELECT * FROM filesystems WHERE id = ANY($1) ORDER BY LOWER(name), name",
   )
-  .bind(filesystem_ids.into_iter().collect::<Vec<String>>())
+  .bind(filesystem_ids.into_iter().collect::<Vec<_>>())
   .fetch_all(pool())
   .await
   .context("Failed to query database for filesystems")?

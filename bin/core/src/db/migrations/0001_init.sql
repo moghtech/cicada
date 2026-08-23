@@ -1,7 +1,11 @@
 -- Cicada core initial schema.
+--
+-- Resource ids are UUIDv7 (time ordered), exposed over the API in
+-- TypeID form (`fs_01m0grvwgbn2n1ewgh7scsdrec`), see
+-- cicada_client::entities::typeid.
 
 CREATE TABLE encryption_keys (
-  id                      TEXT PRIMARY KEY,
+  id                      UUID PRIMARY KEY,
   name                    TEXT NOT NULL UNIQUE,
   kind                    TEXT NOT NULL CHECK (kind IN ('Memory', 'Disk')),
   key                     TEXT,
@@ -13,7 +17,7 @@ CREATE TABLE encryption_keys (
 );
 
 CREATE TABLE users (
-  id                 TEXT PRIMARY KEY,
+  id                 UUID PRIMARY KEY,
   username           TEXT NOT NULL UNIQUE,
   avatar             TEXT NOT NULL DEFAULT '',
   enabled            BOOLEAN NOT NULL DEFAULT FALSE,
@@ -31,8 +35,8 @@ CREATE TABLE users (
 );
 
 CREATE TABLE external_logins (
-  id           TEXT PRIMARY KEY,
-  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  id           UUID PRIMARY KEY,
+  user_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   kind         TEXT NOT NULL CHECK (kind IN ('Oidc', 'Github', 'Google')),
   external_id  TEXT NOT NULL,
   created_at   TIMESTAMPTZ NOT NULL,
@@ -42,8 +46,8 @@ CREATE TABLE external_logins (
 );
 
 CREATE TABLE api_keys (
-  id          TEXT PRIMARY KEY,
-  user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  id          UUID PRIMARY KEY,
+  user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   name        TEXT NOT NULL DEFAULT '',
   key         TEXT NOT NULL UNIQUE,
   secret      TEXT NOT NULL,
@@ -55,7 +59,7 @@ CREATE TABLE api_keys (
 );
 
 CREATE TABLE devices (
-  id          TEXT PRIMARY KEY,
+  id          UUID PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
   public_key  TEXT NOT NULL UNIQUE,
   enabled     BOOLEAN NOT NULL DEFAULT FALSE,
@@ -65,7 +69,7 @@ CREATE TABLE devices (
 );
 
 CREATE TABLE onboarding_keys (
-  id          TEXT PRIMARY KEY,
+  id          UUID PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
   public_key  TEXT NOT NULL UNIQUE,
   enabled     BOOLEAN NOT NULL DEFAULT TRUE,
@@ -76,9 +80,9 @@ CREATE TABLE onboarding_keys (
 );
 
 CREATE TABLE filesystems (
-  id              TEXT PRIMARY KEY,
+  id              UUID PRIMARY KEY,
   name            TEXT NOT NULL UNIQUE,
-  encryption_key  TEXT REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   checkpointing   TEXT NOT NULL DEFAULT 'Enabled'
     CHECK (checkpointing IN ('Enabled', 'Disabled')),
   interpolation   TEXT NOT NULL DEFAULT 'Brackets'
@@ -88,8 +92,8 @@ CREATE TABLE filesystems (
 );
 
 CREATE TABLE nodes (
-  id              TEXT PRIMARY KEY,
-  filesystem      TEXT NOT NULL REFERENCES filesystems(id) ON DELETE CASCADE,
+  id              UUID PRIMARY KEY,
+  filesystem      UUID NOT NULL REFERENCES filesystems(id) ON DELETE CASCADE,
   inode           BIGINT NOT NULL,
   -- Parent INODE number (not a node id). The root inode (1) has no row;
   -- inode allocation for real nodes starts at 2.
@@ -102,7 +106,7 @@ CREATE TABLE nodes (
     CHECK (checkpointing IN ('Inherit', 'Enabled', 'Disabled')),
   interpolation   TEXT NOT NULL DEFAULT 'Inherit'
     CHECK (interpolation IN ('Inherit', 'Brackets', 'CurlyBrackets', 'EnvVar', 'Disabled')),
-  encryption_key  TEXT REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   -- Encrypted data envelope: wrapped DEK + ciphertext. All or none.
   data_key         TEXT,
   data_key_nonce   TEXT,
@@ -120,10 +124,10 @@ CREATE TABLE nodes (
 CREATE INDEX nodes_fs_parent ON nodes(filesystem, parent);
 
 CREATE TABLE secrets (
-  id              TEXT PRIMARY KEY,
+  id              UUID PRIMARY KEY,
   name            TEXT NOT NULL UNIQUE,
   description     TEXT NOT NULL DEFAULT '',
-  encryption_key  TEXT REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT,
   data_key_nonce   TEXT,
   data_data        TEXT,
@@ -136,13 +140,13 @@ CREATE TABLE secrets (
 );
 
 CREATE TABLE checkpoints (
-  id              TEXT PRIMARY KEY,
+  id              UUID PRIMARY KEY,
   -- Polymorphic target: exactly one of node_id / secret_id is set.
-  node_id         TEXT REFERENCES nodes(id) ON DELETE CASCADE,
-  secret_id       TEXT REFERENCES secrets(id) ON DELETE CASCADE,
+  node_id         UUID REFERENCES nodes(id) ON DELETE CASCADE,
+  secret_id       UUID REFERENCES secrets(id) ON DELETE CASCADE,
   name            TEXT NOT NULL DEFAULT '',
   description     TEXT NOT NULL DEFAULT '',
-  encryption_key  TEXT NOT NULL REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  encryption_key  UUID NOT NULL REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT NOT NULL,
   data_key_nonce   TEXT NOT NULL,
   data_data        TEXT NOT NULL,
@@ -156,7 +160,7 @@ CREATE INDEX checkpoints_node ON checkpoints(node_id);
 CREATE INDEX checkpoints_secret ON checkpoints(secret_id);
 
 CREATE TABLE policies (
-  id                TEXT PRIMARY KEY,
+  id                UUID PRIMARY KEY,
   name              TEXT NOT NULL UNIQUE,
   enabled           BOOLEAN NOT NULL DEFAULT TRUE,
   groups            TEXT[] NOT NULL DEFAULT '{}',
@@ -165,21 +169,9 @@ CREATE TABLE policies (
   updated_at        TIMESTAMPTZ NOT NULL
 );
 
-CREATE TABLE policy_users (
-  policy_id  TEXT NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
-  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  PRIMARY KEY (policy_id, user_id)
-);
-
-CREATE TABLE policy_devices (
-  policy_id  TEXT NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
-  device_id  TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
-  PRIMARY KEY (policy_id, device_id)
-);
-
 CREATE TABLE policy_filesystems (
-  policy_id      TEXT NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
-  filesystem_id  TEXT NOT NULL REFERENCES filesystems(id) ON DELETE CASCADE,
+  policy_id      UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
+  filesystem_id  UUID NOT NULL REFERENCES filesystems(id) ON DELETE CASCADE,
   PRIMARY KEY (policy_id, filesystem_id)
 );
 

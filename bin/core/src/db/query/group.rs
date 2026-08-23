@@ -7,27 +7,29 @@ use cicada_client::entities::{
 use mogh_error::anyhow::Context as _;
 
 use crate::db::pool;
+use cicada_client::entities::typeid::ResourceId as _;
+use uuid::Uuid;
 
 pub async fn list_groups() -> mogh_error::Result<Vec<GroupEntity>> {
-  let users = sqlx::query_as::<_, (String, Vec<String>)>(
+  let users = sqlx::query_as::<_, (Uuid, Vec<String>)>(
     "SELECT id, groups FROM users WHERE cardinality(groups) > 0",
   )
   .fetch_all(pool())
   .await
   .context("Failed to query users for Groups")?;
-  let devices = sqlx::query_as::<_, (String, Vec<String>)>(
+  let devices = sqlx::query_as::<_, (Uuid, Vec<String>)>(
     "SELECT id, groups FROM devices WHERE cardinality(groups) > 0",
   )
   .fetch_all(pool())
   .await
   .context("Failed to query devices for Groups")?;
-  let policies = sqlx::query_as::<_, (String, Vec<String>)>(
+  let policies = sqlx::query_as::<_, (Uuid, Vec<String>)>(
     "SELECT id, groups FROM policies WHERE cardinality(groups) > 0",
   )
   .fetch_all(pool())
   .await
   .context("Failed to query policies for Groups")?;
-  let onboarding_keys = sqlx::query_as::<_, (String, Vec<String>)>(
+  let onboarding_keys = sqlx::query_as::<_, (Uuid, Vec<String>)>(
     "SELECT id, groups FROM onboarding_keys WHERE cardinality(groups) > 0",
   )
   .fetch_all(pool())
@@ -41,28 +43,28 @@ pub async fn list_groups() -> mogh_error::Result<Vec<GroupEntity>> {
     for name in names {
       group_entry(&mut groups, name)
         .users
-        .push(UserId(id.clone()));
+        .push(UserId::from_u128(id.as_u128()));
     }
   }
   for (id, names) in devices {
     for name in names {
       group_entry(&mut groups, name)
         .devices
-        .push(DeviceId(id.clone()));
+        .push(DeviceId::from_u128(id.as_u128()));
     }
   }
   for (id, names) in policies {
     for name in names {
       group_entry(&mut groups, name)
         .policies
-        .push(PolicyId(id.clone()));
+        .push(PolicyId::from_u128(id.as_u128()));
     }
   }
   for (id, names) in onboarding_keys {
     for name in names {
       group_entry(&mut groups, name)
         .onboarding_keys
-        .push(OnboardingKeyId(id.clone()));
+        .push(OnboardingKeyId::from_u128(id.as_u128()));
     }
   }
 

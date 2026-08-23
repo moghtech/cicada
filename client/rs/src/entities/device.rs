@@ -36,4 +36,4 @@ impl DeviceRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct DeviceId(pub String);
 
-crate::resource_id!(DeviceId);
+crate::resource_id!(DeviceId, "dev");

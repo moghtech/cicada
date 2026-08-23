@@ -35,4 +35,4 @@ pub struct FilesystemRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FilesystemId(pub String);
 
-crate::resource_id!(FilesystemId);
+crate::resource_id!(FilesystemId, "fs");

@@ -39,7 +39,7 @@ pub struct ExternalLoginRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ExternalLoginId(pub String);
 
-crate::resource_id!(ExternalLoginId);
+crate::resource_id!(ExternalLoginId, "login");
 
 /// The available kinds external of user logins.
 #[typeshare]

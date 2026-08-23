@@ -21,13 +21,14 @@ use crate::db::{
     set_fields, set_opt_fields,
   },
 };
+use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 
 pub async fn list_checkpoints(
   target: CheckpointTarget,
 ) -> mogh_error::Result<Vec<CheckpointListItem>> {
-  let (target_column, id) = match target {
-    CheckpointTarget::Node(id) => ("node_id", id.0),
-    CheckpointTarget::Secret(id) => ("secret_id", id.0),
+  let (target_column, id) = match &target {
+    CheckpointTarget::Node(id) => ("node_id", id_uuid(id)?),
+    CheckpointTarget::Secret(id) => ("secret_id", id_uuid(id)?),
   };
   query_dyn(format!(
     "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints
@@ -47,7 +48,7 @@ pub async fn get_checkpoint(
   checkpoint_id: &str,
 ) -> mogh_error::Result<CheckpointRecord> {
   sqlx::query("SELECT * FROM checkpoints WHERE id = $1")
-    .bind(checkpoint_id)
+    .bind(parse_id::<CheckpointId>(checkpoint_id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to query database for checkpoint")?
@@ -68,9 +69,9 @@ pub struct CreateCheckpointQuery {
 pub async fn create_checkpoint(
   body: CreateCheckpointQuery,
 ) -> mogh_error::Result<CheckpointRecord> {
-  let (node_id, secret_id) = match body.target {
-    CheckpointTarget::Node(id) => (Some(id.0), None),
-    CheckpointTarget::Secret(id) => (None, Some(id.0)),
+  let (node_id, secret_id) = match &body.target {
+    CheckpointTarget::Node(id) => (Some(id_uuid(id)?), None),
+    CheckpointTarget::Secret(id) => (None, Some(id_uuid(id)?)),
   };
   let mut insert = InsertBuilder::new("checkpoints");
   set_fields!(insert, body: {
@@ -78,7 +79,7 @@ pub async fn create_checkpoint(
     secret_id => secret_id,
     name => body.name.unwrap_or_default(),
     description => body.description.unwrap_or_default(),
-    encryption_key => body.encryption_key.0,
+    encryption_key => id_uuid(&body.encryption_key)?,
     data_key => body.data.key,
     data_key_nonce => body.data.key_nonce,
     data_data => body.data.data,
@@ -97,7 +98,7 @@ pub async fn update_checkpoint(
   let mut update = UpdateBuilder::new("checkpoints");
   set_opt_fields!(update, body: { name, description });
   update
-    .fetch_updated(body.id.0, pool())
+    .fetch_updated(id_uuid(&body.id)?, pool())
     .await
     .context("Failed to update checkpoint")?
     .as_ref()
@@ -111,8 +112,8 @@ pub async fn update_checkpoint_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<CheckpointRecord> {
-  encrypted_data_update("checkpoints", encryption_key.0, data)
-    .fetch_updated(id.0, pool())
+  encrypted_data_update("checkpoints", id_uuid(&encryption_key)?, data)
+    .fetch_updated(id_uuid(&id)?, pool())
     .await
     .context("Failed to update Checkpoint on database")?
     .as_ref()
@@ -139,7 +140,7 @@ pub async fn delete_checkpoint(
 pub async fn batch_delete_checkpoints(
   ids: Vec<CheckpointId>,
 ) -> mogh_error::Result<Vec<CheckpointRecord>> {
-  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  let ids = ids_uuid(&ids)?;
   sqlx::query(
     "DELETE FROM checkpoints WHERE id = ANY($1) RETURNING *",
   )

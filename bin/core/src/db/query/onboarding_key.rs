@@ -12,6 +12,7 @@ use crate::db::{
   row::onboarding_key_record,
   sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
+use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 
 pub async fn list_all_onboarding_keys()
 -> mogh_error::Result<Vec<OnboardingKeyRecord>> {
@@ -30,7 +31,7 @@ pub async fn get_onboarding_key(
   onboarding_key_id: &str,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
   sqlx::query("SELECT * FROM onboarding_keys WHERE id = $1")
-    .bind(onboarding_key_id)
+    .bind(parse_id::<OnboardingKeyId>(onboarding_key_id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to query database for onboarding_key")?
@@ -85,7 +86,7 @@ pub async fn update_onboarding_key(
   let mut update = UpdateBuilder::new("onboarding_keys");
   set_opt_fields!(update, body: { name, public_key, enabled, groups });
   update
-    .fetch_updated(body.id.0, pool())
+    .fetch_updated(id_uuid(&body.id)?, pool())
     .await
     .context("Failed to update onboarding key")?
     .as_ref()
@@ -98,7 +99,7 @@ pub async fn delete_onboarding_key(
   id: String,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
   sqlx::query("DELETE FROM onboarding_keys WHERE id = $1 RETURNING *")
-    .bind(id)
+    .bind(parse_id::<OnboardingKeyId>(&id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to delete onboarding key")?
@@ -111,7 +112,7 @@ pub async fn delete_onboarding_key(
 pub async fn batch_delete_onboarding_keys(
   ids: Vec<OnboardingKeyId>,
 ) -> mogh_error::Result<Vec<OnboardingKeyRecord>> {
-  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  let ids = ids_uuid(&ids)?;
   sqlx::query(
     "DELETE FROM onboarding_keys WHERE id = ANY($1) RETURNING *",
   )

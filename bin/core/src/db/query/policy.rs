@@ -23,6 +23,9 @@ use crate::{
     },
   },
 };
+use crate::db::sql::{id_uuid, ids_uuid, maybe_id};
+use uuid::Uuid;
+use cicada_client::entities::typeid::ResourceId as _;
 
 /// The filesystem id vec on [PolicyRecord] lives in a join table.
 /// Fetches it for the given policy rows and assembles the records.
@@ -36,14 +39,14 @@ async fn hydrate_policies(
   }
   let ids = rows
     .iter()
-    .map(|r| r.try_get::<String, _>("id"))
+    .map(|r| r.try_get::<Uuid, _>("id"))
     .collect::<Result<Vec<_>, _>>()
     .context("Failed to read policy ids")?;
 
-  let mut filesystems: HashMap<String, Vec<FilesystemId>> =
+  let mut filesystems: HashMap<Uuid, Vec<FilesystemId>> =
     HashMap::new();
   for (policy_id, filesystem_id) in
-    sqlx::query_as::<_, (String, String)>(
+    sqlx::query_as::<_, (Uuid, Uuid)>(
       "SELECT policy_id, filesystem_id FROM policy_filesystems
        WHERE policy_id = ANY($1)",
     )
@@ -55,7 +58,7 @@ async fn hydrate_policies(
     filesystems
       .entry(policy_id)
       .or_default()
-      .push(FilesystemId(filesystem_id));
+      .push(FilesystemId::from_u128(filesystem_id.as_u128()));
   }
 
   rows
@@ -70,9 +73,10 @@ async fn hydrate_policies(
 /// Replace a policy's rows in the filesystem join table.
 async fn replace_filesystems(
   tx: &mut Transaction<'_, Postgres>,
-  policy_id: &str,
-  filesystem_ids: Vec<String>,
+  policy_id: Uuid,
+  filesystem_ids: &[FilesystemId],
 ) -> mogh_error::Result<()> {
+  let filesystem_ids = ids_uuid(filesystem_ids)?;
   sqlx::query("DELETE FROM policy_filesystems WHERE policy_id = $1")
     .bind(policy_id)
     .execute(&mut **tx)
@@ -83,7 +87,7 @@ async fn replace_filesystems(
   }
   sqlx::query(
     "INSERT INTO policy_filesystems (policy_id, filesystem_id)
-     SELECT $1, unnest($2::text[])",
+     SELECT $1, unnest($2::uuid[])",
   )
   .bind(policy_id)
   .bind(filesystem_ids)
@@ -145,8 +149,9 @@ pub async fn get_policy(
     .await
     .context("Failed to acquire database connection")?;
   let row =
-    sqlx::query("SELECT * FROM policies WHERE id = $1 OR name = $1")
-      .bind(id_or_name)
+    sqlx::query("SELECT * FROM policies WHERE id = $1 OR name = $2")
+      .bind(maybe_id::<PolicyId>(&id_or_name))
+      .bind(&id_or_name)
       .fetch_optional(&mut *conn)
       .await
       .context("Failed to query database")?
@@ -177,16 +182,11 @@ pub async fn create_policy(
     .fetch_created(&mut *tx)
     .await
     .context("Failed to create Policy on database")?;
-  let id: String = sqlx::Row::try_get(&row, "id")
+  let id: Uuid = sqlx::Row::try_get(&row, "id")
     .context("Failed to read created policy id")?;
 
   let filesystems = body.filesystems.unwrap_or_default();
-  replace_filesystems(
-    &mut tx,
-    &id,
-    filesystems.iter().map(|f| f.0.clone()).collect(),
-  )
-  .await?;
+  replace_filesystems(&mut tx, id, &filesystems).await?;
 
   tx.commit()
     .await
@@ -211,7 +211,7 @@ pub async fn update_policy(
     filesystem_write,
   });
   let row = update
-    .fetch_updated(body.id.0.clone(), &mut *tx)
+    .fetch_updated(id_uuid(&body.id)?, &mut *tx)
     .await
     .context("Failed to update policy")?
     .context("Failed to find policy with given parameters.")
@@ -220,12 +220,8 @@ pub async fn update_policy(
   // A `None` filesystem list leaves the join table untouched,
   // matching the partial update semantics of the other fields.
   if let Some(filesystems) = body.filesystems {
-    replace_filesystems(
-      &mut tx,
-      &body.id.0,
-      filesystems.into_iter().map(|f| f.0).collect(),
-    )
-    .await?;
+    replace_filesystems(&mut tx, id_uuid(&body.id)?, &filesystems)
+      .await?;
   }
 
   let record = hydrate_policies(&mut tx, vec![row])
@@ -248,8 +244,9 @@ pub async fn delete_policy(
     .await
     .context("Failed to begin database transaction")?;
   // Capture the filesystem list before the join rows cascade away.
+  let id = id_uuid(&id)?;
   let row = sqlx::query("SELECT * FROM policies WHERE id = $1")
-    .bind(&id.0)
+    .bind(id)
     .fetch_optional(&mut *tx)
     .await
     .context("Failed to query database for policy")?
@@ -260,7 +257,7 @@ pub async fn delete_policy(
     .pop()
     .context("Policy hydration returned no record")?;
   sqlx::query("DELETE FROM policies WHERE id = $1")
-    .bind(&id.0)
+    .bind(id)
     .execute(&mut *tx)
     .await
     .context("Failed to delete policy")?;
@@ -273,7 +270,7 @@ pub async fn delete_policy(
 pub async fn batch_delete_policies(
   ids: Vec<PolicyId>,
 ) -> mogh_error::Result<Vec<PolicyRecord>> {
-  let ids = ids.into_iter().map(|id| id.0).collect::<Vec<_>>();
+  let ids = ids_uuid(&ids)?;
   let mut tx = pool()
     .begin()
     .await

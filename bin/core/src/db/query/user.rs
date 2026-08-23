@@ -13,6 +13,9 @@ use crate::db::{
   row::{external_login_record, user_list_item, user_record},
   sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
+use crate::db::sql::{id_uuid, ids_uuid, parse_id};
+use uuid::Uuid;
+use cicada_client::entities::typeid::ResourceId as _;
 
 pub async fn list_all_users() -> mogh_error::Result<Vec<UserListItem>>
 {
@@ -33,7 +36,7 @@ pub async fn get_user_entity(
   let user = get_user(&user_id).await?;
   let external_logins =
     sqlx::query("SELECT * FROM external_logins WHERE user_id = $1")
-      .bind(&user_id)
+      .bind(parse_id::<UserId>(&user_id)?)
       .fetch_all(pool())
       .await
       .context("Failed to query database for external logins")?
@@ -62,7 +65,7 @@ pub async fn get_user(
   user_id: &str,
 ) -> mogh_error::Result<UserRecord> {
   sqlx::query("SELECT * FROM users WHERE id = $1")
-    .bind(user_id)
+    .bind(parse_id::<UserId>(user_id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to query database for user")?
@@ -135,11 +138,11 @@ pub async fn sign_up_external_user(
     .fetch_created(&mut *tx)
     .await
     .context("Failed to create User on database")?;
-  let user_id: String = sqlx::Row::try_get(&user_row, "id")
+  let user_id: Uuid = sqlx::Row::try_get(&user_row, "id")
     .context("Failed to read created user id")?;
   let mut insert = InsertBuilder::new("external_logins");
   insert
-    .set("user_id", user_id.clone())
+    .set("user_id", user_id)
     .set("kind", kind.as_ref().to_string())
     .set("external_id", external_id);
   insert
@@ -149,7 +152,7 @@ pub async fn sign_up_external_user(
   tx.commit()
     .await
     .context("Failed to commit external user sign up")?;
-  Ok(user_id)
+  Ok(UserId::from_u128(user_id.as_u128()).0)
 }
 
 pub async fn link_external_login(
@@ -159,7 +162,7 @@ pub async fn link_external_login(
 ) -> mogh_error::Result<ExternalLoginRecord> {
   let mut insert = InsertBuilder::new("external_logins");
   insert
-    .set("user_id", user.0)
+    .set("user_id", id_uuid(&user)?)
     .set("kind", kind.as_ref().to_string())
     .set("external_id", external_id);
   insert
@@ -178,7 +181,7 @@ pub async fn unlink_external_login(
      WHERE user_id = $1 AND kind = $2
      RETURNING *",
   )
-  .bind(user_id)
+  .bind(parse_id::<UserId>(&user_id)?)
   .bind(kind.as_ref())
   .fetch_optional(pool())
   .await
@@ -211,7 +214,7 @@ pub async fn update_user_fields(
     external_skip_2fa,
   });
   update
-    .fetch_updated(id, pool())
+    .fetch_updated(parse_id::<UserId>(&id)?, pool())
     .await
     .context("Failed to update user")?
     .as_ref()
@@ -234,7 +237,7 @@ pub async fn update_user_passkey(
     "UPDATE users SET passkey = $1 WHERE id = $2 RETURNING *",
   )
   .bind(passkey)
-  .bind(id)
+  .bind(parse_id::<UserId>(&id)?)
   .fetch_optional(pool())
   .await
   .context("Failed to update user passkey")?
@@ -276,7 +279,7 @@ pub async fn update_user(
     super_admin,
   });
   update
-    .fetch_updated(body.id.0, pool())
+    .fetch_updated(id_uuid(&body.id)?, pool())
     .await
     .context("Failed to update user")?
     .as_ref()
@@ -289,7 +292,7 @@ pub async fn delete_user(
   id: UserId,
 ) -> mogh_error::Result<UserRecord> {
   sqlx::query("DELETE FROM users WHERE id = $1 RETURNING *")
-    .bind(id.0)
+    .bind(id_uuid(&id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to delete user")?
@@ -302,7 +305,7 @@ pub async fn delete_user(
 pub async fn batch_delete_users(
   ids: Vec<UserId>,
 ) -> mogh_error::Result<Vec<UserRecord>> {
-  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  let ids = ids_uuid(&ids)?;
   sqlx::query("DELETE FROM users WHERE id = ANY($1) RETURNING *")
     .bind(ids)
     .fetch_all(pool())

@@ -69,7 +69,7 @@ pub struct EncryptionKeyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EncryptionKeyId(pub String);
 
-crate::resource_id!(EncryptionKeyId);
+crate::resource_id!(EncryptionKeyId, "enckey");
 
 /// The available kinds external of encryption keys.
 #[typeshare]

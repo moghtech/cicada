@@ -88,7 +88,7 @@ pub struct CheckpointRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CheckpointId(pub String);
 
-crate::resource_id!(CheckpointId);
+crate::resource_id!(CheckpointId, "ckpt");
 
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]

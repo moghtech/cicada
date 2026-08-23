@@ -47,7 +47,7 @@ utoipa = "5.5.0"
 serde = { version = "1.0.229", features = ["derive"] }
 strum = { version = "0.28.0", features = ["derive"] }
 serde_json = "1.0.151"
-sha2 = "0.10"
+sha2 = "0.11.0"
 
 # LOGGING
 tracing = "0.1.44"
@@ -64,13 +64,13 @@ bcrypt = "0.19.3"
 anyhow = "1.0.104"
 
 # DATABASE
-sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "json", "migrate", "macros", "derive"] }
+sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "json", "migrate", "macros", "derive", "uuid"] }
 
 # TIME
 chrono = { version = "0.4.45", features = ["serde"] }
 
 # MISC
-ulid = "3.0.0"
+uuid = { version = "1.25.0", features = ["v7"] }
 fuzzy-matcher = "0.3.7"
 typeshare = "1.0.5"
 colored = "3.1.1"
@@ -79,6 +79,7 @@ fuser = "0.18.0"
 regex = "1.13.1"
 libc = "0.2.189"
 rand = "0.10.2"
+ulid = "3.0.0"
 
 [patch.crates-io]
 cicada_client = { path = "client/rs" }

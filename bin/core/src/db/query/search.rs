@@ -22,6 +22,8 @@ use crate::db::{
   },
   sql::query_dyn,
 };
+use uuid::Uuid;
+use cicada_client::entities::typeid::ResourceId as _;
 
 pub async fn search(
   keyword: String,
@@ -126,14 +128,14 @@ async fn matched_policies(
   let rows = top_matches("policies", "*", matcher, keyword).await?;
   let ids = rows
     .iter()
-    .map(|row| row.try_get::<String, _>("id"))
+    .map(|row| row.try_get::<Uuid, _>("id"))
     .collect::<sqlx::Result<Vec<_>>>()
     .context("Failed to read policy ids from search rows")?;
 
-  let mut filesystems: HashMap<String, Vec<FilesystemId>> =
+  let mut filesystems: HashMap<Uuid, Vec<FilesystemId>> =
     HashMap::new();
   for (policy_id, filesystem_id) in
-    sqlx::query_as::<_, (String, String)>(
+    sqlx::query_as::<_, (Uuid, Uuid)>(
       "SELECT policy_id, filesystem_id FROM policy_filesystems WHERE policy_id = ANY($1)",
     )
     .bind(&ids)
@@ -144,7 +146,7 @@ async fn matched_policies(
     filesystems
       .entry(policy_id)
       .or_default()
-      .push(FilesystemId(filesystem_id));
+      .push(FilesystemId::from_u128(filesystem_id.as_u128()));
   }
 
   rows

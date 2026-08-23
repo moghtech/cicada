@@ -6,6 +6,7 @@ use strum::{AsRefStr, Display, EnumString};
 use typeshare::typeshare;
 
 /// Call the Cicada API using API keys.
+pub mod typeid;
 pub mod api_key;
 /// Restorable history of changes to files
 pub mod checkpoint;
@@ -313,10 +314,23 @@ impl TryInto<async_timing_util::Timelength> for Timelength {
   }
 }
 
-/// Implements common conveniences for resource id newtypes.
+/// Implements common conveniences for resource id newtypes, and
+/// [typeid::ResourceId] with the given type prefix.
 #[macro_export]
 macro_rules! resource_id {
-  ($typ:ident) => {
+  ($typ:ident, $prefix:literal) => {
+    impl $crate::entities::typeid::ResourceId for $typ {
+      const PREFIX: &'static str = $prefix;
+
+      fn from_id_string(id: String) -> Self {
+        Self(id)
+      }
+
+      fn id_str(&self) -> &str {
+        &self.0
+      }
+    }
+
     impl std::fmt::Display for $typ {
       fn fmt(
         &self,

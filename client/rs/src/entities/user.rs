@@ -153,4 +153,4 @@ impl UserRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserId(pub String);
 
-crate::resource_id!(UserId);
+crate::resource_id!(UserId, "user");

@@ -34,4 +34,4 @@ pub struct PolicyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PolicyId(pub String);
 
-crate::resource_id!(PolicyId);
+crate::resource_id!(PolicyId, "policy");

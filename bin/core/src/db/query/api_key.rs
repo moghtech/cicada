@@ -13,6 +13,7 @@ use crate::db::{
   row::{api_key_record, api_key_record_no_secret},
   sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
+use crate::db::sql::{id_uuid, ids_uuid};
 
 pub async fn list_api_keys(
   user: UserId,
@@ -21,7 +22,7 @@ pub async fn list_api_keys(
     "SELECT * FROM api_keys WHERE user_id = $1
      ORDER BY LOWER(name), name",
   )
-  .bind(user.0)
+  .bind(id_uuid(&user)?)
   .fetch_all(pool())
   .await
   .context("Failed to query database for api keys")?
@@ -78,7 +79,7 @@ pub async fn update_api_key(
   let mut update = UpdateBuilder::new("api_keys");
   set_opt_fields!(update, body: { name, enabled });
   update
-    .fetch_updated(body.id.0, pool())
+    .fetch_updated(id_uuid(&body.id)?, pool())
     .await
     .context("Failed to update api key")?
     .as_ref()
@@ -104,7 +105,7 @@ pub async fn delete_api_key_with_key(
 pub async fn batch_delete_api_keys(
   ids: Vec<ApiKeyId>,
 ) -> mogh_error::Result<Vec<ApiKeyRecord>> {
-  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  let ids = ids_uuid(&ids)?;
   sqlx::query("DELETE FROM api_keys WHERE id = ANY($1) RETURNING *")
     .bind(ids)
     .fetch_all(pool())

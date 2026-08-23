@@ -16,6 +16,7 @@ use crate::db::{
     set_fields, set_opt_fields,
   },
 };
+use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 
 pub async fn list_secrets() -> mogh_error::Result<Vec<SecretListItem>>
 {
@@ -54,7 +55,7 @@ pub async fn get_secret(
   secret_id: &str,
 ) -> mogh_error::Result<SecretRecord> {
   sqlx::query("SELECT * FROM secrets WHERE id = $1")
-    .bind(secret_id)
+    .bind(parse_id::<SecretId>(secret_id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to query database for secret")?
@@ -101,7 +102,7 @@ pub async fn update_secret(
   let mut update = UpdateBuilder::new("secrets");
   set_opt_fields!(update, body: { name, description });
   update
-    .fetch_updated(body.id.0, pool())
+    .fetch_updated(id_uuid(&body.id)?, pool())
     .await
     .context("Failed to update secret")?
     .as_ref()
@@ -115,8 +116,8 @@ pub async fn update_secret_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<SecretRecord> {
-  encrypted_data_update("secrets", encryption_key.0, data)
-    .fetch_updated(id.0, pool())
+  encrypted_data_update("secrets", id_uuid(&encryption_key)?, data)
+    .fetch_updated(id_uuid(&id)?, pool())
     .await
     .context("Failed to update Secret on database")?
     .as_ref()
@@ -129,7 +130,7 @@ pub async fn delete_secret(
   id: String,
 ) -> mogh_error::Result<SecretRecord> {
   sqlx::query("DELETE FROM secrets WHERE id = $1 RETURNING *")
-    .bind(id)
+    .bind(parse_id::<SecretId>(&id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to delete secret")?
@@ -142,7 +143,7 @@ pub async fn delete_secret(
 pub async fn batch_delete_secrets(
   ids: Vec<SecretId>,
 ) -> mogh_error::Result<Vec<SecretRecord>> {
-  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  let ids = ids_uuid(&ids)?;
   sqlx::query("DELETE FROM secrets WHERE id = ANY($1) RETURNING *")
     .bind(ids)
     .fetch_all(pool())

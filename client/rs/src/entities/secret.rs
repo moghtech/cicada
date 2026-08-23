@@ -78,4 +78,4 @@ pub struct SecretRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SecretId(pub String);
 
-crate::resource_id!(SecretId);
+crate::resource_id!(SecretId, "secret");

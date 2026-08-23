@@ -9,6 +9,7 @@ use crate::db::{
   row::filesystem_record,
   sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
+use crate::db::sql::{id_uuid, ids_uuid, maybe_id};
 
 pub async fn list_all_filesystems()
 -> mogh_error::Result<Vec<FilesystemRecord>> {
@@ -24,8 +25,9 @@ pub async fn list_all_filesystems()
 pub async fn get_filesystem(
   id_or_name: String,
 ) -> mogh_error::Result<FilesystemRecord> {
-  sqlx::query("SELECT * FROM filesystems WHERE id = $1 OR name = $1")
-    .bind(id_or_name)
+  sqlx::query("SELECT * FROM filesystems WHERE id = $1 OR name = $2")
+    .bind(maybe_id::<FilesystemId>(&id_or_name))
+    .bind(&id_or_name)
     .fetch_optional(pool())
     .await
     .context("Failed to query database")?
@@ -45,7 +47,7 @@ pub async fn create_filesystem(
       body.checkpointing.unwrap_or_default().as_ref().to_string(),
     interpolation =>
       body.interpolation.unwrap_or_default().as_ref().to_string(),
-    encryption_key => body.encryption_key.map(|k| k.0),
+    encryption_key => body.encryption_key.as_ref().map(id_uuid).transpose()?,
   });
   insert
     .fetch_created(pool())
@@ -62,10 +64,10 @@ pub async fn update_filesystem(
     name,
     checkpointing => body.checkpointing.map(|v| v.as_ref().to_string()),
     interpolation => body.interpolation.map(|v| v.as_ref().to_string()),
-    encryption_key => body.encryption_key.map(|k| k.0),
+    encryption_key => body.encryption_key.as_ref().map(id_uuid).transpose()?,
   });
   update
-    .fetch_updated(body.id.0, pool())
+    .fetch_updated(id_uuid(&body.id)?, pool())
     .await
     .context("Failed to update filesystem")?
     .as_ref()
@@ -78,7 +80,7 @@ pub async fn delete_filesystem(
   id: FilesystemId,
 ) -> mogh_error::Result<FilesystemRecord> {
   sqlx::query("DELETE FROM filesystems WHERE id = $1 RETURNING *")
-    .bind(id.0)
+    .bind(id_uuid(&id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to delete filesystem")?
@@ -91,7 +93,7 @@ pub async fn delete_filesystem(
 pub async fn batch_delete_filesystems(
   ids: Vec<FilesystemId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
-  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  let ids = ids_uuid(&ids)?;
   sqlx::query(
     "DELETE FROM filesystems WHERE id = ANY($1) RETURNING *",
   )

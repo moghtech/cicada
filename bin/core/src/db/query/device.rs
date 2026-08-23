@@ -9,6 +9,7 @@ use crate::db::{
   row::device_record,
   sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
+use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 
 pub async fn list_all_devices()
 -> mogh_error::Result<Vec<DeviceRecord>> {
@@ -25,7 +26,7 @@ pub async fn get_device(
   device_id: &str,
 ) -> mogh_error::Result<DeviceRecord> {
   sqlx::query("SELECT * FROM devices WHERE id = $1")
-    .bind(device_id)
+    .bind(parse_id::<DeviceId>(device_id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to query database for device")?
@@ -66,7 +67,7 @@ pub async fn update_device(
   let mut update = UpdateBuilder::new("devices");
   set_opt_fields!(update, body: { name, public_key, enabled, groups });
   update
-    .fetch_updated(body.id.0, pool())
+    .fetch_updated(id_uuid(&body.id)?, pool())
     .await
     .context("Failed to update device")?
     .as_ref()
@@ -79,7 +80,7 @@ pub async fn delete_device(
   id: String,
 ) -> mogh_error::Result<DeviceRecord> {
   sqlx::query("DELETE FROM devices WHERE id = $1 RETURNING *")
-    .bind(id)
+    .bind(parse_id::<DeviceId>(&id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to delete device")?
@@ -92,7 +93,7 @@ pub async fn delete_device(
 pub async fn batch_delete_devices(
   ids: Vec<DeviceId>,
 ) -> mogh_error::Result<Vec<DeviceRecord>> {
-  let ids: Vec<String> = ids.into_iter().map(|id| id.0).collect();
+  let ids = ids_uuid(&ids)?;
   sqlx::query("DELETE FROM devices WHERE id = ANY($1) RETURNING *")
     .bind(ids)
     .fetch_all(pool())

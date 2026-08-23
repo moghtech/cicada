@@ -40,4 +40,4 @@ pub struct ApiKeyRecord {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ApiKeyId(pub String);
 
-crate::resource_id!(ApiKeyId);
+crate::resource_id!(ApiKeyId, "apikey");

@@ -43,6 +43,7 @@ serde.workspace = true
 strum.workspace = true
 tokio.workspace = true
 ulid.workspace = true
+uuid.workspace = true
 sqlx.workspace = true
 regex.workspace = true
 axum.workspace = true
