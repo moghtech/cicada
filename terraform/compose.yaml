@@ -1,0 +1,11 @@
+services:
+  build:
+    image: golang:1.27
+    working_dir: /workspace
+    command: go build -o /workspace/bin/terraform-provider-cicada .
+    volumes:
+      - ./go.mod:/workspace/go.mod
+      - ./go.sum:/workspace/go.sum
+      - ./main.go:/workspace/main.go
+      - ./internal:/workspace/internal
+      - ./bin:/workspace/bin

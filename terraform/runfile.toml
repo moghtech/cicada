@@ -1,5 +1,11 @@
 [build-terraform-provider]
 alias = "btp"
 cmd = """
+docker compose run -it --remove-orphans build
+"""
+
+[build-terraform-provider-local]
+alias = "btpl"
+cmd = """
 go build -o ~/go/bin/terraform-provider-cicada .
 """
