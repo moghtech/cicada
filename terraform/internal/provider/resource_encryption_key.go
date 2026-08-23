@@ -63,7 +63,12 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"- `Memory` keys are held in memory only and must be initialized through the API " +
 			"(`InitializeEncryptionKey`) after every Cicada Core restart.\n" +
 			"- `Disk` keys are stored by Cicada Core. This is an **unsafe development option**.\n\n" +
-			"Only `name` can be changed in place; changing `kind` or `key` replaces the key.",
+			"Only `name` can be changed in place; changing `kind` or `key` replaces the key.\n\n" +
+			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
+			"delete a key that is still referenced, so a rotation must create the new key and re-point every " +
+			"filesystem / node / secret before the old key is destroyed — `create_before_destroy` gives " +
+			"exactly that ordering (with Terraform's default ordering the delete runs first and fails). " +
+			"Because key names are unique and both keys briefly coexist, rotate to a **new** `name` as well.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The encryption key id (`enckey_...`).",

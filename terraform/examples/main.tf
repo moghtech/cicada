@@ -12,6 +12,10 @@ provider "cicada" {}
 resource "cicada_encryption_key" "dev" {
   name = "tf-dev-key"
   kind = "Disk"
+
+  # Required for key rotation: create the replacement key and re-point
+  # all references before the old key is deleted.
+  lifecycle { create_before_destroy = true }
 }
 
 resource "cicada_filesystem" "app" {

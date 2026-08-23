@@ -44,6 +44,28 @@ pub async fn list_checkpoints(
   .collect()
 }
 
+/// List full checkpoint records (with encrypted data) for a target.
+pub async fn list_checkpoint_records(
+  target: CheckpointTarget,
+) -> mogh_error::Result<Vec<CheckpointRecord>> {
+  let (target_column, id) = match &target {
+    CheckpointTarget::Node(id) => ("node_id", id_uuid(id)?),
+    CheckpointTarget::Secret(id) => ("secret_id", id_uuid(id)?),
+  };
+  query_dyn(format!(
+    "SELECT * FROM checkpoints
+     WHERE {target_column} = $1
+     ORDER BY created_at DESC"
+  ))
+  .bind(id)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for checkpoints")?
+  .iter()
+  .map(checkpoint_record)
+  .collect()
+}
+
 pub async fn get_checkpoint(
   checkpoint_id: &str,
 ) -> mogh_error::Result<CheckpointRecord> {

@@ -366,3 +366,36 @@ pub fn base64url_to_array<const LENGTH: usize>(
     anyhow!("Invalid decoded base64url bytes length").into()
   })
 }
+
+/// Re-encrypts the envelope keys of every checkpoint of `target`
+/// with the new master key, so rotating an entity off an encryption
+/// key does not leave its checkpoints pinning (and unrestorable
+/// without) the old key.
+pub async fn rotate_checkpoint_encryption_keys(
+  target: cicada_client::entities::checkpoint::CheckpointTarget,
+  associated_data: &str,
+  new_encryption_key_id: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) -> mogh_error::Result<()> {
+  let checkpoints =
+    crate::db::query::checkpoint::list_checkpoint_records(target)
+      .await?;
+  for checkpoint in checkpoints {
+    if checkpoint.encryption_key.0 == new_encryption_key_id.0 {
+      continue;
+    }
+    let data = rotate_encryption_key(
+      &checkpoint.encryption_key.0,
+      checkpoint.data,
+      &associated_data,
+      &new_encryption_key_id.0,
+    )
+    .await?;
+    crate::db::query::checkpoint::update_checkpoint_data(
+      checkpoint.id,
+      new_encryption_key_id.clone(),
+      data,
+    )
+    .await?;
+  }
+  Ok(())
+}

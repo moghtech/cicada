@@ -47,11 +47,10 @@ type nodeModel struct {
 	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
 
-// fromApi maps the API entity into the model. `data` is only mapped for files:
-// folders never carry data, and a null `data` on a file with an encryption key
-// means the key is not initialized and the contents cannot be read. A file
-// configured without `data` reads back as "" from the API; that stays null so
-// the plan is stable.
+// fromApi maps the API entity into the model. `data` is only mapped for
+// files, and follows the prior (config / state) value: when it is null the
+// file contents are not managed by Terraform (eg. written by devices), so
+// the API value is not tracked and never produces a diff.
 func (m *nodeModel) fromApi(n *client.Node) {
 	prior := m.Data
 	m.Id = types.StringValue(n.Id)
@@ -70,7 +69,7 @@ func (m *nodeModel) fromApi(n *client.Node) {
 	m.Inode = types.Int64Value(int64(n.Inode))
 	m.CreatedAt = types.StringValue(n.CreatedAt)
 	m.UpdatedAt = types.StringValue(n.UpdatedAt)
-	if n.Kind == "File" && n.Data != nil && !(*n.Data == "" && prior.IsNull()) {
+	if n.Kind == "File" && n.Data != nil && !prior.IsNull() {
 		m.Data = types.StringValue(*n.Data)
 	} else {
 		m.Data = types.StringNull()
@@ -142,7 +141,9 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 			},
 			"data": schema.StringAttribute{
 				MarkdownDescription: "File contents (files only), stored un-interpolated. " +
-					"Use `[[SECRET_NAME]]` style placeholders (per the interpolation mode) to reference secrets.",
+					"Use `[[SECRET_NAME]]` style placeholders (per the interpolation mode) to reference secrets. " +
+					"When omitted, the contents are not managed by Terraform (eg. files written by devices), " +
+					"and removing this attribute later leaves the stored contents in place.",
 				Optional: true,
 			},
 			"encryption_key": schema.StringAttribute{
@@ -222,7 +223,7 @@ func (r *nodeResource) Read(ctx context.Context, req resource.ReadRequest, res *
 		res.Diagnostics.AddError("Failed to read node", err.Error())
 		return
 	}
-	if node.Kind == "File" && node.Data == nil && node.EncryptionKey != nil {
+	if node.Kind == "File" && node.Data == nil && node.EncryptionKey != nil && !state.Data.IsNull() {
 		res.Diagnostics.AddError("Node data is unreadable",
 			"The encryption key "+*node.EncryptionKey+" for node "+node.Id+
 				" is not initialized, so its contents cannot be read. Initialize the key and try again.")
@@ -261,7 +262,8 @@ func (r *nodeResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	}
 
 	// Data is a separate write, done with the new encryption key if it also changed.
-	dataChanged := plan.Kind.ValueString() == "File" && !plan.Data.Equal(state.Data)
+	dataChanged := plan.Kind.ValueString() == "File" && !plan.Data.IsNull() &&
+		!plan.Data.Equal(state.Data)
 	keyChanged := !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.IsNull() &&
 		!plan.EncryptionKey.Equal(state.EncryptionKey)
 	if dataChanged {

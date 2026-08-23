@@ -20,7 +20,8 @@ use crate::{
   },
   encryption::{
     decrypt_secret, decrypt_secrets, encrypt_data,
-    rotate_encryption_key, rotate_envelope_key,
+    rotate_checkpoint_encryption_keys, rotate_encryption_key,
+    rotate_envelope_key,
   },
   permission::{
     ensure_client_secret_permission, ensure_client_secret_permissions,
@@ -231,6 +232,15 @@ impl Resolve<WriteArgs> for UpdateSecretEncryptionKey {
       data,
       &secret.id.0,
       &self.encryption_key.0,
+    )
+    .await?;
+
+    // Also rotate the secret's checkpoints, so the old key
+    // is not pinned by (and required to restore) them.
+    rotate_checkpoint_encryption_keys(
+      CheckpointTarget::Secret(secret.id.clone()),
+      &secret.id.0,
+      &self.encryption_key,
     )
     .await?;
 

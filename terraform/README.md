@@ -85,7 +85,7 @@ Most resources require an **admin** user. The credentials are verified at plan t
 | `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment`.                                                      |
 | `cicada_policy`          | `groups` / `filesystems` / `environments` are sets.                                                                     |
 | `cicada_device`          | Register a device with a known public key. Devices are normally onboarded via an onboarding key instead.                |
-| `cicada_encryption_key`  | `Memory` or `Disk`. Only `name` updates in place. `Memory` keys must be initialized after each Core restart.             |
+| `cicada_encryption_key`  | `Memory` or `Disk`. Only `name` updates in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |
 | `cicada_onboarding_key`  | `private_key` is returned once at creation and kept in state (sensitive). `expires` cannot be changed.                  |
 | `cicada_user`            | Local user. `password` is only set at creation; changing it replaces the user.                                          |
 
@@ -109,6 +109,26 @@ data "cicada_node" "env" {
   environments = ["prod"]
 }
 ```
+
+## Rotating encryption keys
+
+Cicada refuses to delete an encryption key while anything (filesystems, nodes, secrets, or their
+checkpoints) still references it, so a rotation must happen as: create new key → re-point every
+reference → delete old key. Terraform's default ordering deletes first and fails; setting
+`create_before_destroy` on the key resource produces the correct order:
+
+```hcl
+resource "cicada_encryption_key" "main" {
+  name = "main-key-v2" # bump the name on rotation: names are unique and both keys briefly coexist
+  kind = "Memory"
+  lifecycle { create_before_destroy = true }
+}
+```
+
+With that in place, rotating is one apply: change `name` + `key` (or swap references to a new key
+resource) and Terraform creates the new key, updates every `encryption_key` reference (Cicada
+re-encrypts the data envelopes and the entity's checkpoints under the new key), then deletes the
+old key last.
 
 ## Notes
 

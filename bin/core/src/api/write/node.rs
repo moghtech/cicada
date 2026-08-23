@@ -19,7 +19,8 @@ use crate::{
     self, checkpoint::CreateCheckpointQuery, node::CreateNodeQuery,
   },
   encryption::{
-    decrypt_node, decrypt_nodes, encrypt_data, rotate_encryption_key,
+    decrypt_node, decrypt_nodes, encrypt_data,
+    rotate_checkpoint_encryption_keys, rotate_encryption_key,
     rotate_envelope_key,
   },
   permission::{
@@ -372,6 +373,15 @@ impl Resolve<WriteArgs> for UpdateNodeEncryptionKey {
       data,
       &node.id.0,
       &self.encryption_key.0,
+    )
+    .await?;
+
+    // Also rotate the node's checkpoints, so the old key
+    // is not pinned by (and required to restore) them.
+    rotate_checkpoint_encryption_keys(
+      CheckpointTarget::Node(node.id.clone()),
+      &node.id.0,
+      &self.encryption_key,
     )
     .await?;
 

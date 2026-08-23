@@ -37,12 +37,21 @@ type secretModel struct {
 	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
 
+// fromApi maps the API entity into the model. `data` follows the prior
+// (config / state) value: when it is null the secret's value is not managed
+// by Terraform, so the API value (Cicada stores "" for a dataless secret) is
+// not tracked and never produces a diff.
 func (m *secretModel) fromApi(s *client.Secret) {
+	prior := m.Data
 	m.Id = types.StringValue(s.Id)
 	m.Name = types.StringValue(s.Name)
 	m.Environment = types.StringValue(s.Environment)
 	m.Description = types.StringValue(s.Description)
-	m.Data = stringPtrValue(s.Data)
+	if s.Data != nil && !prior.IsNull() {
+		m.Data = types.StringValue(*s.Data)
+	} else {
+		m.Data = types.StringNull()
+	}
 	m.EncryptionKey = stringPtrValue(s.EncryptionKey)
 	m.CreatedAt = types.StringValue(s.CreatedAt)
 	m.UpdatedAt = types.StringValue(s.UpdatedAt)
@@ -77,9 +86,11 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:             stringdefault.StaticString(""),
 			},
 			"data": schema.StringAttribute{
-				MarkdownDescription: "The secret value.",
-				Optional:            true,
-				Sensitive:           true,
+				MarkdownDescription: "The secret value. When omitted, the value is not managed by Terraform: " +
+					"it can be set / changed in Cicada without causing a diff, and removing this attribute " +
+					"later leaves the stored value in place.",
+				Optional:  true,
+				Sensitive: true,
 			},
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "Encryption key id (`enckey_...`) used for the secret data. " +

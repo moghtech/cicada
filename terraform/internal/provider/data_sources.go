@@ -279,6 +279,8 @@ func (d *secretDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		return
 	}
 	m.fromApi(&secret)
+	// Unlike the resource, the data source always exposes the stored value.
+	m.Data = stringPtrValue(secret.Data)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
 }
 
