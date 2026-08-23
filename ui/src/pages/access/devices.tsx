@@ -39,7 +39,13 @@ export default function DevicesPage() {
     },
   });
   const { mutate: updateDevice } = useWrite("UpdateDevice", {
-    onSuccess: () => inv(["ListDevices"]),
+    onSuccess: (device) => {
+      notifications.show({
+        message: `Updated device '${device.name}'.`,
+        color: "green",
+      });
+      inv(["ListDevices"]);
+    },
   });
   const [search, setSearch] = useState("");
   const devices = filterBySplit(data, search, (device) => device.name);

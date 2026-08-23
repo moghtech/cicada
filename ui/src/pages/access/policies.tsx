@@ -38,9 +38,9 @@ export default function PoliciesPage() {
     },
   });
   const { mutate: updatePolicy } = useWrite("UpdatePolicy", {
-    onSuccess: () => {
+    onSuccess: (policy) => {
       notifications.show({
-        message: "Updated policy.",
+        message: `Updated policy '${policy.name}'.`,
         color: "green",
       });
       inv(["ListPolicies"], ["ListEnvironments"]);
