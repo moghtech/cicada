@@ -2,7 +2,9 @@ use std::{ffi::CString, os::unix::ffi::OsStrExt as _, path::Path};
 
 use anyhow::Context as _;
 
-use crate::{config::periphery_config, options::FilesystemMountOptions};
+use crate::{
+  config::periphery_config, options::FilesystemMountOptions,
+};
 
 pub mod clear;
 pub mod sync;
@@ -28,10 +30,11 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
   }
 
   info!(
-    "[TMPFS] Mounting {} ({}) to {:?} as {uid}:{gid} with rw={}, sync={}s, clear_on_shutdown={}",
+    "[TMPFS] Mounting {} ({}) to {:?} as {uid}:{gid} with envs={}, rw={}, sync={}s, clear_on_shutdown={}",
     options.name,
     options.filesystem.0,
     options.local_mountpoint,
+    options.environments.join(","),
     options.rw,
     options.sync_interval.as_secs(),
     options.clear_on_shutdown
@@ -251,9 +254,9 @@ fn remove_stale(path: &Path, root: &Path) -> anyhow::Result<()> {
   warn!(
     "[TMPFS] Removing {path:?} left by an earlier configuration, it is in the way of the mount target"
   );
-  let metadata = path
-    .symlink_metadata()
-    .with_context(|| format!("Failed to read metadata of {path:?}"))?;
+  let metadata = path.symlink_metadata().with_context(|| {
+    format!("Failed to read metadata of {path:?}")
+  })?;
   if metadata.is_dir() {
     std::fs::remove_dir_all(path)
   } else {
@@ -321,8 +324,9 @@ mod tests {
     // Outside the root, conflicts are errors, not removals.
     let outside = root.join("outside");
     std::fs::write(&outside, "keep").unwrap();
-    let err = clear_conflicts(&outside.join("x"), true, &root.join("Testo"))
-      .unwrap_err();
+    let err =
+      clear_conflicts(&outside.join("x"), true, &root.join("Testo"))
+        .unwrap_err();
     assert!(err.to_string().contains("refusing to remove"));
     assert!(outside.exists());
 

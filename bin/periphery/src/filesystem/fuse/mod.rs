@@ -57,8 +57,9 @@ impl FuseFs {
     let gid = gid.unwrap_or_else(|| unsafe { libc::getgid() });
 
     info!(
-      "[FUSE] Mounting {name} ({}) to {mountpoint:?} as {uid}:{gid} with rw={rw}",
+      "[FUSE] Mounting {name} ({}) to {mountpoint:?} as {uid}:{gid} with envs={}, rw={rw}",
       id.0,
+      environments.join(",")
     );
 
     let root = if let Some(path) = path
