@@ -30,4 +30,7 @@ CICADA_PRIVATE_KEY=file:/config/keys/cperiphery.key
 # Only required on first auth onboard (and persisted keys)
 CICADA_ONBOARDING_KEY=O_..._O
 CICADA_DEVICE_NAME=My-App
+# Secret environments to interpolate, in order (later wins on collisions).
+# The device must be granted these environments by policy.
+CICADA_ENVIRONMENTS=base,prod
 ```

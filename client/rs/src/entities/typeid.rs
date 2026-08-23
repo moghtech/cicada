@@ -62,7 +62,10 @@ pub fn encode(prefix: &str, id: u128) -> String {
   out
 }
 
-pub fn decode(prefix: &'static str, id: &str) -> Result<u128, InvalidId> {
+pub fn decode(
+  prefix: &'static str,
+  id: &str,
+) -> Result<u128, InvalidId> {
   let invalid = || InvalidId {
     expected_prefix: prefix,
     id: id.to_string(),
@@ -102,10 +105,19 @@ mod tests {
     assert!(s.starts_with("fs_"));
     assert_eq!(decode("fs", &s).unwrap(), id);
     // Case insensitive decode.
-    assert_eq!(decode("fs", &s.to_uppercase().replace("FS_", "fs_")).unwrap(), id);
+    assert_eq!(
+      decode("fs", &s.to_uppercase().replace("FS_", "fs_")).unwrap(),
+      id
+    );
     assert_eq!(decode("fs", &encode("fs", 0)).unwrap(), 0);
-    assert_eq!(decode("fs", &encode("fs", u128::MAX)).unwrap(), u128::MAX);
-    assert_eq!(encode("fs", u128::MAX), "fs_7zzzzzzzzzzzzzzzzzzzzzzzzz");
+    assert_eq!(
+      decode("fs", &encode("fs", u128::MAX)).unwrap(),
+      u128::MAX
+    );
+    assert_eq!(
+      encode("fs", u128::MAX),
+      "fs_7zzzzzzzzzzzzzzzzzzzzzzzzz"
+    );
 
     // Wrong prefix, wrong length, bad characters, overflow.
     assert!(decode("node", &s).is_err());

@@ -4,8 +4,12 @@ use cicada_client::api::read::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::read::ReadArgs, db::query, encryption::decrypt_node,
-  permission::ensure_client_filesystem_permission,
+  api::read::ReadArgs,
+  db::query,
+  encryption::decrypt_node,
+  permission::{
+    client_interpolation, ensure_client_filesystem_permission,
+  },
 };
 
 impl Resolve<ReadArgs> for ListNodes {
@@ -36,13 +40,19 @@ impl Resolve<ReadArgs> for GetNode {
       false,
     )
     .await?;
-    decrypt_node(node, self.interpolated).await
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    decrypt_node(node, &interpolation).await
   }
 }
 
 impl Resolve<ReadArgs> for FindNode {
   async fn resolve(
-    self,
+    mut self,
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_filesystem_permission(
@@ -51,15 +61,20 @@ impl Resolve<ReadArgs> for FindNode {
       false,
     )
     .await?;
-    let interpolated = self.interpolated;
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      std::mem::take(&mut self.environments),
+    )
+    .await?;
     let node = query::node::find_node(self).await?;
-    decrypt_node(node, interpolated).await
+    decrypt_node(node, &interpolation).await
   }
 }
 
 impl Resolve<ReadArgs> for FindNodeWithPath {
   async fn resolve(
-    self,
+    mut self,
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_filesystem_permission(
@@ -68,8 +83,13 @@ impl Resolve<ReadArgs> for FindNodeWithPath {
       false,
     )
     .await?;
-    let interpolated = self.interpolated;
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      std::mem::take(&mut self.environments),
+    )
+    .await?;
     let node = query::node::find_node_with_path(self).await?;
-    decrypt_node(node, interpolated).await
+    decrypt_node(node, &interpolation).await
   }
 }

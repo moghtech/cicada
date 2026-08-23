@@ -39,7 +39,6 @@ pub fn maybe_id<T: ResourceId>(id_or_name: &str) -> Option<Uuid> {
     .map(Uuid::from_u128)
 }
 
-
 /// Builder for partial UPDATE statements, replacing the old
 /// `UPDATE $id MERGE fn::object_strip_none($body)` idiom.
 /// `None` fields are left untouched. `updated_at` is always bumped.

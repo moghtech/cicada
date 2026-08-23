@@ -13,19 +13,17 @@ use mogh_error::{
 };
 use sqlx::{PgConnection, Postgres, Transaction, postgres::PgRow};
 
+use crate::db::sql::{id_uuid, ids_uuid, maybe_id};
 use crate::{
   auth::middleware::Client,
   db::{
     pool,
     row::policy_record,
-    sql::{
-      InsertBuilder, UpdateBuilder, set_fields, set_opt_fields,
-    },
+    sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
   },
 };
-use crate::db::sql::{id_uuid, ids_uuid, maybe_id};
-use uuid::Uuid;
 use cicada_client::entities::typeid::ResourceId as _;
+use uuid::Uuid;
 
 /// The filesystem id vec on [PolicyRecord] lives in a join table.
 /// Fetches it for the given policy rows and assembles the records.
@@ -45,15 +43,14 @@ async fn hydrate_policies(
 
   let mut filesystems: HashMap<Uuid, Vec<FilesystemId>> =
     HashMap::new();
-  for (policy_id, filesystem_id) in
-    sqlx::query_as::<_, (Uuid, Uuid)>(
-      "SELECT policy_id, filesystem_id FROM policy_filesystems
+  for (policy_id, filesystem_id) in sqlx::query_as::<_, (Uuid, Uuid)>(
+    "SELECT policy_id, filesystem_id FROM policy_filesystems
        WHERE policy_id = ANY($1)",
-    )
-    .bind(&ids)
-    .fetch_all(&mut *conn)
-    .await
-    .context("Failed to query policy filesystems")?
+  )
+  .bind(&ids)
+  .fetch_all(&mut *conn)
+  .await
+  .context("Failed to query policy filesystems")?
   {
     filesystems
       .entry(policy_id)
@@ -176,7 +173,9 @@ pub async fn create_policy(
     name,
     enabled,
     groups => body.groups.unwrap_or_default(),
+    environments => body.environments.unwrap_or_default(),
     filesystem_write,
+    secret_write,
   });
   let row = insert
     .fetch_created(&mut *tx)
@@ -208,7 +207,9 @@ pub async fn update_policy(
     name,
     enabled,
     groups,
+    environments,
     filesystem_write,
+    secret_write,
   });
   let row = update
     .fetch_updated(id_uuid(&body.id)?, &mut *tx)

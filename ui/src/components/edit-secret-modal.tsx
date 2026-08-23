@@ -16,9 +16,15 @@ import { ICONS } from "@/lib/icons";
 export interface EditSecretModalProps {
   id: string;
   name: string;
+  /// Without write access the modal only displays the data.
+  write: boolean;
 }
 
-export default function EditSecretModal({ id, name }: EditSecretModalProps) {
+export default function EditSecretModal({
+  id,
+  name,
+  write,
+}: EditSecretModalProps) {
   const [opened, { open, close }] = useDisclosure(false);
   const inv = useInvalidate();
 
@@ -63,30 +69,36 @@ export default function EditSecretModal({ id, name }: EditSecretModalProps) {
             <Textarea
               value={edited ?? secret?.data ?? ""}
               onChange={(e) => setEdited(e.target.value)}
-              placeholder="Input data..."
+              placeholder={write ? "Input data..." : "No data"}
               resize="vertical"
+              readOnly={!write}
               styles={{ input: { minHeight: 200, fontFamily: "monospace" } }}
             />
-            <Button
-              leftSection={<ICONS.Save size="1rem" />}
-              onClick={() =>
-                updateSecretData({
-                  id,
-                  data: edited ?? secret?.data ?? "",
-                })
-              }
-              loading={saving}
-              disabled={edited === undefined}
-              ml="auto"
-            >
-              Save
-            </Button>
+            {write && (
+              <Button
+                leftSection={<ICONS.Save size="1rem" />}
+                onClick={() =>
+                  updateSecretData({
+                    id,
+                    data: edited ?? secret?.data ?? "",
+                  })
+                }
+                loading={saving}
+                disabled={edited === undefined}
+                ml="auto"
+              >
+                Save
+              </Button>
+            )}
           </Stack>
         )}
       </Modal>
 
       <Button
-        leftSection={<ICONS.Edit size="1rem" />}
+        leftSection={
+          write ? <ICONS.Edit size="1rem" /> : <ICONS.View size="1rem" />
+        }
+        variant={write ? "filled" : "light"}
         onClick={(e) => {
           e.stopPropagation();
           setEdited(undefined);
@@ -95,7 +107,7 @@ export default function EditSecretModal({ id, name }: EditSecretModalProps) {
         w={{ base: 200, lg: 300 }}
         justify="start"
       >
-        Edit
+        {write ? "Edit" : "View"}
       </Button>
     </>
   );

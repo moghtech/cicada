@@ -3,6 +3,7 @@ use typeshare::typeshare;
 
 use crate::entities::{
   EncryptedData, Iso8601Timestamp, encryption_key::EncryptionKeyId,
+  policy::PolicyId,
 };
 
 #[typeshare]
@@ -13,6 +14,9 @@ pub struct SecretListItem {
   pub id: SecretId,
   /// The name of the secret
   pub name: String,
+  /// The environment the secret belongs to.
+  /// A secret name must be unique within an environment.
+  pub environment: String,
   /// An optional description for the secret
   pub description: String,
   /// The master encryption key for this secret.
@@ -34,6 +38,9 @@ pub struct SecretEntity {
   pub id: SecretId,
   /// The name of the secret
   pub name: String,
+  /// The environment the secret belongs to.
+  /// A secret name must be unique within an environment.
+  pub environment: String,
   /// An optional description for the secret
   pub description: String,
   /// The master encryption key for the data.
@@ -59,6 +66,9 @@ pub struct SecretRecord {
   pub id: SecretId,
   /// The name of the secret.
   pub name: String,
+  /// The environment the secret belongs to.
+  /// A secret name must be unique within an environment.
+  pub environment: String,
   /// Optional description for the secret.
   pub description: String,
   /// The master encryption key for the data.
@@ -79,3 +89,22 @@ pub struct SecretRecord {
 pub struct SecretId(pub String);
 
 crate::resource_id!(SecretId, "secret");
+
+/// A secret environment, with the secrets and policies referencing it.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EnvironmentEntity {
+  /// The name of the environment
+  pub name: String,
+  /// The secrets in the environment
+  pub secrets: Vec<SecretId>,
+  /// The policies granting access to the environment
+  pub policies: Vec<PolicyId>,
+  /// Whether the requesting client can read secrets in the environment
+  /// (granted the environment by policy, or admin).
+  pub read: bool,
+  /// Whether the requesting client can create / update / delete
+  /// secrets in the environment (`secret_write` policy, or admin).
+  pub write: bool,
+}

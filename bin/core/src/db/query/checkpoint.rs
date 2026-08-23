@@ -11,6 +11,7 @@ use cicada_client::{
 };
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
+use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
   pool,
   row::{
@@ -21,7 +22,6 @@ use crate::db::{
     set_fields, set_opt_fields,
   },
 };
-use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 
 pub async fn list_checkpoints(
   target: CheckpointTarget,
@@ -112,15 +112,19 @@ pub async fn update_checkpoint_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<CheckpointRecord> {
-  encrypted_data_update("checkpoints", id_uuid(&encryption_key)?, data)
-    .fetch_updated(id_uuid(&id)?, pool())
-    .await
-    .context("Failed to update Checkpoint on database")?
-    .as_ref()
-    .map(checkpoint_record)
-    .context(
-      "Failed to update Checkpoint on database: No update result",
-    )?
+  encrypted_data_update(
+    "checkpoints",
+    id_uuid(&encryption_key)?,
+    data,
+  )
+  .fetch_updated(id_uuid(&id)?, pool())
+  .await
+  .context("Failed to update Checkpoint on database")?
+  .as_ref()
+  .map(checkpoint_record)
+  .context(
+    "Failed to update Checkpoint on database: No update result",
+  )?
 }
 
 pub async fn delete_checkpoint(

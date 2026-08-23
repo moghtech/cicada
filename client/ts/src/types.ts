@@ -320,11 +320,19 @@ export interface PolicyRecord {
 	groups: string[];
 	/** Filesystems the groups can access. */
 	filesystems: FilesystemId[];
+	/** Secret environments the groups can interpolate into files. */
+	environments: string[];
 	/**
 	 * Give the groups write access to configured filesystems.
 	 * Otherwise access is read only.
 	 */
 	filesystem_write: boolean;
+	/**
+	 * Give the groups write access to secrets in the configured
+	 * environments (create / update / delete).
+	 * Otherwise secrets can only be interpolated.
+	 */
+	secret_write: boolean;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -342,6 +350,11 @@ export interface SecretEntity {
 	id: SecretId;
 	/** The name of the secret */
 	name: string;
+	/**
+	 * The environment the secret belongs to.
+	 * A secret name must be unique within an environment.
+	 */
+	environment: string;
 	/** An optional description for the secret */
 	description: string;
 	/**
@@ -635,6 +648,29 @@ export type ListDevicesResponse = DeviceRecord[];
 /** Response for [ListEncryptionKeys]. */
 export type ListEncryptionKeysResponse = EncryptionKeyEntity[];
 
+/** A secret environment, with the secrets and policies referencing it. */
+export interface EnvironmentEntity {
+	/** The name of the environment */
+	name: string;
+	/** The secrets in the environment */
+	secrets: SecretId[];
+	/** The policies granting access to the environment */
+	policies: PolicyId[];
+	/**
+	 * Whether the requesting client can read secrets in the environment
+	 * (granted the environment by policy, or admin).
+	 */
+	read: boolean;
+	/**
+	 * Whether the requesting client can create / update / delete
+	 * secrets in the environment (`secret_write` policy, or admin).
+	 */
+	write: boolean;
+}
+
+/** Response for [ListEnvironments]. */
+export type ListEnvironmentsResponse = EnvironmentEntity[];
+
 /** Response for [ListFilesystems]. */
 export type ListFilesystemsResponse = FilesystemRecord[];
 
@@ -711,6 +747,11 @@ export interface SecretListItem {
 	id: SecretId;
 	/** The name of the secret */
 	name: string;
+	/**
+	 * The environment the secret belongs to.
+	 * A secret name must be unique within an environment.
+	 */
+	environment: string;
 	/** An optional description for the secret */
 	description: string;
 	/** The master encryption key for this secret. */
@@ -852,6 +893,12 @@ export interface BatchDeleteNodes {
 	ids: NodeId[];
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Batch delete onboarding keys. Response: [BatchDeleteOnboardingKeysResponse]. */
@@ -1041,6 +1088,12 @@ export interface CreateNode {
 	checkpoint_description?: string;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Create an onboarding key. Response: [CreateOnboardingKeyResponse]. */
@@ -1088,17 +1141,29 @@ export interface CreatePolicy {
 	groups?: string[];
 	/** Filesystems the groups can access. */
 	filesystems?: FilesystemId[];
+	/** Secret environments the groups can interpolate into files. */
+	environments?: string[];
 	/**
 	 * Give the groups write access to configured filesystems.
 	 * Otherwise access is read only.
 	 */
 	filesystem_write?: boolean;
+	/**
+	 * Give the groups write access to secrets in the configured
+	 * environments (create / update / delete).
+	 */
+	secret_write?: boolean;
 }
 
 /** Create secret. Response: [CreateSecretResponse]. */
 export interface CreateSecret {
 	/** The name of the secret */
 	name: string;
+	/**
+	 * The environment the secret belongs to.
+	 * A secret name must be unique within an environment.
+	 */
+	environment: string;
 	/** An optional description for the secret */
 	description?: string;
 	/** The secret data. */
@@ -1176,6 +1241,12 @@ export interface DeleteNode {
 	move_children?: U64;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Delete a onboarding_key. Response: [DeleteOnboardingKeyResponse]. */
@@ -1227,6 +1298,12 @@ export interface FindNode {
 	name?: string;
 	/** Whether to interpolate secrets into file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Find a node using the path. Response: [NodeEntity]. */
@@ -1237,12 +1314,20 @@ export interface FindNodeWithPath {
 	path: string;
 	/** Whether to interpolate secrets into file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
-/** Find a secret by name. Response: [SecretEntity]. */
+/** Find a secret by name and environment. Response: [SecretEntity]. */
 export interface FindSecret {
 	/** secret name */
 	name: string;
+	/** secret environment */
+	environment: string;
 }
 
 /** Get a specific checkpoint by id. Response: [GetCheckpointResponse]. */
@@ -1290,6 +1375,12 @@ export interface GetNode {
 	id: NodeId;
 	/** Whether to interpolate secrets into file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Get an onboarding key by id. Response: [OnboardingKeyRecord]. */
@@ -1375,6 +1466,13 @@ export interface ListDevices {
 export interface ListEncryptionKeys {
 }
 
+/**
+ * List the secret environments in use, across secrets and policies.
+ * Response: [ListEnvironmentsResponse].
+ */
+export interface ListEnvironments {
+}
+
 /** List filesystems. Response: [ListFilesystemsResponse]. */
 export interface ListFilesystems {
 }
@@ -1401,10 +1499,11 @@ export interface ListPolicies {
 
 /** List secrets. Response: [ListSecretsResponse]. */
 export interface ListSecrets {
-	/** Filesystem id */
-	filesystem?: FilesystemId;
-	/** parent isecret number. */
-	parent?: U64;
+	/**
+	 * Only list secrets in these environments.
+	 * If empty, returns all available secrets.
+	 */
+	environments?: string[];
 }
 
 /** List users. Response: [ListUsersResponse]. */
@@ -1421,6 +1520,12 @@ export interface MoveNode {
 	parent?: U64;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Nodes stored on the database, with encrypted data */
@@ -1485,6 +1590,12 @@ export interface RotateNodeEnvelopeKey {
 	id: NodeId;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Rotate a secret's envelope encryption key. Response: [RotateSecretEnvelopeKeyResponse]. */
@@ -1514,6 +1625,11 @@ export interface SecretRecord {
 	id: SecretId;
 	/** The name of the secret. */
 	name: string;
+	/**
+	 * The environment the secret belongs to.
+	 * A secret name must be unique within an environment.
+	 */
+	environment: string;
 	/** Optional description for the secret. */
 	description: string;
 	/** The master encryption key for the data. */
@@ -1656,6 +1772,12 @@ export interface UpdateNode {
 	interpolation?: InterpolationMode;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Update a filesystem node's encrypted data. Response: [UpdateNodeDataResponse]. */
@@ -1677,6 +1799,12 @@ export interface UpdateNodeData {
 	checkpoint_description?: string;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /**
@@ -1706,6 +1834,12 @@ export interface UpdateNodeDataBytes {
 	checkpoint_description?: string;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Update a filesystem node's encryption key. Response: [UpdateNodeEncryptionKeyResponse]. */
@@ -1716,6 +1850,12 @@ export interface UpdateNodeEncryptionKey {
 	encryption_key: EncryptionKeyId;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
 }
 
 /** Update an onboarding key. Response: [UpdateOnboardingKeyResponse]. */
@@ -1747,11 +1887,18 @@ export interface UpdatePolicy {
 	groups?: string[];
 	/** Filesystems the groups can access. */
 	filesystems?: FilesystemId[];
+	/** Secret environments the groups can interpolate into files. */
+	environments?: string[];
 	/**
 	 * Give the groups write access to configured filesystems.
 	 * Otherwise access is read only.
 	 */
 	filesystem_write?: boolean;
+	/**
+	 * Give the groups write access to secrets in the configured
+	 * environments (create / update / delete).
+	 */
+	secret_write?: boolean;
 }
 
 /** Update a secret. Response: [UpdateSecretResponse]. */
@@ -1760,6 +1907,8 @@ export interface UpdateSecret {
 	id: SecretId;
 	/** The name of the secret */
 	name?: string;
+	/** The environment the secret belongs to. */
+	environment?: string;
 	/** A description for the secret */
 	description?: string;
 }
@@ -1836,6 +1985,7 @@ export type ReadRequest =
 	| { type: "ListSecrets", params: ListSecrets }
 	| { type: "GetSecret", params: GetSecret }
 	| { type: "FindSecret", params: FindSecret }
+	| { type: "ListEnvironments", params: ListEnvironments }
 	| { type: "ListEncryptionKeys", params: ListEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
 	| { type: "ListApiKeys", params: ListApiKeys };

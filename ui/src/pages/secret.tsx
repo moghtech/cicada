@@ -16,6 +16,7 @@ import {
 } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
+import EnvironmentSelector from "@/components/environment-selector";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmSecretSave from "@/components/confirm-secret-save";
 
@@ -36,6 +37,12 @@ export default function SecretPage() {
   });
 
   useSetTitle(secret?.name + " | Secret");
+
+  // Without write access on the environment, the page is view only.
+  const write =
+    useRead("ListEnvironments", {}).data?.find(
+      (e) => e.name === secret?.environment,
+    )?.write ?? false;
 
   const [{ data }, setEdit] = useLocalStorage<{ data: string | undefined }>({
     key: `secret-${secret?.id}-edit-v1`,
@@ -89,41 +96,78 @@ export default function SecretPage() {
             state="Secret"
             icon={ICONS.Secret}
             intent={missingKey ? "Critical" : "Good"}
-            onRename={async (name) =>
-              await updateSecret({ id: secret.id, name })
+            onRename={
+              write
+                ? async (name) => await updateSecret({ id: secret.id, name })
+                : undefined
             }
             action={
-              <ConfirmDelete
-                entityType="Secret"
-                name={secret?.name ?? "Unknown"}
-                onConfirm={async () => deleteSecret({ id: secret.id })}
-                loading={deleteSecretPending}
-                disabled={false}
-                iconOnly
-              />
+              write && (
+                <ConfirmDelete
+                  entityType="Secret"
+                  name={secret?.name ?? "Unknown"}
+                  onConfirm={async () => deleteSecret({ id: secret.id })}
+                  loading={deleteSecretPending}
+                  disabled={false}
+                  iconOnly
+                />
+              )
             }
           />
 
-          <Group>
-            <Button
-              leftSection={<History size="1rem" />}
-              disabled={!data}
-              onClick={() => setEdit({ data: undefined })}
-            >
-              Reset
-            </Button>
-            <ConfirmSecretSave secret={secret} data={data} setEdit={setEdit} />
-            <EncryptionKeySelector
-              selected={secret.encryption_key}
-              onSelect={(encryption_key) =>
-                updateSecretEncryptionKey({ id: secret.id, encryption_key })
-              }
-              targetProps={{
-                w: { base: "100%", xs: 260 },
-                loading: updateEncryptionKeyPending,
-              }}
-            />
-          </Group>
+          {write ? (
+            <Group>
+              <Button
+                leftSection={<History size="1rem" />}
+                disabled={data === undefined}
+                onClick={() => setEdit({ data: undefined })}
+              >
+                Reset
+              </Button>
+              <ConfirmSecretSave
+                secret={secret}
+                data={data}
+                setEdit={setEdit}
+              />
+              <EnvironmentSelector
+                key={secret.environment}
+                defaultValue={secret.environment}
+                onOptionSubmit={(environment) =>
+                  environment !== secret.environment &&
+                  updateSecret({ id: secret.id, environment })
+                }
+                onBlur={(e) => {
+                  const environment = e.currentTarget.value.trim();
+                  if (environment && environment !== secret.environment) {
+                    updateSecret({ id: secret.id, environment });
+                  }
+                }}
+                leftSection={
+                  <Text size="xs" c="dimmed">
+                    env
+                  </Text>
+                }
+              />
+              <EncryptionKeySelector
+                selected={secret.encryption_key}
+                onSelect={(encryption_key) =>
+                  updateSecretEncryptionKey({ id: secret.id, encryption_key })
+                }
+                targetProps={{
+                  w: { base: "100%", xs: 260 },
+                  loading: updateEncryptionKeyPending,
+                }}
+              />
+            </Group>
+          ) : (
+            <Group gap="xs">
+              <Text c="dimmed">Environment:</Text>
+              <Text fw="bold">{secret.environment}</Text>
+              <Text c="dimmed" ml="md">
+                View only
+              </Text>
+            </Group>
+          )}
 
           {missingKey ? (
             <>
@@ -144,8 +188,11 @@ export default function SecretPage() {
             <>
               <MonacoEditor
                 language={languageFromPath(secret.name)}
-                value={data ?? secret.data ?? ""}
-                onValueChange={(data) => setEdit({ data })}
+                value={
+                  write ? (data ?? secret.data ?? "") : (secret.data ?? "")
+                }
+                onValueChange={write ? (data) => setEdit({ data }) : undefined}
+                readOnly={!write}
               />
               <CheckpointTable target={{ type: "Secret", id: secret.id }} />
             </>

@@ -22,8 +22,8 @@ use crate::db::{
   },
   sql::query_dyn,
 };
-use uuid::Uuid;
 use cicada_client::entities::typeid::ResourceId as _;
+use uuid::Uuid;
 
 pub async fn search(
   keyword: String,

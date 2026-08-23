@@ -4,12 +4,12 @@ use cicada_client::{
 };
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
+use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
   pool,
   row::device_record,
   sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
-use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 
 pub async fn list_all_devices()
 -> mogh_error::Result<Vec<DeviceRecord>> {

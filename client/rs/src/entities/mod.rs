@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use strum::{AsRefStr, Display, EnumString};
 use typeshare::typeshare;
 
-/// Call the Cicada API using API keys.
-pub mod typeid;
 pub mod api_key;
 /// Restorable history of changes to files
 pub mod checkpoint;
@@ -32,6 +30,8 @@ pub mod policy;
 /// Store encrypted secret information
 /// which can be interpolated into files.
 pub mod secret;
+/// Call the Cicada API using API keys.
+pub mod typeid;
 /// Cicada users.
 pub mod user;
 

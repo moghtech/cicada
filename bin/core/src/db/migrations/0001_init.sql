@@ -125,7 +125,11 @@ CREATE INDEX nodes_fs_parent ON nodes(filesystem, parent);
 
 CREATE TABLE secrets (
   id              UUID PRIMARY KEY,
-  name            TEXT NOT NULL UNIQUE,
+  name            TEXT NOT NULL,
+  -- The environment this secret belongs to. The same name can
+  -- exist in multiple environments; a read layers the requested
+  -- environments (later ones win) into the secret map.
+  environment     TEXT NOT NULL,
   description     TEXT NOT NULL DEFAULT '',
   encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT,
@@ -136,8 +140,11 @@ CREATE TABLE secrets (
   updated_at      TIMESTAMPTZ NOT NULL,
   CHECK ((data_key IS NULL) = (data_data IS NULL)
      AND (data_key IS NULL) = (data_key_nonce IS NULL)
-     AND (data_key IS NULL) = (data_data_nonce IS NULL))
+     AND (data_key IS NULL) = (data_data_nonce IS NULL)),
+  UNIQUE (name, environment)
 );
+
+CREATE INDEX secrets_environment ON secrets(environment);
 
 CREATE TABLE checkpoints (
   id              UUID PRIMARY KEY,
@@ -164,7 +171,11 @@ CREATE TABLE policies (
   name              TEXT NOT NULL UNIQUE,
   enabled           BOOLEAN NOT NULL DEFAULT TRUE,
   groups            TEXT[] NOT NULL DEFAULT '{}',
+  -- Secret environments the groups may interpolate into files.
+  environments      TEXT[] NOT NULL DEFAULT '{}',
   filesystem_write  BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Let the groups create / update / delete secrets in the environments.
+  secret_write      BOOLEAN NOT NULL DEFAULT FALSE,
   created_at        TIMESTAMPTZ NOT NULL,
   updated_at        TIMESTAMPTZ NOT NULL
 );

@@ -83,6 +83,7 @@ enum ReadRequest {
   ListSecrets(ListSecrets),
   GetSecret(GetSecret),
   FindSecret(FindSecret),
+  ListEnvironments(ListEnvironments),
 
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys(ListEncryptionKeys),

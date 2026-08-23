@@ -1,5 +1,6 @@
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import {
+  Alert,
   Badge,
   Button,
   Center,
@@ -30,6 +31,7 @@ import { ICONS } from "@/lib/icons";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmFileSave from "@/components/confirm-file-save";
+import { EnvironmentMultiSelector } from "@/components/environment-selector";
 
 export default function FilePage({
   filesystem,
@@ -37,12 +39,16 @@ export default function FilePage({
   nodeError,
   interpolated,
   toggleInterpolated,
+  environments,
+  setEnvironments,
 }: {
   filesystem: Types.FilesystemRecord | undefined;
   node: Types.NodeEntity | undefined;
   nodeError: { result?: unknown } | undefined;
   interpolated: boolean;
   toggleInterpolated: () => void;
+  environments: string[];
+  setEnvironments: (environments: string[]) => void;
 }) {
   useSetTitle((node ? node?.name + " | " : "") + filesystem?.name);
 
@@ -59,6 +65,29 @@ export default function FilePage({
     key: `node-${node?.id}-edit-v1`,
     defaultValue: { data: undefined },
   });
+
+  // Interpolated contents, fetched separately so failures
+  // (missing secrets / environments not granted) show inline.
+  const {
+    data: interpolatedNode,
+    error: interpolatedError,
+    isFetching: interpolatedFetching,
+  } = useRead(
+    "FindNode",
+    {
+      filesystem: node?.filesystem ?? "",
+      inode: node?.inode,
+      interpolated: true,
+      environments,
+    },
+    { enabled: interpolated && !!node && node.data !== null, retry: false },
+  );
+  const interpolatedErrorMessage = (() => {
+    if (!interpolatedError) return undefined;
+    return (
+      interpolatedError as { result?: { error?: string; trace?: string[] } }
+    ).result;
+  })();
 
   const missingKey = useRead("ListEncryptionKeys", {}).data?.find(
     (key) => node?.data === null && key.id === node?.encryption_key,
@@ -123,7 +152,9 @@ export default function FilePage({
       <Group>
         <Button
           leftSection={<History size="1rem" />}
-          disabled={!node || !data}
+          // An empty string is a real draft (the user cleared the
+          // file), so only `undefined` means there is nothing to reset.
+          disabled={!node || data === undefined}
           onClick={() => setEdit({ data: undefined })}
         >
           Reset
@@ -185,6 +216,11 @@ export default function FilePage({
           </>
         )}
         <Group gap="xs">
+          <EnvironmentMultiSelector
+            value={environments}
+            onChange={setEnvironments}
+            placeholder="Environments"
+          />
           <Tabs
             value={interpolated ? "Interpolated" : "Raw"}
             onChange={(value) =>
@@ -212,7 +248,11 @@ export default function FilePage({
               </Badge>
             </HoverCard.Target>
             <HoverCard.Dropdown>
-              <Text>Show before or after secret interpolation</Text>
+              <Text>Show before or after secret interpolation.</Text>
+              <Text>
+                Environments are applied in order: on secret name collisions,
+                later environments win.
+              </Text>
             </HoverCard.Dropdown>
           </HoverCard>
         </Group>
@@ -249,11 +289,46 @@ export default function FilePage({
       ) : (
         node && (
           <>
-            <MonacoEditor
-              language={languageFromPath(node.name)}
-              value={data ?? node.data ?? ""}
-              onValueChange={(data) => setEdit({ data })}
-            />
+            {interpolated && interpolatedErrorMessage && (
+              <Alert color="red">
+                <Text style={{ whiteSpace: "pre-wrap" }}>
+                  {interpolatedErrorMessage.error}:{" "}
+                  {interpolatedErrorMessage.trace &&
+                    interpolatedErrorMessage.trace.join(" | ")}
+                </Text>
+                <Text c="dimmed" size="sm">
+                  Check the selected environments. Showing the raw contents
+                  below.
+                </Text>
+              </Alert>
+            )}
+            {interpolated && !interpolatedErrorMessage ? (
+              interpolatedNode ? (
+                // Distinct keys so the raw and interpolated views never
+                // share a Monaco instance: a shared instance applies the
+                // read-only value with setValue, which fires onChange and
+                // leaks into the raw edit draft.
+                <MonacoEditor
+                  key="interpolated"
+                  language={languageFromPath(node.name)}
+                  value={interpolatedNode.data ?? ""}
+                  readOnly
+                />
+              ) : (
+                <Text c="dimmed">
+                  {interpolatedFetching
+                    ? "Interpolating secrets..."
+                    : "No interpolated contents"}
+                </Text>
+              )
+            ) : (
+              <MonacoEditor
+                key="raw"
+                language={languageFromPath(node.name)}
+                value={data ?? node.data ?? ""}
+                onValueChange={(data) => setEdit({ data })}
+              />
+            )}
             <CheckpointTable target={{ type: "Node", id: node.id }} />
           </>
         )

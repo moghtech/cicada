@@ -18,6 +18,7 @@ import {
   Lock,
   ChevronsLeftRightEllipsis,
   Edit,
+  Eye,
   History,
   FileLock,
   Info,
@@ -46,5 +47,6 @@ export const ICONS = {
   Clear: X,
   Save,
   Edit,
+  View: Eye,
   Unknown: CircleQuestionMark,
 };

@@ -1,22 +1,50 @@
 import { EnableSwitch, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import { Button, Group, Popover, TextInput } from "@mantine/core";
+import {
+  ActionIcon,
+  Button,
+  Group,
+  Popover,
+  Text,
+  TextInput,
+  Tooltip,
+} from "@mantine/core";
 import { useForm } from "@mantine/form";
-import { useDisclosure } from "@mantine/hooks";
+import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { Plus } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
+import { EnvironmentMultiSelector } from "@/components/environment-selector";
+
+const EMPTY_DRAFT = {
+  name: "",
+  groups: [] as string[],
+  filesystems: [] as string[],
+  environments: [] as string[],
+  filesystem_write: false,
+  secret_write: false,
+  enabled: true,
+};
+
+type PolicyDraft = typeof EMPTY_DRAFT;
 
 export default function CreatePolicy() {
   const [opened, { open, close, toggle }] = useDisclosure(false);
   useShiftKeyListener("N", () => open());
+  // The dropdown unmounts on close, so the in-progress policy
+  // lives here (persisted) and is restored when reopened.
+  const [draft, setDraft] = useLocalStorage<PolicyDraft>({
+    key: "create-policy-draft-v1",
+    defaultValue: EMPTY_DRAFT,
+    getInitialValueInEffect: false,
+  });
   return (
     <Popover
       opened={opened}
       position="bottom-start"
       offset={16}
-      width="400"
+      width="500"
       onChange={toggle}
       trapFocus
     >
@@ -26,13 +54,21 @@ export default function CreatePolicy() {
         </Button>
       </Popover.Target>
       <Popover.Dropdown p="1rem">
-        <CreatePolicyForm close={close} />
+        <CreatePolicyForm close={close} draft={draft} setDraft={setDraft} />
       </Popover.Dropdown>
     </Popover>
   );
 }
 
-function CreatePolicyForm({ close }: { close: () => void }) {
+function CreatePolicyForm({
+  close,
+  draft,
+  setDraft,
+}: {
+  close: () => void;
+  draft: PolicyDraft;
+  setDraft: (draft: PolicyDraft) => void;
+}) {
   const inv = useInvalidate();
   const { mutate, isPending } = useWrite("CreatePolicy", {
     onSuccess: ({}) => {
@@ -40,23 +76,24 @@ function CreatePolicyForm({ close }: { close: () => void }) {
         message: "Created policy.",
         color: "green",
       });
-      inv(["ListPolicies"]);
+      inv(["ListPolicies"], ["ListEnvironments"]);
+      setDraft(EMPTY_DRAFT);
       close();
     },
   });
   const form = useForm({
     mode: "uncontrolled",
-    initialValues: {
-      name: "",
-      groups: [] as string[],
-      filesystems: [] as string[],
-      filesystem_write: false,
-      enabled: true,
-    },
+    initialValues: draft,
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
     },
+    onValuesChange: setDraft,
   });
+  const clear = () => {
+    form.setValues(EMPTY_DRAFT);
+    form.resetDirty(EMPTY_DRAFT);
+    setDraft(EMPTY_DRAFT);
+  };
 
   return (
     <form
@@ -64,6 +101,19 @@ function CreatePolicyForm({ close }: { close: () => void }) {
       style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
       onClick={(e) => e.stopPropagation()}
     >
+      <Group justify="space-between">
+        <Text fw="bold">New Policy</Text>
+        <Tooltip label="Clear draft">
+          <ActionIcon
+            variant="subtle"
+            color="gray"
+            onClick={clear}
+            aria-label="Clear draft"
+          >
+            <X size="1rem" />
+          </ActionIcon>
+        </Tooltip>
+      </Group>
       <TextInput
         {...form.getInputProps("name")}
         autoFocus
@@ -79,6 +129,7 @@ function CreatePolicyForm({ close }: { close: () => void }) {
         comboboxProps={{ withinPortal: false }}
         key={form.key("groups")}
       />
+
       <FilesystemMultiSelector
         {...form.getInputProps("filesystems")}
         label="Filesystems"
@@ -87,10 +138,10 @@ function CreatePolicyForm({ close }: { close: () => void }) {
         comboboxProps={{ withinPortal: false }}
         key={form.key("filesystems")}
       />
-      <Group justify="end" mt="xs">
+      <Group justify="end">
         <EnableSwitch
           {...form.getInputProps("filesystem_write", { type: "checkbox" })}
-          label="Write access"
+          label="Write access to filesystems"
           key={form.key("filesystem_write")}
           onKeyDown={(e) => {
             e.stopPropagation();
@@ -104,6 +155,30 @@ function CreatePolicyForm({ close }: { close: () => void }) {
           }}
         />
       </Group>
+
+      <EnvironmentMultiSelector
+        {...form.getInputProps("environments")}
+        label="Secret Environments"
+        description="Select secret environments which groups can interpolate."
+        comboboxProps={{ withinPortal: false }}
+        key={form.key("environments")}
+        mt="-4px"
+      />
+      <Group justify="end" mb="md">
+        <EnableSwitch
+          {...form.getInputProps("secret_write", { type: "checkbox" })}
+          label="Write access to secrets"
+          key={form.key("secret_write")}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              form.setFieldValue("secret_write", !form.values.secret_write);
+            }
+          }}
+        />
+      </Group>
+
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"
@@ -146,7 +221,7 @@ function CreatePolicyForm({ close }: { close: () => void }) {
 //   const { mutate, isPending } = useWrite("CreatePolicy", {
 //     onSuccess: () => {
 //       notifications.show({ message: "Created policy.", color: "green" });
-//       inv(["ListPolicies"]);
+//       inv(["ListPolicies"], ["ListEnvironments"]);
 //       close();
 //     },
 //   });

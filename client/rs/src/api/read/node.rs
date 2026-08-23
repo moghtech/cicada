@@ -81,6 +81,11 @@ pub struct GetNode {
   /// Whether to interpolate secrets into file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [GetNode].
@@ -129,6 +134,11 @@ pub struct FindNode {
   /// Whether to interpolate secrets into file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 impl FindNode {
@@ -136,6 +146,7 @@ impl FindNode {
     filesystem: FilesystemId,
     inode: u64,
     interpolated: bool,
+    environments: Vec<String>,
   ) -> FindNode {
     FindNode {
       filesystem,
@@ -143,6 +154,7 @@ impl FindNode {
       parent: None,
       name: None,
       interpolated,
+      environments,
     }
   }
 
@@ -151,6 +163,7 @@ impl FindNode {
     parent: u64,
     name: impl Into<String>,
     interpolated: bool,
+    environments: Vec<String>,
   ) -> FindNode {
     FindNode {
       filesystem,
@@ -158,6 +171,7 @@ impl FindNode {
       name: name.into().into(),
       inode: None,
       interpolated,
+      environments,
     }
   }
 }
@@ -198,6 +212,11 @@ pub struct FindNodeWithPath {
   /// Whether to interpolate secrets into file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [FindNodeWithPath].

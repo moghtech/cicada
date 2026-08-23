@@ -1,4 +1,5 @@
 import EncryptionKeySelector from "@/components/encryption-key-selector";
+import EnvironmentSelector from "@/components/environment-selector";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { Button, PasswordInput, Popover, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
@@ -44,11 +45,14 @@ function CreateSecretForm({ close }: { close: () => void }) {
     mode: "controlled",
     initialValues: {
       name: "",
+      environment: "",
       data: "",
       encryption_key: undefined as string | undefined,
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
+      environment: (environment) =>
+        environment.length ? null : "Environment cannot be empty",
     },
   });
   return (
@@ -62,6 +66,13 @@ function CreateSecretForm({ close }: { close: () => void }) {
         label="Name"
         placeholder="Enter name"
         key={form.key("name")}
+      />
+      <EnvironmentSelector
+        {...form.getInputProps("environment")}
+        label="Environment"
+        description="A secret name must be unique within an environment."
+        comboboxProps={{ withinPortal: false }}
+        key={form.key("environment")}
       />
       <PasswordInput
         {...form.getInputProps("data")}

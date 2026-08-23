@@ -23,6 +23,8 @@ pub struct FuseFs {
   root: fuser::FileAttr,
   /// Whether working with filesystem pre or post secret interpolation.
   interpolated: bool,
+  /// The secret environments to interpolate, in order.
+  environments: Vec<String>,
   /// When non-empty, only these UIDs (plus the mounting user) may access files.
   /// The associated bool for each uid indicates whether user has write access.
   allowed_uids: HashMap<u32, bool>,
@@ -44,6 +46,7 @@ impl FuseFs {
       local_mountpoint: mountpoint,
       rw,
       interpolated,
+      environments,
       uid,
       gid,
       allow,
@@ -65,6 +68,7 @@ impl FuseFs {
         filesystem: id.clone(),
         path,
         interpolated,
+        environments: environments.clone(),
       })?;
       node_to_file_attr(node, uid, gid)
     } else {
@@ -104,6 +108,7 @@ impl FuseFs {
       filesystem: id,
       root,
       interpolated,
+      environments,
       allowed_uids: allow
         .iter()
         .cloned()

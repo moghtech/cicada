@@ -87,6 +87,11 @@ pub struct CreateNode {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 fn default_parent() -> u64 {
@@ -146,6 +151,11 @@ pub struct UpdateNode {
   pub interpolation: Option<InterpolationMode>,
   /// Whether to interpolate secrets into returned file contents
   pub interpolated: Option<bool>,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [UpdateNode].
@@ -191,6 +201,11 @@ pub struct UpdateNodeData {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [UpdateNodeData].
@@ -242,6 +257,11 @@ pub struct UpdateNodeDataBytes {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [UpdateNodeDataBytes].
@@ -278,6 +298,11 @@ pub struct UpdateNodeEncryptionKey {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [UpdateNodeEncryptionKey].
@@ -312,6 +337,11 @@ pub struct RotateNodeEnvelopeKey {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [RotateNodeEnvelopeKey].
@@ -349,6 +379,11 @@ pub struct MoveNode {
   pub parent: Option<U64>,
   /// Whether to interpolate secrets into returned file contents
   pub interpolated: Option<bool>,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [MoveNode].
@@ -390,6 +425,11 @@ pub struct DeleteNode {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [DeleteNode].
@@ -426,6 +466,11 @@ pub struct BatchDeleteNodes {
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
   pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [BatchDeleteNodes].

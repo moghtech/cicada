@@ -22,7 +22,9 @@ use crate::{
     decrypt_node, decrypt_nodes, encrypt_data, rotate_encryption_key,
     rotate_envelope_key,
   },
-  permission::ensure_client_filesystem_permission,
+  permission::{
+    client_interpolation, ensure_client_filesystem_permission,
+  },
 };
 
 impl Resolve<WriteArgs> for CreateNode {
@@ -106,7 +108,13 @@ impl Resolve<WriteArgs> for CreateNode {
     } else {
       node
     };
-    decrypt_node(node, self.interpolated).await
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    decrypt_node(node, &interpolation).await
   }
 }
 
@@ -125,11 +133,14 @@ impl Resolve<WriteArgs> for UpdateNode {
       true,
     )
     .await?;
-    let interpolated = self.interpolated.unwrap_or_default();
-    // This isn't a field on database, set to None to stop serialization.
-    self.interpolated = None;
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated.unwrap_or_default(),
+      std::mem::take(&mut self.environments),
+    )
+    .await?;
     let node = query::node::update_node(self).await?;
-    decrypt_node(node, interpolated).await
+    decrypt_node(node, &interpolation).await
   }
 }
 
@@ -207,7 +218,13 @@ impl Resolve<WriteArgs> for UpdateNodeData {
       },
     )?;
 
-    decrypt_node(node, self.interpolated).await
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    decrypt_node(node, &interpolation).await
   }
 }
 
@@ -225,6 +242,7 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
       parent: None,
       // Does nothing in this context
       interpolated: false,
+      environments: Vec::new(),
     })
     .await?;
     ensure_client_filesystem_permission(
@@ -257,7 +275,7 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
 
     let node_id = node.id.clone();
 
-    let mut data = decrypt_node(node, false)
+    let mut data = decrypt_node(node, &Default::default())
       .await?
       .data
       .unwrap_or_default()
@@ -308,7 +326,13 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
       },
     )?;
 
-    decrypt_node(node, self.interpolated).await
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    decrypt_node(node, &interpolation).await
   }
 }
 
@@ -353,7 +377,13 @@ impl Resolve<WriteArgs> for UpdateNodeEncryptionKey {
     )
     .await?;
 
-    decrypt_node(node, self.interpolated).await
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    decrypt_node(node, &interpolation).await
   }
 }
 
@@ -385,7 +415,13 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
     let node =
       query::node::update_node_data(self.id, encryption_key, data)
         .await?;
-    decrypt_node(node, self.interpolated).await
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    decrypt_node(node, &interpolation).await
   }
 }
 
@@ -393,7 +429,7 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
 
 impl Resolve<WriteArgs> for MoveNode {
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let node =
@@ -411,10 +447,15 @@ impl Resolve<WriteArgs> for MoveNode {
         .await?;
     }
 
-    let interpolated = self.interpolated.unwrap_or_default();
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated.unwrap_or_default(),
+      std::mem::take(&mut self.environments),
+    )
+    .await?;
 
     let node = query::node::move_node(self).await?;
-    decrypt_node(node, interpolated).await
+    decrypt_node(node, &interpolation).await
   }
 }
 
@@ -435,7 +476,13 @@ impl Resolve<WriteArgs> for DeleteNode {
     .await?;
     let deleted =
       query::node::delete_node(self.id, self.move_children).await?;
-    Ok(decrypt_nodes(deleted, self.interpolated).await)
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    Ok(decrypt_nodes(deleted, &interpolation).await)
   }
 }
 
@@ -476,6 +523,12 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
       return Ok(Vec::new());
     }
     let deleted = query::node::batch_delete_nodes(ids).await?;
-    Ok(decrypt_nodes(deleted, self.interpolated).await)
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    Ok(decrypt_nodes(deleted, &interpolation).await)
   }
 }

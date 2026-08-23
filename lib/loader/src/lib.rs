@@ -20,6 +20,7 @@ pub mod config;
 use crate::config::{Env, core_public_key, cperiphery_keys};
 
 static CICADA: OnceLock<CicadaClient> = OnceLock::new();
+static ENVIRONMENTS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Loads the configuration at path from Cicada.
 ///
@@ -51,6 +52,7 @@ pub fn load(path: &Path) -> anyhow::Result<String> {
       filesystem: filesystem.id,
       path,
       interpolated: true,
+      environments: ENVIRONMENTS.get().cloned().unwrap_or_default(),
     })?
     .data
     .context("Node has no data available")
@@ -78,6 +80,8 @@ pub fn cicada() -> anyhow::Result<&'static CicadaClient> {
   .build()?;
 
   ensure_onboarded(&cicada, &env)?;
+
+  let _ = ENVIRONMENTS.set(env.environments());
 
   CICADA
     .set(cicada)

@@ -1,5 +1,6 @@
 import ConfirmDelete from "@/components/confirm-delete";
 import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
+import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import {
   DataTable,
@@ -32,12 +33,18 @@ export default function PoliciesPage() {
         message: `Deleted ${deleted.length} ${deleted.length === 1 ? "policy" : "policies"}.`,
         color: "green",
       });
-      inv(["ListPolicies"]);
+      inv(["ListPolicies"], ["ListEnvironments"]);
       setSelected({});
     },
   });
   const { mutate: updatePolicy } = useWrite("UpdatePolicy", {
-    onSuccess: () => inv(["ListPolicies"]),
+    onSuccess: () => {
+      notifications.show({
+        message: "Updated policy.",
+        color: "green",
+      });
+      inv(["ListPolicies"], ["ListEnvironments"]);
+    },
   });
   const [search, setSearch] = useState("");
   const policies = filterBySplit(data, search, (policy) => policy.name);
@@ -144,7 +151,7 @@ export default function PoliciesPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Write Access" />
+              <SortableHeader column={column} title="Filesystem Write" />
             ),
             accessorKey: "filesystem_write",
             cell: ({ row }) => (
@@ -152,6 +159,33 @@ export default function PoliciesPage() {
                 checked={row.original.filesystem_write}
                 onCheckedChange={(filesystem_write) =>
                   updatePolicy({ id: row.original.id, filesystem_write })
+                }
+              />
+            ),
+          },
+          {
+            header: "Secret Environments",
+            accessorKey: "environments",
+            cell: ({ row }) => (
+              <EnvironmentMultiSelector
+                value={row.original.environments}
+                onChange={(environments) =>
+                  updatePolicy({ id: row.original.id, environments })
+                }
+                onClick={(e) => e.stopPropagation()}
+              />
+            ),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Secret Write" />
+            ),
+            accessorKey: "secret_write",
+            cell: ({ row }) => (
+              <EnableSwitch
+                checked={row.original.secret_write}
+                onCheckedChange={(secret_write) =>
+                  updatePolicy({ id: row.original.id, secret_write })
                 }
               />
             ),

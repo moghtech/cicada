@@ -4,10 +4,8 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::{
-    U64,
-    filesystem::FilesystemId,
-    secret::{SecretEntity, SecretId, SecretListItem},
+  entities::secret::{
+    EnvironmentEntity, SecretEntity, SecretId, SecretListItem,
   },
 };
 
@@ -34,11 +32,10 @@ pub fn list_secrets() {}
 #[response(ListSecretsResponse)]
 #[error(mogh_error::Error)]
 pub struct ListSecrets {
-  /// Filesystem id
-  pub filesystem: Option<FilesystemId>,
-  /// parent isecret number.
-  #[cfg_attr(feature = "utoipa", schema(minimum = 1))]
-  pub parent: Option<U64>,
+  /// Only list secrets in these environments.
+  /// If empty, returns all available secrets.
+  #[serde(default)]
+  pub environments: Vec<String>,
 }
 
 /// Response for [ListSecrets].
@@ -83,7 +80,7 @@ pub type GetSecretResponse = SecretEntity;
 #[utoipa::path(
   post,
   path = "/read/FindSecret",
-  description = "Find a secret by name",
+  description = "Find a secret by name and environment",
   request_body(content = FindSecret),
   responses(
     (status = 200, description = "The secret", body = FindSecretResponse),
@@ -93,7 +90,7 @@ pub type GetSecretResponse = SecretEntity;
 )]
 pub fn find_secret() {}
 
-/// Find a secret by name. Response: [SecretEntity].
+/// Find a secret by name and environment. Response: [SecretEntity].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -103,14 +100,51 @@ pub fn find_secret() {}
 pub struct FindSecret {
   /// secret name
   pub name: String,
+  /// secret environment
+  pub environment: String,
 }
 
 impl FindSecret {
-  pub fn with_name(name: impl Into<String>) -> FindSecret {
-    FindSecret { name: name.into() }
+  pub fn with_name(
+    name: impl Into<String>,
+    environment: impl Into<String>,
+  ) -> FindSecret {
+    FindSecret {
+      name: name.into(),
+      environment: environment.into(),
+    }
   }
 }
 
 /// Response for [FindSecret].
 #[typeshare]
 pub type FindSecretResponse = SecretEntity;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/ListEnvironments",
+  description = "List the secret environments in use.",
+  request_body(content = ListEnvironments),
+  responses(
+    (status = 200, description = "List of environments", body = ListEnvironmentsResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_environments() {}
+
+/// List the secret environments in use, across secrets and policies.
+/// Response: [ListEnvironmentsResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListEnvironmentsResponse)]
+#[error(mogh_error::Error)]
+pub struct ListEnvironments {}
+
+/// Response for [ListEnvironments].
+#[typeshare]
+pub type ListEnvironmentsResponse = Vec<EnvironmentEntity>;

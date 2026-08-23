@@ -42,7 +42,7 @@ export default function ConfirmFileSave({
   return (
     <ConfirmSave
       name={node?.name ?? ""}
-      disabled={disabled || !node || !data}
+      disabled={disabled || !node || data === undefined}
       original={node?.data ?? ""}
       modified={data ?? ""}
       extra={

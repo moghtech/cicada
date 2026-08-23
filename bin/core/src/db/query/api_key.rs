@@ -8,12 +8,12 @@ use cicada_client::{
 };
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
+use crate::db::sql::{id_uuid, ids_uuid};
 use crate::db::{
   pool,
   row::{api_key_record, api_key_record_no_secret},
   sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
-use crate::db::sql::{id_uuid, ids_uuid};
 
 pub async fn list_api_keys(
   user: UserId,

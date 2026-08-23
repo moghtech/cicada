@@ -42,6 +42,7 @@ mod write {
     read::list_secrets,
     read::get_secret,
     read::find_secret,
+    read::list_environments,
     // ENCRYPTION KEY
     read::list_encryption_keys,
     read::get_encryption_key,

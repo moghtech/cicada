@@ -42,10 +42,16 @@ pub struct CreatePolicy {
   pub groups: Option<Vec<String>>,
   /// Filesystems the groups can access.
   pub filesystems: Option<Vec<FilesystemId>>,
+  /// Secret environments the groups can interpolate into files.
+  pub environments: Option<Vec<String>>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
   #[serde(default)]
   pub filesystem_write: bool,
+  /// Give the groups write access to secrets in the configured
+  /// environments (create / update / delete).
+  #[serde(default)]
+  pub secret_write: bool,
 }
 
 fn default_enabled() -> bool {
@@ -89,9 +95,14 @@ pub struct UpdatePolicy {
   pub groups: Option<Vec<String>>,
   /// Filesystems the groups can access.
   pub filesystems: Option<Vec<FilesystemId>>,
+  /// Secret environments the groups can interpolate into files.
+  pub environments: Option<Vec<String>>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
   pub filesystem_write: Option<bool>,
+  /// Give the groups write access to secrets in the configured
+  /// environments (create / update / delete).
+  pub secret_write: Option<bool>,
 }
 
 /// Response for [UpdatePolicy].

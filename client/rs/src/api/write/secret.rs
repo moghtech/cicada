@@ -35,6 +35,9 @@ pub fn create_secret() {}
 pub struct CreateSecret {
   /// The name of the secret
   pub name: String,
+  /// The environment the secret belongs to.
+  /// A secret name must be unique within an environment.
+  pub environment: String,
   /// An optional description for the secret
   #[serde(default)]
   pub description: String,
@@ -80,6 +83,8 @@ pub struct UpdateSecret {
   pub id: SecretId,
   /// The name of the secret
   pub name: Option<String>,
+  /// The environment the secret belongs to.
+  pub environment: Option<String>,
   /// A description for the secret
   pub description: Option<String>,
 }

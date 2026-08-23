@@ -1,4 +1,8 @@
-use cicada_client::entities::InterpolationMode;
+use std::collections::HashMap;
+
+use cicada_client::entities::{
+  InterpolationMode, secret::SecretEntity,
+};
 use futures_util::{TryStreamExt, stream::FuturesUnordered};
 use mogh_error::anyhow::{self, anyhow};
 
@@ -7,12 +11,52 @@ use crate::{
   encryption::decrypt_secret,
 };
 
+/// Layers the given secrets by environment order into a name -> secret
+/// map. Secrets in later environments win on name collisions.
+/// Secrets in environments not listed are dropped.
+pub fn layer_secrets_by_environment(
+  secrets: Vec<SecretEntity>,
+  environments: &[String],
+) -> HashMap<String, SecretEntity> {
+  let mut by_environment: HashMap<&str, Vec<SecretEntity>> =
+    HashMap::new();
+  for secret in secrets {
+    let Some(environment) = environments
+      .iter()
+      .find(|environment| **environment == secret.environment)
+    else {
+      continue;
+    };
+    by_environment
+      .entry(environment.as_str())
+      .or_default()
+      .push(secret);
+  }
+  let mut map = HashMap::new();
+  for environment in environments {
+    for secret in by_environment
+      .remove(environment.as_str())
+      .unwrap_or_default()
+    {
+      map.insert(secret.name.clone(), secret);
+    }
+  }
+  map
+}
+
 /// Interpolate secrets into contents using the given interpolation mode.
 ///
+/// Secrets are taken from the given environments in order:
+/// when the same name exists in multiple, the later environment wins.
+///
 /// 🚨 Make sure to replace any files 'Inherit' mode from the filesystem before passing mode.
+///
+/// 🚨 This does not check the client is permitted the environments,
+/// see [crate::permission::client_interpolation].
 pub async fn interpolate_secrets(
   data: String,
   mode: InterpolationMode,
+  environments: &[String],
 ) -> mogh_error::Result<String> {
   // All regexes use group 1 as the optional escape indicator
   // and group 2 as the variable content.
@@ -61,16 +105,21 @@ pub async fn interpolate_secrets(
     return Ok(data);
   }
 
-  trace!("Captured secret names: {}", secret_names.join(", "));
+  trace!(
+    "Captured secret names: {} | environments: {}",
+    secret_names.join(", "),
+    environments.join(", ")
+  );
 
   // This will already early return when secret_names is empty
-  let secrets = list_secrets_matching(secret_names)
+  let secrets = list_secrets_matching(&secret_names, environments)
     .await?
     .into_iter()
     .map(decrypt_secret)
     .collect::<FuturesUnordered<_>>()
     .try_collect::<Vec<_>>()
     .await?;
+  let secrets = layer_secrets_by_environment(secrets, environments);
 
   let mut errors = Vec::new();
 
@@ -101,11 +150,10 @@ pub async fn interpolate_secrets(
         "Got secret name and missing behavior"
       );
 
-      if let Some(secret) =
-        secrets.iter().find(|s| s.name == secret_name)
-      {
+      if let Some(secret) = secrets.get(secret_name) {
         trace!(
           id = secret.id.0,
+          environment = secret.environment,
           "Found secret"
         );
         return secret.data.clone().unwrap_or_default();
@@ -167,5 +215,52 @@ pub async fn interpolate_secrets(
         .context("Interpolation failed")
         .into(),
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn secret(name: &str, environment: &str) -> SecretEntity {
+    SecretEntity {
+      id: cicada_client::entities::secret::SecretId(format!(
+        "{name}-{environment}"
+      )),
+      name: name.into(),
+      environment: environment.into(),
+      description: String::new(),
+      encryption_key: None,
+      data: Some(format!("{name}@{environment}")),
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    }
+  }
+
+  #[test]
+  fn later_environments_win_on_collision() {
+    let secrets = vec![
+      secret("A", "prod"),
+      secret("A", "base"),
+      secret("B", "base"),
+      secret("C", "other"),
+    ];
+    let envs = ["base".to_string(), "prod".to_string()];
+    let map = layer_secrets_by_environment(secrets.clone(), &envs);
+    assert_eq!(map["A"].data.as_deref(), Some("A@prod"));
+    assert_eq!(map["B"].data.as_deref(), Some("B@base"));
+    // Not in requested environments
+    assert!(!map.contains_key("C"));
+
+    let envs = ["prod".to_string(), "base".to_string()];
+    let map = layer_secrets_by_environment(secrets, &envs);
+    assert_eq!(map["A"].data.as_deref(), Some("A@base"));
+  }
+
+  #[test]
+  fn no_environments_yields_no_secrets() {
+    let map =
+      layer_secrets_by_environment(vec![secret("A", "base")], &[]);
+    assert!(map.is_empty());
   }
 }

@@ -395,13 +395,16 @@ fn load_base(options: &FilesystemMountOptions) -> Option<Remote> {
   let path = base_file_path(&options.local_mountpoint)?;
   let bytes = match std::fs::read(&path) {
     Ok(bytes) => bytes,
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      return None;
+    }
     Err(e) => {
       warn!("[TMPFS] Failed to read sync state {path:?} | {e}");
       return None;
     }
   };
-  let persisted: PersistedBase = match serde_json::from_slice(&bytes) {
+  let persisted: PersistedBase = match serde_json::from_slice(&bytes)
+  {
     Ok(persisted) => persisted,
     Err(e) => {
       warn!("[TMPFS] Ignoring invalid sync state {path:?} | {e}");
@@ -434,7 +437,9 @@ fn load_base(options: &FilesystemMountOptions) -> Option<Remote> {
   let mut nodes = Vec::with_capacity(persisted.nodes.len());
   for p in persisted.nodes {
     let Some(node) = from_persisted(p) else {
-      warn!("[TMPFS] Ignoring sync state {path:?} with invalid digest");
+      warn!(
+        "[TMPFS] Ignoring sync state {path:?} with invalid digest"
+      );
       return None;
     };
     nodes.push(node);
@@ -478,6 +483,7 @@ fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
         filesystem: options.filesystem.clone(),
         path: path.clone(),
         interpolated: options.interpolated,
+        environments: options.environments.clone(),
       })
       .with_context(|| format!("Failed to find node at {path:?}"))?;
     if matches!(node.kind, NodeKind::File) {
@@ -541,6 +547,7 @@ fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
             .read(GetNode {
               id: item.id.clone(),
               interpolated: options.interpolated,
+              environments: options.environments.clone(),
             })
             .with_context(|| {
               format!("Failed to get node data for {rel:?}")
@@ -858,6 +865,7 @@ fn execute(
             kind: node.kind,
             data,
             interpolated: options.interpolated,
+            environments: options.environments.clone(),
             ..Default::default()
           })
           .with_context(|| format!("Failed to create {rel:?}"))?;
@@ -873,6 +881,7 @@ fn execute(
             id,
             data,
             interpolated: options.interpolated,
+            environments: options.environments.clone(),
             ..Default::default()
           })
           .with_context(|| format!("Failed to update {rel:?}"))?;
@@ -896,6 +905,7 @@ fn execute(
             id,
             move_children: None,
             interpolated: options.interpolated,
+            environments: options.environments.clone(),
           })
           .with_context(|| format!("Failed to delete {rel:?}"))?;
       }
@@ -1189,6 +1199,7 @@ mod tests {
       kind: MountKind::Tmpfs,
       rw: true,
       interpolated: false,
+      environments: Vec::new(),
       uid: None,
       gid: None,
       allow: Vec::new(),
@@ -1478,7 +1489,11 @@ mod tests {
     assert_eq!(base.root_inode, 1);
     assert_eq!(base.nodes.len(), 3);
     assert_eq!(base.nodes[&PathBuf::from("a.txt")].id.0, "id-2");
-    assert!(base.nodes[&PathBuf::from("a.txt")].node.same(&file(0o644, "v1")));
+    assert!(
+      base.nodes[&PathBuf::from("a.txt")]
+        .node
+        .same(&file(0o644, "v1"))
+    );
     assert!(base.nodes[&PathBuf::from("a.txt")].node.data.is_empty());
 
     // Edited while periphery was down, Cicada unchanged: pushed.

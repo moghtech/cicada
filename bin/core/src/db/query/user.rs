@@ -8,14 +8,14 @@ use cicada_client::{
 use mogh_auth_client::passkey::Passkey;
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
+use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
   pool,
   row::{external_login_record, user_list_item, user_record},
   sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
 };
-use crate::db::sql::{id_uuid, ids_uuid, parse_id};
-use uuid::Uuid;
 use cicada_client::entities::typeid::ResourceId as _;
+use uuid::Uuid;
 
 pub async fn list_all_users() -> mogh_error::Result<Vec<UserListItem>>
 {

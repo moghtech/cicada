@@ -185,9 +185,23 @@ pub async fn rotate_envelope_key<A: AssociatedData>(
   encrypt_data(encryption_key_id, &data, associated_data).await
 }
 
+/// Whether (and with which secret environments) to interpolate
+/// secrets into decrypted file contents.
+/// Construct via [crate::permission::client_interpolation]
+/// so the environments are permission checked.
+#[derive(Debug, Clone, Default)]
+pub enum Interpolation {
+  #[default]
+  Disabled,
+  Enabled {
+    /// Applied in order, later environments win on name collisions.
+    environments: Vec<String>,
+  },
+}
+
 pub async fn decrypt_node(
   mut node: NodeRecord,
-  interpolated: bool,
+  interpolation: &Interpolation,
 ) -> mogh_error::Result<NodeEntity> {
   let data = if let Some(data) = node.data {
     let encryption_key = node
@@ -197,7 +211,7 @@ pub async fn decrypt_node(
     if let Some(data) =
       decrypt_data(&encryption_key.0, data, &node.id.0).await?
     {
-      if interpolated {
+      if let Interpolation::Enabled { environments } = interpolation {
         let mode =
           if let InterpolationMode::Inherit = node.interpolation {
             let filesystem = query::filesystem::get_filesystem(
@@ -208,8 +222,12 @@ pub async fn decrypt_node(
           } else {
             node.interpolation
           };
-        let data =
-          crate::interpolate::interpolate_secrets(data, mode).await?;
+        let data = crate::interpolate::interpolate_secrets(
+          data,
+          mode,
+          environments,
+        )
+        .await?;
         Some(data)
       } else {
         Some(data)
@@ -227,12 +245,12 @@ pub async fn decrypt_node(
 
 pub async fn decrypt_nodes(
   nodes: Vec<NodeRecord>,
-  interpolated: bool,
+  interpolation: &Interpolation,
 ) -> Vec<NodeEntity> {
   // TODO: improve error handling
   nodes
     .into_iter()
-    .map(|node| decrypt_node(node, interpolated))
+    .map(|node| decrypt_node(node, interpolation))
     .collect::<FuturesOrdered<_>>()
     .collect::<Vec<_>>()
     .await
@@ -308,6 +326,7 @@ pub async fn decrypt_secret(
   Ok(SecretEntity {
     id: secret.id,
     name: secret.name,
+    environment: secret.environment,
     description: secret.description,
     created_at: secret.created_at,
     updated_at: secret.updated_at,

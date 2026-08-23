@@ -6,7 +6,10 @@ use cicada_client::{
   },
   entities::{checkpoint::CheckpointTarget, secret::SecretEntity},
 };
-use mogh_error::anyhow::Context as _;
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -19,6 +22,9 @@ use crate::{
     decrypt_secret, decrypt_secrets, encrypt_data,
     rotate_encryption_key, rotate_envelope_key,
   },
+  permission::{
+    ensure_client_secret_permission, ensure_client_secret_permissions,
+  },
 };
 
 impl Resolve<WriteArgs> for CreateSecret {
@@ -26,10 +32,25 @@ impl Resolve<WriteArgs> for CreateSecret {
     self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    if self.name.trim().is_empty() {
+      return Err(
+        anyhow!("Secret name cannot be empty")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if self.environment.trim().is_empty() {
+      return Err(
+        anyhow!("Secret environment cannot be empty")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+
+    ensure_client_secret_permission(client, &self.environment, true)
+      .await?;
 
     let secret = query::secret::create_secret(CreateSecretQuery {
       name: self.name,
+      environment: self.environment,
       description: self.description,
     })
     .await?;
@@ -80,7 +101,37 @@ impl Resolve<WriteArgs> for UpdateSecret {
     self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    if self
+      .name
+      .as_deref()
+      .is_some_and(|name| name.trim().is_empty())
+    {
+      return Err(
+        anyhow!("Secret name cannot be empty")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if self
+      .environment
+      .as_deref()
+      .is_some_and(|environment| environment.trim().is_empty())
+    {
+      return Err(
+        anyhow!("Secret environment cannot be empty")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    // Needs access to the current environment, and the new one
+    // when moving the secret between environments.
+    let current = query::secret::get_secret(&self.id.0).await?;
+    let mut environments = vec![current.environment.as_str()];
+    if let Some(environment) = &self.environment
+      && *environment != current.environment
+    {
+      environments.push(environment);
+    }
+    ensure_client_secret_permissions(client, &environments, true)
+      .await?;
     let secret = query::secret::update_secret(self).await?;
     decrypt_secret(secret).await
   }
@@ -93,13 +144,17 @@ impl Resolve<WriteArgs> for UpdateSecretData {
     self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let current = query::secret::get_secret(&self.id.0).await?;
+    ensure_client_secret_permission(
+      client,
+      &current.environment,
+      true,
+    )
+    .await?;
 
     let encryption_key = if let Some(id) = self.encryption_key {
       id
-    } else if let Some(id) =
-      query::secret::get_secret(&self.id.0).await?.encryption_key
-    {
+    } else if let Some(id) = current.encryption_key {
       id
     } else {
       // Takes the first available encryption key
@@ -143,14 +198,19 @@ impl Resolve<WriteArgs> for UpdateSecretEncryptionKey {
     self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
-
     let secret = query::secret::get_secret(&self.id.0).await?;
+    ensure_client_secret_permission(
+      client,
+      &secret.environment,
+      true,
+    )
+    .await?;
 
     let Some(data) = secret.data else {
       return Ok(SecretEntity {
         id: secret.id,
         name: secret.name,
+        environment: secret.environment,
         description: secret.description,
         encryption_key: secret.encryption_key,
         data: None,
@@ -190,14 +250,19 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
     self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
-
     let secret = query::secret::get_secret(&self.id.0).await?;
+    ensure_client_secret_permission(
+      client,
+      &secret.environment,
+      true,
+    )
+    .await?;
 
     let Some(data) = secret.data else {
       return Ok(SecretEntity {
         id: secret.id,
         name: secret.name,
+        environment: secret.environment,
         description: secret.description,
         encryption_key: secret.encryption_key,
         data: None,
@@ -233,7 +298,13 @@ impl Resolve<WriteArgs> for DeleteSecret {
     self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let secret = query::secret::get_secret(&self.id.0).await?;
+    ensure_client_secret_permission(
+      client,
+      &secret.environment,
+      true,
+    )
+    .await?;
     let deleted = query::secret::delete_secret(self.id.0).await?;
     decrypt_secret(deleted).await
   }
@@ -246,7 +317,16 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
     self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    client.admin_only()?;
+    let secrets =
+      query::secret::list_secrets_by_ids(&self.ids).await?;
+    let environments = secrets
+      .iter()
+      .map(|s| s.environment.as_str())
+      .collect::<std::collections::HashSet<_>>()
+      .into_iter()
+      .collect::<Vec<_>>();
+    ensure_client_secret_permissions(client, &environments, true)
+      .await?;
     let deleted =
       query::secret::batch_delete_secrets(self.ids).await?;
     Ok(decrypt_secrets(deleted).await)

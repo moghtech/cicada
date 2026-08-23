@@ -246,6 +246,7 @@ async fn nodes_suite()
       filesystem: fs.id.clone(),
       path: std::path::PathBuf::from("/folder/file.txt"),
       interpolated: false,
+      environments: Vec::new(),
     },
   )
   .await
@@ -280,6 +281,7 @@ async fn nodes_suite()
       filesystem: Some(fs2.id.clone()),
       parent: None,
       interpolated: None,
+      environments: Vec::new(),
     })
     .await
     .unwrap();
@@ -331,8 +333,68 @@ async fn checkpoints_suite(
   let secret =
     query::secret::create_secret(query::secret::CreateSecretQuery {
       name: String::from("db-password"),
+      environment: String::from("base"),
       description: String::new(),
     })
+    .await
+    .unwrap();
+
+  // Same name in another environment is fine...
+  let prod =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("db-password"),
+      environment: String::from("prod"),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  // ...but not twice in the same environment
+  query::secret::create_secret(query::secret::CreateSecretQuery {
+    name: String::from("db-password"),
+    environment: String::from("prod"),
+    description: String::new(),
+  })
+  .await
+  .expect_err("duplicate (name, environment) should fail");
+
+  let matching = query::secret::list_secrets_matching(
+    &[String::from("db-password")],
+    &[String::from("base"), String::from("prod")],
+  )
+  .await
+  .unwrap();
+  assert_eq!(matching.len(), 2);
+  let only_prod = query::secret::list_secrets_matching(
+    &[String::from("db-password")],
+    &[String::from("prod")],
+  )
+  .await
+  .unwrap();
+  assert_eq!(only_prod.len(), 1);
+  assert_eq!(only_prod[0].id.0, prod.id.0);
+
+  let environments =
+    query::secret::list_environments().await.unwrap();
+  assert_eq!(
+    environments
+      .iter()
+      .map(|e| e.name.as_str())
+      .collect::<Vec<_>>(),
+    vec!["base", "prod"],
+  );
+  assert_eq!(
+    query::secret::list_secrets(&[String::from("prod")])
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+  assert_eq!(
+    query::secret::list_secrets(&[]).await.unwrap().len(),
+    2
+  );
+
+  query::secret::delete_secret(prod.id.0.clone())
     .await
     .unwrap();
 
@@ -396,12 +458,15 @@ async fn policies_suite(
     enabled: true,
     groups: Some(vec![String::from("devs")]),
     filesystems: Some(vec![filesystem.id.clone()]),
+    environments: Some(vec![String::from("base")]),
     filesystem_write: true,
+    secret_write: true,
   })
   .await
   .unwrap();
   assert_eq!(policy.groups.len(), 1);
   assert_eq!(policy.filesystems.len(), 1);
+  assert_eq!(policy.environments, vec![String::from("base")]);
 
   let fetched = query::policy::get_policy(String::from("dev-access"))
     .await
@@ -415,11 +480,18 @@ async fn policies_suite(
     enabled: None,
     groups: None,
     filesystems: None,
+    environments: Some(vec![
+      String::from("base"),
+      String::from("prod"),
+    ]),
     filesystem_write: Some(false),
+    secret_write: None,
   })
   .await
   .unwrap();
+  assert!(updated.secret_write);
   assert_eq!(updated.filesystems.len(), 1);
+  assert_eq!(updated.environments.len(), 2);
   assert!(!updated.filesystem_write);
 
   let deleted = query::policy::delete_policy(policy.id.clone())

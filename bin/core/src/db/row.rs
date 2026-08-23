@@ -4,6 +4,7 @@
 //! the entity types are foreign to this crate.
 
 use chrono::{DateTime, Utc};
+use cicada_client::entities::typeid::ResourceId;
 use cicada_client::entities::{
   EncryptedData, Iso8601Timestamp,
   api_key::{ApiKeyId, ApiKeyRecord},
@@ -21,7 +22,6 @@ use cicada_client::entities::{
   secret::{SecretId, SecretListItem, SecretRecord},
   user::{UserId, UserListItem, UserRecord},
 };
-use cicada_client::entities::typeid::ResourceId;
 use mogh_error::anyhow::{Context as _, anyhow};
 use sqlx::{Row as _, postgres::PgRow};
 use uuid::Uuid;
@@ -204,7 +204,10 @@ pub fn filesystem_record(
       .context(
       "Invalid InterpolationMode in database",
     )?,
-    encryption_key: get_opt_id::<EncryptionKeyId>(r, "encryption_key")?,
+    encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "encryption_key",
+    )?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -241,7 +244,10 @@ pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
       .context(
       "Invalid InterpolationMode in database",
     )?,
-    encryption_key: get_opt_id::<EncryptionKeyId>(r, "encryption_key")?,
+    encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "encryption_key",
+    )?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -268,8 +274,8 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
 
 /// Columns for [secret_list_item] selects, excluding the
 /// data envelope (the old `OMIT data`).
-pub const SECRET_LIST_COLS: &str =
-  "id, name, description, encryption_key, created_at, updated_at";
+pub const SECRET_LIST_COLS: &str = "id, name, environment, description, \
+  encryption_key, created_at, updated_at";
 
 pub fn secret_list_item(
   r: &PgRow,
@@ -277,8 +283,12 @@ pub fn secret_list_item(
   Ok(SecretListItem {
     id: get_id::<SecretId>(r, "id")?,
     name: r.try_get("name")?,
+    environment: r.try_get("environment")?,
     description: r.try_get("description")?,
-    encryption_key: get_opt_id::<EncryptionKeyId>(r, "encryption_key")?,
+    encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "encryption_key",
+    )?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -289,6 +299,7 @@ pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
   Ok(SecretRecord {
     id: item.id,
     name: item.name,
+    environment: item.environment,
     description: item.description,
     encryption_key: item.encryption_key,
     data: opt_encrypted_data(r)?,
@@ -357,7 +368,9 @@ pub fn policy_record(
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
     filesystems,
+    environments: r.try_get("environments")?,
     filesystem_write: r.try_get("filesystem_write")?,
+    secret_write: r.try_get("secret_write")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })

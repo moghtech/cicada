@@ -42,6 +42,7 @@ export type ReadResponses = {
   ListSecrets: Types.ListSecretsResponse;
   GetSecret: Types.GetSecretResponse;
   FindSecret: Types.FindSecretResponse;
+  ListEnvironments: Types.ListEnvironmentsResponse;
 
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys: Types.ListEncryptionKeysResponse;

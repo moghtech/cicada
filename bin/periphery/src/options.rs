@@ -18,6 +18,9 @@ pub struct FilesystemMountOptions {
   pub kind: MountKind,
   pub rw: bool,
   pub interpolated: bool,
+  /// The secret environments to interpolate, in order.
+  /// Later environments win on secret name collisions.
+  pub environments: Vec<String>,
   pub uid: Option<u32>,
   pub gid: Option<u32>,
   /// How often tmpfs mounts re-sync contents
@@ -117,6 +120,7 @@ impl FilesystemMountOptions {
         kind: MountKind::Tmpfs,
         rw: false,
         interpolated: true,
+        environments: Vec::new(),
         uid: None,
         gid: None,
         allow: Vec::new(),
@@ -187,6 +191,20 @@ impl FilesystemMountOptions {
         "tmpfs mounts cannot combine rw=true with interpolated=true | local changes are synced back to Cicada, which would leak interpolated secrets into the source files"
       ));
     }
+
+    let environments = kv_map
+      .get("env")
+      .or(kv_map.get("envs"))
+      .or(kv_map.get("environments"))
+      .map(|environments| {
+        environments
+          .split(',')
+          .map(str::trim)
+          .filter(|environment| !environment.is_empty())
+          .map(String::from)
+          .collect()
+      })
+      .unwrap_or_default();
 
     let uid = kv_map.get("uid").and_then(|uid| {
       uid
@@ -261,6 +279,7 @@ impl FilesystemMountOptions {
       local_mountpoint: mountpoint,
       kind,
       interpolated,
+      environments,
       rw,
       uid,
       gid,
@@ -342,6 +361,33 @@ mod tests {
     assert_eq!(
       mountpoint("app|path=conf/config.yaml|mount=netbird.yaml"),
       root.join("app/netbird.yaml")
+    );
+  }
+
+  #[test]
+  fn parses_environments_in_order() {
+    let filesystems = [FilesystemRecord {
+      id: FilesystemId("id-1".into()),
+      name: "app".into(),
+      checkpointing: Default::default(),
+      interpolation: Default::default(),
+      encryption_key: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    }];
+    let environments = |spec: &str| {
+      FilesystemMountOptions::parse(spec, &filesystems)
+        .unwrap()
+        .environments
+    };
+    assert!(environments("app").is_empty());
+    assert_eq!(
+      environments("app|env=base, prod"),
+      vec!["base".to_string(), "prod".to_string()]
+    );
+    assert_eq!(
+      environments("app|environments=prod,base"),
+      vec!["prod".to_string(), "base".to_string()]
     );
   }
 }

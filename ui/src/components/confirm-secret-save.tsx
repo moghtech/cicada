@@ -45,7 +45,7 @@ export default function ConfirmSecretSave({
   return (
     <ConfirmSave
       name={secret?.name ?? ""}
-      disabled={disabled || !secret || !data}
+      disabled={disabled || !secret || data === undefined}
       original={secret?.data ?? ""}
       modified={data ?? ""}
       extra={

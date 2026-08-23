@@ -109,6 +109,7 @@ impl Filesystem for FuseFs {
       parent,
       name,
       true,
+      self.environments.clone(),
     )) {
       Ok(node) => self.node_to_file_attr(node),
       Err(e) => {
@@ -144,6 +145,7 @@ impl Filesystem for FuseFs {
       self.filesystem.clone(),
       ino,
       true,
+      self.environments.clone(),
     )) {
       Ok(node) => self.node_to_file_attr(node),
       Err(e) => {
@@ -183,6 +185,7 @@ impl Filesystem for FuseFs {
       self.filesystem.clone(),
       ino,
       true,
+      self.environments.clone(),
     )) {
       Ok(node) => node,
       Err(e) => {
@@ -235,6 +238,7 @@ impl Filesystem for FuseFs {
       self.filesystem.clone(),
       ino,
       true,
+      self.environments.clone(),
     )) {
       Ok(_) => reply.opened(FileHandle(0), FopenFlags::empty()),
       Err(e) => {
@@ -280,6 +284,7 @@ impl Filesystem for FuseFs {
       kind: NodeKind::File,
       data: Some(String::new()),
       interpolated: self.interpolated,
+      environments: self.environments.clone(),
       ..Default::default()
     }) {
       Ok(node) => {
@@ -329,6 +334,7 @@ impl Filesystem for FuseFs {
       perm: Some(perm),
       kind: NodeKind::Folder,
       interpolated: self.interpolated,
+      environments: self.environments.clone(),
       ..Default::default()
     }) {
       Ok(node) => {
@@ -369,6 +375,7 @@ impl Filesystem for FuseFs {
       data: data.to_vec(),
       offset,
       interpolated: self.interpolated,
+      environments: self.environments.clone(),
       ..Default::default()
     }) {
       Ok(_) => reply.written(data.len() as u32),
@@ -414,6 +421,7 @@ impl Filesystem for FuseFs {
       self.filesystem.clone(),
       ino,
       true,
+      self.environments.clone(),
     )) {
       Ok(node) => node,
       Err(e) => {
@@ -459,6 +467,7 @@ impl Filesystem for FuseFs {
         id: node.id.clone(),
         data: truncated,
         interpolated: self.interpolated,
+        environments: self.environments.clone(),
         ..Default::default()
       }) {
         Ok(node) => {
@@ -481,6 +490,7 @@ impl Filesystem for FuseFs {
       self.filesystem.clone(),
       ino,
       true,
+      self.environments.clone(),
     )) {
       Ok(node) => {
         let attr = self.node_to_file_attr(node);
@@ -522,6 +532,7 @@ impl Filesystem for FuseFs {
       parent,
       name,
       true,
+      self.environments.clone(),
     )) {
       Ok(node) => node,
       Err(e) => {
@@ -536,6 +547,7 @@ impl Filesystem for FuseFs {
       id: node.id,
       move_children: None,
       interpolated: self.interpolated,
+      environments: self.environments.clone(),
     }) {
       Ok(_) => reply.ok(),
       Err(e) => {
@@ -570,6 +582,7 @@ impl Filesystem for FuseFs {
       parent,
       name,
       true,
+      self.environments.clone(),
     )) {
       Ok(node) => node,
       Err(e) => {
@@ -584,6 +597,7 @@ impl Filesystem for FuseFs {
       id: node.id,
       move_children: None,
       interpolated: self.interpolated,
+      environments: self.environments.clone(),
     }) {
       Ok(_) => reply.ok(),
       Err(e) => {
@@ -628,6 +642,7 @@ impl Filesystem for FuseFs {
       parent,
       name,
       true,
+      self.environments.clone(),
     )) {
       Ok(node) => node,
       Err(e) => {
