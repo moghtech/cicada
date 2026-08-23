@@ -23,6 +23,9 @@ pub struct FilesystemMountOptions {
   /// How often tmpfs mounts re-sync contents
   /// from the source filesystem. Unused for fuse.
   pub sync_interval: Duration,
+  /// Whether tmpfs mounts have their contents cleared
+  /// (files truncated) on shutdown. Unused for fuse.
+  pub clear_on_shutdown: bool,
   /// Additional allowed uids,
   /// in comma seperated list.
   ///
@@ -118,6 +121,7 @@ impl FilesystemMountOptions {
         gid: None,
         allow: Vec::new(),
         sync_interval: default_sync_interval(),
+        clear_on_shutdown: true,
       });
     };
 
@@ -159,7 +163,8 @@ impl FilesystemMountOptions {
     // ends up at `$root/$name/b.yaml`.
     let base =
       periphery_config().default_mount_root.join(&filesystem.name);
-    let mountpoint = match kv_map.get("mount").or(kv_map.get("local")) {
+    let mountpoint = match kv_map.get("mount").or(kv_map.get("local"))
+    {
       Some(mount) => base.join(mount),
       None => match path.as_ref().and_then(|path| path.file_name()) {
         Some(name) => base.join(name),
@@ -246,6 +251,9 @@ impl FilesystemMountOptions {
       })
       .unwrap_or_else(default_sync_interval);
 
+    let clear_on_shutdown =
+      *kv_map.get("clear").unwrap_or(&"true") != "false";
+
     Ok(FilesystemMountOptions {
       name: filesystem.name.clone(),
       filesystem: filesystem.id.clone(),
@@ -258,6 +266,7 @@ impl FilesystemMountOptions {
       gid,
       allow,
       sync_interval,
+      clear_on_shutdown,
     })
   }
 }
@@ -318,7 +327,10 @@ mod tests {
 
     assert_eq!(mountpoint("app"), root.join("app"));
     assert_eq!(mountpoint("app|rw=false"), root.join("app"));
-    assert_eq!(mountpoint("app|mount=sub/dir"), root.join("app/sub/dir"));
+    assert_eq!(
+      mountpoint("app|mount=sub/dir"),
+      root.join("app/sub/dir")
+    );
     assert_eq!(
       mountpoint("app|mount=/custom/app"),
       PathBuf::from("/custom/app")

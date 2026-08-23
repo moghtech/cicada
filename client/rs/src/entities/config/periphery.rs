@@ -203,11 +203,15 @@ pub struct PeripheryConfig {
   ///   This requires the target to be under an existing tmpfs.
   ///   The tmpfs lifecycle is independent of periphery (so it can be mounted into
   ///   containers): an existing tmpfs is reused on start, and on shutdown its contents
-  ///   are cleared while the mount itself is left in place.
+  ///   are cleared (files truncated) while the mount itself is left in place. Set
+  ///   `clear=false` to keep the contents available across periphery restarts; the sync
+  ///   state is then kept alongside (in a `.cicada-base` file), so with `rw=true` edits
+  ///   made while periphery was not running are pushed on the next start.
   ///   With `rw=true`, local changes are pushed back to Cicada on each sync. If a file
-  ///   changed both locally and in Cicada in between, the Cicada version wins. Changes
-  ///   made while periphery is not running are lost, and `rw=true` cannot be combined
-  ///   with `interpolated=true` (it would write resolved secrets back into the source).
+  ///   changed both locally and in Cicada in between, the Cicada version wins. With
+  ///   `clear=true` (the default), changes made while periphery is not running are lost.
+  ///   `rw=true` cannot be combined with `interpolated=true` (it would write resolved
+  ///   secrets back into the source).
   /// - `fuse`: serves the filesystem live over FUSE, every read hits Cicada Core.
   ///
   /// Example:
@@ -222,6 +226,7 @@ pub struct PeripheryConfig {
   ///   "app5|mount=/custom/app5|uid=1000|gid=999",  # mounts app5 to /custom/app5 with files owned by UID 1000 and GID 999
   ///   "app6|kind=fuse",                            # serves app6 over FUSE at /cicada/app6
   ///   "app7|kind=tmpfs|sync=30",                   # tmpfs at /cicada/app7, resynced every 30s
+  ///   "app8|clear=false",                          # tmpfs at /cicada/app8, contents kept on shutdown
   /// ]
   /// ```
   #[serde(default)]

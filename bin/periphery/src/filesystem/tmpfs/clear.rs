@@ -29,6 +29,17 @@ pub fn clear(mountpoint: &Path) {
 
   info!("[TMPFS] Clearing contents of {mountpoint:?}");
 
+  // The persisted sync state must go before the contents: a base
+  // describing files which are then truncated would make the next
+  // start push the empty files to Cicada as local edits.
+  if let Some(base) = super::sync::base_file_path(mountpoint)
+    && let Err(e) = std::fs::remove_file(&base)
+    && e.kind() != std::io::ErrorKind::NotFound
+  {
+    error!("[TMPFS] Failed to remove sync state {base:?}, not clearing | {e}");
+    return;
+  }
+
   let result = match mountpoint.symlink_metadata() {
     Ok(metadata) if metadata.is_file() => truncate_file(mountpoint),
     Ok(metadata) if metadata.is_dir() => truncate_files(mountpoint),

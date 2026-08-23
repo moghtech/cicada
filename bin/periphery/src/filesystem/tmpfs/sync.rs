@@ -7,6 +7,8 @@ use std::{
 
 /// Prefix of the temporary names used while moving entries.
 const MOVE_TMP_PREFIX: &str = ".cicada-move-";
+/// Suffix of the persisted base snapshot (see [base_file_path]).
+const BASE_FILE_SUFFIX: &str = ".cicada-base";
 
 use anyhow::Context as _;
 use cicada_client::{
@@ -24,8 +26,52 @@ use crate::{cicada, options::FilesystemMountOptions};
 struct Node {
   kind: NodeKind,
   perm: u32,
-  /// File contents. Empty for folders.
+  /// File contents. Empty for folders,
+  /// and for a base loaded from disk (only the digest is kept).
   data: Vec<u8>,
+  /// SHA-256 of `data`. Comparisons go through this, so a base
+  /// restored from disk (without contents) still compares.
+  digest: [u8; 32],
+}
+
+impl Node {
+  fn file(perm: u32, data: Vec<u8>) -> Node {
+    Node {
+      kind: NodeKind::File,
+      perm,
+      digest: digest(&data),
+      data,
+    }
+  }
+
+  fn folder(perm: u32) -> Node {
+    Node {
+      kind: NodeKind::Folder,
+      perm,
+      digest: digest(&[]),
+      data: Vec::new(),
+    }
+  }
+
+  /// Same kind, permissions and contents.
+  fn same(&self, other: &Node) -> bool {
+    self.kind == other.kind
+      && self.perm == other.perm
+      && self.digest == other.digest
+  }
+}
+
+fn same_opt(a: Option<&Node>, b: Option<&Node>) -> bool {
+  match (a, b) {
+    (None, None) => true,
+    (Some(a), Some(b)) => a.same(b),
+    _ => false,
+  }
+}
+
+fn digest(data: &[u8]) -> [u8; 32] {
+  use sha2::Digest as _;
+  sha2::Sha256::digest(data).into()
 }
 
 struct RemoteNode {
@@ -75,11 +121,18 @@ impl<'a> Syncer<'a> {
     uid: u32,
     gid: u32,
   ) -> Syncer<'a> {
+    // With clear=false the contents survive restarts, and so does
+    // the base, so local edits made in between can still be pushed.
+    let base = if options.clear_on_shutdown {
+      None
+    } else {
+      load_base(options)
+    };
     Syncer {
       options,
       uid,
       gid,
-      base: None,
+      base,
     }
   }
 
@@ -155,6 +208,17 @@ impl<'a> Syncer<'a> {
 
         self.base = Some(Remote::File(node));
       }
+    }
+
+    if !self.options.clear_on_shutdown
+      && let Some(base) = &self.base
+      && let Err(e) = save_base(self.options, base)
+    {
+      // Not fatal: without it the next start is pull only.
+      warn!(
+        "[TMPFS] Failed to persist sync state for {} | {e:#}",
+        self.options.name
+      );
     }
 
     Ok(())
@@ -239,6 +303,172 @@ impl<'a> Syncer<'a> {
   }
 }
 
+/// Where the base snapshot is persisted: inside the mount for a
+/// directory target (`<mount>/.cicada-base`), next to the file for a
+/// file target (`<parent>/.<name>.cicada-base`).
+pub fn base_file_path(mountpoint: &Path) -> Option<PathBuf> {
+  if mountpoint.is_dir() {
+    return Some(mountpoint.join(BASE_FILE_SUFFIX));
+  }
+  let name = mountpoint.file_name()?.to_string_lossy();
+  Some(
+    mountpoint
+      .parent()?
+      .join(format!(".{name}{BASE_FILE_SUFFIX}")),
+  )
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedBase {
+  version: u32,
+  kind: PersistedKind,
+  root_inode: u64,
+  nodes: Vec<PersistedNode>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+enum PersistedKind {
+  Tree,
+  File,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedNode {
+  rel: PathBuf,
+  id: String,
+  inode: u64,
+  kind: NodeKind,
+  perm: u32,
+  /// Hex SHA-256 of the contents. The contents themselves are not
+  /// stored, the files in the mount are the contents.
+  digest: String,
+}
+
+const PERSISTED_BASE_VERSION: u32 = 1;
+
+fn save_base(
+  options: &FilesystemMountOptions,
+  base: &Remote,
+) -> anyhow::Result<()> {
+  let to_persisted = |rel: &Path, r: &RemoteNode| PersistedNode {
+    rel: rel.to_path_buf(),
+    id: r.id.0.clone(),
+    inode: r.inode,
+    kind: r.node.kind,
+    perm: r.node.perm,
+    digest: hex(&r.node.digest),
+  };
+  let persisted = match base {
+    Remote::Tree(tree) => PersistedBase {
+      version: PERSISTED_BASE_VERSION,
+      kind: PersistedKind::Tree,
+      root_inode: tree.root_inode,
+      nodes: tree
+        .nodes
+        .iter()
+        .map(|(rel, r)| to_persisted(rel, r))
+        .collect(),
+    },
+    Remote::File(node) => PersistedBase {
+      version: PERSISTED_BASE_VERSION,
+      kind: PersistedKind::File,
+      root_inode: 0,
+      nodes: vec![to_persisted(Path::new(""), node)],
+    },
+  };
+  let path = base_file_path(&options.local_mountpoint)
+    .context("Mountpoint has no parent")?;
+  let tmp = path.with_extension("tmp");
+  std::fs::write(&tmp, serde_json::to_vec(&persisted)?)
+    .with_context(|| format!("Failed to write {tmp:?}"))?;
+  std::fs::set_permissions(
+    &tmp,
+    std::fs::Permissions::from_mode(0o600),
+  )?;
+  std::fs::rename(&tmp, &path)
+    .with_context(|| format!("Failed to rename {tmp:?} to {path:?}"))
+}
+
+/// Loads a persisted base, if there is a valid one. Any problem just
+/// means the first sync is pull only, as without persistence.
+fn load_base(options: &FilesystemMountOptions) -> Option<Remote> {
+  let path = base_file_path(&options.local_mountpoint)?;
+  let bytes = match std::fs::read(&path) {
+    Ok(bytes) => bytes,
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+    Err(e) => {
+      warn!("[TMPFS] Failed to read sync state {path:?} | {e}");
+      return None;
+    }
+  };
+  let persisted: PersistedBase = match serde_json::from_slice(&bytes) {
+    Ok(persisted) => persisted,
+    Err(e) => {
+      warn!("[TMPFS] Ignoring invalid sync state {path:?} | {e}");
+      return None;
+    }
+  };
+  if persisted.version != PERSISTED_BASE_VERSION {
+    warn!(
+      "[TMPFS] Ignoring sync state {path:?} with unknown version {}",
+      persisted.version
+    );
+    return None;
+  }
+  let from_persisted = |p: PersistedNode| {
+    let digest = unhex(&p.digest)?;
+    Some((
+      p.rel,
+      RemoteNode {
+        id: NodeId(p.id),
+        inode: p.inode,
+        node: Node {
+          kind: p.kind,
+          perm: p.perm,
+          data: Vec::new(),
+          digest,
+        },
+      },
+    ))
+  };
+  let mut nodes = Vec::with_capacity(persisted.nodes.len());
+  for p in persisted.nodes {
+    let Some(node) = from_persisted(p) else {
+      warn!("[TMPFS] Ignoring sync state {path:?} with invalid digest");
+      return None;
+    };
+    nodes.push(node);
+  }
+  info!(
+    "[TMPFS] Restored sync state for {} from {path:?}",
+    options.name
+  );
+  match persisted.kind {
+    PersistedKind::Tree => Some(Remote::Tree(RemoteTree {
+      root_inode: persisted.root_inode,
+      nodes: nodes.into_iter().collect(),
+    })),
+    PersistedKind::File => {
+      nodes.into_iter().next().map(|(_, node)| Remote::File(node))
+    }
+  }
+}
+
+fn hex(bytes: &[u8]) -> String {
+  bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(hex: &str) -> Option<[u8; 32]> {
+  if hex.len() != 64 {
+    return None;
+  }
+  let mut out = [0u8; 32];
+  for (i, byte) in out.iter_mut().enumerate() {
+    *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+  }
+  Some(out)
+}
+
 fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
   let root_inode = if let Some(path) = &options.remote_path
     && path.components().count() > 0
@@ -255,11 +485,10 @@ fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
       return Ok(Remote::File(RemoteNode {
         id: node.id,
         inode: node.inode,
-        node: Node {
-          kind: NodeKind::File,
-          perm: node.perm.unwrap_or(0o644) as u32,
-          data: node.data.map(String::into_bytes).unwrap_or_default(),
-        },
+        node: Node::file(
+          node.perm.unwrap_or(0o644) as u32,
+          node.data.map(String::into_bytes).unwrap_or_default(),
+        ),
       }));
     }
     node.inode
@@ -305,11 +534,7 @@ fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
       let node = match item.kind {
         NodeKind::Folder => {
           stack.push((item.inode, rel.clone()));
-          Node {
-            kind: NodeKind::Folder,
-            perm: item.perm.unwrap_or(0o755) as u32,
-            data: Vec::new(),
-          }
+          Node::folder(item.perm.unwrap_or(0o755) as u32)
         }
         NodeKind::File => {
           let entity = cicada()
@@ -325,14 +550,10 @@ fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
             &entity.encryption_key,
             &rel,
           )?;
-          Node {
-            kind: NodeKind::File,
-            perm: item.perm.unwrap_or(0o644) as u32,
-            data: entity
-              .data
-              .map(String::into_bytes)
-              .unwrap_or_default(),
-          }
+          Node::file(
+            item.perm.unwrap_or(0o644) as u32,
+            entity.data.map(String::into_bytes).unwrap_or_default(),
+          )
         }
       };
       nodes.insert(
@@ -370,12 +591,11 @@ fn check_decrypted(
 
 fn scan_local_file(path: &Path) -> anyhow::Result<Option<Node>> {
   match path.symlink_metadata() {
-    Ok(metadata) if metadata.is_file() => Ok(Some(Node {
-      kind: NodeKind::File,
-      perm: metadata.permissions().mode() & 0o777,
-      data: std::fs::read(path)
+    Ok(metadata) if metadata.is_file() => Ok(Some(Node::file(
+      metadata.permissions().mode() & 0o777,
+      std::fs::read(path)
         .with_context(|| format!("Failed to read {path:?}"))?,
-    })),
+    ))),
     Ok(_) => Ok(None),
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
     Err(e) => Err(e).with_context(|| {
@@ -401,6 +621,11 @@ fn is_move_tmp(name: &OsStr) -> bool {
   name.to_string_lossy().starts_with(MOVE_TMP_PREFIX)
 }
 
+/// The persisted base snapshot. Never pushed, never pruned.
+fn is_base_file(name: &OsStr) -> bool {
+  name.to_string_lossy().ends_with(BASE_FILE_SUFFIX)
+}
+
 fn scan_local(
   mountpoint: &Path,
 ) -> anyhow::Result<HashMap<PathBuf, Node>> {
@@ -417,6 +642,7 @@ fn scan_local(
       })?;
       if is_scratch(&entry.file_name())
         || is_move_tmp(&entry.file_name())
+        || is_base_file(&entry.file_name())
       {
         continue;
       }
@@ -428,25 +654,11 @@ fn scan_local(
       let perm = metadata.permissions().mode() & 0o777;
       if metadata.is_dir() {
         stack.push(rel.clone());
-        local.insert(
-          rel,
-          Node {
-            kind: NodeKind::Folder,
-            perm,
-            data: Vec::new(),
-          },
-        );
+        local.insert(rel, Node::folder(perm));
       } else if metadata.is_file() {
         let data = std::fs::read(&abs)
           .with_context(|| format!("Failed to read {abs:?}"))?;
-        local.insert(
-          rel,
-          Node {
-            kind: NodeKind::File,
-            perm,
-            data,
-          },
-        );
+        local.insert(rel, Node::file(perm, data));
       }
       // Symlinks and special files cannot be represented
       // in Cicada. They are left to prune.
@@ -502,12 +714,12 @@ fn plan(
     let r = remote.nodes.get(&rel);
     let r_node = r.map(|r| &r.node);
 
-    if l == b {
+    if same_opt(l, b) {
       // Not changed locally, pull handles any remote change.
       continue;
     }
-    if r_node != b {
-      if l != r_node {
+    if !same_opt(r_node, b) {
+      if !same_opt(l, r_node) {
         warn!(
           "Conflict: {rel:?} changed both locally and in Cicada | keeping the Cicada version"
         );
@@ -532,7 +744,7 @@ fn plan(
           );
           continue;
         }
-        if l.data != r.node.data {
+        if l.digest != r.node.digest {
           ops.push(Op::UpdateData {
             rel: rel.clone(),
             id: r.id.clone(),
@@ -567,11 +779,11 @@ fn plan_file(
   let Some(local) = local else {
     return Vec::new();
   };
-  if *local == base.node {
+  if local.same(&base.node) {
     return Vec::new();
   }
-  if remote.node != base.node {
-    if *local != remote.node {
+  if !remote.node.same(&base.node) {
+    if !local.same(&remote.node) {
       warn!(
         "Conflict: file changed both locally and in Cicada | keeping the Cicada version"
       );
@@ -579,7 +791,7 @@ fn plan_file(
     return Vec::new();
   }
   let mut ops = Vec::new();
-  if local.data != remote.node.data {
+  if local.digest != remote.node.digest {
     ops.push(Op::UpdateData {
       rel: rel.clone(),
       id: remote.id.clone(),
@@ -796,7 +1008,9 @@ fn prune(
     let entry = entry.with_context(|| {
       format!("Failed to read entry in {abs_dir:?}")
     })?;
-    if rw && is_scratch(&entry.file_name()) {
+    if (rw && is_scratch(&entry.file_name()))
+      || is_base_file(&entry.file_name())
+    {
       continue;
     }
     let abs = entry.path();
@@ -951,19 +1165,11 @@ mod tests {
   use crate::options::MountKind;
 
   fn file(perm: u32, data: &str) -> Node {
-    Node {
-      kind: NodeKind::File,
-      perm,
-      data: data.as_bytes().to_vec(),
-    }
+    Node::file(perm, data.as_bytes().to_vec())
   }
 
   fn folder() -> Node {
-    Node {
-      kind: NodeKind::Folder,
-      perm: 0o755,
-      data: Vec::new(),
-    }
+    Node::folder(0o755)
   }
 
   fn remote(node: Node, inode: u64) -> RemoteNode {
@@ -987,6 +1193,7 @@ mod tests {
       gid: None,
       allow: Vec::new(),
       sync_interval: Duration::from_secs(60),
+      clear_on_shutdown: true,
     }
   }
 
@@ -1240,6 +1447,66 @@ mod tests {
     // No local file: nothing to push (apply recreates it).
     std::fs::remove_file(&target).unwrap();
     assert!(plan_file(&v2, None, &v2).is_empty());
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn persisted_base_lets_next_start_push_interim_edits() {
+    let root = temp_root("persist");
+    let mut options = options(root.clone());
+    options.clear_on_shutdown = false;
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+
+    let tree = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("a.txt"), remote(file(0o644, "v1"), 2)),
+        (PathBuf::from("d"), remote(folder(), 3)),
+        (PathBuf::from("d/b.txt"), remote(file(0o600, "bb"), 4)),
+      ]),
+    };
+    apply(&options, &tree.nodes, uid, gid).unwrap();
+    save_base(&options, &Remote::Tree(tree)).unwrap();
+    assert!(root.join(".cicada-base").is_file());
+
+    // "Restart": state comes back from disk, without contents.
+    let Some(Remote::Tree(base)) = load_base(&options) else {
+      panic!("expected a tree base");
+    };
+    assert_eq!(base.root_inode, 1);
+    assert_eq!(base.nodes.len(), 3);
+    assert_eq!(base.nodes[&PathBuf::from("a.txt")].id.0, "id-2");
+    assert!(base.nodes[&PathBuf::from("a.txt")].node.same(&file(0o644, "v1")));
+    assert!(base.nodes[&PathBuf::from("a.txt")].node.data.is_empty());
+
+    // Edited while periphery was down, Cicada unchanged: pushed.
+    std::fs::write(root.join("a.txt"), "edited offline").unwrap();
+    let local = scan_local(&root).unwrap();
+    assert!(!local.contains_key(&PathBuf::from(".cicada-base")));
+    let remote_now = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("a.txt"), remote(file(0o644, "v1"), 2)),
+        (PathBuf::from("d"), remote(folder(), 3)),
+        (PathBuf::from("d/b.txt"), remote(file(0o600, "bb"), 4)),
+      ]),
+    };
+    let ops = plan(&base.nodes, &local, &remote_now);
+    assert!(matches!(
+      ops.as_slice(),
+      [Op::UpdateData { rel, data, .. }]
+        if rel == Path::new("a.txt") && data == b"edited offline"
+    ));
+
+    // The base file survives prune, and clear removes it first.
+    prune(&root, Path::new(""), &remote_now.nodes, false).unwrap();
+    assert!(root.join(".cicada-base").is_file());
+
+    // Garbage is ignored rather than trusted.
+    std::fs::write(root.join(".cicada-base"), "{not json").unwrap();
+    assert!(load_base(&options).is_none());
 
     std::fs::remove_dir_all(&root).unwrap();
   }

@@ -76,7 +76,14 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
       );
     }
   }
-  clear::clear(&options.local_mountpoint);
+  if options.clear_on_shutdown {
+    clear::clear(&options.local_mountpoint);
+  } else {
+    info!(
+      "[TMPFS] Leaving contents of {:?} in place (clear=false)",
+      options.local_mountpoint
+    );
+  }
 
   Ok(())
 }

@@ -47,6 +47,7 @@ utoipa = "5.5.0"
 serde = { version = "1.0.229", features = ["derive"] }
 strum = { version = "0.28.0", features = ["derive"] }
 serde_json = "1.0.151"
+sha2 = "0.10"
 
 # LOGGING
 tracing = "0.1.44"
