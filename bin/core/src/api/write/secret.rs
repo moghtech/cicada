@@ -48,13 +48,8 @@ impl Resolve<WriteArgs> for CreateSecret {
     ensure_client_secret_permission(client, &self.environment, true)
       .await?;
 
-    let secret = query::secret::create_secret(CreateSecretQuery {
-      name: self.name,
-      environment: self.environment,
-      description: self.description,
-    })
-    .await?;
-
+    // Resolve the encryption key before inserting, so a missing
+    // key does not leave behind a secret without data.
     let encryption_key = if let Some(id) = self.encryption_key {
       id
     } else {
@@ -64,6 +59,13 @@ impl Resolve<WriteArgs> for CreateSecret {
         .context("No encryption keys")?
         .id
     };
+
+    let secret = query::secret::create_secret(CreateSecretQuery {
+      name: self.name,
+      environment: self.environment,
+      description: self.description,
+    })
+    .await?;
 
     let data = encrypt_data(
       &encryption_key.0,

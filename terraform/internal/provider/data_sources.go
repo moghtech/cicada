@@ -1,0 +1,652 @@
+package provider
+
+import (
+	"context"
+
+	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/moghtech/terraform-provider-cicada/internal/client"
+)
+
+// ---------------------------------------------------------------------------
+// shared bits
+
+// baseDataSource holds the client for every data source.
+type baseDataSource struct {
+	client *client.Client
+}
+
+func (d *baseDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, res *datasource.ConfigureResponse) {
+	d.client = configureDataSource(req, &res.Diagnostics)
+}
+
+func computedString(desc string) schema.StringAttribute {
+	return schema.StringAttribute{MarkdownDescription: desc, Computed: true}
+}
+
+func computedBool(desc string) schema.BoolAttribute {
+	return schema.BoolAttribute{MarkdownDescription: desc, Computed: true}
+}
+
+func computedInt64(desc string) schema.Int64Attribute {
+	return schema.Int64Attribute{MarkdownDescription: desc, Computed: true}
+}
+
+func computedStringSet(desc string) schema.SetAttribute {
+	return schema.SetAttribute{MarkdownDescription: desc, Computed: true, ElementType: types.StringType}
+}
+
+func computedStringList(desc string) schema.ListAttribute {
+	return schema.ListAttribute{MarkdownDescription: desc, Computed: true, ElementType: types.StringType}
+}
+
+func lookupString(desc string) schema.StringAttribute {
+	return schema.StringAttribute{MarkdownDescription: desc, Optional: true, Computed: true}
+}
+
+// exactlyOneOf requires exactly one of the named attributes to be set.
+func exactlyOneOf(names ...string) []datasource.ConfigValidator {
+	paths := make([]path.Expression, len(names))
+	for i, n := range names {
+		paths[i] = path.MatchRoot(n)
+	}
+	return []datasource.ConfigValidator{datasourcevalidator.ExactlyOneOf(paths...)}
+}
+
+// ---------------------------------------------------------------------------
+// cicada_filesystem
+
+type filesystemDataSource struct{ baseDataSource }
+
+func newFilesystemDataSource() datasource.DataSource { return &filesystemDataSource{} }
+
+func (d *filesystemDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_filesystem"
+}
+
+func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a filesystem by `id` or `name`.",
+		Attributes: map[string]schema.Attribute{
+			"id":             lookupString("The filesystem id (`fs_...`)."),
+			"name":           lookupString("The filesystem name."),
+			"checkpointing":  computedString("Default checkpointing mode."),
+			"interpolation":  computedString("Default interpolation mode."),
+			"encryption_key": computedString("Default encryption key id."),
+			"created_at":     computedString("Creation time (ISO 8601)."),
+			"updated_at":     computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *filesystemDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return exactlyOneOf("id", "name")
+}
+
+func (d *filesystemDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m filesystemModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	lookup := m.Id
+	if lookup.IsNull() {
+		lookup = m.Name
+	}
+	var fs client.Filesystem
+	if err := d.client.Read(ctx, "GetFilesystem", map[string]any{"id": lookup.ValueString()}, &fs); err != nil {
+		res.Diagnostics.AddError("Failed to read filesystem", err.Error())
+		return
+	}
+	m.fromApi(&fs)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_node
+
+type nodeDataSource struct{ baseDataSource }
+
+func newNodeDataSource() datasource.DataSource { return &nodeDataSource{} }
+
+type nodeDataSourceModel struct {
+	Id            types.String `tfsdk:"id"`
+	Filesystem    types.String `tfsdk:"filesystem"`
+	Path          types.String `tfsdk:"path"`
+	Interpolated  types.Bool   `tfsdk:"interpolated"`
+	Environments  types.List   `tfsdk:"environments"`
+	Parent        types.Int64  `tfsdk:"parent"`
+	Name          types.String `tfsdk:"name"`
+	Kind          types.String `tfsdk:"kind"`
+	Perm          types.Int64  `tfsdk:"perm"`
+	Checkpointing types.String `tfsdk:"checkpointing"`
+	Interpolation types.String `tfsdk:"interpolation"`
+	Data          types.String `tfsdk:"data"`
+	EncryptionKey types.String `tfsdk:"encryption_key"`
+	Inode         types.Int64  `tfsdk:"inode"`
+	CreatedAt     types.String `tfsdk:"created_at"`
+	UpdatedAt     types.String `tfsdk:"updated_at"`
+}
+
+func (d *nodeDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_node"
+}
+
+func (d *nodeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a file or folder by `id`, or by `filesystem` + `path`. " +
+			"Set `interpolated = true` to read file contents with secrets interpolated.",
+		Attributes: map[string]schema.Attribute{
+			"id": lookupString("The node id (`node_...`)."),
+			"filesystem": schema.StringAttribute{
+				MarkdownDescription: "The filesystem id (`fs_...`). Required with `path`.",
+				Optional:            true,
+				Computed:            true,
+			},
+			"path": schema.StringAttribute{
+				MarkdownDescription: "Path of the node within the filesystem, eg. `/config/app.env`.",
+				Optional:            true,
+			},
+			"interpolated": schema.BoolAttribute{
+				MarkdownDescription: "Interpolate secrets into `data`. Defaults to `false`.",
+				Optional:            true,
+			},
+			"environments": schema.ListAttribute{
+				MarkdownDescription: "Secret environments to interpolate, applied in order (later wins on name collisions).",
+				ElementType:         types.StringType,
+				Optional:            true,
+			},
+			"parent":         computedInt64("Parent inode number."),
+			"name":           computedString("The node name."),
+			"kind":           computedString("`File` or `Folder`."),
+			"perm":           computedInt64("Unix permission bits."),
+			"checkpointing":  computedString("Checkpointing mode."),
+			"interpolation":  computedString("Interpolation mode."),
+			"data":           schema.StringAttribute{MarkdownDescription: "File contents.", Computed: true, Sensitive: true},
+			"encryption_key": computedString("Encryption key id."),
+			"inode":          computedInt64("The inode number."),
+			"created_at":     computedString("Creation time (ISO 8601)."),
+			"updated_at":     computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *nodeDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return append(exactlyOneOf("id", "path"),
+		datasourcevalidator.RequiredTogether(path.MatchRoot("filesystem"), path.MatchRoot("path")))
+}
+
+func (d *nodeDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m nodeDataSourceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	interpolated := !m.Interpolated.IsNull() && m.Interpolated.ValueBool()
+	environments := stringListToSlice(ctx, m.Environments, &res.Diagnostics)
+	if environments == nil {
+		environments = []string{}
+	}
+	var node client.Node
+	var err error
+	if !m.Id.IsNull() {
+		err = d.client.Read(ctx, "GetNode", map[string]any{
+			"id": m.Id.ValueString(), "interpolated": interpolated, "environments": environments,
+		}, &node)
+	} else {
+		err = d.client.Read(ctx, "FindNodeWithPath", map[string]any{
+			"filesystem": m.Filesystem.ValueString(), "path": m.Path.ValueString(),
+			"interpolated": interpolated, "environments": environments,
+		}, &node)
+	}
+	if err != nil {
+		res.Diagnostics.AddError("Failed to read node", err.Error())
+		return
+	}
+	m.Id = types.StringValue(node.Id)
+	m.Filesystem = types.StringValue(node.Filesystem)
+	m.Parent = types.Int64Value(int64(node.Parent))
+	m.Name = types.StringValue(node.Name)
+	m.Kind = types.StringValue(node.Kind)
+	if node.Perm != nil {
+		m.Perm = types.Int64Value(int64(*node.Perm))
+	} else {
+		m.Perm = types.Int64Null()
+	}
+	m.Checkpointing = types.StringValue(node.Checkpointing)
+	m.Interpolation = types.StringValue(node.Interpolation)
+	m.Data = stringPtrValue(node.Data)
+	m.EncryptionKey = stringPtrValue(node.EncryptionKey)
+	m.Inode = types.Int64Value(int64(node.Inode))
+	m.CreatedAt = types.StringValue(node.CreatedAt)
+	m.UpdatedAt = types.StringValue(node.UpdatedAt)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_secret
+
+type secretDataSource struct{ baseDataSource }
+
+func newSecretDataSource() datasource.DataSource { return &secretDataSource{} }
+
+func (d *secretDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_secret"
+}
+
+func (d *secretDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a secret by `id`, or by `name` + `environment`.",
+		Attributes: map[string]schema.Attribute{
+			"id":             lookupString("The secret id (`secret_...`)."),
+			"name":           lookupString("The secret name. Required with `environment`."),
+			"environment":    lookupString("The secret environment. Required with `name`."),
+			"description":    computedString("The description."),
+			"data":           schema.StringAttribute{MarkdownDescription: "The secret value.", Computed: true, Sensitive: true},
+			"encryption_key": computedString("Encryption key id."),
+			"created_at":     computedString("Creation time (ISO 8601)."),
+			"updated_at":     computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *secretDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return append(exactlyOneOf("id", "name"),
+		datasourcevalidator.RequiredTogether(path.MatchRoot("name"), path.MatchRoot("environment")))
+}
+
+func (d *secretDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m secretModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var secret client.Secret
+	var err error
+	if !m.Id.IsNull() {
+		err = d.client.Read(ctx, "GetSecret", map[string]any{"id": m.Id.ValueString()}, &secret)
+	} else {
+		err = d.client.Read(ctx, "FindSecret", map[string]any{
+			"name": m.Name.ValueString(), "environment": m.Environment.ValueString(),
+		}, &secret)
+	}
+	if err != nil {
+		res.Diagnostics.AddError("Failed to read secret", err.Error())
+		return
+	}
+	m.fromApi(&secret)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_policy
+
+type policyDataSource struct{ baseDataSource }
+
+func newPolicyDataSource() datasource.DataSource { return &policyDataSource{} }
+
+func (d *policyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_policy"
+}
+
+func (d *policyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a policy by `id` or `name`.",
+		Attributes: map[string]schema.Attribute{
+			"id":               lookupString("The policy id (`policy_...`)."),
+			"name":             lookupString("The policy name."),
+			"enabled":          computedBool("Whether the policy is active."),
+			"groups":           computedStringSet("The groups the policy applies to."),
+			"filesystems":      computedStringSet("Filesystem ids the groups can access."),
+			"environments":     computedStringSet("Secret environments the groups can interpolate."),
+			"filesystem_write": computedBool("Whether filesystem access is read-write."),
+			"secret_write":     computedBool("Whether secret access is read-write."),
+			"created_at":       computedString("Creation time (ISO 8601)."),
+			"updated_at":       computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *policyDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return exactlyOneOf("id", "name")
+}
+
+func (d *policyDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m policyModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	lookup := m.Id
+	if lookup.IsNull() {
+		lookup = m.Name
+	}
+	var policy client.Policy
+	if err := d.client.Read(ctx, "GetPolicy", map[string]any{"id": lookup.ValueString()}, &policy); err != nil {
+		res.Diagnostics.AddError("Failed to read policy", err.Error())
+		return
+	}
+	m.fromApi(ctx, &policy, &res.Diagnostics)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_device
+
+type deviceDataSource struct{ baseDataSource }
+
+func newDeviceDataSource() datasource.DataSource { return &deviceDataSource{} }
+
+func (d *deviceDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_device"
+}
+
+func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a device by `id`.",
+		Attributes: map[string]schema.Attribute{
+			"id":         schema.StringAttribute{MarkdownDescription: "The device id (`dev_...`).", Required: true},
+			"name":       computedString("The device name."),
+			"public_key": computedString("The device public key."),
+			"enabled":    computedBool("Whether the device has access."),
+			"groups":     computedStringSet("The groups the device belongs to."),
+			"created_at": computedString("Creation time (ISO 8601)."),
+			"updated_at": computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *deviceDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m deviceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var device client.Device
+	if err := d.client.Read(ctx, "GetDevice", map[string]any{"id": m.Id.ValueString()}, &device); err != nil {
+		res.Diagnostics.AddError("Failed to read device", err.Error())
+		return
+	}
+	m.fromApi(ctx, &device, &res.Diagnostics)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_encryption_key
+
+type encryptionKeyDataSource struct{ baseDataSource }
+
+func newEncryptionKeyDataSource() datasource.DataSource { return &encryptionKeyDataSource{} }
+
+type encryptionKeyDataSourceModel struct {
+	Id          types.String `tfsdk:"id"`
+	Name        types.String `tfsdk:"name"`
+	Kind        types.String `tfsdk:"kind"`
+	Initialized types.Bool   `tfsdk:"initialized"`
+	CreatedAt   types.String `tfsdk:"created_at"`
+	UpdatedAt   types.String `tfsdk:"updated_at"`
+}
+
+func (d *encryptionKeyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_encryption_key"
+}
+
+func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up an encryption key by `id` or `name`.",
+		Attributes: map[string]schema.Attribute{
+			"id":          lookupString("The encryption key id (`enckey_...`)."),
+			"name":        lookupString("The encryption key name."),
+			"kind":        computedString("`Memory` or `Disk`."),
+			"initialized": computedBool("Whether the key is currently usable."),
+			"created_at":  computedString("Creation time (ISO 8601)."),
+			"updated_at":  computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *encryptionKeyDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return exactlyOneOf("id", "name")
+}
+
+func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m encryptionKeyDataSourceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var key client.EncryptionKey
+	if !m.Id.IsNull() {
+		if err := d.client.Read(ctx, "GetEncryptionKey", map[string]any{"id": m.Id.ValueString()}, &key); err != nil {
+			res.Diagnostics.AddError("Failed to read encryption key", err.Error())
+			return
+		}
+	} else {
+		// GetEncryptionKey takes an id only; resolve the name through the list.
+		var keys []client.EncryptionKey
+		if err := d.client.Read(ctx, "ListEncryptionKeys", nil, &keys); err != nil {
+			res.Diagnostics.AddError("Failed to list encryption keys", err.Error())
+			return
+		}
+		found := false
+		for _, k := range keys {
+			if k.Name == m.Name.ValueString() {
+				key, found = k, true
+				break
+			}
+		}
+		if !found {
+			res.Diagnostics.AddError("Encryption key not found", "No encryption key named "+m.Name.ValueString())
+			return
+		}
+	}
+	m.Id = types.StringValue(key.Id)
+	m.Name = types.StringValue(key.Name)
+	m.Kind = types.StringValue(key.Kind)
+	if key.Initialized != nil {
+		m.Initialized = types.BoolValue(*key.Initialized)
+	} else {
+		m.Initialized = types.BoolValue(key.Kind == "Disk")
+	}
+	m.CreatedAt = types.StringValue(key.CreatedAt)
+	m.UpdatedAt = types.StringValue(key.UpdatedAt)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_onboarding_key
+
+type onboardingKeyDataSource struct{ baseDataSource }
+
+func newOnboardingKeyDataSource() datasource.DataSource { return &onboardingKeyDataSource{} }
+
+type onboardingKeyDataSourceModel struct {
+	Id        types.String `tfsdk:"id"`
+	Name      types.String `tfsdk:"name"`
+	PublicKey types.String `tfsdk:"public_key"`
+	Enabled   types.Bool   `tfsdk:"enabled"`
+	ExpiresAt types.String `tfsdk:"expires_at"`
+	Groups    types.Set    `tfsdk:"groups"`
+	CreatedAt types.String `tfsdk:"created_at"`
+	UpdatedAt types.String `tfsdk:"updated_at"`
+}
+
+func (d *onboardingKeyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_onboarding_key"
+}
+
+func (d *onboardingKeyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up an onboarding key by `id`. The private key is never readable.",
+		Attributes: map[string]schema.Attribute{
+			"id":         schema.StringAttribute{MarkdownDescription: "The onboarding key id (`onbkey_...`).", Required: true},
+			"name":       computedString("The onboarding key name."),
+			"public_key": computedString("The public key."),
+			"enabled":    computedBool("Whether the key can onboard devices."),
+			"expires_at": computedString("Expiry time (ISO 8601), or null."),
+			"groups":     computedStringSet("Groups given to onboarded devices."),
+			"created_at": computedString("Creation time (ISO 8601)."),
+			"updated_at": computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *onboardingKeyDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m onboardingKeyDataSourceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var key client.OnboardingKey
+	if err := d.client.Read(ctx, "GetOnboardingKey", map[string]any{"id": m.Id.ValueString()}, &key); err != nil {
+		res.Diagnostics.AddError("Failed to read onboarding key", err.Error())
+		return
+	}
+	m.Id = types.StringValue(key.Id)
+	m.Name = types.StringValue(key.Name)
+	m.PublicKey = types.StringValue(key.PublicKey)
+	m.Enabled = types.BoolValue(key.Enabled)
+	m.ExpiresAt = stringPtrValue(key.Expires)
+	m.Groups = stringSetValue(ctx, key.Groups, &res.Diagnostics)
+	m.CreatedAt = types.StringValue(key.CreatedAt)
+	m.UpdatedAt = types.StringValue(key.UpdatedAt)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_user
+
+type userDataSource struct{ baseDataSource }
+
+func newUserDataSource() datasource.DataSource { return &userDataSource{} }
+
+type userDataSourceModel struct {
+	Id         types.String `tfsdk:"id"`
+	Username   types.String `tfsdk:"username"`
+	Avatar     types.String `tfsdk:"avatar"`
+	Enabled    types.Bool   `tfsdk:"enabled"`
+	Groups     types.Set    `tfsdk:"groups"`
+	Admin      types.Bool   `tfsdk:"admin"`
+	SuperAdmin types.Bool   `tfsdk:"super_admin"`
+	CreatedAt  types.String `tfsdk:"created_at"`
+	UpdatedAt  types.String `tfsdk:"updated_at"`
+}
+
+func (d *userDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_user"
+}
+
+func (d *userDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a user by `id` or `username`.",
+		Attributes: map[string]schema.Attribute{
+			"id":          lookupString("The user id (`user_...`)."),
+			"username":    lookupString("The username."),
+			"avatar":      computedString("Avatar URL, or empty."),
+			"enabled":     computedBool("Whether the user is enabled."),
+			"groups":      computedStringSet("The groups the user belongs to."),
+			"admin":       computedBool("Whether the user is an admin."),
+			"super_admin": computedBool("Whether the user is a super admin."),
+			"created_at":  computedString("Creation time (ISO 8601)."),
+			"updated_at":  computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *userDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return exactlyOneOf("id", "username")
+}
+
+func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m userDataSourceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	lookup := m.Id
+	if lookup.IsNull() {
+		lookup = m.Username
+	}
+	var user client.User
+	if err := d.client.Read(ctx, "GetUser", map[string]any{"id": lookup.ValueString()}, &user); err != nil {
+		res.Diagnostics.AddError("Failed to read user", err.Error())
+		return
+	}
+	m.Id = types.StringValue(user.Id)
+	m.Username = types.StringValue(user.Username)
+	m.Avatar = types.StringValue(user.Avatar)
+	m.Enabled = types.BoolValue(user.Enabled)
+	m.Groups = stringSetValue(ctx, user.Groups, &res.Diagnostics)
+	m.Admin = types.BoolValue(user.Admin)
+	m.SuperAdmin = types.BoolValue(user.SuperAdmin)
+	m.CreatedAt = types.StringValue(user.CreatedAt)
+	m.UpdatedAt = types.StringValue(user.UpdatedAt)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_environments
+
+type environmentsDataSource struct{ baseDataSource }
+
+func newEnvironmentsDataSource() datasource.DataSource { return &environmentsDataSource{} }
+
+type environmentModel struct {
+	Name     types.String `tfsdk:"name"`
+	Secrets  types.List   `tfsdk:"secrets"`
+	Policies types.List   `tfsdk:"policies"`
+	Read     types.Bool   `tfsdk:"read"`
+	Write    types.Bool   `tfsdk:"write"`
+}
+
+type environmentsDataSourceModel struct {
+	Environments []environmentModel `tfsdk:"environments"`
+}
+
+func (d *environmentsDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_environments"
+}
+
+func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "List the secret environments in use across secrets and policies.",
+		Attributes: map[string]schema.Attribute{
+			"environments": schema.ListNestedAttribute{
+				MarkdownDescription: "The environments.",
+				Computed:            true,
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"name":     computedString("The environment name."),
+						"secrets":  computedStringList("Ids of secrets in the environment."),
+						"policies": computedStringList("Ids of policies granting the environment."),
+						"read":     computedBool("Whether the caller can read secrets in the environment."),
+						"write":    computedBool("Whether the caller can write secrets in the environment."),
+					},
+				},
+			},
+		},
+	}
+}
+
+func (d *environmentsDataSource) Read(ctx context.Context, _ datasource.ReadRequest, res *datasource.ReadResponse) {
+	var envs []client.Environment
+	if err := d.client.Read(ctx, "ListEnvironments", nil, &envs); err != nil {
+		res.Diagnostics.AddError("Failed to list environments", err.Error())
+		return
+	}
+	m := environmentsDataSourceModel{Environments: make([]environmentModel, 0, len(envs))}
+	for _, e := range envs {
+		m.Environments = append(m.Environments, environmentModel{
+			Name:     types.StringValue(e.Name),
+			Secrets:  stringListValue(ctx, e.Secrets, &res.Diagnostics),
+			Policies: stringListValue(ctx, e.Policies, &res.Diagnostics),
+			Read:     types.BoolValue(e.Read),
+			Write:    types.BoolValue(e.Write),
+		})
+	}
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}

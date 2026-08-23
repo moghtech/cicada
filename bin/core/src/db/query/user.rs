@@ -8,7 +8,7 @@ use cicada_client::{
 use mogh_auth_client::passkey::Passkey;
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
-use crate::db::sql::{id_uuid, ids_uuid, parse_id};
+use crate::db::sql::{id_uuid, ids_uuid, maybe_id, parse_id};
 use crate::db::{
   pool,
   row::{external_login_record, user_list_item, user_record},
@@ -33,10 +33,34 @@ pub async fn list_all_users() -> mogh_error::Result<Vec<UserListItem>>
 pub async fn get_user_entity(
   user_id: String,
 ) -> mogh_error::Result<UserEntity> {
-  let user = get_user(&user_id).await?;
+  user_entity(get_user(&user_id).await?).await
+}
+
+/// Find a user entity by id or username (API lookups only,
+/// authentication must go through [get_user_entity]).
+pub async fn find_user_entity(
+  id_or_username: String,
+) -> mogh_error::Result<UserEntity> {
+  let user =
+    sqlx::query("SELECT * FROM users WHERE id = $1 OR username = $2")
+      .bind(maybe_id::<UserId>(&id_or_username))
+      .bind(&id_or_username)
+      .fetch_optional(pool())
+      .await
+      .context("Failed to query database for user")?
+      .as_ref()
+      .map(user_record)
+      .context("Failed to find User with given parameters.")
+      .status_code(StatusCode::NOT_FOUND)??;
+  user_entity(user).await
+}
+
+async fn user_entity(
+  user: UserRecord,
+) -> mogh_error::Result<UserEntity> {
   let external_logins =
     sqlx::query("SELECT * FROM external_logins WHERE user_id = $1")
-      .bind(parse_id::<UserId>(&user_id)?)
+      .bind(id_uuid(&user.id)?)
       .fetch_all(pool())
       .await
       .context("Failed to query database for external logins")?

@@ -38,25 +38,14 @@ impl Resolve<WriteArgs> for CreateNode {
       true,
     )
     .await?;
-    let node = query::node::create_node(CreateNodeQuery {
-      filesystem: self.filesystem,
-      parent: self.parent,
-      name: self.name,
-      perm: self.perm,
-      kind: self.kind,
-      checkpointing: self.checkpointing,
-      interpolation: self.interpolation,
-    })
-    .await?;
-    let node = if let NodeKind::File = node.kind {
-      let data = self.data.unwrap_or_default();
-
+    // For files, resolve the filesystem / encryption key before
+    // inserting, so a missing key does not leave behind an empty node.
+    let file = if let NodeKind::File = self.kind {
       let filesystem =
-        query::filesystem::get_filesystem(node.filesystem.0.clone())
+        query::filesystem::get_filesystem(self.filesystem.0.clone())
           .await?;
-
       let encryption_key = if let Some(id) =
-        self.encryption_key.or(filesystem.encryption_key)
+        self.encryption_key.or(filesystem.encryption_key.clone())
       {
         id
       } else {
@@ -67,6 +56,22 @@ impl Resolve<WriteArgs> for CreateNode {
           .context("No encryption keys")?
           .id
       };
+      Some((filesystem, encryption_key))
+    } else {
+      None
+    };
+    let node = query::node::create_node(CreateNodeQuery {
+      filesystem: self.filesystem,
+      parent: self.parent,
+      name: self.name,
+      perm: self.perm,
+      kind: self.kind,
+      checkpointing: self.checkpointing,
+      interpolation: self.interpolation,
+    })
+    .await?;
+    let node = if let Some((filesystem, encryption_key)) = file {
+      let data = self.data.unwrap_or_default();
 
       let data =
         encrypt_data(&encryption_key.0, data.as_bytes(), &node.id.0)

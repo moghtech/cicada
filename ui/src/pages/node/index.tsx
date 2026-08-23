@@ -16,11 +16,6 @@ const NodePage = () => {
   const inode = n_inode ?? 1;
 
   const [interpolated, { toggle }] = useDisclosure();
-  // The secret environments to interpolate, applied in order.
-  const [environments, setEnvironments] = useLocalStorage<string[]>({
-    key: "node-interpolation-environments-v1",
-    defaultValue: [],
-  });
 
   // The page always loads the raw node. The interpolated contents
   // are a separate query on the file page, so an interpolation
@@ -30,6 +25,12 @@ const NodePage = () => {
     { filesystem: _filesystem, inode, interpolated: false },
     { enabled: inode > 1 },
   );
+
+  // The secret environments to interpolate, applied in order.
+  const [environments, setEnvironments] = useLocalStorage<string[]>({
+    key: `node-${node?.id}-environments-v1`,
+    defaultValue: [],
+  });
 
   const filesystem = useRead("ListFilesystems", {}).data?.find(
     (fs) => fs.id === _filesystem,

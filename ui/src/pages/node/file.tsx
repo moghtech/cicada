@@ -32,6 +32,7 @@ import CheckpointingModeSelector from "@/components/checkpointing-mode-selector"
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmFileSave from "@/components/confirm-file-save";
 import { EnvironmentMultiSelector } from "@/components/environment-selector";
+import NodePath from "@/components/node-path";
 
 export default function FilePage({
   filesystem,
@@ -129,6 +130,7 @@ export default function FilePage({
         node &&
         `/filesystems/${node.filesystem}${node.parent === 1 ? "" : "/" + node.parent}`
       }
+      breadcrumbs={<NodePath filesystem={filesystem} node={node} />}
     >
       <EntityHeader
         name={node?.name}

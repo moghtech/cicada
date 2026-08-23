@@ -1,0 +1,221 @@
+package provider
+
+import (
+	"context"
+
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/moghtech/terraform-provider-cicada/internal/client"
+)
+
+var (
+	_ resource.Resource                = &onboardingKeyResource{}
+	_ resource.ResourceWithConfigure   = &onboardingKeyResource{}
+	_ resource.ResourceWithImportState = &onboardingKeyResource{}
+)
+
+func newOnboardingKeyResource() resource.Resource { return &onboardingKeyResource{} }
+
+type onboardingKeyResource struct {
+	client *client.Client
+}
+
+type onboardingKeyModel struct {
+	Id         types.String `tfsdk:"id"`
+	Name       types.String `tfsdk:"name"`
+	PrivateKey types.String `tfsdk:"private_key"`
+	PublicKey  types.String `tfsdk:"public_key"`
+	Enabled    types.Bool   `tfsdk:"enabled"`
+	Expires    types.Int64  `tfsdk:"expires"`
+	ExpiresAt  types.String `tfsdk:"expires_at"`
+	Groups     types.Set    `tfsdk:"groups"`
+	CreatedAt  types.String `tfsdk:"created_at"`
+	UpdatedAt  types.String `tfsdk:"updated_at"`
+}
+
+// fromApi maps the record. `private_key` is only known at creation, so it is kept from state.
+func (m *onboardingKeyModel) fromApi(ctx context.Context, k *client.OnboardingKey, diags *diag.Diagnostics) {
+	m.Id = types.StringValue(k.Id)
+	m.Name = types.StringValue(k.Name)
+	m.PublicKey = types.StringValue(k.PublicKey)
+	m.Enabled = types.BoolValue(k.Enabled)
+	m.ExpiresAt = stringPtrValue(k.Expires)
+	m.Groups = stringSetValue(ctx, k.Groups, diags)
+	m.CreatedAt = types.StringValue(k.CreatedAt)
+	m.UpdatedAt = types.StringValue(k.UpdatedAt)
+}
+
+func (r *onboardingKeyResource) Metadata(_ context.Context, req resource.MetadataRequest, res *resource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_onboarding_key"
+}
+
+func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "A Cicada onboarding key. Periphery instances present the private key to " +
+			"register themselves as devices, and receive the configured groups.\n\n" +
+			"The private key is only available at creation time (it is stored in state, marked sensitive). " +
+			"Pass it to Periphery as `CICADA_ONBOARDING_KEY`.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				MarkdownDescription: "The onboarding key id (`onbkey_...`).",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"name": schema.StringAttribute{
+				MarkdownDescription: "The name of the onboarding key.",
+				Required:            true,
+			},
+			"private_key": schema.StringAttribute{
+				MarkdownDescription: "PKCS#8 PEM private key. If omitted, a fresh key pair is generated. " +
+					"Cicada stores only the public key.",
+				Optional:      true,
+				Computed:      true,
+				Sensitive:     true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace(), stringplanmodifier.UseStateForUnknown()},
+			},
+			"public_key": schema.StringAttribute{
+				MarkdownDescription: "The public key, used to authenticate onboarding requests.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"enabled": schema.BoolAttribute{
+				MarkdownDescription: "Whether the key can onboard devices. Defaults to `true`.",
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(true),
+			},
+			"expires": schema.Int64Attribute{
+				MarkdownDescription: "Expiry as a unix timestamp in milliseconds. `0` (default) means no expiry. " +
+					"Cannot be changed after creation.",
+				Optional:      true,
+				Computed:      true,
+				Default:       int64default.StaticInt64(0),
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
+			},
+			"expires_at": schema.StringAttribute{
+				MarkdownDescription: "Expiry time (ISO 8601), or null for no expiry.",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"groups": schema.SetAttribute{
+				MarkdownDescription: "Groups given to devices onboarded with this key.",
+				ElementType:         types.StringType,
+				Optional:            true,
+				Computed:            true,
+				Default:             setdefault.StaticValue(emptyStringSet()),
+			},
+			"created_at": schema.StringAttribute{
+				MarkdownDescription: "Creation time (ISO 8601).",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"updated_at": schema.StringAttribute{
+				MarkdownDescription: "Last update time (ISO 8601).",
+				Computed:            true,
+			},
+		},
+	}
+}
+
+func (r *onboardingKeyResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
+	r.client = configureResource(req, &res.Diagnostics)
+}
+
+func (r *onboardingKeyResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
+	var plan onboardingKeyModel
+	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	body := map[string]any{
+		"name":        plan.Name.ValueString(),
+		"private_key": optString(plan.PrivateKey),
+		"enabled":     plan.Enabled.ValueBool(),
+		"expires":     plan.Expires.ValueInt64(),
+		"groups":      stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+	}
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var created client.CreateOnboardingKeyResponse
+	if err := r.client.Write(ctx, "CreateOnboardingKey", body, &created); err != nil {
+		res.Diagnostics.AddError("Failed to create onboarding key", err.Error())
+		return
+	}
+	plan.fromApi(ctx, &created.Created, &res.Diagnostics)
+	plan.PrivateKey = types.StringValue(created.PrivateKey)
+	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+func (r *onboardingKeyResource) Read(ctx context.Context, req resource.ReadRequest, res *resource.ReadResponse) {
+	var state onboardingKeyModel
+	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var key client.OnboardingKey
+	if err := r.client.Read(ctx, "GetOnboardingKey", map[string]any{"id": state.Id.ValueString()}, &key); err != nil {
+		if client.IsNotFound(err) {
+			res.State.RemoveResource(ctx)
+			return
+		}
+		res.Diagnostics.AddError("Failed to read onboarding key", err.Error())
+		return
+	}
+	state.fromApi(ctx, &key, &res.Diagnostics)
+	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
+}
+
+func (r *onboardingKeyResource) Update(ctx context.Context, req resource.UpdateRequest, res *resource.UpdateResponse) {
+	var plan, state onboardingKeyModel
+	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	body := map[string]any{
+		"id":      state.Id.ValueString(),
+		"name":    plan.Name.ValueString(),
+		"enabled": plan.Enabled.ValueBool(),
+		"groups":  stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+	}
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var key client.OnboardingKey
+	if err := r.client.Write(ctx, "UpdateOnboardingKey", body, &key); err != nil {
+		res.Diagnostics.AddError("Failed to update onboarding key", err.Error())
+		return
+	}
+	plan.fromApi(ctx, &key, &res.Diagnostics)
+	plan.PrivateKey = state.PrivateKey
+	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+func (r *onboardingKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
+	var state onboardingKeyModel
+	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	if err := r.client.Write(ctx, "DeleteOnboardingKey", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
+		if client.IsNotFound(err) {
+			return
+		}
+		res.Diagnostics.AddError("Failed to delete onboarding key", err.Error())
+	}
+}
+
+func (r *onboardingKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
+	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+}

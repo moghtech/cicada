@@ -1,0 +1,222 @@
+package provider
+
+import (
+	"context"
+
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/moghtech/terraform-provider-cicada/internal/client"
+)
+
+var (
+	_ resource.Resource                = &secretResource{}
+	_ resource.ResourceWithConfigure   = &secretResource{}
+	_ resource.ResourceWithImportState = &secretResource{}
+)
+
+func newSecretResource() resource.Resource { return &secretResource{} }
+
+type secretResource struct {
+	client *client.Client
+}
+
+type secretModel struct {
+	Id            types.String `tfsdk:"id"`
+	Name          types.String `tfsdk:"name"`
+	Environment   types.String `tfsdk:"environment"`
+	Description   types.String `tfsdk:"description"`
+	Data          types.String `tfsdk:"data"`
+	EncryptionKey types.String `tfsdk:"encryption_key"`
+	CreatedAt     types.String `tfsdk:"created_at"`
+	UpdatedAt     types.String `tfsdk:"updated_at"`
+}
+
+func (m *secretModel) fromApi(s *client.Secret) {
+	m.Id = types.StringValue(s.Id)
+	m.Name = types.StringValue(s.Name)
+	m.Environment = types.StringValue(s.Environment)
+	m.Description = types.StringValue(s.Description)
+	m.Data = stringPtrValue(s.Data)
+	m.EncryptionKey = stringPtrValue(s.EncryptionKey)
+	m.CreatedAt = types.StringValue(s.CreatedAt)
+	m.UpdatedAt = types.StringValue(s.UpdatedAt)
+}
+
+func (r *secretResource) Metadata(_ context.Context, req resource.MetadataRequest, res *resource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_secret"
+}
+
+func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "A Cicada secret. Secrets live in an environment and are interpolated into file " +
+			"contents by name, eg. `[[SECRET_NAME]]`. A secret name must be unique within its environment.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				MarkdownDescription: "The secret id (`secret_...`).",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"name": schema.StringAttribute{
+				MarkdownDescription: "The name of the secret, as used in interpolation placeholders.",
+				Required:            true,
+			},
+			"environment": schema.StringAttribute{
+				MarkdownDescription: "The environment the secret belongs to, eg. `base`, `prod`.",
+				Required:            true,
+			},
+			"description": schema.StringAttribute{
+				MarkdownDescription: "An optional description.",
+				Optional:            true,
+				Computed:            true,
+				Default:             stringdefault.StaticString(""),
+			},
+			"data": schema.StringAttribute{
+				MarkdownDescription: "The secret value.",
+				Optional:            true,
+				Sensitive:           true,
+			},
+			"encryption_key": schema.StringAttribute{
+				MarkdownDescription: "Encryption key id (`enckey_...`) used for the secret data. " +
+					"Defaults to the global default encryption key.",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"created_at": schema.StringAttribute{
+				MarkdownDescription: "Creation time (ISO 8601).",
+				Computed:            true,
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"updated_at": schema.StringAttribute{
+				MarkdownDescription: "Last update time (ISO 8601).",
+				Computed:            true,
+			},
+		},
+	}
+}
+
+func (r *secretResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
+	r.client = configureResource(req, &res.Diagnostics)
+}
+
+func (r *secretResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
+	var plan secretModel
+	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+
+	body := map[string]any{
+		"name":           plan.Name.ValueString(),
+		"environment":    plan.Environment.ValueString(),
+		"description":    plan.Description.ValueString(),
+		"data":           optString(plan.Data),
+		"encryption_key": optString(plan.EncryptionKey),
+	}
+	var secret client.Secret
+	if err := r.client.Write(ctx, "CreateSecret", body, &secret); err != nil {
+		res.Diagnostics.AddError("Failed to create secret", err.Error())
+		return
+	}
+	plan.fromApi(&secret)
+	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+func (r *secretResource) Read(ctx context.Context, req resource.ReadRequest, res *resource.ReadResponse) {
+	var state secretModel
+	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+
+	var secret client.Secret
+	if err := r.client.Read(ctx, "GetSecret", map[string]any{"id": state.Id.ValueString()}, &secret); err != nil {
+		if client.IsNotFound(err) {
+			res.State.RemoveResource(ctx)
+			return
+		}
+		res.Diagnostics.AddError("Failed to read secret", err.Error())
+		return
+	}
+	if secret.Data == nil && secret.EncryptionKey != nil && !state.Data.IsNull() {
+		res.Diagnostics.AddError("Secret data is unreadable",
+			"The encryption key "+*secret.EncryptionKey+" for secret "+secret.Id+
+				" is not initialized, so its value cannot be read. Initialize the key and try again.")
+		return
+	}
+	state.fromApi(&secret)
+	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
+}
+
+func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest, res *resource.UpdateResponse) {
+	var plan, state secretModel
+	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	id := state.Id.ValueString()
+
+	var secret client.Secret
+	body := map[string]any{
+		"id":          id,
+		"name":        plan.Name.ValueString(),
+		"environment": plan.Environment.ValueString(),
+		"description": plan.Description.ValueString(),
+	}
+	if err := r.client.Write(ctx, "UpdateSecret", body, &secret); err != nil {
+		res.Diagnostics.AddError("Failed to update secret", err.Error())
+		return
+	}
+
+	dataChanged := !plan.Data.IsNull() && !plan.Data.Equal(state.Data)
+	keyChanged := !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.IsNull() &&
+		!plan.EncryptionKey.Equal(state.EncryptionKey)
+	if dataChanged {
+		body := map[string]any{
+			"id":             id,
+			"data":           plan.Data.ValueString(),
+			"encryption_key": optString(plan.EncryptionKey),
+		}
+		if err := r.client.Write(ctx, "UpdateSecretData", body, &secret); err != nil {
+			res.Diagnostics.AddError("Failed to update secret data", err.Error())
+			return
+		}
+	} else if keyChanged {
+		body := map[string]any{
+			"id":             id,
+			"encryption_key": plan.EncryptionKey.ValueString(),
+		}
+		if err := r.client.Write(ctx, "UpdateSecretEncryptionKey", body, &secret); err != nil {
+			res.Diagnostics.AddError("Failed to update secret encryption key", err.Error())
+			return
+		}
+	}
+
+	plan.fromApi(&secret)
+	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+func (r *secretResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
+	var state secretModel
+	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	if err := r.client.Write(ctx, "DeleteSecret", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
+		if client.IsNotFound(err) {
+			return
+		}
+		res.Diagnostics.AddError("Failed to delete secret", err.Error())
+	}
+}
+
+func (r *secretResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
+	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+}

@@ -191,8 +191,20 @@ pub async fn create_node(
     .bind(&body.name)
     .bind(body.perm.map(|p| p as i32))
     .bind(body.kind.as_ref())
-    .bind(body.checkpointing.unwrap_or_default().as_ref())
-    .bind(body.interpolation.unwrap_or_default().as_ref())
+    // Nodes inherit from the filesystem unless told otherwise
+    // (the enum defaults are the filesystem level defaults).
+    .bind(
+      body
+        .checkpointing
+        .unwrap_or(CheckpointingMode::Inherit)
+        .as_ref(),
+    )
+    .bind(
+      body
+        .interpolation
+        .unwrap_or(InterpolationMode::Inherit)
+        .as_ref(),
+    )
     .bind(now)
     .fetch_one(pool())
     .await;

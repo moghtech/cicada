@@ -1,0 +1,159 @@
+# Cicada Terraform / OpenTofu provider
+
+A [Terraform](https://www.terraform.io) / [OpenTofu](https://opentofu.org) provider for
+[Cicada](https://mogh.tech/cicada), built on the Cicada Core
+[read](https://docs.rs/cicada_client/latest/cicada_client/api/read/index.html) /
+[write](https://docs.rs/cicada_client/latest/cicada_client/api/write/index.html) API.
+
+It lets you declare your filesystems, files, secrets, policies, devices, keys and users
+alongside the rest of your infrastructure, eg. create a filesystem plus the onboarding key
+a Periphery container uses to mount it, in the same apply as the container itself.
+
+```hcl
+terraform {
+  required_providers {
+    cicada = { source = "moghtech/cicada" }
+  }
+}
+
+provider "cicada" {
+  address    = "https://cicada.example.com"
+  api_key    = var.cicada_api_key    # or CICADA_API_KEY
+  api_secret = var.cicada_api_secret # or CICADA_API_SECRET
+}
+
+resource "cicada_filesystem" "app" {
+  name          = "app"
+  interpolation = "CurlyBrackets"
+}
+
+resource "cicada_secret" "db_password" {
+  name        = "DB_PASSWORD"
+  environment = "prod"
+  data        = var.db_password
+}
+
+resource "cicada_node" "env" {
+  filesystem = cicada_filesystem.app.id
+  name       = "app.env"
+  kind       = "File"
+  perm       = 0600
+  data       = "DB_PASSWORD={{DB_PASSWORD}}\n"
+}
+
+resource "cicada_policy" "app_servers" {
+  name         = "app-servers"
+  groups       = ["app-servers"]
+  filesystems  = [cicada_filesystem.app.id]
+  environments = ["prod"]
+}
+
+resource "cicada_onboarding_key" "app_servers" {
+  name   = "app-servers"
+  groups = ["app-servers"]
+}
+
+# Pass to Periphery as CICADA_ONBOARDING_KEY
+output "onboarding_key" {
+  value     = cicada_onboarding_key.app_servers.private_key
+  sensitive = true
+}
+```
+
+See [examples/](examples/) for a complete configuration exercising every resource and data source.
+
+## Authentication
+
+The provider authenticates with an API key pair (create one on your user profile page)
+or a JWT. Every provider attribute falls back to an environment variable:
+
+| Attribute    | Environment variable | Notes                                  |
+| ------------ | -------------------- | -------------------------------------- |
+| `address`    | `CICADA_ADDRESS`     | eg. `https://cicada.example.com`       |
+| `api_key`    | `CICADA_API_KEY`     | `X-Api-Key`, used with `api_secret`    |
+| `api_secret` | `CICADA_API_SECRET`  | `X-Api-Secret`                         |
+| `jwt`        | `CICADA_JWT`         | `Authorization`, alternative to a key  |
+
+Most resources require an **admin** user. The credentials are verified at plan time.
+
+## Resources
+
+| Resource                 | Notes                                                                                                                   |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `cicada_filesystem`      | Destroying deletes every node on it.                                                                                    |
+| `cicada_node`            | A file or folder. `parent` is an inode number (`1` = root, or `cicada_node.dir.inode`). Destroying a folder is recursive. Changing `filesystem` or `kind` replaces the node. |
+| `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment`.                                                      |
+| `cicada_policy`          | `groups` / `filesystems` / `environments` are sets.                                                                     |
+| `cicada_device`          | Register a device with a known public key. Devices are normally onboarded via an onboarding key instead.                |
+| `cicada_encryption_key`  | `Memory` or `Disk`. Only `name` updates in place. `Memory` keys must be initialized after each Core restart.             |
+| `cicada_onboarding_key`  | `private_key` is returned once at creation and kept in state (sensitive). `expires` cannot be changed.                  |
+| `cicada_user`            | Local user. `password` is only set at creation; changing it replaces the user.                                          |
+
+All resources support `import` by id, eg. `tofu import cicada_filesystem.app fs_01m0...`.
+
+## Data sources
+
+`cicada_filesystem` (id / name), `cicada_node` (id, or filesystem + path, optionally `interpolated`
+with `environments`), `cicada_secret` (id, or name + environment), `cicada_policy` (id / name),
+`cicada_device` (id), `cicada_encryption_key` (id / name), `cicada_onboarding_key` (id),
+`cicada_user` (id / username) and `cicada_environments`.
+
+`cicada_node` with `interpolated = true` is a handy way to render a file with secrets filled in
+and hand the result to another provider:
+
+```hcl
+data "cicada_node" "env" {
+  filesystem   = cicada_filesystem.app.id
+  path         = "/app.env"
+  interpolated = true
+  environments = ["prod"]
+}
+```
+
+## Notes
+
+- Fresh Cicada instances have no encryption key. Create a `cicada_encryption_key` first and reference it
+  from filesystems / secrets (or let Cicada pick the first key once one exists).
+- File `data` is stored un-interpolated and is **not** marked sensitive, so diffs are readable. Wrap the
+  value in `sensitive()` if a template itself is secret.
+- Folders and files default `checkpointing` / `interpolation` to `Inherit` (from the filesystem).
+- Since `${...}` is HCL interpolation, write `EnvVar` style placeholders as `$${SECRET}`.
+
+## Development
+
+Requires Go 1.22+ and Terraform or OpenTofu.
+
+```sh
+cd terraform
+go build -o ~/go/bin/terraform-provider-cicada .
+```
+
+Point the CLI at the local build with a `dev_overrides` block (no `init` needed):
+
+```hcl
+# ~/.terraformrc or ~/.tofurc
+provider_installation {
+  dev_overrides {
+    "moghtech/cicada" = "/home/you/go/bin"
+  }
+  direct {}
+}
+```
+
+Then run against a Cicada instance:
+
+```sh
+export CICADA_ADDRESS=http://localhost:9220
+export CICADA_API_KEY=... CICADA_API_SECRET=...
+cd examples && tofu apply
+```
+
+Unit tests: `go test ./...`.
+
+### Publishing
+
+The Terraform / OpenTofu registries require the provider in its own repository named
+`terraform-provider-cicada` with signed release binaries (the
+[terraform-provider-scaffolding](https://github.com/hashicorp/terraform-provider-scaffolding-framework)
+GoReleaser + GitHub Actions setup works as-is). This directory is that module
+(`github.com/moghtech/terraform-provider-cicada`); until it is published, use `dev_overrides` as above.

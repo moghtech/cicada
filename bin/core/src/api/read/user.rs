@@ -1,7 +1,10 @@
-use cicada_client::api::read::ListUsers;
+use cicada_client::api::read::{GetUser, ListUsers};
 use mogh_resolver::Resolve;
 
-use crate::{api::read::ReadArgs, db::query::user::list_all_users};
+use crate::{
+  api::read::ReadArgs,
+  db::query::user::{find_user_entity, list_all_users},
+};
 
 impl Resolve<ReadArgs> for ListUsers {
   async fn resolve(
@@ -10,5 +13,15 @@ impl Resolve<ReadArgs> for ListUsers {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     list_all_users().await
+  }
+}
+
+impl Resolve<ReadArgs> for GetUser {
+  async fn resolve(
+    self,
+    ReadArgs { client }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    find_user_entity(self.id).await
   }
 }

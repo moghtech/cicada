@@ -52,6 +52,7 @@ enum ReadRequest {
 
   // ==== USER ====
   ListUsers(ListUsers),
+  GetUser(GetUser),
 
   // ==== DEVICE ====
   ListDevices(ListDevices),

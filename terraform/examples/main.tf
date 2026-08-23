@@ -1,0 +1,116 @@
+terraform {
+  required_providers {
+    cicada = { source = "moghtech/cicada" }
+  }
+}
+
+# Configured through CICADA_ADDRESS / CICADA_API_KEY / CICADA_API_SECRET
+provider "cicada" {}
+
+# A fresh Cicada has no encryption key. Disk keys are for development only;
+# use a Memory key (initialized after each Core start) in production.
+resource "cicada_encryption_key" "dev" {
+  name = "tf-dev-key"
+  kind = "Disk"
+}
+
+resource "cicada_filesystem" "app" {
+  name           = "tf-app"
+  interpolation  = "CurlyBrackets"
+  encryption_key = cicada_encryption_key.dev.id
+}
+
+resource "cicada_node" "config" {
+  filesystem = cicada_filesystem.app.id
+  name       = "config"
+}
+
+resource "cicada_node" "env" {
+  filesystem = cicada_filesystem.app.id
+  parent     = cicada_node.config.inode
+  name       = "app.env"
+  kind       = "File"
+  perm       = 0600
+  data       = "DB_PASSWORD={{DB_PASSWORD}}\n"
+}
+
+resource "cicada_secret" "db_password" {
+  name        = "DB_PASSWORD"
+  environment = "prod"
+  description    = "managed by tofu"
+  encryption_key = cicada_encryption_key.dev.id
+  data        = "hunter2"
+}
+
+resource "cicada_policy" "app_readers" {
+  name         = "tf-app-readers"
+  groups       = ["app-servers"]
+  filesystems  = [cicada_filesystem.app.id]
+  environments = [cicada_secret.db_password.environment]
+}
+
+resource "cicada_onboarding_key" "app" {
+  name   = "tf-app-onboarding"
+  groups = ["app-servers"]
+}
+
+resource "cicada_device" "manual" {
+  name       = "tf-manual-device"
+  public_key = cicada_onboarding_key.app.public_key
+  groups     = ["app-servers"]
+}
+
+resource "cicada_user" "deployer" {
+  username = "tf-deployer"
+  password = "deployerpass123"
+  groups   = ["deployers"]
+}
+
+data "cicada_filesystem" "by_name" {
+  name       = cicada_filesystem.app.name
+  depends_on = [cicada_filesystem.app]
+}
+
+data "cicada_node" "env_interpolated" {
+  filesystem   = cicada_filesystem.app.id
+  path         = "/config/app.env"
+  interpolated = true
+  environments = ["prod"]
+  depends_on   = [cicada_node.env, cicada_secret.db_password]
+}
+
+data "cicada_secret" "by_name" {
+  name        = "DB_PASSWORD"
+  environment = "prod"
+  depends_on  = [cicada_secret.db_password]
+}
+
+data "cicada_policy" "by_name" {
+  name       = cicada_policy.app_readers.name
+  depends_on = [cicada_policy.app_readers]
+}
+
+data "cicada_user" "by_name" {
+  username   = cicada_user.deployer.username
+  depends_on = [cicada_user.deployer]
+}
+
+data "cicada_encryption_key" "by_name" {
+  name       = cicada_encryption_key.dev.name
+  depends_on = [cicada_encryption_key.dev]
+}
+
+data "cicada_device" "manual" { id = cicada_device.manual.id }
+data "cicada_onboarding_key" "app" { id = cicada_onboarding_key.app.id }
+data "cicada_environments" "all" { depends_on = [cicada_secret.db_password, cicada_policy.app_readers] }
+
+output "interpolated_env" {
+  value     = data.cicada_node.env_interpolated.data
+  sensitive = true
+}
+output "fs_lookup" { value = data.cicada_filesystem.by_name.id }
+output "env_inode" { value = cicada_node.env.inode }
+output "environments" { value = data.cicada_environments.all.environments[*].name }
+output "policy_groups" { value = data.cicada_policy.by_name.groups }
+output "user_admin" { value = data.cicada_user.by_name.admin }
+output "enckey_init" { value = data.cicada_encryption_key.by_name.initialized }

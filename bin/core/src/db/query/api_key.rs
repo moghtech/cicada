@@ -59,7 +59,7 @@ pub async fn create_api_key(
 ) -> mogh_error::Result<ApiKeyRecord> {
   let mut insert = InsertBuilder::new("api_keys");
   set_fields!(insert, query: {
-    user_id => query.user.0,
+    user_id => id_uuid(&query.user)?,
     name,
     key,
     secret,

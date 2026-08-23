@@ -14,6 +14,7 @@ import EncryptionKeySelector from "@/components/encryption-key-selector";
 import ResourceLink from "@/components/resource-link";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import NodeLink from "@/components/node-link";
+import NodePath from "@/components/node-path";
 
 const FolderPage = ({
   filesystem,
@@ -87,6 +88,7 @@ const FolderPage = ({
           ? `/filesystems/${node.filesystem}${node.parent === 1 ? "" : "/" + node.parent}`
           : "/filesystems"
       }
+      breadcrumbs={<NodePath filesystem={filesystem} node={node} />}
     >
       <EntityHeader
         name={node?.name ?? filesystem?.name}
