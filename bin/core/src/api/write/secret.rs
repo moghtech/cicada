@@ -1,6 +1,6 @@
 use cicada_client::{
   api::write::{
-    BatchDeleteSecrets, CreateSecret, DeleteSecret,
+    BatchDeleteSecrets, CreateSecret, DeleteSecret, RestoreSecret,
     RotateSecretEnvelopeKey, UpdateSecret, UpdateSecretData,
     UpdateSecretEncryptionKey,
   },
@@ -217,6 +217,7 @@ impl Resolve<WriteArgs> for UpdateSecretEncryptionKey {
         description: secret.description,
         encryption_key: secret.encryption_key,
         data: None,
+        archived: secret.archived,
         created_at: secret.created_at,
         updated_at: secret.updated_at,
       });
@@ -278,6 +279,7 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
         description: secret.description,
         encryption_key: secret.encryption_key,
         data: None,
+        archived: secret.archived,
         created_at: secret.created_at,
         updated_at: secret.updated_at,
       });
@@ -342,5 +344,24 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
     let deleted =
       query::secret::batch_delete_secrets(self.ids).await?;
     Ok(decrypt_secrets(deleted).await)
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for RestoreSecret {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let secret = query::secret::get_secret(&self.id.0).await?;
+    ensure_client_secret_permission(
+      client,
+      &secret.environment,
+      true,
+    )
+    .await?;
+    let restored = query::secret::restore_secret(self.id).await?;
+    decrypt_secret(restored).await
   }
 }

@@ -9,7 +9,7 @@ use crate::{
   entities::{
     U64,
     filesystem::FilesystemId,
-    node::{NodeEntity, NodeId, NodeListItem},
+    node::{ArchivedNodeListItem, NodeEntity, NodeId, NodeListItem},
   },
 };
 
@@ -222,3 +222,39 @@ pub struct FindNodeWithPath {
 /// Response for [FindNodeWithPath].
 #[typeshare]
 pub type FindNodeWithPathResponse = NodeEntity;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/ListArchivedNodes",
+  description = "List archived folders and files.",
+  request_body(content = ListArchivedNodes),
+  responses(
+    (status = 200, description = "List of archived filesystem nodes", body = ListArchivedNodesResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_archived_nodes() {}
+
+/// List nodes in the archive (deleted once, not yet restored or
+/// fully deleted). Only the roots of archived subtrees are listed:
+/// restoring / deleting a root applies to all its descendants.
+/// Nodes on archived filesystems are not listed (the filesystem
+/// itself appears in the filesystem archive).
+/// Response: [ListArchivedNodesResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListArchivedNodesResponse)]
+#[error(mogh_error::Error)]
+pub struct ListArchivedNodes {
+  /// Only list archived nodes on this filesystem.
+  pub filesystem: Option<FilesystemId>,
+}
+
+/// Response for [ListArchivedNodes].
+#[typeshare]
+pub type ListArchivedNodesResponse = Vec<ArchivedNodeListItem>;

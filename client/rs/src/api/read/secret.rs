@@ -148,3 +148,32 @@ pub struct ListEnvironments {}
 /// Response for [ListEnvironments].
 #[typeshare]
 pub type ListEnvironmentsResponse = Vec<EnvironmentEntity>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/ListArchivedSecrets",
+  description = "List archived secrets",
+  request_body(content = ListArchivedSecrets),
+  responses(
+    (status = 200, description = "List of archived secrets", body = ListArchivedSecretsResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_archived_secrets() {}
+
+/// List secrets in the archive (deleted once, not yet restored or
+/// fully deleted). Response: [ListArchivedSecretsResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListArchivedSecretsResponse)]
+#[error(mogh_error::Error)]
+pub struct ListArchivedSecrets {}
+
+/// Response for [ListArchivedSecrets].
+#[typeshare]
+pub type ListArchivedSecretsResponse = Vec<SecretListItem>;

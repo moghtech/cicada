@@ -21,6 +21,10 @@ pub struct SecretListItem {
   pub description: String,
   /// The master encryption key for this secret.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// When the secret was archived (moved to the archive by a
+  /// delete), as ISO8601 timestamp. Null for active secrets.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
@@ -49,6 +53,10 @@ pub struct SecretEntity {
   pub encryption_key: Option<EncryptionKeyId>,
   /// Data associated with the secret.
   pub data: Option<String>,
+  /// When the secret was archived (moved to the archive by a
+  /// delete), as ISO8601 timestamp. Null for active secrets.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
@@ -75,6 +83,10 @@ pub struct SecretRecord {
   pub encryption_key: Option<EncryptionKeyId>,
   /// Data associated with the secret.
   pub data: Option<EncryptedData>,
+  /// When the secret was archived (moved to the archive by a
+  /// delete), as ISO8601 timestamp. Null for active secrets.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

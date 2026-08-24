@@ -69,12 +69,14 @@ enum ReadRequest {
   // ==== FILESYSTEM ====
   ListFilesystems(ListFilesystems),
   GetFilesystem(GetFilesystem),
+  ListArchivedFilesystems(ListArchivedFilesystems),
 
   // ==== NODE ====
   ListNodes(ListNodes),
   GetNode(GetNode),
   FindNode(FindNode),
   FindNodeWithPath(FindNodeWithPath),
+  ListArchivedNodes(ListArchivedNodes),
 
   // ==== CHECKPOINT ====
   ListCheckpoints(ListCheckpoints),
@@ -85,6 +87,7 @@ enum ReadRequest {
   GetSecret(GetSecret),
   FindSecret(FindSecret),
   ListEnvironments(ListEnvironments),
+  ListArchivedSecrets(ListArchivedSecrets),
 
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys(ListEncryptionKeys),

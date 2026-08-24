@@ -1,5 +1,5 @@
 use cicada_client::api::read::{
-  FindNode, FindNodeWithPath, GetNode, ListNodes,
+  FindNode, FindNodeWithPath, GetNode, ListArchivedNodes, ListNodes,
 };
 use mogh_resolver::Resolve;
 
@@ -91,5 +91,35 @@ impl Resolve<ReadArgs> for FindNodeWithPath {
     .await?;
     let node = query::node::find_node_with_path(self).await?;
     decrypt_node(node, &interpolation).await
+  }
+}
+
+impl Resolve<ReadArgs> for ListArchivedNodes {
+  async fn resolve(
+    self,
+    ReadArgs { client }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    // Non admin clients only see archived nodes on filesystems
+    // their policies grant them.
+    let filesystems = if let Some(filesystem) = self.filesystem {
+      ensure_client_filesystem_permission(
+        client,
+        filesystem.clone(),
+        false,
+      )
+      .await?;
+      Some(vec![filesystem])
+    } else if client.is_admin_user() {
+      None
+    } else {
+      Some(
+        query::policy::list_policies_for_client(client)
+          .await?
+          .into_iter()
+          .flat_map(|p| p.filesystems)
+          .collect(),
+      )
+    };
+    query::node::list_archived_nodes(filesystems).await
   }
 }

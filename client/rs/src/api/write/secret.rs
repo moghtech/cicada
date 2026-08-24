@@ -213,6 +213,10 @@ pub type RotateSecretEnvelopeKeyResponse = SecretEntity;
 pub fn delete_secret() {}
 
 /// Delete a secret. Response: [DeleteSecretResponse].
+///
+/// An active secret is moved to the archive, from which it can be
+/// restored ([RestoreSecret]) or deleted again. Deleting an already
+/// archived secret removes it permanently.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -258,3 +262,39 @@ pub struct BatchDeleteSecrets {
 /// Response for [BatchDeleteSecrets].
 #[typeshare]
 pub type BatchDeleteSecretsResponse = Vec<SecretEntity>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RestoreSecret",
+  description = "Restore an archived secret",
+  request_body(content = RestoreSecret),
+  responses(
+    (status = 200, description = "The restored secret", body = RestoreSecretResponse),
+    (status = 404, description = "Secret not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn restore_secret() {}
+
+/// Restore an archived secret. Response: [RestoreSecretResponse].
+///
+/// If an active secret took the name in the environment in the
+/// meantime, the restored secret is renamed with a ` (restored)`
+/// suffix.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RestoreSecretResponse)]
+#[error(mogh_error::Error)]
+pub struct RestoreSecret {
+  /// The secret id
+  pub id: SecretId,
+}
+
+/// Response for [RestoreSecret].
+#[typeshare]
+pub type RestoreSecretResponse = SecretEntity;

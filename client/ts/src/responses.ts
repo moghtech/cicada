@@ -11,6 +11,7 @@ export type ReadResponses = {
 
   // ==== USER ====
   ListUsers: Types.ListUsersResponse;
+  GetUser: Types.GetUserResponse;
 
   // ==== DEVICE ====
   ListDevices: Types.ListDevicesResponse;
@@ -27,12 +28,14 @@ export type ReadResponses = {
   // ==== FILESYSTEM ====
   ListFilesystems: Types.ListFilesystemsResponse;
   GetFilesystem: Types.GetFilesystemResponse;
+  ListArchivedFilesystems: Types.ListArchivedFilesystemsResponse;
 
   // ==== NODE ====
   ListNodes: Types.ListNodesResponse;
   GetNode: Types.GetNodeResponse;
   FindNode: Types.FindNodeResponse;
   FindNodeWithPath: Types.FindNodeWithPathResponse;
+  ListArchivedNodes: Types.ListArchivedNodesResponse;
 
   // ==== CHECKPOINT ====
   ListCheckpoints: Types.ListCheckpointsResponse;
@@ -43,6 +46,7 @@ export type ReadResponses = {
   GetSecret: Types.GetSecretResponse;
   FindSecret: Types.FindSecretResponse;
   ListEnvironments: Types.ListEnvironmentsResponse;
+  ListArchivedSecrets: Types.ListArchivedSecretsResponse;
 
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys: Types.ListEncryptionKeysResponse;
@@ -76,6 +80,7 @@ export type WriteResponses = {
   UpdateFilesystem: Types.UpdateFilesystemResponse;
   DeleteFilesystem: Types.DeleteFilesystemResponse;
   BatchDeleteFilesystems: Types.BatchDeleteFilesystemsResponse;
+  RestoreFilesystem: Types.RestoreFilesystemResponse;
 
   // ==== NODE ====
   CreateNode: Types.CreateNodeResponse;
@@ -87,6 +92,7 @@ export type WriteResponses = {
   MoveNode: Types.MoveNodeResponse;
   DeleteNode: Types.DeleteNodeResponse;
   BatchDeleteNodes: Types.BatchDeleteNodesResponse;
+  RestoreNode: Types.RestoreNodeResponse;
 
   // ==== CHECKPOINT ====
   UpdateCheckpoint: Types.UpdateCheckpointResponse;
@@ -103,6 +109,7 @@ export type WriteResponses = {
   RotateSecretEnvelopeKey: Types.RotateSecretEnvelopeKeyResponse;
   DeleteSecret: Types.DeleteSecretResponse;
   BatchDeleteSecrets: Types.BatchDeleteSecretsResponse;
+  RestoreSecret: Types.RestoreSecretResponse;
 
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey: Types.CreateEncryptionKeyResponse;

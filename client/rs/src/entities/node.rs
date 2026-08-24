@@ -41,6 +41,10 @@ pub struct NodeListItem {
   pub interpolation: InterpolationMode,
   /// The encryption key used with data
   pub encryption_key: Option<EncryptionKeyId>,
+  /// When the node was archived (moved to the archive by a delete),
+  /// as ISO8601 timestamp. Null for active nodes.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
@@ -88,6 +92,10 @@ pub struct NodeEntity {
   /// Data associated with the node.
   /// For files, this contains the file contents.
   pub data: Option<String>,
+  /// When the node was archived (moved to the archive by a delete),
+  /// as ISO8601 timestamp. Null for active nodes.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
@@ -133,6 +141,10 @@ pub struct NodeRecord {
   /// Data associated with the node.
   /// For files, this contains the file contents.
   pub data: Option<EncryptedData>,
+  /// When the node was archived (moved to the archive by a delete),
+  /// as ISO8601 timestamp. Null for active nodes.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
@@ -153,12 +165,27 @@ impl NodeRecord {
       kind: self.kind,
       checkpointing: self.checkpointing,
       interpolation: self.interpolation,
+      archived: self.archived,
       created_at: self.created_at,
       updated_at: self.updated_at,
       encryption_key: self.encryption_key,
       data,
     }
   }
+}
+
+/// An archived subtree root in the archive listing, with counts of
+/// the archived descendants that restore / delete along with it.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ArchivedNodeListItem {
+  /// The root node of the archived subtree.
+  pub node: NodeListItem,
+  /// Archived folders underneath the root.
+  pub folders: U64,
+  /// Archived files underneath the root.
+  pub files: U64,
 }
 
 /// Nodes can be either folders or files.

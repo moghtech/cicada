@@ -3,7 +3,7 @@ use cicada_client::{
     read::FindNode,
     write::{
       BatchDeleteNodes, CreateNode, DeleteNode, MoveNode,
-      RotateNodeEnvelopeKey, UpdateNode, UpdateNodeData,
+      RestoreNode, RotateNodeEnvelopeKey, UpdateNode, UpdateNodeData,
       UpdateNodeDataBytes, UpdateNodeEncryptionKey,
     },
   },
@@ -545,5 +545,31 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
     )
     .await?;
     Ok(decrypt_nodes(deleted, &interpolation).await)
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for RestoreNode {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let node =
+      query::node::get_node_list_item(self.id.clone()).await?;
+    ensure_client_filesystem_permission(
+      client,
+      node.filesystem,
+      true,
+    )
+    .await?;
+    let restored = query::node::restore_node(self.id).await?;
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    Ok(decrypt_nodes(restored, &interpolation).await)
   }
 }

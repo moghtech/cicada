@@ -4,7 +4,9 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::filesystem::FilesystemRecord,
+  entities::filesystem::{
+    ArchivedFilesystemListItem, FilesystemRecord,
+  },
 };
 
 //
@@ -65,3 +67,33 @@ pub struct GetFilesystem {
 /// Response for [GetFilesystem].
 #[typeshare]
 pub type GetFilesystemResponse = FilesystemRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/ListArchivedFilesystems",
+  description = "List archived filesystems",
+  request_body(content = ListArchivedFilesystems),
+  responses(
+    (status = 200, description = "List of archived filesystems", body = ListArchivedFilesystemsResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_archived_filesystems() {}
+
+/// List filesystems in the archive (deleted once, not yet restored
+/// or fully deleted). Response: [ListArchivedFilesystemsResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListArchivedFilesystemsResponse)]
+#[error(mogh_error::Error)]
+pub struct ListArchivedFilesystems {}
+
+/// Response for [ListArchivedFilesystems].
+#[typeshare]
+pub type ListArchivedFilesystemsResponse =
+  Vec<ArchivedFilesystemListItem>;

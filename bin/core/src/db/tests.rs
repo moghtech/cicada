@@ -38,6 +38,7 @@ async fn full_db_suite(pool: PgPool) {
   let encryption_key = encryption_keys_suite().await;
   let filesystem = nodes_suite().await;
   checkpoints_suite(&encryption_key).await;
+  archive_suite().await;
   policies_suite(&filesystem).await;
   groups_suite().await;
 }
@@ -311,7 +312,29 @@ async fn nodes_suite()
     moved_children.iter().find(|c| c.name == "a-sub").unwrap();
   assert!(matches!(moved_sub.kind, NodeKind::Folder));
 
-  // Recursive delete removes the subtree with no orphans
+  // A first recursive delete archives the subtree (rows stay,
+  // hidden from listings)
+  let archived =
+    query::node::delete_node(NodeId(moved.id.0.clone()), None)
+      .await
+      .unwrap();
+  assert_eq!(archived.len(), 3);
+  assert!(archived.iter().all(|n| n.archived.is_some()));
+  assert_eq!(
+    query::node::list_child_nodes(fs2.id.clone(), 1)
+      .await
+      .unwrap()
+      .len(),
+    0,
+  );
+  // Only the root of the archived subtree shows in the archive
+  let roots = query::node::list_archived_nodes(None).await.unwrap();
+  assert_eq!(roots.len(), 1);
+  assert_eq!(roots[0].node.id.0, moved.id.0);
+  // The root reports what restores / deletes along with it
+  assert_eq!(roots[0].folders, 1);
+  assert_eq!(roots[0].files, 1);
+  // A second delete removes the subtree for real, with no orphans
   let deleted =
     query::node::delete_node(NodeId(moved.id.0.clone()), None)
       .await
@@ -322,6 +345,12 @@ async fn nodes_suite()
     .await
     .unwrap();
   assert_eq!(left, 0, "no orphan nodes left");
+  assert!(
+    query::node::list_archived_nodes(None)
+      .await
+      .unwrap()
+      .is_empty()
+  );
   let _ = sub;
 
   fs
@@ -438,7 +467,20 @@ async fn checkpoints_suite(
   .unwrap();
   assert_eq!(listed.len(), 1);
 
-  // Deleting the secret cascades its checkpoints
+  // Archiving the secret (first delete) keeps its checkpoints
+  let archived_secret =
+    query::secret::delete_secret(secret.id.0.clone())
+      .await
+      .unwrap();
+  assert!(archived_secret.archived.is_some());
+  let count: i64 =
+    sqlx::query_scalar("SELECT COUNT(*) FROM checkpoints")
+      .fetch_one(crate::db::pool())
+      .await
+      .unwrap();
+  assert_eq!(count, 1);
+
+  // Purging the secret (second delete) cascades its checkpoints
   query::secret::delete_secret(secret.id.0.clone())
     .await
     .unwrap();
@@ -448,6 +490,353 @@ async fn checkpoints_suite(
       .await
       .unwrap();
   assert_eq!(count, 0);
+
+  // Purge the prod secret archived above, so later suites see a
+  // clean archive.
+  query::secret::delete_secret(prod.id.0.clone())
+    .await
+    .unwrap();
+}
+
+async fn archive_suite() {
+  use cicada_client::api::write::CreateFilesystem;
+
+  let create_node = |filesystem, parent, name: &str, kind| {
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem,
+      parent,
+      name: name.to_string(),
+      kind,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+  };
+
+  let fs = query::filesystem::create_filesystem(CreateFilesystem {
+    name: String::from("archival"),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+  })
+  .await
+  .unwrap();
+
+  let docs = create_node(fs.id.clone(), 1, "docs", NodeKind::Folder)
+    .await
+    .unwrap();
+  let notes = create_node(
+    fs.id.clone(),
+    docs.inode,
+    "notes.txt",
+    NodeKind::File,
+  )
+  .await
+  .unwrap();
+  let root_file =
+    create_node(fs.id.clone(), 1, "root.txt", NodeKind::File)
+      .await
+      .unwrap();
+
+  // Archiving a folder takes its subtree along, hiding it from
+  // listings and path walks
+  let archived =
+    query::node::delete_node(NodeId(docs.id.0.clone()), None)
+      .await
+      .unwrap();
+  assert_eq!(archived.len(), 2);
+  let children = query::node::list_child_nodes(fs.id.clone(), 1)
+    .await
+    .unwrap();
+  assert_eq!(
+    children.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+    vec!["root.txt"],
+  );
+  query::node::find_node_with_path(
+    cicada_client::api::read::FindNodeWithPath {
+      filesystem: fs.id.clone(),
+      path: std::path::PathBuf::from("/docs/notes.txt"),
+      interpolated: false,
+      environments: Vec::new(),
+    },
+  )
+  .await
+  .expect_err("archived nodes should not resolve by path");
+  let roots =
+    query::node::list_archived_nodes(Some(vec![fs.id.clone()]))
+      .await
+      .unwrap();
+  assert_eq!(roots.len(), 1);
+  assert_eq!(roots[0].node.id.0, docs.id.0);
+  assert_eq!(roots[0].folders, 0);
+  assert_eq!(roots[0].files, 1);
+
+  // The name is free again for a new active folder...
+  create_node(fs.id.clone(), 1, "docs", NodeKind::Folder)
+    .await
+    .unwrap();
+  // ...so the restored folder gets the ` (restored)` suffix, with
+  // its subtree intact under the new name
+  let restored = query::node::restore_node(NodeId(docs.id.0.clone()))
+    .await
+    .unwrap();
+  assert_eq!(restored.len(), 2);
+  assert!(restored.iter().all(|n| n.archived.is_none()));
+  let restored_root =
+    restored.iter().find(|n| n.id.0 == docs.id.0).unwrap();
+  assert_eq!(restored_root.name, "docs (restored)");
+  let by_path = query::node::find_node_with_path(
+    cicada_client::api::read::FindNodeWithPath {
+      filesystem: fs.id.clone(),
+      path: std::path::PathBuf::from("/docs (restored)/notes.txt"),
+      interpolated: false,
+      environments: Vec::new(),
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(by_path.id.0, notes.id.0);
+
+  // For files the ` (restored)` marker goes before the extension
+  query::node::delete_node(NodeId(root_file.id.0.clone()), None)
+    .await
+    .unwrap();
+  create_node(fs.id.clone(), 1, "root.txt", NodeKind::File)
+    .await
+    .unwrap();
+  let restored =
+    query::node::restore_node(NodeId(root_file.id.0.clone()))
+      .await
+      .unwrap();
+  assert_eq!(restored.len(), 1);
+  assert_eq!(restored[0].name, "root (restored).txt");
+  assert_eq!(restored[0].parent, 1);
+
+  // A node archived on its own merges into the archive entry of a
+  // folder archived later; restoring just the node reparents it to
+  // the filesystem root (its parent is not active)
+  let sub = create_node(fs.id.clone(), 1, "sub", NodeKind::Folder)
+    .await
+    .unwrap();
+  let inner = create_node(
+    fs.id.clone(),
+    sub.inode,
+    "inner.txt",
+    NodeKind::File,
+  )
+  .await
+  .unwrap();
+  query::node::delete_node(NodeId(inner.id.0.clone()), None)
+    .await
+    .unwrap();
+  let archived =
+    query::node::delete_node(NodeId(sub.id.0.clone()), None)
+      .await
+      .unwrap();
+  assert_eq!(archived.len(), 2, "re-stamps the archived file");
+  let roots =
+    query::node::list_archived_nodes(Some(vec![fs.id.clone()]))
+      .await
+      .unwrap();
+  assert_eq!(roots.len(), 1);
+  assert_eq!(roots[0].node.id.0, sub.id.0);
+  assert_eq!(roots[0].folders, 0);
+  assert_eq!(roots[0].files, 1);
+  let restored =
+    query::node::restore_node(NodeId(inner.id.0.clone()))
+      .await
+      .unwrap();
+  assert_eq!(restored.len(), 1);
+  assert_eq!(restored[0].parent, 1, "restored to filesystem root");
+  // Restoring the folder does not touch the already restored file
+  let restored = query::node::restore_node(NodeId(sub.id.0.clone()))
+    .await
+    .unwrap();
+  assert_eq!(restored.len(), 1);
+
+  // Batch delete: first call archives, second call purges
+  let ids =
+    vec![NodeId(sub.id.0.clone()), NodeId(inner.id.0.clone())];
+  let affected =
+    query::node::batch_delete_nodes(ids.clone()).await.unwrap();
+  assert_eq!(affected.len(), 2);
+  assert!(affected.iter().all(|n| n.archived.is_some()));
+  let affected = query::node::batch_delete_nodes(ids).await.unwrap();
+  assert_eq!(affected.len(), 2);
+  query::node::get_node(&sub.id.0)
+    .await
+    .expect_err("purged node should be gone");
+
+  // ==== SECRETS ====
+
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("api-key"),
+      environment: String::from("archive-env"),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  let archived_secret =
+    query::secret::delete_secret(secret.id.0.clone())
+      .await
+      .unwrap();
+  assert!(archived_secret.archived.is_some());
+  assert!(
+    query::secret::list_secrets(&[String::from("archive-env")])
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  query::secret::find_secret(cicada_client::api::read::FindSecret {
+    name: String::from("api-key"),
+    environment: String::from("archive-env"),
+  })
+  .await
+  .expect_err("archived secrets should not be findable");
+  assert_eq!(
+    query::secret::list_archived_secrets(None)
+      .await
+      .unwrap()
+      .len(),
+    1,
+  );
+  assert!(
+    query::secret::list_archived_secrets(Some(vec![String::from(
+      "unrelated-env"
+    )]))
+    .await
+    .unwrap()
+    .is_empty()
+  );
+
+  // The (name, environment) is free again, so restore renames
+  query::secret::create_secret(query::secret::CreateSecretQuery {
+    name: String::from("api-key"),
+    environment: String::from("archive-env"),
+    description: String::new(),
+  })
+  .await
+  .unwrap();
+  let restored_secret =
+    query::secret::restore_secret(secret.id.clone())
+      .await
+      .unwrap();
+  assert_eq!(restored_secret.name, "api-key (restored)");
+  assert!(restored_secret.archived.is_none());
+  query::secret::restore_secret(secret.id.clone())
+    .await
+    .expect_err("restoring an active secret should fail");
+
+  // ==== FILESYSTEMS ====
+
+  // Leave an archived subtree on the filesystem to check archived
+  // node listings track the filesystem's state.
+  query::node::delete_node(NodeId(docs.id.0.clone()), None)
+    .await
+    .unwrap();
+
+  let archived_fs =
+    query::filesystem::delete_filesystem(fs.id.clone())
+      .await
+      .unwrap();
+  assert!(archived_fs.archived.is_some());
+  assert!(
+    !query::filesystem::list_all_filesystems()
+      .await
+      .unwrap()
+      .iter()
+      .any(|f| f.id.0 == fs.id.0)
+  );
+  query::filesystem::get_filesystem(String::from("archival"))
+    .await
+    .expect_err("archived filesystems should not resolve by name");
+  let archived_entry =
+    query::filesystem::list_archived_filesystems(None)
+      .await
+      .unwrap()
+      .into_iter()
+      .find(|f| f.filesystem.id.0 == fs.id.0)
+      .expect("archived filesystem should be listed");
+  // Counts cover all nodes on the filesystem, archived or not:
+  // "docs (restored)" + new "docs" folders, and notes.txt,
+  // root.txt, "root (restored).txt" files.
+  assert_eq!(archived_entry.folders, 2);
+  assert_eq!(archived_entry.files, 3);
+  // Nodes on an archived filesystem leave the node archive (the
+  // filesystem itself is the archive entry)
+  assert!(
+    query::node::list_archived_nodes(None)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  // The name is free again, so restore renames
+  let fs_new =
+    query::filesystem::create_filesystem(CreateFilesystem {
+      name: String::from("archival"),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  let restored_fs =
+    query::filesystem::restore_filesystem(fs.id.clone())
+      .await
+      .unwrap();
+  assert_eq!(restored_fs.name, "archival (restored)");
+  assert!(restored_fs.archived.is_none());
+  // Its archived nodes are back in the node archive
+  assert_eq!(
+    query::node::list_archived_nodes(None).await.unwrap().len(),
+    1,
+  );
+
+  // Purging a filesystem (delete twice) cascades all its nodes,
+  // archived ones included
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  let left: i64 = sqlx::query_scalar(
+    "SELECT COUNT(*) FROM nodes WHERE filesystem = $1",
+  )
+  .bind(crate::db::sql::id_uuid(&fs.id).unwrap())
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(left, 0);
+
+  // Batch delete: first call archives, second call purges
+  let batch = query::filesystem::batch_delete_filesystems(vec![
+    fs_new.id.clone(),
+  ])
+  .await
+  .unwrap();
+  assert!(batch[0].archived.is_some());
+  query::filesystem::batch_delete_filesystems(vec![
+    fs_new.id.clone(),
+  ])
+  .await
+  .unwrap();
+  assert!(
+    query::filesystem::list_archived_filesystems(None)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  // Clean up the archived secrets for later suites
+  query::secret::batch_delete_secrets(vec![secret.id.clone()])
+    .await
+    .unwrap();
+  query::secret::batch_delete_secrets(vec![secret.id.clone()])
+    .await
+    .unwrap();
 }
 
 async fn policies_suite(

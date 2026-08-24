@@ -118,7 +118,12 @@ pub fn delete_filesystem() {}
 
 /// Delete a filesystem. Response: [DeleteFilesystemResponse].
 ///
-/// WARNING. This will also delete all nodes on the filesystem.
+/// An active filesystem is moved to the archive, from which it can
+/// be restored ([RestoreFilesystem]) or deleted again. Deleting an
+/// already archived filesystem removes it permanently.
+///
+/// WARNING. Permanent deletion also deletes all nodes on the
+/// filesystem, including archived ones.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -164,3 +169,38 @@ pub struct BatchDeleteFilesystems {
 /// Response for [BatchDeleteFilesystems].
 #[typeshare]
 pub type BatchDeleteFilesystemsResponse = Vec<FilesystemRecord>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RestoreFilesystem",
+  description = "Restore an archived filesystem",
+  request_body(content = RestoreFilesystem),
+  responses(
+    (status = 200, description = "The restored filesystem", body = RestoreFilesystemResponse),
+    (status = 404, description = "Filesystem not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn restore_filesystem() {}
+
+/// Restore an archived filesystem. Response: [RestoreFilesystemResponse].
+///
+/// If an active filesystem took the name in the meantime, the
+/// restored filesystem is renamed with a ` (restored)` suffix.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RestoreFilesystemResponse)]
+#[error(mogh_error::Error)]
+pub struct RestoreFilesystem {
+  /// The filesystem ID
+  pub id: FilesystemId,
+}
+
+/// Response for [RestoreFilesystem].
+#[typeshare]
+pub type RestoreFilesystemResponse = FilesystemRecord;

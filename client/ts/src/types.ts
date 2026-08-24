@@ -199,6 +199,11 @@ export interface FilesystemRecord {
 	interpolation: InterpolationMode;
 	/** The filesystem default encryption key. */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * When the filesystem was archived (moved to the archive by a
+	 * delete), as ISO8601 timestamp. Null for active filesystems.
+	 */
+	archived?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -264,6 +269,11 @@ export interface NodeEntity {
 	 * For files, this contains the file contents.
 	 */
 	data?: string;
+	/**
+	 * When the node was archived (moved to the archive by a delete),
+	 * as ISO8601 timestamp. Null for active nodes.
+	 */
+	archived?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -365,6 +375,11 @@ export interface SecretEntity {
 	encryption_key?: EncryptionKeyId;
 	/** Data associated with the secret. */
 	data?: string;
+	/**
+	 * When the secret was archived (moved to the archive by a
+	 * delete), as ISO8601 timestamp. Null for active secrets.
+	 */
+	archived?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -621,6 +636,115 @@ export type InitializeEncryptionKeyResponse = NoData;
 /** Response for [ListApiKeys]. */
 export type ListApiKeysResponse = ApiKeyRecord[];
 
+/**
+ * An archived filesystem in the archive listing, with counts of
+ * the nodes on it. Unlike node archive counts, these cover all
+ * nodes on the filesystem (archived or not): all of them come back
+ * on restore, and all of them are deleted on a permanent delete.
+ */
+export interface ArchivedFilesystemListItem {
+	/** The archived filesystem. */
+	filesystem: FilesystemRecord;
+	/** Folders on the filesystem. */
+	folders: U64;
+	/** Files on the filesystem. */
+	files: U64;
+}
+
+/** Response for [ListArchivedFilesystems]. */
+export type ListArchivedFilesystemsResponse = ArchivedFilesystemListItem[];
+
+export interface NodeListItem {
+	/** The unique node id */
+	id: NodeId;
+	/** Filesystem ID */
+	filesystem: FilesystemId;
+	/** The inode number */
+	inode: U64;
+	/** The parent node ID */
+	parent: U64;
+	/** The name of the node */
+	name: string;
+	/**
+	 * The file permission integer.
+	 * Usually represented as octet like 0o644.
+	 * If not provided, will use defaults:
+	 * - Folder: 0o755
+	 * - File: 0o644
+	 */
+	perm?: number;
+	/**
+	 * The kind of node.
+	 * - Folder,
+	 * - File,
+	 */
+	kind: NodeKind;
+	/**
+	 * The file checkpointing mode
+	 * - `"Inherit"` (default)
+	 * - `"Enabled"`
+	 * - `"Disabled"`
+	 */
+	checkpointing: CheckpointingMode;
+	/** The interpolation mode */
+	interpolation: InterpolationMode;
+	/** The encryption key used with data */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * When the node was archived (moved to the archive by a delete),
+	 * as ISO8601 timestamp. Null for active nodes.
+	 */
+	archived?: Iso8601Timestamp;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/**
+ * An archived subtree root in the archive listing, with counts of
+ * the archived descendants that restore / delete along with it.
+ */
+export interface ArchivedNodeListItem {
+	/** The root node of the archived subtree. */
+	node: NodeListItem;
+	/** Archived folders underneath the root. */
+	folders: U64;
+	/** Archived files underneath the root. */
+	files: U64;
+}
+
+/** Response for [ListArchivedNodes]. */
+export type ListArchivedNodesResponse = ArchivedNodeListItem[];
+
+export interface SecretListItem {
+	/** The unique secret id */
+	id: SecretId;
+	/** The name of the secret */
+	name: string;
+	/**
+	 * The environment the secret belongs to.
+	 * A secret name must be unique within an environment.
+	 */
+	environment: string;
+	/** An optional description for the secret */
+	description: string;
+	/** The master encryption key for this secret. */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * When the secret was archived (moved to the archive by a
+	 * delete), as ISO8601 timestamp. Null for active secrets.
+	 */
+	archived?: Iso8601Timestamp;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [ListArchivedSecrets]. */
+export type ListArchivedSecretsResponse = SecretListItem[];
+
 /** Checkpoints queryable as a list */
 export interface CheckpointListItem {
 	/** The unique checkpoint id */
@@ -691,48 +815,6 @@ export interface GroupEntity {
 /** Response for [ListGroups]. */
 export type ListGroupsResponse = GroupEntity[];
 
-export interface NodeListItem {
-	/** The unique node id */
-	id: NodeId;
-	/** Filesystem ID */
-	filesystem: FilesystemId;
-	/** The inode number */
-	inode: U64;
-	/** The parent node ID */
-	parent: U64;
-	/** The name of the node */
-	name: string;
-	/**
-	 * The file permission integer.
-	 * Usually represented as octet like 0o644.
-	 * If not provided, will use defaults:
-	 * - Folder: 0o755
-	 * - File: 0o644
-	 */
-	perm?: number;
-	/**
-	 * The kind of node.
-	 * - Folder,
-	 * - File,
-	 */
-	kind: NodeKind;
-	/**
-	 * The file checkpointing mode
-	 * - `"Inherit"` (default)
-	 * - `"Enabled"`
-	 * - `"Disabled"`
-	 */
-	checkpointing: CheckpointingMode;
-	/** The interpolation mode */
-	interpolation: InterpolationMode;
-	/** The encryption key used with data */
-	encryption_key?: EncryptionKeyId;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
-}
-
 /** Response for [ListNodes]. */
 export type ListNodesResponse = NodeListItem[];
 
@@ -741,26 +823,6 @@ export type ListOnboardingKeysResponse = OnboardingKeyRecord[];
 
 /** Response for [ListPolicies]. */
 export type ListPoliciesResponse = PolicyRecord[];
-
-export interface SecretListItem {
-	/** The unique secret id */
-	id: SecretId;
-	/** The name of the secret */
-	name: string;
-	/**
-	 * The environment the secret belongs to.
-	 * A secret name must be unique within an environment.
-	 */
-	environment: string;
-	/** An optional description for the secret */
-	description: string;
-	/** The master encryption key for this secret. */
-	encryption_key?: EncryptionKeyId;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
-}
 
 /** Response for [ListSecrets]. */
 export type ListSecretsResponse = SecretListItem[];
@@ -795,6 +857,15 @@ export type ListUsersResponse = UserListItem[];
 
 /** Response for [MoveNode]. */
 export type MoveNodeResponse = NodeEntity;
+
+/** Response for [RestoreFilesystem]. */
+export type RestoreFilesystemResponse = FilesystemRecord;
+
+/** Response for [RestoreNode]. */
+export type RestoreNodeResponse = NodeEntity[];
+
+/** Response for [RestoreSecret]. */
+export type RestoreSecretResponse = SecretEntity;
 
 /** Response for [RotateCheckpointEnvelopeKey]. */
 export type RotateCheckpointEnvelopeKeyResponse = CheckpointEntity;
@@ -1218,7 +1289,12 @@ export interface DeleteEncryptionKey {
 /**
  * Delete a filesystem. Response: [DeleteFilesystemResponse].
  * 
- * WARNING. This will also delete all nodes on the filesystem.
+ * An active filesystem is moved to the archive, from which it can
+ * be restored ([RestoreFilesystem]) or deleted again. Deleting an
+ * already archived filesystem removes it permanently.
+ * 
+ * WARNING. Permanent deletion also deletes all nodes on the
+ * filesystem, including archived ones.
  */
 export interface DeleteFilesystem {
 	/** The filesystem ID */
@@ -1228,8 +1304,10 @@ export interface DeleteFilesystem {
 /**
  * Delete a filesystem node. Response: [DeleteNodeResponse].
  * 
- * WARNING: If the node is a folder and `move_children`
- * is not passed, all children nodes will be recursively deleted.
+ * An active node is moved to the archive (folders take their whole
+ * subtree along, unless `move_children` is passed), from which it
+ * can be restored ([RestoreNode]) or deleted again. Deleting an
+ * already archived node removes it (and its subtree) permanently.
  */
 export interface DeleteNode {
 	/** The node id */
@@ -1265,7 +1343,13 @@ export interface DeletePolicy {
 	id: PolicyId;
 }
 
-/** Delete a secret. Response: [DeleteSecretResponse]. */
+/**
+ * Delete a secret. Response: [DeleteSecretResponse].
+ * 
+ * An active secret is moved to the archive, from which it can be
+ * restored ([RestoreSecret]) or deleted again. Deleting an already
+ * archived secret removes it permanently.
+ */
 export interface DeleteSecret {
 	/** The secret id */
 	id: SecretId;
@@ -1452,6 +1536,33 @@ export interface InitializeEncryptionKey {
 export interface ListApiKeys {
 }
 
+/**
+ * List filesystems in the archive (deleted once, not yet restored
+ * or fully deleted). Response: [ListArchivedFilesystemsResponse].
+ */
+export interface ListArchivedFilesystems {
+}
+
+/**
+ * List nodes in the archive (deleted once, not yet restored or
+ * fully deleted). Only the roots of archived subtrees are listed:
+ * restoring / deleting a root applies to all its descendants.
+ * Nodes on archived filesystems are not listed (the filesystem
+ * itself appears in the filesystem archive).
+ * Response: [ListArchivedNodesResponse].
+ */
+export interface ListArchivedNodes {
+	/** Only list archived nodes on this filesystem. */
+	filesystem?: FilesystemId;
+}
+
+/**
+ * List secrets in the archive (deleted once, not yet restored or
+ * fully deleted). Response: [ListArchivedSecretsResponse].
+ */
+export interface ListArchivedSecrets {
+}
+
 /** List checkpoints. Response: [ListCheckpointsResponse]. */
 export interface ListCheckpoints {
 	/** Get checkpoints for this node (file) or secret */
@@ -1570,10 +1681,60 @@ export interface NodeRecord {
 	 * For files, this contains the file contents.
 	 */
 	data?: EncryptedData;
+	/**
+	 * When the node was archived (moved to the archive by a delete),
+	 * as ISO8601 timestamp. Null for active nodes.
+	 */
+	archived?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
 	updated_at: Iso8601Timestamp;
+}
+
+/**
+ * Restore an archived filesystem. Response: [RestoreFilesystemResponse].
+ * 
+ * If an active filesystem took the name in the meantime, the
+ * restored filesystem is renamed with a ` (restored)` suffix.
+ */
+export interface RestoreFilesystem {
+	/** The filesystem ID */
+	id: FilesystemId;
+}
+
+/**
+ * Restore an archived node, along with all its archived
+ * descendants. Response: [RestoreNodeResponse].
+ * 
+ * If an active sibling took a restored node's name in the meantime,
+ * the restored node is renamed with a ` (restored)` suffix (before
+ * the file extension). If the parent folder no longer exists (or is
+ * itself archived), the node is restored to the filesystem root.
+ */
+export interface RestoreNode {
+	/** The node id */
+	id: NodeId;
+	/** Whether to interpolate secrets into returned file contents */
+	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
+}
+
+/**
+ * Restore an archived secret. Response: [RestoreSecretResponse].
+ * 
+ * If an active secret took the name in the environment in the
+ * meantime, the restored secret is renamed with a ` (restored)`
+ * suffix.
+ */
+export interface RestoreSecret {
+	/** The secret id */
+	id: SecretId;
 }
 
 /** Rotate a checkpoint's envelope encryption key. Response: [RotateCheckpointEnvelopeKeyResponse]. */
@@ -1636,6 +1797,11 @@ export interface SecretRecord {
 	encryption_key?: EncryptionKeyId;
 	/** Data associated with the secret. */
 	data?: EncryptedData;
+	/**
+	 * When the secret was archived (moved to the archive by a
+	 * delete), as ISO8601 timestamp. Null for active secrets.
+	 */
+	archived?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -1968,6 +2134,7 @@ export type ReadRequest =
 	| { type: "Search", params: Search }
 	| { type: "ListGroups", params: ListGroups }
 	| { type: "ListUsers", params: ListUsers }
+	| { type: "GetUser", params: GetUser }
 	| { type: "ListDevices", params: ListDevices }
 	| { type: "GetDevice", params: GetDevice }
 	| { type: "ListOnboardingKeys", params: ListOnboardingKeys }
@@ -1976,16 +2143,19 @@ export type ReadRequest =
 	| { type: "GetPolicy", params: GetPolicy }
 	| { type: "ListFilesystems", params: ListFilesystems }
 	| { type: "GetFilesystem", params: GetFilesystem }
+	| { type: "ListArchivedFilesystems", params: ListArchivedFilesystems }
 	| { type: "ListNodes", params: ListNodes }
 	| { type: "GetNode", params: GetNode }
 	| { type: "FindNode", params: FindNode }
 	| { type: "FindNodeWithPath", params: FindNodeWithPath }
+	| { type: "ListArchivedNodes", params: ListArchivedNodes }
 	| { type: "ListCheckpoints", params: ListCheckpoints }
 	| { type: "GetCheckpoint", params: GetCheckpoint }
 	| { type: "ListSecrets", params: ListSecrets }
 	| { type: "GetSecret", params: GetSecret }
 	| { type: "FindSecret", params: FindSecret }
 	| { type: "ListEnvironments", params: ListEnvironments }
+	| { type: "ListArchivedSecrets", params: ListArchivedSecrets }
 	| { type: "ListEncryptionKeys", params: ListEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
 	| { type: "ListApiKeys", params: ListApiKeys };
@@ -2062,6 +2232,7 @@ export type WriteRequest =
 	| { type: "UpdateFilesystem", params: UpdateFilesystem }
 	| { type: "DeleteFilesystem", params: DeleteFilesystem }
 	| { type: "BatchDeleteFilesystems", params: BatchDeleteFilesystems }
+	| { type: "RestoreFilesystem", params: RestoreFilesystem }
 	| { type: "CreateNode", params: CreateNode }
 	| { type: "UpdateNode", params: UpdateNode }
 	| { type: "UpdateNodeData", params: UpdateNodeData }
@@ -2071,6 +2242,7 @@ export type WriteRequest =
 	| { type: "MoveNode", params: MoveNode }
 	| { type: "DeleteNode", params: DeleteNode }
 	| { type: "BatchDeleteNodes", params: BatchDeleteNodes }
+	| { type: "RestoreNode", params: RestoreNode }
 	| { type: "UpdateCheckpoint", params: UpdateCheckpoint }
 	| { type: "UpdateCheckpointEncryptionKey", params: UpdateCheckpointEncryptionKey }
 	| { type: "RotateCheckpointEnvelopeKey", params: RotateCheckpointEnvelopeKey }
@@ -2083,6 +2255,7 @@ export type WriteRequest =
 	| { type: "RotateSecretEnvelopeKey", params: RotateSecretEnvelopeKey }
 	| { type: "DeleteSecret", params: DeleteSecret }
 	| { type: "BatchDeleteSecrets", params: BatchDeleteSecrets }
+	| { type: "RestoreSecret", params: RestoreSecret }
 	| { type: "CreateEncryptionKey", params: CreateEncryptionKey }
 	| { type: "UpdateEncryptionKey", params: UpdateEncryptionKey }
 	| { type: "InitializeEncryptionKey", params: InitializeEncryptionKey }

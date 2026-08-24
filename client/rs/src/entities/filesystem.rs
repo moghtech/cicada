@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::entities::{
-  CheckpointingMode, InterpolationMode, Iso8601Timestamp,
+  CheckpointingMode, InterpolationMode, Iso8601Timestamp, U64,
   encryption_key::EncryptionKeyId,
 };
 
@@ -20,12 +20,32 @@ pub struct FilesystemRecord {
   pub interpolation: InterpolationMode,
   /// The filesystem default encryption key.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// When the filesystem was archived (moved to the archive by a
+  /// delete), as ISO8601 timestamp. Null for active filesystems.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
   /// Updated at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
+}
+
+/// An archived filesystem in the archive listing, with counts of
+/// the nodes on it. Unlike node archive counts, these cover all
+/// nodes on the filesystem (archived or not): all of them come back
+/// on restore, and all of them are deleted on a permanent delete.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ArchivedFilesystemListItem {
+  /// The archived filesystem.
+  pub filesystem: FilesystemRecord,
+  /// Folders on the filesystem.
+  pub folders: U64,
+  /// Files on the filesystem.
+  pub files: U64,
 }
 
 #[typeshare(serialized_as = "string")]

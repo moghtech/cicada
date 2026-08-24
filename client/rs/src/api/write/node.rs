@@ -408,8 +408,10 @@ pub fn delete_node() {}
 
 /// Delete a filesystem node. Response: [DeleteNodeResponse].
 ///
-/// WARNING: If the node is a folder and `move_children`
-/// is not passed, all children nodes will be recursively deleted.
+/// An active node is moved to the archive (folders take their whole
+/// subtree along, unless `move_children` is passed), from which it
+/// can be restored ([RestoreNode]) or deleted again. Deleting an
+/// already archived node removes it (and its subtree) permanently.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -476,3 +478,49 @@ pub struct BatchDeleteNodes {
 /// Response for [BatchDeleteNodes].
 #[typeshare]
 pub type BatchDeleteNodesResponse = Vec<NodeEntity>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RestoreNode",
+  description = "Restore an archived node",
+  request_body(content = RestoreNode),
+  responses(
+    (status = 200, description = "The restored nodes", body = RestoreNodeResponse),
+    (status = 404, description = "Node not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn restore_node() {}
+
+/// Restore an archived node, along with all its archived
+/// descendants. Response: [RestoreNodeResponse].
+///
+/// If an active sibling took a restored node's name in the meantime,
+/// the restored node is renamed with a ` (restored)` suffix (before
+/// the file extension). If the parent folder no longer exists (or is
+/// itself archived), the node is restored to the filesystem root.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RestoreNodeResponse)]
+#[error(mogh_error::Error)]
+pub struct RestoreNode {
+  /// The node id
+  pub id: NodeId,
+  /// Whether to interpolate secrets into returned file contents
+  #[serde(default)]
+  pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
+}
+
+/// Response for [RestoreNode].
+#[typeshare]
+pub type RestoreNodeResponse = Vec<NodeEntity>;

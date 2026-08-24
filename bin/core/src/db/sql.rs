@@ -249,6 +249,25 @@ pub fn query_dyn(
   sqlx::query(sqlx::AssertSqlSafe(sql))
 }
 
+/// The name to try on the `attempt`-th collision when restoring an
+/// archived resource whose name was taken in the meantime:
+/// `data.json` -> `data (restored).json` -> `data (restored 2).json`.
+/// The marker goes before the file extension (a final `.suffix`,
+/// ignoring a leading dot as in `.env`).
+pub fn restored_name(name: &str, attempt: u32) -> String {
+  let marker = if attempt <= 1 {
+    String::from(" (restored)")
+  } else {
+    format!(" (restored {attempt})")
+  };
+  match name.rfind('.') {
+    Some(i) if i > 0 => {
+      format!("{}{marker}{}", &name[..i], &name[i..])
+    }
+    _ => format!("{name}{marker}"),
+  }
+}
+
 /// If the error is a unique constraint violation, returns the
 /// violated constraint's name (empty string if the driver
 /// did not report one).
@@ -294,5 +313,24 @@ mod tests {
     std::thread::sleep(std::time::Duration::from_millis(2));
     let later = FilesystemId::from_u128(new_id().as_u128());
     assert!(later.0 > id.0);
+  }
+
+  #[test]
+  fn restored_names_go_before_the_extension() {
+    assert_eq!(restored_name("data.json", 1), "data (restored).json");
+    assert_eq!(
+      restored_name("data.json", 2),
+      "data (restored 2).json"
+    );
+    assert_eq!(
+      restored_name("archive.tar.gz", 1),
+      "archive.tar (restored).gz"
+    );
+    assert_eq!(
+      restored_name("Dockerfile", 1),
+      "Dockerfile (restored)"
+    );
+    assert_eq!(restored_name(".env", 1), ".env (restored)");
+    assert_eq!(restored_name("my-fs", 3), "my-fs (restored 3)");
   }
 }

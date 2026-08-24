@@ -328,6 +328,7 @@ pub async fn decrypt_secret(
     name: secret.name,
     environment: secret.environment,
     description: secret.description,
+    archived: secret.archived,
     created_at: secret.created_at,
     updated_at: secret.updated_at,
     encryption_key: secret.encryption_key,

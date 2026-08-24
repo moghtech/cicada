@@ -7,7 +7,10 @@ use cicada_client::{
     CheckpointingMode, EncryptedData, InterpolationMode,
     encryption_key::EncryptionKeyId,
     filesystem::FilesystemId,
-    node::{NodeId, NodeKind, NodeListItem, NodeRecord},
+    node::{
+      ArchivedNodeListItem, NodeId, NodeKind, NodeListItem,
+      NodeRecord,
+    },
   },
 };
 use mogh_error::{
@@ -16,10 +19,15 @@ use mogh_error::{
 };
 use sqlx::{Postgres, QueryBuilder, Transaction};
 
-use crate::db::sql::{id_uuid, ids_uuid, new_id, parse_id};
+use crate::db::sql::{
+  id_uuid, ids_uuid, new_id, parse_id, restored_name,
+};
 use crate::db::{
   pool,
-  row::{NODE_LIST_COLS, node_list_item, node_record},
+  row::{
+    NODE_LIST_COLS, archived_node_list_item, node_list_item,
+    node_record,
+  },
   sql::{
     UpdateBuilder, encrypted_data_update, query_dyn, set_opt_fields,
     unique_violation,
@@ -33,7 +41,7 @@ pub async fn list_child_nodes(
 ) -> mogh_error::Result<Vec<NodeListItem>> {
   query_dyn(format!(
     "SELECT {NODE_LIST_COLS} FROM nodes
-     WHERE filesystem = $1 AND parent = $2
+     WHERE filesystem = $1 AND parent = $2 AND archived IS NULL
      ORDER BY kind DESC, LOWER(name), name"
   ))
   .bind(id_uuid(&filesystem)?)
@@ -82,6 +90,7 @@ pub async fn find_node(
   sqlx::query(
     "SELECT * FROM nodes
      WHERE filesystem = $1
+       AND archived IS NULL
        AND ($2::bigint IS NULL OR inode = $2)
        AND ($3::bigint IS NULL OR parent = $3)
        AND ($4::text IS NULL OR name = $4)
@@ -129,6 +138,7 @@ pub async fn find_node_with_path(
     let row = sqlx::query(
       "SELECT * FROM nodes
        WHERE filesystem = $1 AND parent = $2 AND name = $3
+         AND archived IS NULL
        LIMIT 1",
     )
     .bind(filesystem)
@@ -370,6 +380,10 @@ pub async fn move_node(
   Ok(moved)
 }
 
+/// Archive-before-delete: an already archived node is deleted for
+/// real (with its whole subtree), an active one is archived
+/// (folders take their whole subtree along, unless `move_children`
+/// relocates the children first).
 pub async fn delete_node(
   id: NodeId,
   move_children: Option<u64>,
@@ -380,6 +394,16 @@ pub async fn delete_node(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
+
+  if node.archived.is_some() {
+    // Second delete: remove the archived subtree for real.
+    let mut deleted = Vec::new();
+    delete_subtrees(&mut tx, vec![node], &mut deleted).await?;
+    tx.commit()
+      .await
+      .context("Failed to commit node delete transaction")?;
+    return Ok(deleted);
+  }
 
   if matches!(node.kind, NodeKind::Folder) {
     if let Some(parent) = move_children {
@@ -395,36 +419,39 @@ pub async fn delete_node(
       .await
       .context("Failed to move children nodes to new parent")?;
     } else {
-      // Do standard recursive batch delete
-      let mut deleted = Vec::new();
-      delete_subtrees(&mut tx, vec![node], &mut deleted).await?;
+      // Archive the whole subtree
+      let mut archived = Vec::new();
+      archive_subtrees(&mut tx, vec![node], &mut archived).await?;
       tx.commit()
         .await
-        .context("Failed to commit node delete transaction")?;
-      return Ok(deleted);
+        .context("Failed to commit node archive transaction")?;
+      return Ok(archived);
     }
   }
 
   // Node is either file, or move_children is passed.
-  // In either case, only one deleted node.
-  let deleted =
-    sqlx::query("DELETE FROM nodes WHERE id = $1 RETURNING *")
-      .bind(id_uuid(&node.id)?)
-      .fetch_optional(&mut *tx)
-      .await
-      .context("Failed to delete node")?
-      .as_ref()
-      .map(node_record)
-      .context("No node matching given ID")
-      .status_code(StatusCode::NOT_FOUND)??;
+  // In either case, only one archived node.
+  let archived = sqlx::query(
+    "UPDATE nodes SET archived = now() WHERE id = $1 RETURNING *",
+  )
+  .bind(id_uuid(&node.id)?)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to archive node")?
+  .as_ref()
+  .map(node_record)
+  .context("No node matching given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
 
   tx.commit()
     .await
-    .context("Failed to commit node delete transaction")?;
+    .context("Failed to commit node archive transaction")?;
 
-  Ok(vec![deleted])
+  Ok(vec![archived])
 }
 
+/// See [delete_node]: already archived nodes are deleted for real,
+/// active nodes are archived, each with their whole subtree.
 pub async fn batch_delete_nodes(
   ids: Vec<NodeId>,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
@@ -449,30 +476,26 @@ pub async fn batch_delete_nodes(
   .map(node_list_item)
   .collect::<mogh_error::Result<Vec<_>>>()?;
 
-  let mut deleted = Vec::new();
-  delete_subtrees(&mut tx, nodes, &mut deleted).await?;
+  let (purge, archive): (Vec<_>, Vec<_>) =
+    nodes.into_iter().partition(|node| node.archived.is_some());
+
+  let mut affected = Vec::new();
+  delete_subtrees(&mut tx, purge, &mut affected).await?;
+  archive_subtrees(&mut tx, archive, &mut affected).await?;
 
   tx.commit()
     .await
     .context("Failed to commit node delete transaction")?;
 
-  Ok(deleted)
+  Ok(affected)
 }
 
-/// Deletes the given nodes and all their descendants.
-///
-/// Layers are collected top-down, then deleted bottom-up so parents
-/// are never deleted before their children (no dangling children at
-/// any point), all within the caller's transaction.
-async fn delete_subtrees(
+/// The given nodes and all their descendants (archived or not),
+/// collected top-down as layers, within the caller's transaction.
+async fn collect_subtree_layers(
   tx: &mut Transaction<'_, Postgres>,
   nodes: Vec<NodeListItem>,
-  deleted: &mut Vec<NodeRecord>,
-) -> mogh_error::Result<()> {
-  if nodes.is_empty() {
-    return Ok(());
-  }
-
+) -> mogh_error::Result<Vec<Vec<NodeListItem>>> {
   let mut layers: Vec<Vec<NodeListItem>> = vec![nodes];
 
   loop {
@@ -508,6 +531,25 @@ async fn delete_subtrees(
     layers.push(children);
   }
 
+  Ok(layers)
+}
+
+/// Deletes the given nodes and all their descendants.
+///
+/// Layers are collected top-down, then deleted bottom-up so parents
+/// are never deleted before their children (no dangling children at
+/// any point), all within the caller's transaction.
+async fn delete_subtrees(
+  tx: &mut Transaction<'_, Postgres>,
+  nodes: Vec<NodeListItem>,
+  deleted: &mut Vec<NodeRecord>,
+) -> mogh_error::Result<()> {
+  if nodes.is_empty() {
+    return Ok(());
+  }
+
+  let layers = collect_subtree_layers(tx, nodes).await?;
+
   // Delete deepest layers first.
   for layer in layers.into_iter().rev() {
     let ids = layer
@@ -527,4 +569,243 @@ async fn delete_subtrees(
   }
 
   Ok(())
+}
+
+/// Archives the given nodes and all their descendants (already
+/// archived descendants get re-stamped, merging them into this
+/// archive entry), within the caller's transaction.
+async fn archive_subtrees(
+  tx: &mut Transaction<'_, Postgres>,
+  nodes: Vec<NodeListItem>,
+  archived: &mut Vec<NodeRecord>,
+) -> mogh_error::Result<()> {
+  if nodes.is_empty() {
+    return Ok(());
+  }
+
+  let layers = collect_subtree_layers(tx, nodes).await?;
+  let now = chrono::Utc::now();
+
+  for layer in layers {
+    let ids = layer
+      .iter()
+      .map(|node| id_uuid(&node.id))
+      .collect::<mogh_error::Result<Vec<_>>>()?;
+    let more = sqlx::query(
+      "UPDATE nodes SET archived = $2
+       WHERE id = ANY($1) RETURNING *",
+    )
+    .bind(ids)
+    .bind(now)
+    .fetch_all(&mut **tx)
+    .await
+    .context("Failed to archive nodes")?
+    .iter()
+    .map(node_record)
+    .collect::<mogh_error::Result<Vec<_>>>()?;
+    archived.extend(more);
+  }
+
+  Ok(())
+}
+
+/// The roots of archived subtrees (archived nodes whose parent is
+/// not itself archived) across active filesystems, optionally only
+/// the given filesystems (permission narrowing for non admin
+/// clients). Nodes on archived filesystems are not listed — the
+/// filesystem itself is in the filesystem archive.
+pub async fn list_archived_nodes(
+  filesystems: Option<Vec<FilesystemId>>,
+) -> mogh_error::Result<Vec<ArchivedNodeListItem>> {
+  let filesystems =
+    filesystems.as_deref().map(ids_uuid).transpose()?;
+  let cols = NODE_LIST_COLS
+    .split(", ")
+    .map(|col| format!("r.{}", col.trim()))
+    .collect::<Vec<_>>()
+    .join(", ");
+  // Each root comes with counts of the archived descendants that
+  // would restore / delete along with it, walked with a recursive
+  // CTE (roots and descendants are disjoint by construction: a
+  // root's parent is not archived, a descendant's parent is).
+  query_dyn(format!(
+    "WITH RECURSIVE roots AS (
+       SELECT n.* FROM nodes n
+       JOIN filesystems f ON f.id = n.filesystem
+       WHERE n.archived IS NOT NULL
+         AND f.archived IS NULL
+         AND ($1::uuid[] IS NULL OR n.filesystem = ANY($1))
+         AND NOT EXISTS (
+           SELECT 1 FROM nodes p
+           WHERE p.filesystem = n.filesystem
+             AND p.inode = n.parent
+             AND p.archived IS NOT NULL)
+     ),
+     descendants AS (
+       SELECT r.id AS root_id, c.filesystem, c.inode, c.kind
+       FROM roots r
+       JOIN nodes c
+         ON c.filesystem = r.filesystem AND c.parent = r.inode
+       WHERE c.archived IS NOT NULL
+       UNION ALL
+       SELECT d.root_id, c.filesystem, c.inode, c.kind
+       FROM descendants d
+       JOIN nodes c
+         ON c.filesystem = d.filesystem AND c.parent = d.inode
+       WHERE c.archived IS NOT NULL
+     ),
+     counts AS (
+       SELECT root_id,
+         COUNT(*) FILTER (WHERE kind = 'Folder') AS folders,
+         COUNT(*) FILTER (WHERE kind = 'File') AS files
+       FROM descendants
+       GROUP BY root_id
+     )
+     SELECT {cols},
+       COALESCE(c.folders, 0) AS folders,
+       COALESCE(c.files, 0) AS files
+     FROM roots r
+     LEFT JOIN counts c ON c.root_id = r.id
+     ORDER BY r.archived DESC, LOWER(r.name), r.name"
+  ))
+  .bind(filesystems)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for archived nodes")?
+  .iter()
+  .map(archived_node_list_item)
+  .collect()
+}
+
+/// Restore an archived node along with all its archived
+/// descendants. If the parent folder no longer exists (or is itself
+/// archived), the node is restored to the filesystem root. Restored
+/// nodes colliding with an active sibling's name are renamed with a
+/// ` (restored)` suffix (before the file extension).
+pub async fn restore_node(
+  id: NodeId,
+) -> mogh_error::Result<Vec<NodeRecord>> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+
+  let node =
+    sqlx::query("SELECT * FROM nodes WHERE id = $1 FOR UPDATE")
+      .bind(id_uuid(&id)?)
+      .fetch_optional(&mut *tx)
+      .await
+      .context("Failed to query database for node")?
+      .as_ref()
+      .map(node_record)
+      .context("No node found with given ID")
+      .status_code(StatusCode::NOT_FOUND)??;
+  if node.archived.is_none() {
+    return Err(
+      mogh_error::Error::from(anyhow!("Node is not archived"))
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+
+  let filesystem = id_uuid(&node.filesystem)?;
+
+  // The parent must still exist as an active node (or be the root
+  // inode), else the node is restored to the filesystem root.
+  let mut parent = node.parent as i64;
+  if parent != 1 {
+    let exists: bool = sqlx::query_scalar(
+      "SELECT EXISTS(SELECT 1 FROM nodes
+       WHERE filesystem = $1 AND inode = $2 AND archived IS NULL)",
+    )
+    .bind(filesystem)
+    .bind(parent)
+    .fetch_one(&mut *tx)
+    .await
+    .context("Failed to check for parent node")?;
+    if !exists {
+      parent = 1;
+    }
+  }
+
+  let root =
+    restore_one(&mut tx, filesystem, parent, &node.id, &node.name)
+      .await?;
+
+  // Restore all archived descendants, keeping their linkage.
+  let mut restored = vec![root];
+  let mut queue = vec![node.inode as i64];
+  while let Some(parent_inode) = queue.pop() {
+    let children = sqlx::query(
+      "SELECT * FROM nodes
+       WHERE filesystem = $1 AND parent = $2
+         AND archived IS NOT NULL",
+    )
+    .bind(filesystem)
+    .bind(parent_inode)
+    .fetch_all(&mut *tx)
+    .await
+    .context("Failed to query database for children nodes")?
+    .iter()
+    .map(node_record)
+    .collect::<mogh_error::Result<Vec<_>>>()?;
+    for child in children {
+      let child = restore_one(
+        &mut tx,
+        filesystem,
+        child.parent as i64,
+        &child.id,
+        &child.name,
+      )
+      .await?;
+      queue.push(child.inode as i64);
+      restored.push(child);
+    }
+  }
+
+  tx.commit()
+    .await
+    .context("Failed to commit node restore transaction")?;
+
+  Ok(restored)
+}
+
+/// Un-archives a single node under the given parent, renaming it if
+/// an active sibling took the name in the meantime.
+async fn restore_one(
+  tx: &mut Transaction<'_, Postgres>,
+  filesystem: Uuid,
+  parent: i64,
+  id: &NodeId,
+  name: &str,
+) -> mogh_error::Result<NodeRecord> {
+  let mut free_name = name.to_string();
+  for attempt in 1..=100 {
+    let taken: bool = sqlx::query_scalar(
+      "SELECT EXISTS(SELECT 1 FROM nodes
+       WHERE filesystem = $1 AND parent = $2 AND name = $3
+         AND archived IS NULL)",
+    )
+    .bind(filesystem)
+    .bind(parent)
+    .bind(&free_name)
+    .fetch_one(&mut **tx)
+    .await
+    .context("Failed to check node name availability")?;
+    if !taken {
+      break;
+    }
+    free_name = restored_name(name, attempt);
+  }
+
+  sqlx::query(
+    "UPDATE nodes SET archived = NULL, parent = $2, name = $3
+     WHERE id = $1 RETURNING *",
+  )
+  .bind(id_uuid(id)?)
+  .bind(parent)
+  .bind(&free_name)
+  .fetch_one(&mut **tx)
+  .await
+  .context("Failed to restore node")
+  .map(|row| node_record(&row))?
 }

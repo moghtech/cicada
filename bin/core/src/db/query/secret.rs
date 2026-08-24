@@ -12,10 +12,13 @@ use cicada_client::{
     typeid::ResourceId as _,
   },
 };
-use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
+use mogh_error::{
+  AddStatusCode, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 use uuid::Uuid;
 
-use crate::db::sql::{id_uuid, ids_uuid, parse_id};
+use crate::db::sql::{id_uuid, ids_uuid, parse_id, restored_name};
 use crate::db::{
   pool,
   row::{SECRET_LIST_COLS, secret_list_item, secret_record},
@@ -31,7 +34,8 @@ pub async fn list_secrets(
 ) -> mogh_error::Result<Vec<SecretListItem>> {
   query_dyn(format!(
     "SELECT {SECRET_LIST_COLS} FROM secrets
-       WHERE cardinality($1::text[]) = 0 OR environment = ANY($1)
+       WHERE (cardinality($1::text[]) = 0 OR environment = ANY($1))
+         AND archived IS NULL
        ORDER BY LOWER(name), name, environment"
   ))
   .bind(environments)
@@ -55,6 +59,7 @@ pub async fn list_secrets_matching(
   sqlx::query(
     "SELECT * FROM secrets
      WHERE name = ANY($1) AND environment = ANY($2)
+       AND archived IS NULL
      ORDER BY LOWER(name), name, environment",
   )
   .bind(names)
@@ -72,7 +77,7 @@ pub async fn list_secrets_matching(
 pub async fn list_environments()
 -> mogh_error::Result<Vec<EnvironmentEntity>> {
   let secrets = sqlx::query_as::<_, (Uuid, String)>(
-    "SELECT id, environment FROM secrets",
+    "SELECT id, environment FROM secrets WHERE archived IS NULL",
   )
   .fetch_all(pool())
   .await
@@ -137,7 +142,8 @@ pub async fn find_secret(
   body: FindSecret,
 ) -> mogh_error::Result<SecretRecord> {
   sqlx::query(
-    "SELECT * FROM secrets WHERE name = $1 AND environment = $2",
+    "SELECT * FROM secrets
+     WHERE name = $1 AND environment = $2 AND archived IS NULL",
   )
   .bind(body.name)
   .bind(body.environment)
@@ -198,18 +204,34 @@ pub async fn update_secret_data(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// Archive-before-delete: an already archived secret is deleted
+/// for real, an active one is archived.
 pub async fn delete_secret(
   id: String,
 ) -> mogh_error::Result<SecretRecord> {
-  sqlx::query("DELETE FROM secrets WHERE id = $1 RETURNING *")
-    .bind(parse_id::<SecretId>(&id)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to delete secret")?
-    .as_ref()
-    .map(secret_record)
-    .context("No Secret matching given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+  let id = parse_id::<SecretId>(&id)?;
+  let purged = sqlx::query(
+    "DELETE FROM secrets
+     WHERE id = $1 AND archived IS NOT NULL RETURNING *",
+  )
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to delete secret")?;
+  if let Some(row) = &purged {
+    return secret_record(row);
+  }
+  sqlx::query(
+    "UPDATE secrets SET archived = now() WHERE id = $1 RETURNING *",
+  )
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to archive secret")?
+  .as_ref()
+  .map(secret_record)
+  .context("No Secret matching given ID")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn list_secrets_by_ids(
@@ -227,16 +249,125 @@ pub async fn list_secrets_by_ids(
   .collect()
 }
 
+/// See [delete_secret]: already archived ids are deleted for real,
+/// active ids are archived.
 pub async fn batch_delete_secrets(
   ids: Vec<SecretId>,
 ) -> mogh_error::Result<Vec<SecretRecord>> {
   let ids = ids_uuid(&ids)?;
-  sqlx::query("DELETE FROM secrets WHERE id = ANY($1) RETURNING *")
-    .bind(ids)
-    .fetch_all(pool())
+  let mut tx = pool()
+    .begin()
     .await
-    .context("Failed to delete secrets")?
-    .iter()
-    .map(secret_record)
-    .collect()
+    .context("Failed to begin database transaction")?;
+  let mut deleted = sqlx::query(
+    "DELETE FROM secrets
+     WHERE id = ANY($1) AND archived IS NOT NULL RETURNING *",
+  )
+  .bind(&ids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to delete secrets")?
+  .iter()
+  .map(secret_record)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
+  let archived = sqlx::query(
+    "UPDATE secrets SET archived = now()
+     WHERE id = ANY($1) AND archived IS NULL RETURNING *",
+  )
+  .bind(&ids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to archive secrets")?
+  .iter()
+  .map(secret_record)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
+  tx.commit()
+    .await
+    .context("Failed to commit secret delete transaction")?;
+  deleted.extend(archived);
+  Ok(deleted)
+}
+
+/// Archived secrets, optionally only the given environments
+/// (permission narrowing for non admin clients).
+pub async fn list_archived_secrets(
+  environments: Option<Vec<String>>,
+) -> mogh_error::Result<Vec<SecretListItem>> {
+  query_dyn(format!(
+    "SELECT {SECRET_LIST_COLS} FROM secrets
+     WHERE archived IS NOT NULL
+       AND ($1::text[] IS NULL OR environment = ANY($1))
+     ORDER BY archived DESC, LOWER(name), name, environment"
+  ))
+  .bind(environments)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for archived secrets")?
+  .iter()
+  .map(secret_list_item)
+  .collect()
+}
+
+/// Restore an archived secret, renaming it with a ` (restored)`
+/// suffix if an active secret took its name in the environment in
+/// the meantime.
+pub async fn restore_secret(
+  id: SecretId,
+) -> mogh_error::Result<SecretRecord> {
+  let id = id_uuid(&id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+
+  let secret =
+    sqlx::query("SELECT * FROM secrets WHERE id = $1 FOR UPDATE")
+      .bind(id)
+      .fetch_optional(&mut *tx)
+      .await
+      .context("Failed to query database for secret")?
+      .as_ref()
+      .map(secret_record)
+      .context("No Secret matching given ID")
+      .status_code(StatusCode::NOT_FOUND)??;
+  if secret.archived.is_none() {
+    return Err(
+      mogh_error::Error::from(anyhow!("Secret is not archived"))
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+
+  let mut name = secret.name.clone();
+  for attempt in 1..=100 {
+    let taken: bool = sqlx::query_scalar(
+      "SELECT EXISTS(SELECT 1 FROM secrets
+       WHERE name = $1 AND environment = $2 AND archived IS NULL)",
+    )
+    .bind(&name)
+    .bind(&secret.environment)
+    .fetch_one(&mut *tx)
+    .await
+    .context("Failed to check secret name availability")?;
+    if !taken {
+      break;
+    }
+    name = restored_name(&secret.name, attempt);
+  }
+
+  let restored = sqlx::query(
+    "UPDATE secrets SET archived = NULL, name = $2
+     WHERE id = $1 RETURNING *",
+  )
+  .bind(id)
+  .bind(&name)
+  .fetch_one(&mut *tx)
+  .await
+  .context("Failed to restore secret")
+  .map(|row| secret_record(&row))??;
+
+  tx.commit()
+    .await
+    .context("Failed to commit secret restore transaction")?;
+
+  Ok(restored)
 }

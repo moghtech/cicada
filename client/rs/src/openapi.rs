@@ -31,10 +31,12 @@ mod write {
     // FILESYSTEM
     read::list_filesystems,
     read::get_filesystem,
+    read::list_archived_filesystems,
     // NODE
     read::list_nodes,
     read::get_node,
     read::find_node,
+    read::list_archived_nodes,
     // CHECKPOINT
     read::list_checkpoints,
     read::get_checkpoint,
@@ -43,6 +45,7 @@ mod write {
     read::get_secret,
     read::find_secret,
     read::list_environments,
+    read::list_archived_secrets,
     // ENCRYPTION KEY
     read::list_encryption_keys,
     read::get_encryption_key,
@@ -71,6 +74,7 @@ mod write {
     write::update_filesystem,
     write::delete_filesystem,
     write::batch_delete_filesystems,
+    write::restore_filesystem,
     // NODE
     write::create_node,
     write::update_node,
@@ -81,6 +85,7 @@ mod write {
     write::move_node,
     write::delete_node,
     write::batch_delete_nodes,
+    write::restore_node,
     // CHECKPOINT
     write::update_checkpoint,
     write::update_checkpoint_encryption_key,
@@ -95,6 +100,7 @@ mod write {
     write::rotate_secret_envelope_key,
     write::delete_secret,
     write::batch_delete_secrets,
+    write::restore_secret,
     // ENCRYPTION KEY
     write::create_encryption_key,
     write::update_encryption_key,

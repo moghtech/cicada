@@ -15,8 +15,10 @@ use cicada_client::entities::{
   device::{DeviceId, DeviceRecord},
   encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
   external_login::{ExternalLoginId, ExternalLoginRecord},
-  filesystem::{FilesystemId, FilesystemRecord},
-  node::{NodeId, NodeListItem, NodeRecord},
+  filesystem::{
+    ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
+  },
+  node::{ArchivedNodeListItem, NodeId, NodeListItem, NodeRecord},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
   policy::{PolicyId, PolicyRecord},
   secret::{SecretId, SecretListItem, SecretRecord},
@@ -208,8 +210,21 @@ pub fn filesystem_record(
       r,
       "encryption_key",
     )?,
+    archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+/// A [filesystem_record] with the node counts computed by the
+/// archived filesystems query (`folders` / `files` columns).
+pub fn archived_filesystem_list_item(
+  r: &PgRow,
+) -> mogh_error::Result<ArchivedFilesystemListItem> {
+  Ok(ArchivedFilesystemListItem {
+    filesystem: filesystem_record(r)?,
+    folders: r.try_get::<i64, _>("folders")? as u64,
+    files: r.try_get::<i64, _>("files")? as u64,
   })
 }
 
@@ -218,7 +233,7 @@ pub fn filesystem_record(
 /// it over the wire just to discard it (the old `OMIT data`).
 pub const NODE_LIST_COLS: &str = "id, filesystem, inode, parent, \
   name, perm, kind, checkpointing, interpolation, encryption_key, \
-  created_at, updated_at";
+  archived, created_at, updated_at";
 
 pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
   Ok(NodeListItem {
@@ -248,8 +263,21 @@ pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
       r,
       "encryption_key",
     )?,
+    archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+/// A [node_list_item] with the archived descendant counts computed
+/// by the archived nodes query (`folders` / `files` columns).
+pub fn archived_node_list_item(
+  r: &PgRow,
+) -> mogh_error::Result<ArchivedNodeListItem> {
+  Ok(ArchivedNodeListItem {
+    node: node_list_item(r)?,
+    folders: r.try_get::<i64, _>("folders")? as u64,
+    files: r.try_get::<i64, _>("files")? as u64,
   })
 }
 
@@ -267,6 +295,7 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
     interpolation: item.interpolation,
     encryption_key: item.encryption_key,
     data: opt_encrypted_data(r)?,
+    archived: item.archived,
     created_at: item.created_at,
     updated_at: item.updated_at,
   })
@@ -275,7 +304,7 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
 /// Columns for [secret_list_item] selects, excluding the
 /// data envelope (the old `OMIT data`).
 pub const SECRET_LIST_COLS: &str = "id, name, environment, description, \
-  encryption_key, created_at, updated_at";
+  encryption_key, archived, created_at, updated_at";
 
 pub fn secret_list_item(
   r: &PgRow,
@@ -289,6 +318,7 @@ pub fn secret_list_item(
       r,
       "encryption_key",
     )?,
+    archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -303,6 +333,7 @@ pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
     description: item.description,
     encryption_key: item.encryption_key,
     data: opt_encrypted_data(r)?,
+    archived: item.archived,
     created_at: item.created_at,
     updated_at: item.updated_at,
   })

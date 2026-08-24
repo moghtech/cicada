@@ -1,4 +1,6 @@
-use cicada_client::api::read::{GetFilesystem, ListFilesystems};
+use cicada_client::api::read::{
+  GetFilesystem, ListArchivedFilesystems, ListFilesystems,
+};
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -32,5 +34,27 @@ impl Resolve<ReadArgs> for GetFilesystem {
     )
     .await?;
     Ok(filesystem)
+  }
+}
+
+impl Resolve<ReadArgs> for ListArchivedFilesystems {
+  async fn resolve(
+    self,
+    ReadArgs { client }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    // Non admin clients only see archived filesystems their
+    // policies grant them.
+    let ids = if client.is_admin_user() {
+      None
+    } else {
+      Some(
+        query::policy::list_policies_for_client(client)
+          .await?
+          .into_iter()
+          .flat_map(|p| p.filesystems)
+          .collect(),
+      )
+    };
+    query::filesystem::list_archived_filesystems(ids).await
   }
 }

@@ -1,5 +1,6 @@
 use cicada_client::api::read::{
-  FindSecret, GetSecret, ListEnvironments, ListSecrets,
+  FindSecret, GetSecret, ListArchivedSecrets, ListEnvironments,
+  ListSecrets,
 };
 use mogh_resolver::Resolve;
 
@@ -61,5 +62,19 @@ impl Resolve<ReadArgs> for FindSecret {
       .await?;
     let secret = query::secret::find_secret(self).await?;
     decrypt_secret(secret).await
+  }
+}
+
+impl Resolve<ReadArgs> for ListArchivedSecrets {
+  async fn resolve(
+    self,
+    ReadArgs { client }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    // Non admin clients only see archived secrets in environments
+    // their policies grant them.
+    let access = client_secret_access(client).await?;
+    let environments =
+      access.read.map(|envs| envs.into_iter().collect());
+    query::secret::list_archived_secrets(environments).await
   }
 }

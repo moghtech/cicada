@@ -334,6 +334,7 @@ mod tests {
       checkpointing: Default::default(),
       interpolation: Default::default(),
       encryption_key: None,
+      archived: None,
       created_at: Default::default(),
       updated_at: Default::default(),
     }];
@@ -372,6 +373,7 @@ mod tests {
       checkpointing: Default::default(),
       interpolation: Default::default(),
       encryption_key: None,
+      archived: None,
       created_at: Default::default(),
       updated_at: Default::default(),
     }];

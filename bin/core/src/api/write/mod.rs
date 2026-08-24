@@ -61,6 +61,7 @@ pub enum WriteRequest {
   UpdateFilesystem(UpdateFilesystem),
   DeleteFilesystem(DeleteFilesystem),
   BatchDeleteFilesystems(BatchDeleteFilesystems),
+  RestoreFilesystem(RestoreFilesystem),
 
   // ==== NODE ====
   CreateNode(CreateNode),
@@ -72,6 +73,7 @@ pub enum WriteRequest {
   MoveNode(MoveNode),
   DeleteNode(DeleteNode),
   BatchDeleteNodes(BatchDeleteNodes),
+  RestoreNode(RestoreNode),
 
   // ==== CHECKPOINT ====
   UpdateCheckpoint(UpdateCheckpoint),
@@ -88,6 +90,7 @@ pub enum WriteRequest {
   RotateSecretEnvelopeKey(RotateSecretEnvelopeKey),
   DeleteSecret(DeleteSecret),
   BatchDeleteSecrets(BatchDeleteSecrets),
+  RestoreSecret(RestoreSecret),
 
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey(CreateEncryptionKey),

@@ -232,6 +232,7 @@ mod tests {
       description: String::new(),
       encryption_key: None,
       data: Some(format!("{name}@{environment}")),
+      archived: None,
       created_at: Default::default(),
       updated_at: Default::default(),
     }

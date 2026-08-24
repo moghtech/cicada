@@ -1,6 +1,6 @@
 use cicada_client::api::write::{
   BatchDeleteFilesystems, CreateFilesystem, DeleteFilesystem,
-  UpdateFilesystem,
+  RestoreFilesystem, UpdateFilesystem,
 };
 use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use mogh_resolver::Resolve;
@@ -86,5 +86,22 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystems {
         .collect::<Vec<_>>()
     };
     query::filesystem::batch_delete_filesystems(ids).await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for RestoreFilesystem {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    ensure_client_filesystem_permission(
+      client,
+      self.id.clone(),
+      true,
+    )
+    .await?;
+    query::filesystem::restore_filesystem(self.id).await
   }
 }

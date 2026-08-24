@@ -37,7 +37,9 @@ pub async fn list_filesystems_for_client(
     .collect::<mogh_error::Result<HashSet<_>>>()?;
 
   sqlx::query(
-    "SELECT * FROM filesystems WHERE id = ANY($1) ORDER BY LOWER(name), name",
+    "SELECT * FROM filesystems
+     WHERE id = ANY($1) AND archived IS NULL
+     ORDER BY LOWER(name), name",
   )
   .bind(filesystem_ids.into_iter().collect::<Vec<_>>())
   .fetch_all(pool())

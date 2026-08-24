@@ -40,22 +40,26 @@ pub async fn search(
       .map(encryption_key_entity)
       .collect();
 
-  let secrets =
-    top_matches("secrets", SECRET_LIST_COLS, &matcher, &keyword)
-      .await?
-      .iter()
-      .map(secret_list_item)
-      .collect::<mogh_error::Result<Vec<_>>>()?;
+  let secrets = top_active_matches(
+    "secrets",
+    SECRET_LIST_COLS,
+    &matcher,
+    &keyword,
+  )
+  .await?
+  .iter()
+  .map(secret_list_item)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
 
   let filesystems =
-    top_matches("filesystems", "*", &matcher, &keyword)
+    top_active_matches("filesystems", "*", &matcher, &keyword)
       .await?
       .iter()
       .map(filesystem_record)
       .collect::<mogh_error::Result<Vec<_>>>()?;
 
   let nodes =
-    top_matches("nodes", NODE_LIST_COLS, &matcher, &keyword)
+    top_active_matches("nodes", NODE_LIST_COLS, &matcher, &keyword)
       .await?
       .iter()
       .map(node_list_item)
@@ -101,10 +105,41 @@ async fn top_matches(
   matcher: &SkimMatcherV2,
   keyword: &str,
 ) -> mogh_error::Result<Vec<PgRow>> {
-  let rows = query_dyn(format!("SELECT {columns} FROM {table}"))
-    .fetch_all(pool())
-    .await
-    .with_context(|| format!("Failed to query {table} for search"))?;
+  top_matches_filtered(table, columns, "", matcher, keyword).await
+}
+
+/// [top_matches] for tables with an `archived` column: archived
+/// rows never appear in search results.
+async fn top_active_matches(
+  table: &str,
+  columns: &str,
+  matcher: &SkimMatcherV2,
+  keyword: &str,
+) -> mogh_error::Result<Vec<PgRow>> {
+  top_matches_filtered(
+    table,
+    columns,
+    "WHERE archived IS NULL",
+    matcher,
+    keyword,
+  )
+  .await
+}
+
+async fn top_matches_filtered(
+  table: &str,
+  columns: &str,
+  filter: &str,
+  matcher: &SkimMatcherV2,
+  keyword: &str,
+) -> mogh_error::Result<Vec<PgRow>> {
+  let rows =
+    query_dyn(format!("SELECT {columns} FROM {table} {filter}"))
+      .fetch_all(pool())
+      .await
+      .with_context(|| {
+        format!("Failed to query {table} for search")
+      })?;
   let mut scored = rows
     .into_iter()
     .filter_map(|row| {

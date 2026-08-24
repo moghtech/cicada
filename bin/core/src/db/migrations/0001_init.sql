@@ -81,15 +81,23 @@ CREATE TABLE onboarding_keys (
 
 CREATE TABLE filesystems (
   id              UUID PRIMARY KEY,
-  name            TEXT NOT NULL UNIQUE,
+  name            TEXT NOT NULL,
   encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   checkpointing   TEXT NOT NULL DEFAULT 'Enabled'
     CHECK (checkpointing IN ('Enabled', 'Disabled')),
   interpolation   TEXT NOT NULL DEFAULT 'Brackets'
     CHECK (interpolation IN ('Brackets', 'CurlyBrackets', 'EnvVar', 'Disabled')),
+  -- Archive-before-delete: a first delete stamps this (hiding the row
+  -- from normal queries), a second delete removes the row for real.
+  archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL
 );
+
+-- Names only need to be unique among the living, so an archived
+-- filesystem never blocks creating (or restoring) one with its name.
+CREATE UNIQUE INDEX filesystems_name_active
+  ON filesystems(name) WHERE archived IS NULL;
 
 CREATE TABLE nodes (
   id              UUID PRIMARY KEY,
@@ -112,16 +120,24 @@ CREATE TABLE nodes (
   data_key_nonce   TEXT,
   data_data        TEXT,
   data_data_nonce  TEXT,
+  -- Archive-before-delete, see filesystems.archived. Archiving a
+  -- folder stamps its whole subtree.
+  archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL,
   UNIQUE (filesystem, inode),
-  UNIQUE (filesystem, parent, name),
   CHECK ((data_key IS NULL) = (data_data IS NULL)
      AND (data_key IS NULL) = (data_key_nonce IS NULL)
      AND (data_key IS NULL) = (data_data_nonce IS NULL))
 );
 
 CREATE INDEX nodes_fs_parent ON nodes(filesystem, parent);
+
+-- Sibling names only collide among active nodes; archived subtrees
+-- keep their names without blocking new nodes (inodes stay unique
+-- across both, so restore never re-allocates them).
+CREATE UNIQUE INDEX nodes_fs_parent_name_active
+  ON nodes(filesystem, parent, name) WHERE archived IS NULL;
 
 CREATE TABLE secrets (
   id              UUID PRIMARY KEY,
@@ -136,15 +152,21 @@ CREATE TABLE secrets (
   data_key_nonce   TEXT,
   data_data        TEXT,
   data_data_nonce  TEXT,
+  -- Archive-before-delete, see filesystems.archived.
+  archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL,
   CHECK ((data_key IS NULL) = (data_data IS NULL)
      AND (data_key IS NULL) = (data_key_nonce IS NULL)
-     AND (data_key IS NULL) = (data_data_nonce IS NULL)),
-  UNIQUE (name, environment)
+     AND (data_key IS NULL) = (data_data_nonce IS NULL))
 );
 
 CREATE INDEX secrets_environment ON secrets(environment);
+
+-- (name, environment) only unique among active secrets, so archived
+-- secrets never block creating (or restoring) one with their name.
+CREATE UNIQUE INDEX secrets_name_environment_active
+  ON secrets(name, environment) WHERE archived IS NULL;
 
 CREATE TABLE checkpoints (
   id              UUID PRIMARY KEY,
