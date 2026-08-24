@@ -1,4 +1,6 @@
 use std::{
+  os::unix::ffi::OsStrExt as _,
+  path::Path,
   sync::atomic::Ordering,
   time::{Duration, Instant},
 };
@@ -99,6 +101,106 @@ fn ensure_mount_root(
   Ok(())
 }
 
+/// Manifest of the top level entries periphery has created under
+/// the default mount root, so entries left behind by an earlier
+/// configuration (eg. after moving a filesystem to a custom mount
+/// path, or removing it) can be cleaned up. Only entries recorded
+/// here are ever removed: the root may be shared with other things.
+const MOUNTS_MANIFEST: &str = ".cicada-mounts";
+
+/// The top level entry under `root` that `path` lives in, if any.
+fn root_entry(root: &Path, path: &Path) -> Option<std::ffi::OsString> {
+  path
+    .strip_prefix(root)
+    .ok()?
+    .components()
+    .next()
+    .map(|c| c.as_os_str().to_os_string())
+}
+
+/// Removes entries under the mount root which periphery created for
+/// an earlier configuration and which no configured filesystem uses
+/// any more, then records the current set. Failures are logged and
+/// retried on the next start, they never block mounting.
+fn prune_stale_mounts(root: &Path, all_options: &[FilesystemMountOptions]) {
+  let manifest = root.join(MOUNTS_MANIFEST);
+  let previous = match std::fs::read_to_string(&manifest) {
+    Ok(contents) => contents
+      .lines()
+      .filter(|line| !line.is_empty())
+      .map(std::ffi::OsString::from)
+      .collect::<std::collections::BTreeSet<_>>(),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+      Default::default()
+    }
+    Err(e) => {
+      warn!("Failed to read {manifest:?}, not cleaning up stale mounts | {e}");
+      return;
+    }
+  };
+
+  let mut current = all_options
+    .iter()
+    .filter_map(|options| root_entry(root, &options.local_mountpoint))
+    .collect::<std::collections::BTreeSet<_>>();
+
+  let stale = previous.difference(&current).cloned().collect::<Vec<_>>();
+  for entry in stale {
+    let path = root.join(&entry);
+    if !path.exists() {
+      continue;
+    }
+    info!("Removing stale mount {path:?} left by an earlier configuration");
+    if let Err(e) = remove_stale_mount(root, &path) {
+      warn!("Failed to remove stale mount {path:?}, will retry next start | {e:#}");
+      // Keep it recorded so it is retried.
+      current.insert(entry);
+    }
+  }
+
+  let contents = current
+    .iter()
+    .map(|entry| entry.to_string_lossy().into_owned() + "\n")
+    .collect::<String>();
+  if let Err(e) = std::fs::write(&manifest, contents) {
+    warn!("Failed to write {manifest:?} | {e}");
+  }
+}
+
+fn remove_stale_mount(root: &Path, path: &Path) -> anyhow::Result<()> {
+  use std::os::unix::fs::MetadataExt as _;
+
+  // A leftover mount (FUSE, or a tmpfs mounted by an earlier run)
+  // must be detached before its directory can go. Lazy detach, so
+  // anything still holding files inside keeps working until closed.
+  let is_mount = match (path.metadata(), root.metadata()) {
+    (Ok(m), Ok(r)) => m.dev() != r.dev(),
+    // Metadata failing (ENOTCONN) is what a dead FUSE mount looks like.
+    (Err(_), _) => true,
+    _ => false,
+  };
+  if is_mount {
+    let target = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } != 0 {
+      // Not privileged for umount2: FUSE mounts can go via fusermount.
+      match crate::filesystem::fuse::unmount::unmount(path, true, true) {
+        Ok(status) if status.success() => {}
+        _ => anyhow::bail!("Failed to detach mount at {path:?}"),
+      }
+    }
+  }
+
+  let metadata = path
+    .symlink_metadata()
+    .with_context(|| format!("Failed to read metadata of {path:?}"))?;
+  if metadata.is_dir() {
+    std::fs::remove_dir_all(path)
+  } else {
+    std::fs::remove_file(path)
+  }
+  .with_context(|| format!("Failed to remove {path:?}"))
+}
+
 /// Resolves a user name or numeric uid to `(uid, primary gid)`.
 /// Empty input resolves to None.
 fn resolve_user(user: &str) -> anyhow::Result<Option<(u32, u32)>> {
@@ -159,8 +261,15 @@ pub async fn filesystems() -> anyhow::Result<()> {
   let all_options =
     tokio::task::spawn_blocking(filesystem_mount_options).await?;
 
-  tokio::task::spawn_blocking(|| ensure_mount_root(all_options))
-    .await??;
+  tokio::task::spawn_blocking(|| {
+    ensure_mount_root(all_options)?;
+    prune_stale_mounts(
+      &periphery_config().default_mount_root,
+      all_options,
+    );
+    anyhow::Ok(())
+  })
+  .await??;
 
   for (i, options) in all_options.iter().enumerate() {
     if let Some(other) =
@@ -260,7 +369,68 @@ pub async fn filesystems() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+  use std::path::PathBuf;
+
+  use cicada_client::entities::filesystem::FilesystemId;
+
   use super::*;
+
+  fn options(mountpoint: PathBuf) -> FilesystemMountOptions {
+    FilesystemMountOptions {
+      name: "app".into(),
+      filesystem: FilesystemId("fs_x".into()),
+      remote_path: None,
+      local_mountpoint: mountpoint,
+      kind: crate::options::MountKind::Tmpfs,
+      rw: false,
+      interpolated: true,
+      uid: None,
+      gid: None,
+      allow: Vec::new(),
+      environments: Vec::new(),
+      sync_interval: Duration::from_secs(60),
+      clear_on_shutdown: true,
+    }
+  }
+
+  #[test]
+  fn prunes_only_previously_recorded_mounts() {
+    let root = std::env::temp_dir()
+      .join(format!("cicada-mount-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // First start: app1 and app2 configured.
+    let first = [
+      options(root.join("app1")),
+      options(root.join("app2/sub/config.yaml")),
+    ];
+    std::fs::create_dir_all(root.join("app1")).unwrap();
+    std::fs::create_dir_all(root.join("app2/sub")).unwrap();
+    // Something periphery did not create.
+    std::fs::create_dir_all(root.join("unrelated")).unwrap();
+    prune_stale_mounts(&root, &first);
+    assert!(root.join("app1").is_dir());
+    assert!(root.join("unrelated").is_dir());
+    assert_eq!(
+      std::fs::read_to_string(root.join(MOUNTS_MANIFEST)).unwrap(),
+      "app1\napp2\n"
+    );
+
+    // Second start: app1 moved to a custom path, app2 dropped.
+    let second = [options(PathBuf::from("/custom/app1"))];
+    prune_stale_mounts(&root, &second);
+    assert!(!root.join("app1").exists());
+    assert!(!root.join("app2").exists());
+    // Never touched, it was not in the manifest.
+    assert!(root.join("unrelated").is_dir());
+    assert_eq!(
+      std::fs::read_to_string(root.join(MOUNTS_MANIFEST)).unwrap(),
+      ""
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
 
   #[test]
   fn resolves_users_and_groups_by_name_or_id() {
