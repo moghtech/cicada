@@ -21,16 +21,31 @@ fn ensure_mount_root(
 
   let config = periphery_config();
   let root = &config.default_mount_root;
-  let perm = u32::from_str_radix(
-    config.default_mount_root_perm.trim_start_matches("0o"),
-    8,
-  )
-  .with_context(|| {
-    format!(
-      "Invalid default_mount_root_perm {:?}, expected an octal mode like 0700",
-      config.default_mount_root_perm
+
+  // Mounts which grant other uids access need them to be able to
+  // traverse the root. Configuring a uid means the user intends
+  // exactly that, so without an explicit perm the root opens up
+  // just enough (execute only, no listing) when any mount needs it.
+  let own_uid = unsafe { libc::getuid() };
+  let needs_traversal = all_options.iter().any(|options| {
+    let other_uid = options.uid.is_some_and(|uid| uid != own_uid);
+    (other_uid || !options.allow.is_empty())
+      && options.local_mountpoint.starts_with(root)
+  });
+
+  let perm = match config.default_mount_root_perm.trim() {
+    "" if needs_traversal => 0o711,
+    "" => 0o700,
+    configured => u32::from_str_radix(
+      configured.trim_start_matches("0o"),
+      8,
     )
-  })?;
+    .with_context(|| {
+      format!(
+        "Invalid default_mount_root_perm {configured:?}, expected an octal mode like 0700"
+      )
+    })?,
+  };
 
   let user = resolve_user(&config.default_mount_root_user)?;
   let gid = match config.default_mount_root_group.trim() {
@@ -73,20 +88,12 @@ fn ensure_mount_root(
     }
   );
 
-  // Other users need execute on the root to reach anything under it.
-  let own_uid = unsafe { libc::getuid() };
-  if perm & 0o011 == 0 {
-    for options in all_options {
-      let other_uid = options.uid.is_some_and(|uid| uid != own_uid);
-      if (other_uid || !options.allow.is_empty())
-        && options.local_mountpoint.starts_with(root)
-      {
-        warn!(
-          "Filesystem {} grants access to other uids, but default_mount_root_perm {perm:04o} does not let them traverse {root:?} | consider 0711",
-          options.name
-        );
-      }
-    }
+  // An explicitly configured perm is respected, but flag it when it
+  // locks out uids that mounts were configured for.
+  if needs_traversal && perm & 0o011 == 0 {
+    warn!(
+      "Some filesystems grant access to other uids, but default_mount_root_perm {perm:04o} does not let them traverse {root:?} | consider 0711"
+    );
   }
 
   Ok(())

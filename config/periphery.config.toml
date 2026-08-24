@@ -126,18 +126,19 @@ default_sync_interval = "60s"
 ## Specify the default filesystem mount root when
 ## mount points are ommitted or relative.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT
-## Default: `/cicada`
-default_mount_root = "/cicada"
+## Default: `/run/cicada`
+default_mount_root = "/run/cicada"
 
 ## Permissions to ensure on the default mount root at startup,
 ## as an octal mode. The root is created if missing.
-## The default only lets the periphery user (and root, eg. the
-## container runtime bind mounting sub paths) traverse it. Mounts
-## which configure another `uid` for access by host processes
-## need a traversable root, eg. `0711`.
+## When empty, `0700` is used (only the periphery user, and root, eg.
+## the container runtime bind mounting sub paths, can traverse it),
+## unless a mount grants access to another uid (`uid=` or `allow=`),
+## in which case `0711` (traversable but not listable) is used so
+## those users can reach their files.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT_PERM
-## Default: `0700`
-default_mount_root_perm = "0700"
+## Default: empty (`0700`, or `0711` when a mount needs it)
+# default_mount_root_perm = "0700"
 
 ## User to ensure as owner of the default mount root at startup,
 ## as a name or numeric uid. Empty leaves the owner unchanged.

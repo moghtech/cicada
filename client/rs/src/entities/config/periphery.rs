@@ -268,13 +268,14 @@ pub struct PeripheryConfig {
   /// Permissions to ensure on the default mount root at startup,
   /// as an octal mode. The root is created if missing.
   ///
-  /// The default only lets the periphery user (and root, eg. the
-  /// container runtime bind mounting sub paths) traverse it. Mounts
-  /// which configure another `uid` for access by host processes
-  /// need a traversable root, eg. `0711`.
+  /// When empty, `0700` is used (only the periphery user, and root, eg.
+  /// the container runtime bind mounting sub paths, can traverse it),
+  /// unless a mount grants access to another uid (`uid=` or `allow=`),
+  /// in which case `0711` (traversable but not listable) is used so
+  /// those users can reach their files.
   ///
-  /// Default: `0700`
-  #[serde(default = "default_mount_root_perm")]
+  /// Default: empty (`0700`, or `0711` when a mount needs it)
+  #[serde(default)]
   pub default_mount_root_perm: String,
 
   /// User to ensure as owner of the default mount root at startup,
@@ -326,10 +327,6 @@ fn default_mount_root() -> PathBuf {
   PathBuf::from("/run/cicada")
 }
 
-fn default_mount_root_perm() -> String {
-  String::from("0700")
-}
-
 fn default_sync_interval() -> String {
   String::from("60s")
 }
@@ -346,7 +343,7 @@ impl Default for PeripheryConfig {
       device_name: Default::default(),
       core_public_key: Default::default(),
       default_mount_root: default_mount_root(),
-      default_mount_root_perm: default_mount_root_perm(),
+      default_mount_root_perm: Default::default(),
       default_mount_root_user: Default::default(),
       default_mount_root_group: Default::default(),
       default_sync_interval: default_sync_interval(),
