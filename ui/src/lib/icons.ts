@@ -22,6 +22,7 @@ import {
   History,
   FileLock,
   Info,
+  Settings,
 } from "lucide-react";
 
 export const ICONS = {
@@ -40,6 +41,7 @@ export const ICONS = {
   Permission: FileLock,
   Search,
   Info,
+  Config: Settings,
   Create: Plus,
   Delete: Trash2,
   Add: CirclePlus,
