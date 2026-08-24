@@ -97,10 +97,9 @@ export default function DevicePage() {
             icon={<ICONS.Policy size="1.3rem" />}
             description={
               appliedPolicies.length
-                ? "Policies applied to this device through its groups."
+                ? "All the policies applied to this device through its groups."
                 : "No policies apply to this device. Add it to a group with a policy."
             }
-            withBorder
           >
             {appliedPolicies.length > 0 && (
               <DataTable
@@ -182,7 +181,6 @@ export default function DevicePage() {
           </Section>
 
           <Config
-            withBorder
             title="Config"
             icon={<ICONS.Config size="1.2rem" />}
             original={device}
@@ -202,16 +200,6 @@ export default function DevicePage() {
                   },
                 },
                 {
-                  label: "Public Key",
-                  labelHidden: true,
-                  fields: {
-                    public_key: {
-                      description:
-                        "Set the device public key. Devices sign requests using their configured key-pair.",
-                    },
-                  },
-                },
-                {
                   label: "Groups",
                   labelHidden: true,
                   fields: {
@@ -227,6 +215,16 @@ export default function DevicePage() {
                         />
                       </ConfigItem>
                     ),
+                  },
+                },
+                {
+                  label: "Public Key",
+                  labelHidden: true,
+                  fields: {
+                    public_key: {
+                      description:
+                        "Set the device public key. Devices sign requests using their configured key-pair.",
+                    },
                   },
                 },
               ],

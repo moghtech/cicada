@@ -9,7 +9,6 @@ import {
   Stack,
   Tabs,
   Text,
-  TextInput,
 } from "@mantine/core";
 import { useNavigate } from "react-router-dom";
 import { History } from "lucide-react";
@@ -19,12 +18,14 @@ import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import {
+  Config,
+  ConfigItem,
   EntityHeader,
   EntityPage,
   languageFromPath,
   MonacoEditor,
 } from "mogh_ui";
-import { useEffect, useState } from "react";
+import { useMemo } from "react";
 import InterpolationModeSelector from "@/components/interpolation-mode-selector";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import { ICONS } from "@/lib/icons";
@@ -33,6 +34,17 @@ import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmFileSave from "@/components/confirm-file-save";
 import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import NodePath from "@/components/node-path";
+
+/**
+ * View model for the file Config component.
+ * `perm` is edited as an octal string like `0o644`.
+ */
+interface FileConfig {
+  perm: string;
+  checkpointing: Types.CheckpointingMode;
+  interpolation: Types.InterpolationMode;
+  encryption_key: string;
+}
 
 export default function FilePage({
   filesystem,
@@ -56,16 +68,24 @@ export default function FilePage({
   const inv = useInvalidate();
   const nav = useNavigate();
 
-  const [perm, setPerm] = useState("");
-  useEffect(
-    () => setPerm(node?.perm ? `0o${node?.perm?.toString(8)}` : ""),
-    [node?.perm],
-  );
-
   const [{ data }, setEdit] = useLocalStorage<{ data: string | undefined }>({
     key: `node-${node?.id}-edit-v1`,
     defaultValue: { data: undefined },
   });
+
+  const [update, setUpdate] = useLocalStorage<Partial<FileConfig>>({
+    key: `node-${node?.id}-config-v1`,
+    defaultValue: {},
+  });
+  const original = useMemo<FileConfig>(
+    () => ({
+      perm: node?.perm ? `0o${node.perm.toString(8)}` : "",
+      checkpointing: node?.checkpointing ?? Types.CheckpointingMode.Inherit,
+      interpolation: node?.interpolation ?? Types.InterpolationMode.Inherit,
+      encryption_key: node?.encryption_key ?? "",
+    }),
+    [node],
+  );
 
   // Interpolated contents, fetched separately so failures
   // (missing secrets / environments not granted) show inline.
@@ -102,7 +122,7 @@ export default function FilePage({
   });
 
   const {
-    mutate: updateNodeEncryptionKey,
+    mutateAsync: updateNodeEncryptionKey,
     isPending: updateEncryptionKeyPending,
   } = useWrite("UpdateNodeEncryptionKey", {
     onSuccess: () => {
@@ -162,67 +182,27 @@ export default function FilePage({
           Reset
         </Button>
         <ConfirmFileSave node={node} data={data} setEdit={setEdit} />
-        {node?.id && (
-          <EncryptionKeySelector
-            selected={node?.encryption_key}
-            onSelect={(encryption_key) =>
-              updateNodeEncryptionKey({ id: node.id, encryption_key })
-            }
-            targetProps={{
-              w: { base: "100%", xs: 260 },
-              loading: updateEncryptionKeyPending,
-            }}
-          />
-        )}
-        <TextInput
-          leftSection={
-            <HoverCard position="bottom-start" offset={12}>
-              <HoverCard.Target>
-                <Badge px="0.15rem" py="0.1rem">
-                  <Center>
-                    <ICONS.Permission size="0.9rem" />
-                  </Center>
-                </Badge>
-              </HoverCard.Target>
-              <HoverCard.Dropdown>
-                <Text>File permission</Text>
-              </HoverCard.Dropdown>
-            </HoverCard>
-          }
-          placeholder="0o644"
-          value={perm}
-          onChange={(e) => setPerm(e.target.value)}
-          onKeyDown={(e) => {
-            if (node && perm && e.key === "Enter") {
-              updateNode({ id: node.id, perm: Number(perm) });
-            }
-          }}
-          disabled={!node}
-        />
-        {node && (
-          <>
-            <CheckpointingModeSelector
-              value={node?.checkpointing}
-              onChange={(checkpointing) =>
-                updateNode({ id: node.id, checkpointing })
-              }
-              inherit={filesystem?.checkpointing}
-            />
-            <InterpolationModeSelector
-              value={node?.interpolation}
-              onChange={(interpolation) =>
-                updateNode({ id: node.id, interpolation })
-              }
-              inherit={filesystem?.interpolation}
-            />
-          </>
-        )}
         <Group gap="xs">
           <EnvironmentMultiSelector
             value={environments}
             onChange={setEnvironments}
-            placeholder="Environments"
+            placeholder="Secret Envs"
+            leftSection={
+              <HoverCard position="bottom-start" offset={12}>
+                <HoverCard.Target>
+                  <Badge px="0.15rem" py="0.1rem">
+                    <Center>
+                      <ICONS.Interpolation size="0.9rem" />
+                    </Center>
+                  </Badge>
+                </HoverCard.Target>
+                <HoverCard.Dropdown>
+                  <Text>Select the secret environments for interpolations</Text>
+                </HoverCard.Dropdown>
+              </HoverCard>
+            }
           />
+
           <Tabs
             value={interpolated ? "Interpolated" : "Raw"}
             onChange={(value) =>
@@ -334,6 +314,104 @@ export default function FilePage({
             <CheckpointTable target={{ type: "Node", id: node.id }} />
           </>
         )
+      )}
+
+      {node && (
+        <Config
+          title="Config"
+          icon={<ICONS.Config size="1.2rem" />}
+          original={original}
+          update={update}
+          setUpdate={setUpdate}
+          onSave={async () => {
+            const { perm, encryption_key, ...rest } = update;
+            if (perm || Object.keys(rest).length > 0) {
+              await updateNode({
+                id: node.id,
+                ...rest,
+                perm: perm ? Number(perm) : undefined,
+              });
+            }
+            if (encryption_key !== undefined) {
+              await updateNodeEncryptionKey({ id: node.id, encryption_key });
+            }
+          }}
+          disabled={false}
+          groups={{
+            "": [
+              {
+                label: "Permission",
+                labelHidden: true,
+                fields: {
+                  perm: {
+                    label: "Permission",
+                    description: "The file permission, as an octal like 0o644.",
+                    placeholder: "0o644",
+                  },
+                },
+              },
+              {
+                label: "Checkpointing",
+                labelHidden: true,
+                fields: {
+                  checkpointing: (checkpointing, set) => (
+                    <ConfigItem
+                      label="Checkpointing"
+                      description="Whether to save checkpoints of this file as it changes. Inherit uses the filesystem default."
+                    >
+                      <CheckpointingModeSelector
+                        value={checkpointing}
+                        onChange={(checkpointing) => set({ checkpointing })}
+                        inherit={filesystem?.checkpointing}
+                        w={{ base: "100%", sm: "400" }}
+                      />
+                    </ConfigItem>
+                  ),
+                },
+              },
+              {
+                label: "Interpolation",
+                labelHidden: true,
+                fields: {
+                  interpolation: (interpolation, set) => (
+                    <ConfigItem
+                      label="Interpolation"
+                      description="The secret interpolation syntax for this file. Inherit uses the filesystem default."
+                    >
+                      <InterpolationModeSelector
+                        value={interpolation}
+                        onChange={(interpolation) => set({ interpolation })}
+                        inherit={filesystem?.interpolation}
+                        w={{ base: "100%", sm: "400" }}
+                      />
+                    </ConfigItem>
+                  ),
+                },
+              },
+              {
+                label: "Encryption Key",
+                labelHidden: true,
+                fields: {
+                  encryption_key: (encryption_key, set) => (
+                    <ConfigItem
+                      label="Encryption Key"
+                      description="The key used to encrypt the file contents. Contents are re-encrypted under the new key on save."
+                    >
+                      <EncryptionKeySelector
+                        selected={encryption_key || undefined}
+                        onSelect={(encryption_key) => set({ encryption_key })}
+                        targetProps={{
+                          w: { base: "100%", sm: "400" },
+                          loading: updateEncryptionKeyPending,
+                        }}
+                      />
+                    </ConfigItem>
+                  ),
+                },
+              },
+            ],
+          }}
+        />
       )}
     </EntityPage>
   );

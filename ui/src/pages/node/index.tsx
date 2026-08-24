@@ -1,6 +1,6 @@
 import { useRead } from "@/lib/hooks";
 import { useParams } from "react-router-dom";
-import { lazy } from "react";
+import { lazy, useEffect } from "react";
 import { Center, Text } from "@mantine/core";
 import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 
@@ -15,7 +15,8 @@ const NodePage = () => {
   const n_inode = _inode ? Number(_inode) : undefined;
   const inode = n_inode ?? 1;
 
-  const [interpolated, { toggle }] = useDisclosure();
+  const [interpolated, { toggle, close }] = useDisclosure();
+  useEffect(close, [_filesystem, inode]);
 
   // The page always loads the raw node. The interpolated contents
   // are a separate query on the file page, so an interpolation

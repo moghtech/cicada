@@ -1,9 +1,17 @@
 import ConfirmDelete from "@/components/confirm-delete";
-import { DataTable, EntityHeader, EntityPage, SortableHeader } from "mogh_ui";
+import {
+  Config,
+  ConfigItem,
+  DataTable,
+  EntityHeader,
+  EntityPage,
+  SortableHeader,
+} from "mogh_ui";
 import CreateNode from "@/create/node";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Flex, Group, List, Text } from "@mantine/core";
+import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
 import { Types } from "cicada_client";
@@ -35,11 +43,18 @@ const FolderPage = ({
         nav("/");
       },
     });
-  const { mutate: updateFilesystem } = useWrite("UpdateFilesystem", {
+  const { mutateAsync: updateFilesystem } = useWrite("UpdateFilesystem", {
     onSuccess: () => {
       inv(["ListFilesystems"]);
       notifications.show({ message: "Updated filesystem.", color: "green" });
     },
+  });
+
+  const [update, setUpdate] = useLocalStorage<
+    Partial<Types.FilesystemRecord>
+  >({
+    key: `filesystem-${filesystem?.id}-config-v1`,
+    defaultValue: {},
   });
 
   const children =
@@ -157,36 +172,6 @@ const FolderPage = ({
             </>
           }
         />
-        {node === undefined && filesystem && (
-          <>
-            <EncryptionKeySelector
-              selected={filesystem.encryption_key}
-              onSelect={(encryption_key) =>
-                updateFilesystem({
-                  id: filesystem.id,
-                  encryption_key,
-                })
-              }
-              targetProps={{
-                w: { base: "100%", xs: 260 },
-              }}
-            />
-            <CheckpointingModeSelector
-              value={filesystem.checkpointing}
-              onChange={(checkpointing) =>
-                updateFilesystem({ id: filesystem.id, checkpointing })
-              }
-              excludeInherit
-            />
-            <InterpolationModeSelector
-              value={filesystem.interpolation}
-              onChange={(interpolation) =>
-                updateFilesystem({ id: filesystem.id, interpolation })
-              }
-              excludeInherit
-            />
-          </>
-        )}
       </Group>
 
       <DataTable
@@ -248,6 +233,80 @@ const FolderPage = ({
           },
         ]}
       />
+
+      {node === undefined && filesystem && (
+        <Config
+          title="Config"
+          icon={<ICONS.Config size="1.2rem" />}
+          original={filesystem}
+          update={update}
+          setUpdate={setUpdate}
+          onSave={async () => {
+            await updateFilesystem({ id: filesystem.id, ...update });
+          }}
+          disabled={false}
+          groups={{
+            "": [
+              {
+                label: "Checkpointing",
+                labelHidden: true,
+                fields: {
+                  checkpointing: (checkpointing, set) => (
+                    <ConfigItem
+                      label="Checkpointing"
+                      description="The default checkpointing mode for files in this filesystem."
+                    >
+                      <CheckpointingModeSelector
+                        value={checkpointing}
+                        onChange={(checkpointing) => set({ checkpointing })}
+                        excludeInherit
+                        w={{ base: "100%", sm: "400" }}
+                      />
+                    </ConfigItem>
+                  ),
+                },
+              },
+              {
+                label: "Interpolation",
+                labelHidden: true,
+                fields: {
+                  interpolation: (interpolation, set) => (
+                    <ConfigItem
+                      label="Interpolation"
+                      description="The default secret interpolation syntax for files in this filesystem."
+                    >
+                      <InterpolationModeSelector
+                        value={interpolation}
+                        onChange={(interpolation) => set({ interpolation })}
+                        excludeInherit
+                        w={{ base: "100%", sm: "400" }}
+                      />
+                    </ConfigItem>
+                  ),
+                },
+              },
+              {
+                label: "Encryption Key",
+                labelHidden: true,
+                fields: {
+                  encryption_key: (encryption_key, set) => (
+                    <ConfigItem
+                      label="Encryption Key"
+                      description="The default encryption key for new files created in this filesystem."
+                    >
+                      <EncryptionKeySelector
+                        selected={encryption_key || undefined}
+                        onSelect={(encryption_key) => set({ encryption_key })}
+                        targetProps={{ w: { base: "100%", sm: "400" } }}
+                      />
+                    </ConfigItem>
+                  ),
+                },
+              },
+            ],
+          }}
+        />
+      )}
     </EntityPage>
   );
 };
