@@ -4,7 +4,6 @@ import useDocusaurusContext from "@docusaurus/useDocusaurusContext";
 import Layout from "@theme/Layout";
 import HomepageFeatures from "@site/src/components/HomepageFeatures";
 import styles from "./index.module.css";
-import KomodoLogo from "../components/KomodoLogo";
 import { JSX } from "react";
 
 function HomepageHeader() {
@@ -12,27 +11,33 @@ function HomepageHeader() {
   return (
     <header className={clsx("hero hero--primary", styles.heroBanner)}>
       <div className="container">
-        <div style={{ display: "flex", gap: "1rem", justifyContent: "center" }}>
-          <div style={{ position: "relative" }}>
-            <KomodoLogo width="600px" />
-            <h1
-              className="hero__title"
-              style={{
-                margin: 0,
-                position: "absolute",
-                top: "40%",
-                left: "50%",
-                transform: "translate(-50%, -50%)",
-                color: "white",
-                fontWeight: 600,
-                letterSpacing: "0.1rem",
-              }}
-            >
-              Komodo
-            </h1>
-          </div>
+        <div
+          style={{
+            display: "flex",
+            gap: "1.5rem",
+            justifyContent: "center",
+            alignItems: "center",
+          }}
+        >
+          <img
+            style={{ width: "96px", height: "auto" }}
+            src="img/mogh-512x512.png"
+            alt="Cicada"
+          />
+          <h1
+            className="hero__title"
+            style={{
+              margin: 0,
+              fontWeight: 600,
+              letterSpacing: "0.1rem",
+            }}
+          >
+            Cicada
+          </h1>
         </div>
-        <p className="hero__subtitle">{siteConfig.tagline}</p>
+        <p className="hero__subtitle" style={{ marginTop: "1.5rem" }}>
+          {siteConfig.tagline}
+        </p>
         <div className={styles.buttons}>
           <Link
             className="button button--secondary button--lg"
@@ -48,15 +53,6 @@ function HomepageHeader() {
             to="https://github.com/moghtech/cicada"
           >
             GitHub
-          </Link>
-          <Link
-            className={
-              "button button--secondary button--lg " +
-              styles["mobile-full-grid"]
-            }
-            to="https://github.com/moghtech/cicada#screenshots"
-          >
-            Screenshots
           </Link>
         </div>
       </div>

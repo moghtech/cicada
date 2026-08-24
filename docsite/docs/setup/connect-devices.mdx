@@ -1,0 +1,84 @@
+# Connect Devices
+
+A **device** is any machine running the Cicada **Periphery** agent. Periphery authenticates to Core with an X25519 keypair over a Noise handshake, mounts the [filesystems](../mounts.md) you configure, and keeps them synced.
+
+## Create an onboarding key
+
+Rather than registering every device by hand, create an **onboarding key** in the UI's Access page (admin only). Devices presenting the key register themselves on first start.
+
+- The key is shown **once** at creation — save it then.
+- Devices onboarded with the key are automatically assigned the key's **groups**, which is what ties them to [policies](../access-control.md). Set the groups on the key and every device it onboards comes up with the right access.
+- Keys can be given an expiry (1 day, 7 days, 30 days, or never), and can be disabled or deleted at any time. They are reusable until then — an onboarding key can only ever register devices, nothing else.
+
+## Run Periphery with Docker Compose
+
+The recommended setup uses tmpfs mounts under `/run/cicada`, which needs no special privileges since `/run` is already a RAM-backed tmpfs:
+
+```bash
+wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/periphery.compose.yaml
+docker compose -p cicada-periphery -f cicada/periphery.compose.yaml up -d
+```
+
+Set `CICADA_CORE_ADDRESS`, `CICADA_ONBOARDING_KEY`, `CICADA_DEVICE_NAME` (must be unique), and your `CICADA_FILESYSTEMS` [mount specs](../mounts.md).
+
+```mdx-code-block
+import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
+
+<RemoteCodeFile
+  title="https://github.com/moghtech/cicada/blob/main/compose/periphery.compose.yaml"
+  url="https://raw.githubusercontent.com/moghtech/cicada/main/compose/periphery.compose.yaml"
+  language="yaml"
+/>
+```
+
+On first start, Periphery generates its private key (persisted in the `keys` volume), fetches Core's public key from the `/public_key` route, and registers itself using the onboarding key — retrying every few seconds until Core is reachable. Once the device exists, the onboarding key is no longer needed; the device authenticates with its own keypair from then on.
+
+### FUSE mode
+
+For [FUSE mounts](../mounts.md#fuse-mounts), the container needs the `/dev/fuse` device, `CAP_SYS_ADMIN`, a custom AppArmor profile, and an `rshared` bind of the mount root so mounts propagate to the host:
+
+```bash
+wget https://raw.githubusercontent.com/moghtech/cicada/main/compose/apparmor-docker-cicada
+sudo cp apparmor-docker-cicada /etc/apparmor.d/docker-cicada
+sudo apparmor_parser -r -W /etc/apparmor.d/docker-cicada
+```
+
+```mdx-code-block
+<RemoteCodeFile
+  title="https://github.com/moghtech/cicada/blob/main/compose/fuse.periphery.compose.yaml"
+  url="https://raw.githubusercontent.com/moghtech/cicada/main/compose/fuse.periphery.compose.yaml"
+  language="yaml"
+/>
+```
+
+The compose file includes a `mountpoint -q` healthcheck — point dependent containers at it with `depends_on: condition: service_healthy` so they only start once their config files exist.
+
+## Run the binary directly
+
+Periphery is a single static-config binary, `cperiphery`. Configure it with `CICADA_*` environment variables, or point `CICADA_CONFIG_PATH` at a TOML config file:
+
+```toml
+# /etc/cicada/periphery.config.toml
+core_address = "https://cicada.example.com"
+private_key = "file:/etc/cicada/keys/periphery.key"
+onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
+device_name = "app-server-1"
+
+filesystems = [
+  "app|env=base,prod|uid=1000",
+]
+```
+
+```bash
+CICADA_CONFIG_PATH=/etc/cicada/periphery.config.toml cperiphery
+```
+
+The private key file is generated on first run if it doesn't exist. On shutdown (SIGTERM), Periphery pushes any pending `rw` changes, clears tmpfs contents (unless `clear=false`), and leaves the mounts themselves in place.
+
+:::info
+If Core uses a certificate from your own CA, mount the root certificate into the container at `/usr/local/share/ca-certificates/root_ca.crt` — the entrypoint runs `update-ca-certificates` on start. For testing only, `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=true` skips verification.
+:::
+
+## Managing devices
+
+Devices appear in the UI's Access page. Disabling a device instantly cuts off all of its file access; its groups can be edited at any time to change what its policies grant. Deleting a device requires it to re-onboard before it can connect again.

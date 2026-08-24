@@ -4,15 +4,15 @@ import Link from "@docusaurus/Link";
 import styles from "./styles.module.css";
 import { JSX } from "react";
 import {
-  Layers,
-  Server,
-  Hammer,
   type LucideIcon,
-  Route,
-  FolderSync,
-  Component,
-  Terminal,
+  FolderTree,
+  KeyRound,
+  Braces,
+  MemoryStick,
   Shield,
+  Lock,
+  History,
+  Server,
   Code,
 } from "lucide-react";
 
@@ -25,105 +25,105 @@ type FeatureItem = {
 
 const FeatureList: FeatureItem[] = [
   {
-    title: "Unlimited Servers",
-    icon: Server,
-    to: "/docs/setup/connect-servers",
+    title: "Central Filesystems",
+    icon: FolderTree,
+    to: "/docs/filesystems",
     description: (
       <>
-        Connect all your servers, monitor CPU, memory, and disk usage, alert on
-        thresholds, and open shell sessions from the browser.
+        Define trees of config files once, centrally, and mount them on any
+        number of devices. No repos to clone, no files to copy around.
       </>
     ),
   },
   {
-    title: "Stacks and Containers",
-    icon: Layers,
-    to: "/docs/deploy/compose",
+    title: "Scoped Secrets",
+    icon: KeyRound,
+    to: "/docs/secrets",
     description: (
       <>
-        Deploy and manage containers and compose stacks across all your
-        servers. View status and logs, connect to container shells, and
-        orchestrate with automations.
+        Store secrets in environments like base, dev, and prod. Layer
+        environments per deployment, and rotate a value once to update every
+        device on its next sync.
       </>
     ),
   },
   {
-    title: "Docker Swarm",
-    icon: Component,
-    to: "/docs/swarm",
+    title: "Secret Templates",
+    icon: Braces,
+    to: "/docs/templates",
     description: (
       <>
-        Manage multiple swarms through a single entrypoint.
-        View connected nodes, deploy services and stacks, and
-        manage swarm configs and secrets.
+        Reference secrets inline from any config file. Values are resolved at
+        delivery time, so templates stay identical across environments and
+        secrets stay out of your files.
       </>
     ),
   },
   {
-    title: "Build Images",
-    icon: Hammer,
-    to: "/docs/build",
+    title: "In-Memory Delivery",
+    icon: MemoryStick,
+    to: "/docs/mounts",
     description: (
       <>
-        Automatically build images from git repos and push them to your registry for distribution.
-        Integrated with AWS spot instances for unlimited capacity.
+        Files are delivered to RAM-backed tmpfs mounts, or served live over
+        FUSE. Secrets never touch disk, and bind mounts carry them straight
+        into containers.
       </>
     ),
   },
   {
-    title: "Procedures and Actions",
-    icon: Route,
-    to: "/docs/automate/procedures",
-    description: (
-      <>
-        Chain executions into multi-stage procedures. Create scripts calling the Komodo API
-        using the built-in editor for complex automations.
-      </>
-    ),
-  },
-  {
-    title: "Declarative Resource Sync",
-    icon: FolderSync,
-    to: "/docs/automate/sync-resources",
-    description: (
-      <>
-        Define all your resources as TOML files in a git repo and sync them to
-        Komodo, keeping your infrastructure in version control.
-      </>
-    ),
-  },
-  {
-    title: "Browser Terminals",
-    icon: Terminal,
-    to: "/docs/terminals",
-    description: (
-      <>
-        Open persistent shell sessions on servers and containers directly from
-        the browser. Multiple named sessions, shared access,
-        and scriptable via Actions.
-      </>
-    ),
-  },
-  {
-    title: "Role-Based Access Control",
+    title: "Central Access Control",
     icon: Shield,
-    to: "/docs/configuration/permissioning",
+    to: "/docs/access-control",
     description: (
       <>
-        Granular permissions with user groups, per-resource access levels, and
-        resource type restrictions. Control who can view or change every resource.
+        Policies grant groups of users and devices access to specific
+        filesystems and secret environments, read-only or read-write.
+        Disable a device to cut its access instantly.
       </>
     ),
   },
   {
-    title: "API, CLI, and Client Libraries",
+    title: "Encrypted at Rest",
+    icon: Lock,
+    to: "/docs/encryption",
+    description: (
+      <>
+        Envelope encryption with named keys. Memory keys are never persisted —
+        database access alone yields only ciphertext.
+      </>
+    ),
+  },
+  {
+    title: "Checkpoints",
+    icon: History,
+    to: "/docs/checkpoints",
+    description: (
+      <>
+        Automatic version history on files and secrets, with named checkpoints
+        for known-good states. Deletes archive instead of destroy.
+      </>
+    ),
+  },
+  {
+    title: "Unlimited Devices",
+    icon: Server,
+    to: "/docs/setup/connect-devices",
+    description: (
+      <>
+        A small stateless agent mounts your filesystems on each machine.
+        Onboarding keys let whole fleets self-register with the right groups.
+      </>
+    ),
+  },
+  {
+    title: "API and Client Libraries",
     icon: Code,
     to: "/docs/ecosystem/api",
     description: (
       <>
-        Full OpenAPI spec, a dedicated CLI, and typesafe client libraries for
-        Rust and TypeScript. Integrate Komodo into any workflow or build your own
-        tooling.
+        Full OpenAPI spec served by Core itself, typesafe Rust and TypeScript
+        clients, and a Terraform provider to manage everything as code.
       </>
     ),
   },

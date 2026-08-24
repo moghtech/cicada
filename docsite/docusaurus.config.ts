@@ -14,7 +14,6 @@ const config: Config = {
   url: "https://mogh.tech",
   // Set the /<baseUrl>/ pathname under which your site is served
   // For GitHub pages deployment, it is often '/<projectName>/'
-  // baseUrl: "/komodo/",
   baseUrl: "/cicada/",
 
   // GitHub pages deployment config.
@@ -68,7 +67,7 @@ const config: Config = {
   ],
 
   themeConfig: {
-    image: "img/monitor-lizard.png",
+    image: "img/mogh-512x512.png",
     docs: {
       sidebar: {
         autoCollapseCategories: true,
@@ -90,7 +89,7 @@ const config: Config = {
           label: "Docs",
         },
         {
-          href: "https://opencollective.com/komodo",
+          href: "https://opencollective.com/cicada",
           label: "Donate",
           position: "right",
         },
@@ -114,15 +113,15 @@ const config: Config = {
           items: [
             { label: "Getting Started", to: "/docs/intro" },
             { label: "Setup", to: "/docs/setup" },
-            { label: "Resources", to: "/docs/resources" },
+            { label: "Secrets", to: "/docs/secrets" },
           ],
         },
         {
           title: "Ecosystem",
           items: [
-            { label: "CLI", to: "/docs/ecosystem/cli" },
             { label: "API", to: "/docs/ecosystem/api" },
-            { label: "Community", to: "/docs/ecosystem/community" },
+            { label: "Terraform", to: "/docs/ecosystem/terraform" },
+            { label: "Development", to: "/docs/ecosystem/development" },
           ],
         },
         {
@@ -130,7 +129,6 @@ const config: Config = {
           items: [
             { label: "GitHub", href: "https://github.com/moghtech/cicada" },
             { label: "Donate", href: "https://opencollective.com/cicada" },
-            { label: "Demo", href: "https://demo.komo.do" },
           ],
         },
       ],

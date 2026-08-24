@@ -1,105 +1,86 @@
 # Advanced Setup
 
-Additional configuration options for Komodo Core and Periphery, including custom certificate authorities, OAuth/OIDC providers, and mounted config files.
+This page covers Core configuration beyond the quick start. The full annotated config files live in the repo: [core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml).
 
-## Custom Certificate Authorities
+## Configuration sources
 
-In order to communicate with companion services on private networks,
-such as OIDC and git providers,
-**Komodo Core and Periphery may both need to trust one or more custom CAs**.
+Core and Periphery read configuration from environment variables and config files, with env vars taking priority. Every file option has a `CICADA_*` env var equivalent (e.g. `host` → `CICADA_HOST`), and secret-bearing options also accept a `_FILE` variant pointing at a file (e.g. `CICADA_DATABASE_PASSWORD_FILE`) for use with docker secrets.
 
-**Starting in V2**, Both the Komodo Core and Periphery images will automatically `update-ca-certificates` on startup,
-just mount any required root certificates inside `/usr/local/share/ca-certificates`:
+- `CICADA_CONFIG_PATHS` — files or folders to load config from (Core default: `/config`). TOML, JSON, and YAML are all supported.
+- `CICADA_CONFIG_KEYWORDS` — when folders are given, only files matching these wildcard patterns are loaded (default `*config.*`).
+- `CICADA_MERGE_NESTED_CONFIG` / `CICADA_EXTEND_CONFIG_ARRAYS` — control how multiple config files combine (both default `true`).
 
-```yaml
-    volumes:
-      ## ... (unchanged)
-      ## Mount custom root CA certificates to trust individually
-      - /path/to/root_ca1.crt:/usr/local/share/ca-certificates/root_ca1.crt
-      - /path/to/root_ca2.crt:/usr/local/share/ca-certificates/root_ca2.crt
-      ## OR the whole folder is fine too.
-      - /path/to/custom-certs:/usr/local/share/ca-certificates
+A `.env` file in the working directory is also loaded.
+
+## Authentication providers
+
+Local username/password login is enabled with `local_auth = true`. OAuth and OIDC providers are configured alongside it — the `host` must match the URL your users reach Cicada on, since it is used for the redirect URLs.
+
+```toml
+local_auth = true
+
+oidc.enabled = true
+oidc.provider = "https://your-provider.internal/application/o/cicada"
+oidc.client_id = "cicada"
+oidc.client_secret = "..."   # optional with PKCE-only providers
+
+github_oauth.enabled = true
+github_oauth.client_id = "..."
+github_oauth.client_secret = "..."
+
+google_oauth.enabled = true
+google_oauth.client_id = "..."
+google_oauth.client_secret = "..."
 ```
 
-## OIDC / OAuth2
+Users can additionally enroll **passkeys** and **TOTP** two-factor from their profile once signed in.
 
-To enable OAuth2 login, you must create a client on the respective OAuth provider,
-for example [GitHub](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
-or [Google](https://developers.google.com/identity/protocols/oauth2).
+User registration behavior:
 
-Komodo also supports self hosted OAuth2 providers like [Authentik](https://docs.goauthentik.io/docs/providers/oauth2/), [Gitea](https://docs.gitea.com/development/oauth2-provider) and [Keycloak](https://www.keycloak.org).
+- `enable_new_users = true` — new sign-ups are enabled immediately (default: registered but disabled until an admin enables them).
+- `disable_user_registration = true` — no sign-ups at all after the first user.
+- `lock_login_credentials_for = ["username", ...]` — prevent specific users (or `["__ALL__"]`) from changing their username/password; useful when identities are managed by your OIDC provider.
 
-- Komodo uses the `web application` login flow.
-- The redirect uri is:
-	- `<KOMODO_HOST>/auth/github/callback` for GitHub.
-	- `<KOMODO_HOST>/auth/google/callback` for Google.
-	- `<KOMODO_HOST>/auth/oidc/callback` for OIDC.
+## Sessions
 
-### Authentik
-
-Check out the [Authentik integration docs](https://integrations.goauthentik.io/infrastructure/komodo/).
-
-### Keycloak
-- Create an [OIDC client](https://www.keycloak.org/docs/latest/server_admin/index.html#proc-creating-oidc-client_server_administration_guide) in Keycloak.
-  - Note down the `Client ID` that you enter (e.g.: "komodo"), you will need it for Komodo configuration
-  - `Valid Redirect URIs`: use `<KOMODO_HOST>/auth/oidc/callback` and substitute `<KOMODO_HOST>` with your Komodo url.
-  - Turn `Client authentication` to `On`.
-  - After you finished creating the client, open it and go to `Credentials` tab and copy the `Client Secret`
-- Edit your environment variables for komodo core docker container and set the following:
-  - `KOMODO_OIDC_ENABLED=true`
-  - `KOMODO_OIDC_PROVIDER=https://<your Keycloak url>/realms/master` or replace `master` with another realm if you don't want to use the default one
-  - `KOMODO_OIDC_CLIENT_ID=...` what you specified as `Client ID`
-  - `KOMODO_OIDC_CLIENT_SECRET=...` that you copied from Keycloak
-
-## Limit Periphery IPs
-
-If using a reverse proxy with Komodo Core, you can limit the IPs which can connect to the Periphery endpoint. For example with Caddy:
-
-```nginx
-(reject-ips) {
-	@externalIp not remote_ip 192.168.0.0/16 12.34.56.78/32
-	respond @externalIp 403
-}
-
-komodo.example.com {
-	handle /ws/periphery {
-		import reject-ips
-		reverse_proxy komodo-core:9120
-	}
-	handle {
-		reverse_proxy komodo-core:9120
-	}
-}
-```
-:::note
-Your reverse proxy should set `X-FORWARDED-HOST` header to your Komodo Core domain, which caddy does by default.
-:::
-
-## Mount a Config File
-
-If you prefer to keep sensitive information out of environment variables, you can optionally
-write a config file on your host, and mount it to `/config/config.toml` in the Komodo core container.
-
-The configuration can also be passed as **YAML** or **JSON**.
-You can use it-tools to convert this TOML file to your preferred format:
-  - YAML: https://it-tools.tech/toml-to-yaml
-  - JSON: https://it-tools.tech/toml-to-json
-
-:::info
-Configuration can still be passed in environment variables, and will take precedent over what is passed in the file.
-:::
-
-Quick download to `./komodo/core.config.toml`:
-```bash
-wget -P komodo https://raw.githubusercontent.com/moghtech/komodo/main/config/core.config.toml
+```toml
+jwt_secret = "..."   # empty: random secret generated each startup
+jwt_ttl = "1-day"
 ```
 
-```mdx-code-block
-import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
+With an empty `jwt_secret`, all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
 
-<RemoteCodeFile
-	title="https://github.com/moghtech/komodo/blob/main/config/core.config.toml"
-	url="https://raw.githubusercontent.com/moghtech/komodo/main/config/core.config.toml"
-	language="toml"
-/>
+Login attempts are rate limited per client IP (`5` failed attempts per `15` seconds by default) — tune with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or set `auth_rate_limit_disabled = true` behind your own protection. When Core sits behind a reverse proxy, the client IP is taken from `X-Forwarded-For` / `X-Real-IP`.
+
+## HTTPS
+
+Core serves plain HTTP on port `9220` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly:
+
+```toml
+ssl_enabled = true
+ssl_key_file = "/config/ssl/key.pem"
+ssl_cert_file = "/config/ssl/cert.pem"
 ```
+
+On the Periphery side, keep `core_connect_timeout_secs` (default `5`) and `core_request_timeout_secs` (default `10`) low — filesystem operations are served by synchronous calls to Core, and long timeouts mean every file read hangs that long when Core is unreachable.
+
+## Database
+
+```toml
+database.uri = "postgres://cicada-database:5432/cicada"
+database.username = "cicada"     # overrides credentials in the uri
+database.password = "..."
+```
+
+If the configured database does not exist, Core creates it on startup (the user needs the `CREATEDB` privilege — or create it manually). Migrations are embedded in the binary and run automatically.
+
+## Logging
+
+```toml
+logging.level = "info"        # off / error / warn / info / debug / trace
+logging.stdio = "standard"    # standard / json / none
+logging.otlp_endpoint = ""    # export traces via OpenTelemetry OTLP
+pretty_startup_config = true  # multi-line startup config log
+```
+
+Both Core and Periphery log their (sanitized) resolved config on startup — useful for verifying what actually got loaded. `unsafe_unsanitized_startup_config = true` logs it unredacted; never leave that on.

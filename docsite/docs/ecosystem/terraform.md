@@ -1,0 +1,60 @@
+# Terraform Provider
+
+The Cicada Terraform/OpenTofu provider manages your Cicada resources as code — filesystems, files, secrets, policies, devices, encryption keys, onboarding keys, and users. It lives in the [`terraform/` directory of the repo](https://github.com/moghtech/cicada/tree/main/terraform).
+
+```hcl
+provider "cicada" {
+  address    = "https://cicada.example.com"
+  api_key    = var.cicada_api_key    # or CICADA_API_KEY
+  api_secret = var.cicada_api_secret # or CICADA_API_SECRET
+}
+
+resource "cicada_filesystem" "app" {
+  name          = "app"
+  interpolation = "CurlyBrackets"
+}
+
+resource "cicada_secret" "db_password" {
+  name        = "DB_PASSWORD"
+  environment = "prod"
+  data        = var.db_password
+}
+
+resource "cicada_node" "env" {
+  filesystem = cicada_filesystem.app.id
+  name       = "app.env"
+  kind       = "File"
+  perm       = "0600"
+  data       = "DB_PASSWORD={{DB_PASSWORD}}\n"
+}
+
+resource "cicada_policy" "app_servers" {
+  name         = "app-servers"
+  groups       = ["app-servers"]
+  filesystems  = [cicada_filesystem.app.id]
+  environments = ["prod"]
+}
+
+resource "cicada_onboarding_key" "app_servers" {
+  name   = "app-servers"
+  groups = ["app-servers"]
+}
+
+output "onboarding_key" {
+  value     = cicada_onboarding_key.app_servers.private_key
+  sensitive = true
+}
+```
+
+With that applied, any machine started with the onboarding key comes up in the `app-servers` group, is granted the `app` filesystem and `prod` secrets by policy, and can mount fully-resolved config — infrastructure-as-code end to end.
+
+The provider authenticates with an API key pair or JWT (most resources require an admin user), and matching **data sources** exist for every resource — including `cicada_node` looked up by filesystem + path with optional interpolation, and `cicada_environments` to enumerate secret environments.
+
+A few things to know:
+
+- All resources support `import` by id (e.g. `tofu import cicada_filesystem.app fs_01m0...`).
+- `cicada_onboarding_key.private_key` is returned only at creation and kept (sensitive) in state; `expires` cannot be changed after creation.
+- `cicada_encryption_key` can only update its name in place, and Core refuses to delete a key still referenced by data — use `create_before_destroy` when rotating.
+- In `EnvVar` interpolation mode, write placeholders as `$${SECRET}` in HCL, since Terraform claims the `${...}` syntax for itself.
+
+A full worked example covering every resource and data source is in [`terraform/examples/main.tf`](https://github.com/moghtech/cicada/blob/main/terraform/examples/main.tf).

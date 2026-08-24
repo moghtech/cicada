@@ -1,0 +1,86 @@
+# Mounting on Devices
+
+The Periphery agent delivers [filesystems](./filesystems.md) to a device by mounting them locally. Mounts are declared in the Periphery config (or the `CICADA_FILESYSTEMS` env var) using a compact spec syntax:
+
+```toml
+default_mount_root = "/run/cicada"
+filesystems = [
+  "app1",                                      # tmpfs mount at /run/cicada/app1
+  "app2|mount=/custom/app2|uid=1000|rw=true",  # custom mountpoint, owned by uid 1000, writable
+  "app3|kind=fuse",                            # served live over FUSE
+  "app4|env=base,prod",                        # interpolate secrets from 'base', overlaid by 'prod'
+  "netbird|path=conf/config.yaml",             # deliver a single file from the filesystem
+]
+```
+
+When passing specs through the `CICADA_FILESYSTEMS` env var, separate them with `;` or newlines (a `,` separates list values *inside* a spec):
+
+```bash
+CICADA_FILESYSTEMS="app1|env=base,prod; app2|mount=/custom/app2"
+```
+
+## Spec parameters
+
+A spec starts with the filesystem **name or id**, followed by `|`-separated `key=value` parameters in any order.
+
+| Parameter | Aliases | Default | Meaning |
+|---|---|---|---|
+| `mount=` | `local=` | see below | Local mountpoint. Absolute, or relative to `$default_mount_root/$name`. |
+| `path=` | `folder=`, `file=`, `remote=` | whole filesystem | Deliver only this sub-path of the filesystem — a folder, or a single file. |
+| `kind=` | `type=` | `tmpfs` | Mount implementation: `tmpfs` or `fuse`. |
+| `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, in order — later wins. See [Secrets](./secrets.md). |
+| `rw=` | | `false` | Sync local changes back to Cicada (tmpfs only). |
+| `interpolated=` | | `!rw` | Deliver interpolated contents vs the raw templates. See [Templates](./templates.md). |
+| `uid=` | | periphery user | Owner uid for delivered files. |
+| `gid=` | | same as `uid` | Owner gid for delivered files. |
+| `allow=` | | none | Extra uids granted access (FUSE only), comma-separated. Read-only unless suffixed `:rw`, e.g. `allow=1001:rw,1002`. |
+| `sync=` | `interval=` | `default_sync_interval` (`60s`) | Tmpfs re-sync interval: `90` (seconds), `30s`, `5m`, `2h`, `1d`. |
+| `clear=` | | `true` | Clear tmpfs contents (truncate files) on Periphery shutdown. |
+
+Mountpoint resolution: with no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `path=` is given, its last component is appended — `netbird|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`.
+
+## Tmpfs mounts
+
+The default mount kind syncs the filesystem contents into a **RAM-backed tmpfs** — initially, then on every `sync` interval. Secrets and config exist only in memory; nothing is ever written to disk.
+
+- If the mountpoint is already on a tmpfs, it is used as-is with no special privileges. The default mount root `/run/cicada` sits under `/run`, which is a tmpfs on any systemd distro — so the out-of-the-box setup needs no extra capabilities.
+- Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`.
+- Single-file delivery (`path=` naming a file) requires the target to already be under an existing tmpfs.
+
+### Lifecycle
+
+The tmpfs lifecycle is deliberately **independent of Periphery**: an existing tmpfs is reused on start, and on shutdown the contents are cleared (files truncated) while the mount itself is left in place. This means bind mounts into running containers stay valid across Periphery restarts and upgrades — the files reappear as soon as the agent is back.
+
+Set `clear=false` to keep contents available while Periphery is down (for services that must survive an agent outage). Sync state is then kept alongside in a `.cicada-base` file, so with `rw=true`, edits made while Periphery wasn't running are still pushed on the next start.
+
+Entries Periphery created under `default_mount_root` for filesystems that are no longer configured are cleaned up on start. They are tracked in a `.cicada-mounts` file, so nothing else in the directory is ever touched.
+
+### Writable mounts
+
+With `rw=true`, local changes are pushed back to Cicada on each sync — turning a mount into an editing surface for the filesystem. If a file changed both locally and in Cicada between syncs, the Cicada version wins. Writable mounts always operate on raw templates: `rw=true` cannot be combined with `interpolated=true`, since syncing back resolved files would leak secret values into the source templates.
+
+## FUSE mounts
+
+`kind=fuse` serves the filesystem live: **every read hits Cicada Core**, so devices always see the current contents with no sync delay. The trade-off is a hard runtime dependency on Core availability — reads block until the Core request completes or times out. Keep `core_connect_timeout_secs` / `core_request_timeout_secs` low in the Periphery config so filesystem operations fail fast when Core is unreachable.
+
+## Local file permissions
+
+Delivered files are owned by the Periphery user by default, or by `uid=` / `gid=` when set (`gid` falls back to `uid`). Per-file modes come from the file's `perm` setting in Cicada ([defaults](./filesystems.md): `0755` folders, `0644` files). On FUSE mounts, the `allow=` list grants additional uids access, read-only unless marked `:rw` — tmpfs mounts ignore `allow=`, since access there is governed by plain file ownership and modes.
+
+The mount root itself is kept locked down: Periphery ensures `0700` on `default_mount_root` at startup (only the periphery user and root can traverse it), relaxing to `0711` — traversable but not listable — only when a mount grants access to another uid. The root's owner and permissions can be overridden with `default_mount_root_perm`, `default_mount_root_user`, and `default_mount_root_group`.
+
+## Delivering to containers
+
+Since a tmpfs mount is just a directory, delivering secrets to a container is a plain bind mount:
+
+```yaml
+services:
+  app:
+    image: your-org/app
+    volumes:
+      - /run/cicada/app1/config.yaml:/etc/app/config.yaml:ro
+```
+
+Because the tmpfs survives Periphery restarts, the container's view of the file stays stable. Dependent containers can gate their startup on the mount being ready with a healthcheck like `mountpoint -q /run/cicada/app1` on the Periphery container.
+
+Periphery itself also runs fine as a container. In tmpfs mode, bind the host's mount root into the container (`/run/cicada:/run/cicada`) — since `/run` is already a tmpfs, no privileges are needed. FUSE mode needs more: the `/dev/fuse` device, `CAP_SYS_ADMIN`, an AppArmor profile allowing fuse mounts, and an `rshared` bind of the mount root so mounts propagate back to the host. See [Connect Devices](./setup/connect-devices.mdx) for ready-made compose files for both modes.

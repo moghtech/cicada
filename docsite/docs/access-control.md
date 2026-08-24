@@ -1,0 +1,66 @@
+# Access Control
+
+Cicada's access model is built from four pieces: **users** and **devices** are the actors, **groups** tie them together, and **policies** grant groups access to [filesystems](./filesystems.md) and [secret environments](./secrets.md).
+
+```
+users ─┐                ┌─ filesystems  (read, or read + write)
+       ├─ groups ─ policies ─┤
+devices ┘               └─ secret environments  (interpolate, or + manage)
+```
+
+## Users
+
+User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor — see [Advanced Setup](./setup/advanced.mdx). Three flags govern what a user can do:
+
+- **enabled** — disabled users cannot log in and have no API access. New sign-ups start disabled until an admin enables them (unless `enable_new_users` is set).
+- **admin** — full API access; admins bypass policy checks entirely.
+- **super admin** — can grant and revoke *other* users' admin and super admin flags. Users cannot change their own.
+
+The first user to sign up on a fresh installation automatically becomes an enabled super admin.
+
+API keys let scripts and integrations act as a user: each key is a `key` / `secret` pair carrying the full permissions of the user who created it, and can be individually disabled, expired, or deleted.
+
+## Devices
+
+A device is a machine running the Periphery agent, authenticated by its public key. Disabled devices cannot access any files. Devices get their groups either from an admin, or automatically from the [onboarding key](./setup/connect-devices.mdx) that registered them.
+
+## Groups
+
+A group is just a name — there is nothing to create. Assign the same group name to users, devices, onboarding keys, and policies, and it connects them. The Groups page in the UI shows every group with the users, devices, policies, and onboarding keys attached to it.
+
+## Policies
+
+A **policy** grants its groups access to resources:
+
+| Field | Grants |
+|---|---|
+| `filesystems` | Read access to these filesystems' contents |
+| `filesystem_write` | Also create, edit, move, and delete files in them |
+| `environments` | Read secrets in these environments and interpolate them into files |
+| `secret_write` | Also create, update, and delete secrets in them |
+
+Access to secrets is scoped by environment on both axes: a group granted `environments: ["base", "prod"]` without `secret_write` can resolve and read those secrets but never modify them, and no policy combination gives it so much as a listing of secrets in any other environment.
+
+Policies are additive — a client's effective access is the union of all enabled policies covering its groups. There are no deny rules. Disabling a policy instantly revokes what it granted.
+
+Everything *not* covered by policies — managing users, devices, policies themselves, onboarding keys, [encryption keys](./encryption.md), and [checkpoints](./checkpoints.md) — is reserved for admins.
+
+## Example: separating duties
+
+```
+policy "dev-team"
+  groups:        ["developers"]
+  filesystems:   [app]            filesystem_write: true
+  environments:  ["base", "dev"]  secret_write: true
+
+policy "prod-servers"
+  groups:        ["prod-servers"]
+  filesystems:   [app]            filesystem_write: false
+  environments:  ["base", "prod"] secret_write: false
+
+policy "prod-operators"
+  groups:        ["operators"]
+  environments:  ["prod"]         secret_write: true
+```
+
+Developers edit templates and manage dev secrets, but can't touch `prod` values. Production devices (onboarded with a key carrying the `prod-servers` group) deliver fully-resolved config, but can't modify anything. Operators rotate prod secrets without needing filesystem access at all — and nobody outside `prod-servers`, `operators`, and admins can read a prod secret.

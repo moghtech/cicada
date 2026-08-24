@@ -4,14 +4,14 @@ import styles from "./styles.module.css";
 
 const quickLinks = [
   { label: "Getting Started", to: "/docs/intro" },
-  { label: "Setup Komodo Core", to: "/docs/setup" },
-  { label: "Connect Servers", to: "/docs/setup/connect-servers" },
-  { label: "Docker Compose", to: "/docs/deploy/compose" },
-  { label: "Deploy Containers", to: "/docs/deploy/containers" },
-  { label: "Docker Swarm", to: "/docs/swarm" },
-  { label: "Build Images", to: "/docs/build" },
-  { label: "Procedures and Actions", to: "/docs/automate/procedures" },
-  { label: "Sync Resources", to: "/docs/automate/sync-resources" },
+  { label: "Setup Cicada Core", to: "/docs/setup" },
+  { label: "Connect Devices", to: "/docs/setup/connect-devices" },
+  { label: "Filesystems", to: "/docs/filesystems" },
+  { label: "Secrets and Environments", to: "/docs/secrets" },
+  { label: "Templates", to: "/docs/templates" },
+  { label: "Mounting on Devices", to: "/docs/mounts" },
+  { label: "Access Control", to: "/docs/access-control" },
+  { label: "Encryption Keys", to: "/docs/encryption" },
 ];
 
 export default function SearchBarWrapper(props: any) {
