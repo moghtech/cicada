@@ -183,6 +183,7 @@ export default function SecretsPage() {
               <EditSecretModal
                 id={row.original.id}
                 name={row.original.name}
+                environment={row.original.environment}
                 write={canWrite(row.original.environment)}
               />
             ),

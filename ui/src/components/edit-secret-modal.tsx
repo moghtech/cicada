@@ -2,6 +2,7 @@ import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import {
   Button,
   Center,
+  Group,
   Loader,
   Modal,
   Stack,
@@ -16,6 +17,7 @@ import { ICONS } from "@/lib/icons";
 export interface EditSecretModalProps {
   id: string;
   name: string;
+  environment: string;
   /// Without write access the modal only displays the data.
   write: boolean;
 }
@@ -23,6 +25,7 @@ export interface EditSecretModalProps {
 export default function EditSecretModal({
   id,
   name,
+  environment,
   write,
 }: EditSecretModalProps) {
   const [opened, { open, close }] = useDisclosure(false);
@@ -57,7 +60,14 @@ export default function EditSecretModal({
           setEdited(undefined);
           close();
         }}
-        title={<Text fz="h2">{name} - Data</Text>}
+        title={
+          <Group align="center">
+            <Text fz="lg">{name}</Text>
+            <Text fz="md" c="dimmed">
+              Env: {environment}
+            </Text>
+          </Group>
+        }
         size="xl"
       >
         {isPending || saving ? (
