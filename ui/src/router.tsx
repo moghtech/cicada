@@ -28,6 +28,7 @@ const Secret = lazy(() => import("@/pages/secret"));
 const EncryptionKeys = lazy(() => import("@/pages/encryption-keys"));
 const EncryptionKey = lazy(() => import("@/pages/encryption-key"));
 const UserDisabled = lazy(() => import("@/pages/user-disabled"));
+const Archive = lazy(() => import("@/pages/archive"));
 
 export const Router = () => {
   // Handle exchange token loop to avoid showing login flash
@@ -69,6 +70,7 @@ export const Router = () => {
               element={<EncryptionKey />}
             />
             <Route path="secrets" element={<Secrets />} />
+            <Route path="archive" element={<Archive />} />
             <Route path="secrets/:secret" element={<Secret />} />
           </Route>
         </Route>

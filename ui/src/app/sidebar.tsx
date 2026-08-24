@@ -1,7 +1,15 @@
 import FilesystemTree from "@/components/filesystem-tree";
 import { useRead, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Button, Divider, Group, ScrollArea, Stack, Text } from "@mantine/core";
+import {
+  Button,
+  ButtonProps,
+  Divider,
+  Group,
+  ScrollArea,
+  Stack,
+  Text,
+} from "@mantine/core";
 import { filterBySplit, SearchInput } from "mogh_ui";
 import { ReactNode, useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
@@ -18,6 +26,7 @@ export default function Sidebar({ close }: { close: () => void }) {
   const encryptionPage = location.pathname.startsWith("/encryption-keys");
   const secretPage = location.pathname.startsWith("/secrets");
   const filesystemPage = location.pathname.startsWith("/filesystems");
+  const archivePage = location.pathname.startsWith("/archive");
   const { filesystem: selectedFilesystem, inode: _selectedInode } =
     useParams() as {
       filesystem?: string;
@@ -35,7 +44,15 @@ export default function Sidebar({ close }: { close: () => void }) {
   const selectedInode = nSelectedInode ? nSelectedInode : undefined;
 
   return (
-    <Stack justify="space-between" gap="md" h="96%" m="xl" mt="24" mr="md">
+    <Stack
+      justify="space-between"
+      gap="md"
+      h="96%"
+      m="xl"
+      mt="24"
+      mb="24"
+      mr="md"
+    >
       {/* TOP AREA (scrolling) */}
       <ScrollArea>
         <Stack gap="0.15rem" mr="md">
@@ -103,15 +120,16 @@ export default function Sidebar({ close }: { close: () => void }) {
       </ScrollArea>
 
       {/* BOTTOM AREA */}
-      <Stack gap="lg">
-        {/* <Button
-          onClick={() => nav("/devices")}
-          leftSection={<Server size="1rem" />}
-          style={{ justifySelf: "flex-end" }}
-          fullWidth
+      <Stack gap="0.15rem" mr="md">
+        <SidebarLink
+          selected={archivePage}
+          to="/archive"
+          icon={ICONS.Archive}
+          close={close}
+          unselectedVariant="outline"
         >
-          Devices
-        </Button> */}
+          Archive
+        </SidebarLink>
       </Stack>
     </Stack>
   );
@@ -123,19 +141,21 @@ function SidebarLink({
   selected,
   icon: Icon,
   close,
+  unselectedVariant,
 }: {
   to: string;
   children: ReactNode;
   selected: boolean;
   icon: (props: { size: string }) => ReactNode;
   close: () => void;
+  unselectedVariant?: ButtonProps["variant"];
 }) {
   return (
     <Button
       component={Link}
       to={to}
       onClick={close}
-      variant={selected ? "default" : "subtle"}
+      variant={selected ? "default" : (unselectedVariant ?? "subtle")}
       leftSection={<Icon size="1rem" />}
       className="hover-underline"
       justify="flex-start"

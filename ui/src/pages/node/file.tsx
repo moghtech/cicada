@@ -138,7 +138,10 @@ export default function FilePage({
     "DeleteNode",
     {
       onSuccess: () => {
-        notifications.show({ message: "File deleted.", color: "green" });
+        notifications.show({
+          message: "Moved file to the Archive.",
+          color: "green",
+        });
         nav(`/filesystems/${node?.filesystem}/${node?.parent}`);
       },
     },
@@ -164,6 +167,7 @@ export default function FilePage({
           <ConfirmDelete
             entityType="File"
             name={node?.name ?? "Unknown"}
+            note="The file moves to the Archive, where it can be restored or permanently deleted."
             onConfirm={async () => node && deleteNode({ id: node.id })}
             loading={deleteNodePending}
             disabled={false}

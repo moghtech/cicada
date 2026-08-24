@@ -3,26 +3,42 @@ import { useDisclosure } from "@mantine/hooks";
 import { Trash2 } from "lucide-react";
 import { ReactNode } from "react";
 
+/** Control the modal externally (eg. from a context menu): no trigger
+ * button renders, and the types require `onClose` alongside `opened` —
+ * without it the modal could never be dismissed. */
+type ConfirmDeleteControlProps =
+  | { opened: boolean; onClose: () => void }
+  | { opened?: undefined; onClose?: undefined };
+
 const ConfirmDelete = ({
   action = "Delete",
   entityType,
   name,
   info,
+  note = "Note: This action may not be undoable.",
   onConfirm,
   loading,
   disabled,
   iconOnly,
+  opened: controlledOpened,
+  onClose,
 }: {
   action?: string;
   entityType?: string;
   name: string;
   info?: ReactNode;
+  /** The cautionary line under `info`. Deletes which only move the
+   * item to the archive should override the default. */
+  note?: ReactNode;
   onConfirm: () => Promise<unknown>;
   loading?: boolean;
   disabled?: boolean;
   iconOnly?: boolean;
-}) => {
-  const [opened, { open, close }] = useDisclosure(false);
+} & ConfirmDeleteControlProps) => {
+  const [internalOpened, { open, close: internalClose }] = useDisclosure(false);
+  const controlled = controlledOpened !== undefined;
+  const opened = controlled ? controlledOpened : internalOpened;
+  const close = controlled ? (onClose ?? (() => {})) : internalClose;
   const formatted_et = entityType ? ` ${entityType}` : "";
   return (
     <>
@@ -38,7 +54,7 @@ const ConfirmDelete = ({
       >
         <Flex direction="column" gap="lg">
           {info}
-          <span>Note: This action may not be undoable.</span>
+          <span>{note}</span>
           <Button
             onClick={() =>
               onConfirm()
@@ -56,7 +72,7 @@ const ConfirmDelete = ({
           </Button>
         </Flex>
       </Modal>
-      {iconOnly ? (
+      {controlled ? null : iconOnly ? (
         <ActionIcon disabled={disabled} onClick={open} size="xl">
           <Trash2 size="1.3rem" />
         </ActionIcon>

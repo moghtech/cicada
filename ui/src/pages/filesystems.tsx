@@ -17,7 +17,7 @@ import { List, Text } from "@mantine/core";
 
 const FilesystemsPage = () => {
   useSetTitle("Filesystems");
-  
+
   const inv = useInvalidate();
 
   const { data } = useRead("ListFilesystems", {});
@@ -57,6 +57,7 @@ const FilesystemsPage = () => {
           <ConfirmDelete
             name=""
             entityType={"Filesystem" + (selectedIds.length === 1 ? "" : "s")}
+            note="The filesystems move to the Archive, where they can be restored or permanently deleted."
             onConfirm={async () => {
               if (selectedIds.length) {
                 await batchDelete({ ids: selectedIds });

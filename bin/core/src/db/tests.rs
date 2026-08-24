@@ -311,6 +311,60 @@ async fn nodes_suite()
   let moved_sub =
     moved_children.iter().find(|c| c.name == "a-sub").unwrap();
   assert!(matches!(moved_sub.kind, NodeKind::Folder));
+  let moved_file =
+    moved_children.iter().find(|c| c.name == "file.txt").unwrap();
+
+  // Move validation: a folder cannot move into its own subtree
+  // (would detach it from the root as an unreachable cycle).
+  let err = query::node::move_node(cicada_client::api::write::MoveNode {
+    id: moved.id.clone(),
+    filesystem: Some(fs2.id.clone()),
+    parent: Some(moved_sub.inode),
+    interpolated: None,
+    environments: Vec::new(),
+  })
+  .await
+  .unwrap_err();
+  assert!(format!("{err:?}").contains("own subtree"), "{err:?}");
+
+  // The destination must be a folder...
+  let err = query::node::move_node(cicada_client::api::write::MoveNode {
+    id: moved_sub.id.clone(),
+    filesystem: None,
+    parent: Some(moved_file.inode),
+    interpolated: None,
+    environments: Vec::new(),
+  })
+  .await
+  .unwrap_err();
+  assert!(format!("{err:?}").contains("not a folder"), "{err:?}");
+
+  // ...and must exist.
+  let err = query::node::move_node(cicada_client::api::write::MoveNode {
+    id: moved_sub.id.clone(),
+    filesystem: None,
+    parent: Some(999_999),
+    interpolated: None,
+    environments: Vec::new(),
+  })
+  .await
+  .unwrap_err();
+  assert!(format!("{err:?}").contains("not found"), "{err:?}");
+
+  // Passing the node's own filesystem is normalized to a simple
+  // reparent: the subtree keeps its inodes.
+  let refiled =
+    query::node::move_node(cicada_client::api::write::MoveNode {
+      id: moved_file.id.clone(),
+      filesystem: Some(fs2.id.clone()),
+      parent: Some(moved_sub.inode),
+      interpolated: None,
+      environments: Vec::new(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(refiled.inode, moved_file.inode, "inode preserved");
+  assert_eq!(refiled.parent, moved_sub.inode);
 
   // A first recursive delete archives the subtree (rows stay,
   // hidden from listings)

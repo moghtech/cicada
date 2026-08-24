@@ -280,8 +280,92 @@ pub async fn move_node(
 ) -> mogh_error::Result<NodeRecord> {
   let new_parent = body.parent.unwrap_or(1) as i64;
 
+  let node = get_node_list_item(body.id.clone()).await?;
+  let node_fs = id_uuid(&node.filesystem)?;
+
+  // Normalize: a target filesystem equal to the node's own is a
+  // simple reparent, keeping every inode in the subtree (and any
+  // links to them) stable.
+  let cross_fs = match &body.filesystem {
+    Some(filesystem) => {
+      let target = id_uuid(filesystem)?;
+      (target != node_fs).then_some(target)
+    }
+    None => None,
+  };
+  let dest_fs = cross_fs.unwrap_or(node_fs);
+
+  // The destination must be an active folder on the target
+  // filesystem. Inode 1 is the root, which has no row and is
+  // always valid.
+  if new_parent != 1 {
+    let dest: Option<(String, bool)> = sqlx::query_as(
+      "SELECT kind, archived IS NOT NULL FROM nodes
+       WHERE filesystem = $1 AND inode = $2",
+    )
+    .bind(dest_fs)
+    .bind(new_parent)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query database for move destination")?;
+    let (kind, archived) = dest
+      .context("Move destination folder not found on filesystem")
+      .status_code(StatusCode::NOT_FOUND)?;
+    if kind != "Folder" {
+      return Err(
+        mogh_error::Error::from(anyhow!(
+          "Move destination is a file, not a folder"
+        ))
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if archived {
+      return Err(
+        mogh_error::Error::from(anyhow!(
+          "Move destination folder is archived"
+        ))
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+  }
+
+  // Reparenting a folder under itself or one of its own descendants
+  // would detach the subtree from the root as an unreachable cycle
+  // (and send the cross filesystem re-home walk into a loop).
+  if cross_fs.is_none()
+    && matches!(node.kind, NodeKind::Folder)
+    && new_parent != 1
+  {
+    let cycle: bool = sqlx::query_scalar(
+      "WITH RECURSIVE ancestors AS (
+         SELECT inode, parent FROM nodes
+         WHERE filesystem = $1 AND inode = $2
+         UNION ALL
+         SELECT n.inode, n.parent FROM nodes n
+         JOIN ancestors a
+           ON n.filesystem = $1 AND n.inode = a.parent
+         WHERE a.parent > 1 AND a.inode <> a.parent
+       )
+       SELECT EXISTS(SELECT 1 FROM ancestors WHERE inode = $3)",
+    )
+    .bind(node_fs)
+    .bind(new_parent)
+    .bind(node.inode as i64)
+    .fetch_one(pool())
+    .await
+    .context("Failed to check move destination ancestry")?;
+    if cycle {
+      return Err(
+        mogh_error::Error::from(anyhow!(
+          "Cannot move a folder into itself or its own subtree"
+        ))
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+  }
+
   // Simple reparent within the same filesystem.
-  let Some(filesystem) = body.filesystem else {
+  let Some(filesystem) = cross_fs else {
     return sqlx::query(
       "UPDATE nodes SET parent = $1 WHERE id = $2 RETURNING *",
     )
@@ -296,11 +380,10 @@ pub async fn move_node(
     .status_code(StatusCode::NOT_FOUND)?;
   };
 
-  // Move into a (potentially different) filesystem: the node and all
-  // of its descendants get fresh inodes in the target filesystem,
+  // Move into a different filesystem: the node and all of its
+  // descendants get fresh inodes in the target filesystem,
   // allocated within a single transaction.
   let id = id_uuid(&body.id)?;
-  let filesystem = id_uuid(&filesystem)?;
   let mut tx = pool()
     .begin()
     .await
@@ -662,10 +745,13 @@ pub async fn list_archived_nodes(
        GROUP BY root_id
      )
      SELECT {cols},
+       p.name AS parent_name,
        COALESCE(c.folders, 0) AS folders,
        COALESCE(c.files, 0) AS files
      FROM roots r
      LEFT JOIN counts c ON c.root_id = r.id
+     LEFT JOIN nodes p
+       ON p.filesystem = r.filesystem AND p.inode = r.parent
      ORDER BY r.archived DESC, LOWER(r.name), r.name"
   ))
   .bind(filesystems)

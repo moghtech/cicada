@@ -106,6 +106,7 @@ export default function SecretPage() {
                 <ConfirmDelete
                   entityType="Secret"
                   name={secret?.name ?? "Unknown"}
+                  note="The secret moves to the Archive, where it can be restored or permanently deleted."
                   onConfirm={async () => deleteSecret({ id: secret.id })}
                   loading={deleteSecretPending}
                   disabled={false}

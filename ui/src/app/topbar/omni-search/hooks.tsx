@@ -76,6 +76,12 @@ export function useOmniSearch(): {
             leftSection: <ICONS.EncryptionKey size="1.3rem" />,
             onClick: () => nav("/encryption-keys"),
           },
+          {
+            id: "Archive",
+            label: "Archive",
+            leftSection: <ICONS.Archive size="1.3rem" />,
+            onClick: () => nav("/archive"),
+          },
         ].filter((item) => {
           if (!item) return;
           const label = item.label.toLowerCase();

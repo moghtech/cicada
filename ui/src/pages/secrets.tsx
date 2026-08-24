@@ -82,6 +82,7 @@ export default function SecretsPage() {
           <ConfirmDelete
             name=""
             entityType="Secrets"
+            note="The secrets move to the Archive, where they can be restored or permanently deleted."
             onConfirm={async () => {
               if (selectedIds.length) {
                 await batchDelete({ ids: selectedIds });

@@ -11,9 +11,15 @@ import {
   TreeProps,
 } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
+import { Types } from "cicada_client";
 import { ChevronRight, Link2 } from "lucide-react";
-import { DragEvent } from "react";
+import { MouseEvent } from "react";
 import { Link } from "react-router-dom";
+import { useNodeContextMenu } from "@/components/node-context-menu";
+import {
+  nodeDragSourceProps,
+  nodeDropTargetProps,
+} from "@/lib/node-drag";
 
 /* This value must not be a node path */
 const CHILD_VALUE_IDENTIFIER = "__CHILD__";
@@ -32,6 +38,7 @@ export default function FilesystemTree({
   const filesystem = useRead("ListFilesystems", {}).data?.find(
     (fs) => fs.id === _filesystem,
   );
+  const nodeContextMenu = useNodeContextMenu();
 
   if (!filesystem) {
     return (
@@ -55,29 +62,43 @@ export default function FilesystemTree({
             filesystem={filesystem.id}
             parent={1}
             selectedInode={selectedInode}
+            onNodeContextMenu={nodeContextMenu.open}
           />
         ),
       },
     ],
   };
 
-  return <Tree w="100%" data={[data]} renderNode={renderNode(selectedInode)} />;
+  return (
+    <>
+      <Tree
+        w="100%"
+        data={[data]}
+        renderNode={renderNode(selectedInode, nodeContextMenu.open)}
+      />
+      {nodeContextMenu.element}
+    </>
+  );
 }
 
 function NodeTree({
   filesystem,
   parent,
   selectedInode,
+  onNodeContextMenu,
 }: {
   filesystem: string;
   parent: number;
   selectedInode: number | undefined;
+  onNodeContextMenu: (node: Types.NodeListItem, e: MouseEvent) => void;
 }) {
   const nodes = useRead("ListNodes", { filesystem, parent }).data ?? [];
 
   const data: TreeNodeData[] = nodes.map((node) => ({
     value: `${node.filesystem}/${node.inode}/${node.id}`,
     label: node.name,
+    // Carry the full node so renderNode can open the context menu on it.
+    nodeProps: { node },
     children:
       node.kind === "Folder"
         ? [
@@ -88,6 +109,7 @@ function NodeTree({
                   filesystem={node.filesystem}
                   parent={node.inode}
                   selectedInode={selectedInode}
+                  onNodeContextMenu={onNodeContextMenu}
                 />
               ),
             },
@@ -95,13 +117,20 @@ function NodeTree({
         : undefined,
   }));
 
-  return <Tree w="100%" data={data} renderNode={renderNode(selectedInode)} />;
+  return (
+    <Tree
+      w="100%"
+      data={data}
+      renderNode={renderNode(selectedInode, onNodeContextMenu)}
+    />
+  );
 }
 
 const renderNode: (
   selectedInode: number | undefined,
+  onNodeContextMenu: (node: Types.NodeListItem, e: MouseEvent) => void,
 ) => TreeProps["renderNode"] =
-  (selectedInode) =>
+  (selectedInode, onNodeContextMenu) =>
   ({ node, expanded, hasChildren, elementProps }) => {
     const inv = useInvalidate();
     const { mutateAsync: moveNode } = useWrite("MoveNode", {
@@ -120,34 +149,27 @@ const renderNode: (
     const filesystem = parts[0];
     const inode = Number(parts[1]) || 1;
     const nodeId = parts[2] as string | undefined;
+    const fsNode = (node.nodeProps as { node?: Types.NodeListItem } | undefined)
+      ?.node;
 
     return (
       <Button
-        draggable={!!nodeId}
-        onDragStart={(e: DragEvent<HTMLButtonElement>) => {
-          if (!nodeId) return;
-          e.dataTransfer.setData("application/node-id", nodeId);
-          e.dataTransfer.effectAllowed = "move";
-        }}
-        onDragOver={(e: DragEvent<HTMLButtonElement>) => {
-          if (!hasChildren) return;
-          e.preventDefault();
-          e.dataTransfer.dropEffect = "move";
-          e.currentTarget.style.outline =
-            "2px solid var(--mantine-color-blue-5)";
-        }}
-        onDragLeave={(e: DragEvent<HTMLButtonElement>) => {
-          e.currentTarget.style.outline = "";
-        }}
-        onDrop={async (e: DragEvent<HTMLButtonElement>) => {
-          e.preventDefault();
-          e.currentTarget.style.outline = "";
-          e.currentTarget.style.borderRadius = "";
-          const draggedNodeId = e.dataTransfer.getData("application/node-id");
-          if (!draggedNodeId || !inode) return;
-          if (draggedNodeId === nodeId) return;
-          await moveNode({ id: draggedNodeId, filesystem, parent: inode });
-        }}
+        onContextMenu={
+          fsNode ? (e: MouseEvent) => onNodeContextMenu(fsNode, e) : undefined
+        }
+        {...(nodeId ? nodeDragSourceProps(nodeId) : {})}
+        {...(hasChildren
+          ? nodeDropTargetProps<HTMLButtonElement>({
+              targetNodeId: nodeId,
+              highlight: (button, on) => {
+                button.style.outline = on
+                  ? "2px solid var(--mantine-color-blue-5)"
+                  : "";
+              },
+              onMoveNode: (id) =>
+                moveNode({ id, filesystem, parent: inode }),
+            })
+          : {})}
         variant={selectedInode === inode ? "default" : "subtle"}
         p="0rem 0.5rem"
         mb="0.25rem"

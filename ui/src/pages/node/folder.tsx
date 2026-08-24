@@ -23,6 +23,11 @@ import ResourceLink from "@/components/resource-link";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import NodeLink from "@/components/node-link";
 import NodePath from "@/components/node-path";
+import { useNodeContextMenu } from "@/components/node-context-menu";
+import {
+  nodeDragSourceProps,
+  nodeDropTargetProps,
+} from "@/lib/node-drag";
 
 const FolderPage = ({
   filesystem,
@@ -39,7 +44,10 @@ const FolderPage = ({
     useWrite("DeleteFilesystem", {
       onSuccess: () => {
         inv(["ListFilesystems"], ["ListNodes"]);
-        notifications.show({ message: "Deleted filesystem.", color: "green" });
+        notifications.show({
+          message: "Moved filesystem to the Archive.",
+          color: "green",
+        });
         nav("/");
       },
     });
@@ -50,9 +58,7 @@ const FolderPage = ({
     },
   });
 
-  const [update, setUpdate] = useLocalStorage<
-    Partial<Types.FilesystemRecord>
-  >({
+  const [update, setUpdate] = useLocalStorage<Partial<Types.FilesystemRecord>>({
     key: `filesystem-${filesystem?.id}-config-v1`,
     defaultValue: {},
   });
@@ -83,16 +89,31 @@ const FolderPage = ({
     });
 
   const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
+  // Drop ids whose nodes are gone from the listing (deleted / moved
+  // via the context menu, which doesn't touch the selection state) —
+  // the confirm modal's info list renders them by byId lookup.
+  const selectedIds = useMemo(
+    () => Object.keys(selected).filter((id) => byId?.[id]),
+    [selected, byId],
+  );
 
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteNodes", {
     onSuccess: (deleted) => {
       notifications.show({
-        message: `Deleted ${deleted.length} filesystem node${deleted.length === 1 ? "" : "s"}.`,
+        message: `Moved ${deleted.length} node${deleted.length === 1 ? "" : "s"} to the Archive.`,
         color: "green",
       });
       inv(["ListNodes"]);
       setSelected({});
+    },
+  });
+
+  const nodeContextMenu = useNodeContextMenu();
+
+  const { mutateAsync: moveNode } = useWrite("MoveNode", {
+    onSuccess: () => {
+      notifications.show({ message: "Moved node.", color: "green" });
+      inv(["ListNodes"]);
     },
   });
 
@@ -120,6 +141,7 @@ const FolderPage = ({
           <ConfirmDelete
             entityType={node ? "Folder" : "Filesystem"}
             name={node ? node.name : (filesystem?.name ?? "")}
+            note="The item moves to the Archive, where it can be restored or permanently deleted."
             onConfirm={async () =>
               node
                 ? deleteFolder({ id: node.id })
@@ -144,6 +166,7 @@ const FolderPage = ({
         <ConfirmDelete
           name=""
           entityType="Files"
+          note="The files move to the Archive, where they can be restored or permanently deleted."
           onConfirm={async () => {
             if (selectedIds.length) {
               await batchDelete({ ids: selectedIds });
@@ -180,6 +203,26 @@ const FolderPage = ({
         onRowClick={(node) =>
           nav(`/filesystems/${filesystem?.id}/${node.inode}`)
         }
+        onRowContextMenu={nodeContextMenu.open}
+        rowProps={(node) => ({
+          ...nodeDragSourceProps(node.id),
+          ...(node.kind === Types.NodeKind.Folder
+            ? nodeDropTargetProps({
+                targetNodeId: node.id,
+                highlight: (row, on) => {
+                  row.style.background = on
+                    ? "var(--mantine-color-blue-light)"
+                    : "";
+                },
+                onMoveNode: (id) =>
+                  moveNode({
+                    id,
+                    filesystem: node.filesystem,
+                    parent: node.inode,
+                  }),
+              })
+            : {}),
+        })}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -233,6 +276,8 @@ const FolderPage = ({
           },
         ]}
       />
+
+      {nodeContextMenu.element}
 
       {node === undefined && filesystem && (
         <Config

@@ -708,6 +708,11 @@ export interface NodeListItem {
 export interface ArchivedNodeListItem {
 	/** The root node of the archived subtree. */
 	node: NodeListItem;
+	/**
+	 * The name of the folder containing the root,
+	 * or None when it sits at the filesystem root.
+	 */
+	parent_name?: string;
 	/** Archived folders underneath the root. */
 	folders: U64;
 	/** Archived files underneath the root. */

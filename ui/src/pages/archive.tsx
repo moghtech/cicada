@@ -1,0 +1,447 @@
+import {
+  DataTable,
+  filterBySplit,
+  Page,
+  SearchInput,
+  SortableHeader,
+} from "mogh_ui";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
+import ConfirmDelete from "@/components/confirm-delete";
+import { Box, Button, Group, Menu, Text } from "@mantine/core";
+import { notifications } from "@mantine/notifications";
+import { Types } from "cicada_client";
+import { ReactNode, useMemo, useState } from "react";
+import { Link } from "react-router-dom";
+
+type ArchivedType = "Filesystem" | "Folder" | "File" | "Secret";
+
+/** One row of the unified archive: an archived filesystem, the root
+ * of an archived node subtree, or an archived secret. */
+type ArchivedRow = {
+  type: ArchivedType;
+  id: string;
+  name: string;
+  /** Where the item lives: the filesystem name for nodes, the
+   * environment for secrets, empty for filesystems. */
+  location: string;
+  /** The archived node itself, to link the location
+   * to the parent folder. */
+  node?: Types.NodeListItem;
+  /** Name of the folder containing an archived node,
+   * unset for nodes at the filesystem root. */
+  parentName?: string;
+  archived?: string;
+  /** What restores / deletes along with the item: for folders the
+   * archived folders / files nested underneath, for filesystems all
+   * the nodes on the filesystem. */
+  folders?: number;
+  files?: number;
+};
+
+/** What an archived item carries along, e.g. `2 folders, 3 files`. */
+const containsLabel = (row: ArchivedRow) => {
+  if (row.type !== "Folder" && row.type !== "Filesystem") {
+    return undefined;
+  }
+  const parts = [];
+  if (row.folders) {
+    parts.push(`${row.folders} folder${row.folders === 1 ? "" : "s"}`);
+  }
+  if (row.files) {
+    parts.push(`${row.files} file${row.files === 1 ? "" : "s"}`);
+  }
+  return parts.length ? parts.join(", ") : "Empty";
+};
+
+const TYPE_ICONS: Record<ArchivedType, (props: { size: string }) => ReactNode> =
+  {
+    Filesystem: ICONS.Filesystem,
+    Folder: ICONS.Folder,
+    File: ICONS.File,
+    Secret: ICONS.Secret,
+  };
+
+/** Location of an archived node, linking to the parent folder it would
+ * restore into, eg. `fs1 / configs`, or to the filesystem root. The
+ * parent name ships with the archive listing itself, so no extra
+ * request is needed per row. */
+function NodeLocationLink({
+  node,
+  parentName,
+  filesystem,
+}: {
+  node: Types.NodeListItem;
+  parentName: string | undefined;
+  filesystem: string;
+}) {
+  const toFolder = node.parent !== 1 && !!parentName;
+  const Icon = toFolder ? ICONS.Folder : ICONS.Filesystem;
+  return (
+    <Group
+      renderRoot={(props) => (
+        <Link
+          to={`/filesystems/${node.filesystem}${toFolder ? `/${node.parent}` : ""}`}
+          {...props}
+        />
+      )}
+      gap="xs"
+      wrap="nowrap"
+      w="fit-content"
+      className="hover-underline"
+    >
+      <Icon size="1rem" />
+      <Text>
+        {filesystem}
+        {toFolder ? ` / ${parentName}` : ""}
+      </Text>
+    </Group>
+  );
+}
+
+export default function ArchivePage() {
+  useSetTitle("Archive");
+
+  const inv = useInvalidate();
+
+  const { data: archivedFilesystems } = useRead("ListArchivedFilesystems", {});
+  const { data: archivedNodes } = useRead("ListArchivedNodes", {});
+  const { data: archivedSecrets } = useRead("ListArchivedSecrets", {});
+  const filesystems = useRead("ListFilesystems", {}).data;
+  const filesystemName = useMemo(
+    () =>
+      filesystems && Object.fromEntries(filesystems.map((f) => [f.id, f.name])),
+    [filesystems],
+  );
+
+  const rows: ArchivedRow[] = useMemo(() => {
+    const rows: ArchivedRow[] = [
+      ...(archivedFilesystems?.map(({ filesystem, folders, files }) => ({
+        type: "Filesystem" as const,
+        id: filesystem.id,
+        name: filesystem.name,
+        location: "",
+        archived: filesystem.archived,
+        folders,
+        files,
+      })) ?? []),
+      ...(archivedNodes?.map(({ node, parent_name, folders, files }) => ({
+        type: node.kind,
+        id: node.id,
+        name: node.name,
+        location: filesystemName?.[node.filesystem] ?? "",
+        node,
+        parentName: parent_name,
+        archived: node.archived,
+        folders,
+        files,
+      })) ?? []),
+      ...(archivedSecrets?.map((secret) => ({
+        type: "Secret" as const,
+        id: secret.id,
+        name: secret.name,
+        location: secret.environment,
+        archived: secret.archived,
+      })) ?? []),
+    ];
+    // Most recently archived first
+    return rows.sort((a, b) =>
+      (b.archived ?? "").localeCompare(a.archived ?? ""),
+    );
+  }, [archivedFilesystems, archivedNodes, archivedSecrets, filesystemName]);
+
+  const invalidateArchive = () =>
+    inv(
+      ["ListArchivedFilesystems"],
+      ["ListArchivedNodes"],
+      ["ListArchivedSecrets"],
+      ["ListFilesystems"],
+      ["ListNodes"],
+      ["ListSecrets"],
+      ["ListEnvironments"],
+    );
+
+  const { mutate: restoreFilesystem, isPending: restoreFilesystemPending } =
+    useWrite("RestoreFilesystem", {
+      onSuccess: (filesystem) => {
+        notifications.show({
+          message: `Restored filesystem ${filesystem.name}.`,
+          color: "green",
+        });
+        invalidateArchive();
+      },
+    });
+  const { mutate: restoreNode, isPending: restoreNodePending } = useWrite(
+    "RestoreNode",
+    {
+      onSuccess: (restored) => {
+        notifications.show({
+          message: `Restored ${restored.length} node${restored.length === 1 ? "" : "s"}.`,
+          color: "green",
+        });
+        invalidateArchive();
+      },
+    },
+  );
+  const { mutate: restoreSecret, isPending: restoreSecretPending } = useWrite(
+    "RestoreSecret",
+    {
+      onSuccess: (secret) => {
+        notifications.show({
+          message: `Restored secret ${secret.name}.`,
+          color: "green",
+        });
+        invalidateArchive();
+      },
+    },
+  );
+
+  const purged = (name: string) => {
+    notifications.show({
+      message: `Permanently deleted ${name}.`,
+      color: "green",
+    });
+    invalidateArchive();
+  };
+  const { mutateAsync: purgeFilesystem, isPending: purgeFilesystemPending } =
+    useWrite("DeleteFilesystem", {
+      onSuccess: (filesystem) => purged(`filesystem ${filesystem.name}`),
+    });
+  const { mutateAsync: purgeNode, isPending: purgeNodePending } = useWrite(
+    "DeleteNode",
+    {
+      onSuccess: (deleted) =>
+        purged(`${deleted.length} node${deleted.length === 1 ? "" : "s"}`),
+    },
+  );
+  const { mutateAsync: purgeSecret, isPending: purgeSecretPending } = useWrite(
+    "DeleteSecret",
+    {
+      onSuccess: (secret) => purged(`secret ${secret.name}`),
+    },
+  );
+  const purgePending =
+    purgeFilesystemPending || purgeNodePending || purgeSecretPending;
+
+  // Scopes the loading spinner to the row actually being restored.
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const restore = (row: ArchivedRow) => {
+    setRestoringId(row.id);
+    switch (row.type) {
+      case "Filesystem":
+        return restoreFilesystem({ id: row.id });
+      case "Secret":
+        return restoreSecret({ id: row.id });
+      default:
+        return restoreNode({ id: row.id });
+    }
+  };
+  const restorePending =
+    restoreFilesystemPending || restoreNodePending || restoreSecretPending;
+
+  const purge = async (row: ArchivedRow) => {
+    switch (row.type) {
+      case "Filesystem":
+        return await purgeFilesystem({ id: row.id });
+      case "Secret":
+        return await purgeSecret({ id: row.id });
+      default:
+        return await purgeNode({ id: row.id });
+    }
+  };
+
+  const purgeInfo = (row: ArchivedRow) => {
+    switch (row.type) {
+      case "Filesystem": {
+        const count = (row.folders ?? 0) + (row.files ?? 0);
+        return count ? (
+          <Text>
+            The {count} item{count === 1 ? "" : "s"} on the filesystem will be
+            permanently deleted with it.
+          </Text>
+        ) : undefined;
+      }
+      case "Folder": {
+        const count = (row.folders ?? 0) + (row.files ?? 0);
+        return count ? (
+          <Text>
+            The {count} archived item{count === 1 ? "" : "s"} inside the folder
+            will be permanently deleted with it.
+          </Text>
+        ) : undefined;
+      }
+      default:
+        return undefined;
+    }
+  };
+
+  const [search, setSearch] = useState("");
+  const filtered = filterBySplit(
+    rows,
+    search,
+    (row) => `${row.name} ${row.location} ${row.parentName ?? ""} ${row.type}`,
+  );
+
+  // Right click context menu on archive rows.
+  const [contextMenu, setContextMenu] = useState<{
+    row: ArchivedRow;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [purgeTarget, setPurgeTarget] = useState<ArchivedRow | null>(null);
+
+  return (
+    <Page
+      title="Archive"
+      icon={ICONS.Archive}
+      actions={<SearchInput value={search} onSearch={setSearch} />}
+    >
+      <DataTable
+        tableKey="archive-table-v1"
+        data={filtered}
+        onRowContextMenu={(row, e) => {
+          e.preventDefault();
+          setContextMenu({ row, x: e.clientX, y: e.clientY });
+        }}
+        columns={[
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Name" />
+            ),
+            accessorKey: "name",
+            cell: ({ row }) => {
+              const Icon = TYPE_ICONS[row.original.type];
+              return (
+                <Group gap="sm" wrap="nowrap">
+                  <Icon size="1rem" />
+                  <Text>{row.original.name}</Text>
+                </Group>
+              );
+            },
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Type" />
+            ),
+            accessorKey: "type",
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Location" />
+            ),
+            accessorKey: "location",
+            cell: ({ row }) =>
+              row.original.node ? (
+                <NodeLocationLink
+                  node={row.original.node}
+                  parentName={row.original.parentName}
+                  filesystem={row.original.location}
+                />
+              ) : (
+                row.original.location || (
+                  <Text c="dimmed" span>
+                    —
+                  </Text>
+                )
+              ),
+          },
+          {
+            header: "Contains",
+            accessorKey: "folders",
+            enableSorting: false,
+            cell: ({ row }) => {
+              const label = containsLabel(row.original);
+              return (
+                label &&
+                (label === "Empty" ? (
+                  <Text c="dimmed" span>
+                    Empty
+                  </Text>
+                ) : (
+                  label
+                ))
+              );
+            },
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Archived At" />
+            ),
+            accessorKey: "archived",
+            cell: ({ row }) =>
+              row.original.archived &&
+              new Date(row.original.archived).toLocaleString(),
+          },
+          {
+            header: "Actions",
+            accessorKey: "id",
+            cell: ({ row }) => (
+              <Group wrap="nowrap">
+                <Button
+                  onClick={() => restore(row.original)}
+                  loading={restorePending && restoringId === row.original.id}
+                  disabled={restorePending && restoringId !== row.original.id}
+                  leftSection={<ICONS.Restore size="1rem" />}
+                  variant="light"
+                >
+                  Restore
+                </Button>
+                <ConfirmDelete
+                  iconOnly
+                  action="Permanently Delete"
+                  entityType={row.original.type}
+                  name={row.original.name}
+                  info={purgeInfo(row.original)}
+                  onConfirm={() => purge(row.original)}
+                  loading={purgePending}
+                />
+              </Group>
+            ),
+          },
+        ]}
+      />
+
+      <Menu
+        opened={contextMenu !== null}
+        onClose={() => setContextMenu(null)}
+        position="bottom-start"
+        shadow="md"
+      >
+        <Menu.Target>
+          {/* Invisible anchor placed at the cursor position of the right click. */}
+          <Box
+            pos="fixed"
+            left={contextMenu?.x ?? 0}
+            top={contextMenu?.y ?? 0}
+          />
+        </Menu.Target>
+        <Menu.Dropdown>
+          <Menu.Item
+            leftSection={<ICONS.Restore size="1rem" />}
+            onClick={() => contextMenu && restore(contextMenu.row)}
+          >
+            Restore
+          </Menu.Item>
+          <Menu.Item
+            color="red"
+            leftSection={<ICONS.Delete size="1rem" />}
+            onClick={() => contextMenu && setPurgeTarget(contextMenu.row)}
+          >
+            Permanently Delete
+          </Menu.Item>
+        </Menu.Dropdown>
+      </Menu>
+
+      <ConfirmDelete
+        action="Permanently Delete"
+        entityType={purgeTarget?.type}
+        name={purgeTarget?.name ?? ""}
+        info={purgeTarget ? purgeInfo(purgeTarget) : undefined}
+        onConfirm={async () => purgeTarget && (await purge(purgeTarget))}
+        loading={purgePending}
+        opened={purgeTarget !== null}
+        onClose={() => setPurgeTarget(null)}
+      />
+    </Page>
+  );
+}
