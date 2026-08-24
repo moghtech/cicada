@@ -16,7 +16,7 @@ export default function CreateEncryptionKey() {
       opened={opened}
       position="bottom-start"
       offset={16}
-      width="400"
+      width="500"
       onChange={toggle}
       trapFocus
     >
