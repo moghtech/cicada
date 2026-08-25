@@ -1,17 +1,10 @@
 use axum::http::StatusCode;
 use cicada_client::{
-  api::write::{
-    BatchDeleteEncryptionKeys, CreateEncryptionKey,
-    DeleteEncryptionKey, InitializeEncryptionKey,
-    InitializeEncryptionKeyResponse, RotateEncryptionKey,
-    RotateEncryptionKeyResponse, UninitializeEncryptionKey,
-    UninitializeEncryptionKeyResponse, UpdateEncryptionKey,
-  },
-  entities::encryption_key::EncryptionKeyKind,
+  api::write::*, entities::encryption_key::EncryptionKeyKind,
 };
 use mogh_encryption::{BASE64URL, xchacha20poly1305};
-use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -42,18 +35,22 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       let key = rand::random::<[u8; 32]>();
       (key, BASE64URL.encode(&key))
     };
+
     let mut path = self
       .path
       .take()
       .map(|p| p.trim().to_string())
       .filter(|p| !p.is_empty());
+
     // Fix the stored data
     match self.kind {
       EncryptionKeyKind::Memory => path = None,
+
       EncryptionKeyKind::Database => {
         path = None;
         self.key = Some(encoded_key.clone());
       }
+
       EncryptionKeyKind::Disk => {
         let path = path
           .as_deref()
@@ -75,9 +72,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
             }
             (key, encoded_key) = (file_key, file_encoded);
           }
-          Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound =>
-          {
+          Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             write_key_file(path, &encoded_key).await?;
           }
           Err(e) => {

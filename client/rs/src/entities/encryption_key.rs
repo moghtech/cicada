@@ -50,12 +50,12 @@ pub struct EncryptionKeyRecord {
   /// - Disk
   /// - Database
   pub kind: EncryptionKeyKind,
-  /// For Database keys (unsafe),
-  /// store the base64url encoded key
-  pub key: Option<String>,
   /// For Disk keys:
   /// Path to the key file on the Core host's local disk.
   pub path: Option<String>,
+  /// For Database keys (unsafe),
+  /// store the base64url encoded key
+  pub key: Option<String>,
   /// 32 random bytes base64url encoded
   pub verification: String,
   /// verification bytes encrypted using the master key
