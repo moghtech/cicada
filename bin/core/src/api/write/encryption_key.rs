@@ -3,13 +3,14 @@ use cicada_client::{
   api::write::{
     BatchDeleteEncryptionKeys, CreateEncryptionKey,
     DeleteEncryptionKey, InitializeEncryptionKey,
-    InitializeEncryptionKeyResponse, UninitializeEncryptionKey,
+    InitializeEncryptionKeyResponse, RotateEncryptionKey,
+    RotateEncryptionKeyResponse, UninitializeEncryptionKey,
     UninitializeEncryptionKeyResponse, UpdateEncryptionKey,
   },
   entities::encryption_key::EncryptionKeyKind,
 };
 use mogh_encryption::{BASE64URL, xchacha20poly1305};
-use mogh_error::AddStatusCodeError;
+use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_resolver::Resolve;
 
@@ -29,19 +30,65 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     client.admin_only()?;
 
     // Parse or generate key
-    let (key, encoded_key) = if let Some(key) =
-      self.key.map(|k| k.trim().to_string())
-      && !key.is_empty()
+    let provided_key = self
+      .key
+      .take()
+      .map(|k| k.trim().to_string())
+      .filter(|k| !k.is_empty());
+    let (mut key, mut encoded_key) = if let Some(key) = &provided_key
     {
-      (base64url_to_array::<32>(key.as_bytes())?, key)
+      (base64url_to_array::<32>(key.as_bytes())?, key.clone())
     } else {
       let key = rand::random::<[u8; 32]>();
       (key, BASE64URL.encode(&key))
     };
+    let mut path = self
+      .path
+      .take()
+      .map(|p| p.trim().to_string())
+      .filter(|p| !p.is_empty());
     // Fix the stored data
     match self.kind {
-      EncryptionKeyKind::Memory => self.key = None,
-      EncryptionKeyKind::Disk => self.key = Some(encoded_key.clone()),
+      EncryptionKeyKind::Memory => path = None,
+      EncryptionKeyKind::Database => {
+        path = None;
+        self.key = Some(encoded_key.clone());
+      }
+      EncryptionKeyKind::Disk => {
+        let path = path
+          .as_deref()
+          .context("Disk kind requires 'path' to a key file on the Core host")
+          .status_code(StatusCode::BAD_REQUEST)?;
+        match tokio::fs::read_to_string(path).await {
+          Ok(contents) => {
+            // An existing key file is the source of truth.
+            let file_encoded = contents.trim().to_string();
+            let file_key =
+              base64url_to_array::<32>(contents.trim().as_bytes())?;
+            if provided_key.is_some() && file_key != key {
+              return Err(
+                anyhow!(
+                  "Key file at path already exists and does not match the provided key"
+                )
+                .status_code(StatusCode::BAD_REQUEST),
+              );
+            }
+            (key, encoded_key) = (file_key, file_encoded);
+          }
+          Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound =>
+          {
+            write_key_file(path, &encoded_key).await?;
+          }
+          Err(e) => {
+            return Err(
+              mogh_error::anyhow::Error::from(e)
+                .context("Failed to read key file at path")
+                .into(),
+            );
+          }
+        }
+      }
     }
     let verification: [u8; 32] = rand::random();
     let mogh_encryption::EncryptedData {
@@ -58,6 +105,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           name: self.name,
           kind: self.kind,
           key: self.key,
+          path,
           verification: BASE64URL.encode(&verification),
           verification_encrypted,
           verification_nonce,
@@ -73,6 +121,27 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
   }
 }
 
+/// Write a fresh Disk key file, readable only by the Core process user.
+async fn write_key_file(
+  path: &str,
+  encoded_key: &str,
+) -> mogh_error::Result<()> {
+  use tokio::io::AsyncWriteExt as _;
+  let mut options = tokio::fs::OpenOptions::new();
+  options.write(true).create_new(true);
+  #[cfg(unix)]
+  options.mode(0o600);
+  let mut file = options
+    .open(path)
+    .await
+    .context("Failed to create key file at path")?;
+  file
+    .write_all(encoded_key.as_bytes())
+    .await
+    .context("Failed to write key file at path")?;
+  Ok(())
+}
+
 //
 
 impl Resolve<WriteArgs> for UpdateEncryptionKey {
@@ -81,6 +150,16 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    if self.path.is_some() {
+      let encryption_key =
+        query::encryption_key::get_encryption_key(&self.id.0).await?;
+      if !matches!(encryption_key.kind, EncryptionKeyKind::Disk) {
+        return Err(
+          anyhow!("'path' can only be updated on 'Disk' kind keys")
+            .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
     query::encryption_key::update_encryption_key(self).await
   }
 }
@@ -109,23 +188,13 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
     let key = base64url_to_array::<32>(self.key.as_bytes())?;
 
     // Test verification decrypt
-    let verification = xchacha20poly1305::decrypt(
-      &mogh_encryption::EncryptedData {
-        data: encryption_key.verification_encrypted,
-        nonce: encryption_key.verification_nonce,
-      },
+    crate::encryption::verify_master_key(
+      &encryption_key.verification,
+      encryption_key.verification_encrypted,
+      encryption_key.verification_nonce,
       key,
-      &(),
     )
-    .context("Incoming encryption key failed verification")?;
-
-    if BASE64URL.encode(&verification) != encryption_key.verification
-    {
-      return Err(
-        anyhow!("Incoming encryption key failed verification")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
+    .status_code(StatusCode::BAD_REQUEST)?;
 
     // After verified, insert the key for active use.
     encryption_keys().insert(encryption_key.id.0, key);
@@ -144,6 +213,111 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
     client.admin_only()?;
     Ok(UninitializeEncryptionKeyResponse {
       removed: encryption_keys().remove(&self.id.0),
+    })
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for RotateEncryptionKey {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    if self.from.0 == self.to.0 {
+      return Err(
+        anyhow!("Cannot rotate a key onto itself")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    // Both keys must be usable before touching any rows.
+    encryption_keys().get_or_insert(&self.from.0).await?;
+    encryption_keys().get_or_insert(&self.to.0).await?;
+
+    // Envelope-rotate every row holding data under the old key.
+    // A failure part way leaves already-moved rows on the new key;
+    // re-running the rotation moves the remainder.
+    let mut nodes = 0u32;
+    for node in
+      query::encryption_key::list_node_records_by_encryption_key(
+        &self.from,
+      )
+      .await?
+    {
+      let Some(data) = node.data else { continue };
+      let data = crate::encryption::rotate_encryption_key(
+        &self.from.0,
+        data,
+        &node.id.0,
+        &self.to.0,
+      )
+      .await?;
+      query::node::update_node_data(node.id, self.to.clone(), data)
+        .await?;
+      nodes += 1;
+    }
+
+    let mut secrets = 0u32;
+    for secret in
+      query::encryption_key::list_secret_records_by_encryption_key(
+        &self.from,
+      )
+      .await?
+    {
+      let Some(data) = secret.data else { continue };
+      let data = crate::encryption::rotate_encryption_key(
+        &self.from.0,
+        data,
+        &secret.id.0,
+        &self.to.0,
+      )
+      .await?;
+      query::secret::update_secret_data(
+        secret.id,
+        self.to.clone(),
+        data,
+      )
+      .await?;
+      secrets += 1;
+    }
+
+    let mut checkpoints = 0u32;
+    for checkpoint in
+      query::encryption_key::list_checkpoint_records_by_encryption_key(
+        &self.from,
+      )
+      .await?
+    {
+      let data = crate::encryption::rotate_encryption_key(
+        &self.from.0,
+        checkpoint.data,
+        checkpoint.target.associated_data(),
+        &self.to.0,
+      )
+      .await?;
+      query::checkpoint::update_checkpoint_data(
+        checkpoint.id,
+        self.to.clone(),
+        data,
+      )
+      .await?;
+      checkpoints += 1;
+    }
+
+    // Re-point rows that reference the key without holding data:
+    // filesystem default keys and empty nodes / secrets.
+    let (filesystems, nodes_repointed, secrets_repointed) =
+      query::encryption_key::repoint_encryption_key(
+        &self.from, &self.to,
+      )
+      .await?;
+
+    Ok(RotateEncryptionKeyResponse {
+      filesystems: filesystems as u32,
+      nodes: nodes + nodes_repointed as u32,
+      secrets: secrets + secrets_repointed as u32,
+      checkpoints,
     })
   }
 }

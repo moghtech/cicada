@@ -44,9 +44,29 @@ impl EncryptionKeys {
         Err(anyhow!("Encryption key not initialized").into())
       }
       EncryptionKeyKind::Disk => {
+        let path = encryption_key
+          .path
+          .context("Disk encryption key missing key file path")?;
+        let contents = tokio::fs::read_to_string(&path)
+          .await
+          .context("Failed to read Disk encryption key file")?;
+        let key = base64url_to_array(contents.trim().as_bytes())?;
+        // The file contents can change out from under the record,
+        // so verify before using the key to encrypt anything.
+        verify_master_key(
+          &encryption_key.verification,
+          encryption_key.verification_encrypted,
+          encryption_key.verification_nonce,
+          key,
+        )
+        .context("Disk encryption key file failed verification")?;
+        self.0.insert(id.to_string(), Some(key));
+        Ok(key)
+      }
+      EncryptionKeyKind::Database => {
         let key = encryption_key
           .key
-          .context("On disk encryption key missing stored key")?;
+          .context("Database encryption key missing stored key")?;
         let key = base64url_to_array(key.as_bytes())?;
         self.0.insert(id.to_string(), Some(key));
         Ok(key)
@@ -76,6 +96,29 @@ impl EncryptionKeys {
 pub fn encryption_keys() -> &'static EncryptionKeys {
   static ENCRYPTION_KEYS: OnceLock<EncryptionKeys> = OnceLock::new();
   ENCRYPTION_KEYS.get_or_init(Default::default)
+}
+
+/// Verify candidate master key material by decrypting the stored
+/// verification blob and comparing to the stored verification bytes.
+pub fn verify_master_key(
+  verification: &str,
+  verification_encrypted: String,
+  verification_nonce: String,
+  key: [u8; 32],
+) -> mogh_error::anyhow::Result<()> {
+  let decrypted = xchacha20poly1305::decrypt(
+    &mogh_encryption::EncryptedData {
+      data: verification_encrypted,
+      nonce: verification_nonce,
+    },
+    key,
+    &(),
+  )
+  .context("Encryption key failed verification")?;
+  if BASE64URL.encode(&decrypted) != verification {
+    return Err(anyhow!("Encryption key failed verification"));
+  }
+  Ok(())
 }
 
 pub async fn encrypt_data<A: AssociatedData>(

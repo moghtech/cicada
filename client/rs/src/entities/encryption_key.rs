@@ -18,7 +18,11 @@ pub struct EncryptionKeyEntity {
   /// The kind of encryption key.
   /// - Memory
   /// - Disk
+  /// - Database
   pub kind: EncryptionKeyKind,
+  /// For Disk keys:
+  /// Path to the key file on the Core host's local disk.
+  pub path: Option<String>,
   /// For Memory keys:
   /// Whether the key has been initialized.
   pub initialized: Option<bool>,
@@ -44,10 +48,14 @@ pub struct EncryptionKeyRecord {
   /// The kind of encryption key.
   /// - Memory
   /// - Disk
+  /// - Database
   pub kind: EncryptionKeyKind,
-  /// For on disk keys (unsafe),
+  /// For Database keys (unsafe),
   /// store the base64url encoded key
   pub key: Option<String>,
+  /// For Disk keys:
+  /// Path to the key file on the Core host's local disk.
+  pub path: Option<String>,
   /// 32 random bytes base64url encoded
   pub verification: String,
   /// verification bytes encrypted using the master key
@@ -91,7 +99,13 @@ pub enum EncryptionKeyKind {
   /// Store the encryption key in memory.
   /// These must be initialized via API call after each Cicada Core startup.
   Memory,
-  /// UNSAFE DEVELOPMENT OPTION, DO NOT USE IN PRODUCTION.
-  /// Load the key from a base64 encoded file on local disk.
+  /// Load the key from a base64 encoded file on the Core host's
+  /// local disk, at the path stored on the record. Keeps the key
+  /// off the database, avoiding key / data colocation when the
+  /// database runs on another system.
   Disk,
+  /// UNSAFE DEVELOPMENT OPTION, DO NOT USE IN PRODUCTION.
+  /// Store the base64 encoded key on the database row itself,
+  /// colocated with the data it encrypts.
+  Database,
 }

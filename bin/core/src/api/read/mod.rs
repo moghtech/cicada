@@ -92,6 +92,7 @@ enum ReadRequest {
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys(ListEncryptionKeys),
   GetEncryptionKey(GetEncryptionKey),
+  GetEncryptionKeyUsage(GetEncryptionKeyUsage),
 
   // ==== API KEY ====
   ListApiKeys(ListApiKeys),

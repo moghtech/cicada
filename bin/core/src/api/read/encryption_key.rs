@@ -22,6 +22,7 @@ pub fn convert_encryption_key(
     id: key.id,
     name: key.name,
     kind: key.kind,
+    path: key.path,
     created_at: key.created_at,
     updated_at: key.updated_at,
     initialized: Some(initialized),
@@ -52,5 +53,34 @@ impl Resolve<ReadArgs> for GetEncryptionKey {
     let key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
     Ok(convert_encryption_key(key))
+  }
+}
+
+//
+
+impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
+  async fn resolve(
+    self,
+    ReadArgs { client }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    // Ensure 404 on a bad id rather than empty usage.
+    query::encryption_key::get_encryption_key(&self.id.0).await?;
+    let (filesystems, nodes, secrets, checkpoints) = tokio::try_join!(
+      query::encryption_key::list_filesystems_by_encryption_key(
+        &self.id
+      ),
+      query::encryption_key::list_nodes_by_encryption_key(&self.id),
+      query::encryption_key::list_secrets_by_encryption_key(&self.id),
+      query::encryption_key::list_checkpoints_by_encryption_key(
+        &self.id
+      ),
+    )?;
+    Ok(GetEncryptionKeyUsageResponse {
+      filesystems,
+      nodes,
+      secrets,
+      checkpoints,
+    })
   }
 }

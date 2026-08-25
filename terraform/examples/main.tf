@@ -7,11 +7,12 @@ terraform {
 # Configured through CICADA_ADDRESS / CICADA_API_KEY / CICADA_API_SECRET
 provider "cicada" {}
 
-# A fresh Cicada has no encryption key. Disk keys are for development only;
-# use a Memory key (initialized after each Core start) in production.
+# A fresh Cicada has no encryption key. Database keys are for development only;
+# use a Memory key (initialized after each Core start) in production, or a
+# Disk key (loaded from a file on the Core host) to keep the key off the database.
 resource "cicada_encryption_key" "dev" {
   name = "tf-dev-key"
-  kind = "Disk"
+  kind = "Database"
 
   # Required for key rotation: create the replacement key and re-point
   # all references before the old key is deleted.

@@ -107,10 +107,18 @@ export enum EncryptionKeyKind {
 	 */
 	Memory = "Memory",
 	/**
-	 * UNSAFE DEVELOPMENT OPTION, DO NOT USE IN PRODUCTION.
-	 * Load the key from a base64 encoded file on local disk.
+	 * Load the key from a base64 encoded file on the Core host's
+	 * local disk, at the path stored on the record. Keeps the key
+	 * off the database, avoiding key / data colocation when the
+	 * database runs on another system.
 	 */
 	Disk = "Disk",
+	/**
+	 * UNSAFE DEVELOPMENT OPTION, DO NOT USE IN PRODUCTION.
+	 * Store the base64 encoded key on the database row itself,
+	 * colocated with the data it encrypts.
+	 */
+	Database = "Database",
 }
 
 /**
@@ -127,8 +135,14 @@ export interface EncryptionKeyEntity {
 	 * The kind of encryption key.
 	 * - Memory
 	 * - Disk
+	 * - Database
 	 */
 	kind: EncryptionKeyKind;
+	/**
+	 * For Disk keys:
+	 * Path to the key file on the Core host's local disk.
+	 */
+	path?: string;
 	/**
 	 * For Memory keys:
 	 * Whether the key has been initialized.
@@ -450,13 +464,19 @@ export interface EncryptionKeyRecord {
 	 * The kind of encryption key.
 	 * - Memory
 	 * - Disk
+	 * - Database
 	 */
 	kind: EncryptionKeyKind;
 	/**
-	 * For on disk keys (unsafe),
+	 * For Database keys (unsafe),
 	 * store the base64url encoded key
 	 */
 	key?: string;
+	/**
+	 * For Disk keys:
+	 * Path to the key file on the Core host's local disk.
+	 */
+	path?: string;
 	/** 32 random bytes base64url encoded */
 	verification: string;
 	/**
@@ -1068,10 +1088,18 @@ export interface CreateEncryptionKey {
 	/** The kind of encryption key */
 	kind: EncryptionKeyKind;
 	/**
-	 * Disk mode only. If not provided in Disk mode,
-	 * one will be generated.
+	 * Optional pre-existing base64url encoded key.
+	 * If not provided, one will be generated.
+	 * For Disk kind, only used when the file at `path`
+	 * does not exist yet (it is written there).
 	 */
 	key?: string;
+	/**
+	 * Disk kind only (required). Path to the base64 encoded
+	 * key file on the Core host's local disk. If the file exists,
+	 * the key is loaded from it, otherwise the key is written to it.
+	 */
+	path?: string;
 }
 
 /** Create a filesystem. Response: [CreateFilesystemResponse]. */
@@ -1452,6 +1480,28 @@ export interface GetEncryptionKey {
 	id: EncryptionKeyId;
 }
 
+/**
+ * Get everything encrypted with an encryption key,
+ * including archived items still holding encrypted data.
+ * Admin only. Response: [GetEncryptionKeyUsageResponse].
+ */
+export interface GetEncryptionKeyUsage {
+	/** The encryption key id */
+	id: EncryptionKeyId;
+}
+
+/** Response for [GetEncryptionKeyUsage]. */
+export interface GetEncryptionKeyUsageResponse {
+	/** Filesystems using this key as their default encryption key. */
+	filesystems: FilesystemRecord[];
+	/** Nodes whose data is encrypted with this key. */
+	nodes: NodeListItem[];
+	/** Secrets whose data is encrypted with this key. */
+	secrets: SecretListItem[];
+	/** Checkpoints whose data is encrypted with this key. */
+	checkpoints: CheckpointListItem[];
+}
+
 /** Get a specific filesystem by id or name. Response: [GetFilesystemResponse]. */
 export interface GetFilesystem {
 	/** Filesystem id or name */
@@ -1750,6 +1800,34 @@ export interface RotateCheckpointEnvelopeKey {
 	interpolated?: boolean;
 }
 
+/**
+ * Move everything encrypted with the `from` key onto the `to` key:
+ * nodes, secrets and checkpoints have their envelope keys re-encrypted
+ * under the new master (the data itself is not re-encrypted, so this
+ * is cheap), and filesystems pointing at `from` as their default key
+ * are re-pointed. Both keys must be usable (initialized). Archived
+ * items are included, so nothing is left pinning the old key.
+ * Admin only. Response: [RotateEncryptionKeyResponse].
+ */
+export interface RotateEncryptionKey {
+	/** The encryption key to move items off of. */
+	from: EncryptionKeyId;
+	/** The encryption key to move items onto. */
+	to: EncryptionKeyId;
+}
+
+/** Response for [RotateEncryptionKey]. */
+export interface RotateEncryptionKeyResponse {
+	/** Number of filesystems re-pointed to the target key. */
+	filesystems: number;
+	/** Number of nodes moved to the target key. */
+	nodes: number;
+	/** Number of secrets moved to the target key. */
+	secrets: number;
+	/** Number of checkpoints moved to the target key. */
+	checkpoints: number;
+}
+
 /** Rotate a filesystem node's envelope encryption key. Response: [RotateNodeEnvelopeKeyResponse]. */
 export interface RotateNodeEnvelopeKey {
 	/** The node id */
@@ -1883,6 +1961,11 @@ export interface UpdateEncryptionKey {
 	id: EncryptionKeyId;
 	/** The name of the encryption key */
 	name?: string;
+	/**
+	 * Disk kind only. Update the path to the key file
+	 * on the Core host's local disk.
+	 */
+	path?: string;
 }
 
 /** Update a filesystem. Response: [UpdateFilesystemResponse]. */
@@ -2163,6 +2246,7 @@ export type ReadRequest =
 	| { type: "ListArchivedSecrets", params: ListArchivedSecrets }
 	| { type: "ListEncryptionKeys", params: ListEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
+	| { type: "GetEncryptionKeyUsage", params: GetEncryptionKeyUsage }
 	| { type: "ListApiKeys", params: ListApiKeys };
 
 export enum Timelength {
@@ -2265,6 +2349,7 @@ export type WriteRequest =
 	| { type: "UpdateEncryptionKey", params: UpdateEncryptionKey }
 	| { type: "InitializeEncryptionKey", params: InitializeEncryptionKey }
 	| { type: "UninitializeEncryptionKey", params: UninitializeEncryptionKey }
+	| { type: "RotateEncryptionKey", params: RotateEncryptionKey }
 	| { type: "DeleteEncryptionKey", params: DeleteEncryptionKey }
 	| { type: "BatchDeleteEncryptionKeys", params: BatchDeleteEncryptionKeys }
 	| { type: "CreatePolicy", params: CreatePolicy }

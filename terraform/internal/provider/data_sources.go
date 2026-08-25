@@ -384,6 +384,7 @@ type encryptionKeyDataSourceModel struct {
 	Id          types.String `tfsdk:"id"`
 	Name        types.String `tfsdk:"name"`
 	Kind        types.String `tfsdk:"kind"`
+	Path        types.String `tfsdk:"path"`
 	Initialized types.Bool   `tfsdk:"initialized"`
 	CreatedAt   types.String `tfsdk:"created_at"`
 	UpdatedAt   types.String `tfsdk:"updated_at"`
@@ -399,7 +400,8 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 		Attributes: map[string]schema.Attribute{
 			"id":          lookupString("The encryption key id (`enckey_...`)."),
 			"name":        lookupString("The encryption key name."),
-			"kind":        computedString("`Memory` or `Disk`."),
+			"kind":        computedString("`Memory`, `Disk` or `Database`."),
+			"path":        computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
 			"initialized": computedBool("Whether the key is currently usable."),
 			"created_at":  computedString("Creation time (ISO 8601)."),
 			"updated_at":  computedString("Last update time (ISO 8601)."),
@@ -445,10 +447,11 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Id = types.StringValue(key.Id)
 	m.Name = types.StringValue(key.Name)
 	m.Kind = types.StringValue(key.Kind)
+	m.Path = types.StringPointerValue(key.Path)
 	if key.Initialized != nil {
 		m.Initialized = types.BoolValue(*key.Initialized)
 	} else {
-		m.Initialized = types.BoolValue(key.Kind == "Disk")
+		m.Initialized = types.BoolValue(key.Kind != "Memory")
 	}
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)

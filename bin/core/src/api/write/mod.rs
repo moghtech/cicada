@@ -97,6 +97,7 @@ pub enum WriteRequest {
   UpdateEncryptionKey(UpdateEncryptionKey),
   InitializeEncryptionKey(InitializeEncryptionKey),
   UninitializeEncryptionKey(UninitializeEncryptionKey),
+  RotateEncryptionKey(RotateEncryptionKey),
   DeleteEncryptionKey(DeleteEncryptionKey),
   BatchDeleteEncryptionKeys(BatchDeleteEncryptionKeys),
 

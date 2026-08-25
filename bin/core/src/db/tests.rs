@@ -38,6 +38,7 @@ async fn full_db_suite(pool: PgPool) {
   let encryption_key = encryption_keys_suite().await;
   let filesystem = nodes_suite().await;
   checkpoints_suite(&encryption_key).await;
+  encryption_key_usage_suite(&encryption_key).await;
   archive_suite().await;
   policies_suite(&filesystem).await;
   groups_suite().await;
@@ -169,6 +170,7 @@ async fn encryption_keys_suite()
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
       key: None,
+      path: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
@@ -176,6 +178,138 @@ async fn encryption_keys_suite()
   )
   .await
   .unwrap()
+}
+
+async fn encryption_key_usage_suite(
+  encryption_key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+) {
+  use cicada_client::api::write::CreateFilesystem;
+  use query::encryption_key as ek;
+
+  let other =
+    ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      name: String::from("other-key"),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
+      key: None,
+      path: Some(String::from("/var/lib/cicada/other-key")),
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+    })
+    .await
+    .unwrap();
+  assert_eq!(
+    other.path.as_deref(),
+    Some("/var/lib/cicada/other-key")
+  );
+
+  // A filesystem defaulting to the key, a secret holding data
+  // under it, and a checkpoint encrypted with it.
+  let fs = query::filesystem::create_filesystem(CreateFilesystem {
+    name: String::from("usage-fs"),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: Some(encryption_key.id.clone()),
+  })
+  .await
+  .unwrap();
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("usage-secret"),
+      environment: String::from("base"),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  query::secret::update_secret_data(
+    secret.id.clone(),
+    encryption_key.id.clone(),
+    encrypted_data("usage"),
+  )
+  .await
+  .unwrap();
+  query::checkpoint::create_checkpoint(
+    query::checkpoint::CreateCheckpointQuery {
+      target: CheckpointTarget::Secret(secret.id.clone()),
+      name: None,
+      description: None,
+      encryption_key: encryption_key.id.clone(),
+      data: encrypted_data("usage-checkpoint"),
+    },
+  )
+  .await
+  .unwrap();
+
+  // The usage queries see them all, and only on the right key
+  assert_eq!(
+    ek::list_filesystems_by_encryption_key(&encryption_key.id)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+  assert_eq!(
+    ek::list_secrets_by_encryption_key(&encryption_key.id)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+  assert_eq!(
+    ek::list_checkpoints_by_encryption_key(&encryption_key.id)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+  let secret_records =
+    ek::list_secret_records_by_encryption_key(&encryption_key.id)
+      .await
+      .unwrap();
+  assert_eq!(secret_records.len(), 1);
+  assert!(secret_records[0].data.is_some());
+  assert!(
+    ek::list_filesystems_by_encryption_key(&other.id)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  // Repoint moves only rows without a data envelope
+  let (filesystems, nodes, secrets) =
+    ek::repoint_encryption_key(&encryption_key.id, &other.id)
+      .await
+      .unwrap();
+  assert_eq!((filesystems, nodes, secrets), (1, 0, 0));
+  assert_eq!(
+    ek::list_filesystems_by_encryption_key(&other.id)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+  // The data-holding secret stays on the original key
+  assert_eq!(
+    ek::list_secrets_by_encryption_key(&encryption_key.id)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+
+  // Purge everything so later suites start clean
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id).await.unwrap();
+  ek::delete_encryption_key(other.id.0.clone()).await.unwrap();
 }
 
 async fn nodes_suite()

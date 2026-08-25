@@ -4,7 +4,13 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::encryption_key::{EncryptionKeyEntity, EncryptionKeyId},
+  entities::{
+    checkpoint::CheckpointListItem,
+    encryption_key::{EncryptionKeyEntity, EncryptionKeyId},
+    filesystem::FilesystemRecord,
+    node::NodeListItem,
+    secret::SecretListItem,
+  },
 };
 
 //
@@ -66,3 +72,48 @@ pub struct GetEncryptionKey {
 /// Response for [GetEncryptionKey].
 #[typeshare]
 pub type GetEncryptionKeyResponse = EncryptionKeyEntity;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/GetEncryptionKeyUsage",
+  description = "Get everything encrypted with an encryption key",
+  request_body(content = GetEncryptionKeyUsage),
+  responses(
+    (status = 200, description = "The encryption key usage", body = GetEncryptionKeyUsageResponse),
+    (status = 404, description = "Failed to find encryption key with given id", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn get_encryption_key_usage() {}
+
+/// Get everything encrypted with an encryption key,
+/// including archived items still holding encrypted data.
+/// Admin only. Response: [GetEncryptionKeyUsageResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetEncryptionKeyUsageResponse)]
+#[error(mogh_error::Error)]
+pub struct GetEncryptionKeyUsage {
+  /// The encryption key id
+  pub id: EncryptionKeyId,
+}
+
+/// Response for [GetEncryptionKeyUsage].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct GetEncryptionKeyUsageResponse {
+  /// Filesystems using this key as their default encryption key.
+  pub filesystems: Vec<FilesystemRecord>,
+  /// Nodes whose data is encrypted with this key.
+  pub nodes: Vec<NodeListItem>,
+  /// Secrets whose data is encrypted with this key.
+  pub secrets: Vec<SecretListItem>,
+  /// Checkpoints whose data is encrypted with this key.
+  pub checkpoints: Vec<CheckpointListItem>,
+}

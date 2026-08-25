@@ -180,6 +180,7 @@ pub fn encryption_key_record(
       .parse()
       .context("Invalid EncryptionKeyKind in database")?,
     key: r.try_get("key")?,
+    path: r.try_get("path")?,
     verification: r.try_get("verification")?,
     verification_encrypted: r.try_get("verification_encrypted")?,
     verification_nonce: r.try_get("verification_nonce")?,

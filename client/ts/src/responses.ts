@@ -51,6 +51,7 @@ export type ReadResponses = {
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys: Types.ListEncryptionKeysResponse;
   GetEncryptionKey: Types.GetEncryptionKeyResponse;
+  GetEncryptionKeyUsage: Types.GetEncryptionKeyUsageResponse;
 
   // ==== API KEY ====
   ListApiKeys: Types.ListApiKeysResponse;
@@ -116,6 +117,7 @@ export type WriteResponses = {
   UpdateEncryptionKey: Types.UpdateEncryptionKeyResponse;
   InitializeEncryptionKey: Types.InitializeEncryptionKeyResponse;
   UninitializeEncryptionKey: Types.UninitializeEncryptionKeyResponse;
+  RotateEncryptionKey: Types.RotateEncryptionKeyResponse;
   DeleteEncryptionKey: Types.DeleteEncryptionKeyResponse;
   BatchDeleteEncryptionKeys: Types.BatchDeleteEncryptionKeysResponse;
 

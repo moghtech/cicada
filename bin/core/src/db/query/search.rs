@@ -90,6 +90,7 @@ fn encryption_key_entity(
     id: key.id,
     name: key.name,
     kind: key.kind,
+    path: key.path,
     initialized: Some(initialized),
     created_at: key.created_at,
     updated_at: key.updated_at,

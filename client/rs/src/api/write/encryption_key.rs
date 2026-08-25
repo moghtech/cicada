@@ -38,9 +38,15 @@ pub struct CreateEncryptionKey {
   pub name: String,
   /// The kind of encryption key
   pub kind: EncryptionKeyKind,
-  /// Disk mode only. If not provided in Disk mode,
-  /// one will be generated.
+  /// Optional pre-existing base64url encoded key.
+  /// If not provided, one will be generated.
+  /// For Disk kind, only used when the file at `path`
+  /// does not exist yet (it is written there).
   pub key: Option<String>,
+  /// Disk kind only (required). Path to the base64 encoded
+  /// key file on the Core host's local disk. If the file exists,
+  /// the key is loaded from it, otherwise the key is written to it.
+  pub path: Option<String>,
 }
 
 /// Response for [CreateEncryptionKey].
@@ -75,6 +81,10 @@ pub struct UpdateEncryptionKey {
   /// The name of the encryption key
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
+  /// Disk kind only. Update the path to the key file
+  /// on the Core host's local disk.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub path: Option<String>,
 }
 
 /// Response for [UpdateEncryptionKey].
@@ -153,6 +163,56 @@ pub struct UninitializeEncryptionKeyResponse {
   /// - The encryption key was not initialized.
   /// - There is no encryption key at id.
   pub removed: bool,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RotateEncryptionKey",
+  description = "Move everything encrypted with one key onto another key",
+  request_body(content = RotateEncryptionKey),
+  responses(
+    (status = 200, description = "Counts of moved items", body = RotateEncryptionKeyResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn rotate_encryption_key() {}
+
+/// Move everything encrypted with the `from` key onto the `to` key:
+/// nodes, secrets and checkpoints have their envelope keys re-encrypted
+/// under the new master (the data itself is not re-encrypted, so this
+/// is cheap), and filesystems pointing at `from` as their default key
+/// are re-pointed. Both keys must be usable (initialized). Archived
+/// items are included, so nothing is left pinning the old key.
+/// Admin only. Response: [RotateEncryptionKeyResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RotateEncryptionKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct RotateEncryptionKey {
+  /// The encryption key to move items off of.
+  pub from: EncryptionKeyId,
+  /// The encryption key to move items onto.
+  pub to: EncryptionKeyId,
+}
+
+/// Response for [RotateEncryptionKey].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RotateEncryptionKeyResponse {
+  /// Number of filesystems re-pointed to the target key.
+  pub filesystems: u32,
+  /// Number of nodes moved to the target key.
+  pub nodes: u32,
+  /// Number of secrets moved to the target key.
+  pub secrets: u32,
+  /// Number of checkpoints moved to the target key.
+  pub checkpoints: u32,
 }
 
 //

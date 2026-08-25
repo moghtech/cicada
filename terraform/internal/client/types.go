@@ -63,12 +63,13 @@ type Device struct {
 }
 
 type EncryptionKey struct {
-	Id          string `json:"id"`
-	Name        string `json:"name"`
-	Kind        string `json:"kind"`
-	Initialized *bool  `json:"initialized"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	Id          string  `json:"id"`
+	Name        string  `json:"name"`
+	Kind        string  `json:"kind"`
+	Path        *string `json:"path"`
+	Initialized *bool   `json:"initialized"`
+	CreatedAt   string  `json:"created_at"`
+	UpdatedAt   string  `json:"updated_at"`
 }
 
 type OnboardingKey struct {

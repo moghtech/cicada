@@ -51,12 +51,14 @@ function CreateEncryptionKeyForm({ close }: { close: () => void }) {
       }
     },
   });
+  const [kind, setKind] = useState(Types.EncryptionKeyKind.Memory);
   const form = useForm({
     mode: "uncontrolled",
     initialValues: {
       name: "",
       kind: Types.EncryptionKeyKind.Memory,
       key: "",
+      path: "",
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
@@ -65,6 +67,10 @@ function CreateEncryptionKeyForm({ close }: { close: () => void }) {
           ? null
           : "Invalid encryption key kind",
       key: (_) => null,
+      path: (path, values) =>
+        values.kind === Types.EncryptionKeyKind.Disk && !path.trim()
+          ? "Path is required for Disk keys"
+          : null,
     },
   });
 
@@ -103,6 +109,12 @@ function CreateEncryptionKeyForm({ close }: { close: () => void }) {
       />
       <Select
         {...form.getInputProps("kind")}
+        onChange={(value) => {
+          if (value) {
+            form.setFieldValue("kind", value as Types.EncryptionKeyKind);
+            setKind(value as Types.EncryptionKeyKind);
+          }
+        }}
         label="Kind"
         placeholder="Choose key kind"
         key={form.key("kind")}
@@ -110,6 +122,15 @@ function CreateEncryptionKeyForm({ close }: { close: () => void }) {
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />
+      {kind === Types.EncryptionKeyKind.Disk && (
+        <TextInput
+          {...form.getInputProps("path")}
+          withAsterisk
+          label="Key File Path"
+          placeholder="Path to key file on the Core host"
+          key={form.key("path")}
+        />
+      )}
       <TextInput
         {...form.getInputProps("key")}
         label="Pre-existing Key (Optional)"
