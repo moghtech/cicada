@@ -194,6 +194,11 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
     // After verified, insert the key for active use.
     encryption_keys().insert(encryption_key.id.0, key);
 
+    info!(
+      "Encryption key '{}' (kind: {}) has been initialized",
+      encryption_key.name, encryption_key.kind
+    );
+
     Ok(InitializeEncryptionKeyResponse {})
   }
 }

@@ -32,10 +32,12 @@ impl EncryptionKeys {
         .context("Encryption key not initialized")?;
       return Ok(value);
     }
+
     let encryption_key =
       query::encryption_key::get_encryption_key(id)
         .await
         .map_err(|e| e.error)?;
+
     match encryption_key.kind {
       EncryptionKeyKind::Memory => {
         // Insert None on the map if key is known to be in memory.
@@ -51,6 +53,7 @@ impl EncryptionKeys {
           .await
           .context("Failed to read Disk encryption key file")?;
         let key = base64url_to_array(contents.trim().as_bytes())?;
+
         // The file contents can change out from under the record,
         // so verify before using the key to encrypt anything.
         verify_master_key(
@@ -60,15 +63,30 @@ impl EncryptionKeys {
           key,
         )
         .context("Disk encryption key file failed verification")?;
+
         self.0.insert(id.to_string(), Some(key));
+
+        info!(
+          "Encryption key '{}' (kind: {}) has been initialized",
+          encryption_key.name, encryption_key.kind
+        );
+
         Ok(key)
       }
       EncryptionKeyKind::Database => {
         let key = encryption_key
           .key
           .context("Database encryption key missing stored key")?;
+
         let key = base64url_to_array(key.as_bytes())?;
+
         self.0.insert(id.to_string(), Some(key));
+
+        info!(
+          "Encryption key '{}' (kind: {}) has been initialized",
+          encryption_key.name, encryption_key.kind
+        );
+
         Ok(key)
       }
     }
