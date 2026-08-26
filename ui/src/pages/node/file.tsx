@@ -111,7 +111,10 @@ export default function FilePage({
   })();
 
   const missingKey = useRead("ListEncryptionKeys", {}).data?.find(
-    (key) => node?.data === null && key.id === node?.encryption_key,
+    (key) =>
+      !!node &&
+      typeof node.data !== "string" &&
+      key.id === node.encryption_key,
   );
 
   const { mutateAsync: updateNode } = useWrite("UpdateNode", {

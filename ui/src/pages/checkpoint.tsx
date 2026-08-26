@@ -1,6 +1,6 @@
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
-import { Group, Text } from "@mantine/core";
-import { useNavigate, useParams } from "react-router-dom";
+import { Anchor, Group, Text } from "@mantine/core";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
@@ -20,6 +20,7 @@ import { useState } from "react";
 import CheckpointSelector from "@/components/checkpoint-selector";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmSecretSave from "@/components/confirm-secret-save";
+import NodePath from "@/components/node-path";
 
 export default function CheckpointPage() {
   const { checkpoint: _checkpoint } = useParams() as {
@@ -49,6 +50,11 @@ export default function CheckpointPage() {
   );
 
   useSetTitle(checkpoint?.name + (target ? " | " + target?.name : ""));
+
+  // The containing filesystem, for the Node breadcrumb path.
+  const filesystem = useRead("ListFilesystems", {}).data?.find(
+    (fs) => fs.id === (target as Types.NodeEntity | undefined)?.filesystem,
+  );
 
   const { mutateAsync: updateCheckpoint } = useWrite("UpdateCheckpoint", {
     onSuccess: () => {
@@ -118,6 +124,43 @@ export default function CheckpointPage() {
             (checkpoint.target.type === "Node"
               ? `/filesystems/${(target as Types.NodeEntity)?.filesystem}/${(target as Types.NodeEntity)?.inode}`
               : `/secrets/${target.id}`)
+          }
+          breadcrumbs={
+            target && (
+              <Group gap="xs">
+                {checkpoint.target.type === "Node" ? (
+                  <NodePath
+                    filesystem={filesystem}
+                    node={target as Types.NodeEntity}
+                  />
+                ) : (
+                  <>
+                    <Anchor
+                      component={Link}
+                      to={`/secrets?environments=${encodeURIComponent((target as Types.SecretEntity).environment)}`}
+                      c="bw"
+                      tt="none"
+                    >
+                      {(target as Types.SecretEntity).environment}
+                    </Anchor>
+                    <Text c="dimmed">/</Text>
+                    <Anchor
+                      component={Link}
+                      to={`/secrets/${target.id}`}
+                      c="bw"
+                      tt="none"
+                    >
+                      {target.name}
+                    </Anchor>
+                  </>
+                )}
+                <Text c="dimmed">/</Text>
+                <Text>{checkpoint.name || "Checkpoint"}</Text>
+                <Text c="dimmed">
+                  {new Date(checkpoint.created_at).toLocaleString()}
+                </Text>
+              </Group>
+            )
           }
         >
           <EntityHeader

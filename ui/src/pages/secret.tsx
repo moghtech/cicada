@@ -1,6 +1,6 @@
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
-import { Button, Group, Text } from "@mantine/core";
-import { useNavigate, useParams } from "react-router-dom";
+import { Anchor, Button, Group, Text } from "@mantine/core";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import { History } from "lucide-react";
 import { useLocalStorage } from "@mantine/hooks";
 import ConfirmDelete from "@/components/confirm-delete";
@@ -50,7 +50,10 @@ export default function SecretPage() {
   });
 
   const missingKey = useRead("ListEncryptionKeys", {}).data?.find(
-    (key) => !secret?.data && key.id === secret?.encryption_key,
+    (key) =>
+      !!secret &&
+      typeof secret.data !== "string" &&
+      key.id === secret.encryption_key,
   );
 
   const { mutateAsync: updateSecret } = useWrite("UpdateSecret", {
@@ -90,7 +93,23 @@ export default function SecretPage() {
       error={!secret ? "404: No file found" : undefined}
     >
       {secret && (
-        <EntityPage backTo="/secrets">
+        <EntityPage
+          backTo="/secrets"
+          breadcrumbs={
+            <Group gap="xs">
+              <Anchor
+                component={Link}
+                to={`/secrets?environments=${encodeURIComponent(secret.environment)}`}
+                c="bw"
+                tt="none"
+              >
+                {secret.environment}
+              </Anchor>
+              <Text c="dimmed">/</Text>
+              <Text>{secret.name}</Text>
+            </Group>
+          }
+        >
           <EntityHeader
             name={secret?.name}
             state="Secret"

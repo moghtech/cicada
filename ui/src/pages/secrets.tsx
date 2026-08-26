@@ -12,8 +12,8 @@ import EditSecretModal from "@/components/edit-secret-modal";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Button, List, Text } from "@mantine/core";
-import { useLocalStorage } from "@mantine/hooks";
 import { useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { RowSelectionState } from "@tanstack/react-table";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
@@ -27,12 +27,25 @@ export default function SecretsPage() {
 
   const inv = useInvalidate();
 
-  // Persisted environment filter. Empty shows all.
-  const [environments, setEnvironments] = useLocalStorage<string[]>({
-    key: "secrets-environments-filter-v1",
-    defaultValue: [],
-    getInitialValueInEffect: false,
-  });
+  // Environment filter, synced to the url query
+  // (`/secrets?environments=a,b`). Empty shows all.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const environments = useMemo(
+    () => searchParams.get("environments")?.split(",").filter(Boolean) ?? [],
+    [searchParams],
+  );
+  const setEnvironments = (environments: string[]) =>
+    setSearchParams(
+      (params) => {
+        if (environments.length) {
+          params.set("environments", environments.join(","));
+        } else {
+          params.delete("environments");
+        }
+        return params;
+      },
+      { replace: true },
+    );
   const { data } = useRead("ListSecrets", { environments });
   // Per environment read / write access of the current user.
   const { data: environmentAccess } = useRead("ListEnvironments", {});
