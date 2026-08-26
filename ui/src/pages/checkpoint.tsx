@@ -1,6 +1,6 @@
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
-import { Anchor, Group, Text } from "@mantine/core";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Group, Text } from "@mantine/core";
+import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
@@ -11,6 +11,7 @@ import {
   languageFromPath,
   MonacoDiffEditor,
   MonacoEditor,
+  PageBreadcrumbs,
   PageGuard,
 } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
@@ -20,7 +21,7 @@ import { useState } from "react";
 import CheckpointSelector from "@/components/checkpoint-selector";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmSecretSave from "@/components/confirm-secret-save";
-import NodePath from "@/components/node-path";
+import NodeBreadcrumbs from "@/components/node-breadcrumbs";
 
 export default function CheckpointPage() {
   const { checkpoint: _checkpoint } = useParams() as {
@@ -129,34 +130,28 @@ export default function CheckpointPage() {
             target && (
               <Group gap="xs">
                 {checkpoint.target.type === "Node" ? (
-                  <NodePath
+                  <NodeBreadcrumbs
                     filesystem={filesystem}
                     node={target as Types.NodeEntity}
+                    includeFinalNodeTo
                   />
                 ) : (
-                  <>
-                    <Anchor
-                      component={Link}
-                      to={`/secrets?environments=${encodeURIComponent((target as Types.SecretEntity).environment)}`}
-                      c="bw"
-                      tt="none"
-                    >
-                      {(target as Types.SecretEntity).environment}
-                    </Anchor>
-                    <Text c="dimmed">/</Text>
-                    <Anchor
-                      component={Link}
-                      to={`/secrets/${target.id}`}
-                      c="bw"
-                      tt="none"
-                    >
-                      {target.name}
-                    </Anchor>
-                  </>
+                  <PageBreadcrumbs
+                    items={[
+                      {
+                        label: (target as Types.SecretEntity).environment,
+                        to: `/secrets?environments=${encodeURIComponent((target as Types.SecretEntity).environment)}`,
+                      },
+                      {
+                        label: target.name,
+                        to: `/secrets/${target.id}`,
+                      },
+                    ]}
+                  />
                 )}
                 <Text c="dimmed">/</Text>
                 <Text>{checkpoint.name || "Checkpoint"}</Text>
-                <Text c="dimmed">
+                <Text c="dimmed" fz="sm">
                   {new Date(checkpoint.created_at).toLocaleString()}
                 </Text>
               </Group>

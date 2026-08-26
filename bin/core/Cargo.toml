@@ -25,7 +25,9 @@ mogh_logger.workspace = true
 mogh_server.workspace = true
 mogh_pki.workspace = true
 # external
+data-encoding.workspace = true
 fuzzy-matcher.workspace = true
+reqwest.workspace = true
 async_timing_util.workspace = true
 utoipa-scalar.workspace = true
 futures-util.workspace = true

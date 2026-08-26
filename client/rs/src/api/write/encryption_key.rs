@@ -42,11 +42,34 @@ pub struct CreateEncryptionKey {
   /// If not provided, one will be generated.
   /// For Disk kind, only used when the file at `path`
   /// does not exist yet (it is written there).
+  /// Not supported for OvhKms kind, which generates its
+  /// key inside the KMS.
   pub key: Option<String>,
   /// Disk kind only (required). Path to the base64 encoded
   /// key file on the Core host's local disk. If the file exists,
   /// the key is loaded from it, otherwise the key is written to it.
   pub path: Option<String>,
+  /// OvhKms kind only (required). The regional KMS REST endpoint,
+  /// eg. `https://eu-west-rbx.okms.ovh.net`.
+  pub endpoint: Option<String>,
+  /// OvhKms kind only (required). The KMS (okms) domain id (UUID).
+  pub kms_id: Option<String>,
+  /// OvhKms kind only (required). The remote service key id (UUID)
+  /// used to wrap the master key.
+  pub key_id: Option<String>,
+  /// OvhKms kind only (one of `token_path` / `certificate_path`
+  /// required). Path to a file on the Core host containing a bearer
+  /// token (Personal Access Token or service account access token).
+  pub token_path: Option<String>,
+  /// OvhKms kind only (one of `token_path` / `certificate_path`
+  /// required). Path to a PEM file on the Core host containing the
+  /// mTLS access certificate. May also hold the private key
+  /// (combined PEM) when `certificate_key_path` is not set.
+  pub certificate_path: Option<String>,
+  /// OvhKms kind only (optional). Path to a PEM file on the Core
+  /// host containing the private key for the mTLS access
+  /// certificate, when it is not combined into `certificate_path`.
+  pub certificate_key_path: Option<String>,
 }
 
 /// Response for [CreateEncryptionKey].
@@ -85,6 +108,21 @@ pub struct UpdateEncryptionKey {
   /// on the Core host's local disk.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
+  /// OvhKms kind only. Update the regional KMS REST endpoint.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub endpoint: Option<String>,
+  /// OvhKms kind only. Update the path to the bearer token file
+  /// on the Core host.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub token_path: Option<String>,
+  /// OvhKms kind only. Update the path to the mTLS access
+  /// certificate PEM file on the Core host.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub certificate_path: Option<String>,
+  /// OvhKms kind only. Update the path to the mTLS access
+  /// certificate's private key PEM file on the Core host.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub certificate_key_path: Option<String>,
 }
 
 /// Response for [UpdateEncryptionKey].
@@ -106,7 +144,11 @@ pub type UpdateEncryptionKeyResponse = EncryptionKeyRecord;
 )]
 pub fn initialize_encryption_key() {}
 
-/// Initialize an uninitialized in-memory encryption key.
+/// Initialize an encryption key by submitting its key material,
+/// verified against the verification blob before use.
+/// For Memory keys, required after every Core startup.
+/// For OvhKms keys, a manual override: submit the backed up key
+/// from the create response when the KMS is unreachable or gone.
 /// Response: [InitializeEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -232,6 +274,14 @@ pub struct RotateEncryptionKeyResponse {
 pub fn delete_encryption_key() {}
 
 /// Delete an encryption key. Response: [DeleteEncryptionKeyResponse].
+///
+/// An active encryption key is moved to the archive, from which it
+/// can be restored ([RestoreEncryptionKey]) or deleted again.
+/// Deleting an already archived key removes it permanently.
+///
+/// An active key can only be archived while nothing references it —
+/// move everything off of it ([RotateEncryptionKey]) first. Archived
+/// keys are hidden from listings and not loaded until restored.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -262,7 +312,9 @@ pub type DeleteEncryptionKeyResponse = EncryptionKeyEntity;
 )]
 pub fn batch_delete_encryption_keys() {}
 
-/// Batch delete encryption_keys. Response: [BatchDeleteEncryptionKeysResponse].
+/// Batch delete encryption keys, with the same archive-before-delete
+/// semantics as [DeleteEncryptionKey] applied to each key.
+/// Response: [BatchDeleteEncryptionKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -277,3 +329,45 @@ pub struct BatchDeleteEncryptionKeys {
 /// Response for [BatchDeleteEncryptionKeys].
 #[typeshare]
 pub type BatchDeleteEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RestoreEncryptionKey",
+  description = "Restore an archived encryption key",
+  request_body(content = RestoreEncryptionKey),
+  responses(
+    (status = 200, description = "The restored encryption key", body = RestoreEncryptionKeyResponse),
+    (status = 404, description = "Encryption Key not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn restore_encryption_key() {}
+
+/// Restore an archived encryption key.
+/// Response: [RestoreEncryptionKeyResponse].
+///
+/// If an active key took the name in the meantime, the restored key
+/// is renamed with a ` (restored)` suffix.
+///
+/// Self-loading kinds (everything except Memory) are initialized
+/// as part of the restore. If that fails (eg. unreachable KMS),
+/// the restore still succeeds — check `initialized` on the
+/// response — and the key retries on first use, or can be
+/// manually initialized with the backed up key.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RestoreEncryptionKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct RestoreEncryptionKey {
+  /// The encryption key id
+  pub id: EncryptionKeyId,
+}
+
+/// Response for [RestoreEncryptionKey].
+#[typeshare]
+pub type RestoreEncryptionKeyResponse = EncryptionKeyEntity;

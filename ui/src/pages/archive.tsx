@@ -5,7 +5,13 @@ import {
   SearchInput,
   SortableHeader,
 } from "mogh_ui";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useUser,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Box, Button, Group, Menu, Text } from "@mantine/core";
@@ -14,10 +20,16 @@ import { Types } from "cicada_client";
 import { ReactNode, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
-type ArchivedType = "Filesystem" | "Folder" | "File" | "Secret";
+type ArchivedType =
+  | "Filesystem"
+  | "Folder"
+  | "File"
+  | "Secret"
+  | "Encryption Key";
 
 /** One row of the unified archive: an archived filesystem, the root
- * of an archived node subtree, or an archived secret. */
+ * of an archived node subtree, an archived secret, or an archived
+ * encryption key. */
 type ArchivedRow = {
   type: ArchivedType;
   id: string;
@@ -60,6 +72,7 @@ const TYPE_ICONS: Record<ArchivedType, (props: { size: string }) => ReactNode> =
     Folder: ICONS.Folder,
     File: ICONS.File,
     Secret: ICONS.Secret,
+    "Encryption Key": ICONS.EncryptionKey,
   };
 
 /** Location of an archived node, linking to the parent folder it would
@@ -107,6 +120,12 @@ export default function ArchivePage() {
   const { data: archivedFilesystems } = useRead("ListArchivedFilesystems", {});
   const { data: archivedNodes } = useRead("ListArchivedNodes", {});
   const { data: archivedSecrets } = useRead("ListArchivedSecrets", {});
+  const isAdmin = useUser().data?.admin ?? false;
+  const { data: archivedEncryptionKeys } = useRead(
+    "ListArchivedEncryptionKeys",
+    {},
+    { enabled: isAdmin },
+  );
   const filesystems = useRead("ListFilesystems", {}).data;
   const filesystemName = useMemo(
     () =>
@@ -143,22 +162,37 @@ export default function ArchivePage() {
         location: secret.environment,
         archived: secret.archived,
       })) ?? []),
+      ...(archivedEncryptionKeys?.map((key) => ({
+        type: "Encryption Key" as const,
+        id: key.id,
+        name: key.name,
+        location: key.kind,
+        archived: key.archived,
+      })) ?? []),
     ];
     // Most recently archived first
     return rows.sort((a, b) =>
       (b.archived ?? "").localeCompare(a.archived ?? ""),
     );
-  }, [archivedFilesystems, archivedNodes, archivedSecrets, filesystemName]);
+  }, [
+    archivedFilesystems,
+    archivedNodes,
+    archivedSecrets,
+    archivedEncryptionKeys,
+    filesystemName,
+  ]);
 
   const invalidateArchive = () =>
     inv(
       ["ListArchivedFilesystems"],
       ["ListArchivedNodes"],
       ["ListArchivedSecrets"],
+      ["ListArchivedEncryptionKeys"],
       ["ListFilesystems"],
       ["ListNodes"],
       ["ListSecrets"],
       ["ListEnvironments"],
+      ["ListEncryptionKeys"],
     );
 
   const { mutate: restoreFilesystem, isPending: restoreFilesystemPending } =
@@ -196,6 +230,19 @@ export default function ArchivePage() {
     },
   );
 
+  const {
+    mutate: restoreEncryptionKey,
+    isPending: restoreEncryptionKeyPending,
+  } = useWrite("RestoreEncryptionKey", {
+    onSuccess: (key) => {
+      notifications.show({
+        message: `Restored encryption key ${key.name}.`,
+        color: "green",
+      });
+      invalidateArchive();
+    },
+  });
+
   const purged = (name: string) => {
     notifications.show({
       message: `Permanently deleted ${name}.`,
@@ -220,8 +267,17 @@ export default function ArchivePage() {
       onSuccess: (secret) => purged(`secret ${secret.name}`),
     },
   );
+  const {
+    mutateAsync: purgeEncryptionKey,
+    isPending: purgeEncryptionKeyPending,
+  } = useWrite("DeleteEncryptionKey", {
+    onSuccess: (key) => purged(`encryption key ${key.name}`),
+  });
   const purgePending =
-    purgeFilesystemPending || purgeNodePending || purgeSecretPending;
+    purgeFilesystemPending ||
+    purgeNodePending ||
+    purgeSecretPending ||
+    purgeEncryptionKeyPending;
 
   // Scopes the loading spinner to the row actually being restored.
   const [restoringId, setRestoringId] = useState<string | null>(null);
@@ -232,12 +288,17 @@ export default function ArchivePage() {
         return restoreFilesystem({ id: row.id });
       case "Secret":
         return restoreSecret({ id: row.id });
+      case "Encryption Key":
+        return restoreEncryptionKey({ id: row.id });
       default:
         return restoreNode({ id: row.id });
     }
   };
   const restorePending =
-    restoreFilesystemPending || restoreNodePending || restoreSecretPending;
+    restoreFilesystemPending ||
+    restoreNodePending ||
+    restoreSecretPending ||
+    restoreEncryptionKeyPending;
 
   const purge = async (row: ArchivedRow) => {
     switch (row.type) {
@@ -245,6 +306,8 @@ export default function ArchivePage() {
         return await purgeFilesystem({ id: row.id });
       case "Secret":
         return await purgeSecret({ id: row.id });
+      case "Encryption Key":
+        return await purgeEncryptionKey({ id: row.id });
       default:
         return await purgeNode({ id: row.id });
     }

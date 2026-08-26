@@ -46,6 +46,37 @@ pub type ListEncryptionKeysResponse = Vec<EncryptionKeyEntity>;
 #[cfg(feature = "utoipa")]
 #[utoipa::path(
   post,
+  path = "/read/ListArchivedEncryptionKeys",
+  description = "List encryption keys in the archive.",
+  request_body(content = ListArchivedEncryptionKeys),
+  responses(
+    (status = 200, description = "List of archived encryption keys", body = ListArchivedEncryptionKeysResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_archived_encryption_keys() {}
+
+/// List encryption keys in the archive (deleted once, not yet
+/// restored or fully deleted). Admin only.
+/// Response: [ListArchivedEncryptionKeysResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListArchivedEncryptionKeysResponse)]
+#[error(mogh_error::Error)]
+pub struct ListArchivedEncryptionKeys {}
+
+/// Response for [ListArchivedEncryptionKeys].
+#[typeshare]
+pub type ListArchivedEncryptionKeysResponse =
+  Vec<EncryptionKeyEntity>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
   path = "/read/GetEncryptionKey",
   description = "Get an encryption key by id",
   request_body(content = GetEncryptionKey),

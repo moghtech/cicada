@@ -48,6 +48,7 @@ mod write {
     read::list_archived_secrets,
     // ENCRYPTION KEY
     read::list_encryption_keys,
+    read::list_archived_encryption_keys,
     read::get_encryption_key,
     read::get_encryption_key_usage,
     // POLICY
@@ -110,6 +111,7 @@ mod write {
     write::rotate_encryption_key,
     write::delete_encryption_key,
     write::batch_delete_encryption_keys,
+    write::restore_encryption_key,
     // POLICY
     write::create_policy,
     write::update_policy,

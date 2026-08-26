@@ -63,13 +63,19 @@ type Device struct {
 }
 
 type EncryptionKey struct {
-	Id          string  `json:"id"`
-	Name        string  `json:"name"`
-	Kind        string  `json:"kind"`
-	Path        *string `json:"path"`
-	Initialized *bool   `json:"initialized"`
-	CreatedAt   string  `json:"created_at"`
-	UpdatedAt   string  `json:"updated_at"`
+	Id                 string  `json:"id"`
+	Name               string  `json:"name"`
+	Kind               string  `json:"kind"`
+	Path               *string `json:"path"`
+	Endpoint           *string `json:"endpoint"`
+	KmsId              *string `json:"kms_id"`
+	KeyId              *string `json:"key_id"`
+	TokenPath          *string `json:"token_path"`
+	CertificatePath    *string `json:"certificate_path"`
+	CertificateKeyPath *string `json:"certificate_key_path"`
+	Initialized        *bool   `json:"initialized"`
+	CreatedAt          string  `json:"created_at"`
+	UpdatedAt          string  `json:"updated_at"`
 }
 
 type OnboardingKey struct {

@@ -42,16 +42,91 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       .map(|p| p.trim().to_string())
       .filter(|p| !p.is_empty());
 
+    let trimmed = |field: Option<String>| {
+      field
+        .map(|f| f.trim().to_string())
+        .filter(|f| !f.is_empty())
+    };
+    let mut endpoint = trimmed(self.endpoint.take());
+    let mut kms_id = trimmed(self.kms_id.take());
+    let mut key_id = trimmed(self.key_id.take());
+    let mut token_path = trimmed(self.token_path.take());
+    let mut certificate_path = trimmed(self.certificate_path.take());
+    let mut certificate_key_path =
+      trimmed(self.certificate_key_path.take());
+
     // Fix the stored data
     match self.kind {
-      EncryptionKeyKind::Memory => path = None,
+      EncryptionKeyKind::Memory => {
+        path = None;
+        (
+          endpoint,
+          kms_id,
+          key_id,
+          token_path,
+          certificate_path,
+          certificate_key_path,
+        ) = Default::default();
+      }
 
       EncryptionKeyKind::Database => {
         path = None;
+        (
+          endpoint,
+          kms_id,
+          key_id,
+          token_path,
+          certificate_path,
+          certificate_key_path,
+        ) = Default::default();
         self.key = Some(encoded_key.clone());
       }
 
+      EncryptionKeyKind::OvhKms => {
+        path = None;
+        // The KMS datakey flow has no way to wrap caller
+        // provided bytes, only keys it generates itself.
+        if provided_key.is_some() {
+          return Err(
+            anyhow!(
+              "OvhKms keys are generated inside the KMS and cannot use a pre-existing key. \
+              Create the key fresh and migrate existing data with key rotation."
+            )
+            .status_code(StatusCode::BAD_REQUEST),
+          );
+        }
+        let okms = crate::encryption::okms::Okms::new(
+          endpoint.clone(),
+          kms_id.clone(),
+          key_id.clone(),
+          token_path.clone(),
+          certificate_path.clone(),
+          certificate_key_path.clone(),
+        )
+        .status_code(StatusCode::BAD_REQUEST)?;
+        // Generate the key in the KMS, storing only the wrapped
+        // blob on the row. Also proves the KMS config /
+        // credentials work before the key is created.
+        let (kms_key, wrapped) = okms
+          .generate_datakey(&self.name)
+          .await
+          .context("Failed to generate data key with OVH KMS")?;
+        key = kms_key.try_into().map_err(|_| {
+          anyhow!("OVH KMS returned invalid key length")
+        })?;
+        encoded_key = BASE64URL.encode(&key);
+        self.key = Some(wrapped);
+      }
+
       EncryptionKeyKind::Disk => {
+        (
+          endpoint,
+          kms_id,
+          key_id,
+          token_path,
+          certificate_path,
+          certificate_key_path,
+        ) = Default::default();
         let path = path
           .as_deref()
           .context("Disk kind requires 'path' to a key file on the Core host")
@@ -101,6 +176,12 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           kind: self.kind,
           key: self.key,
           path,
+          endpoint,
+          kms_id,
+          key_id,
+          token_path,
+          certificate_path,
+          certificate_key_path,
           verification: BASE64URL.encode(&verification),
           verification_encrypted,
           verification_nonce,
@@ -145,13 +226,29 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    if self.path.is_some() {
+    let kms_field = self.endpoint.is_some()
+      || self.token_path.is_some()
+      || self.certificate_path.is_some()
+      || self.certificate_key_path.is_some();
+    if self.path.is_some() || kms_field {
       let encryption_key =
         query::encryption_key::get_encryption_key(&self.id.0).await?;
-      if !matches!(encryption_key.kind, EncryptionKeyKind::Disk) {
+      if self.path.is_some()
+        && !matches!(encryption_key.kind, EncryptionKeyKind::Disk)
+      {
         return Err(
           anyhow!("'path' can only be updated on 'Disk' kind keys")
             .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      if kms_field
+        && !matches!(encryption_key.kind, EncryptionKeyKind::OvhKms)
+      {
+        return Err(
+          anyhow!(
+            "'endpoint' / 'token_path' / 'certificate_path' / 'certificate_key_path' can only be updated on 'OvhKms' kind keys"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
         );
       }
     }
@@ -171,10 +268,23 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
     let encryption_key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
 
-    // Validate it is Memory kind key
-    if !matches!(encryption_key.kind, EncryptionKeyKind::Memory) {
+    if encryption_key.archived.is_some() {
       return Err(
-        anyhow!("Key at id is not 'Memory' kind")
+        anyhow!("Encryption key is archived. Restore it before use.")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+
+    // Validate it is Memory or OvhKms kind key.
+    // For OvhKms keys this is a manual override: the backed up
+    // key from the create response can be submitted when the
+    // KMS is unreachable or gone.
+    if !matches!(
+      encryption_key.kind,
+      EncryptionKeyKind::Memory | EncryptionKeyKind::OvhKms
+    ) {
+      return Err(
+        anyhow!("Key at id is not 'Memory' or 'OvhKms' kind")
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
@@ -330,10 +440,36 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    ensure_not_in_use(&self.id).await?;
     let deleted =
       query::encryption_key::delete_encryption_key(self.id.0).await?;
+    // Drop any cached key material along with the archive / purge.
+    encryption_keys().remove(&deleted.id.0);
     Ok(convert_encryption_key(deleted))
   }
+}
+
+/// An active encryption key can only be archived while nothing
+/// references it (an archived key guards no data, so it can be
+/// skipped on startup). Purging an archived key needs no check
+/// here: the database restricts the delete while referenced.
+async fn ensure_not_in_use(
+  id: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) -> mogh_error::Result<()> {
+  let encryption_key =
+    query::encryption_key::get_encryption_key(&id.0).await?;
+  if encryption_key.archived.is_none()
+    && query::encryption_key::encryption_key_in_use(id).await?
+  {
+    return Err(
+      anyhow!(
+        "Encryption key '{}' is still in use. Move everything off of it before archiving.",
+        encryption_key.name
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
 }
 
 //
@@ -344,12 +480,47 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    for id in &self.ids {
+      ensure_not_in_use(id).await?;
+    }
     let deleted =
       query::encryption_key::batch_delete_encryption_keys(self.ids)
         .await?
         .into_iter()
-        .map(convert_encryption_key)
+        .map(|key| {
+          // Drop any cached key material along with the archive / purge.
+          encryption_keys().remove(&key.id.0);
+          convert_encryption_key(key)
+        })
         .collect();
     Ok(deleted)
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for RestoreEncryptionKey {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let restored =
+      query::encryption_key::restore_encryption_key(self.id).await?;
+    // Nothing references a restored key yet, so no use would
+    // trigger the lazy load — initialize it right away instead
+    // (Memory kinds can't be). Failure does not block the
+    // restore: the key retries on first use, or can be manually
+    // initialized with the backed up key.
+    if !matches!(restored.kind, EncryptionKeyKind::Memory)
+      && let Err(e) =
+        encryption_keys().get_or_insert(&restored.id.0).await
+    {
+      warn!(
+        "Failed to initialize restored encryption key '{}' (kind: {}) | {:#}",
+        restored.name, restored.kind, e.error
+      );
+    }
+    Ok(convert_encryption_key(restored))
   }
 }

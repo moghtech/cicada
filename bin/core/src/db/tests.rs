@@ -164,6 +164,46 @@ async fn users_suite() {
 
 async fn encryption_keys_suite()
 -> cicada_client::entities::encryption_key::EncryptionKeyRecord {
+  // OvhKms keys store the KMS-wrapped key and connection config.
+  let kms = query::encryption_key::create_encryption_key(
+    query::encryption_key::CreateEncryptionKeyQuery {
+      name: String::from("kms-key"),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::OvhKms,
+      key: Some(String::from("wrapped-jwe")),
+      path: None,
+      endpoint: Some(String::from(
+        "https://eu-west-rbx.okms.ovh.net",
+      )),
+      kms_id: Some(String::from("kms-uuid")),
+      key_id: Some(String::from("service-key-uuid")),
+      token_path: Some(String::from("/var/lib/cicada/okms-token")),
+      certificate_path: None,
+      certificate_key_path: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+    },
+  )
+  .await
+  .unwrap();
+  let kms = query::encryption_key::get_encryption_key(&kms.id.0)
+    .await
+    .unwrap();
+  assert_eq!(kms.key.as_deref(), Some("wrapped-jwe"));
+  assert_eq!(
+    kms.endpoint.as_deref(),
+    Some("https://eu-west-rbx.okms.ovh.net")
+  );
+  assert_eq!(kms.kms_id.as_deref(), Some("kms-uuid"));
+  assert_eq!(kms.key_id.as_deref(), Some("service-key-uuid"));
+  assert_eq!(
+    kms.token_path.as_deref(),
+    Some("/var/lib/cicada/okms-token")
+  );
+  assert_eq!(kms.certificate_path, None);
+  assert_eq!(kms.certificate_key_path, None);
+
   query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
       name: String::from("main-key"),
@@ -171,6 +211,12 @@ async fn encryption_keys_suite()
         cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
       key: None,
       path: None,
+      endpoint: None,
+      kms_id: None,
+      key_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
@@ -193,6 +239,12 @@ async fn encryption_key_usage_suite(
         cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
       key: None,
       path: Some(String::from("/var/lib/cicada/other-key")),
+      endpoint: None,
+      kms_id: None,
+      key_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
@@ -242,6 +294,9 @@ async fn encryption_key_usage_suite(
   .unwrap();
 
   // The usage queries see them all, and only on the right key
+  assert!(
+    ek::encryption_key_in_use(&encryption_key.id).await.unwrap()
+  );
   assert_eq!(
     ek::list_filesystems_by_encryption_key(&encryption_key.id)
       .await
@@ -309,6 +364,7 @@ async fn encryption_key_usage_suite(
     .await
     .unwrap();
   query::filesystem::delete_filesystem(fs.id).await.unwrap();
+  ek::delete_encryption_key(other.id.0.clone()).await.unwrap();
   ek::delete_encryption_key(other.id.0.clone()).await.unwrap();
 }
 
@@ -445,44 +501,49 @@ async fn nodes_suite()
   let moved_sub =
     moved_children.iter().find(|c| c.name == "a-sub").unwrap();
   assert!(matches!(moved_sub.kind, NodeKind::Folder));
-  let moved_file =
-    moved_children.iter().find(|c| c.name == "file.txt").unwrap();
+  let moved_file = moved_children
+    .iter()
+    .find(|c| c.name == "file.txt")
+    .unwrap();
 
   // Move validation: a folder cannot move into its own subtree
   // (would detach it from the root as an unreachable cycle).
-  let err = query::node::move_node(cicada_client::api::write::MoveNode {
-    id: moved.id.clone(),
-    filesystem: Some(fs2.id.clone()),
-    parent: Some(moved_sub.inode),
-    interpolated: None,
-    environments: Vec::new(),
-  })
-  .await
-  .unwrap_err();
+  let err =
+    query::node::move_node(cicada_client::api::write::MoveNode {
+      id: moved.id.clone(),
+      filesystem: Some(fs2.id.clone()),
+      parent: Some(moved_sub.inode),
+      interpolated: None,
+      environments: Vec::new(),
+    })
+    .await
+    .unwrap_err();
   assert!(format!("{err:?}").contains("own subtree"), "{err:?}");
 
   // The destination must be a folder...
-  let err = query::node::move_node(cicada_client::api::write::MoveNode {
-    id: moved_sub.id.clone(),
-    filesystem: None,
-    parent: Some(moved_file.inode),
-    interpolated: None,
-    environments: Vec::new(),
-  })
-  .await
-  .unwrap_err();
+  let err =
+    query::node::move_node(cicada_client::api::write::MoveNode {
+      id: moved_sub.id.clone(),
+      filesystem: None,
+      parent: Some(moved_file.inode),
+      interpolated: None,
+      environments: Vec::new(),
+    })
+    .await
+    .unwrap_err();
   assert!(format!("{err:?}").contains("not a folder"), "{err:?}");
 
   // ...and must exist.
-  let err = query::node::move_node(cicada_client::api::write::MoveNode {
-    id: moved_sub.id.clone(),
-    filesystem: None,
-    parent: Some(999_999),
-    interpolated: None,
-    environments: Vec::new(),
-  })
-  .await
-  .unwrap_err();
+  let err =
+    query::node::move_node(cicada_client::api::write::MoveNode {
+      id: moved_sub.id.clone(),
+      filesystem: None,
+      parent: Some(999_999),
+      interpolated: None,
+      environments: Vec::new(),
+    })
+    .await
+    .unwrap_err();
   assert!(format!("{err:?}").contains("not found"), "{err:?}");
 
   // Passing the node's own filesystem is normalized to a simple
@@ -915,6 +976,77 @@ async fn archive_suite() {
   query::secret::restore_secret(secret.id.clone())
     .await
     .expect_err("restoring an active secret should fail");
+
+  // ==== ENCRYPTION KEYS ====
+
+  let create_key = |name: &str| {
+    query::encryption_key::create_encryption_key(
+      query::encryption_key::CreateEncryptionKeyQuery {
+        name: String::from(name),
+        kind: cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
+        key: None,
+        path: None,
+        endpoint: None,
+        kms_id: None,
+        key_id: None,
+        token_path: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        verification: String::from("verification"),
+        verification_encrypted: String::from("verification-encrypted"),
+        verification_nonce: String::from("verification-nonce"),
+      },
+    )
+  };
+
+  let key = create_key("archive-key").await.unwrap();
+  assert!(
+    !query::encryption_key::encryption_key_in_use(&key.id)
+      .await
+      .unwrap()
+  );
+  let archived_key =
+    query::encryption_key::delete_encryption_key(key.id.0.clone())
+      .await
+      .unwrap();
+  assert!(archived_key.archived.is_some());
+  assert!(
+    query::encryption_key::list_all_encryption_keys()
+      .await
+      .unwrap()
+      .iter()
+      .all(|k| k.id.0 != key.id.0)
+  );
+  assert_eq!(
+    query::encryption_key::list_archived_encryption_keys()
+      .await
+      .unwrap()
+      .len(),
+    1,
+  );
+
+  // The name is free again, so restore renames
+  create_key("archive-key").await.unwrap();
+  let restored_key =
+    query::encryption_key::restore_encryption_key(key.id.clone())
+      .await
+      .unwrap();
+  assert_eq!(restored_key.name, "archive-key (restored)");
+  assert!(restored_key.archived.is_none());
+  query::encryption_key::restore_encryption_key(key.id.clone())
+    .await
+    .expect_err("restoring an active encryption key should fail");
+
+  // A second delete of an archived key purges it for real
+  query::encryption_key::delete_encryption_key(key.id.0.clone())
+    .await
+    .unwrap();
+  query::encryption_key::delete_encryption_key(key.id.0.clone())
+    .await
+    .unwrap();
+  query::encryption_key::get_encryption_key(&key.id.0)
+    .await
+    .expect_err("purged encryption key should be gone");
 
   // ==== FILESYSTEMS ====
 

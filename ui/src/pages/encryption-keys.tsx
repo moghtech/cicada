@@ -78,6 +78,7 @@ const EncryptionKeysPage = () => {
                 </List>
               </>
             }
+            note="The keys move to the Archive, where they can be restored or permanently deleted."
           />
           <SearchInput value={search} onSearch={setSearch} />
         </>

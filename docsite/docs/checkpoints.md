@@ -16,7 +16,7 @@ For high-churn files where history is noise, set the file's (or filesystem's) ch
 
 ## Archive
 
-Deleting an **active** file, folder, secret, or filesystem doesn't destroy it — it moves it to the archive. Archived resources disappear from normal listings and from device mounts, but remain encrypted in the database and can be **restored** at any time (folders restore with their whole subtree; name collisions get a ` (restored)` suffix).
+Deleting an **active** file, folder, secret, filesystem, or encryption key doesn't destroy it — it moves it to the archive. Archived resources disappear from normal listings and from device mounts, but remain encrypted in the database and can be **restored** at any time (folders restore with their whole subtree; name collisions get a ` (restored)` suffix).
 
 Deleting an **archived** resource is permanent.
 

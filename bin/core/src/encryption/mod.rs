@@ -16,6 +16,8 @@ use mogh_error::anyhow::{Context as _, anyhow};
 
 use crate::db::query;
 
+pub mod okms;
+
 #[derive(Default)]
 pub struct EncryptionKeys(DashMap<String, Option<[u8; 32]>>);
 
@@ -37,6 +39,12 @@ impl EncryptionKeys {
       query::encryption_key::get_encryption_key(id)
         .await
         .map_err(|e| e.error)?;
+
+    // Nothing should reference an archived key, but never load
+    // one defensively — restore it to bring it back into use.
+    if encryption_key.archived.is_some() {
+      return Err(anyhow!("Encryption key is archived").into());
+    }
 
     match encryption_key.kind {
       EncryptionKeyKind::Memory => {
@@ -89,6 +97,37 @@ impl EncryptionKeys {
 
         Ok(key)
       }
+      EncryptionKeyKind::OvhKms => {
+        let okms = okms::Okms::from_record(&encryption_key)?;
+        let wrapped = encryption_key
+          .key
+          .context("OvhKms encryption key missing wrapped key")?;
+
+        let key = okms
+          .decrypt_datakey(&wrapped)
+          .await
+          .context("Failed to unwrap OvhKms encryption key")?;
+        let key: [u8; 32] = key.try_into().map_err(|_| {
+          anyhow!("OVH KMS returned invalid master key length")
+        })?;
+
+        verify_master_key(
+          &encryption_key.verification,
+          encryption_key.verification_encrypted,
+          encryption_key.verification_nonce,
+          key,
+        )
+        .context("OvhKms encryption key failed verification")?;
+
+        self.0.insert(id.to_string(), Some(key));
+
+        info!(
+          "Encryption key '{}' (kind: {}) has been initialized",
+          encryption_key.name, encryption_key.kind
+        );
+
+        Ok(key)
+      }
     }
   }
 
@@ -114,6 +153,39 @@ impl EncryptionKeys {
 pub fn encryption_keys() -> &'static EncryptionKeys {
   static ENCRYPTION_KEYS: OnceLock<EncryptionKeys> = OnceLock::new();
   ENCRYPTION_KEYS.get_or_init(Default::default)
+}
+
+/// Loads every self-loading encryption key (all kinds except
+/// Memory), so keys are ready up front and failures (unreachable
+/// KMS, bad key file) surface in the startup logs rather than on
+/// first use. Failures do not block startup, and failed keys
+/// retry on first use.
+pub async fn initialize_encryption_keys() {
+  let keys = match query::encryption_key::list_all_encryption_keys()
+    .await
+  {
+    Ok(keys) => keys,
+    Err(e) => {
+      warn!(
+        "Failed to list encryption keys for startup initialization | {:#}",
+        e.error
+      );
+      return;
+    }
+  };
+  let initialize = keys
+    .into_iter()
+    .filter(|key| !matches!(key.kind, EncryptionKeyKind::Memory))
+    .map(|key| async move {
+      if let Err(e) = encryption_keys().get_or_insert(&key.id.0).await
+      {
+        warn!(
+          "Failed to initialize encryption key '{}' (kind: {}) | {:#}",
+          key.name, key.kind, e.error
+        );
+      }
+    });
+  futures_util::future::join_all(initialize).await;
 }
 
 /// Verify candidate master key material by decrypting the stored

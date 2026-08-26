@@ -33,7 +33,7 @@ import CheckpointingModeSelector from "@/components/checkpointing-mode-selector"
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmFileSave from "@/components/confirm-file-save";
 import { EnvironmentMultiSelector } from "@/components/environment-selector";
-import NodePath from "@/components/node-path";
+import NodeBreadcrumbs from "@/components/node-breadcrumbs";
 
 /**
  * View model for the file Config component.
@@ -89,11 +89,7 @@ export default function FilePage({
 
   // Interpolated contents, fetched separately so failures
   // (missing secrets / environments not granted) show inline.
-  const {
-    data: interpolatedNode,
-    error: interpolatedError,
-    isFetching: interpolatedFetching,
-  } = useRead(
+  const { data: interpolatedNode, error: interpolatedError } = useRead(
     "FindNode",
     {
       filesystem: node?.filesystem ?? "",
@@ -112,9 +108,7 @@ export default function FilePage({
 
   const missingKey = useRead("ListEncryptionKeys", {}).data?.find(
     (key) =>
-      !!node &&
-      typeof node.data !== "string" &&
-      key.id === node.encryption_key,
+      !!node && typeof node.data !== "string" && key.id === node.encryption_key,
   );
 
   const { mutateAsync: updateNode } = useWrite("UpdateNode", {
@@ -150,13 +144,16 @@ export default function FilePage({
     },
   );
 
+  const useInterpolatedNode =
+    interpolated && !interpolatedErrorMessage && !!interpolatedNode;
+
   return (
     <EntityPage
       backTo={
         node &&
         `/filesystems/${node.filesystem}${node.parent === 1 ? "" : "/" + node.parent}`
       }
-      breadcrumbs={<NodePath filesystem={filesystem} node={node} />}
+      breadcrumbs={<NodeBreadcrumbs filesystem={filesystem} node={node} />}
     >
       <EntityHeader
         name={node?.name}
@@ -291,33 +288,20 @@ export default function FilePage({
                 </Text>
               </Alert>
             )}
-            {interpolated && !interpolatedErrorMessage ? (
-              interpolatedNode ? (
-                // Distinct keys so the raw and interpolated views never
-                // share a Monaco instance: a shared instance applies the
-                // read-only value with setValue, which fires onChange and
-                // leaks into the raw edit draft.
-                <MonacoEditor
-                  key="interpolated"
-                  language={languageFromPath(node.name)}
-                  value={interpolatedNode.data ?? ""}
-                  readOnly
-                />
-              ) : (
-                <Text c="dimmed">
-                  {interpolatedFetching
-                    ? "Interpolating secrets..."
-                    : "No interpolated contents"}
-                </Text>
-              )
-            ) : (
-              <MonacoEditor
-                key="raw"
-                language={languageFromPath(node.name)}
-                value={data ?? node.data ?? ""}
-                onValueChange={(data) => setEdit({ data })}
-              />
-            )}
+
+            <MonacoEditor
+              language={languageFromPath(node.name)}
+              value={
+                useInterpolatedNode
+                  ? (interpolatedNode.data ?? "")
+                  : (node.data ?? "")
+              }
+              onValueChange={
+                useInterpolatedNode ? undefined : (data) => setEdit({ data })
+              }
+              readOnly={useInterpolatedNode}
+            />
+
             <CheckpointTable target={{ type: "Node", id: node.id }} />
           </>
         )

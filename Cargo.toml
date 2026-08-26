@@ -32,6 +32,7 @@ async_timing_util = "1.1.0"
 
 # ASYNC
 reqwest = { version = "0.13.4", default-features = false, features = ["json", "rustls"] }
+data-encoding = "2.11.1"
 tokio = { version = "1.53.1", features = ["full"] }
 futures-util = "0.3.34"
 

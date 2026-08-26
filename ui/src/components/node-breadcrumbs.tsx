@@ -1,22 +1,23 @@
 import { cicada_client } from "@/lib/hooks";
-import { Anchor, Group, GroupProps, Text } from "@mantine/core";
 import { useQuery } from "@tanstack/react-query";
 import { Types } from "cicada_client";
-import { Link } from "react-router-dom";
+import { PageBreadcrumbs, PageBreadcrumbsProps } from "mogh_ui";
 
-export interface NodePathProps extends GroupProps {
+export interface NodePathProps extends Omit<PageBreadcrumbsProps, "items"> {
   filesystem: Types.FilesystemRecord | undefined;
   node: Types.NodeEntity | undefined;
+  includeFinalNodeTo?: boolean;
 }
 
 /**
  * Full path breadcrumb, eg. `fs1 / folder / file.yaml`.
  * Each segment links to that filesystem / folder / node.
  */
-export default function NodePath({
+export default function NodeBreadcrumbs({
   filesystem,
   node,
-  ...groupProps
+  includeFinalNodeTo,
+  ...props
 }: NodePathProps) {
   // Walk the parent chain up to the root (inode 1).
   const { data: ancestors } = useQuery({
@@ -41,25 +42,21 @@ export default function NodePath({
   if (!node) return null;
 
   const root = `/filesystems/${node.filesystem}`;
-  const segments = [
-    { to: root, name: filesystem?.name ?? "Unknown" },
-    ...(ancestors ?? []).map((a) => ({
-      to: `${root}/${a.inode}`,
-      name: a.name,
-    })),
-    { to: `${root}/${node.inode}`, name: node.name },
-  ];
 
   return (
-    <Group gap="xs" {...groupProps}>
-      {segments.map((s, i) => (
-        <Group gap="xs" key={s.to} wrap="nowrap">
-          {i > 0 && <Text c="dimmed">/</Text>}
-          <Anchor component={Link} to={s.to} c="bw" tt="none">
-            {s.name}
-          </Anchor>
-        </Group>
-      ))}
-    </Group>
+    <PageBreadcrumbs
+      items={[
+        { to: root, label: filesystem?.name ?? "Unknown" },
+        ...(ancestors ?? []).map((a) => ({
+          to: `${root}/${a.inode}`,
+          label: a.name,
+        })),
+        {
+          to: includeFinalNodeTo ? `${root}/${node.inode}` : undefined,
+          label: node.name,
+        },
+      ]}
+      {...props}
+    />
   );
 }

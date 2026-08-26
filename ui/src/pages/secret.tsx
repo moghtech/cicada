@@ -1,6 +1,6 @@
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
-import { Anchor, Button, Group, Text } from "@mantine/core";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Button, Group, Text } from "@mantine/core";
+import { useNavigate, useParams } from "react-router-dom";
 import { History } from "lucide-react";
 import { useLocalStorage } from "@mantine/hooks";
 import ConfirmDelete from "@/components/confirm-delete";
@@ -12,6 +12,7 @@ import {
   EntityPage,
   languageFromPath,
   MonacoEditor,
+  PageBreadcrumbs,
   PageGuard,
 } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
@@ -96,18 +97,17 @@ export default function SecretPage() {
         <EntityPage
           backTo="/secrets"
           breadcrumbs={
-            <Group gap="xs">
-              <Anchor
-                component={Link}
-                to={`/secrets?environments=${encodeURIComponent(secret.environment)}`}
-                c="bw"
-                tt="none"
-              >
-                {secret.environment}
-              </Anchor>
-              <Text c="dimmed">/</Text>
-              <Text>{secret.name}</Text>
-            </Group>
+            <PageBreadcrumbs
+              items={[
+                {
+                  label: secret.environment,
+                  to: `/secrets?environments=${encodeURIComponent(secret.environment)}`,
+                },
+                {
+                  label: secret.name,
+                },
+              ]}
+            />
           }
         >
           <EntityHeader

@@ -100,6 +100,7 @@ pub enum WriteRequest {
   RotateEncryptionKey(RotateEncryptionKey),
   DeleteEncryptionKey(DeleteEncryptionKey),
   BatchDeleteEncryptionKeys(BatchDeleteEncryptionKeys),
+  RestoreEncryptionKey(RestoreEncryptionKey),
 
   // ==== POLICY ====
   CreatePolicy(CreatePolicy),

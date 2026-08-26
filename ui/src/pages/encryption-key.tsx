@@ -1,4 +1,5 @@
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
+import { EncryptionKeyKindInfo } from "@/create/encryption-key";
 import CheckpointLink from "@/components/checkpoint-link";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {
@@ -21,20 +22,30 @@ import {
   SortableHeader,
 } from "mogh_ui";
 import { ReactNode, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams } from "react-router-dom";
+import ConfirmDelete from "@/components/confirm-delete";
 
 export default function EncryptionKeyPage() {
   const { encryptionKey: _encryptionKey } = useParams() as {
     encryptionKey: string;
   };
 
+  const isAdmin = useUser().data?.admin ?? false;
+
   const inv = useInvalidate();
+  const nav = useNavigate();
 
   const { data: encryptionKey, isPending } = useRead("GetEncryptionKey", {
     id: _encryptionKey,
   });
 
-  const isAdmin = useUser().data?.admin ?? false;
+  const { data: usage } = useRead(
+    "GetEncryptionKeyUsage",
+    {
+      id: _encryptionKey,
+    },
+    { enabled: isAdmin },
+  );
 
   useSetTitle(encryptionKey?.name + " | Encryption");
 
@@ -61,6 +72,19 @@ export default function EncryptionKeyPage() {
     },
   );
 
+  const {
+    mutateAsync: deleteEncryptionKey,
+    isPending: deleteEncryptionKeyPending,
+  } = useWrite("DeleteEncryptionKey", {
+    onSuccess: () => {
+      notifications.show({
+        message: "Moved encryption key to the Archive.",
+        color: "green",
+      });
+      nav("/encryption-keys");
+    },
+  });
+
   return (
     <PageGuard
       isPending={isPending}
@@ -80,11 +104,33 @@ export default function EncryptionKeyPage() {
                     await updateEncryptionKey({ id: encryptionKey.id, name })
                 : undefined
             }
+            action={
+              <ConfirmDelete
+                entityType="Encryption Key"
+                name={encryptionKey?.name ?? "Unknown"}
+                note="The key moves to the Archive, where it can be restored or permanently deleted."
+                onConfirm={async () =>
+                  encryptionKey && deleteEncryptionKey({ id: encryptionKey.id })
+                }
+                loading={deleteEncryptionKeyPending}
+                disabled={
+                  usage
+                    ? usage.filesystems.length +
+                        usage.nodes.length +
+                        usage.secrets.length +
+                        usage.checkpoints.length >
+                      0
+                    : true
+                }
+                iconOnly
+              />
+            }
           />
 
           <Group>
             {isAdmin &&
-              encryptionKey.kind === Types.EncryptionKeyKind.Memory &&
+              (encryptionKey.kind === Types.EncryptionKeyKind.Memory ||
+                encryptionKey.kind === Types.EncryptionKeyKind.OvhKms) &&
               (encryptionKey.initialized ? (
                 <ConfirmButton
                   icon={<ICONS.Clear size="1rem" />}
@@ -104,7 +150,11 @@ export default function EncryptionKeyPage() {
               <Text c="dimmed">Key file path: {encryptionKey.path}</Text>
             )}
 
-          {isAdmin && <EncryptionKeyUsage encryptionKey={encryptionKey} />}
+          <EncryptionKeyKindInfo encryptionKey={encryptionKey} />
+
+          {isAdmin && (
+            <EncryptionKeyUsage encryptionKey={encryptionKey} usage={usage} />
+          )}
         </EntityPage>
       )}
     </PageGuard>
@@ -113,13 +163,11 @@ export default function EncryptionKeyPage() {
 
 function EncryptionKeyUsage({
   encryptionKey,
+  usage,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
+  usage: Types.GetEncryptionKeyUsageResponse | undefined;
 }) {
-  const { data: usage } = useRead("GetEncryptionKeyUsage", {
-    id: encryptionKey.id,
-  });
-
   if (!usage) return null;
 
   const total =

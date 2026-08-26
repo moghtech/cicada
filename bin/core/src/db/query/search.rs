@@ -31,7 +31,7 @@ pub async fn search(
   let matcher = SkimMatcherV2::default();
 
   let encryption_keys =
-    top_matches("encryption_keys", "*", &matcher, &keyword)
+    top_active_matches("encryption_keys", "*", &matcher, &keyword)
       .await?
       .iter()
       .map(encryption_key_record)
@@ -81,16 +81,26 @@ pub async fn search(
 fn encryption_key_entity(
   key: EncryptionKeyRecord,
 ) -> EncryptionKeyEntity {
-  let initialized = if matches!(key.kind, EncryptionKeyKind::Memory) {
-    crate::encryption::encryption_keys().contains(&key.id.0)
-  } else {
-    true
+  let initialized = match key.kind {
+    // OvhKms keys load themselves on first use, so uninitialized
+    // means not-yet-loaded rather than unusable.
+    EncryptionKeyKind::Memory | EncryptionKeyKind::OvhKms => {
+      crate::encryption::encryption_keys().contains(&key.id.0)
+    }
+    EncryptionKeyKind::Disk | EncryptionKeyKind::Database => true,
   };
   EncryptionKeyEntity {
     id: key.id,
     name: key.name,
     kind: key.kind,
     path: key.path,
+    endpoint: key.endpoint,
+    kms_id: key.kms_id,
+    key_id: key.key_id,
+    token_path: key.token_path,
+    certificate_path: key.certificate_path,
+    certificate_key_path: key.certificate_key_path,
+    archived: key.archived,
     initialized: Some(initialized),
     created_at: key.created_at,
     updated_at: key.updated_at,

@@ -43,6 +43,15 @@ async fn app() -> mogh_error::Result<()> {
 
     db::init().await?;
 
+    // Load the self-loading encryption keys in the background, so
+    // they are ready up front and failures (unreachable KMS, bad
+    // key file) surface in logs at startup rather than on first
+    // use. This never blocks startup; failed keys retry on use.
+    tokio::spawn(
+      crate::encryption::initialize_encryption_keys()
+        .instrument(info_span!("InitializeEncryptionKeys")),
+    );
+
     mogh_error::Ok(())
   }
   .instrument(startup_span)

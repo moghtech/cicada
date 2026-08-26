@@ -13,19 +13,44 @@ use crate::{
 pub fn convert_encryption_key(
   key: EncryptionKeyRecord,
 ) -> EncryptionKeyEntity {
-  let initialized = if matches!(key.kind, EncryptionKeyKind::Memory) {
-    encryption_keys().contains(&key.id.0)
-  } else {
-    true
+  let initialized = match key.kind {
+    // OvhKms keys load themselves on first use, so uninitialized
+    // means not-yet-loaded rather than unusable.
+    EncryptionKeyKind::Memory | EncryptionKeyKind::OvhKms => {
+      encryption_keys().contains(&key.id.0)
+    }
+    EncryptionKeyKind::Disk | EncryptionKeyKind::Database => true,
   };
   EncryptionKeyEntity {
     id: key.id,
     name: key.name,
     kind: key.kind,
     path: key.path,
+    endpoint: key.endpoint,
+    kms_id: key.kms_id,
+    key_id: key.key_id,
+    token_path: key.token_path,
+    certificate_path: key.certificate_path,
+    certificate_key_path: key.certificate_key_path,
+    archived: key.archived,
     created_at: key.created_at,
     updated_at: key.updated_at,
     initialized: Some(initialized),
+  }
+}
+
+impl Resolve<ReadArgs> for ListArchivedEncryptionKeys {
+  async fn resolve(
+    self,
+    ReadArgs { client }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let keys = query::encryption_key::list_archived_encryption_keys()
+      .await?
+      .into_iter()
+      .map(convert_encryption_key)
+      .collect();
+    Ok(keys)
   }
 }
 

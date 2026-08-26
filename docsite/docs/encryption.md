@@ -30,10 +30,33 @@ Database keys store the base64-encoded master key in the database row itself and
 Database keys are an **unsafe development convenience, not for production**. The master key sits next to the data it encrypts, so database access means plaintext access.
 :::
 
+## OVH KMS keys
+
+OvhKms keys combine the automatic loading of Disk keys with the off-host security of Memory keys, by anchoring the key to a service key held in an [OVHcloud KMS](https://www.ovhcloud.com/en/identity-security-operations/key-management-service/). At creation, the 32-byte master key is generated inside the KMS and returned **wrapped** (encrypted) by your service key — Cicada stores only the wrapped blob in the database. On first use after each Core restart, the blob is unwrapped through the KMS REST API, checked against the verification blob, and cached in Core memory — no initialization step, and a stolen database or backup is useless without access to your KMS.
+
+Because the key is born inside the KMS, supplying a pre-existing key is not supported for this kind. To move existing data onto an OvhKms key, create it fresh and use [rotation](#rotation).
+
+An OvhKms key is configured with:
+
+- **Endpoint** — the regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`.
+- **KMS ID** — the KMS (okms) domain id (UUID).
+- **Service Key ID** — the id (UUID) of the service key that wraps the master key. Use a symmetric (AES 256) key with the **wrapKey / unwrapKey** operations enabled.
+- Credentials, as file paths on the **Core host** (never stored in the database): a **token file** holding a [Personal Access Token or service account access token](https://help.ovhcloud.com/csm/en-kms-quick-start), or a KMS **access certificate** and its **private key** as two PEM files (or one combined PEM in the certificate path) for mTLS. One of token / certificate is required.
+
+The create response returns the raw key **once**, like a Memory key — save it as a disaster-recovery backup. If the KMS (or your access to it) ever goes away, submit that backup through the key's **Initialize** action: it is verified against the verification blob and loaded into Core memory, bringing the key online without the KMS. Creating the key also proves the KMS config and credentials work before anything is encrypted under it.
+
+Only one KMS round trip is made per key per Core process lifetime, so read and write performance is identical to the other kinds. Keys are loaded at Core startup, so an unreachable KMS or bad credentials show up in the startup logs; a key that fails to load shows *Uninitialized* and retries automatically on first use. **Uninitialize** drops the cached key, forcing a fresh unwrap (and so a fresh KMS permission check) on next use. Revoking the credential or service key in OVHcloud prevents the key from loading on the next restart or uninitialize — a running Core keeps its cached copy until then.
+
+:::warning
+Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped master key permanently unrecoverable — every Cicada key wrapped by it dies with it, after the cached copy drops. Treat the KMS service key's lifecycle as part of your [backup story](./setup/backup.md).
+:::
+
 ## Rotation
 
 Rotating a resource to a different encryption key re-encrypts only the wrapped data keys, not the data itself, so rotation is cheap. A resource's checkpoints are rotated along with it, so history is never stranded on an old key. Both the old and new key must be initialized to rotate.
 
 An encryption key's page shows everything encrypted with it — filesystems using it as their default key, files, secrets, and checkpoints, including archived items still holding ciphertext. From there admins can **bulk move** everything between keys (in either direction) in one operation, via the `RotateEncryptionKey` API. A bulk move that fails part way leaves already-moved items on the new key; re-running it moves the remainder.
 
-Deleting an encryption key is blocked while any resource still references it.
+## Deleting is archiving
+
+Deleting an encryption key is blocked while any resource still references it — bulk move everything onto another key first. Deleting an unreferenced key moves it to the [archive](./checkpoints.md#archive): the key record (including a KMS-wrapped blob) is kept, but the key is hidden from listings, skipped at startup, and cannot be used or initialized until **restored**. This makes archiving a clean way to retire, say, an OvhKms key without Core contacting the KMS on every boot — restore it whenever it is needed again. Restoring initializes the key on the spot (except Memory kinds, which always need their key material submitted), so a restored key is immediately ready for use. Deleting an **archived** key removes it permanently.

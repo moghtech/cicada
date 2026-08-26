@@ -20,7 +20,11 @@ const InitializeEncryptionKey = ({
   const key = useRead("ListEncryptionKeys", {}).data?.find(
     (key) => key.id === key_id,
   );
-  if (!key || key.kind !== Types.EncryptionKeyKind.Memory) {
+  if (
+    !key ||
+    (key.kind !== Types.EncryptionKeyKind.Memory &&
+      key.kind !== Types.EncryptionKeyKind.OvhKms)
+  ) {
     return;
   }
   return (
