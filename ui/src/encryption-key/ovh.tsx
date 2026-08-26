@@ -1,9 +1,13 @@
-import { Stack, Text, TextInput } from "@mantine/core";
+import { TextInput } from "@mantine/core";
+import { CopyText } from "mogh_ui";
+import { InfoRow } from ".";
 import type { EncryptionKeyKindModule } from ".";
 
 /** Everything OVHcloud KMS specific in the frontend: create form
  * fields + validation, and the key page config summary. */
 export const OvhKms: EncryptionKeyKindModule = {
+  description:
+    "Generated and wrapped by an OVHcloud KMS service key, unwrapped through the KMS automatically on startup.",
   initialValues: {
     endpoint: "",
     kms_id: "",
@@ -82,29 +86,33 @@ export const OvhKms: EncryptionKeyKindModule = {
     </>
   ),
   Info: ({ encryptionKey }) => (
-    <Stack gap={4}>
+    <>
       {encryptionKey.endpoint && (
-        <Text c="dimmed">KMS endpoint: {encryptionKey.endpoint}</Text>
+        <InfoRow label="KMS Endpoint">{encryptionKey.endpoint}</InfoRow>
       )}
       {encryptionKey.kms_id && (
-        <Text c="dimmed">KMS id: {encryptionKey.kms_id}</Text>
+        <InfoRow label="KMS ID">
+          <CopyText content={encryptionKey.kms_id} />
+        </InfoRow>
       )}
       {encryptionKey.key_id && (
-        <Text c="dimmed">Service key id: {encryptionKey.key_id}</Text>
+        <InfoRow label="Service Key ID">
+          <CopyText content={encryptionKey.key_id} />
+        </InfoRow>
       )}
       {encryptionKey.token_path && (
-        <Text c="dimmed">Token file path: {encryptionKey.token_path}</Text>
+        <InfoRow label="Token File">{encryptionKey.token_path}</InfoRow>
       )}
       {encryptionKey.certificate_path && (
-        <Text c="dimmed">
-          Certificate file path: {encryptionKey.certificate_path}
-        </Text>
+        <InfoRow label="Certificate File">
+          {encryptionKey.certificate_path}
+        </InfoRow>
       )}
       {encryptionKey.certificate_key_path && (
-        <Text c="dimmed">
-          Certificate key file path: {encryptionKey.certificate_key_path}
-        </Text>
+        <InfoRow label="Certificate Key File">
+          {encryptionKey.certificate_key_path}
+        </InfoRow>
       )}
-    </Stack>
+    </>
   ),
 };

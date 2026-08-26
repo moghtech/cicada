@@ -1,5 +1,9 @@
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
-import { EncryptionKeyKindInfo } from "@/encryption-key";
+import {
+  EncryptionKeyKindInfo,
+  InfoRow,
+  kindDescription,
+} from "@/encryption-key";
 import CheckpointLink from "@/components/checkpoint-link";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {
@@ -10,7 +14,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Group, Stack, Text } from "@mantine/core";
+import { Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -18,7 +22,9 @@ import {
   DataTable,
   EntityHeader,
   EntityPage,
+  fmtUpperCamelcase,
   PageGuard,
+  Section,
   SortableHeader,
 } from "mogh_ui";
 import { ReactNode, useState } from "react";
@@ -49,6 +55,8 @@ export default function EncryptionKeyPage() {
 
   useSetTitle(encryptionKey?.name + " | Encryption");
 
+  const archived = !!encryptionKey?.archived;
+
   const { mutateAsync: updateEncryptionKey } = useWrite("UpdateEncryptionKey", {
     onSuccess: () => {
       inv(["ListEncryptionKeys"], ["GetEncryptionKey"]);
@@ -72,18 +80,41 @@ export default function EncryptionKeyPage() {
     },
   );
 
+  const { mutate: restore, isPending: restorePending } = useWrite(
+    "RestoreEncryptionKey",
+    {
+      onSuccess: () => {
+        inv(
+          ["GetEncryptionKey"],
+          ["ListEncryptionKeys"],
+          ["ListArchivedEncryptionKeys"],
+        );
+        notifications.show({
+          message: "Restored encryption key.",
+          color: "green",
+        });
+      },
+    },
+  );
+
   const {
     mutateAsync: deleteEncryptionKey,
     isPending: deleteEncryptionKeyPending,
   } = useWrite("DeleteEncryptionKey", {
     onSuccess: () => {
       notifications.show({
-        message: "Moved encryption key to the Archive.",
+        message: archived
+          ? "Permanently deleted encryption key."
+          : "Moved encryption key to the Archive.",
         color: "green",
       });
       nav("/encryption-keys");
     },
   });
+
+  const manageable =
+    encryptionKey?.kind === Types.EncryptionKeyKind.Memory ||
+    encryptionKey?.kind === Types.EncryptionKeyKind.OvhKms;
 
   return (
     <PageGuard
@@ -95,11 +126,13 @@ export default function EncryptionKeyPage() {
           <EntityHeader
             name={encryptionKey.name}
             state="Encryption Key"
-            status={encryptionKey.kind}
+            status={fmtUpperCamelcase(encryptionKey.kind)}
             icon={ICONS.EncryptionKey}
-            intent={encryptionKey.initialized ? "Good" : "Critical"}
+            intent={
+              !archived && encryptionKey.initialized ? "Good" : "Critical"
+            }
             onRename={
-              isAdmin
+              isAdmin && !archived
                 ? async (name) =>
                     await updateEncryptionKey({ id: encryptionKey.id, name })
                 : undefined
@@ -108,7 +141,12 @@ export default function EncryptionKeyPage() {
               <ConfirmDelete
                 entityType="Encryption Key"
                 name={encryptionKey?.name ?? "Unknown"}
-                note="The key moves to the Archive, where it can be restored or permanently deleted."
+                action={archived ? "Permanently Delete" : undefined}
+                note={
+                  archived
+                    ? undefined
+                    : "The key moves to the Archive, where it can be restored or permanently deleted."
+                }
                 onConfirm={async () =>
                   encryptionKey && deleteEncryptionKey({ id: encryptionKey.id })
                 }
@@ -127,37 +165,87 @@ export default function EncryptionKeyPage() {
             }
           />
 
-          <Group>
-            {isAdmin &&
-              (encryptionKey.kind === Types.EncryptionKeyKind.Memory ||
-                encryptionKey.kind === Types.EncryptionKeyKind.OvhKms) &&
-              (encryptionKey.initialized ? (
-                <ConfirmButton
-                  icon={<ICONS.Clear size="1rem" />}
-                  onClick={() => uninit({ id: encryptionKey.id })}
-                  loading={uninitPending}
-                  confirmProps={{ variant: "filled", color: "red" }}
+          <Section
+            title="Details"
+            icon={<ICONS.Info size="1.3rem" />}
+            description={kindDescription(encryptionKey.kind)}
+            actions={
+              isAdmin &&
+              (archived ? (
+                <Button
+                  leftSection={<ICONS.Restore size="1rem" />}
+                  onClick={() => restore({ id: encryptionKey.id })}
+                  loading={restorePending}
+                  variant="light"
                 >
-                  Uninitialize
-                </ConfirmButton>
+                  Restore
+                </Button>
               ) : (
-                <InitializeEncryptionKey key_id={encryptionKey.id} />
-              ))}
-          </Group>
+                manageable &&
+                (encryptionKey.initialized ? (
+                  <ConfirmButton
+                    icon={<ICONS.Clear size="1rem" />}
+                    onClick={() => uninit({ id: encryptionKey.id })}
+                    loading={uninitPending}
+                    confirmProps={{ variant: "filled", color: "red" }}
+                  >
+                    Uninitialize
+                  </ConfirmButton>
+                ) : (
+                  <InitializeEncryptionKey key_id={encryptionKey.id} />
+                ))
+              ))
+            }
+          >
+            <Stack gap="xs">
+              <InfoRow label="Status">
+                <StatusBadge encryptionKey={encryptionKey} />
+              </InfoRow>
+              {encryptionKey.kind === Types.EncryptionKeyKind.Disk &&
+                encryptionKey.path && (
+                  <InfoRow label="Key File">{encryptionKey.path}</InfoRow>
+                )}
+              <EncryptionKeyKindInfo encryptionKey={encryptionKey} />
+              {encryptionKey.archived && (
+                <InfoRow label="Archived At">
+                  {new Date(encryptionKey.archived).toLocaleString()}
+                </InfoRow>
+              )}
+              <InfoRow label="Created At">
+                {new Date(encryptionKey.created_at).toLocaleString()}
+              </InfoRow>
+            </Stack>
+          </Section>
 
-          {encryptionKey.kind === Types.EncryptionKeyKind.Disk &&
-            encryptionKey.path && (
-              <Text c="dimmed">Key file path: {encryptionKey.path}</Text>
-            )}
-
-          <EncryptionKeyKindInfo encryptionKey={encryptionKey} />
-
-          {isAdmin && (
+          {isAdmin && !archived && (
             <EncryptionKeyUsage encryptionKey={encryptionKey} usage={usage} />
           )}
         </EntityPage>
       )}
     </PageGuard>
+  );
+}
+
+function StatusBadge({
+  encryptionKey,
+}: {
+  encryptionKey: Types.EncryptionKeyEntity;
+}) {
+  if (encryptionKey.archived) {
+    return (
+      <Badge color="orange" variant="light">
+        Archived
+      </Badge>
+    );
+  }
+  return encryptionKey.initialized ? (
+    <Badge color="green.8" variant="light">
+      Ready
+    </Badge>
+  ) : (
+    <Badge color="red" variant="light">
+      Uninitialized
+    </Badge>
   );
 }
 
@@ -177,17 +265,19 @@ function EncryptionKeyUsage({
     usage.checkpoints.length;
 
   return (
-    <Stack gap="xl">
+    <>
       <BulkMove encryptionKey={encryptionKey} inUse={total > 0} />
 
-      <Stack gap="md">
-        <Group gap="md">
-          <Text fw="600" fz="lg">
-            Encrypted with this key
-          </Text>
-          {total === 0 && <Text c="dimmed">Nothing uses this key.</Text>}
-        </Group>
-
+      <Section
+        title="Encrypted with this key"
+        icon={<ICONS.Permission size="1.3rem" />}
+        titleRight={total > 0 && <Badge variant="light">{total}</Badge>}
+        description={
+          total === 0
+            ? "Nothing uses this key yet. Assign it to a filesystem, file, or secret, or bulk move another key's items onto it."
+            : "Everything holding ciphertext under this key, including archived items, plus filesystems using it as their default."
+        }
+      >
         {usage.filesystems.length > 0 && (
           <UsageSection
             title="Filesystems (default key)"
@@ -333,8 +423,8 @@ function EncryptionKeyUsage({
             />
           </UsageSection>
         )}
-      </Stack>
-    </Stack>
+      </Section>
+    </>
   );
 }
 
@@ -370,10 +460,11 @@ function BulkMove({
   });
 
   return (
-    <Stack gap="md">
-      <Text fw="600" fz="lg">
-        Bulk Move
-      </Text>
+    <Section
+      title="Bulk Move"
+      icon={<ICONS.Move size="1.3rem" />}
+      description="Move everything between this key and another one. Only the wrapped data keys are re-encrypted, not the data itself, so moves are cheap."
+    >
       <Group gap="md">
         <Text w="16rem">Move everything on this key to:</Text>
         <EncryptionKeySelector
@@ -413,7 +504,7 @@ function BulkMove({
           Move
         </ConfirmButton>
       </Group>
-    </Stack>
+    </Section>
   );
 }
 
