@@ -1,5 +1,5 @@
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
-import { EncryptionKeyKindInfo } from "@/create/encryption-key";
+import { EncryptionKeyKindInfo } from "@/encryption-key";
 import CheckpointLink from "@/components/checkpoint-link";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {
