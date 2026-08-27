@@ -88,12 +88,16 @@ type SecretProvider struct {
 	Endpoint     string   `json:"endpoint"`
 	AuthEndpoint *string  `json:"auth_endpoint"`
 	CredentialId *string  `json:"credential_id"`
-	TokenPath    string   `json:"token_path"`
-	Path         string   `json:"path"`
-	Field        *string  `json:"field"`
-	CacheTtlSecs int64    `json:"cache_ttl_secs"`
-	CreatedAt    string   `json:"created_at"`
-	UpdatedAt    string   `json:"updated_at"`
+	// The inline credential is write-only: the API only reports
+	// whether one is stored, and the key it is encrypted under.
+	CredentialSet bool    `json:"credential_set"`
+	EncryptionKey *string `json:"encryption_key"`
+	TokenPath     *string `json:"token_path"`
+	Path          string  `json:"path"`
+	Field         *string `json:"field"`
+	CacheTtlSecs  int64   `json:"cache_ttl_secs"`
+	CreatedAt     string  `json:"created_at"`
+	UpdatedAt     string  `json:"updated_at"`
 }
 
 type OnboardingKey struct {

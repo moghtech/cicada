@@ -369,6 +369,16 @@ pub fn secret_provider_record(
     endpoint: r.try_get("endpoint")?,
     auth_endpoint: r.try_get("auth_endpoint")?,
     credential_id: r.try_get("credential_id")?,
+    // The credential envelope itself is never mapped onto the
+    // record: it is write-only over the API, and read via
+    // get_secret_provider_credential when resolving.
+    credential_set: r
+      .try_get::<Option<String>, _>("credential_data")?
+      .is_some(),
+    encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "encryption_key",
+    )?,
     token_path: r.try_get("token_path")?,
     path: r.try_get("path")?,
     field: r.try_get("field")?,

@@ -488,20 +488,22 @@ type secretProviderDataSource struct{ baseDataSource }
 func newSecretProviderDataSource() datasource.DataSource { return &secretProviderDataSource{} }
 
 type secretProviderDataSourceModel struct {
-	Id           types.String `tfsdk:"id"`
-	Name         types.String `tfsdk:"name"`
-	Kind         types.String `tfsdk:"kind"`
-	Mode         types.String `tfsdk:"mode"`
-	Environments types.Set    `tfsdk:"environments"`
-	Endpoint     types.String `tfsdk:"endpoint"`
-	AuthEndpoint types.String `tfsdk:"auth_endpoint"`
-	CredentialId types.String `tfsdk:"credential_id"`
-	TokenPath    types.String `tfsdk:"token_path"`
-	Path         types.String `tfsdk:"path"`
-	Field        types.String `tfsdk:"field"`
-	CacheTtlSecs types.Int64  `tfsdk:"cache_ttl_secs"`
-	CreatedAt    types.String `tfsdk:"created_at"`
-	UpdatedAt    types.String `tfsdk:"updated_at"`
+	Id            types.String `tfsdk:"id"`
+	Name          types.String `tfsdk:"name"`
+	Kind          types.String `tfsdk:"kind"`
+	Mode          types.String `tfsdk:"mode"`
+	Environments  types.Set    `tfsdk:"environments"`
+	Endpoint      types.String `tfsdk:"endpoint"`
+	AuthEndpoint  types.String `tfsdk:"auth_endpoint"`
+	CredentialId  types.String `tfsdk:"credential_id"`
+	CredentialSet types.Bool   `tfsdk:"credential_set"`
+	EncryptionKey types.String `tfsdk:"encryption_key"`
+	TokenPath     types.String `tfsdk:"token_path"`
+	Path          types.String `tfsdk:"path"`
+	Field         types.String `tfsdk:"field"`
+	CacheTtlSecs  types.Int64  `tfsdk:"cache_ttl_secs"`
+	CreatedAt     types.String `tfsdk:"created_at"`
+	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
 
 func (d *secretProviderDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -521,7 +523,9 @@ func (d *secretProviderDataSource) Schema(_ context.Context, _ datasource.Schema
 			"endpoint":       computedString("The remote store endpoint."),
 			"auth_endpoint":  computedString("`Barbican` kind only: the Keystone identity endpoint."),
 			"credential_id":  computedString("`Vault` kind: the AppRole role id (when AppRole auth is used). `Barbican` kind: the Keystone application credential id (UUID)."),
-			"token_path":     computedString("Path to the credential file on the Cicada Core host."),
+			"credential_set": computedBool("Whether an inline credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
+			"encryption_key": computedString("The encryption key the inline credential is encrypted under, when one is stored."),
+			"token_path":     computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
 			"path":           computedString("The remote location names resolve under."),
 			"field":          computedString("`Vault` kind, `Path` mode only: the key within each fetched KV secret."),
 			"cache_ttl_secs": computedInt64("How long fetched values are served from the Cicada Core memory cache, in seconds."),
@@ -575,7 +579,9 @@ func (d *secretProviderDataSource) Read(ctx context.Context, req datasource.Read
 	m.Endpoint = types.StringValue(provider.Endpoint)
 	m.AuthEndpoint = types.StringPointerValue(provider.AuthEndpoint)
 	m.CredentialId = types.StringPointerValue(provider.CredentialId)
-	m.TokenPath = types.StringValue(provider.TokenPath)
+	m.CredentialSet = types.BoolValue(provider.CredentialSet)
+	m.EncryptionKey = types.StringPointerValue(provider.EncryptionKey)
+	m.TokenPath = types.StringPointerValue(provider.TokenPath)
 	m.Path = types.StringValue(provider.Path)
 	m.Field = types.StringPointerValue(provider.Field)
 	m.CacheTtlSecs = types.Int64Value(provider.CacheTtlSecs)

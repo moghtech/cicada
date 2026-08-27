@@ -32,22 +32,26 @@ type secretProviderResource struct {
 }
 
 type secretProviderModel struct {
-	Id           types.String `tfsdk:"id"`
-	Name         types.String `tfsdk:"name"`
-	Kind         types.String `tfsdk:"kind"`
-	Mode         types.String `tfsdk:"mode"`
-	Environments types.Set    `tfsdk:"environments"`
-	Endpoint     types.String `tfsdk:"endpoint"`
-	AuthEndpoint types.String `tfsdk:"auth_endpoint"`
-	CredentialId types.String `tfsdk:"credential_id"`
-	TokenPath    types.String `tfsdk:"token_path"`
-	Path         types.String `tfsdk:"path"`
-	Field        types.String `tfsdk:"field"`
-	CacheTtlSecs types.Int64  `tfsdk:"cache_ttl_secs"`
-	CreatedAt    types.String `tfsdk:"created_at"`
-	UpdatedAt    types.String `tfsdk:"updated_at"`
+	Id            types.String `tfsdk:"id"`
+	Name          types.String `tfsdk:"name"`
+	Kind          types.String `tfsdk:"kind"`
+	Mode          types.String `tfsdk:"mode"`
+	Environments  types.Set    `tfsdk:"environments"`
+	Endpoint      types.String `tfsdk:"endpoint"`
+	AuthEndpoint  types.String `tfsdk:"auth_endpoint"`
+	CredentialId  types.String `tfsdk:"credential_id"`
+	Credential    types.String `tfsdk:"credential"`
+	EncryptionKey types.String `tfsdk:"encryption_key"`
+	TokenPath     types.String `tfsdk:"token_path"`
+	Path          types.String `tfsdk:"path"`
+	Field         types.String `tfsdk:"field"`
+	CacheTtlSecs  types.Int64  `tfsdk:"cache_ttl_secs"`
+	CreatedAt     types.String `tfsdk:"created_at"`
+	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
 
+// fromApi maps the entity. `credential` is never returned by the API,
+// so it is kept from config / state.
 func (m *secretProviderModel) fromApi(ctx context.Context, p *client.SecretProvider, diags *diag.Diagnostics) {
 	m.Id = types.StringValue(p.Id)
 	m.Name = types.StringValue(p.Name)
@@ -57,7 +61,8 @@ func (m *secretProviderModel) fromApi(ctx context.Context, p *client.SecretProvi
 	m.Endpoint = types.StringValue(p.Endpoint)
 	m.AuthEndpoint = types.StringPointerValue(p.AuthEndpoint)
 	m.CredentialId = types.StringPointerValue(p.CredentialId)
-	m.TokenPath = types.StringValue(p.TokenPath)
+	m.EncryptionKey = types.StringPointerValue(p.EncryptionKey)
+	m.TokenPath = types.StringPointerValue(p.TokenPath)
 	// The API stores `path` as an empty string when omitted
 	// (Barbican Path mode with no prefix); keep a null config null.
 	if p.Path == "" && m.Path.IsNull() {
@@ -82,10 +87,12 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"environment resolves through the provider whenever no local secret in the environment matches " +
 			"first. An environment can only be claimed by one provider.\n\n" +
 			"- `Vault` providers read a HashiCorp Vault or OpenBao KV v2 secrets engine, authenticated with " +
-			"a token stored in a file on the Cicada Core host, or via AppRole login when `credential_id` " +
-			"is set.\n" +
+			"a token, or via AppRole login when `credential_id` is set.\n" +
 			"- `Barbican` providers read secret payloads from an OpenStack Key Manager, authenticated " +
 			"against Keystone with an application credential.\n\n" +
+			"The provider credential is supplied exactly one of two ways: `credential` stores it on the " +
+			"Cicada database, envelope encrypted under an encryption key; `token_path` reads it from a " +
+			"file on the Cicada Core host on use, so it can be rotated externally.\n\n" +
 			"`mode` picks how names map onto the remote store: `Map` reads one remote secret holding every " +
 			"name as a key -> value map; `Path` reads a remote secret per name under `path`.\n\n" +
 			"Creating the provider verifies the config against the remote store, so the store must be " +
@@ -142,11 +149,36 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 					"`Barbican` kind (required): the Keystone application credential id (UUID).",
 				Optional: true,
 			},
+			"credential": schema.StringAttribute{
+				MarkdownDescription: "The provider credential, stored on the Cicada database encrypted " +
+					"under `encryption_key`. `Vault` kind: the Vault token, or the AppRole secret id when " +
+					"`credential_id` is set. `Barbican` kind: the application credential secret. " +
+					"Write-only: never read back from the API. Exactly one of `credential` / `token_path` " +
+					"must be set.",
+				Optional:  true,
+				Sensitive: true,
+				Validators: []validator.String{
+					stringvalidator.ExactlyOneOf(path.MatchRoot("token_path")),
+				},
+			},
+			"encryption_key": schema.StringAttribute{
+				MarkdownDescription: "The encryption key (`enckey_...`) `credential` is encrypted under. " +
+					"Defaults to the last created key. Only valid with `credential`; null when `token_path` " +
+					"is used.",
+				Optional: true,
+				Computed: true,
+				Validators: []validator.String{
+					stringvalidator.AlsoRequires(path.MatchRoot("credential")),
+				},
+				PlanModifiers: []planmodifier.String{credentialEncryptionKeyModifier{}},
+			},
 			"token_path": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind: path to a file on the Cicada Core host containing the " +
 					"Vault token, or the AppRole secret id when `credential_id` is set. `Barbican` kind: " +
-					"path to a file on the Cicada Core host containing the application credential secret.",
-				Required: true,
+					"path to a file on the Cicada Core host containing the application credential secret. " +
+					"The file is read on use, so it can be rotated externally. Exactly one of `credential` " +
+					"/ `token_path` must be set.",
+				Optional: true,
 			},
 			"path": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind (required): the KV v2 location `mount/sub/path`. In " +
@@ -183,6 +215,43 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 
 func (r *secretProviderResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
 	r.client = configureResource(req, &res.Diagnostics)
+}
+
+// credentialEncryptionKeyModifier plans the computed `encryption_key`
+// to match what the API will store: null in `token_path` mode, the
+// key already in state while it stays inline, and unknown when a
+// credential is first stored without an explicit key (the server
+// picks the default).
+type credentialEncryptionKeyModifier struct{}
+
+func (credentialEncryptionKeyModifier) Description(ctx context.Context) string {
+	return "Tracks the credential's encryption key across credential source changes."
+}
+
+func (m credentialEncryptionKeyModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (credentialEncryptionKeyModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	// An explicit config value stands as planned.
+	if !req.ConfigValue.IsNull() {
+		return
+	}
+	var credential types.String
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("credential"), &credential)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	if credential.IsNull() {
+		// token_path mode: the API stores no key.
+		res.PlanValue = types.StringNull()
+		return
+	}
+	if !req.StateValue.IsNull() {
+		res.PlanValue = req.StateValue
+	} else {
+		res.PlanValue = types.StringUnknown()
+	}
 }
 
 // validateKind rejects config combinations the API would refuse, at plan
@@ -245,7 +314,9 @@ func (r *secretProviderResource) Create(ctx context.Context, req resource.Create
 		"endpoint":       plan.Endpoint.ValueString(),
 		"auth_endpoint":  optString(plan.AuthEndpoint),
 		"credential_id":  optString(plan.CredentialId),
-		"token_path":     plan.TokenPath.ValueString(),
+		"credential":     optString(plan.Credential),
+		"encryption_key": optString(plan.EncryptionKey),
+		"token_path":     optString(plan.TokenPath),
 		"path":           optString(plan.Path),
 		"field":          optString(plan.Field),
 		"cache_ttl_secs": optInt64(plan.CacheTtlSecs),
@@ -295,9 +366,19 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 		"mode":           optString(plan.Mode),
 		"environments":   environments,
 		"endpoint":       plan.Endpoint.ValueString(),
-		"token_path":     plan.TokenPath.ValueString(),
 		"path":           optString(plan.Path),
 		"cache_ttl_secs": optInt64(plan.CacheTtlSecs),
+	}
+	// Exactly one credential source is set (schema validated). The
+	// API treats each as a switch to that source, so re-sending the
+	// planned one keeps the stored credential in sync and applies
+	// source / key changes.
+	if !plan.Credential.IsNull() {
+		body["credential"] = plan.Credential.ValueString()
+		// `encryption_key` may only accompany `credential`.
+		body["encryption_key"] = optString(plan.EncryptionKey)
+	} else {
+		body["token_path"] = optString(plan.TokenPath)
 	}
 	// Kind specific fields can only be sent for their kind.
 	if plan.Kind.ValueString() == "Barbican" {

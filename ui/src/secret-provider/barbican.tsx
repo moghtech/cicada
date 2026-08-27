@@ -2,7 +2,7 @@ import { TextInput } from "@mantine/core";
 import { Types } from "cicada_client";
 import { CopyText } from "mogh_ui";
 import { InfoRow } from "@/encryption-key";
-import type { SecretProviderKindModule } from ".";
+import { CredentialInfo, type SecretProviderKindModule } from ".";
 
 /** Everything OpenStack Key Manager (Barbican) specific in the
  * frontend: create form fields + validation, and the provider page
@@ -10,6 +10,13 @@ import type { SecretProviderKindModule } from ".";
 export const Barbican: SecretProviderKindModule = {
   description:
     "Resolves names from secrets in an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential.",
+  credential: {
+    inline: "Application Credential Secret",
+    inlinePlaceholder: "The Keystone application credential secret",
+    file: "Credential Secret File Path",
+    filePlaceholder:
+      "Path to application credential secret file on the Core host",
+  },
   validate: {
     endpoint: (endpoint) =>
       endpoint?.trim() ? null : "Endpoint is required for Barbican providers",
@@ -21,10 +28,6 @@ export const Barbican: SecretProviderKindModule = {
       credential_id?.trim()
         ? null
         : "Application credential ID is required for Barbican providers",
-    token_path: (token_path) =>
-      token_path?.trim()
-        ? null
-        : "Credential secret file path is required for Barbican providers",
     path: (path, values) =>
       values.mode === Types.SecretProviderMode.Map && !path?.trim()
         ? "Map mode needs the name of the secret holding the map"
@@ -54,13 +57,6 @@ export const Barbican: SecretProviderKindModule = {
         key={form.key("credential_id")}
       />
       <TextInput
-        {...form.getInputProps("token_path")}
-        withAsterisk
-        label="Credential Secret File Path"
-        placeholder="Path to application credential secret file on the Core host"
-        key={form.key("token_path")}
-      />
-      <TextInput
         {...form.getInputProps("path")}
         withAsterisk={mode === Types.SecretProviderMode.Map}
         label={
@@ -88,7 +84,10 @@ export const Barbican: SecretProviderKindModule = {
           <CopyText content={provider.credential_id} />
         </InfoRow>
       )}
-      <InfoRow label="Credential Secret File">{provider.token_path}</InfoRow>
+      <CredentialInfo
+        provider={provider}
+        fileLabel="Credential Secret File"
+      />
       {(provider.path ||
         provider.mode === Types.SecretProviderMode.Map) && (
         <InfoRow

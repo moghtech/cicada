@@ -103,6 +103,8 @@ pub enum WriteRequest {
   // ==== SECRET PROVIDER ====
   CreateSecretProvider(CreateSecretProvider),
   UpdateSecretProvider(UpdateSecretProvider),
+  UpdateSecretProviderEncryptionKey(UpdateSecretProviderEncryptionKey),
+  RotateSecretProviderEnvelopeKey(RotateSecretProviderEnvelopeKey),
   TestSecretProvider(TestSecretProvider),
   DeleteSecretProvider(DeleteSecretProvider),
   BatchDeleteSecretProviders(BatchDeleteSecretProviders),
@@ -249,6 +251,12 @@ impl WriteRequest {
         AuditTarget::name(SecretProvider, &r.name)
       }
       UpdateSecretProvider(r) => {
+        AuditTarget::id(SecretProvider, &r.id)
+      }
+      UpdateSecretProviderEncryptionKey(r) => {
+        AuditTarget::id(SecretProvider, &r.id)
+      }
+      RotateSecretProviderEnvelopeKey(r) => {
         AuditTarget::id(SecretProvider, &r.id)
       }
       TestSecretProvider(r) => {

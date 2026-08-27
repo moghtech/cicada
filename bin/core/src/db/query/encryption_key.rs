@@ -8,6 +8,7 @@ use cicada_client::{
     filesystem::FilesystemRecord,
     node::{NodeListItem, NodeRecord},
     secret::{SecretListItem, SecretRecord},
+    secret_provider::SecretProviderRecord,
   },
 };
 use mogh_error::{
@@ -22,7 +23,7 @@ use crate::db::{
     CHECKPOINT_LIST_COLS, NODE_LIST_COLS, SECRET_LIST_COLS,
     checkpoint_list_item, checkpoint_record, encryption_key_record,
     filesystem_record, node_list_item, node_record, secret_list_item,
-    secret_record,
+    secret_provider_record, secret_record,
   },
   sql::{
     InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
@@ -93,8 +94,9 @@ pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
 }
 
 /// Whether anything references the key: filesystems using it as
-/// their default key, or nodes / secrets / checkpoints (including
-/// archived ones) pointing at it.
+/// their default key, nodes / secrets / checkpoints (including
+/// archived ones) pointing at it, or secret providers holding an
+/// inline credential encrypted with it.
 pub async fn encryption_key_in_use(
   id: &EncryptionKeyId,
 ) -> mogh_error::Result<bool> {
@@ -102,7 +104,8 @@ pub async fn encryption_key_in_use(
     "SELECT EXISTS(SELECT 1 FROM filesystems WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM nodes WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM secrets WHERE encryption_key = $1)
-      OR EXISTS(SELECT 1 FROM checkpoints WHERE encryption_key = $1)",
+      OR EXISTS(SELECT 1 FROM checkpoints WHERE encryption_key = $1)
+      OR EXISTS(SELECT 1 FROM secret_providers WHERE encryption_key = $1)",
   )
   .bind(id_uuid(id)?)
   .fetch_one(pool())
@@ -337,6 +340,24 @@ pub async fn list_secrets_by_encryption_key(
   .collect()
 }
 
+/// Secret providers whose inline credential is encrypted with
+/// the key.
+pub async fn list_secret_providers_by_encryption_key(
+  id: &EncryptionKeyId,
+) -> mogh_error::Result<Vec<SecretProviderRecord>> {
+  sqlx::query(
+    "SELECT * FROM secret_providers \
+    WHERE encryption_key = $1 ORDER BY name ASC",
+  )
+  .bind(id_uuid(id)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query secret providers by encryption key")?
+  .iter()
+  .map(secret_provider_record)
+  .collect()
+}
+
 /// Checkpoints whose data is encrypted with the key.
 pub async fn list_checkpoints_by_encryption_key(
   id: &EncryptionKeyId,
@@ -411,7 +432,7 @@ pub async fn list_checkpoint_records_by_encryption_key(
 pub async fn repoint_encryption_key(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,
-) -> mogh_error::Result<(u64, u64, u64)> {
+) -> mogh_error::Result<(u64, u64, u64, u64)> {
   let from = id_uuid(from)?;
   let to = id_uuid(to)?;
   let filesystems = sqlx::query(
@@ -443,7 +464,17 @@ pub async fn repoint_encryption_key(
   .await
   .context("Failed to re-point secret encryption keys")?
   .rows_affected();
-  Ok((filesystems, nodes, secrets))
+  let secret_providers = sqlx::query(
+    "UPDATE secret_providers SET encryption_key = $2 \
+    WHERE encryption_key = $1 AND credential_data IS NULL",
+  )
+  .bind(from)
+  .bind(to)
+  .execute(pool())
+  .await
+  .context("Failed to re-point secret provider encryption keys")?
+  .rows_affected();
+  Ok((filesystems, nodes, secrets, secret_providers))
 }
 
 /// Batch [delete_encryption_key]: archived ids are deleted for

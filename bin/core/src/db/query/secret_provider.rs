@@ -2,9 +2,13 @@ use std::collections::HashMap;
 
 use cicada_client::{
   api::write::UpdateSecretProvider,
-  entities::secret_provider::{
-    SecretProviderId, SecretProviderKind, SecretProviderMode,
-    SecretProviderRecord,
+  entities::{
+    EncryptedData,
+    encryption_key::EncryptionKeyId,
+    secret_provider::{
+      SecretProviderId, SecretProviderKind, SecretProviderMode,
+      SecretProviderRecord,
+    },
   },
 };
 use mogh_error::{
@@ -196,6 +200,9 @@ async fn claim_environments(
 }
 
 pub struct CreateSecretProviderQuery {
+  /// Caller generated, so the inline credential can be encrypted
+  /// (with the id as associated data) before the insert.
+  pub id: Uuid,
   pub name: String,
   pub kind: SecretProviderKind,
   pub mode: SecretProviderMode,
@@ -203,7 +210,9 @@ pub struct CreateSecretProviderQuery {
   pub endpoint: String,
   pub auth_endpoint: Option<String>,
   pub credential_id: Option<String>,
-  pub token_path: String,
+  pub token_path: Option<String>,
+  pub encryption_key: Option<Uuid>,
+  pub credential: Option<EncryptedData>,
   pub path: String,
   pub field: Option<String>,
   pub cache_ttl_secs: i64,
@@ -217,7 +226,8 @@ pub async fn create_secret_provider(
     .await
     .context("Failed to start transaction")?;
   let environments = body.environments.clone();
-  let mut insert = InsertBuilder::new("secret_providers");
+  let mut insert =
+    InsertBuilder::with_id("secret_providers", body.id);
   set_fields!(insert, body: {
     name,
     kind => body.kind.as_ref().to_string(),
@@ -227,10 +237,18 @@ pub async fn create_secret_provider(
     auth_endpoint,
     credential_id,
     token_path,
+    encryption_key,
     path,
     field,
     cache_ttl_secs,
   });
+  if let Some(credential) = body.credential {
+    insert
+      .set("credential_key", credential.key)
+      .set("credential_key_nonce", credential.key_nonce)
+      .set("credential_data", credential.data)
+      .set("credential_data_nonce", credential.data_nonce);
+  }
   let provider = insert
     .fetch_created(&mut *tx)
     .await
@@ -244,8 +262,21 @@ pub async fn create_secret_provider(
   Ok(provider)
 }
 
+/// How an update changes the provider's credential source.
+pub enum UpdateCredential {
+  /// Leave the credential columns untouched.
+  Keep,
+  /// Store the encrypted inline credential under the key,
+  /// clearing `token_path`.
+  Inline(EncryptionKeyId, EncryptedData),
+  /// Switch to the `token_path` carried by the update body,
+  /// clearing any stored inline credential.
+  File,
+}
+
 pub async fn update_secret_provider(
   body: UpdateSecretProvider,
+  credential: UpdateCredential,
 ) -> mogh_error::Result<SecretProviderRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
@@ -292,7 +323,7 @@ pub async fn update_secret_provider(
     field,
     cache_ttl_secs => body.cache_ttl_secs.map(|ttl| ttl as i64),
   });
-  let provider = update
+  let mut provider = update
     .fetch_updated(id, &mut *tx)
     .await
     .context("Failed to update secret provider")?
@@ -300,10 +331,112 @@ pub async fn update_secret_provider(
     .map(secret_provider_record)
     .context("Failed to find secret provider with given parameters.")
     .status_code(StatusCode::NOT_FOUND)??;
+  match credential {
+    UpdateCredential::Keep => {}
+    UpdateCredential::Inline(encryption_key, credential) => {
+      provider = set_credential_columns(
+        &mut *tx,
+        id,
+        &encryption_key,
+        credential,
+      )
+      .await?;
+    }
+    UpdateCredential::File => {
+      provider = sqlx::query(
+        "UPDATE secret_providers SET encryption_key = NULL, \
+        credential_key = NULL, credential_key_nonce = NULL, \
+        credential_data = NULL, credential_data_nonce = NULL \
+        WHERE id = $1 RETURNING *",
+      )
+      .bind(id)
+      .fetch_one(&mut *tx)
+      .await
+      .context("Failed to clear secret provider credential")
+      .map(|row| secret_provider_record(&row))??;
+    }
+  }
   tx.commit()
     .await
     .context("Failed to commit secret provider update")?;
   Ok(provider)
+}
+
+/// The stored inline credential envelope, if set.
+pub async fn get_secret_provider_credential(
+  id: &SecretProviderId,
+) -> mogh_error::Result<Option<EncryptedData>> {
+  use sqlx::Row as _;
+  let row = sqlx::query(
+    "SELECT credential_key, credential_key_nonce, \
+    credential_data, credential_data_nonce \
+    FROM secret_providers WHERE id = $1",
+  )
+  .bind(id_uuid(id)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query secret provider credential")?
+  .context("No secret provider found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?;
+  let Some(key) =
+    row.try_get::<Option<String>, _>("credential_key")?
+  else {
+    return Ok(None);
+  };
+  Ok(Some(EncryptedData {
+    key,
+    key_nonce: row.try_get("credential_key_nonce")?,
+    data: row.try_get("credential_data")?,
+    data_nonce: row.try_get("credential_data_nonce")?,
+  }))
+}
+
+/// Store the (encrypted) inline credential under the key, taking
+/// the provider off `token_path`. Used when updates / rotations
+/// replace the stored credential.
+pub async fn update_secret_provider_credential(
+  id: &SecretProviderId,
+  encryption_key: &EncryptionKeyId,
+  credential: EncryptedData,
+) -> mogh_error::Result<SecretProviderRecord> {
+  set_credential_columns(
+    pool(),
+    id_uuid(id)?,
+    encryption_key,
+    credential,
+  )
+  .await
+}
+
+async fn set_credential_columns<'e, E>(
+  executor: E,
+  id: Uuid,
+  encryption_key: &EncryptionKeyId,
+  credential: EncryptedData,
+) -> mogh_error::Result<SecretProviderRecord>
+where
+  E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+  sqlx::query(
+    "UPDATE secret_providers SET encryption_key = $2, \
+    credential_key = $3, credential_key_nonce = $4, \
+    credential_data = $5, credential_data_nonce = $6, \
+    token_path = NULL \
+    WHERE id = $1 RETURNING *",
+  )
+  .bind(id)
+  .bind(id_uuid(encryption_key)?)
+  .bind(credential.key)
+  .bind(credential.key_nonce)
+  .bind(credential.data)
+  .bind(credential.data_nonce)
+  .fetch_optional(executor)
+  .await
+  .context("Failed to store secret provider credential")?
+  .as_ref()
+  .map(secret_provider_record)
+  .context("No secret provider found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 /// Archive-before-delete: an already archived secret provider is

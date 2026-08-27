@@ -99,21 +99,28 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
     client.admin_only()?;
     // Ensure 404 on a bad id rather than empty usage.
     query::encryption_key::get_encryption_key(&self.id.0).await?;
-    let (filesystems, nodes, secrets, checkpoints) = tokio::try_join!(
-      query::encryption_key::list_filesystems_by_encryption_key(
-        &self.id
-      ),
-      query::encryption_key::list_nodes_by_encryption_key(&self.id),
-      query::encryption_key::list_secrets_by_encryption_key(&self.id),
-      query::encryption_key::list_checkpoints_by_encryption_key(
-        &self.id
-      ),
-    )?;
+    let (filesystems, nodes, secrets, checkpoints, secret_providers) =
+      tokio::try_join!(
+        query::encryption_key::list_filesystems_by_encryption_key(
+          &self.id
+        ),
+        query::encryption_key::list_nodes_by_encryption_key(&self.id),
+        query::encryption_key::list_secrets_by_encryption_key(
+          &self.id
+        ),
+        query::encryption_key::list_checkpoints_by_encryption_key(
+          &self.id
+        ),
+        query::encryption_key::list_secret_providers_by_encryption_key(
+          &self.id
+        ),
+      )?;
     Ok(GetEncryptionKeyUsageResponse {
       filesystems,
       nodes,
       secrets,
       checkpoints,
+      secret_providers,
     })
   }
 }

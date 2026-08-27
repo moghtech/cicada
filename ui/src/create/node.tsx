@@ -1,6 +1,6 @@
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
-import { Button, Popover, TextInput } from "@mantine/core";
+import { Button, Popover, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -83,17 +83,25 @@ function CreateNodeForm({
     },
   });
   return (
-    <form
-      onSubmit={form.onSubmit((form) =>
-        mutate({
-          ...form,
-          filesystem: _filesystem,
-          kind,
-          parent,
-        }),
+    <Stack
+      gap="sm"
+      onClick={(e) => e.stopPropagation()}
+      mah="calc(100vh - 300px)"
+      pr="8px"
+      style={{ overflowY: "auto" }}
+      renderRoot={(props) => (
+        <form
+          {...props}
+          onSubmit={form.onSubmit((form) =>
+            mutate({
+              ...form,
+              filesystem: _filesystem,
+              kind,
+              parent,
+            }),
+          )}
+        />
       )}
-      style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
-      autoFocus
     >
       <TextInput
         {...form.getInputProps("name")}
@@ -120,6 +128,6 @@ function CreateNodeForm({
       >
         Create {kind}
       </Button>
-    </form>
+    </Stack>
   );
 }

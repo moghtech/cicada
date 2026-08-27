@@ -108,12 +108,20 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
   }
 
   return (
-    <form
-      onSubmit={form.onSubmit(({ name, expires }) =>
-        mutate({ name, expires: expiresTimestamp(expires) })
-      )}
-      style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
+    <Stack
+      gap="sm"
       onClick={(e) => e.stopPropagation()}
+      mah="calc(100vh - 300px)"
+      pr="8px"
+      style={{ overflowY: "auto" }}
+      renderRoot={(props) => (
+        <form
+          {...props}
+          onSubmit={form.onSubmit(({ name, expires }) =>
+            mutate({ name, expires: expiresTimestamp(expires) }),
+          )}
+        />
+      )}
     >
       <TextInput
         {...form.getInputProps("name")}
@@ -137,6 +145,6 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
       >
         Create Api Key
       </Button>
-    </form>
+    </Stack>
   );
 }

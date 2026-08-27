@@ -7,11 +7,15 @@ import { Vault } from "./vault";
 
 export { InfoRow };
 
+/** Where the provider credential lives: encrypted on the database
+ * under an encryption key, or a file on the Core host. */
+export type CredentialSource = "Database" | "File";
+
 /** All create form values are strings, except the selected kind /
- * mode and the environments list. Kind specific fields are listed
- * explicitly (unlike the encryption key form's index signature)
- * because `environments: string[]` cannot share an index
- * signature with the string fields. */
+ * mode / credential source and the environments list. Kind
+ * specific fields are listed explicitly (unlike the encryption
+ * key form's index signature) because `environments: string[]`
+ * cannot share an index signature with the string fields. */
 export type CreateSecretProviderValues = {
   name: string;
   kind: Types.SecretProviderKind;
@@ -21,6 +25,9 @@ export type CreateSecretProviderValues = {
   endpoint: string;
   auth_endpoint: string;
   credential_id: string;
+  credential_source: CredentialSource;
+  credential: string;
+  encryption_key: string;
   token_path: string;
   path: string;
   field: string;
@@ -33,6 +40,16 @@ export type CreateSecretProviderValues = {
 export interface SecretProviderKindModule {
   /** One line explanation of the kind, shown on the provider's page. */
   description: string;
+  /** Labels for the credential inputs shared by the create form
+   * (the kind determines what the credential actually is). */
+  credential: {
+    /** Inline credential input label, eg. "Vault Token". */
+    inline: string;
+    inlinePlaceholder: string;
+    /** Credential file path input label. */
+    file: string;
+    filePlaceholder: string;
+  };
   /** Validators for the kind specific fields.
    * Only run while the kind is selected. */
   validate: Record<
@@ -46,6 +63,30 @@ export interface SecretProviderKindModule {
   }) => ReactNode;
   /** Kind specific config summary, rendered on the provider's page. */
   Info?: (props: { provider: Types.SecretProviderRecord }) => ReactNode;
+}
+
+export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<
+  CredentialSource,
+  string
+> = {
+  Database:
+    "The credential is stored on the database, encrypted under an encryption key.",
+  File: "The credential is read from a file on the Core host, so it can be rotated externally.",
+};
+
+/** The credential row on a provider's page: the stored-encrypted
+ * marker, or the Core host file path. */
+export function CredentialInfo({
+  provider,
+  fileLabel,
+}: {
+  provider: Types.SecretProviderRecord;
+  fileLabel: string;
+}) {
+  if (provider.credential_set) {
+    return <InfoRow label="Credential">Encrypted on database</InfoRow>;
+  }
+  return <InfoRow label={fileLabel}>{provider.token_path}</InfoRow>;
 }
 
 export const KIND_MODULES: Record<

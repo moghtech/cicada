@@ -378,11 +378,14 @@ async fn encryption_key_usage_suite(
   );
 
   // Repoint moves only rows without a data envelope
-  let (filesystems, nodes, secrets) =
+  let (filesystems, nodes, secrets, secret_providers) =
     ek::repoint_encryption_key(&encryption_key.id, &other.id)
       .await
       .unwrap();
-  assert_eq!((filesystems, nodes, secrets), (1, 0, 0));
+  assert_eq!(
+    (filesystems, nodes, secrets, secret_providers),
+    (1, 0, 0, 0)
+  );
   assert_eq!(
     ek::list_filesystems_by_encryption_key(&other.id)
       .await
@@ -1118,9 +1121,16 @@ async fn search_suite() {
 async fn secret_providers_suite() {
   use cicada_client::{
     api::write::UpdateSecretProvider,
-    entities::secret_provider::{
-      SecretProviderId, SecretProviderKind, SecretProviderMode,
+    entities::{
+      EncryptedData,
+      secret_provider::{
+        SecretProviderId, SecretProviderKind, SecretProviderMode,
+      },
     },
+  };
+
+  use crate::db::{
+    query::secret_provider::UpdateCredential, sql::new_id,
   };
 
   fn vault_query(
@@ -1128,6 +1138,7 @@ async fn secret_providers_suite() {
     environments: &[&str],
   ) -> query::secret_provider::CreateSecretProviderQuery {
     query::secret_provider::CreateSecretProviderQuery {
+      id: new_id(),
       name: name.to_string(),
       kind: SecretProviderKind::Vault,
       mode: SecretProviderMode::Map,
@@ -1138,7 +1149,9 @@ async fn secret_providers_suite() {
       endpoint: String::from("http://127.0.0.1:8200"),
       auth_endpoint: None,
       credential_id: None,
-      token_path: String::from("/var/lib/cicada/vault-token"),
+      token_path: Some(String::from("/var/lib/cicada/vault-token")),
+      encryption_key: None,
+      credential: None,
       path: String::from("secret/cicada"),
       field: None,
       cache_ttl_secs: 120,
@@ -1159,10 +1172,21 @@ async fn secret_providers_suite() {
       endpoint: None,
       auth_endpoint: None,
       credential_id: None,
+      credential: None,
+      encryption_key: None,
       token_path: None,
       path: None,
       field: None,
       cache_ttl_secs: None,
+    }
+  }
+
+  fn envelope(tag: &str) -> EncryptedData {
+    EncryptedData {
+      key: format!("{tag}-key"),
+      key_nonce: format!("{tag}-key-nonce"),
+      data: format!("{tag}-data"),
+      data_nonce: format!("{tag}-data-nonce"),
     }
   }
 
@@ -1182,6 +1206,7 @@ async fn secret_providers_suite() {
   // Barbican providers store the Keystone connection config.
   let barbican = query::secret_provider::create_secret_provider(
     query::secret_provider::CreateSecretProviderQuery {
+      id: new_id(),
       name: String::from("barbican"),
       kind: SecretProviderKind::Barbican,
       mode: SecretProviderMode::Path,
@@ -1191,7 +1216,11 @@ async fn secret_providers_suite() {
         "https://keystone.example.com:5000",
       )),
       credential_id: Some(String::from("app-cred-uuid")),
-      token_path: String::from("/var/lib/cicada/barbican-secret"),
+      token_path: Some(String::from(
+        "/var/lib/cicada/barbican-secret",
+      )),
+      encryption_key: None,
+      credential: None,
       path: String::from("cicada/"),
       field: None,
       cache_ttl_secs: 60,
@@ -1252,12 +1281,14 @@ async fn secret_providers_suite() {
   // provider's environment (the whole update rolls back).
   let updated = query::secret_provider::update_secret_provider(
     update_environments(&barbican.id, &["sp-staging", "sp-dev"]),
+    UpdateCredential::Keep,
   )
   .await
   .unwrap();
   assert_eq!(updated.environments, ["sp-staging", "sp-dev"]);
   let err = query::secret_provider::update_secret_provider(
     update_environments(&barbican.id, &["sp-base"]),
+    UpdateCredential::Keep,
   )
   .await
   .unwrap_err();
@@ -1300,6 +1331,7 @@ async fn secret_providers_suite() {
   );
   query::secret_provider::update_secret_provider(
     update_environments(&barbican.id, &["sp-base"]),
+    UpdateCredential::Keep,
   )
   .await
   .unwrap();
@@ -1316,6 +1348,7 @@ async fn secret_providers_suite() {
   );
   query::secret_provider::update_secret_provider(
     update_environments(&barbican.id, &["sp-staging"]),
+    UpdateCredential::Keep,
   )
   .await
   .unwrap();
@@ -1399,6 +1432,146 @@ async fn secret_providers_suite() {
       .unwrap(),
     0
   );
+
+  // Inline credentials: created atomically with the row, read
+  // back as the envelope, and switched to / from token_path.
+  let encryption_key = query::encryption_key::create_encryption_key(
+    query::encryption_key::CreateEncryptionKeyQuery {
+      name: String::from("sp-credential-key"),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::Database,
+      key: Some(String::from("base64url-master-key")),
+      path: None,
+      endpoint: None,
+      auth_endpoint: None,
+      kms_id: None,
+      key_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+    },
+  )
+  .await
+  .unwrap();
+  let mut create = vault_query("inline", &["sp-inline"]);
+  create.token_path = None;
+  create.encryption_key =
+    Some(crate::db::sql::id_uuid(&encryption_key.id).unwrap());
+  create.credential = Some(envelope("created"));
+  let inline = query::secret_provider::create_secret_provider(create)
+    .await
+    .unwrap();
+  assert!(inline.credential_set);
+  assert!(inline.token_path.is_none());
+  assert_eq!(
+    inline.encryption_key.as_ref().unwrap().0,
+    encryption_key.id.0
+  );
+  let stored =
+    query::secret_provider::get_secret_provider_credential(
+      &inline.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(stored.key, "created-key");
+  assert_eq!(stored.data, "created-data");
+  // The credential key blocks deleting the encryption key.
+  assert!(
+    query::encryption_key::encryption_key_in_use(&encryption_key.id)
+      .await
+      .unwrap()
+  );
+
+  // Replacing the stored credential keeps the provider inline.
+  query::secret_provider::update_secret_provider_credential(
+    &inline.id,
+    &encryption_key.id,
+    envelope("replaced"),
+  )
+  .await
+  .unwrap();
+  let stored =
+    query::secret_provider::get_secret_provider_credential(
+      &inline.id,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(stored.data, "replaced-data");
+
+  // Switching to token_path clears the stored credential...
+  let mut to_file = update_environments(&inline.id, &["sp-inline"]);
+  to_file.token_path = Some(String::from("/var/lib/cicada/token"));
+  let filed = query::secret_provider::update_secret_provider(
+    to_file,
+    query::secret_provider::UpdateCredential::File,
+  )
+  .await
+  .unwrap();
+  assert!(!filed.credential_set);
+  assert!(filed.encryption_key.is_none());
+  assert_eq!(
+    filed.token_path.as_deref(),
+    Some("/var/lib/cicada/token")
+  );
+  assert!(
+    query::secret_provider::get_secret_provider_credential(
+      &inline.id,
+    )
+    .await
+    .unwrap()
+    .is_none()
+  );
+  assert!(
+    !query::encryption_key::encryption_key_in_use(
+      &encryption_key.id
+    )
+    .await
+    .unwrap()
+  );
+
+  // ...and switching back clears token_path.
+  let backed = query::secret_provider::update_secret_provider(
+    update_environments(&inline.id, &["sp-inline"]),
+    query::secret_provider::UpdateCredential::Inline(
+      encryption_key.id.clone(),
+      envelope("switched"),
+    ),
+  )
+  .await
+  .unwrap();
+  assert!(backed.credential_set);
+  assert!(backed.token_path.is_none());
+  assert_eq!(
+    query::encryption_key::list_secret_providers_by_encryption_key(
+      &encryption_key.id
+    )
+    .await
+    .unwrap()
+    .len(),
+    1
+  );
+
+  query::secret_provider::delete_secret_provider(
+    inline.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  query::secret_provider::delete_secret_provider(inline.id.0)
+    .await
+    .unwrap();
+  query::encryption_key::delete_encryption_key(
+    encryption_key.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  query::encryption_key::delete_encryption_key(encryption_key.id.0)
+    .await
+    .unwrap();
 }
 
 async fn inode_allocation_suite() {

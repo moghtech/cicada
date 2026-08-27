@@ -6,6 +6,7 @@ use crate::{
   api::write::CicadaWriteRequest,
   entities::{
     U64,
+    encryption_key::EncryptionKeyId,
     secret_provider::{
       SecretProviderId, SecretProviderKind, SecretProviderMode,
       SecretProviderRecord,
@@ -63,12 +64,20 @@ pub struct CreateSecretProvider {
   /// For Barbican kind (required), the Keystone application
   /// credential id (UUID).
   pub credential_id: Option<String>,
-  /// For Vault kind (required), path to a file on the Core host
-  /// containing the Vault token, or the AppRole secret id when
-  /// `credential_id` is set.
-  /// For Barbican kind (required), path to a file on the Core
-  /// host containing the application credential secret.
-  pub token_path: String,
+  /// The provider credential, stored on the database encrypted
+  /// under `encryption_key`: the Vault token (or AppRole secret
+  /// id when `credential_id` is set), or the Barbican application
+  /// credential secret. Write-only: never returned by reads.
+  /// Exactly one of `credential` / `token_path` is required.
+  pub credential: Option<String>,
+  /// The encryption key for `credential`. Defaults to the first
+  /// available encryption key. Only valid with `credential`.
+  pub encryption_key: Option<EncryptionKeyId>,
+  /// Path to a file on the Core host holding the credential
+  /// `credential` would hold inline, read on use (so the file can
+  /// be rotated externally). Exactly one of `credential` /
+  /// `token_path` is required.
+  pub token_path: Option<String>,
   /// For Vault kind, the KV v2 location: `mount/sub/path`
   /// (Map mode requires the full location of the map secret,
   /// Path mode may pass just the mount).
@@ -135,7 +144,20 @@ pub struct UpdateSecretProvider {
   /// credential id.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
-  /// Update the path to the credential file on the Core host.
+  /// Store an inline credential on the database (encrypted under
+  /// `encryption_key` when given, else the provider's current
+  /// key, else the first available key), switching the provider
+  /// off `token_path`. Cannot be combined with `token_path`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub credential: Option<String>,
+  /// The encryption key for `credential`. Only valid alongside
+  /// `credential`; use [UpdateSecretProviderEncryptionKey] to
+  /// move a stored credential to another key.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub encryption_key: Option<EncryptionKeyId>,
+  /// Update the path to the credential file on the Core host,
+  /// switching the provider off (and clearing) any stored inline
+  /// credential. Cannot be combined with `credential`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
   /// Update the remote location names resolve under.
@@ -154,6 +176,78 @@ pub struct UpdateSecretProvider {
 /// Response for [UpdateSecretProvider].
 #[typeshare]
 pub type UpdateSecretProviderResponse = SecretProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/UpdateSecretProviderEncryptionKey",
+  description = "Update the encryption key of a secret provider's inline credential",
+  request_body(content = UpdateSecretProviderEncryptionKey),
+  responses(
+    (status = 200, description = "The updated secret provider", body = UpdateSecretProviderEncryptionKeyResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn update_secret_provider_encryption_key() {}
+
+/// Move a secret provider's stored inline credential onto another
+/// encryption key, re-encrypting its envelope key with the new
+/// master key. No-op for providers using `token_path`. Admin only.
+/// Response: [UpdateSecretProviderEncryptionKeyResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(UpdateSecretProviderEncryptionKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct UpdateSecretProviderEncryptionKey {
+  /// The secret provider ID
+  pub id: SecretProviderId,
+  /// The new encryption key ID
+  pub encryption_key: EncryptionKeyId,
+}
+
+/// Response for [UpdateSecretProviderEncryptionKey].
+#[typeshare]
+pub type UpdateSecretProviderEncryptionKeyResponse =
+  SecretProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RotateSecretProviderEnvelopeKey",
+  description = "Rotate the envelope key of a secret provider's inline credential",
+  request_body(content = RotateSecretProviderEnvelopeKey),
+  responses(
+    (status = 200, description = "The updated secret provider", body = RotateSecretProviderEnvelopeKeyResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn rotate_secret_provider_envelope_key() {}
+
+/// Re-encrypt a secret provider's stored inline credential with a
+/// freshly generated envelope key. No-op for providers using
+/// `token_path`. Admin only.
+/// Response: [RotateSecretProviderEnvelopeKeyResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RotateSecretProviderEnvelopeKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct RotateSecretProviderEnvelopeKey {
+  /// The secret provider ID
+  pub id: SecretProviderId,
+}
+
+/// Response for [RotateSecretProviderEnvelopeKey].
+#[typeshare]
+pub type RotateSecretProviderEnvelopeKeyResponse =
+  SecretProviderRecord;
 
 //
 

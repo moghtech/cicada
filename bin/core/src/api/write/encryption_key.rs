@@ -162,12 +162,14 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
             .context("Vault kind requires 'endpoint'")
             .status_code(StatusCode::BAD_REQUEST)?,
           &location,
-          token_path
-            .as_deref()
-            .context(
-              "Vault kind requires 'token_path' (Vault token file on the Core host)",
-            )
-            .status_code(StatusCode::BAD_REQUEST)?,
+          crate::providers::ProviderCredential::File(
+            token_path
+              .clone()
+              .context(
+                "Vault kind requires 'token_path' (Vault token file on the Core host)",
+              )
+              .status_code(StatusCode::BAD_REQUEST)?,
+          ),
           kms_id.clone(),
         )
         .status_code(StatusCode::BAD_REQUEST)?;
@@ -516,19 +518,57 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       checkpoints += 1;
     }
 
-    // Re-point rows that reference the key without holding data:
-    // filesystem default keys and empty nodes / secrets.
-    let (filesystems, nodes_repointed, secrets_repointed) =
-      query::encryption_key::repoint_encryption_key(
-        &self.from, &self.to,
+    let mut secret_providers = 0u32;
+    for provider in
+      query::encryption_key::list_secret_providers_by_encryption_key(
+        &self.from,
+      )
+      .await?
+    {
+      let Some(data) =
+        query::secret_provider::get_secret_provider_credential(
+          &provider.id,
+        )
+        .await?
+      else {
+        continue;
+      };
+      let data = crate::encryption::rotate_encryption_key(
+        &self.from.0,
+        data,
+        &provider.id.0,
+        &self.to.0,
       )
       .await?;
+      query::secret_provider::update_secret_provider_credential(
+        &provider.id,
+        &self.to,
+        data,
+      )
+      .await?;
+      secret_providers += 1;
+    }
+
+    // Re-point rows that reference the key without holding data:
+    // filesystem default keys and empty nodes / secrets /
+    // provider credentials.
+    let (
+      filesystems,
+      nodes_repointed,
+      secrets_repointed,
+      providers_repointed,
+    ) = query::encryption_key::repoint_encryption_key(
+      &self.from, &self.to,
+    )
+    .await?;
 
     Ok(RotateEncryptionKeyResponse {
       filesystems: filesystems as u32,
       nodes: nodes + nodes_repointed as u32,
       secrets: secrets + secrets_repointed as u32,
       checkpoints,
+      secret_providers: secret_providers
+        + providers_repointed as u32,
     })
   }
 }

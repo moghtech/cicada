@@ -26,6 +26,7 @@ import {
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
+import EncryptionKeySelector from "@/components/encryption-key-selector";
 
 export default function SecretProviderPage() {
   const { secretProvider: _secretProvider } = useParams() as {
@@ -57,6 +58,20 @@ export default function SecretProviderPage() {
       invalidate();
       notifications.show({
         message: "Saved changes to secret provider.",
+        color: "green",
+      });
+    },
+  });
+
+  const {
+    mutate: updateProviderEncryptionKey,
+    isPending: updateEncryptionKeyPending,
+  } = useWrite("UpdateSecretProviderEncryptionKey", {
+    onSuccess: () => {
+      invalidate();
+      inv(["GetEncryptionKeyUsage"]);
+      notifications.show({
+        message: "Moved the stored credential to the encryption key.",
         color: "green",
       });
     },
@@ -192,6 +207,27 @@ export default function SecretProviderPage() {
                 </Group>
               </InfoRow>
               <SecretProviderKindInfo provider={provider} />
+              {provider.credential_set && (
+                <InfoRow label="Credential Encryption Key">
+                  {isAdmin && !archived ? (
+                    <EncryptionKeySelector
+                      selected={provider.encryption_key ?? undefined}
+                      onSelect={(encryption_key) =>
+                        updateProviderEncryptionKey({
+                          id: provider.id,
+                          encryption_key,
+                        })
+                      }
+                      targetProps={{
+                        w: { base: "100%", xs: 260 },
+                        loading: updateEncryptionKeyPending,
+                      }}
+                    />
+                  ) : (
+                    <Text>{provider.encryption_key}</Text>
+                  )}
+                </InfoRow>
+              )}
               <InfoRow label="Cache TTL">
                 {`${provider.cache_ttl_secs} second${provider.cache_ttl_secs === 1 ? "" : "s"}`}
               </InfoRow>

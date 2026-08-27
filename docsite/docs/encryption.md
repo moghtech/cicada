@@ -93,7 +93,7 @@ Database keys are an **unsafe development convenience, not for production**. The
 
 Rotating a resource to a different encryption key re-encrypts only the wrapped data keys, not the data itself, so rotation is cheap. A resource's checkpoints are rotated along with it, so history is never stranded on an old key. Both the old and new key must be initialized to rotate.
 
-An encryption key's page shows everything encrypted with it — filesystems using it as their default key, files, secrets, and checkpoints, including archived items still holding ciphertext. From there admins can **bulk move** everything between keys (in either direction) in one operation, via the `RotateEncryptionKey` API. A bulk move that fails part way leaves already-moved items on the new key; re-running it moves the remainder.
+An encryption key's page shows everything encrypted with it — filesystems using it as their default key, files, secrets, checkpoints, and secret provider credentials, including archived items still holding ciphertext. From there admins can **bulk move** everything between keys (in either direction) in one operation, via the `RotateEncryptionKey` API. A bulk move that fails part way leaves already-moved items on the new key; re-running it moves the remainder.
 
 ## Deleting is archiving
 

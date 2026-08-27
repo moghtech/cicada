@@ -1,6 +1,6 @@
 import { useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import { Button, Popover, TextInput } from "@mantine/core";
+import { Button, Popover, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -61,10 +61,18 @@ function CreateDeviceForm({ close }: { close: () => void }) {
   });
 
   return (
-    <form
-      onSubmit={form.onSubmit((form) => mutate(form))}
-      style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
+    <Stack
+      gap="sm"
       onClick={(e) => e.stopPropagation()}
+      mah="calc(100vh - 300px)"
+      pr="8px"
+      style={{ overflowY: "auto" }}
+      renderRoot={(props) => (
+        <form
+          {...props}
+          onSubmit={form.onSubmit((form) => mutate(form))}
+        />
+      )}
     >
       <TextInput
         {...form.getInputProps("name")}
@@ -108,6 +116,6 @@ function CreateDeviceForm({ close }: { close: () => void }) {
       >
         Create Device
       </Button>
-    </form>
+    </Stack>
   );
 }

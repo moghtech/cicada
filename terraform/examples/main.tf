@@ -56,8 +56,11 @@ resource "cicada_secret" "db_password" {
 #   mode         = "Map"   # the KV secret at `path` holds every name
 #   environments = ["prod"]
 #   endpoint     = "http://127.0.0.1:8200"
-#   token_path   = "/var/lib/cicada/vault-token"
-#   path         = "secret/cicada"
+#   # Exactly one of `credential` (stored encrypted on the Cicada
+#   # database) / `token_path` (file on the Cicada Core host):
+#   credential = var.vault_token
+#   # token_path = "/var/lib/cicada/vault-token"
+#   path = "secret/cicada"
 # }
 
 resource "cicada_policy" "app_readers" {

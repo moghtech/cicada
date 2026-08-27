@@ -43,7 +43,12 @@ Providers resolve names in one of two **modes**:
 
 Fetched values are cached in Core memory with a per-provider TTL (default 120 seconds), including misses in Path mode, so template reads don't hammer the remote store. Updating or deleting a provider drops its cache immediately.
 
-Credentials never touch the database: providers reference files on the Core host — a Vault token file (or an AppRole secret id, with the role id on the provider), or a Keystone application credential secret. Creating a provider verifies the config against the remote store first, and the **Test Provider** action re-checks connectivity any time.
+The provider credential — a Vault token (or an AppRole secret id, with the role id on the provider), or a Keystone application credential secret — is stored one of two ways:
+
+- **Encrypted on the database** (the default): the credential is envelope encrypted under one of your encryption keys, just like secrets and file data, and managed entirely through the API / UI. It is write-only: reads never return it. Encryption keys themselves keep their credentials on the Core host — they are the root of trust everything else is encrypted under.
+- **A file on the Core host** (`token_path`): the credential is read from the file on use, so it can be rotated externally — for example by a Vault agent sidecar or a mounted Kubernetes secret — without touching the Cicada API.
+
+Creating a provider verifies the config against the remote store first, and the **Test Provider** action re-checks connectivity any time.
 
 Access control is unchanged: environments are the permission unit, so a policy granting an environment grants the provider-backed values in it too.
 

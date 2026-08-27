@@ -122,6 +122,13 @@ pub struct InsertBuilder {
 
 impl InsertBuilder {
   pub fn new(table: &'static str) -> Self {
+    Self::with_id(table, new_id())
+  }
+
+  /// An [InsertBuilder::new] inserting a caller generated `id`,
+  /// for rows whose other columns depend on the id up front (eg.
+  /// data encrypted with the id as associated data).
+  pub fn with_id(table: &'static str, id: Uuid) -> Self {
     let mut builder = Self {
       table,
       columns: Vec::new(),
@@ -129,7 +136,7 @@ impl InsertBuilder {
     };
     let now = chrono::Utc::now();
     builder
-      .set("id", new_id())
+      .set("id", id)
       .set("created_at", now)
       .set("updated_at", now);
     builder

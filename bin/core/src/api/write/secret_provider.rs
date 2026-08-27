@@ -1,9 +1,13 @@
 use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
-  entities::secret_provider::{
-    SecretProviderId, SecretProviderKind, SecretProviderMode,
-    SecretProviderRecord,
+  entities::{
+    encryption_key::EncryptionKeyId,
+    secret_provider::{
+      SecretProviderId, SecretProviderKind, SecretProviderMode,
+      SecretProviderRecord,
+    },
+    typeid::ResourceId as _,
   },
 };
 use mogh_error::anyhow::{Context as _, anyhow};
@@ -12,7 +16,18 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::WriteArgs,
-  db::query::{self, secret_provider::CreateSecretProviderQuery},
+  db::{
+    query::{
+      self,
+      secret_provider::{
+        CreateSecretProviderQuery, UpdateCredential,
+      },
+    },
+    sql::{Page, id_uuid, new_id},
+  },
+  encryption::{
+    encrypt_data, rotate_encryption_key, rotate_envelope_key,
+  },
   providers::{provider_cache, test_provider},
 };
 
@@ -46,6 +61,27 @@ fn fix_environments(environments: Vec<String>) -> Vec<String> {
   fixed
 }
 
+/// The encryption key for an inline credential: the requested key,
+/// the provider's current key, or the last created key.
+async fn credential_encryption_key(
+  requested: Option<EncryptionKeyId>,
+  current: Option<EncryptionKeyId>,
+) -> mogh_error::Result<EncryptionKeyId> {
+  if let Some(id) = requested {
+    return Ok(id);
+  }
+  if let Some(id) = current {
+    return Ok(id);
+  }
+  Ok(
+    query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
+      .await?
+      .pop()
+      .context("No encryption keys")?
+      .id,
+  )
+}
+
 impl Resolve<WriteArgs> for CreateSecretProvider {
   async fn resolve(
     self,
@@ -57,9 +93,35 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     let endpoint = trimmed(Some(self.endpoint))
       .context("Secret provider requires 'endpoint'")
       .status_code(StatusCode::BAD_REQUEST)?;
-    let token_path = trimmed(Some(self.token_path))
-      .context("Secret provider requires 'token_path' (credential file on the Core host)")
-      .status_code(StatusCode::BAD_REQUEST)?;
+    let credential = self.credential.filter(|c| !c.is_empty());
+    let token_path = trimmed(self.token_path);
+    match (&credential, &token_path) {
+      (None, None) => {
+        return Err(
+          anyhow!(
+            "Secret provider requires a credential: 'credential' (stored encrypted on the database) or 'token_path' (credential file on the Core host)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      (Some(_), Some(_)) => {
+        return Err(
+          anyhow!(
+            "Provide only one of 'credential' / 'token_path'"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      _ => {}
+    }
+    if self.encryption_key.is_some() && credential.is_none() {
+      return Err(
+        anyhow!(
+          "'encryption_key' only applies to an inline 'credential'"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
     let path = trimmed(self.path).unwrap_or_default();
     let mut auth_endpoint = trimmed(self.auth_endpoint);
     let credential_id = trimmed(self.credential_id);
@@ -122,6 +184,8 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       endpoint: endpoint.clone(),
       auth_endpoint: auth_endpoint.clone(),
       credential_id: credential_id.clone(),
+      credential_set: false,
+      encryption_key: None,
       token_path: token_path.clone(),
       path: path.clone(),
       field: field.clone(),
@@ -130,15 +194,36 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       created_at: Default::default(),
       updated_at: Default::default(),
     };
-    test_provider(&candidate)
+    test_provider(&candidate, credential.clone())
       .await
       .map_err(|e| {
         e.error.context("Secret provider verification failed")
       })
       .status_code(StatusCode::BAD_REQUEST)?;
 
+    // The id is generated up front so the inline credential can
+    // be encrypted (with the id as associated data) and inserted
+    // atomically with the provider row.
+    let id = new_id();
+    let (encryption_key, credential) = match credential {
+      Some(credential) => {
+        let encryption_key =
+          credential_encryption_key(self.encryption_key, None)
+            .await?;
+        let encrypted = encrypt_data(
+          &encryption_key.0,
+          credential.as_bytes(),
+          &SecretProviderId::from_u128(id.as_u128()).0,
+        )
+        .await?;
+        (Some(id_uuid(&encryption_key)?), Some(encrypted))
+      }
+      None => (None, None),
+    };
+
     query::secret_provider::create_secret_provider(
       CreateSecretProviderQuery {
+        id,
         name: self.name,
         kind: self.kind,
         mode,
@@ -147,6 +232,8 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
         auth_endpoint,
         credential_id,
         token_path,
+        encryption_key,
+        credential,
         path,
         field,
         cache_ttl_secs: cache_ttl_secs as i64,
@@ -186,12 +273,130 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
+    let credential = self.credential.take().filter(|c| !c.is_empty());
+    self.token_path = trimmed(self.token_path);
+    if credential.is_some() && self.token_path.is_some() {
+      return Err(
+        anyhow!("Provide only one of 'credential' / 'token_path'")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    let encryption_key = self.encryption_key.take();
+    if encryption_key.is_some() && credential.is_none() {
+      return Err(
+        anyhow!(
+          "'encryption_key' only applies alongside 'credential'; \
+          use UpdateSecretProviderEncryptionKey to move the stored credential to another key"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    let credential = match credential {
+      Some(credential) => {
+        let encryption_key = credential_encryption_key(
+          encryption_key,
+          provider.encryption_key.clone(),
+        )
+        .await?;
+        let encrypted = encrypt_data(
+          &encryption_key.0,
+          credential.as_bytes(),
+          &provider.id.0,
+        )
+        .await?;
+        UpdateCredential::Inline(encryption_key, encrypted)
+      }
+      None if self.token_path.is_some() => UpdateCredential::File,
+      None => UpdateCredential::Keep,
+    };
     self.environments = self.environments.map(fix_environments);
-    let updated =
-      query::secret_provider::update_secret_provider(self).await?;
+    let updated = query::secret_provider::update_secret_provider(
+      self, credential,
+    )
+    .await?;
     // Drop cached values so config changes apply immediately.
     provider_cache().invalidate(&updated.id.0);
     Ok(updated)
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let provider =
+      query::secret_provider::get_secret_provider(&self.id.0).await?;
+    let Some(data) =
+      query::secret_provider::get_secret_provider_credential(
+        &provider.id,
+      )
+      .await?
+    else {
+      // Nothing stored to move: token_path providers no-op.
+      return Ok(provider);
+    };
+    let encryption_key = provider
+      .encryption_key
+      .as_ref()
+      .context("Secret provider has a credential but no encryption key")?;
+
+    // Re encrypt the envelope key with the new master key.
+    let data = rotate_encryption_key(
+      &encryption_key.0,
+      data,
+      &provider.id.0,
+      &self.encryption_key.0,
+    )
+    .await?;
+
+    query::secret_provider::update_secret_provider_credential(
+      &provider.id,
+      &self.encryption_key,
+      data,
+    )
+    .await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for RotateSecretProviderEnvelopeKey {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let provider =
+      query::secret_provider::get_secret_provider(&self.id.0).await?;
+    let Some(data) =
+      query::secret_provider::get_secret_provider_credential(
+        &provider.id,
+      )
+      .await?
+    else {
+      // Nothing stored to rotate: token_path providers no-op.
+      return Ok(provider);
+    };
+    let encryption_key = provider
+      .encryption_key
+      .as_ref()
+      .context("Secret provider has a credential but no encryption key")?;
+
+    // Re encrypt the credential with a fresh envelope key.
+    let data =
+      rotate_envelope_key(&encryption_key.0, data, &provider.id.0)
+        .await?;
+
+    query::secret_provider::update_secret_provider_credential(
+      &provider.id,
+      encryption_key,
+      data,
+    )
+    .await
   }
 }
 
@@ -205,12 +410,13 @@ impl Resolve<WriteArgs> for TestSecretProvider {
     client.admin_only()?;
     let provider =
       query::secret_provider::get_secret_provider(&self.id.0).await?;
-    let names = test_provider(&provider).await.map_err(|e| {
-      e.error.context(format!(
-        "Secret provider '{}' verification failed",
-        provider.name
-      ))
-    })?;
+    let names =
+      test_provider(&provider, None).await.map_err(|e| {
+        e.error.context(format!(
+          "Secret provider '{}' verification failed",
+          provider.name
+        ))
+      })?;
     Ok(TestSecretProviderResponse { names })
   }
 }

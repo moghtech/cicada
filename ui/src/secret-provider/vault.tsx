@@ -1,21 +1,24 @@
 import { TextInput } from "@mantine/core";
 import { Types } from "cicada_client";
 import { InfoRow } from "@/encryption-key";
-import type { SecretProviderKindModule } from ".";
+import { CredentialInfo, type SecretProviderKindModule } from ".";
 
 /** Everything HashiCorp Vault / OpenBao specific in the frontend:
  * create form fields + validation, and the provider page config
  * summary. */
 export const Vault: SecretProviderKindModule = {
   description:
-    "Resolves names from a HashiCorp Vault or OpenBao KV v2 secrets engine, authenticated with a token file on the Core host.",
+    "Resolves names from a HashiCorp Vault or OpenBao KV v2 secrets engine, authenticated with a token.",
+  credential: {
+    inline: "Token / Secret ID",
+    inlinePlaceholder: "Vault token (or AppRole secret id)",
+    file: "Token / Secret ID File Path",
+    filePlaceholder:
+      "Path to Vault token (or AppRole secret id) file on the Core host",
+  },
   validate: {
     endpoint: (endpoint) =>
       endpoint?.trim() ? null : "Endpoint is required for Vault providers",
-    token_path: (token_path) =>
-      token_path?.trim()
-        ? null
-        : "Token file path is required for Vault providers",
     path: (path, values) => {
       const trimmed = path?.trim().replace(/^\/+|\/+$/g, "") ?? "";
       if (!trimmed) return "KV path is required for Vault providers";
@@ -42,13 +45,6 @@ export const Vault: SecretProviderKindModule = {
         label="AppRole Role ID (Optional)"
         placeholder="Log in via AppRole instead of a static token"
         key={form.key("credential_id")}
-      />
-      <TextInput
-        {...form.getInputProps("token_path")}
-        withAsterisk
-        label="Token / Secret ID File Path"
-        placeholder="Path to Vault token (or AppRole secret id) file on the Core host"
-        key={form.key("token_path")}
       />
       <TextInput
         {...form.getInputProps("path")}
@@ -83,9 +79,12 @@ export const Vault: SecretProviderKindModule = {
       {provider.credential_id && (
         <InfoRow label="AppRole Role ID">{provider.credential_id}</InfoRow>
       )}
-      <InfoRow label={provider.credential_id ? "Secret ID File" : "Token File"}>
-        {provider.token_path}
-      </InfoRow>
+      <CredentialInfo
+        provider={provider}
+        fileLabel={
+          provider.credential_id ? "Secret ID File" : "Token File"
+        }
+      />
       <InfoRow label="KV Path">{provider.path}</InfoRow>
       {provider.mode === Types.SecretProviderMode.Path && (
         <InfoRow label="Field">{provider.field || "value"}</InfoRow>

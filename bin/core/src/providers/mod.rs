@@ -12,12 +12,68 @@ use dashmap::DashMap;
 use futures_util::{TryStreamExt as _, stream::FuturesUnordered};
 use mogh_error::anyhow::{Context as _, anyhow};
 
-use crate::encryption::barbican::Barbican;
+use crate::encryption::{barbican::Barbican, decrypt_data};
 
 pub mod vault;
 
 /// The default `field` read from each KV secret in Vault Path mode.
 pub const DEFAULT_VAULT_FIELD: &str = "value";
+
+/// The credential backing a provider (Vault token / AppRole secret
+/// id, Barbican application credential secret): a file on the Core
+/// host, read on use, or a value held inline (decrypted from the
+/// database, or supplied directly when testing a candidate).
+pub enum ProviderCredential {
+  File(String),
+  Inline(String),
+}
+
+impl ProviderCredential {
+  /// The credential value: the inline value, or the trimmed
+  /// contents of the file.
+  pub async fn value(&self) -> mogh_error::anyhow::Result<String> {
+    match self {
+      Self::Inline(value) => Ok(value.trim().to_string()),
+      Self::File(path) => {
+        let contents = tokio::fs::read_to_string(path)
+          .await
+          .context("Failed to read provider credential file")?;
+        Ok(contents.trim().to_string())
+      }
+    }
+  }
+}
+
+/// Resolve the provider's credential source: decrypt the stored
+/// inline credential, or point at the `token_path` file.
+async fn resolve_credential(
+  provider: &SecretProviderRecord,
+) -> mogh_error::Result<ProviderCredential> {
+  if provider.credential_set {
+    let encryption_key =
+      provider.encryption_key.as_ref().context(
+        "Secret provider has an inline credential but no encryption key",
+      )?;
+    let data =
+      crate::db::query::secret_provider::get_secret_provider_credential(
+        &provider.id,
+      )
+      .await?
+      .context("Secret provider inline credential missing from database")?;
+    let value: String =
+      decrypt_data(&encryption_key.0, data, &provider.id.0)
+        .await?
+        .context(
+          "Secret provider credential encryption key is not initialized",
+        )?;
+    Ok(ProviderCredential::Inline(value))
+  } else {
+    let token_path = provider.token_path.clone().context(
+      "Secret provider has no credential (neither an inline credential nor 'token_path' is set)",
+    )?;
+    Ok(ProviderCredential::File(token_path))
+  }
+}
 
 /// TTL cache of provider fetches: whole maps for Map mode
 /// providers, per-name values for Path mode ones. Path mode also
@@ -80,7 +136,10 @@ pub async fn resolve_provider_names(
         }
       }
       if !missing.is_empty() {
-        for (name, value) in fetch_values(provider, &missing).await? {
+        let credential = resolve_credential(provider).await?;
+        for (name, value) in
+          fetch_values(provider, &missing, credential).await?
+        {
           cache.values.insert(
             (provider.id.0.clone(), name.clone()),
             (value.clone(), Instant::now()),
@@ -106,7 +165,8 @@ async fn cached_map(
   {
     return Ok(entry.value().0.clone());
   }
-  let map = fetch_map(provider).await?;
+  let credential = resolve_credential(provider).await?;
+  let map = fetch_map(provider, credential).await?;
   cache
     .maps
     .insert(provider.id.0.clone(), (map.clone(), Instant::now()));
@@ -117,13 +177,16 @@ async fn cached_map(
 /// cache.
 pub async fn fetch_map(
   provider: &SecretProviderRecord,
+  credential: ProviderCredential,
 ) -> mogh_error::Result<HashMap<String, String>> {
   match provider.kind {
-    SecretProviderKind::Vault => {
-      Ok(vault::Vault::from_provider(provider)?.fetch_map().await?)
-    }
+    SecretProviderKind::Vault => Ok(
+      vault::Vault::from_provider(provider, credential)?
+        .fetch_map()
+        .await?,
+    ),
     SecretProviderKind::Barbican => {
-      let barbican = Barbican::from_provider(provider)?;
+      let barbican = Barbican::from_provider(provider, credential)?;
       let session = barbican.session().await?;
       let payload = session
         .fetch_secret_by_name(&provider.path)
@@ -144,10 +207,11 @@ pub async fn fetch_map(
 async fn fetch_values(
   provider: &SecretProviderRecord,
   names: &[String],
+  credential: ProviderCredential,
 ) -> mogh_error::Result<Vec<(String, Option<String>)>> {
   match provider.kind {
     SecretProviderKind::Vault => {
-      let vault = vault::Vault::from_provider(provider)?;
+      let vault = vault::Vault::from_provider(provider, credential)?;
       let field =
         provider.field.as_deref().unwrap_or(DEFAULT_VAULT_FIELD);
       names
@@ -164,7 +228,7 @@ async fn fetch_values(
         .await
     }
     SecretProviderKind::Barbican => {
-      let barbican = Barbican::from_provider(provider)?;
+      let barbican = Barbican::from_provider(provider, credential)?;
       let session = barbican.session().await?;
       names
         .iter()
@@ -187,24 +251,35 @@ async fn fetch_values(
 /// Verify the provider against its remote store, bypassing the
 /// cache: Map mode fetches the map and returns its names, Path
 /// mode verifies authentication. Used at provider create and by
-/// TestSecretProvider.
+/// TestSecretProvider. `credential_override` carries the plaintext
+/// credential of a candidate provider not yet stored; None
+/// resolves the provider's stored credential source.
 pub async fn test_provider(
   provider: &SecretProviderRecord,
+  credential_override: Option<String>,
 ) -> mogh_error::Result<Vec<String>> {
+  let credential = match credential_override {
+    Some(value) => ProviderCredential::Inline(value),
+    None => resolve_credential(provider).await?,
+  };
   match provider.mode {
     SecretProviderMode::Map => {
-      let mut names =
-        fetch_map(provider).await?.into_keys().collect::<Vec<_>>();
+      let mut names = fetch_map(provider, credential)
+        .await?
+        .into_keys()
+        .collect::<Vec<_>>();
       names.sort();
       Ok(names)
     }
     SecretProviderMode::Path => {
       match provider.kind {
         SecretProviderKind::Vault => {
-          vault::Vault::from_provider(provider)?.probe().await?
+          vault::Vault::from_provider(provider, credential)?
+            .probe()
+            .await?
         }
         SecretProviderKind::Barbican => {
-          Barbican::from_provider(provider)?
+          Barbican::from_provider(provider, credential)?
             .session()
             .await?
             .probe()

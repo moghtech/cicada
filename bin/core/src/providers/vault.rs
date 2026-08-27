@@ -9,15 +9,18 @@ use mogh_error::anyhow::{Context as _, anyhow};
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::providers::ProviderCredential;
+
 /// The KV field holding a Vault encryption key's base64url master key.
 const KEY_FIELD: &str = "key";
 
 /// Client for the HashiCorp Vault / OpenBao KV version 2 REST
 /// API, used to resolve secret provider values during
 /// interpolation and to store / fetch the master key of Vault
-/// kind encryption keys. Authenticates with a token stored in a
-/// file on the Core host, or via AppRole when a role id is
-/// configured (the file then holds the secret id).
+/// kind encryption keys. Authenticates with a token (from a file
+/// on the Core host, or a stored inline credential), or via
+/// AppRole when a role id is configured (the credential then
+/// holds the secret id).
 pub struct Vault {
   /// Server address, eg. `https://vault.example.com:8200`
   endpoint: String,
@@ -26,32 +29,34 @@ pub struct Vault {
   /// The location under the mount: the map secret (Map mode) or
   /// the folder names are read under (Path mode, may be empty).
   location: String,
-  /// Path to a file containing the Vault token (token auth) or
-  /// the AppRole secret id (when `role_id` is set).
-  token_path: String,
+  /// The Vault token (token auth) or the AppRole secret id (when
+  /// `role_id` is set).
+  credential: ProviderCredential,
   /// AppRole role id. When set, the client logs in through
   /// `auth/approle/login` instead of using a static token.
   role_id: Option<String>,
   /// The token used for calls, acquired once per client (an
-  /// AppRole login round trip, or a token file read).
+  /// AppRole login round trip, or a credential read).
   token: tokio::sync::OnceCell<String>,
 }
 
 impl Vault {
   pub fn from_provider(
     record: &SecretProviderRecord,
+    credential: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Vault> {
     Vault::new(
       &record.endpoint,
       &record.path,
-      &record.token_path,
+      credential,
       record.credential_id.clone(),
     )
   }
 
   /// For Vault kind encryption keys, the KV location of the key
   /// secret is stored in the record's `key` column, and the
-  /// AppRole role id (if any) in `kms_id`.
+  /// AppRole role id (if any) in `kms_id`. Encryption keys are
+  /// the root of trust, so their credential always stays on disk.
   pub fn from_encryption_key(
     record: &EncryptionKeyRecord,
   ) -> mogh_error::anyhow::Result<Vault> {
@@ -64,10 +69,12 @@ impl Vault {
         .key
         .as_deref()
         .context("Vault encryption key missing stored KV location")?,
-      record
-        .token_path
-        .as_deref()
-        .context("Vault encryption key missing 'token_path'")?,
+      ProviderCredential::File(
+        record
+          .token_path
+          .clone()
+          .context("Vault encryption key missing 'token_path'")?,
+      ),
       record.kms_id.clone(),
     )
   }
@@ -75,7 +82,7 @@ impl Vault {
   pub fn new(
     endpoint: &str,
     kv_path: &str,
-    token_path: &str,
+    credential: ProviderCredential,
     role_id: Option<String>,
   ) -> mogh_error::anyhow::Result<Vault> {
     let path = kv_path.trim_matches('/');
@@ -92,7 +99,7 @@ impl Vault {
       endpoint: endpoint.trim_end_matches('/').to_string(),
       mount: mount.to_string(),
       location: location.to_string(),
-      token_path: token_path.to_string(),
+      credential,
       role_id: role_id.filter(|role_id| !role_id.trim().is_empty()),
       token: tokio::sync::OnceCell::new(),
     })
@@ -262,26 +269,29 @@ impl Vault {
   }
 
   /// Acquire the call token: an AppRole login when `role_id` is
-  /// set (the credential file holds the secret id), otherwise the
-  /// token file's contents. Once per client; provider resolution
+  /// set (the credential holds the secret id), otherwise the
+  /// credential itself. Once per client; provider resolution
   /// makes several calls per pass.
   async fn acquire_token(
     &self,
   ) -> mogh_error::anyhow::Result<String> {
     let Some(role_id) = &self.role_id else {
-      let token = tokio::fs::read_to_string(&self.token_path)
+      return self
+        .credential
+        .value()
         .await
-        .context("Failed to read Vault token file")?;
-      return Ok(token.trim().to_string());
+        .context("Failed to read Vault token");
     };
-    let secret_id = tokio::fs::read_to_string(&self.token_path)
+    let secret_id = self
+      .credential
+      .value()
       .await
-      .context("Failed to read Vault AppRole secret id file")?;
+      .context("Failed to read Vault AppRole secret id")?;
     let response = client()?
       .post(format!("{}/v1/auth/approle/login", self.endpoint))
       .json(&json!({
         "role_id": role_id,
-        "secret_id": secret_id.trim(),
+        "secret_id": secret_id,
       }))
       .send()
       .await

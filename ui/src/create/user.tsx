@@ -74,8 +74,14 @@ function CreateUserForm({ close }: { close: () => void }) {
   });
   return (
     <Stack
+      gap="sm"
+      onClick={(e) => e.stopPropagation()}
+      mah="calc(100vh - 300px)"
+      pr="8px"
+      style={{ overflowY: "auto" }}
       renderRoot={(props) => (
         <form
+          {...props}
           onSubmit={(e) => {
             e.preventDefault();
             if (step < 1) {
@@ -84,7 +90,6 @@ function CreateUserForm({ close }: { close: () => void }) {
               form.onSubmit((form) => mutate(form))(e);
             }
           }}
-          {...props}
         />
       )}
     >

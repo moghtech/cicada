@@ -129,6 +129,8 @@ export type WriteResponses = {
   // ==== SECRET PROVIDER ====
   CreateSecretProvider: Types.CreateSecretProviderResponse;
   UpdateSecretProvider: Types.UpdateSecretProviderResponse;
+  UpdateSecretProviderEncryptionKey: Types.UpdateSecretProviderEncryptionKeyResponse;
+  RotateSecretProviderEnvelopeKey: Types.RotateSecretProviderEnvelopeKeyResponse;
   TestSecretProvider: Types.TestSecretProviderResponse;
   DeleteSecretProvider: Types.DeleteSecretProviderResponse;
   BatchDeleteSecretProviders: Types.BatchDeleteSecretProvidersResponse;

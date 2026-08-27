@@ -10,6 +10,7 @@ use crate::{
     filesystem::FilesystemRecord,
     node::NodeListItem,
     secret::SecretListItem,
+    secret_provider::SecretProviderRecord,
   },
 };
 
@@ -167,4 +168,7 @@ pub struct GetEncryptionKeyUsageResponse {
   pub secrets: Vec<SecretListItem>,
   /// Checkpoints whose data is encrypted with this key.
   pub checkpoints: Vec<CheckpointListItem>,
+  /// Secret providers whose inline credential is encrypted with
+  /// this key.
+  pub secret_providers: Vec<SecretProviderRecord>,
 }

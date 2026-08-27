@@ -250,11 +250,12 @@ pub struct UninitializeEncryptionKeyResponse {
 pub fn rotate_encryption_key() {}
 
 /// Move everything encrypted with the `from` key onto the `to` key:
-/// nodes, secrets and checkpoints have their envelope keys re-encrypted
-/// under the new master (the data itself is not re-encrypted, so this
-/// is cheap), and filesystems pointing at `from` as their default key
-/// are re-pointed. Both keys must be usable (initialized). Archived
-/// items are included, so nothing is left pinning the old key.
+/// nodes, secrets, checkpoints and secret provider credentials have
+/// their envelope keys re-encrypted under the new master (the data
+/// itself is not re-encrypted, so this is cheap), and filesystems
+/// pointing at `from` as their default key are re-pointed. Both
+/// keys must be usable (initialized). Archived items are included,
+/// so nothing is left pinning the old key.
 /// Admin only. Response: [RotateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -282,6 +283,8 @@ pub struct RotateEncryptionKeyResponse {
   pub secrets: u32,
   /// Number of checkpoints moved to the target key.
   pub checkpoints: u32,
+  /// Number of secret provider credentials moved to the target key.
+  pub secret_providers: u32,
 }
 
 //

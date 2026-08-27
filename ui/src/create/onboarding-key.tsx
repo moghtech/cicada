@@ -1,6 +1,14 @@
 import { CopyButton, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import { Button, Flex, Popover, Select, Text, TextInput } from "@mantine/core";
+import {
+  Button,
+  Flex,
+  Popover,
+  Select,
+  Stack,
+  Text,
+  TextInput,
+} from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -113,16 +121,24 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
   }
 
   return (
-    <form
-      onSubmit={form.onSubmit((form) =>
-        mutate({
-          ...form,
-          expires: expiresTimestamp(form.expires),
-          enabled: true,
-        }),
-      )}
-      style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
+    <Stack
+      gap="sm"
       onClick={(e) => e.stopPropagation()}
+      mah="calc(100vh - 300px)"
+      pr="8px"
+      style={{ overflowY: "auto" }}
+      renderRoot={(props) => (
+        <form
+          {...props}
+          onSubmit={form.onSubmit((form) =>
+            mutate({
+              ...form,
+              expires: expiresTimestamp(form.expires),
+              enabled: true,
+            }),
+          )}
+        />
+      )}
     >
       <TextInput
         {...form.getInputProps("name")}
@@ -152,6 +168,6 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
       >
         Create Onboarding Key
       </Button>
-    </form>
+    </Stack>
   );
 }

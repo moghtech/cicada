@@ -117,6 +117,8 @@ mod write {
     // SECRET PROVIDER
     write::create_secret_provider,
     write::update_secret_provider,
+    write::update_secret_provider_encryption_key,
+    write::rotate_secret_provider_envelope_key,
     write::test_secret_provider,
     write::delete_secret_provider,
     write::batch_delete_secret_providers,

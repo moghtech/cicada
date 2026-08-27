@@ -505,8 +505,12 @@ export enum SecretProviderMode {
  * can be claimed by at most one provider, so the resolution order
  * is always unambiguous.
  * 
- * Credentials stay on the Core host as files referenced by
- * `token_path`, never in the database.
+ * The provider credential is either stored on the database,
+ * envelope encrypted under an encryption key (the default), or
+ * kept on the Core host as a file referenced by `token_path`
+ * (allowing external rotation, eg. a Vault agent sidecar or a
+ * mounted Kubernetes secret). Inline credentials are write-only
+ * over the API: records only expose `credential_set`.
  */
 export interface SecretProviderRecord {
 	/** The unique secret provider id */
@@ -554,13 +558,26 @@ export interface SecretProviderRecord {
 	 */
 	credential_id?: string;
 	/**
+	 * Whether an inline credential is stored (encrypted) on the
+	 * database. The credential itself is write-only and never
+	 * returned. When false, the credential is read from the file
+	 * at `token_path` instead.
+	 */
+	credential_set: boolean;
+	/**
+	 * The encryption key the inline credential is encrypted
+	 * under. Null when the provider uses `token_path`.
+	 */
+	encryption_key?: EncryptionKeyId;
+	/**
 	 * For Vault providers, path to a file on the Core host
 	 * containing the Vault token, or the AppRole secret id when
 	 * `credential_id` is set.
 	 * For Barbican providers, path to a file on the Core host
 	 * containing the application credential secret.
+	 * Null when an inline credential is stored instead.
 	 */
-	token_path: string;
+	token_path?: string;
 	/**
 	 * For Vault providers, the KV v2 location: `mount/sub/path`.
 	 * In Map mode the secret at `sub/path` holds the map; in Path
@@ -1352,6 +1369,9 @@ export type RotateNodeEnvelopeKeyResponse = NodeEntity;
 /** Response for [RotateSecretEnvelopeKey]. */
 export type RotateSecretEnvelopeKeyResponse = SecretEntity;
 
+/** Response for [RotateSecretProviderEnvelopeKey]. */
+export type RotateSecretProviderEnvelopeKeyResponse = SecretProviderRecord;
+
 /** Response for [UpdateApiKey]. */
 export type UpdateApiKeyResponse = ApiKeyRecord;
 
@@ -1393,6 +1413,9 @@ export type UpdateSecretDataResponse = SecretEntity;
 
 /** Response for [UpdateSecretEncryptionKey]. */
 export type UpdateSecretEncryptionKeyResponse = SecretEntity;
+
+/** Response for [UpdateSecretProviderEncryptionKey]. */
+export type UpdateSecretProviderEncryptionKeyResponse = SecretProviderRecord;
 
 /** Response for [UpdateSecretProvider]. */
 export type UpdateSecretProviderResponse = SecretProviderRecord;
@@ -1874,13 +1897,25 @@ export interface CreateSecretProvider {
 	 */
 	credential_id?: string;
 	/**
-	 * For Vault kind (required), path to a file on the Core host
-	 * containing the Vault token, or the AppRole secret id when
-	 * `credential_id` is set.
-	 * For Barbican kind (required), path to a file on the Core
-	 * host containing the application credential secret.
+	 * The provider credential, stored on the database encrypted
+	 * under `encryption_key`: the Vault token (or AppRole secret
+	 * id when `credential_id` is set), or the Barbican application
+	 * credential secret. Write-only: never returned by reads.
+	 * Exactly one of `credential` / `token_path` is required.
 	 */
-	token_path: string;
+	credential?: string;
+	/**
+	 * The encryption key for `credential`. Defaults to the first
+	 * available encryption key. Only valid with `credential`.
+	 */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * Path to a file on the Core host holding the credential
+	 * `credential` would hold inline, read on use (so the file can
+	 * be rotated externally). Exactly one of `credential` /
+	 * `token_path` is required.
+	 */
+	token_path?: string;
 	/**
 	 * For Vault kind, the KV v2 location: `mount/sub/path`
 	 * (Map mode requires the full location of the map secret,
@@ -2174,6 +2209,11 @@ export interface GetEncryptionKeyUsageResponse {
 	secrets: SecretListItem[];
 	/** Checkpoints whose data is encrypted with this key. */
 	checkpoints: CheckpointListItem[];
+	/**
+	 * Secret providers whose inline credential is encrypted with
+	 * this key.
+	 */
+	secret_providers: SecretProviderRecord[];
 }
 
 /**
@@ -2815,11 +2855,12 @@ export interface RotateCheckpointEnvelopeKey {
 
 /**
  * Move everything encrypted with the `from` key onto the `to` key:
- * nodes, secrets and checkpoints have their envelope keys re-encrypted
- * under the new master (the data itself is not re-encrypted, so this
- * is cheap), and filesystems pointing at `from` as their default key
- * are re-pointed. Both keys must be usable (initialized). Archived
- * items are included, so nothing is left pinning the old key.
+ * nodes, secrets, checkpoints and secret provider credentials have
+ * their envelope keys re-encrypted under the new master (the data
+ * itself is not re-encrypted, so this is cheap), and filesystems
+ * pointing at `from` as their default key are re-pointed. Both
+ * keys must be usable (initialized). Archived items are included,
+ * so nothing is left pinning the old key.
  * Admin only. Response: [RotateEncryptionKeyResponse].
  */
 export interface RotateEncryptionKey {
@@ -2839,6 +2880,8 @@ export interface RotateEncryptionKeyResponse {
 	secrets: number;
 	/** Number of checkpoints moved to the target key. */
 	checkpoints: number;
+	/** Number of secret provider credentials moved to the target key. */
+	secret_providers: number;
 }
 
 /** Rotate a filesystem node's envelope encryption key. Response: [RotateNodeEnvelopeKeyResponse]. */
@@ -2859,6 +2902,17 @@ export interface RotateNodeEnvelopeKey {
 export interface RotateSecretEnvelopeKey {
 	/** The secret id */
 	id: SecretId;
+}
+
+/**
+ * Re-encrypt a secret provider's stored inline credential with a
+ * freshly generated envelope key. No-op for providers using
+ * `token_path`. Admin only.
+ * Response: [RotateSecretProviderEnvelopeKeyResponse].
+ */
+export interface RotateSecretProviderEnvelopeKey {
+	/** The secret provider ID */
+	id: SecretProviderId;
 }
 
 /** Search resources. Response: [SearchResponse]. */
@@ -3266,7 +3320,24 @@ export interface UpdateSecretProvider {
 	 * credential id.
 	 */
 	credential_id?: string;
-	/** Update the path to the credential file on the Core host. */
+	/**
+	 * Store an inline credential on the database (encrypted under
+	 * `encryption_key` when given, else the provider's current
+	 * key, else the first available key), switching the provider
+	 * off `token_path`. Cannot be combined with `token_path`.
+	 */
+	credential?: string;
+	/**
+	 * The encryption key for `credential`. Only valid alongside
+	 * `credential`; use [UpdateSecretProviderEncryptionKey] to
+	 * move a stored credential to another key.
+	 */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * Update the path to the credential file on the Core host,
+	 * switching the provider off (and clearing) any stored inline
+	 * credential. Cannot be combined with `credential`.
+	 */
 	token_path?: string;
 	/** Update the remote location names resolve under. */
 	path?: string;
@@ -3280,6 +3351,19 @@ export interface UpdateSecretProvider {
 	 * memory cache, in seconds.
 	 */
 	cache_ttl_secs?: U64;
+}
+
+/**
+ * Move a secret provider's stored inline credential onto another
+ * encryption key, re-encrypting its envelope key with the new
+ * master key. No-op for providers using `token_path`. Admin only.
+ * Response: [UpdateSecretProviderEncryptionKeyResponse].
+ */
+export interface UpdateSecretProviderEncryptionKey {
+	/** The secret provider ID */
+	id: SecretProviderId;
+	/** The new encryption key ID */
+	encryption_key: EncryptionKeyId;
 }
 
 /** Update a user. Response: [UpdateUserResponse]. */
@@ -3440,6 +3524,8 @@ export type WriteRequest =
 	| { type: "RestoreSecret", params: RestoreSecret }
 	| { type: "CreateSecretProvider", params: CreateSecretProvider }
 	| { type: "UpdateSecretProvider", params: UpdateSecretProvider }
+	| { type: "UpdateSecretProviderEncryptionKey", params: UpdateSecretProviderEncryptionKey }
+	| { type: "RotateSecretProviderEnvelopeKey", params: RotateSecretProviderEnvelopeKey }
 	| { type: "TestSecretProvider", params: TestSecretProvider }
 	| { type: "DeleteSecretProvider", params: DeleteSecretProvider }
 	| { type: "BatchDeleteSecretProviders", params: BatchDeleteSecretProviders }

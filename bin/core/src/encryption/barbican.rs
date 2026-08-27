@@ -8,6 +8,8 @@ use mogh_error::anyhow::{Context as _, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::providers::ProviderCredential;
+
 /// Client for the OpenStack Key Manager (Barbican) v1 REST
 /// API, used to store / fetch the base64url encoded master key of
 /// Barbican kind encryption keys as a Key Manager secret. Called
@@ -20,11 +22,13 @@ pub struct Barbican {
   auth_endpoint: String,
   /// The Keystone application credential id (UUID).
   credential_id: String,
-  /// Path to a file containing the application credential secret.
-  credential_secret_path: String,
+  /// The application credential secret.
+  credential_secret: ProviderCredential,
 }
 
 impl Barbican {
+  /// Encryption keys are the root of trust, so their credential
+  /// always stays on disk as a file referenced by `token_path`.
   pub fn from_record(
     record: &EncryptionKeyRecord,
   ) -> mogh_error::anyhow::Result<Barbican> {
@@ -38,12 +42,13 @@ impl Barbican {
 
   pub fn from_provider(
     record: &SecretProviderRecord,
+    credential: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Barbican> {
-    Barbican::new(
+    Barbican::with_credential(
       Some(record.endpoint.clone()),
       record.auth_endpoint.clone(),
       record.credential_id.clone(),
-      Some(record.token_path.clone()),
+      credential,
     )
   }
 
@@ -52,6 +57,22 @@ impl Barbican {
     auth_endpoint: Option<String>,
     kms_id: Option<String>,
     token_path: Option<String>,
+  ) -> mogh_error::anyhow::Result<Barbican> {
+    Barbican::with_credential(
+      endpoint,
+      auth_endpoint,
+      kms_id,
+      ProviderCredential::File(token_path.context(
+        "Barbican encryption key missing 'token_path' (application credential secret file)",
+      )?),
+    )
+  }
+
+  fn with_credential(
+    endpoint: Option<String>,
+    auth_endpoint: Option<String>,
+    kms_id: Option<String>,
+    credential_secret: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Barbican> {
     Ok(Barbican {
       endpoint: endpoint
@@ -66,9 +87,7 @@ impl Barbican {
       credential_id: kms_id.context(
         "Barbican encryption key missing 'kms_id' (application credential id)",
       )?,
-      credential_secret_path: token_path.context(
-        "Barbican encryption key missing 'token_path' (application credential secret file)",
-      )?,
+      credential_secret,
     })
   }
 
@@ -160,13 +179,10 @@ impl Barbican {
     &self,
     client: &reqwest::Client,
   ) -> mogh_error::anyhow::Result<String> {
-    let secret = tokio::fs::read_to_string(
-      &self.credential_secret_path,
-    )
-    .await
-    .context(
-      "Failed to read Barbican application credential secret file",
-    )?;
+    let secret =
+      self.credential_secret.value().await.context(
+        "Failed to read Barbican application credential secret",
+      )?;
     let response = client
       .post(format!("{}/v3/auth/tokens", self.auth_endpoint))
       .json(&json!({
@@ -175,7 +191,7 @@ impl Barbican {
             "methods": ["application_credential"],
             "application_credential": {
               "id": self.credential_id,
-              "secret": secret.trim(),
+              "secret": secret,
             }
           }
         }

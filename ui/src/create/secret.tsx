@@ -1,7 +1,13 @@
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import EnvironmentSelector from "@/components/environment-selector";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import { Button, PasswordInput, Popover, TextInput } from "@mantine/core";
+import {
+  Button,
+  PasswordInput,
+  Popover,
+  Stack,
+  TextInput,
+} from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -56,9 +62,18 @@ function CreateSecretForm({ close }: { close: () => void }) {
     },
   });
   return (
-    <form
-      onSubmit={form.onSubmit((form) => mutate(form))}
-      style={{ display: "flex", flexDirection: "column", gap: "1rem" }}
+    <Stack
+      gap="sm"
+      onClick={(e) => e.stopPropagation()}
+      mah="calc(100vh - 300px)"
+      pr="8px"
+      style={{ overflowY: "auto" }}
+      renderRoot={(props) => (
+        <form
+          {...props}
+          onSubmit={form.onSubmit((form) => mutate(form))}
+        />
+      )}
     >
       <TextInput
         {...form.getInputProps("name")}
@@ -96,6 +111,6 @@ function CreateSecretForm({ close }: { close: () => void }) {
       >
         Create Secret
       </Button>
-    </form>
+    </Stack>
   );
 }
