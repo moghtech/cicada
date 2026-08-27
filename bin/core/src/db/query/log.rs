@@ -104,7 +104,7 @@ pub async fn create_log(
     .map(|row| log_record(&row))?
 }
 
-/// The current name of a resource, by kind — enriches id
+/// The current name of a resource, by kind. Enriches id
 /// referenced audit targets with a name snapshot, so records stay
 /// readable (and term searchable) after the resource is gone.
 pub async fn target_name(
@@ -137,7 +137,7 @@ pub async fn target_name(
   )
 }
 
-/// The name and owning filesystem of a node — enriches node
+/// The name and owning filesystem of a node. Enriches node
 /// targeted audit records so they carry the node name and show up
 /// under the filesystem's target filter.
 pub async fn node_audit_info(

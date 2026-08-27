@@ -185,7 +185,7 @@ pub struct CreateNodeQuery {
 }
 
 /// Atomically allocate the next inode on a filesystem from its
-/// counter row (created on first use — allocation starts at 2, the
+/// counter row (created on first use; allocation starts at 2, the
 /// root inode 1 has no row). Inodes are never reused, even after
 /// the node holding the highest one is purged. Inside a
 /// transaction, the first allocation locks the counter row,
@@ -697,7 +697,7 @@ async fn archive_subtrees(
 /// The roots of archived subtrees (archived nodes whose parent is
 /// not itself archived) across active filesystems, optionally only
 /// the given filesystems (permission narrowing for non admin
-/// clients). Nodes on archived filesystems are not listed — the
+/// clients). Nodes on archived filesystems are not listed; the
 /// filesystem itself is in the filesystem archive.
 pub async fn list_archived_nodes(
   filesystems: Option<Vec<FilesystemId>>,

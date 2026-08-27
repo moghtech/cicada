@@ -4,7 +4,7 @@ import { Trash2 } from "lucide-react";
 import { ReactNode } from "react";
 
 /** Control the modal externally (eg. from a context menu): no trigger
- * button renders, and the types require `onClose` alongside `opened` —
+ * button renders, and the types require `onClose` alongside `opened`;
  * without it the modal could never be dismissed. */
 type ConfirmDeleteControlProps =
   | { opened: boolean; onClose: () => void }

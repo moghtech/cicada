@@ -145,7 +145,7 @@ export const PAGE_SIZE = 50;
 
 /**
  * Page state for a paginated `List*` table. Spread `params` into
- * the request. `deps` are filters feeding the same query — when one
+ * the request. `deps` are filters feeding the same query; when one
  * changes, the page resets to the first.
  */
 export function usePagination(deps: unknown[] = []) {

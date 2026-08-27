@@ -263,7 +263,7 @@ impl Vault {
 
   /// Acquire the call token: an AppRole login when `role_id` is
   /// set (the credential file holds the secret id), otherwise the
-  /// token file's contents. Once per client — provider resolution
+  /// token file's contents. Once per client; provider resolution
   /// makes several calls per pass.
   async fn acquire_token(
     &self,

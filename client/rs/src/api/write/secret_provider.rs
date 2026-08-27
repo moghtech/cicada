@@ -57,14 +57,14 @@ pub struct CreateSecretProvider {
   /// Barbican kind only (required). The Keystone identity endpoint
   /// used to authenticate, eg. `https://keystone.example.com:5000`.
   pub auth_endpoint: Option<String>,
-  /// For Vault kind (optional), the AppRole role id — the
+  /// For Vault kind (optional), the AppRole role id. The
   /// provider then logs in through `auth/approle/login` and
   /// `token_path` holds the secret id.
   /// For Barbican kind (required), the Keystone application
   /// credential id (UUID).
   pub credential_id: Option<String>,
   /// For Vault kind (required), path to a file on the Core host
-  /// containing the Vault token — or the AppRole secret id when
+  /// containing the Vault token, or the AppRole secret id when
   /// `credential_id` is set.
   /// For Barbican kind (required), path to a file on the Core
   /// host containing the application credential secret.
@@ -285,7 +285,7 @@ pub fn restore_secret_provider() {}
 
 /// Restore an archived secret provider, re-claiming its
 /// environments. The restore fails if another provider claimed
-/// any of them in the meantime — edit that provider's
+/// any of them in the meantime; edit that provider's
 /// environments first. If an active provider took the name, the
 /// restored provider is renamed with a ` (restored)` suffix.
 /// Admin only. Response: [RestoreSecretProviderResponse].

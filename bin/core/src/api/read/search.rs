@@ -14,7 +14,7 @@ impl Resolve<ReadArgs> for Search {
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Admins search everything. Others only see filesystems /
-    // nodes their policies grant, and no policies at all — the
+    // nodes their policies grant, and no policies at all. The
     // narrowing happens inside the search queries, before the per
     // category limit, so permitted matches are never crowded out.
     let (filesystems, include_policies) = if client.is_admin_user() {

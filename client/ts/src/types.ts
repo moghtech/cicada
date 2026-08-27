@@ -194,7 +194,7 @@ export interface EncryptionKeyEntity {
 	 * For OvhKms keys, the KMS (okms) domain id (UUID).
 	 * For Barbican keys, the Keystone application credential
 	 * id (UUID).
-	 * For Vault keys (optional), the AppRole role id — the key
+	 * For Vault keys (optional), the AppRole role id. The key
 	 * then logs in through `auth/approle/login` and `token_path`
 	 * holds the secret id.
 	 */
@@ -211,7 +211,7 @@ export interface EncryptionKeyEntity {
 	 * For Barbican keys, path to a file on the Core host
 	 * containing the application credential secret.
 	 * For Vault keys, path to a file on the Core host containing
-	 * the Vault token — or the AppRole secret id when `kms_id`
+	 * the Vault token, or the AppRole secret id when `kms_id`
 	 * is set.
 	 */
 	token_path?: string;
@@ -555,7 +555,7 @@ export interface SecretProviderRecord {
 	credential_id?: string;
 	/**
 	 * For Vault providers, path to a file on the Core host
-	 * containing the Vault token — or the AppRole secret id when
+	 * containing the Vault token, or the AppRole secret id when
 	 * `credential_id` is set.
 	 * For Barbican providers, path to a file on the Core host
 	 * containing the application credential secret.
@@ -740,7 +740,7 @@ export interface EncryptionKeyRecord {
 	 * For OvhKms keys, the KMS (okms) domain id (UUID).
 	 * For Barbican keys, the Keystone application credential
 	 * id (UUID).
-	 * For Vault keys (optional), the AppRole role id — the key
+	 * For Vault keys (optional), the AppRole role id. The key
 	 * then logs in through `auth/approle/login` and `token_path`
 	 * holds the secret id.
 	 */
@@ -757,7 +757,7 @@ export interface EncryptionKeyRecord {
 	 * For Barbican keys, path to a file on the Core host
 	 * containing the application credential secret.
 	 * For Vault keys, path to a file on the Core host containing
-	 * the Vault token — or the AppRole secret id when `kms_id`
+	 * the Vault token, or the AppRole secret id when `kms_id`
 	 * is set.
 	 */
 	token_path?: string;
@@ -1217,7 +1217,7 @@ export enum LogTargetKind {
 	Node = "Node",
 	Secret = "Secret",
 	/**
-	 * Secret environments are named, not id'd — environment
+	 * Secret environments are named, not id'd; environment
 	 * targets only carry a name.
 	 */
 	Environment = "Environment",
@@ -1254,7 +1254,7 @@ export interface LogTarget {
  * produce one record per resource, so filtering by a target
  * surfaces every operation that touched it.
  * 
- * Records never store request payloads — secret values and file
+ * Records never store request payloads: secret values and file
  * contents must not leak into the audit trail.
  */
 export interface LogRecord {
@@ -1542,7 +1542,7 @@ export interface CheckpointRecord {
  * Copy a node. Folders copy recursively with everything under
  * them, entirely server side, from a snapshot of the source tree
  * (a copy landing inside the tree is not picked up again). File
- * data is decrypted and re-encrypted per copy — envelopes bind to
+ * data is decrypted and re-encrypted per copy: envelopes bind to
  * node ids, so ciphertext cannot be shared between nodes. Not
  * transactional: a failure part way leaves the nodes copied so
  * far in place. Response: [CopyNodeResponse].
@@ -1616,7 +1616,7 @@ export interface CreateEncryptionKey {
 	 * For OvhKms kind (required), the KMS (okms) domain id (UUID).
 	 * For Barbican kind (required), the Keystone application
 	 * credential id (UUID).
-	 * For Vault kind (optional), the AppRole role id — the key
+	 * For Vault kind (optional), the AppRole role id. The key
 	 * then logs in through `auth/approle/login` and `token_path`
 	 * holds the secret id.
 	 */
@@ -1633,7 +1633,7 @@ export interface CreateEncryptionKey {
 	 * For Barbican kind (required), path to a file on the Core host
 	 * containing the application credential secret.
 	 * For Vault kind (required), path to a file on the Core host
-	 * containing the Vault token — or the AppRole secret id when
+	 * containing the Vault token, or the AppRole secret id when
 	 * `kms_id` is set.
 	 */
 	token_path?: string;
@@ -1866,7 +1866,7 @@ export interface CreateSecretProvider {
 	 */
 	auth_endpoint?: string;
 	/**
-	 * For Vault kind (optional), the AppRole role id — the
+	 * For Vault kind (optional), the AppRole role id. The
 	 * provider then logs in through `auth/approle/login` and
 	 * `token_path` holds the secret id.
 	 * For Barbican kind (required), the Keystone application
@@ -1875,7 +1875,7 @@ export interface CreateSecretProvider {
 	credential_id?: string;
 	/**
 	 * For Vault kind (required), path to a file on the Core host
-	 * containing the Vault token — or the AppRole secret id when
+	 * containing the Vault token, or the AppRole secret id when
 	 * `credential_id` is set.
 	 * For Barbican kind (required), path to a file on the Core
 	 * host containing the application credential secret.
@@ -1940,7 +1940,7 @@ export interface DeleteDevice {
  * can be restored ([RestoreEncryptionKey]) or deleted again.
  * Deleting an already archived key removes it permanently.
  * 
- * An active key can only be archived while nothing references it —
+ * An active key can only be archived while nothing references it;
  * move everything off of it ([RotateEncryptionKey]) first. Archived
  * keys are hidden from listings and not loaded until restored.
  */
@@ -2098,7 +2098,7 @@ export interface GetCheckpoint {
 
 /**
  * Get a checkpoint's list info (name, target, timestamps) by id,
- * without fetching or decrypting its data — for rendering
+ * without fetching or decrypting its data, for rendering
  * references cheaply. Response: [GetCheckpointInfoResponse].
  */
 export interface GetCheckpointInfo {
@@ -2122,7 +2122,7 @@ export interface GetCoreInfoResponse {
 }
 
 /**
- * Get counts of active (non archived) resources, for dashboards —
+ * Get counts of active (non archived) resources, for dashboards;
  * cheaper than listing. The filesystem count only includes
  * filesystems the client's policies grant.
  * Response: [GetCountsResponse].
@@ -2178,7 +2178,7 @@ export interface GetEncryptionKeyUsageResponse {
 
 /**
  * Get a single secret environment by name, including the calling
- * client's read / write access to it — cheaper than
+ * client's read / write access to it; cheaper than
  * [ListEnvironments] when only one environment matters.
  * Response: [GetEnvironmentResponse].
  */
@@ -2227,7 +2227,7 @@ export interface GetSecret {
 
 /**
  * Get a secret's list info (name, environment, encryption key) by
- * id, without fetching or decrypting its data — for rendering
+ * id, without fetching or decrypting its data, for rendering
  * references cheaply. Visible to any authenticated client, like
  * [ListSecrets]. Response: [GetSecretInfoResponse].
  */
@@ -2738,8 +2738,8 @@ export interface NodeRecord {
  * 
  * Self-loading kinds (everything except Memory) are initialized
  * as part of the restore. If that fails (eg. unreachable KMS),
- * the restore still succeeds — check `initialized` on the
- * response — and the key retries on first use, or can be
+ * the restore still succeeds (check `initialized` on the
+ * response) and the key retries on first use, or can be
  * manually initialized with the backed up key.
  */
 export interface RestoreEncryptionKey {
@@ -2795,7 +2795,7 @@ export interface RestoreSecret {
 /**
  * Restore an archived secret provider, re-claiming its
  * environments. The restore fails if another provider claimed
- * any of them in the meantime — edit that provider's
+ * any of them in the meantime; edit that provider's
  * environments first. If an active provider took the name, the
  * restored provider is renamed with a ` (restored)` suffix.
  * Admin only. Response: [RestoreSecretProviderResponse].

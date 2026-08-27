@@ -609,7 +609,7 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
     let restored =
       query::encryption_key::restore_encryption_key(self.id).await?;
     // Nothing references a restored key yet, so no use would
-    // trigger the lazy load — initialize it right away instead
+    // trigger the lazy load; initialize it right away instead
     // (Memory kinds can't be). Failure does not block the
     // restore: the key retries on first use, or can be manually
     // initialized with the backed up key.

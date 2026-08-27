@@ -176,7 +176,7 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 }
 
 // ModifyPlan turns the plan back into a no-op when the only remaining
-// difference is `updated_at` having been marked unknown — eg. when `perm`
+// difference is `updated_at` having been marked unknown, eg. when `perm`
 // was respelled ("0644" -> "644") and permSpellingInsensitive already
 // restored its state value.
 func (r *nodeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {

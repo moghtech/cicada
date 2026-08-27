@@ -13,7 +13,7 @@ use crate::entities::{
 /// produce one record per resource, so filtering by a target
 /// surfaces every operation that touched it.
 ///
-/// Records never store request payloads — secret values and file
+/// Records never store request payloads: secret values and file
 /// contents must not leak into the audit trail.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,7 +125,7 @@ pub enum LogTargetKind {
   Filesystem,
   Node,
   Secret,
-  /// Secret environments are named, not id'd — environment
+  /// Secret environments are named, not id'd; environment
   /// targets only carry a name.
   Environment,
   SecretProvider,

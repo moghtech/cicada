@@ -132,7 +132,7 @@ pub async fn providers_for_environments(
 }
 
 /// The active environment claims, as environment -> provider id
-/// pairs — for annotating environment listings.
+/// pairs, for annotating environment listings.
 pub async fn list_environment_claims()
 -> mogh_error::Result<Vec<(String, SecretProviderId)>> {
   use cicada_client::entities::typeid::ResourceId as _;

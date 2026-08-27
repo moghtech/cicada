@@ -40,7 +40,7 @@ pub struct EncryptionKeyEntity {
   /// For OvhKms keys, the KMS (okms) domain id (UUID).
   /// For Barbican keys, the Keystone application credential
   /// id (UUID).
-  /// For Vault keys (optional), the AppRole role id — the key
+  /// For Vault keys (optional), the AppRole role id. The key
   /// then logs in through `auth/approle/login` and `token_path`
   /// holds the secret id.
   pub kms_id: Option<String>,
@@ -53,7 +53,7 @@ pub struct EncryptionKeyEntity {
   /// For Barbican keys, path to a file on the Core host
   /// containing the application credential secret.
   /// For Vault keys, path to a file on the Core host containing
-  /// the Vault token — or the AppRole secret id when `kms_id`
+  /// the Vault token, or the AppRole secret id when `kms_id`
   /// is set.
   pub token_path: Option<String>,
   /// For OvhKms keys:
@@ -128,7 +128,7 @@ pub struct EncryptionKeyRecord {
   /// For OvhKms keys, the KMS (okms) domain id (UUID).
   /// For Barbican keys, the Keystone application credential
   /// id (UUID).
-  /// For Vault keys (optional), the AppRole role id — the key
+  /// For Vault keys (optional), the AppRole role id. The key
   /// then logs in through `auth/approle/login` and `token_path`
   /// holds the secret id.
   pub kms_id: Option<String>,
@@ -141,7 +141,7 @@ pub struct EncryptionKeyRecord {
   /// For Barbican keys, path to a file on the Core host
   /// containing the application credential secret.
   /// For Vault keys, path to a file on the Core host containing
-  /// the Vault token — or the AppRole secret id when `kms_id`
+  /// the Vault token, or the AppRole secret id when `kms_id`
   /// is set.
   pub token_path: Option<String>,
   /// For OvhKms keys:

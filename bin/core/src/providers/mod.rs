@@ -30,7 +30,7 @@ pub struct ProviderCache {
 }
 
 impl ProviderCache {
-  /// Drop everything cached for the provider — call on provider
+  /// Drop everything cached for the provider. Call on provider
   /// update / delete / restore so config changes apply immediately.
   pub fn invalidate(&self, provider_id: &str) {
     self.maps.remove(provider_id);

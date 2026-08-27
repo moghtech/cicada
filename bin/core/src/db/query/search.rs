@@ -29,7 +29,7 @@ use uuid::Uuid;
 /// first, then by similarity. Archived rows never appear.
 ///
 /// `filesystems` narrows filesystem / node results for non admin
-/// clients (None: no narrowing) — applied in SQL, before the per
+/// clients (None: no narrowing); applied in SQL, before the per
 /// category limit, so permitted matches are never crowded out by
 /// unpermitted ones. Policies are searched only for admins
 /// (`include_policies`).

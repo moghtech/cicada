@@ -240,7 +240,7 @@ pub fn archived_filesystem_list_item(
 }
 
 /// Columns for [node_list_item] selects. Excludes the data envelope,
-/// which can hold large file contents — list queries must not ship
+/// which can hold large file contents: list queries must not ship
 /// it over the wire just to discard it (the old `OMIT data`).
 pub const NODE_LIST_COLS: &str = "id, filesystem, inode, parent, \
   name, perm, kind, checkpointing, interpolation, encryption_key, \

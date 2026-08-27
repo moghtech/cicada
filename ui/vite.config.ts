@@ -18,7 +18,7 @@ export default defineConfig({
       // monaco-editor >= 0.53 has an exports map ("./*.js": "./esm/vs/*.js"),
       // so legacy deep imports like "monaco-editor/esm/vs/..." no longer
       // resolve. monaco-worker-manager (used by monaco-yaml's worker) still
-      // imports the legacy path — rewrite it to the exports-map form.
+      // imports the legacy path; rewrite it to the exports-map form.
       {
         find: /^monaco-editor\/esm\/vs\/(.*)$/,
         replacement: "monaco-editor/$1",
@@ -48,8 +48,8 @@ export default defineConfig({
     // served raw ("module is not defined" inside the worker). Force it
     // through prebundling to get CJS -> ESM interop.
     // @mantine/form and @tanstack/react-table are runtime-imported only via
-    // the excluded (linked) mogh_ui — app src imports of react-table are
-    // type-only, which the scanner erases — so they get served raw and their
+    // the excluded (linked) mogh_ui (app src imports of react-table are
+    // type-only, which the scanner erases), so they get served raw and their
     // nested CJS deps (fast-deep-equal, use-sync-external-store) break with
     // "does not provide an export named ...". Prebundling the packages
     // inlines those CJS deps with proper interop.
@@ -58,8 +58,8 @@ export default defineConfig({
   build: {
     // The only chunks above the default 500 kB warning limit are
     // monaco-editor's core (~2.7 MB) and prettier's typescript parser
-    // (~900 kB). Both are already async — mogh_ui lazy-loads the editor
-    // implementation, so they only download when an editor mounts — and
+    // (~900 kB). Both are already async (mogh_ui lazy-loads the editor
+    // implementation, so they only download when an editor mounts), and
     // neither can be split further (each is one static import graph).
     // Raise the limit above them so the warning still catches an eager
     // chunk regression instead of firing on every build.

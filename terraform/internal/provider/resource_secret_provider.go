@@ -137,20 +137,20 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 				Optional: true,
 			},
 			"credential_id": schema.StringAttribute{
-				MarkdownDescription: "`Vault` kind (optional): the AppRole role id — the provider then logs in " +
+				MarkdownDescription: "`Vault` kind (optional): the AppRole role id; the provider then logs in " +
 					"through `auth/approle/login` and `token_path` holds the secret id. " +
 					"`Barbican` kind (required): the Keystone application credential id (UUID).",
 				Optional: true,
 			},
 			"token_path": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind: path to a file on the Cicada Core host containing the " +
-					"Vault token — or the AppRole secret id when `credential_id` is set. `Barbican` kind: " +
+					"Vault token, or the AppRole secret id when `credential_id` is set. `Barbican` kind: " +
 					"path to a file on the Cicada Core host containing the application credential secret.",
 				Required: true,
 			},
 			"path": schema.StringAttribute{
-				MarkdownDescription: "`Vault` kind (required): the KV v2 location `mount/sub/path` — in " +
-					"`Map` mode the secret at `sub/path` holds the map (so at least two segments), in `Path` " +
+				MarkdownDescription: "`Vault` kind (required): the KV v2 location `mount/sub/path`. In " +
+					"`Map` mode the secret at `sub/path` holds the map (so at least two segments); in `Path` " +
 					"mode each name is read at `sub/path/{name}` (just the mount is allowed). " +
 					"`Barbican` kind: the name of the secret holding the map (`Map` mode, required), or the " +
 					"prefix prepended to each name (`Path` mode, may be omitted).",

@@ -179,7 +179,7 @@ impl InsertBuilder {
 }
 
 /// An [UpdateBuilder] pre-populated with a new encrypted data
-/// envelope (`encryption_key` plus the four `data_*` columns) —
+/// envelope (`encryption_key` plus the four `data_*` columns):
 /// the shared shape of the checkpoint / node / secret data updates.
 pub fn encrypted_data_update(
   table: &str,
@@ -240,8 +240,9 @@ pub(crate) use set_opt_fields;
 /// The pagination params shared by the `List*` apis. Requests
 /// which omit `limit` get [Page::DEFAULT_LIMIT] items; an explicit
 /// `limit` of 0 disables pagination, returning everything in one
-/// response (clients which need the complete list — periphery
-/// mounts, terraform lookups, pickers — must ask for it).
+/// response (clients which need the complete list, such as
+/// periphery mounts, terraform lookups, or pickers, must ask
+/// for it).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Page {
   /// Items per page. 0 disables pagination.
@@ -254,7 +255,7 @@ impl Page {
   /// The page size for requests which don't specify one.
   pub const DEFAULT_LIMIT: u32 = 50;
 
-  /// The full list, pagination disabled — for internal callers
+  /// The full list, pagination disabled, for internal callers
   /// which need every row (permission checks, key rotation, tests).
   pub const ALL: Page = Page { limit: 0, page: 0 };
 
@@ -305,7 +306,7 @@ pub fn like_patterns(terms: &[String]) -> Vec<String> {
   terms.iter().map(|term| like_pattern(term)).collect()
 }
 
-/// SQL fragment of ` AND {column} ILIKE $n` clauses — one per
+/// SQL fragment of ` AND {column} ILIKE $n` clauses, one per
 /// search term, numbered from `first` (the position after the
 /// query's fixed binds; [bind_terms] the patterns last). Entries
 /// match when the column contains every term as a (case
@@ -340,7 +341,7 @@ pub fn bind_terms(
 }
 
 /// Whether a name contains every term as a case insensitive
-/// substring — the in-memory equivalent of [like_patterns] +
+/// substring: the in-memory equivalent of [like_patterns] +
 /// `ILIKE ALL` for lists aggregated in Rust (environments, groups).
 pub fn terms_match(name: &str, terms: &[String]) -> bool {
   let name = name.to_lowercase();
@@ -353,7 +354,7 @@ pub fn terms_match(name: &str, terms: &[String]) -> bool {
 /// requires explicitly asserting that dynamic SQL is injection
 /// safe: everything cicada interpolates into query strings is a
 /// compile-time constant (table names, column lists), never
-/// user input — user values always go through bind parameters.
+/// user input; user values always go through bind parameters.
 pub fn query_dyn(
   sql: String,
 ) -> sqlx::query::Query<'static, Postgres, sqlx::postgres::PgArguments>

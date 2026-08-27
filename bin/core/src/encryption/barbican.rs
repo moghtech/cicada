@@ -141,7 +141,7 @@ impl Barbican {
       .context("Failed to read Barbican secret payload")
   }
 
-  /// An authenticated session, acquiring the Keystone token once —
+  /// An authenticated session, acquiring the Keystone token once;
   /// secret provider resolution makes several calls per pass.
   pub async fn session(
     &self,

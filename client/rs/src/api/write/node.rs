@@ -409,7 +409,7 @@ pub fn copy_node() {}
 /// Copy a node. Folders copy recursively with everything under
 /// them, entirely server side, from a snapshot of the source tree
 /// (a copy landing inside the tree is not picked up again). File
-/// data is decrypted and re-encrypted per copy — envelopes bind to
+/// data is decrypted and re-encrypted per copy: envelopes bind to
 /// node ids, so ciphertext cannot be shared between nodes. Not
 /// transactional: a failure part way leaves the nodes copied so
 /// far in place. Response: [CopyNodeResponse].

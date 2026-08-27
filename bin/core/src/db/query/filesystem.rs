@@ -46,7 +46,7 @@ pub async fn list_all_filesystems(
 
 /// Archived filesystems, optionally only the given ids (permission
 /// narrowing for non admin clients). Each comes with counts of all
-/// the nodes on it (archived or not — all of them come back on
+/// the nodes on it (archived or not; all of them come back on
 /// restore and are deleted on a permanent delete).
 pub async fn list_archived_filesystems(
   ids: Option<Vec<FilesystemId>>,

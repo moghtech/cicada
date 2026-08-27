@@ -68,7 +68,7 @@ pub struct CreateEncryptionKey {
   /// For OvhKms kind (required), the KMS (okms) domain id (UUID).
   /// For Barbican kind (required), the Keystone application
   /// credential id (UUID).
-  /// For Vault kind (optional), the AppRole role id — the key
+  /// For Vault kind (optional), the AppRole role id. The key
   /// then logs in through `auth/approle/login` and `token_path`
   /// holds the secret id.
   pub kms_id: Option<String>,
@@ -81,7 +81,7 @@ pub struct CreateEncryptionKey {
   /// For Barbican kind (required), path to a file on the Core host
   /// containing the application credential secret.
   /// For Vault kind (required), path to a file on the Core host
-  /// containing the Vault token — or the AppRole secret id when
+  /// containing the Vault token, or the AppRole secret id when
   /// `kms_id` is set.
   pub token_path: Option<String>,
   /// OvhKms kind only (one of `token_path` / `certificate_path`
@@ -306,7 +306,7 @@ pub fn delete_encryption_key() {}
 /// can be restored ([RestoreEncryptionKey]) or deleted again.
 /// Deleting an already archived key removes it permanently.
 ///
-/// An active key can only be archived while nothing references it —
+/// An active key can only be archived while nothing references it;
 /// move everything off of it ([RotateEncryptionKey]) first. Archived
 /// keys are hidden from listings and not loaded until restored.
 #[typeshare]
@@ -381,8 +381,8 @@ pub fn restore_encryption_key() {}
 ///
 /// Self-loading kinds (everything except Memory) are initialized
 /// as part of the restore. If that fails (eg. unreachable KMS),
-/// the restore still succeeds — check `initialized` on the
-/// response — and the key retries on first use, or can be
+/// the restore still succeeds (check `initialized` on the
+/// response) and the key retries on first use, or can be
 /// manually initialized with the backed up key.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

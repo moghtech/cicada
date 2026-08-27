@@ -13,7 +13,7 @@ use crate::{
 };
 
 /// The database ids for a wire id filter. Malformed ids can't
-/// match anything, so they are dropped rather than erroring — but
+/// match anything, so they are dropped rather than erroring, but
 /// a filter left with no ids must still match nothing (an empty
 /// filter means "no filter"), so it keeps the nil uuid.
 fn filter_ids(ids: &[String]) -> Vec<Uuid> {

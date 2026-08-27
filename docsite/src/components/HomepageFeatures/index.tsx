@@ -89,8 +89,8 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/encryption",
     description: (
       <>
-        Envelope encryption with named keys. Memory keys are never persisted —
-        database access alone yields only ciphertext.
+        Envelope encryption with named keys. Memory keys are never persisted,
+        so database access alone yields only ciphertext.
       </>
     ),
   },

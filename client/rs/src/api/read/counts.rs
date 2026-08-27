@@ -19,7 +19,7 @@ use crate::api::read::CicadaReadRequest;
 )]
 pub fn get_counts() {}
 
-/// Get counts of active (non archived) resources, for dashboards —
+/// Get counts of active (non archived) resources, for dashboards;
 /// cheaper than listing. The filesystem count only includes
 /// filesystems the client's policies grant.
 /// Response: [GetCountsResponse].

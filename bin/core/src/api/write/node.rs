@@ -621,7 +621,7 @@ async fn copy_node_tree(
   filesystem: &FilesystemRecord,
 ) -> mogh_error::Result<NodeRecord> {
   // Snapshot: every node under the source, discovered parent
-  // first, before any copy exists. Only ids and inodes are held —
+  // first, before any copy exists. Only ids and inodes are held;
   // file data is fetched per node while copying.
   let source_inode = source.inode;
   let source_kind = source.kind;
@@ -670,7 +670,7 @@ async fn copy_node_tree(
 }
 
 /// Copy a single node row under `parent` with `name`. File data is
-/// decrypted and re-encrypted for the new node — envelopes bind to
+/// decrypted and re-encrypted for the new node: envelopes bind to
 /// node ids, so ciphertext cannot be shared between rows. Copied
 /// files checkpoint like fresh writes when checkpointing applies.
 async fn copy_node(

@@ -42,7 +42,7 @@ impl EncryptionKeys {
         .map_err(|e| e.error)?;
 
     // Nothing should reference an archived key, but never load
-    // one defensively — restore it to bring it back into use.
+    // one defensively; restore it to bring it back into use.
     if encryption_key.archived.is_some() {
       return Err(anyhow!("Encryption key is archived").into());
     }

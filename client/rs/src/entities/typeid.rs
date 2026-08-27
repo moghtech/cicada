@@ -78,7 +78,7 @@ pub fn decode(
 }
 
 /// Decodes a well formed id of any resource type, returning the
-/// 128 bit value — for callers matching ids across several types
+/// 128 bit value, for callers matching ids across several types
 /// (eg. the audit log actor / target filters).
 pub fn decode_any(id: &str) -> Option<u128> {
   let (_, suffix) = id.rsplit_once('_')?;

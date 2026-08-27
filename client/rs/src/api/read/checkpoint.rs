@@ -98,7 +98,7 @@ pub type GetCheckpointResponse = CheckpointEntity;
 pub fn get_checkpoint_info() {}
 
 /// Get a checkpoint's list info (name, target, timestamps) by id,
-/// without fetching or decrypting its data — for rendering
+/// without fetching or decrypting its data, for rendering
 /// references cheaply. Response: [GetCheckpointInfoResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

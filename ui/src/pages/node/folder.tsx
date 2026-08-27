@@ -101,8 +101,8 @@ const FolderPage = ({
 
   const [selected, setSelected] = useState<RowSelectionState>({});
   // Drop ids whose nodes are gone from the listing (deleted / moved
-  // via the context menu, which doesn't touch the selection state) —
-  // the confirm modal's info list renders them by byId lookup.
+  // via the context menu, which doesn't touch the selection state).
+  // The confirm modal's info list renders them by byId lookup.
   const selectedIds = useMemo(
     () => Object.keys(selected).filter((id) => byId?.[id]),
     [selected, byId],

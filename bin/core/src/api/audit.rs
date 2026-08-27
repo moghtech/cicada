@@ -1,7 +1,7 @@
 //! Records the audit trail (the `logs` table) for read / write
 //! api requests: who made the request, the method, and the
 //! resource(s) it addressed. Recording runs on a spawned task and
-//! never fails the request — a failure to record is logged and
+//! never fails the request: a failure to record is logged and
 //! dropped.
 
 use cicada_client::entities::{
@@ -154,7 +154,7 @@ pub fn record(
 
 /// Targets referenced by id alone get a name snapshot, so records
 /// stay readable (and term searchable) after the resource is gone.
-/// Node targets also add a target for the owning filesystem — so
+/// Node targets also add a target for the owning filesystem, so
 /// filtering by a filesystem surfaces the operations on its nodes.
 async fn enrich(mut targets: Vec<AuditTarget>) -> Vec<AuditTarget> {
   let mut filesystems = Vec::new();

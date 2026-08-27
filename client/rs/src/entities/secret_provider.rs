@@ -52,7 +52,7 @@ pub struct SecretProviderRecord {
   /// The Keystone application credential id (UUID).
   pub credential_id: Option<String>,
   /// For Vault providers, path to a file on the Core host
-  /// containing the Vault token — or the AppRole secret id when
+  /// containing the Vault token, or the AppRole secret id when
   /// `credential_id` is set.
   /// For Barbican providers, path to a file on the Core host
   /// containing the application credential secret.

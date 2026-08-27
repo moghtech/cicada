@@ -99,7 +99,7 @@ function NodeContextMenu({
     null,
   );
 
-  // Used to suggest a collision free copy name — needs every
+  // Used to suggest a collision free copy name; needs every
   // sibling (limit 0), or the suggestion could collide off page.
   const siblings =
     useRead(

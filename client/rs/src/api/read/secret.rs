@@ -100,7 +100,7 @@ pub type GetSecretResponse = SecretEntity;
 pub fn get_secret_info() {}
 
 /// Get a secret's list info (name, environment, encryption key) by
-/// id, without fetching or decrypting its data — for rendering
+/// id, without fetching or decrypting its data, for rendering
 /// references cheaply. Visible to any authenticated client, like
 /// [ListSecrets]. Response: [GetSecretInfoResponse].
 #[typeshare]
@@ -220,7 +220,7 @@ pub type ListEnvironmentsResponse = Vec<EnvironmentEntity>;
 pub fn get_environment() {}
 
 /// Get a single secret environment by name, including the calling
-/// client's read / write access to it — cheaper than
+/// client's read / write access to it; cheaper than
 /// [ListEnvironments] when only one environment matters.
 /// Response: [GetEnvironmentResponse].
 #[typeshare]

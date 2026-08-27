@@ -528,7 +528,7 @@ async fn nodes_suite()
     .unwrap();
   assert_eq!(moved.filesystem.0, fs2.id.0);
   assert_eq!(moved.parent, 1);
-  // The move UPDATE sets no updated_at itself — the database
+  // The move UPDATE sets no updated_at itself; the database
   // trigger must bump it (periphery surfaces it as mtime).
   assert!(moved.updated_at > folder.updated_at);
   let remaining: i64 = sqlx::query_scalar(
@@ -1033,7 +1033,7 @@ async fn search_suite() {
   };
   // One matching node on the permitted filesystem, six on the
   // other: with post-hoc filtering the permitted node could be
-  // crowded out of the top 5 — narrowing in SQL must find it.
+  // crowded out of the top 5; narrowing in SQL must find it.
   create_node(&fs_a.id.0, String::from("srch-node-mine")).await;
   for i in 0..6 {
     create_node(&fs_b.id.0, format!("srch-node-other-{i}")).await;
@@ -1214,7 +1214,7 @@ async fn secret_providers_suite() {
   assert_eq!(barbican.mode, SecretProviderMode::Path);
   assert_eq!(barbican.cache_ttl_secs, 60);
 
-  // No two providers can claim the same environment — the create
+  // No two providers can claim the same environment; the create
   // rolls back entirely.
   let err = query::secret_provider::create_secret_provider(
     vault_query("thief", &["sp-fresh", "sp-prod"]),
