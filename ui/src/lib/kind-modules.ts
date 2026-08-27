@@ -1,0 +1,37 @@
+/** Where a credential lives: encrypted on the database, or files
+ * on the Core host. Shared by the secret provider and encryption
+ * key create forms. */
+export type CredentialSource = "Database" | "File";
+
+type Validator<Values> = (
+  value: string,
+  values: Values,
+) => string | null;
+
+/** Merge per-kind module validators, gated on their kind being
+ * selected. A field shared by multiple kinds runs its selected
+ * kind's validator. */
+export function mergeKindValidators<Values extends { kind: string }>(
+  modules: Partial<
+    Record<string, { validate: Record<string, Validator<Values>> }>
+  >,
+): Record<string, Validator<Values>> {
+  const perField: Record<string, [string, Validator<Values>][]> = {};
+  for (const [kind, module] of Object.entries(modules)) {
+    if (!module) continue;
+    for (const [field, validate] of Object.entries(module.validate)) {
+      (perField[field] ??= []).push([kind, validate]);
+    }
+  }
+  return Object.fromEntries(
+    Object.entries(perField).map(([field, entries]) => [
+      field,
+      (value: string, values: Values) => {
+        for (const [kind, validate] of entries) {
+          if (values.kind === kind) return validate(value, values);
+        }
+        return null;
+      },
+    ]),
+  );
+}

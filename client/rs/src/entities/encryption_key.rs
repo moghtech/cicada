@@ -247,8 +247,9 @@ pub enum EncryptionKeyKind {
   /// The key is stored as a KV version 2 secret in a HashiCorp
   /// Vault or OpenBao (identical API), keeping only its KV
   /// location on the database row. It is fetched through the
-  /// Vault REST API (authenticated with a token stored in a file
-  /// on the Core host) on first use after each startup, so
+  /// Vault REST API (authenticated with a token stored inline
+  /// encrypted, or in a file on the Core host) on first use
+  /// after each startup, so
   /// database access alone cannot decrypt and no key material
   /// has to be re-entered on restart.
   Vault,

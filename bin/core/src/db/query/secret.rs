@@ -18,7 +18,10 @@ use mogh_error::{
 };
 use uuid::Uuid;
 
-use crate::db::sql::{id_uuid, ids_uuid, parse_id, restored_name};
+use crate::db::sql::{
+  id_uuid, ids_uuid, parse_id, restored_name_candidates,
+  restored_names_exhausted,
+};
 use crate::db::{
   pool,
   row::{SECRET_LIST_COLS, secret_list_item, secret_record},
@@ -466,8 +469,8 @@ pub async fn restore_secret(
     );
   }
 
-  let mut name = secret.name.clone();
-  for attempt in 1..=100 {
+  let mut free = None;
+  for name in restored_name_candidates(&secret.name) {
     let taken: bool = sqlx::query_scalar(
       "SELECT EXISTS(SELECT 1 FROM secrets
        WHERE name = $1 AND environment = $2 AND archived IS NULL)",
@@ -478,10 +481,12 @@ pub async fn restore_secret(
     .await
     .context("Failed to check secret name availability")?;
     if !taken {
+      free = Some(name);
       break;
     }
-    name = restored_name(&secret.name, attempt);
   }
+  let name =
+    free.ok_or_else(|| restored_names_exhausted(&secret.name))?;
 
   let restored = sqlx::query(
     "UPDATE secrets SET archived = NULL, name = $2

@@ -163,17 +163,7 @@ export default function EncryptionKeyPage() {
                   encryptionKey && deleteEncryptionKey({ id: encryptionKey.id })
                 }
                 loading={deleteEncryptionKeyPending}
-                disabled={
-                  usage
-                    ? usage.filesystems.length +
-                        usage.nodes.length +
-                        usage.secrets.length +
-                        usage.checkpoints.length +
-                        usage.secret_providers.length +
-                        usage.encryption_keys.length >
-                      0
-                    : true
-                }
+                disabled={usage ? usageTotal(usage) > 0 : true}
                 iconOnly
               />
             }
@@ -297,6 +287,78 @@ function StatusBadge({
   );
 }
 
+/** Everything the usage response counts toward "in use". */
+function usageTotal(usage: Types.GetEncryptionKeyUsageResponse) {
+  return (
+    usage.filesystems.length +
+    usage.nodes.length +
+    usage.secrets.length +
+    usage.checkpoints.length +
+    usage.secret_providers.length +
+    usage.encryption_keys.length
+  );
+}
+
+/** An extra column of a [UsageTable]: enough structure to type
+ * the call sites, erased to the DataTable's own column defs when
+ * rendered. */
+type UsageColumn<T> = {
+  header: string | ((props: { column: never }) => ReactNode);
+  accessorKey: string;
+  cell?: (props: { row: { original: T } }) => ReactNode;
+};
+
+/** The shared shape of the usage tables: a sortable name column
+ * linking to the entity, optional extra columns, and the archive
+ * status badge. Renders nothing when the data is empty. */
+function UsageTable<
+  T extends { name: string; archived?: string | null },
+>({
+  title,
+  tableKey,
+  data,
+  link,
+  extra,
+}: {
+  title: string;
+  tableKey: string;
+  data: T[];
+  link: (row: T) => { to: string; icon: ReactNode };
+  extra?: UsageColumn<T>[];
+}) {
+  if (data.length === 0) return null;
+  return (
+    <UsageSection title={title} count={data.length}>
+      <DataTable
+        tableKey={tableKey}
+        data={data}
+        columns={[
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Name" />
+            ),
+            accessorKey: "name",
+            cell: ({ row }) => {
+              const { to, icon } = link(row.original);
+              return (
+                <UsageLink to={to} icon={icon} name={row.original.name} />
+              );
+            },
+          },
+          // Erased: the structural UsageColumn shape matches the
+          // DataTable column defs but not their nominal generics.
+          ...((extra ?? []) as never[]),
+          {
+            header: "Status",
+            accessorKey: "archived",
+            cell: ({ row }) => <ArchivedBadge item={row.original} />,
+          },
+        ]}
+      />
+    </UsageSection>
+  );
+}
+
 function EncryptionKeyUsage({
   encryptionKey,
   usage,
@@ -306,13 +368,7 @@ function EncryptionKeyUsage({
 }) {
   if (!usage) return null;
 
-  const total =
-    usage.filesystems.length +
-    usage.nodes.length +
-    usage.secrets.length +
-    usage.checkpoints.length +
-    usage.secret_providers.length +
-    usage.encryption_keys.length;
+  const total = usageTotal(usage);
 
   return (
     <>
@@ -328,116 +384,59 @@ function EncryptionKeyUsage({
             : "Everything holding ciphertext under this key, including archived items, plus filesystems using it as their default."
         }
       >
-        {usage.filesystems.length > 0 && (
-          <UsageSection
-            title="Filesystems (default key)"
-            count={usage.filesystems.length}
-          >
-            <DataTable
-              tableKey="enckey-usage-filesystems-v1"
-              data={usage.filesystems}
-              columns={[
-                {
-                  header: ({ column }) => (
-                    <SortableHeader column={column} title="Name" />
-                  ),
-                  accessorKey: "name",
-                  cell: ({ row }) => (
-                    <UsageLink
-                      to={`/filesystems/${row.original.id}`}
-                      icon={<ICONS.Filesystem size="1rem" />}
-                      name={row.original.name}
-                    />
-                  ),
-                },
-                {
-                  header: "Status",
-                  accessorKey: "archived",
-                  cell: ({ row }) => <ArchivedBadge item={row.original} />,
-                },
-              ]}
-            />
-          </UsageSection>
-        )}
+        <UsageTable
+          title="Filesystems (default key)"
+          tableKey="enckey-usage-filesystems-v1"
+          data={usage.filesystems}
+          link={(filesystem) => ({
+            to: `/filesystems/${filesystem.id}`,
+            icon: <ICONS.Filesystem size="1rem" />,
+          })}
+        />
 
-        {usage.nodes.length > 0 && (
-          <UsageSection title="Files" count={usage.nodes.length}>
-            <DataTable
-              tableKey="enckey-usage-nodes-v1"
-              data={usage.nodes}
-              columns={[
-                {
-                  header: ({ column }) => (
-                    <SortableHeader column={column} title="Name" />
-                  ),
-                  accessorKey: "name",
-                  cell: ({ row }) => (
-                    <UsageLink
-                      to={`/filesystems/${row.original.filesystem}/${row.original.inode}`}
-                      icon={
-                        row.original.kind === Types.NodeKind.Folder ? (
-                          <ICONS.Folder size="1rem" />
-                        ) : (
-                          <ICONS.File size="1rem" />
-                        )
-                      }
-                      name={row.original.name}
-                    />
-                  ),
-                },
-                {
-                  header: ({ column }) => (
-                    <SortableHeader column={column} title="Filesystem" />
-                  ),
-                  accessorKey: "filesystem",
-                  cell: ({ row }) => (
-                    <FilesystemName id={row.original.filesystem} />
-                  ),
-                },
-                {
-                  header: "Status",
-                  accessorKey: "archived",
-                  cell: ({ row }) => <ArchivedBadge item={row.original} />,
-                },
-              ]}
-            />
-          </UsageSection>
-        )}
+        <UsageTable
+          title="Files"
+          tableKey="enckey-usage-nodes-v1"
+          data={usage.nodes}
+          link={(node) => ({
+            to: `/filesystems/${node.filesystem}/${node.inode}`,
+            icon:
+              node.kind === Types.NodeKind.Folder ? (
+                <ICONS.Folder size="1rem" />
+              ) : (
+                <ICONS.File size="1rem" />
+              ),
+          })}
+          extra={[
+            {
+              header: ({ column }) => (
+                <SortableHeader column={column} title="Filesystem" />
+              ),
+              accessorKey: "filesystem",
+              cell: ({ row }) => (
+                <FilesystemName id={row.original.filesystem} />
+              ),
+            },
+          ]}
+        />
 
-        {usage.secrets.length > 0 && (
-          <UsageSection title="Secrets" count={usage.secrets.length}>
-            <DataTable
-              tableKey="enckey-usage-secrets-v1"
-              data={usage.secrets}
-              columns={[
-                {
-                  header: ({ column }) => (
-                    <SortableHeader column={column} title="Name" />
-                  ),
-                  accessorKey: "name",
-                  cell: ({ row }) => (
-                    <UsageLink
-                      to={`/secrets/${row.original.id}`}
-                      icon={<ICONS.Secret size="1rem" />}
-                      name={row.original.name}
-                    />
-                  ),
-                },
-                {
-                  header: ({ column }) => (
-                    <SortableHeader column={column} title="Environment" />
-                  ),
-                  accessorKey: "environment",
-                },
-                {
-                  header: "Status",
-                  accessorKey: "archived",
-                  cell: ({ row }) => <ArchivedBadge item={row.original} />,
-                },
-              ]}
-            />
-          </UsageSection>
-        )}
+        <UsageTable
+          title="Secrets"
+          tableKey="enckey-usage-secrets-v1"
+          data={usage.secrets}
+          link={(secret) => ({
+            to: `/secrets/${secret.id}`,
+            icon: <ICONS.Secret size="1rem" />,
+          })}
+          extra={[
+            {
+              header: ({ column }) => (
+                <SortableHeader column={column} title="Environment" />
+              ),
+              accessorKey: "environment",
+            },
+          ]}
+        />
 
         {usage.checkpoints.length > 0 && (
           <UsageSection title="Checkpoints" count={usage.checkpoints.length}>
@@ -474,77 +473,27 @@ function EncryptionKeyUsage({
           </UsageSection>
         )}
 
-        {usage.encryption_keys.length > 0 && (
-          <UsageSection
-            title="Encryption Key Credentials (bootstrapped)"
-            count={usage.encryption_keys.length}
-          >
-            <DataTable
-              tableKey="enckey-usage-encryption-keys-v1"
-              data={usage.encryption_keys}
-              columns={[
-                {
-                  header: ({ column }) => (
-                    <SortableHeader column={column} title="Name" />
-                  ),
-                  accessorKey: "name",
-                  cell: ({ row }) => (
-                    <UsageLink
-                      to={`/encryption-keys/${row.original.id}`}
-                      icon={<ICONS.EncryptionKey size="1rem" />}
-                      name={row.original.name}
-                    />
-                  ),
-                },
-                {
-                  header: "Kind",
-                  accessorKey: "kind",
-                },
-                {
-                  header: "Status",
-                  accessorKey: "archived",
-                  cell: ({ row }) => <ArchivedBadge item={row.original} />,
-                },
-              ]}
-            />
-          </UsageSection>
-        )}
+        <UsageTable
+          title="Encryption Key Credentials (bootstrapped)"
+          tableKey="enckey-usage-encryption-keys-v1"
+          data={usage.encryption_keys}
+          link={(key) => ({
+            to: `/encryption-keys/${key.id}`,
+            icon: <ICONS.EncryptionKey size="1rem" />,
+          })}
+          extra={[{ header: "Kind", accessorKey: "kind" }]}
+        />
 
-        {usage.secret_providers.length > 0 && (
-          <UsageSection
-            title="Secret Provider Credentials"
-            count={usage.secret_providers.length}
-          >
-            <DataTable
-              tableKey="enckey-usage-secret-providers-v1"
-              data={usage.secret_providers}
-              columns={[
-                {
-                  header: ({ column }) => (
-                    <SortableHeader column={column} title="Name" />
-                  ),
-                  accessorKey: "name",
-                  cell: ({ row }) => (
-                    <UsageLink
-                      to={`/secret-providers/${row.original.id}`}
-                      icon={<ICONS.SecretProvider size="1rem" />}
-                      name={row.original.name}
-                    />
-                  ),
-                },
-                {
-                  header: "Kind",
-                  accessorKey: "kind",
-                },
-                {
-                  header: "Status",
-                  accessorKey: "archived",
-                  cell: ({ row }) => <ArchivedBadge item={row.original} />,
-                },
-              ]}
-            />
-          </UsageSection>
-        )}
+        <UsageTable
+          title="Secret Provider Credentials"
+          tableKey="enckey-usage-secret-providers-v1"
+          data={usage.secret_providers}
+          link={(provider) => ({
+            to: `/secret-providers/${provider.id}`,
+            icon: <ICONS.SecretProvider size="1rem" />,
+          })}
+          extra={[{ header: "Kind", accessorKey: "kind" }]}
+        />
       </Section>
     </>
   );

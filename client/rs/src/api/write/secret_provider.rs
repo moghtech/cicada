@@ -70,8 +70,8 @@ pub struct CreateSecretProvider {
   /// credential secret. Write-only: never returned by reads.
   /// Exactly one of `credential` / `token_path` is required.
   pub credential: Option<String>,
-  /// The encryption key for `credential`. Defaults to the first
-  /// available encryption key. Only valid with `credential`.
+  /// The encryption key for `credential`. Defaults to the most
+  /// recently created key. Only valid with `credential`.
   pub encryption_key: Option<EncryptionKeyId>,
   /// Path to a file on the Core host holding the credential
   /// `credential` would hold inline, read on use (so the file can
@@ -146,8 +146,8 @@ pub struct UpdateSecretProvider {
   pub credential_id: Option<String>,
   /// Store an inline credential on the database (encrypted under
   /// `encryption_key` when given, else the provider's current
-  /// key, else the first available key), switching the provider
-  /// off `token_path`. Cannot be combined with `token_path`.
+  /// key, else the most recently created key), switching the
+  /// provider off `token_path`. Cannot be combined with `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential: Option<String>,
   /// The encryption key for `credential`. Only valid alongside

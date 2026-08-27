@@ -12,37 +12,11 @@ use dashmap::DashMap;
 use futures_util::{TryStreamExt as _, stream::FuturesUnordered};
 use mogh_error::anyhow::{Context as _, anyhow};
 
-use crate::encryption::{barbican::Barbican, decrypt_data};
-
-pub mod vault;
+use crate::clients::{ProviderCredential, barbican::Barbican, vault};
+use crate::encryption::decrypt_data;
 
 /// The default `field` read from each KV secret in Vault Path mode.
 pub const DEFAULT_VAULT_FIELD: &str = "value";
-
-/// The credential backing a provider (Vault token / AppRole secret
-/// id, Barbican application credential secret): a file on the Core
-/// host, read on use, or a value held inline (decrypted from the
-/// database, or supplied directly when testing a candidate).
-pub enum ProviderCredential {
-  File(String),
-  Inline(String),
-}
-
-impl ProviderCredential {
-  /// The credential value: the inline value, or the trimmed
-  /// contents of the file.
-  pub async fn value(&self) -> mogh_error::anyhow::Result<String> {
-    match self {
-      Self::Inline(value) => Ok(value.trim().to_string()),
-      Self::File(path) => {
-        let contents = tokio::fs::read_to_string(path)
-          .await
-          .context("Failed to read provider credential file")?;
-        Ok(contents.trim().to_string())
-      }
-    }
-  }
-}
 
 /// Resolve the provider's credential source: decrypt the stored
 /// inline credential, or point at the `token_path` file.
@@ -60,12 +34,15 @@ async fn resolve_credential(
       )
       .await?
       .context("Secret provider inline credential missing from database")?;
-    let value: String =
-      decrypt_data(&encryption_key.0, data, &provider.id.0)
-        .await?
-        .context(
-          "Secret provider credential encryption key is not initialized",
-        )?;
+    let value: String = decrypt_data(
+      &encryption_key.0,
+      data,
+      &provider.id.0,
+    )
+    .await?
+    .context(
+      "Secret provider credential encryption key is not initialized",
+    )?;
     Ok(ProviderCredential::Inline(value))
   } else {
     let token_path = provider.token_path.clone().context(
@@ -83,14 +60,29 @@ async fn resolve_credential(
 pub struct ProviderCache {
   maps: DashMap<String, (HashMap<String, String>, Instant)>,
   values: DashMap<(String, String), (Option<String>, Instant)>,
+  /// Bumped by [ProviderCache::invalidate]. A fetch started under
+  /// the old config checks its generation before caching, so an
+  /// in-flight result cannot repopulate the cache with values the
+  /// invalidation was meant to drop.
+  generations: DashMap<String, u64>,
 }
 
 impl ProviderCache {
   /// Drop everything cached for the provider. Call on provider
   /// update / delete / restore so config changes apply immediately.
   pub fn invalidate(&self, provider_id: &str) {
+    *self.generations.entry(provider_id.to_string()).or_insert(0) +=
+      1;
     self.maps.remove(provider_id);
     self.values.retain(|(id, _), _| id != provider_id);
+  }
+
+  fn generation(&self, provider_id: &str) -> u64 {
+    self
+      .generations
+      .get(provider_id)
+      .map(|generation| *generation)
+      .unwrap_or(0)
   }
 }
 
@@ -136,14 +128,26 @@ pub async fn resolve_provider_names(
         }
       }
       if !missing.is_empty() {
+        // Names that stopped being referenced would otherwise
+        // linger forever (only live keys are overwritten).
+        cache.values.retain(|(id, _), (_, at)| {
+          *id != provider.id.0 || at.elapsed() < ttl
+        });
+        let generation = cache.generation(&provider.id.0);
         let credential = resolve_credential(provider).await?;
-        for (name, value) in
-          fetch_values(provider, &missing, credential).await?
-        {
-          cache.values.insert(
-            (provider.id.0.clone(), name.clone()),
-            (value.clone(), Instant::now()),
-          );
+        let values =
+          fetch_values(provider, &missing, credential).await?;
+        // A concurrent invalidate means this fetch ran under the
+        // old config: serve the values but do not cache them.
+        let cache_results =
+          generation == cache.generation(&provider.id.0);
+        for (name, value) in values {
+          if cache_results {
+            cache.values.insert(
+              (provider.id.0.clone(), name.clone()),
+              (value.clone(), Instant::now()),
+            );
+          }
           if let Some(value) = value {
             resolved.insert(name, value);
           }
@@ -165,11 +169,16 @@ async fn cached_map(
   {
     return Ok(entry.value().0.clone());
   }
+  let generation = cache.generation(&provider.id.0);
   let credential = resolve_credential(provider).await?;
   let map = fetch_map(provider, credential).await?;
-  cache
-    .maps
-    .insert(provider.id.0.clone(), (map.clone(), Instant::now()));
+  // A concurrent invalidate means this fetch ran under the old
+  // config: serve the map but do not cache it.
+  if generation == cache.generation(&provider.id.0) {
+    cache
+      .maps
+      .insert(provider.id.0.clone(), (map.clone(), Instant::now()));
+  }
   Ok(map)
 }
 

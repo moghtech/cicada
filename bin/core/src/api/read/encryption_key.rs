@@ -55,8 +55,8 @@ impl Resolve<ReadArgs> for ListArchivedEncryptionKeys {
     )
     .await?
     .into_iter()
-      .map(convert_encryption_key)
-      .collect();
+    .map(convert_encryption_key)
+    .collect();
     Ok(keys)
   }
 }
@@ -72,8 +72,8 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
     )
     .await?
     .into_iter()
-      .map(convert_encryption_key)
-      .collect();
+    .map(convert_encryption_key)
+    .collect();
     Ok(keys)
   }
 }
@@ -113,9 +113,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
         &self.id
       ),
       query::encryption_key::list_nodes_by_encryption_key(&self.id),
-      query::encryption_key::list_secrets_by_encryption_key(
-        &self.id
-      ),
+      query::encryption_key::list_secrets_by_encryption_key(&self.id),
       query::encryption_key::list_checkpoints_by_encryption_key(
         &self.id
       ),

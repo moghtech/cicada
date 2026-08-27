@@ -7,6 +7,7 @@ use crate::config::{core_config, core_keys};
 
 mod api;
 mod auth;
+mod clients;
 mod config;
 mod db;
 mod encryption;

@@ -180,9 +180,12 @@ function CreateSecretProviderForm({
                   : undefined,
               path: values.path || undefined,
               field: values.field || undefined,
-              cache_ttl_secs: values.cache_ttl_secs
-                ? Number(values.cache_ttl_secs)
-                : undefined,
+              // `0` (cache off) is meaningful: only an empty
+              // input falls back to the server default.
+              cache_ttl_secs:
+                values.cache_ttl_secs === ""
+                  ? undefined
+                  : Number(values.cache_ttl_secs),
             }),
           )}
         />

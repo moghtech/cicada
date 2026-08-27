@@ -81,18 +81,22 @@ pub struct UpdateFilesystem {
   /// The filesystem ID
   pub id: FilesystemId,
   /// The name of the filesystem
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The default checkpointing mode
   /// - `"Enabled"`
   /// - `"Disabled"`
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpointing: Option<CheckpointingMode>,
   /// The default interpolation mode
   /// - `"Brackets"` (`[[SECRET]]`)
   /// - `"CurlyBrackets"` (`{{SECRET}}`)
   /// - `"EnvVar"` (`${SECRET}`)
   /// - `"Disabled"`
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub interpolation: Option<InterpolationMode>,
   /// The default encryption key
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
 }
 

@@ -33,8 +33,10 @@ pub struct UpdateApiKey {
   /// The api_key ID
   pub id: ApiKeyId,
   /// The name of the api key
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Whether the api key is enabled / can onboard.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
 }
 

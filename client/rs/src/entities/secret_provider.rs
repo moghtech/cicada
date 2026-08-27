@@ -127,8 +127,8 @@ crate::resource_id!(SecretProviderId, "secprov");
 pub enum SecretProviderKind {
   /// HashiCorp Vault or OpenBao (identical API), reading from a
   /// KV version 2 secrets engine, authenticated with a token
-  /// stored in a file on the Core host, or via AppRole login
-  /// when a role id is configured.
+  /// (stored inline encrypted, or in a file on the Core host),
+  /// or via AppRole login when a role id is configured.
   Vault,
   /// OpenStack Key Manager (Barbican), reading secret payloads
   /// by name, authenticated against Keystone with an application

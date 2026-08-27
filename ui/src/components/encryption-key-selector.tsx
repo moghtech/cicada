@@ -58,14 +58,17 @@ export default function EncryptionKeySelector({
     a.name.localeCompare(b.name),
   );
 
-  const firstEncryptionKey = defaultKey ?? kindMatches[0]?.id;
+  // Auto-select the top option the dropdown displays (name
+  // sorted). Re-runs when `selected` empties (eg. a cleared
+  // create-form draft), not only when the options change.
+  const firstEncryptionKey = defaultKey ?? filtered[0]?.id;
   useEffect(() => {
     autoSelectFirst &&
       !clearable &&
       firstEncryptionKey &&
       !selected &&
       onSelect?.(firstEncryptionKey);
-  }, [firstEncryptionKey]);
+  }, [firstEncryptionKey, selected]);
 
   // Resolved by id, so the label holds while the search narrows
   // the options away from the selected key.

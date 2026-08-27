@@ -88,20 +88,27 @@ pub struct UpdatePolicy {
   /// The policy ID
   pub id: PolicyId,
   /// The name of the policy
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Whether the policy is enabled / active
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
   /// The groups to which this policy applies.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
   /// Filesystems the groups can access.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub filesystems: Option<Vec<FilesystemId>>,
   /// Secret environments the groups can interpolate into files.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub environments: Option<Vec<String>>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub filesystem_write: Option<bool>,
   /// Give the groups write access to secrets in the configured
   /// environments (create / update / delete).
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub secret_write: Option<bool>,
 }
 

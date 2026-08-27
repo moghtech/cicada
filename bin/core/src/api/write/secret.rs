@@ -4,7 +4,7 @@ use cicada_client::{
     RotateSecretEnvelopeKey, UpdateSecret, UpdateSecretData,
     UpdateSecretEncryptionKey,
   },
-  entities::{checkpoint::CheckpointTarget, secret::SecretEntity},
+  entities::checkpoint::CheckpointTarget,
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode,
@@ -14,15 +14,12 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::WriteArgs,
-  db::{
-    query::{
-      self, checkpoint::CreateCheckpointQuery,
-      secret::CreateSecretQuery,
-    },
-    sql::Page,
+  db::query::{
+    self, checkpoint::CreateCheckpointQuery,
+    secret::CreateSecretQuery,
   },
   encryption::{
-    decrypt_secret, decrypt_secrets, encrypt_data,
+    decrypt_secret, decrypt_secrets, encrypt_data, encryption_keys,
     rotate_checkpoint_encryption_keys, rotate_encryption_key,
     rotate_envelope_key,
   },
@@ -52,17 +49,19 @@ impl Resolve<WriteArgs> for CreateSecret {
     ensure_client_secret_permission(client, &self.environment, true)
       .await?;
 
-    // Resolve the encryption key before inserting, so a missing
-    // key does not leave behind a secret without data.
+    // Resolve and load the encryption key before inserting, so a
+    // missing or unusable key (uninitialized Memory key,
+    // unreachable KMS) cannot leave behind a secret without data.
     let encryption_key = if let Some(id) = self.encryption_key {
       id
     } else {
-      query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
-        .await?
-        .pop()
-        .context("No encryption keys")?
-        .id
+      // Defaults to the most recently created key.
+      query::encryption_key::default_encryption_key().await?.id
     };
+    encryption_keys()
+      .get_or_insert(&encryption_key.0)
+      .await
+      .map_err(|e| e.error.context("Encryption key is not usable"))?;
 
     let secret = query::secret::create_secret(CreateSecretQuery {
       name: self.name,
@@ -163,12 +162,8 @@ impl Resolve<WriteArgs> for UpdateSecretData {
     } else if let Some(id) = current.encryption_key {
       id
     } else {
-      // Takes the first available encryption key
-      query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
-        .await?
-        .pop()
-        .context("No encryption keys")?
-        .id
+      // Defaults to the most recently created key.
+      query::encryption_key::default_encryption_key().await?.id
     };
 
     let data = encrypt_data(
@@ -204,7 +199,7 @@ impl Resolve<WriteArgs> for UpdateSecretEncryptionKey {
     self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secret = query::secret::get_secret(&self.id.0).await?;
+    let mut secret = query::secret::get_secret(&self.id.0).await?;
     ensure_client_secret_permission(
       client,
       &secret.environment,
@@ -212,18 +207,8 @@ impl Resolve<WriteArgs> for UpdateSecretEncryptionKey {
     )
     .await?;
 
-    let Some(data) = secret.data else {
-      return Ok(SecretEntity {
-        id: secret.id,
-        name: secret.name,
-        environment: secret.environment,
-        description: secret.description,
-        encryption_key: secret.encryption_key,
-        data: None,
-        archived: secret.archived,
-        created_at: secret.created_at,
-        updated_at: secret.updated_at,
-      });
+    let Some(data) = secret.data.take() else {
+      return Ok(secret.into_entity(None));
     };
 
     let encryption_key = secret
@@ -266,7 +251,7 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
     self,
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secret = query::secret::get_secret(&self.id.0).await?;
+    let mut secret = query::secret::get_secret(&self.id.0).await?;
     ensure_client_secret_permission(
       client,
       &secret.environment,
@@ -274,18 +259,8 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
     )
     .await?;
 
-    let Some(data) = secret.data else {
-      return Ok(SecretEntity {
-        id: secret.id,
-        name: secret.name,
-        environment: secret.environment,
-        description: secret.description,
-        encryption_key: secret.encryption_key,
-        data: None,
-        archived: secret.archived,
-        created_at: secret.created_at,
-        updated_at: secret.updated_at,
-      });
+    let Some(data) = secret.data.take() else {
+      return Ok(secret.into_entity(None));
     };
 
     let encryption_key = secret

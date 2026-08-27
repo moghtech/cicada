@@ -23,7 +23,7 @@ use crate::{
         CreateSecretProviderQuery, UpdateCredential,
       },
     },
-    sql::{Page, id_uuid, new_id},
+    sql::{id_uuid, new_id},
   },
   encryption::{
     encrypt_data, rotate_encryption_key, rotate_envelope_key,
@@ -61,25 +61,82 @@ fn fix_environments(environments: Vec<String>) -> Vec<String> {
   fixed
 }
 
-/// The encryption key for an inline credential: the requested key,
-/// the provider's current key, or the last created key.
+/// Kind / mode specific config requirements, applied to the final
+/// (merged) values at both create and update time, so an update
+/// cannot flip `mode` or blank `path` into a broken config.
+fn validate_kind_config(
+  kind: SecretProviderKind,
+  mode: SecretProviderMode,
+  path: &str,
+  auth_endpoint: Option<&str>,
+  credential_id: Option<&str>,
+) -> mogh_error::Result<()> {
+  match kind {
+    SecretProviderKind::Vault => {
+      if path.trim_matches('/').is_empty() {
+        return Err(
+          anyhow!(
+            "Vault kind requires 'path' (KV v2 location, `mount/sub/path`)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
+    SecretProviderKind::Barbican => {
+      if auth_endpoint.is_none() {
+        return Err(
+          anyhow!(
+            "Barbican kind requires 'auth_endpoint' (Keystone identity endpoint)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      if credential_id.is_none() {
+        return Err(
+          anyhow!(
+            "Barbican kind requires 'credential_id' (Keystone application credential id)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      if matches!(mode, SecretProviderMode::Map) && path.is_empty() {
+        return Err(
+          anyhow!(
+            "Barbican Map mode requires 'path' (the name of the secret holding the map)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
+  }
+  Ok(())
+}
+
+/// The encryption key for an inline credential: the requested key
+/// (checked to exist and be active), the provider's current key,
+/// or the most recently created key.
 async fn credential_encryption_key(
   requested: Option<EncryptionKeyId>,
   current: Option<EncryptionKeyId>,
 ) -> mogh_error::Result<EncryptionKeyId> {
   if let Some(id) = requested {
-    return Ok(id);
+    let key =
+      query::encryption_key::get_encryption_key(&id.0).await?;
+    if key.archived.is_some() {
+      return Err(
+        anyhow!(
+          "Encryption key '{}' is archived. Restore it before use.",
+          key.name
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    return Ok(key.id);
   }
   if let Some(id) = current {
     return Ok(id);
   }
-  Ok(
-    query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
-      .await?
-      .pop()
-      .context("No encryption keys")?
-      .id,
-  )
+  Ok(query::encryption_key::default_encryption_key().await?.id)
 }
 
 impl Resolve<WriteArgs> for CreateSecretProvider {
@@ -106,10 +163,8 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       }
       (Some(_), Some(_)) => {
         return Err(
-          anyhow!(
-            "Provide only one of 'credential' / 'token_path'"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
+          anyhow!("Provide only one of 'credential' / 'token_path'")
+            .status_code(StatusCode::BAD_REQUEST),
         );
       }
       _ => {}
@@ -131,44 +186,18 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       SecretProviderKind::Vault => {
         // credential_id doubles as the optional AppRole role id.
         auth_endpoint = None;
-        if path.trim_matches('/').is_empty() {
-          return Err(
-            anyhow!(
-              "Vault kind requires 'path' (KV v2 location, `mount/sub/path`)"
-            )
-            .status_code(StatusCode::BAD_REQUEST),
-          );
-        }
       }
       SecretProviderKind::Barbican => {
         field = None;
-        if auth_endpoint.is_none() {
-          return Err(
-            anyhow!(
-              "Barbican kind requires 'auth_endpoint' (Keystone identity endpoint)"
-            )
-            .status_code(StatusCode::BAD_REQUEST),
-          );
-        }
-        if credential_id.is_none() {
-          return Err(
-            anyhow!(
-              "Barbican kind requires 'credential_id' (Keystone application credential id)"
-            )
-            .status_code(StatusCode::BAD_REQUEST),
-          );
-        }
-        if matches!(mode, SecretProviderMode::Map) && path.is_empty()
-        {
-          return Err(
-            anyhow!(
-              "Barbican Map mode requires 'path' (the name of the secret holding the map)"
-            )
-            .status_code(StatusCode::BAD_REQUEST),
-          );
-        }
       }
     }
+    validate_kind_config(
+      self.kind,
+      mode,
+      &path,
+      auth_endpoint.as_deref(),
+      credential_id.as_deref(),
+    )?;
 
     let cache_ttl_secs =
       self.cache_ttl_secs.unwrap_or(DEFAULT_CACHE_TTL_SECS);
@@ -274,13 +303,33 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       );
     }
     let credential = self.credential.take().filter(|c| !c.is_empty());
+    self.endpoint = trimmed(self.endpoint);
+    self.auth_endpoint = trimmed(self.auth_endpoint);
+    self.credential_id = trimmed(self.credential_id);
     self.token_path = trimmed(self.token_path);
+    self.path = self.path.map(|p| p.trim().to_string());
+    self.field = trimmed(self.field);
     if credential.is_some() && self.token_path.is_some() {
       return Err(
         anyhow!("Provide only one of 'credential' / 'token_path'")
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
+    // Validate the merged config, so the update cannot flip mode
+    // or blank fields into a combination create would reject.
+    validate_kind_config(
+      provider.kind,
+      self.mode.unwrap_or(provider.mode),
+      self.path.as_deref().unwrap_or(&provider.path),
+      self
+        .auth_endpoint
+        .as_deref()
+        .or(provider.auth_endpoint.as_deref()),
+      self
+        .credential_id
+        .as_deref()
+        .or(provider.credential_id.as_deref()),
+    )?;
     let encryption_key = self.encryption_key.take();
     if encryption_key.is_some() && credential.is_none() {
       return Err(
@@ -339,10 +388,9 @@ impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
       // Nothing stored to move: token_path providers no-op.
       return Ok(provider);
     };
-    let encryption_key = provider
-      .encryption_key
-      .as_ref()
-      .context("Secret provider has a credential but no encryption key")?;
+    let encryption_key = provider.encryption_key.as_ref().context(
+      "Secret provider has a credential but no encryption key",
+    )?;
 
     // Re encrypt the envelope key with the new master key.
     let data = rotate_encryption_key(
@@ -381,10 +429,9 @@ impl Resolve<WriteArgs> for RotateSecretProviderEnvelopeKey {
       // Nothing stored to rotate: token_path providers no-op.
       return Ok(provider);
     };
-    let encryption_key = provider
-      .encryption_key
-      .as_ref()
-      .context("Secret provider has a credential but no encryption key")?;
+    let encryption_key = provider.encryption_key.as_ref().context(
+      "Secret provider has a credential but no encryption key",
+    )?;
 
     // Re encrypt the credential with a fresh envelope key.
     let data =

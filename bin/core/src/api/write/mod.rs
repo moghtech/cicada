@@ -103,7 +103,9 @@ pub enum WriteRequest {
   // ==== SECRET PROVIDER ====
   CreateSecretProvider(CreateSecretProvider),
   UpdateSecretProvider(UpdateSecretProvider),
-  UpdateSecretProviderEncryptionKey(UpdateSecretProviderEncryptionKey),
+  UpdateSecretProviderEncryptionKey(
+    UpdateSecretProviderEncryptionKey,
+  ),
   RotateSecretProviderEnvelopeKey(RotateSecretProviderEnvelopeKey),
   TestSecretProvider(TestSecretProvider),
   DeleteSecretProvider(DeleteSecretProvider),
@@ -160,12 +162,8 @@ impl WriteRequest {
       CreateOnboardingKey(r) => {
         AuditTarget::name(OnboardingKey, &r.name)
       }
-      UpdateOnboardingKey(r) => {
-        AuditTarget::id(OnboardingKey, &r.id)
-      }
-      DeleteOnboardingKey(r) => {
-        AuditTarget::id(OnboardingKey, &r.id)
-      }
+      UpdateOnboardingKey(r) => AuditTarget::id(OnboardingKey, &r.id),
+      DeleteOnboardingKey(r) => AuditTarget::id(OnboardingKey, &r.id),
       BatchDeleteOnboardingKeys(r) => {
         return AuditTarget::ids(OnboardingKey, &r.ids);
       }
@@ -260,9 +258,7 @@ impl WriteRequest {
       RotateSecretProviderEnvelopeKey(r) => {
         AuditTarget::id(SecretProvider, &r.id)
       }
-      TestSecretProvider(r) => {
-        AuditTarget::id(SecretProvider, &r.id)
-      }
+      TestSecretProvider(r) => AuditTarget::id(SecretProvider, &r.id),
       DeleteSecretProvider(r) => {
         AuditTarget::id(SecretProvider, &r.id)
       }
@@ -277,9 +273,7 @@ impl WriteRequest {
       CreateEncryptionKey(r) => {
         AuditTarget::name(EncryptionKey, &r.name)
       }
-      UpdateEncryptionKey(r) => {
-        AuditTarget::id(EncryptionKey, &r.id)
-      }
+      UpdateEncryptionKey(r) => AuditTarget::id(EncryptionKey, &r.id),
       UpdateEncryptionKeyCredentialKey(r) => {
         AuditTarget::id(EncryptionKey, &r.id)
       }
@@ -298,9 +292,7 @@ impl WriteRequest {
         .flatten()
         .collect();
       }
-      DeleteEncryptionKey(r) => {
-        AuditTarget::id(EncryptionKey, &r.id)
-      }
+      DeleteEncryptionKey(r) => AuditTarget::id(EncryptionKey, &r.id),
       BatchDeleteEncryptionKeys(r) => {
         return AuditTarget::ids(EncryptionKey, &r.ids);
       }

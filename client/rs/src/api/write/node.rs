@@ -128,19 +128,23 @@ pub struct UpdateNode {
   /// The node id
   pub id: NodeId,
   /// parent inode number.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub parent: Option<U64>,
   /// The name of the node
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The file permission integer.
   /// Usually represented as octet like 0o644.
   /// If not provided, will use defaults:
   /// - Folder: 0o755
   /// - File: 0o644
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub perm: Option<u16>,
   /// The file checkpointing mode
   /// - `"Inherit"` (default)
   /// - `"Enabled"`
   /// - `"Disabled"`
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpointing: Option<CheckpointingMode>,
   /// The interpolation mode (only for files)
   /// - `"Inherit"` (inherit from filesystem option) (default)
@@ -148,8 +152,10 @@ pub struct UpdateNode {
   /// - `"CurlyBrackets"` (`{{SECRET}}`)
   /// - `"EnvVar"` (`${SECRET}`)
   /// - `"Disabled"` (Interpolation disabled for this file)
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub interpolation: Option<InterpolationMode>,
   /// Whether to interpolate secrets into returned file contents
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub interpolated: Option<bool>,
   /// The secret environments to interpolate, applied in order.
   /// On name collisions, later environments win.
@@ -190,13 +196,17 @@ pub struct UpdateNodeData {
   /// The node data
   pub data: String,
   /// Optionally update the encryption key used as master in the envelope encryption.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
   /// Whether to store the contents as a restorable checkpoint.
   /// This will always be done if checkpointing is enabled on the node.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint: Option<bool>,
   /// Save the checkpoint with this name.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_name: Option<String>,
   /// Save the checkpoint with this description
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_description: Option<String>,
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
@@ -246,13 +256,17 @@ pub struct UpdateNodeDataBytes {
   /// The update offset
   pub offset: U64,
   /// Optionally update the encryption key used as master in the envelope encryption.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
   /// Whether to store the contents as a restorable checkpoint.
   /// This will always be done if checkpointing is enabled on the node.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint: Option<bool>,
   /// Save the checkpoint with this name.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_name: Option<String>,
   /// Save the checkpoint with this description
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_description: Option<String>,
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]

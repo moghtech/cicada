@@ -6,6 +6,7 @@ import {
   KIND_MODULES,
   KeyCredentialSource,
   kindInitialValues,
+  kindSecretFields,
   kindValidators,
 } from "@/encryption-key";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
@@ -140,16 +141,16 @@ function CreateEncryptionKeyForm({
           ? "Database-stored credentials need a bootstrap key"
           : null,
     },
-    // Pre-existing `key` is master key material, and the inline
-    // credential parts are secrets: none of them may ever sit in
+    // Pre-existing `key` is master key material, and the modules'
+    // secretFields are credentials: none of them may ever sit in
     // localStorage, so they are stripped from the draft.
     onValuesChange: (values) =>
       setDraft({
         ...values,
         key: "",
-        credential: "",
-        certificate: "",
-        certificate_key: "",
+        ...Object.fromEntries(
+          kindSecretFields().map((field) => [field, ""]),
+        ),
       }),
   });
   const clear = () => {
@@ -194,15 +195,52 @@ function CreateEncryptionKeyForm({
       renderRoot={(props) => (
         <form
           {...props}
-          onSubmit={form.onSubmit((values) =>
-            // Empty strings mean "not set": stripped so optional
+          onSubmit={form.onSubmit((values) => {
+            // Only the selected kind's fields are sent: values
+            // typed under other kinds (or the unselected
+            // credential source) survive in the form and would
+            // fail the server's cross-field validation. Empty
+            // strings mean "not set" and are stripped so optional
             // typed fields (ids) deserialize as null.
+            const module = KIND_MODULES[values.kind];
+            const fields = new Set(["name", "kind"]);
+            if (!module?.hideKeyInput) fields.add("key");
+            if (
+              values.kind === Types.EncryptionKeyKind.Disk ||
+              values.kind === Types.EncryptionKeyKind.Vault
+            ) {
+              fields.add("path");
+            }
+            for (const field of Object.keys(
+              module?.initialValues ?? {},
+            )) {
+              fields.add(field);
+            }
+            if (module) {
+              if (values.credential_source === "Database") {
+                for (const field of [
+                  "token_path",
+                  "certificate_path",
+                  "certificate_key_path",
+                ]) {
+                  fields.delete(field);
+                }
+                fields.add("credential_encryption_key");
+              } else {
+                for (const field of kindSecretFields()) {
+                  fields.delete(field);
+                }
+              }
+            }
             createEncryptionKey(
               Object.fromEntries(
-                Object.entries(values).filter(([, v]) => v !== ""),
+                Object.entries(values).filter(
+                  ([field, value]) =>
+                    fields.has(field) && value !== "",
+                ),
               ) as CreateEncryptionKeyValues,
-            ),
-          )}
+            );
+          })}
         />
       )}
     >

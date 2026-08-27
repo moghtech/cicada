@@ -7,9 +7,9 @@ import { Vault } from "./vault";
 
 export { InfoRow };
 
-/** Where the provider credential lives: encrypted on the database
- * under an encryption key, or a file on the Core host. */
-export type CredentialSource = "Database" | "File";
+export type { CredentialSource } from "@/lib/kind-modules";
+import type { CredentialSource } from "@/lib/kind-modules";
+import { mergeKindValidators } from "@/lib/kind-modules";
 
 /** All create form values are strings, except the selected kind /
  * mode / credential source and the environments list. Kind
@@ -121,27 +121,9 @@ export const MODE_DESCRIPTIONS: Record<Types.SecretProviderMode, string> = {
     "Each name is its own remote secret under the configured path.",
 };
 
-/** Merge the module validators, gated on their kind being selected.
- * A field shared by multiple kinds runs its selected kind's validator. */
+/** Merge the module validators, gated on their kind being selected. */
 export function kindValidators() {
-  const perField: Record<
-    string,
-    [string, SecretProviderKindModule["validate"][string]][]
-  > = {};
-  for (const [kind, module] of Object.entries(KIND_MODULES)) {
-    for (const [field, validate] of Object.entries(module.validate)) {
-      (perField[field] ??= []).push([kind, validate]);
-    }
-  }
-  return Object.fromEntries(
-    Object.entries(perField).map(([field, entries]) => [
-      field,
-      (value: string, values: CreateSecretProviderValues) => {
-        for (const [kind, validate] of entries) {
-          if (values.kind === kind) return validate(value, values);
-        }
-        return null;
-      },
-    ]),
+  return mergeKindValidators<CreateSecretProviderValues>(
+    KIND_MODULES,
   );
 }

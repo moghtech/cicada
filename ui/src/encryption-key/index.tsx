@@ -6,10 +6,13 @@ import { Barbican } from "./barbican";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
 
+import type { CredentialSource } from "@/lib/kind-modules";
+import { mergeKindValidators } from "@/lib/kind-modules";
+
 /** Where a remote kind's KMS credential lives: encrypted on the
  * database under a local bootstrap key, or files on the Core
  * host. */
-export type KeyCredentialSource = "Database" | "File";
+export type KeyCredentialSource = CredentialSource;
 
 export const KEY_CREDENTIAL_SOURCE_DESCRIPTIONS: Record<
   KeyCredentialSource,
@@ -27,8 +30,9 @@ export type CreateEncryptionKeyValues = Record<string, string> & {
 };
 
 /** Everything the frontend needs to support an encryption key kind
- * beyond the shared name / kind / key fields. New provider kinds
- * implement this in their own file and register in [KIND_MODULES]. */
+ * beyond the shared name / kind / key fields. New encryption key
+ * kinds implement this in their own file and register in
+ * [KIND_MODULES]. */
 export interface EncryptionKeyKindModule {
   /** One line explanation of the kind, shown on the key's page. */
   description: string;
@@ -46,6 +50,9 @@ export interface EncryptionKeyKindModule {
     form: UseFormReturnType<CreateEncryptionKeyValues>;
     credentialSource: KeyCredentialSource;
   }) => ReactNode;
+  /** Form fields holding secret material, stripped from the
+   * localStorage draft by the create form. */
+  secretFields?: string[];
   /** Whether the create response shows the raw key once, for backup. */
   showCreatedKey?: boolean;
   /** Whether to hide the pre-existing key input for this kind. */
@@ -123,6 +130,14 @@ export function InfoRow({
   );
 }
 
+/** Every registered module's secret form fields, stripped from
+ * the persisted create-form draft alongside the shared `key`. */
+export function kindSecretFields(): string[] {
+  return Object.values(KIND_MODULES).flatMap(
+    (module) => module.secretFields ?? [],
+  );
+}
+
 /** The kind specific fields of every registered module,
  * with empty initial values. */
 export function kindInitialValues(): Record<string, string> {
@@ -132,27 +147,9 @@ export function kindInitialValues(): Record<string, string> {
   );
 }
 
-/** Merge the module validators, gated on their kind being selected.
- * A field shared by multiple kinds runs its selected kind's validator. */
+/** Merge the module validators, gated on their kind being selected. */
 export function kindValidators() {
-  const perField: Record<
-    string,
-    [string, EncryptionKeyKindModule["validate"][string]][]
-  > = {};
-  for (const [kind, module] of Object.entries(KIND_MODULES)) {
-    for (const [field, validate] of Object.entries(module.validate)) {
-      (perField[field] ??= []).push([kind, validate]);
-    }
-  }
-  return Object.fromEntries(
-    Object.entries(perField).map(([field, entries]) => [
-      field,
-      (value: string, values: CreateEncryptionKeyValues) => {
-        for (const [kind, validate] of entries) {
-          if (values.kind === kind) return validate(value, values);
-        }
-        return null;
-      },
-    ]),
+  return mergeKindValidators<CreateEncryptionKeyValues>(
+    KIND_MODULES,
   );
 }

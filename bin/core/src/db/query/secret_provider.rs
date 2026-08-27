@@ -18,7 +18,10 @@ use mogh_error::{
 use sqlx::PgTransaction;
 use uuid::Uuid;
 
-use crate::db::sql::{id_uuid, ids_uuid, parse_id, restored_name};
+use crate::db::sql::{
+  id_uuid, ids_uuid, parse_id, restored_name_candidates,
+  restored_names_exhausted,
+};
 use crate::db::{
   pool,
   row::secret_provider_record,
@@ -243,11 +246,7 @@ pub async fn create_secret_provider(
     cache_ttl_secs,
   });
   if let Some(credential) = body.credential {
-    insert
-      .set("credential_key", credential.key)
-      .set("credential_key_nonce", credential.key_nonce)
-      .set("credential_data", credential.data)
-      .set("credential_data_nonce", credential.data_nonce);
+    crate::db::sql::set_credential_envelope(&mut insert, credential);
   }
   let provider = insert
     .fetch_created(&mut *tx)
@@ -366,7 +365,6 @@ pub async fn update_secret_provider(
 pub async fn get_secret_provider_credential(
   id: &SecretProviderId,
 ) -> mogh_error::Result<Option<EncryptedData>> {
-  use sqlx::Row as _;
   let row = sqlx::query(
     "SELECT credential_key, credential_key_nonce, \
     credential_data, credential_data_nonce \
@@ -378,17 +376,7 @@ pub async fn get_secret_provider_credential(
   .context("Failed to query secret provider credential")?
   .context("No secret provider found with given ID")
   .status_code(StatusCode::NOT_FOUND)?;
-  let Some(key) =
-    row.try_get::<Option<String>, _>("credential_key")?
-  else {
-    return Ok(None);
-  };
-  Ok(Some(EncryptedData {
-    key,
-    key_nonce: row.try_get("credential_key_nonce")?,
-    data: row.try_get("credential_data")?,
-    data_nonce: row.try_get("credential_data_nonce")?,
-  }))
+  Ok(crate::db::row::opt_envelope(&row, "credential")?)
 }
 
 /// Store the (encrypted) inline credential under the key, taking
@@ -576,8 +564,8 @@ pub async fn restore_secret_provider(
     );
   }
 
-  let mut name = provider.name.clone();
-  for attempt in 1..=100 {
+  let mut free = None;
+  for name in restored_name_candidates(&provider.name) {
     let taken: bool = sqlx::query_scalar(
       "SELECT EXISTS(SELECT 1 FROM secret_providers \
       WHERE name = $1 AND archived IS NULL)",
@@ -587,10 +575,12 @@ pub async fn restore_secret_provider(
     .await
     .context("Failed to check restored secret provider name")?;
     if !taken {
+      free = Some(name);
       break;
     }
-    name = restored_name(&provider.name, attempt);
   }
+  let name =
+    free.ok_or_else(|| restored_names_exhausted(&provider.name))?;
 
   claim_environments(&mut tx, id, &provider.environments).await?;
 

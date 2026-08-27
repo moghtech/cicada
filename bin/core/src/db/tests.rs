@@ -1543,11 +1543,9 @@ async fn secret_providers_suite() {
     .is_none()
   );
   assert!(
-    !query::encryption_key::encryption_key_in_use(
-      &encryption_key.id
-    )
-    .await
-    .unwrap()
+    !query::encryption_key::encryption_key_in_use(&encryption_key.id)
+      .await
+      .unwrap()
   );
 
   // ...and switching back clears token_path.
@@ -1572,11 +1570,53 @@ async fn secret_providers_suite() {
     1
   );
 
-  query::secret_provider::delete_secret_provider(
-    inline.id.0.clone(),
+  // Environments and the credential change together in one
+  // transactional update.
+  let combined = query::secret_provider::update_secret_provider(
+    update_environments(&inline.id, &["sp-inline-2"]),
+    query::secret_provider::UpdateCredential::Inline(
+      encryption_key.id.clone(),
+      envelope("combined"),
+    ),
   )
   .await
   .unwrap();
+  assert_eq!(combined.environments, ["sp-inline-2"]);
+  assert!(combined.credential_set);
+  assert_eq!(
+    query::secret_provider::get_secret_provider_credential(
+      &inline.id
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .data,
+    "combined-data"
+  );
+
+  // Purging the credential's key is database-restricted (FK)
+  // while the provider still references it.
+  query::encryption_key::delete_encryption_key(
+    encryption_key.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  assert!(
+    query::encryption_key::delete_encryption_key(
+      encryption_key.id.0.clone(),
+    )
+    .await
+    .is_err()
+  );
+  query::encryption_key::restore_encryption_key(
+    encryption_key.id.clone(),
+  )
+  .await
+  .unwrap();
+
+  query::secret_provider::delete_secret_provider(inline.id.0.clone())
+    .await
+    .unwrap();
   query::secret_provider::delete_secret_provider(inline.id.0)
     .await
     .unwrap();
@@ -1603,9 +1643,7 @@ async fn encryption_key_credentials_suite() {
   use crate::db::query::encryption_key as ek;
   use crate::db::sql::{id_uuid, new_id};
 
-  fn disk_key_query(
-    name: &str,
-  ) -> ek::CreateEncryptionKeyQuery {
+  fn disk_key_query(name: &str) -> ek::CreateEncryptionKeyQuery {
     ek::CreateEncryptionKeyQuery {
       id: new_id(),
       credential_encryption_key: None,
@@ -1644,14 +1682,12 @@ async fn encryption_key_credentials_suite() {
       certificate: None,
       certificate_key: None,
       credential_encryption_key: None,
-      clear_credential: None,
     }
   }
 
-  let bootstrap =
-    ek::create_encryption_key(disk_key_query("boot-a"))
-      .await
-      .unwrap();
+  let bootstrap = ek::create_encryption_key(disk_key_query("boot-a"))
+    .await
+    .unwrap();
   let bootstrap2 =
     ek::create_encryption_key(disk_key_query("boot-b"))
       .await
@@ -1666,8 +1702,7 @@ async fn encryption_key_credentials_suite() {
   remote_query.credential_encryption_key =
     Some(id_uuid(&bootstrap.id).unwrap());
   remote_query.credential = Some(encrypted_data("kms"));
-  let remote =
-    ek::create_encryption_key(remote_query).await.unwrap();
+  let remote = ek::create_encryption_key(remote_query).await.unwrap();
   assert!(remote.credential_set);
   assert_eq!(
     remote.credential_encryption_key.as_ref().unwrap().0,
@@ -1730,9 +1765,7 @@ async fn encryption_key_credentials_suite() {
       .unwrap()
       .is_none()
   );
-  assert!(
-    !ek::encryption_key_in_use(&bootstrap2.id).await.unwrap()
-  );
+  assert!(!ek::encryption_key_in_use(&bootstrap2.id).await.unwrap());
 
   // ...and switching back to inline clears the file path.
   let inlined = ek::update_encryption_key(
@@ -1750,6 +1783,20 @@ async fn encryption_key_credentials_suite() {
     inlined.credential_encryption_key.as_ref().unwrap().0,
     bootstrap.id.0
   );
+
+  // Purging a bootstrap key is database-restricted (FK) while a
+  // dependent key's credential still references it.
+  ek::delete_encryption_key(bootstrap.id.0.clone())
+    .await
+    .unwrap();
+  assert!(
+    ek::delete_encryption_key(bootstrap.id.0.clone())
+      .await
+      .is_err()
+  );
+  ek::restore_encryption_key(bootstrap.id.clone())
+    .await
+    .unwrap();
 
   // Cleanup: the dependent key goes first (a bootstrap key purge
   // is blocked by the database while referenced).
@@ -2411,18 +2458,17 @@ async fn logs_suite() {
       .await
       .unwrap();
   assert_eq!(all.len(), 4);
-  assert!(
-    all.windows(2).all(|w| w[0].created_at >= w[1].created_at)
-  );
+  assert!(all.windows(2).all(|w| w[0].created_at >= w[1].created_at));
   let delete = &all[0];
   assert_eq!(delete.method, "DeleteSecret");
   assert_eq!(delete.operation, LogOperation::Write);
   assert_eq!(delete.actor.kind, ClientType::User);
-  assert!(delete.actor.id.starts_with("user_"), "{}", delete.actor.id);
-  assert_eq!(
-    decode_any(&delete.actor.id).unwrap(),
-    alice.as_u128()
+  assert!(
+    delete.actor.id.starts_with("user_"),
+    "{}",
+    delete.actor.id
   );
+  assert_eq!(decode_any(&delete.actor.id).unwrap(), alice.as_u128());
   let target = delete.target.as_ref().unwrap();
   assert_eq!(target.kind, LogTargetKind::Secret);
   assert_eq!(
@@ -2432,10 +2478,8 @@ async fn logs_suite() {
   assert_eq!(target.name, None);
   assert_eq!(delete.error.as_deref(), Some("secret is in use"));
 
-  let create = all
-    .iter()
-    .find(|log| log.method == "CreateSecret")
-    .unwrap();
+  let create =
+    all.iter().find(|log| log.method == "CreateSecret").unwrap();
   let target = create.target.as_ref().unwrap();
   assert_eq!(target.id, None);
   assert_eq!(target.name.as_deref(), Some("db-password"));
@@ -2568,7 +2612,10 @@ async fn logs_suite() {
   assert_eq!(page.len(), 1);
 
   // Audit enrichment lookups tolerate missing nodes.
-  assert_eq!(query::log::node_audit_info(new_id()).await.unwrap(), None);
+  assert_eq!(
+    query::log::node_audit_info(new_id()).await.unwrap(),
+    None
+  );
 
   // Purge so later suites see an unchanged db.
   sqlx::query("DELETE FROM logs")

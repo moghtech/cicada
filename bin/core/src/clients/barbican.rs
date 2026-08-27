@@ -1,14 +1,14 @@
-use std::time::Duration;
-
 use cicada_client::entities::{
   encryption_key::EncryptionKeyRecord,
   secret_provider::SecretProviderRecord,
 };
-use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::providers::ProviderCredential;
+use crate::clients::{
+  ProviderCredential, ensure_success, http_client,
+};
 
 /// Client for the OpenStack Key Manager (Barbican) v1 REST
 /// API, used to store / fetch the base64url encoded master key of
@@ -32,7 +32,7 @@ impl Barbican {
   /// (wrapped by a local bootstrap key), or the `token_path` file.
   pub fn from_record(
     record: &EncryptionKeyRecord,
-    credential: Option<crate::encryption::KeyCredential>,
+    credential: Option<crate::clients::KeyCredential>,
   ) -> mogh_error::anyhow::Result<Barbican> {
     let secret = match credential.and_then(|c| c.token) {
       Some(secret) => ProviderCredential::Inline(secret),
@@ -92,7 +92,7 @@ impl Barbican {
     name: &str,
     payload: &str,
   ) -> mogh_error::anyhow::Result<String> {
-    let client = client()?;
+    let client = http_client("Barbican")?;
     let token = self.token(&client).await?;
     let response = client
       .post(format!("{}/v1/secrets", self.endpoint))
@@ -105,13 +105,9 @@ impl Barbican {
       .send()
       .await
       .context("Failed to reach Barbican endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "Barbican store secret failed | {status} | {body}"
-      ));
-    }
+    let response =
+      ensure_success(response, "Barbican store secret failed")
+        .await?;
     let res: StoreSecretResponse = response
       .json()
       .await
@@ -125,14 +121,8 @@ impl Barbican {
     &self,
     secret_ref: &str,
   ) -> mogh_error::anyhow::Result<String> {
-    // The stored ref may carry an internal host; only its secret
-    // id is used, against the configured endpoint.
-    let id = secret_ref
-      .trim_end_matches('/')
-      .rsplit('/')
-      .next()
-      .context("Invalid Barbican secret ref")?;
-    let client = client()?;
+    let id = secret_id(secret_ref)?;
+    let client = http_client("Barbican")?;
     let token = self.token(&client).await?;
     let response = client
       .get(format!("{}/v1/secrets/{id}/payload", self.endpoint))
@@ -141,13 +131,9 @@ impl Barbican {
       .send()
       .await
       .context("Failed to reach Barbican endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "Barbican fetch secret failed | {status} | {body}"
-      ));
-    }
+    let response =
+      ensure_success(response, "Barbican fetch secret failed")
+        .await?;
     response
       .text()
       .await
@@ -159,7 +145,7 @@ impl Barbican {
   pub async fn session(
     &self,
   ) -> mogh_error::anyhow::Result<BarbicanSession> {
-    let client = client()?;
+    let client = http_client("Barbican")?;
     let token = self.token(&client).await?;
     Ok(BarbicanSession {
       client,
@@ -173,10 +159,9 @@ impl Barbican {
     &self,
     client: &reqwest::Client,
   ) -> mogh_error::anyhow::Result<String> {
-    let secret =
-      self.credential_secret.value().await.context(
-        "Failed to read Barbican application credential secret",
-      )?;
+    let secret = self.credential_secret.value().await.context(
+      "Failed to read Barbican application credential secret",
+    )?;
     let response = client
       .post(format!("{}/v3/auth/tokens", self.auth_endpoint))
       .json(&json!({
@@ -193,13 +178,9 @@ impl Barbican {
       .send()
       .await
       .context("Failed to reach Keystone endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "Keystone authentication failed | {status} | {body}"
-      ));
-    }
+    let response =
+      ensure_success(response, "Keystone authentication failed")
+        .await?;
     response
       .headers()
       .get("X-Subject-Token")
@@ -207,6 +188,17 @@ impl Barbican {
       .map(ToString::to_string)
       .context("Keystone response missing X-Subject-Token header")
   }
+}
+
+/// The secret id from a Barbican secret ref href. The stored ref
+/// may carry an internal host; only the id is used, against the
+/// configured endpoint.
+fn secret_id(secret_ref: &str) -> mogh_error::anyhow::Result<&str> {
+  secret_ref
+    .trim_end_matches('/')
+    .rsplit('/')
+    .next()
+    .context("Invalid Barbican secret ref")
 }
 
 /// A Key Manager session holding one Keystone token for many calls.
@@ -235,13 +227,9 @@ impl BarbicanSession {
       .send()
       .await
       .context("Failed to reach Barbican endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "Barbican list secrets failed | {status} | {body}"
-      ));
-    }
+    let response =
+      ensure_success(response, "Barbican list secrets failed")
+        .await?;
     let res: ListSecretsResponse = response
       .json()
       .await
@@ -249,12 +237,7 @@ impl BarbicanSession {
     let Some(secret) = res.secrets.first() else {
       return Ok(None);
     };
-    let id = secret
-      .secret_ref
-      .trim_end_matches('/')
-      .rsplit('/')
-      .next()
-      .context("Invalid Barbican secret ref")?;
+    let id = secret_id(&secret.secret_ref)?;
     let response = self
       .client
       .get(format!("{}/v1/secrets/{id}/payload", self.endpoint))
@@ -263,13 +246,11 @@ impl BarbicanSession {
       .send()
       .await
       .context("Failed to reach Barbican endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "Barbican fetch secret payload failed | {status} | {body}"
-      ));
-    }
+    let response = ensure_success(
+      response,
+      "Barbican fetch secret payload failed",
+    )
+    .await?;
     response
       .text()
       .await
@@ -287,13 +268,7 @@ impl BarbicanSession {
       .send()
       .await
       .context("Failed to reach Barbican endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "Barbican probe failed | {status} | {body}"
-      ));
-    }
+    ensure_success(response, "Barbican probe failed").await?;
     Ok(())
   }
 }
@@ -307,13 +282,6 @@ struct ListSecretsResponse {
 #[derive(Deserialize)]
 struct ListSecretsEntry {
   secret_ref: String,
-}
-
-fn client() -> mogh_error::anyhow::Result<reqwest::Client> {
-  reqwest::Client::builder()
-    .timeout(Duration::from_secs(30))
-    .build()
-    .context("Failed to build Barbican http client")
 }
 
 #[derive(Serialize)]

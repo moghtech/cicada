@@ -13,27 +13,16 @@ use mogh_encryption::{
   AssociatedData, BASE64URL, EnvelopeEncryptedData, xchacha20poly1305,
 };
 use mogh_error::anyhow::{Context as _, anyhow};
-use serde::{Deserialize, Serialize};
 
+use crate::clients::KeyCredential;
 use crate::db::{query, sql::Page};
 
-pub mod barbican;
-pub mod okms;
-
-/// The decrypted inline credential of a remote encryption key,
-/// stored JSON-serialized in the key's credential envelope. Each
-/// kind uses the parts it needs.
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct KeyCredential {
-  /// OvhKms bearer token / Vault token (or AppRole secret id) /
-  /// Barbican application credential secret.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub token: Option<String>,
-  /// OvhKms mTLS access certificate PEM, with its private key
-  /// appended.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub certificate: Option<String>,
-}
+/// The uninitialized-key message. [decrypt_data] matches it to
+/// distinguish a key awaiting initialization (its data reads as
+/// absent, as before every initialization) from a failed remote
+/// key load, which is an error.
+pub const KEY_NOT_INITIALIZED: &str =
+  "Encryption key not initialized";
 
 /// Resolve a remote key's inline credential: fetch the envelope,
 /// load the bootstrap key, decrypt and parse. None when the key
@@ -44,7 +33,7 @@ pub struct KeyCredential {
 /// future cycle (both its size and its auto-trait computation).
 /// The hierarchy is two levels by construction: bootstrap keys
 /// are local kinds, which never resolve a credential themselves.
-fn resolve_key_credential<'a>(
+pub fn resolve_key_credential<'a>(
   record: &'a EncryptionKeyRecord,
 ) -> std::pin::Pin<
   Box<
@@ -61,14 +50,13 @@ fn resolve_key_credential<'a>(
       record.credential_encryption_key.as_ref().context(
         "Encryption key has an inline credential but no bootstrap key",
       )?;
-    let data =
-      query::encryption_key::get_encryption_key_credential(
-        &record.id,
-      )
-      .await?
-      .context(
-        "Encryption key inline credential missing from database",
-      )?;
+    let data = query::encryption_key::get_encryption_key_credential(
+      &record.id,
+    )
+    .await?
+    .context(
+      "Encryption key inline credential missing from database",
+    )?;
     let master = encryption_keys()
       .get_or_insert(&bootstrap.0)
       .await
@@ -111,9 +99,7 @@ impl EncryptionKeys {
     if let Some(master_key) = self.0.get(id) {
       // Early exit without db query if already known
       // such query wouldn't be able to get the key.
-      let value = master_key
-        .value()
-        .context("Encryption key not initialized")?;
+      let value = master_key.value().context(KEY_NOT_INITIALIZED)?;
       return Ok(value);
     }
 
@@ -128,134 +114,76 @@ impl EncryptionKeys {
       return Err(anyhow!("Encryption key is archived").into());
     }
 
-    match encryption_key.kind {
+    // Each kind fetches its master key bytes; verification,
+    // insertion and logging share one tail below.
+    let key: [u8; 32] = match encryption_key.kind {
       EncryptionKeyKind::Memory => {
         // Insert None on the map if key is known to be in memory.
         // It needs to be initialized via API call after every app startup.
         self.0.insert(id.to_string(), None);
-        Err(anyhow!("Encryption key not initialized").into())
+        return Err(anyhow!(KEY_NOT_INITIALIZED).into());
       }
       EncryptionKeyKind::Disk => {
         let path = encryption_key
           .path
+          .as_deref()
           .context("Disk encryption key missing key file path")?;
-        let contents = tokio::fs::read_to_string(&path)
+        let contents = tokio::fs::read_to_string(path)
           .await
           .context("Failed to read Disk encryption key file")?;
-        let key = base64url_to_array(contents.trim().as_bytes())?;
-
-        // The file contents can change out from under the record,
-        // so verify before using the key to encrypt anything.
-        verify_master_key(
-          &encryption_key.verification,
-          encryption_key.verification_encrypted,
-          encryption_key.verification_nonce,
-          key,
-        )
-        .context("Disk encryption key file failed verification")?;
-
-        self.0.insert(id.to_string(), Some(key));
-
-        info!(
-          "Encryption key '{}' (kind: {}) has been initialized",
-          encryption_key.name, encryption_key.kind
-        );
-
-        Ok(key)
+        base64url_to_array(contents.trim().as_bytes())?
       }
       EncryptionKeyKind::Database => {
         let key = encryption_key
           .key
+          .as_deref()
           .context("Database encryption key missing stored key")?;
-
-        let key = base64url_to_array(key.as_bytes())?;
-
-        self.0.insert(id.to_string(), Some(key));
-
-        info!(
-          "Encryption key '{}' (kind: {}) has been initialized",
-          encryption_key.name, encryption_key.kind
-        );
-
-        Ok(key)
+        base64url_to_array(key.as_bytes())?
       }
       EncryptionKeyKind::OvhKms => {
         let credential =
           resolve_key_credential(&encryption_key).await?;
-        let okms =
-          okms::Okms::from_record(&encryption_key, credential)?;
+        let okms = crate::clients::okms::Okms::from_record(
+          &encryption_key,
+          credential,
+        )?;
         let wrapped = encryption_key
           .key
+          .as_deref()
           .context("OvhKms encryption key missing wrapped key")?;
-
         let key = okms
-          .decrypt_datakey(&wrapped)
+          .decrypt_datakey(wrapped)
           .await
           .context("Failed to unwrap OvhKms encryption key")?;
-        let key: [u8; 32] = key.try_into().map_err(|_| {
+        key.try_into().map_err(|_| {
           anyhow!("OVH KMS returned invalid master key length")
-        })?;
-
-        verify_master_key(
-          &encryption_key.verification,
-          encryption_key.verification_encrypted,
-          encryption_key.verification_nonce,
-          key,
-        )
-        .context("OvhKms encryption key failed verification")?;
-
-        self.0.insert(id.to_string(), Some(key));
-
-        info!(
-          "Encryption key '{}' (kind: {}) has been initialized",
-          encryption_key.name, encryption_key.kind
-        );
-
-        Ok(key)
+        })?
       }
       EncryptionKeyKind::Barbican => {
         let credential =
           resolve_key_credential(&encryption_key).await?;
-        let barbican = barbican::Barbican::from_record(
-          &encryption_key,
-          credential,
-        )?;
-        let secret_ref = encryption_key.key.context(
+        let barbican =
+          crate::clients::barbican::Barbican::from_record(
+            &encryption_key,
+            credential,
+          )?;
+        let secret_ref = encryption_key.key.as_deref().context(
           "Barbican encryption key missing stored secret ref",
         )?;
-
         let contents = barbican
-          .fetch_secret(&secret_ref)
+          .fetch_secret(secret_ref)
           .await
           .context("Failed to fetch Barbican encryption key")?;
-        let key = base64url_to_array(contents.trim().as_bytes())?;
-
-        verify_master_key(
-          &encryption_key.verification,
-          encryption_key.verification_encrypted,
-          encryption_key.verification_nonce,
-          key,
-        )
-        .context("Barbican encryption key failed verification")?;
-
-        self.0.insert(id.to_string(), Some(key));
-
-        info!(
-          "Encryption key '{}' (kind: {}) has been initialized",
-          encryption_key.name, encryption_key.kind
-        );
-
-        Ok(key)
+        base64url_to_array(contents.trim().as_bytes())?
       }
       EncryptionKeyKind::Vault => {
         let credential =
           resolve_key_credential(&encryption_key).await?;
         let vault =
-          crate::providers::vault::Vault::from_encryption_key(
+          crate::clients::vault::Vault::from_encryption_key(
             &encryption_key,
             credential,
           )?;
-
         let contents = vault
           .fetch_key()
           .await
@@ -263,26 +191,34 @@ impl EncryptionKeys {
           .context(
             "Vault holds no key secret at the stored KV location",
           )?;
-        let key = base64url_to_array(contents.trim().as_bytes())?;
-
-        verify_master_key(
-          &encryption_key.verification,
-          encryption_key.verification_encrypted,
-          encryption_key.verification_nonce,
-          key,
-        )
-        .context("Vault encryption key failed verification")?;
-
-        self.0.insert(id.to_string(), Some(key));
-
-        info!(
-          "Encryption key '{}' (kind: {}) has been initialized",
-          encryption_key.name, encryption_key.kind
-        );
-
-        Ok(key)
+        base64url_to_array(contents.trim().as_bytes())?
       }
-    }
+    };
+
+    // The key material can change out from under the record (a
+    // rewritten key file, a replaced remote secret), so verify
+    // before using the key to encrypt anything.
+    verify_master_key(
+      &encryption_key.verification,
+      encryption_key.verification_encrypted,
+      encryption_key.verification_nonce,
+      key,
+    )
+    .with_context(|| {
+      format!(
+        "{} encryption key failed verification",
+        encryption_key.kind
+      )
+    })?;
+
+    self.0.insert(id.to_string(), Some(key));
+
+    info!(
+      "Encryption key '{}' (kind: {}) has been initialized",
+      encryption_key.name, encryption_key.kind
+    );
+
+    Ok(key)
   }
 
   pub fn contains(&self, encryption_key_id: &str) -> bool {
@@ -398,8 +334,8 @@ pub async fn encrypt_data<A: AssociatedData>(
   })
 }
 
-/// If Err, decryption failed.
-/// If None, missing encryption key.
+/// If Err, the key failed to load or decryption failed.
+/// If None, the encryption key awaits initialization.
 pub async fn decrypt_data<A: AssociatedData, T: TryFrom<Vec<u8>>>(
   encryption_key_id: &str,
   data: EncryptedData,
@@ -408,11 +344,28 @@ pub async fn decrypt_data<A: AssociatedData, T: TryFrom<Vec<u8>>>(
 where
   T::Error: Send + Sync + std::error::Error + 'static,
 {
-  let Ok(master_key) =
-    encryption_keys().get_or_insert(encryption_key_id).await
-  else {
-    return Ok(None);
-  };
+  let master_key =
+    match encryption_keys().get_or_insert(encryption_key_id).await {
+      Ok(master_key) => master_key,
+      // A key awaiting initialization (Memory kind, or a remote key
+      // whose Memory bootstrap awaits initialization) reads as
+      // absent data. Any other load failure (unreachable KMS, bad
+      // key file) is a real error: silently empty data would look
+      // like data loss.
+      Err(e)
+        if e
+          .error
+          .chain()
+          .any(|cause| cause.to_string() == KEY_NOT_INITIALIZED) =>
+      {
+        return Ok(None);
+      }
+      Err(e) => {
+        return Err(
+          e.error.context("Failed to load encryption key").into(),
+        );
+      }
+    };
   let data = EnvelopeEncryptedData {
     key: mogh_encryption::EncryptedData {
       data: data.key,
@@ -613,9 +566,9 @@ pub async fn decrypt_checkpoints(
 }
 
 pub async fn decrypt_secret(
-  secret: SecretRecord,
+  mut secret: SecretRecord,
 ) -> mogh_error::Result<SecretEntity> {
-  let data = if let Some(data) = secret.data {
+  let data = if let Some(data) = secret.data.take() {
     let encryption_key = secret
       .encryption_key
       .as_ref()
@@ -624,18 +577,7 @@ pub async fn decrypt_secret(
   } else {
     None
   };
-
-  Ok(SecretEntity {
-    id: secret.id,
-    name: secret.name,
-    environment: secret.environment,
-    description: secret.description,
-    archived: secret.archived,
-    created_at: secret.created_at,
-    updated_at: secret.updated_at,
-    encryption_key: secret.encryption_key,
-    data,
-  })
+  Ok(secret.into_entity(data))
 }
 
 pub async fn decrypt_secrets(

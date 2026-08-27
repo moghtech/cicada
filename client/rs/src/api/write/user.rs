@@ -82,14 +82,19 @@ pub struct UpdateUser {
   /// The user ID
   pub id: UserId,
   /// The username of the user
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub username: Option<String>,
   /// Whether user is enabled
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
   /// The groups to assign to user
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
   /// User has full API access as an administrator.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub admin: Option<bool>,
   /// User can elevate or demote other users admin and super_admin properties.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub super_admin: Option<bool>,
 }
 

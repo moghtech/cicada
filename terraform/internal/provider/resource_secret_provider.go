@@ -254,8 +254,8 @@ func (credentialEncryptionKeyModifier) PlanModifyString(ctx context.Context, req
 	}
 }
 
-// validateKind rejects config combinations the API would refuse, at plan
-// time rather than at apply.
+// validateKind rejects config combinations the API would refuse
+// before the create request is sent.
 func validateKind(plan *secretProviderModel, res *resource.CreateResponse) bool {
 	mode := plan.Mode.ValueString()
 	if plan.Mode.IsNull() || plan.Mode.IsUnknown() {
@@ -380,7 +380,8 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 	} else {
 		body["token_path"] = optString(plan.TokenPath)
 	}
-	// Kind specific fields can only be sent for their kind.
+	// Kind specific fields can only be sent for their kind
+	// (credential_id applies to both kinds).
 	if plan.Kind.ValueString() == "Barbican" {
 		body["auth_endpoint"] = optString(plan.AuthEndpoint)
 	}

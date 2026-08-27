@@ -19,7 +19,10 @@ use mogh_error::{
 };
 use sqlx::{Postgres, QueryBuilder, Transaction};
 
-use crate::db::sql::{id_uuid, ids_uuid, parse_id, restored_name};
+use crate::db::sql::{
+  id_uuid, ids_uuid, parse_id, restored_name_candidates,
+  restored_names_exhausted,
+};
 use crate::db::{
   pool,
   row::{
@@ -877,8 +880,8 @@ async fn restore_one(
   id: &NodeId,
   name: &str,
 ) -> mogh_error::Result<NodeRecord> {
-  let mut free_name = name.to_string();
-  for attempt in 1..=100 {
+  let mut free = None;
+  for name in restored_name_candidates(name) {
     let taken: bool = sqlx::query_scalar(
       "SELECT EXISTS(SELECT 1 FROM nodes
        WHERE filesystem = $1 AND parent = $2 AND name = $3
@@ -886,15 +889,17 @@ async fn restore_one(
     )
     .bind(filesystem)
     .bind(parent)
-    .bind(&free_name)
+    .bind(&name)
     .fetch_one(&mut **tx)
     .await
     .context("Failed to check node name availability")?;
     if !taken {
+      free = Some(name);
       break;
     }
-    free_name = restored_name(name, attempt);
   }
+  let free_name =
+    free.ok_or_else(|| restored_names_exhausted(name))?;
 
   sqlx::query(
     "UPDATE nodes SET archived = NULL, parent = $2, name = $3

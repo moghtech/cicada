@@ -1,3 +1,4 @@
+use axum::http::StatusCode;
 use cicada_client::{
   api::{
     read::FindNode,
@@ -14,8 +15,14 @@ use cicada_client::{
   },
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use mogh_error::AddStatusCode;
 use mogh_error::anyhow::Context as _;
 use mogh_resolver::Resolve;
+
+/// The largest file the byte-offset write path will materialize.
+/// A client controlled offset would otherwise drive an unbounded
+/// zero-fill allocation.
+const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 
 use crate::{
   api::write::WriteArgs,
@@ -57,16 +64,18 @@ impl Resolve<WriteArgs> for CreateNode {
       {
         id
       } else {
-        // Takes the first available encryption key
-        query::encryption_key::list_all_encryption_keys(
-          &[],
-          Page::ALL,
-        )
-        .await?
-        .pop()
-        .context("No encryption keys")?
-        .id
+        // Defaults to the most recently created key.
+        query::encryption_key::default_encryption_key().await?.id
       };
+      // Load the key before inserting, so an unusable key
+      // (uninitialized Memory key, unreachable KMS) cannot leave
+      // behind a file without data.
+      crate::encryption::encryption_keys()
+        .get_or_insert(&encryption_key.0)
+        .await
+        .map_err(|e| {
+          e.error.context("Encryption key is not usable")
+        })?;
       Some((filesystem, encryption_key))
     } else {
       None
@@ -187,12 +196,8 @@ impl Resolve<WriteArgs> for UpdateNodeData {
     {
       id
     } else {
-      // Takes the first available encryption key
-      query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
-        .await?
-        .pop()
-        .context("No encryption keys")?
-        .id
+      // Defaults to the most recently created key.
+      query::encryption_key::default_encryption_key().await?.id
     };
 
     let data = encrypt_data(
@@ -279,12 +284,8 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
     {
       id
     } else {
-      // Takes the first available encryption key
-      query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
-        .await?
-        .pop()
-        .context("No encryption keys")?
-        .id
+      // Defaults to the most recently created key.
+      query::encryption_key::default_encryption_key().await?.id
     };
 
     let checkpointing = node.checkpointing;
@@ -297,8 +298,22 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
       .unwrap_or_default()
       .into_bytes();
 
-    let offset = self.offset as usize;
-    let end = offset + self.data.len();
+    // The offset is client controlled: guard the arithmetic and
+    // the zero-fill allocation a huge offset would force.
+    let offset = usize::try_from(self.offset)
+      .ok()
+      .filter(|offset| *offset <= MAX_FILE_BYTES)
+      .with_context(|| {
+        format!("Write offset exceeds the {MAX_FILE_BYTES} byte file size limit")
+      })
+      .status_code(StatusCode::BAD_REQUEST)?;
+    let end = offset
+      .checked_add(self.data.len())
+      .filter(|end| *end <= MAX_FILE_BYTES)
+      .with_context(|| {
+        format!("Write extends past the {MAX_FILE_BYTES} byte file size limit")
+      })
+      .status_code(StatusCode::BAD_REQUEST)?;
     if data.len() < end {
       data.resize(end, 0);
     }

@@ -16,7 +16,10 @@ use mogh_error::{
   anyhow::{Context as _, anyhow},
 };
 
-use crate::db::sql::{id_uuid, ids_uuid, parse_id, restored_name};
+use crate::db::sql::{
+  id_uuid, ids_uuid, parse_id, restored_name_candidates,
+  restored_names_exhausted,
+};
 use crate::db::{
   pool,
   row::{
@@ -116,6 +119,23 @@ pub async fn encryption_key_in_use(
   .map_err(Into::into)
 }
 
+/// The default key for newly encrypted data when none is picked
+/// explicitly: the most recently created active key.
+pub async fn default_encryption_key()
+-> mogh_error::Result<EncryptionKeyRecord> {
+  sqlx::query(
+    "SELECT * FROM encryption_keys WHERE archived IS NULL \
+    ORDER BY created_at DESC LIMIT 1",
+  )
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query default encryption key")?
+  .as_ref()
+  .map(encryption_key_record)
+  .context("No encryption keys")
+  .status_code(StatusCode::BAD_REQUEST)?
+}
+
 pub async fn get_encryption_key(
   encryption_key_id: &str,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
@@ -174,11 +194,7 @@ pub async fn create_encryption_key(
     verification_nonce,
   });
   if let Some(credential) = body.credential {
-    insert
-      .set("credential_key", credential.key)
-      .set("credential_key_nonce", credential.key_nonce)
-      .set("credential_data", credential.data)
-      .set("credential_data_nonce", credential.data_nonce);
+    crate::db::sql::set_credential_envelope(&mut insert, credential);
   }
   insert
     .fetch_created(pool())
@@ -230,10 +246,7 @@ pub async fn update_encryption_key(
     UpdateKeyCredential::Keep => {}
     UpdateKeyCredential::Inline(bootstrap, credential) => {
       encryption_key = set_key_credential_columns(
-        &mut *tx,
-        id,
-        &bootstrap,
-        credential,
+        &mut *tx, id, &bootstrap, credential,
       )
       .await?;
     }
@@ -261,10 +274,8 @@ pub async fn update_encryption_key(
 /// The stored inline credential envelope, if set.
 pub async fn get_encryption_key_credential(
   id: &EncryptionKeyId,
-) -> mogh_error::Result<
-  Option<cicada_client::entities::EncryptedData>,
-> {
-  use sqlx::Row as _;
+) -> mogh_error::Result<Option<cicada_client::entities::EncryptedData>>
+{
   let row = sqlx::query(
     "SELECT credential_key, credential_key_nonce, \
     credential_data, credential_data_nonce \
@@ -276,17 +287,7 @@ pub async fn get_encryption_key_credential(
   .context("Failed to query encryption key credential")?
   .context("No encryption key found with given ID")
   .status_code(StatusCode::NOT_FOUND)?;
-  let Some(key) =
-    row.try_get::<Option<String>, _>("credential_key")?
-  else {
-    return Ok(None);
-  };
-  Ok(Some(cicada_client::entities::EncryptedData {
-    key,
-    key_nonce: row.try_get("credential_key_nonce")?,
-    data: row.try_get("credential_data")?,
-    data_nonce: row.try_get("credential_data_nonce")?,
-  }))
+  Ok(crate::db::row::opt_envelope(&row, "credential")?)
 }
 
 /// Store the (encrypted) inline credential under the bootstrap
@@ -418,8 +419,8 @@ pub async fn restore_encryption_key(
     );
   }
 
-  let mut name = encryption_key.name.clone();
-  for attempt in 1..=100 {
+  let mut free = None;
+  for name in restored_name_candidates(&encryption_key.name) {
     let taken: bool = sqlx::query_scalar(
       "SELECT EXISTS(SELECT 1 FROM encryption_keys \
       WHERE name = $1 AND archived IS NULL)",
@@ -429,10 +430,12 @@ pub async fn restore_encryption_key(
     .await
     .context("Failed to check restored encryption key name")?;
     if !taken {
+      free = Some(name);
       break;
     }
-    name = restored_name(&encryption_key.name, attempt);
   }
+  let name = free
+    .ok_or_else(|| restored_names_exhausted(&encryption_key.name))?;
 
   let restored = sqlx::query(
     "UPDATE encryption_keys SET archived = NULL, name = $2 \
@@ -589,7 +592,8 @@ pub async fn list_checkpoint_records_by_encryption_key(
 
 /// Re-points rows that reference the key without holding encrypted
 /// data: all filesystems (default key pointer), plus nodes / secrets
-/// with no data envelope. Returns (filesystems, nodes, secrets) counts.
+/// with no data envelope. Returns (filesystems, nodes, secrets,
+/// secret_providers) counts.
 pub async fn repoint_encryption_key(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,

@@ -36,8 +36,10 @@ pub struct UpdateCheckpoint {
   /// The checkpoint ID
   pub id: CheckpointId,
   /// The name of the checkpoint
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The description for the checkpoint
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub description: Option<String>,
 }
 

@@ -1,0 +1,84 @@
+//! HTTP clients for the external systems Cicada talks to:
+//! Vault / OpenBao, OpenStack (Keystone + Barbican), and the
+//! OVHcloud KMS. Both the encryption-key subsystem and the secret
+//! provider subsystem build on these, so the clients (and the
+//! credential source types they share) live below either of them.
+
+use std::time::Duration;
+
+use mogh_error::anyhow::{Context as _, anyhow};
+use serde::{Deserialize, Serialize};
+
+pub mod barbican;
+pub mod okms;
+pub mod vault;
+
+/// A credential for an external system (Vault token / AppRole
+/// secret id, Keystone application credential secret, OVH bearer
+/// token): the path of a file on the Core host, read on use, or a
+/// value held inline (decrypted from the database, or supplied
+/// directly when testing a candidate config).
+pub enum ProviderCredential {
+  File(String),
+  Inline(String),
+}
+
+impl ProviderCredential {
+  /// The credential value: the inline value, or the trimmed
+  /// contents of the file.
+  pub async fn value(&self) -> mogh_error::anyhow::Result<String> {
+    match self {
+      Self::Inline(value) => Ok(value.trim().to_string()),
+      Self::File(path) => {
+        let contents = tokio::fs::read_to_string(path)
+          .await
+          .context("Failed to read provider credential file")?;
+        Ok(contents.trim().to_string())
+      }
+    }
+  }
+}
+
+/// The decrypted inline credential of a remote encryption key,
+/// stored JSON-serialized in the key's credential envelope. Each
+/// kind uses the parts it needs.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct KeyCredential {
+  /// OvhKms bearer token / Vault token (or AppRole secret id) /
+  /// Barbican application credential secret.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub token: Option<String>,
+  /// OvhKms mTLS access certificate PEM, with its private key
+  /// appended.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub certificate: Option<String>,
+}
+
+/// The client builder shared by the external system clients, for
+/// clients needing extra configuration (eg. an mTLS identity).
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
+  reqwest::Client::builder().timeout(Duration::from_secs(30))
+}
+
+/// The reqwest client shared by the external system clients.
+pub(crate) fn http_client(
+  what: &str,
+) -> mogh_error::anyhow::Result<reqwest::Client> {
+  http_client_builder()
+    .build()
+    .with_context(|| format!("Failed to build {what} http client"))
+}
+
+/// Bail with `"{what} | {status} | {body}"` unless the response
+/// succeeded: the error shape shared by every external call.
+pub(crate) async fn ensure_success(
+  response: reqwest::Response,
+  what: &str,
+) -> mogh_error::anyhow::Result<reqwest::Response> {
+  let status = response.status();
+  if !status.is_success() {
+    let body = response.text().await.unwrap_or_default();
+    return Err(anyhow!("{what} | {status} | {body}"));
+  }
+  Ok(response)
+}

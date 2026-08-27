@@ -37,6 +37,7 @@ mod write {
     read::list_nodes,
     read::get_node,
     read::find_node,
+    read::find_node_with_path,
     read::list_archived_nodes,
     // CHECKPOINT
     read::list_checkpoints,
@@ -66,11 +67,19 @@ mod write {
     read::list_groups,
     // API KEY
     read::list_api_keys,
+    // USER
+    read::list_users,
+    read::get_user,
     // LOG
     read::list_logs,
     // =======
     //  WRITE
     // =======
+    // USER
+    write::create_user,
+    write::update_user,
+    write::delete_user,
+    write::batch_delete_users,
     // DEVICE
     write::create_device,
     write::update_device,

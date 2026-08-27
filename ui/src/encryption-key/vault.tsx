@@ -33,6 +33,7 @@ export const Vault: EncryptionKeyKindModule = {
       return null;
     },
   },
+  secretFields: ["credential"],
   // The create response returns the raw key once, worth saving as a
   // disaster recovery backup in case Vault access is ever lost.
   showCreatedKey: true,

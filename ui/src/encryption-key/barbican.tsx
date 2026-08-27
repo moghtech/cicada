@@ -36,6 +36,7 @@ export const Barbican: EncryptionKeyKindModule = {
         ? "Credential secret file path is required for Barbican keys"
         : null,
   },
+  secretFields: ["credential"],
   // The create response returns the raw key once, worth saving as a
   // disaster recovery backup in case Key Manager access is ever lost.
   showCreatedKey: true,

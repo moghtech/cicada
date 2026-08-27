@@ -476,11 +476,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.CertificateKeyPath = types.StringPointerValue(key.CertificateKeyPath)
 	m.CredentialSet = types.BoolValue(key.CredentialSet)
 	m.CredentialEncryptionKey = types.StringPointerValue(key.CredentialEncryptionKey)
-	if key.Initialized != nil {
-		m.Initialized = types.BoolValue(*key.Initialized)
-	} else {
-		m.Initialized = types.BoolValue(key.Kind != "Memory" && key.Kind != "OvhKms" && key.Kind != "Barbican" && key.Kind != "Vault")
-	}
+	m.Initialized = initializedValue(&key)
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -786,6 +782,7 @@ func (d *environmentsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 			Name:     types.StringValue(e.Name),
 			Secrets:  stringListValue(ctx, e.Secrets, &res.Diagnostics),
 			Policies: stringListValue(ctx, e.Policies, &res.Diagnostics),
+			Provider: types.StringPointerValue(e.Provider),
 			Read:     types.BoolValue(e.Read),
 			Write:    types.BoolValue(e.Write),
 		})

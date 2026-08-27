@@ -9,7 +9,10 @@ use mogh_error::{
   anyhow::{Context as _, anyhow},
 };
 
-use crate::db::sql::{id_uuid, ids_uuid, maybe_id, restored_name};
+use crate::db::sql::{
+  id_uuid, ids_uuid, maybe_id, restored_name_candidates,
+  restored_names_exhausted,
+};
 use crate::db::{
   pool,
   row::{archived_filesystem_list_item, filesystem_record},
@@ -261,8 +264,8 @@ pub async fn restore_filesystem(
     );
   }
 
-  let mut name = filesystem.name.clone();
-  for attempt in 1..=100 {
+  let mut free = None;
+  for name in restored_name_candidates(&filesystem.name) {
     let taken: bool = sqlx::query_scalar(
       "SELECT EXISTS(SELECT 1 FROM filesystems
        WHERE name = $1 AND archived IS NULL)",
@@ -272,10 +275,12 @@ pub async fn restore_filesystem(
     .await
     .context("Failed to check filesystem name availability")?;
     if !taken {
+      free = Some(name);
       break;
     }
-    name = restored_name(&filesystem.name, attempt);
   }
+  let name =
+    free.ok_or_else(|| restored_names_exhausted(&filesystem.name))?;
 
   let restored = sqlx::query(
     "UPDATE filesystems SET archived = NULL, name = $2

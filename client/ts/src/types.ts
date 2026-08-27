@@ -142,8 +142,9 @@ export enum EncryptionKeyKind {
 	 * The key is stored as a KV version 2 secret in a HashiCorp
 	 * Vault or OpenBao (identical API), keeping only its KV
 	 * location on the database row. It is fetched through the
-	 * Vault REST API (authenticated with a token stored in a file
-	 * on the Core host) on first use after each startup, so
+	 * Vault REST API (authenticated with a token stored inline
+	 * encrypted, or in a file on the Core host) on first use
+	 * after each startup, so
 	 * database access alone cannot decrypt and no key material
 	 * has to be re-entered on restart.
 	 */
@@ -479,8 +480,8 @@ export enum SecretProviderKind {
 	/**
 	 * HashiCorp Vault or OpenBao (identical API), reading from a
 	 * KV version 2 secrets engine, authenticated with a token
-	 * stored in a file on the Core host, or via AppRole login
-	 * when a role id is configured.
+	 * (stored inline encrypted, or in a file on the Core host),
+	 * or via AppRole login when a role id is configured.
 	 */
 	Vault = "Vault",
 	/**
@@ -1479,7 +1480,7 @@ export interface BatchDeleteDevices {
  * Response: [BatchDeleteEncryptionKeysResponse].
  */
 export interface BatchDeleteEncryptionKeys {
-	/** The onboarding_key ID */
+	/** The encryption key IDs */
 	ids: EncryptionKeyId[];
 }
 
@@ -1966,8 +1967,8 @@ export interface CreateSecretProvider {
 	 */
 	credential?: string;
 	/**
-	 * The encryption key for `credential`. Defaults to the first
-	 * available encryption key. Only valid with `credential`.
+	 * The encryption key for `credential`. Defaults to the most
+	 * recently created key. Only valid with `credential`.
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
@@ -2921,12 +2922,15 @@ export interface RotateCheckpointEnvelopeKey {
 
 /**
  * Move everything encrypted with the `from` key onto the `to` key:
- * nodes, secrets, checkpoints and secret provider credentials have
+ * nodes, secrets, checkpoints, secret provider credentials, and
+ * the inline KMS credentials of keys bootstrapped by `from` have
  * their envelope keys re-encrypted under the new master (the data
  * itself is not re-encrypted, so this is cheap), and filesystems
  * pointing at `from` as their default key are re-pointed. Both
- * keys must be usable (initialized). Archived items are included,
- * so nothing is left pinning the old key.
+ * keys must be usable (initialized), and moving bootstrapped key
+ * credentials requires `to` to be a Disk or Memory kind key.
+ * Archived items are included, so nothing is left pinning the
+ * old key.
  * Admin only. Response: [RotateEncryptionKeyResponse].
  */
 export interface RotateEncryptionKey {
@@ -3151,13 +3155,18 @@ export interface UpdateEncryptionKey {
 	 * database (encrypted under `credential_encryption_key` when
 	 * given, else the key's current bootstrap key), switching the
 	 * key off (and clearing) its credential file paths. Cannot be
-	 * combined with the file path fields.
+	 * combined with the file path fields. Conversely, updating a
+	 * file path field on a key holding an inline credential
+	 * switches the key back to files, clearing the stored
+	 * credential.
 	 */
 	credential?: string;
 	/**
 	 * OvhKms kind only. Store the mTLS access certificate PEM
 	 * inline, alongside (or instead of) `credential`. May hold the
-	 * private key combined, or pass it via `certificate_key`.
+	 * private key combined, or pass it via `certificate_key`. A
+	 * partial update (only `credential` or only `certificate`)
+	 * keeps the other stored part.
 	 */
 	certificate?: string;
 	/** OvhKms kind only. The private key PEM for `certificate`. */
@@ -3169,12 +3178,6 @@ export interface UpdateEncryptionKey {
 	 * move a stored credential to another bootstrap key.
 	 */
 	credential_encryption_key?: EncryptionKeyId;
-	/**
-	 * Switch the key back to credential files on the Core host,
-	 * clearing any stored inline credential. The file path fields
-	 * carry the new paths.
-	 */
-	clear_credential?: boolean;
 }
 
 /**
@@ -3438,8 +3441,8 @@ export interface UpdateSecretProvider {
 	/**
 	 * Store an inline credential on the database (encrypted under
 	 * `encryption_key` when given, else the provider's current
-	 * key, else the first available key), switching the provider
-	 * off `token_path`. Cannot be combined with `token_path`.
+	 * key, else the most recently created key), switching the
+	 * provider off `token_path`. Cannot be combined with `token_path`.
 	 */
 	credential?: string;
 	/**

@@ -185,6 +185,19 @@ impl InsertBuilder {
   }
 }
 
+/// Bind an inline credential envelope's four `credential_*`
+/// columns on an insert (secret providers / encryption keys).
+pub fn set_credential_envelope(
+  insert: &mut InsertBuilder,
+  credential: EncryptedData,
+) {
+  insert
+    .set("credential_key", credential.key)
+    .set("credential_key_nonce", credential.key_nonce)
+    .set("credential_data", credential.data)
+    .set("credential_data_nonce", credential.data_nonce);
+}
+
 /// An [UpdateBuilder] pre-populated with a new encrypted data
 /// envelope (`encryption_key` plus the four `data_*` columns):
 /// the shared shape of the checkpoint / node / secret data updates.
@@ -352,9 +365,7 @@ pub fn bind_terms(
 /// `ILIKE ALL` for lists aggregated in Rust (environments, groups).
 pub fn terms_match(name: &str, terms: &[String]) -> bool {
   let name = name.to_lowercase();
-  terms
-    .iter()
-    .all(|term| name.contains(&term.to_lowercase()))
+  terms.iter().all(|term| name.contains(&term.to_lowercase()))
 }
 
 /// [sqlx::query] for SQL assembled with `format!`. sqlx 0.9
@@ -367,6 +378,27 @@ pub fn query_dyn(
 ) -> sqlx::query::Query<'static, Postgres, sqlx::postgres::PgArguments>
 {
   sqlx::query(sqlx::AssertSqlSafe(sql))
+}
+
+/// The candidate names for restoring an archived resource: the
+/// original name, then 100 [restored_name] variants. A caller
+/// exhausting the iterator without a free candidate should
+/// surface [restored_names_exhausted] rather than colliding with
+/// the partial unique index (a raw 500).
+pub fn restored_name_candidates(
+  base: &str,
+) -> impl Iterator<Item = String> + '_ {
+  std::iter::once(base.to_string())
+    .chain((1..=100).map(move |attempt| restored_name(base, attempt)))
+}
+
+/// The error for a restore that found no free candidate name.
+pub fn restored_names_exhausted(base: &str) -> mogh_error::Error {
+  mogh_error::Error::from(anyhow!(
+    "Failed to find a free restored name for '{base}'. \
+    Rename or delete some of the '(restored)' entries."
+  ))
+  .status_code(StatusCode::BAD_REQUEST)
 }
 
 /// The name to try on the `attempt`-th collision when restoring an
@@ -431,7 +463,10 @@ mod tests {
     assert_eq!(Page::api(Some(20), Some(3)).binds(), (20, 60));
     let items = (0..120).collect::<Vec<_>>();
     assert_eq!(Page::ALL.slice(items.clone()).len(), 120);
-    assert_eq!(default.slice(items.clone()), (0..50).collect::<Vec<_>>());
+    assert_eq!(
+      default.slice(items.clone()),
+      (0..50).collect::<Vec<_>>()
+    );
     assert_eq!(
       Page { limit: 50, page: 2 }.slice(items),
       (100..120).collect::<Vec<_>>()

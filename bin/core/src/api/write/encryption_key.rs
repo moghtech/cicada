@@ -15,6 +15,7 @@ use crate::{
   api::{
     read::encryption_key::convert_encryption_key, write::WriteArgs,
   },
+  clients::{KeyCredential, ProviderCredential},
   db::{
     query::{
       self,
@@ -24,10 +25,7 @@ use crate::{
     },
     sql::new_id,
   },
-  encryption::{
-    KeyCredential, base64url_to_array, encrypt_data, encryption_keys,
-  },
-  providers::ProviderCredential,
+  encryption::{base64url_to_array, encrypt_data, encryption_keys},
 };
 
 /// The local, self-loading kinds an inline credential may be
@@ -56,6 +54,47 @@ fn ensure_bootstrap_kind(
         must be encrypted under a local 'Disk' or 'Memory' kind key.",
         key.name,
         key.kind
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// The inline-credential request checks shared by create and
+/// update: remote kinds only, `certificate` only for OvhKms, and
+/// no mixing with credential file paths on the Core host.
+fn validate_inline_credential(
+  kind: EncryptionKeyKind,
+  inline: &KeyCredential,
+  has_file_paths: bool,
+) -> mogh_error::Result<()> {
+  if !matches!(
+    kind,
+    EncryptionKeyKind::OvhKms
+      | EncryptionKeyKind::Barbican
+      | EncryptionKeyKind::Vault
+  ) {
+    return Err(
+      anyhow!(
+        "'credential' / 'certificate' only apply to remote KMS kind keys"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if inline.certificate.is_some()
+    && !matches!(kind, EncryptionKeyKind::OvhKms)
+  {
+    return Err(
+      anyhow!("'certificate' only applies to 'OvhKms' kind keys")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if has_file_paths {
+    return Err(
+      anyhow!(
+        "An inline 'credential' / 'certificate' cannot be combined \
+        with credential file paths on the Core host"
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
@@ -144,41 +183,13 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     )?;
     let bootstrap_id = self.credential_encryption_key.take();
     if let Some(inline) = &inline {
-      if !matches!(
+      validate_inline_credential(
         self.kind,
-        EncryptionKeyKind::OvhKms
-          | EncryptionKeyKind::Barbican
-          | EncryptionKeyKind::Vault
-      ) {
-        return Err(
-          anyhow!(
-            "'credential' / 'certificate' only apply to remote KMS kind keys"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
-      if inline.certificate.is_some()
-        && !matches!(self.kind, EncryptionKeyKind::OvhKms)
-      {
-        return Err(
-          anyhow!(
-            "'certificate' only applies to 'OvhKms' kind keys"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
-      if token_path.is_some()
-        || certificate_path.is_some()
-        || certificate_key_path.is_some()
-      {
-        return Err(
-          anyhow!(
-            "An inline 'credential' / 'certificate' cannot be combined \
-            with credential file paths on the Core host"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
+        inline,
+        token_path.is_some()
+          || certificate_path.is_some()
+          || certificate_key_path.is_some(),
+      )?;
       if bootstrap_id.is_none() {
         return Err(
           anyhow!(
@@ -251,7 +262,8 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
             .status_code(StatusCode::BAD_REQUEST),
           );
         }
-        if certificate_key_path.is_some() && certificate_path.is_none()
+        if certificate_key_path.is_some()
+          && certificate_path.is_none()
         {
           return Err(
             anyhow!(
@@ -263,21 +275,22 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         let (token_source, certificate_source) = match &inline {
           Some(credential) => (
             credential.token.clone().map(ProviderCredential::Inline),
-            credential.certificate.clone().map(
-              crate::encryption::okms::CertificateSource::Inline,
-            ),
+            credential
+              .certificate
+              .clone()
+              .map(crate::clients::okms::CertificateSource::Inline),
           ),
           None => (
             token_path.clone().map(ProviderCredential::File),
             certificate_path.clone().map(|certificate_path| {
-              crate::encryption::okms::CertificateSource::Files {
+              crate::clients::okms::CertificateSource::Files {
                 certificate_path,
                 key_path: certificate_key_path.clone(),
               }
             }),
           ),
         };
-        let okms = crate::encryption::okms::Okms::new(
+        let okms = crate::clients::okms::Okms::new(
           endpoint.clone(),
           kms_id.clone(),
           key_id.clone(),
@@ -322,7 +335,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           ),
         };
         let barbican =
-          crate::encryption::barbican::Barbican::with_credential(
+          crate::clients::barbican::Barbican::with_credential(
             endpoint.clone(),
             auth_endpoint.clone(),
             kms_id.clone(),
@@ -372,7 +385,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
               .status_code(StatusCode::BAD_REQUEST)?,
           ),
         };
-        let vault = crate::providers::vault::Vault::new(
+        let vault = crate::clients::vault::Vault::new(
           endpoint
             .as_deref()
             .context("Vault kind requires 'endpoint'")
@@ -603,48 +616,25 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       self.certificate_key.take(),
     )?;
     let bootstrap_id = self.credential_encryption_key.take();
-    let clear_credential =
-      self.clear_credential.take().unwrap_or_default();
-    let credential = if let Some(inline) = inline {
-      if !matches!(
+    let credential = if let Some(mut inline) = inline {
+      validate_inline_credential(
         encryption_key.kind,
-        EncryptionKeyKind::OvhKms
-          | EncryptionKeyKind::Barbican
-          | EncryptionKeyKind::Vault
-      ) {
-        return Err(
-          anyhow!(
-            "'credential' / 'certificate' only apply to remote KMS kind keys"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
-      if inline.certificate.is_some()
-        && !matches!(encryption_key.kind, EncryptionKeyKind::OvhKms)
+        &inline,
+        self.token_path.is_some() || certificate_field,
+      )?;
+      // OvhKms stores token and certificate as one blob: a
+      // partial update merges with the stored parts, so supplying
+      // a fresh token does not wipe the stored certificate.
+      if matches!(encryption_key.kind, EncryptionKeyKind::OvhKms)
+        && encryption_key.credential_set
+        && (inline.token.is_none() || inline.certificate.is_none())
+        && let Some(stored) =
+          crate::encryption::resolve_key_credential(&encryption_key)
+            .await?
       {
-        return Err(
-          anyhow!(
-            "'certificate' only applies to 'OvhKms' kind keys"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
-      if self.token_path.is_some() || certificate_field {
-        return Err(
-          anyhow!(
-            "An inline 'credential' / 'certificate' cannot be combined \
-            with credential file paths on the Core host"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
-      if clear_credential {
-        return Err(
-          anyhow!(
-            "'clear_credential' cannot be combined with an inline 'credential' / 'certificate'"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
+        inline.token = inline.token.or(stored.token);
+        inline.certificate =
+          inline.certificate.or(stored.certificate);
       }
       let bootstrap_id = bootstrap_id
         .or_else(|| encryption_key.credential_encryption_key.clone())
@@ -653,10 +643,9 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
           the local 'Disk' or 'Memory' kind key to encrypt the credential under",
         )
         .status_code(StatusCode::BAD_REQUEST)?;
-      let bootstrap = query::encryption_key::get_encryption_key(
-        &bootstrap_id.0,
-      )
-      .await?;
+      let bootstrap =
+        query::encryption_key::get_encryption_key(&bootstrap_id.0)
+          .await?;
       ensure_bootstrap_kind(&bootstrap)?;
       let payload = serde_json::to_vec(&inline)
         .context("Failed to serialize encryption key credential")?;
@@ -672,7 +661,12 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         )
       })?;
       UpdateKeyCredential::Inline(bootstrap.id, encrypted)
-    } else if clear_credential {
+    } else if (self.token_path.is_some() || certificate_field)
+      && encryption_key.credential_set
+    {
+      // Providing credential file paths switches the key off
+      // (and clears) its stored inline credential — otherwise the
+      // stored credential would silently keep winning.
       UpdateKeyCredential::Clear
     } else {
       if bootstrap_id.is_some() {
@@ -716,10 +710,10 @@ impl Resolve<WriteArgs> for UpdateEncryptionKeyCredentialKey {
     )
     .await?;
     ensure_bootstrap_kind(&bootstrap)?;
-    let current = encryption_key
-      .credential_encryption_key
-      .as_ref()
-      .context("Encryption key has a credential but no bootstrap key")?;
+    let current =
+      encryption_key.credential_encryption_key.as_ref().context(
+        "Encryption key has a credential but no bootstrap key",
+      )?;
 
     // Re encrypt the envelope key with the new master key.
     let data = crate::encryption::rotate_encryption_key(
@@ -989,8 +983,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       nodes: nodes + nodes_repointed as u32,
       secrets: secrets + secrets_repointed as u32,
       checkpoints,
-      secret_providers: secret_providers
-        + providers_repointed as u32,
+      secret_providers: secret_providers + providers_repointed as u32,
       encryption_keys: moved_encryption_keys,
     })
   }

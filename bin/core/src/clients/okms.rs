@@ -1,11 +1,11 @@
-use std::time::Duration;
-
 use cicada_client::entities::encryption_key::EncryptionKeyRecord;
 use data_encoding::BASE64;
 use mogh_error::anyhow::{Context as _, anyhow};
 use serde::{Deserialize, Serialize};
 
-use crate::{encryption::KeyCredential, providers::ProviderCredential};
+use crate::clients::{
+  KeyCredential, ProviderCredential, ensure_success,
+};
 
 /// The mTLS identity source: PEM files on the Core host (with the
 /// private key appended from its own file when split out), or the
@@ -28,9 +28,10 @@ impl CertificateSource {
         certificate_path,
         key_path,
       } => {
-        let mut pem = tokio::fs::read(certificate_path)
-          .await
-          .context("Failed to read OVH KMS access certificate file")?;
+        let mut pem =
+          tokio::fs::read(certificate_path).await.context(
+            "Failed to read OVH KMS access certificate file",
+          )?;
         if let Some(key_path) = key_path {
           let key = tokio::fs::read(key_path).await.context(
             "Failed to read OVH KMS access certificate key file",
@@ -174,13 +175,11 @@ impl Okms {
       .send()
       .await
       .context("Failed to reach OVH KMS endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "OVH KMS {operation} failed | {status} | {body}"
-      ));
-    }
+    let response = ensure_success(
+      response,
+      &format!("OVH KMS {operation} failed"),
+    )
+    .await?;
     response
       .json()
       .await
@@ -190,8 +189,7 @@ impl Okms {
   async fn client(
     &self,
   ) -> mogh_error::anyhow::Result<reqwest::Client> {
-    let mut builder =
-      reqwest::Client::builder().timeout(Duration::from_secs(30));
+    let mut builder = crate::clients::http_client_builder();
     if let Some(certificate) = &self.certificate {
       // Identity::from_pem takes the certificate and private key
       // as blocks of a single buffer.

@@ -82,10 +82,13 @@ pub struct UpdateSecret {
   /// The secret id
   pub id: SecretId,
   /// The name of the secret
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The environment the secret belongs to.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub environment: Option<String>,
   /// A description for the secret
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub description: Option<String>,
 }
 
@@ -121,10 +124,13 @@ pub struct UpdateSecretData {
   /// The secret data
   pub data: String,
   /// Optionally update the encryption key used as master in the envelope encryption.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
   /// Save the checkpoint with this name.
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_name: Option<String>,
   /// Save the checkpoint with this description
+  #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_description: Option<String>,
 }
 

@@ -56,20 +56,31 @@ fn get_opt_ts(
   r.try_get::<Option<DateTime<Utc>>, _>(col)
 }
 
-/// Read the encrypted data envelope columns, if set (all-or-none
-/// enforced by a CHECK constraint).
-fn opt_encrypted_data(
+/// Read a four-column encrypted envelope by its column prefix
+/// (`data` for entity data, `credential` for inline credentials),
+/// if set (all-or-none enforced by CHECK constraints).
+pub fn opt_envelope(
   r: &PgRow,
+  prefix: &str,
 ) -> sqlx::Result<Option<EncryptedData>> {
-  let Some(key) = r.try_get::<Option<String>, _>("data_key")? else {
+  let Some(key) =
+    r.try_get::<Option<String>, _>(format!("{prefix}_key").as_str())?
+  else {
     return Ok(None);
   };
   Ok(Some(EncryptedData {
     key,
-    key_nonce: r.try_get("data_key_nonce")?,
-    data: r.try_get("data_data")?,
-    data_nonce: r.try_get("data_data_nonce")?,
+    key_nonce: r.try_get(format!("{prefix}_key_nonce").as_str())?,
+    data: r.try_get(format!("{prefix}_data").as_str())?,
+    data_nonce: r.try_get(format!("{prefix}_data_nonce").as_str())?,
   }))
+}
+
+/// Read the encrypted data envelope columns, if set.
+fn opt_encrypted_data(
+  r: &PgRow,
+) -> sqlx::Result<Option<EncryptedData>> {
+  opt_envelope(r, "data")
 }
 
 pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
@@ -463,9 +474,8 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
       let kind = kind
         .parse::<cicada_client::entities::log::LogTargetKind>()
         .context("Invalid LogTargetKind in database")?;
-      let id = r
-        .try_get::<Option<Uuid>, _>("target_id")?
-        .and_then(|id| {
+      let id =
+        r.try_get::<Option<Uuid>, _>("target_id")?.and_then(|id| {
           kind.id_prefix().map(|prefix| encode(prefix, id.as_u128()))
         });
       mogh_error::Result::Ok(LogTarget {

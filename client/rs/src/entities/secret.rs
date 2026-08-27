@@ -95,6 +95,22 @@ pub struct SecretRecord {
   pub updated_at: Iso8601Timestamp,
 }
 
+impl SecretRecord {
+  pub fn into_entity(self, data: Option<String>) -> SecretEntity {
+    SecretEntity {
+      id: self.id,
+      name: self.name,
+      environment: self.environment,
+      description: self.description,
+      encryption_key: self.encryption_key,
+      archived: self.archived,
+      created_at: self.created_at,
+      updated_at: self.updated_at,
+      data,
+    }
+  }
+}
+
 #[typeshare(serialized_as = "string")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

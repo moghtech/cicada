@@ -69,14 +69,19 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.CertificatePath = types.StringPointerValue(k.CertificatePath)
 	m.CertificateKeyPath = types.StringPointerValue(k.CertificateKeyPath)
 	m.CredentialEncryptionKey = types.StringPointerValue(k.CredentialEncryptionKey)
-	if k.Initialized != nil {
-		m.Initialized = types.BoolValue(*k.Initialized)
-	} else {
-		// Disk and Database keys are always usable.
-		m.Initialized = types.BoolValue(k.Kind != "Memory" && k.Kind != "OvhKms" && k.Kind != "Barbican" && k.Kind != "Vault")
-	}
+	m.Initialized = initializedValue(k)
 	m.CreatedAt = types.StringValue(k.CreatedAt)
 	m.UpdatedAt = types.StringValue(k.UpdatedAt)
+}
+
+// initializedValue maps the API's `initialized`: reported for
+// Memory and remote KMS kinds, and always true for the local
+// self-loading kinds (which do not track initialization).
+func initializedValue(k *client.EncryptionKey) types.Bool {
+	if k.Initialized != nil {
+		return types.BoolValue(*k.Initialized)
+	}
+	return types.BoolValue(k.Kind != "Memory" && k.Kind != "OvhKms" && k.Kind != "Barbican" && k.Kind != "Vault")
 }
 
 func (r *encryptionKeyResource) Metadata(_ context.Context, req resource.MetadataRequest, res *resource.MetadataResponse) {
@@ -99,8 +104,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"ref on the database row, fetched (authenticated against Keystone with an application " +
 			"credential) on first use after each Cicada Core startup.\n" +
 			"- `Vault` keys are stored as a KV v2 secret in a HashiCorp Vault or OpenBao (identical API), " +
-			"keeping only the KV location on the database row, fetched (authenticated with a token file on " +
-			"the Cicada Core host) on first use after each Cicada Core startup.\n\n" +
+			"keeping only the KV location on the database row, fetched (authenticated with a token) on " +
+			"first use after each Cicada Core startup.\n\n" +
 			"Remote kinds supply their KMS credential exactly one of two ways: `credential` (plus " +
 			"`certificate` / `certificate_key` for `OvhKms` mTLS), stored on the Cicada database envelope " +
 			"encrypted under a local `credential_encryption_key` bootstrap key (`Disk` or `Memory` kind); " +
@@ -114,7 +119,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"filesystem / node / secret before the old key is destroyed; `create_before_destroy` gives " +
 			"exactly that ordering (with Terraform's default ordering the delete runs first and fails). " +
 			"Because key names are unique and both keys briefly coexist, rotate to a **new** `name` as well. " +
-			"A destroy archives the key (Cicada's archive-before-delete); permanently delete it from the Archive page.",
+			"A destroy archives the key (Cicada's archive-before-delete); permanently delete it from the Archive page.\n\n" +
+			"~> `terraform import` of a `Vault` kind key cannot recover `path` (the API never returns the KV " +
+			"location), so the first plan against a config with `path` set schedules a replacement. Prefer " +
+			"managing Vault keys from creation.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The encryption key id (`enckey_...`).",
@@ -239,7 +247,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"initialized": schema.BoolAttribute{
 				MarkdownDescription: "Whether the key is currently loaded in Core memory (`Memory` keys need " +
-					"initialization after restart; `OvhKms` keys load themselves on first use).",
+					"initialization after restart; remote KMS kinds load themselves on first use).",
 				Computed:      true,
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
@@ -267,12 +275,12 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	if plan.Kind.ValueString() == "Memory" && !plan.Key.IsNull() {
-		res.Diagnostics.AddAttributeError(path.Root("key"), "Key is only valid for Disk and Database encryption keys",
+		res.Diagnostics.AddAttributeError(path.Root("key"), "Key is not valid for Memory encryption keys",
 			"`Memory` keys are initialized at runtime through the API, not at creation.")
 		return
 	}
 	if plan.Kind.ValueString() == "OvhKms" && !plan.Key.IsNull() {
-		res.Diagnostics.AddAttributeError(path.Root("key"), "Key is only valid for Disk and Database encryption keys",
+		res.Diagnostics.AddAttributeError(path.Root("key"), "Key is not valid for OvhKms encryption keys",
 			"`OvhKms` keys are generated inside the KMS. Migrate existing data with key rotation instead.")
 		return
 	}
@@ -433,18 +441,15 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	// keeps the stored credential in sync and applies source /
 	// bootstrap key changes.
 	inlinePlan := !plan.Credential.IsNull() || !plan.Certificate.IsNull()
-	wasInline := !state.Credential.IsNull() || !state.Certificate.IsNull()
 	if inlinePlan {
 		body["credential"] = optString(plan.Credential)
 		body["certificate"] = optString(plan.Certificate)
 		body["certificate_key"] = optString(plan.CertificateKey)
 		body["credential_encryption_key"] = optString(plan.CredentialEncryptionKey)
 	} else if remote {
-		if wasInline {
-			// Switched back to credential files: clear the stored
-			// inline credential alongside setting the paths.
-			body["clear_credential"] = true
-		}
+		// Sending the file paths also clears any stored inline
+		// credential server side, covering the switch back from
+		// `credential` to files.
 		body["token_path"] = optString(plan.TokenPath)
 		if kind == "OvhKms" {
 			body["certificate_path"] = optString(plan.CertificatePath)

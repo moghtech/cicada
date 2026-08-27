@@ -77,6 +77,46 @@ pub fn resolve_secret_values(
 ///
 /// 🚨 This does not check the client is permitted the environments,
 /// see [crate::permission::client_interpolation].
+/// The replacement for a captured name that resolved to no value,
+/// per its `:` missing-behavior suffix: `-default` substitutes the
+/// default, `?message` and no suffix record an interpolation error
+/// (anything else records an invalid-behavior error).
+fn missing_value(
+  secret_name: &str,
+  missing_behavior: &str,
+  errors: &mut Vec<String>,
+) -> String {
+  if let Some(default) = missing_behavior.strip_prefix('-') {
+    trace!(name = secret_name, "Using 'default' missing behavior");
+    return default.trim().to_string();
+  }
+  if let Some(message) = missing_behavior.strip_prefix('?') {
+    trace!(
+      name = secret_name,
+      "Using 'error message' missing behavior"
+    );
+    errors.push(format!(
+      "Missing secret '{secret_name}' with message: {}",
+      message.trim()
+    ));
+    return Default::default();
+  }
+  if missing_behavior.is_empty() {
+    trace!(name = secret_name, "Using 'none' missing behavior");
+    errors.push(format!("Missing secret '{secret_name}'"));
+    return Default::default();
+  }
+  trace!(
+    name = secret_name,
+    behavior = missing_behavior,
+    "Got invalid missing behavior"
+  );
+  errors.push(format!(
+    "Missing secret '{secret_name}' with invalid missing behavior: {missing_behavior}"
+  ));
+  Default::default()
+}
+
 pub async fn interpolate_secrets(
   data: String,
   mode: InterpolationMode,
@@ -196,85 +236,45 @@ pub async fn interpolate_secrets(
 
   let mut errors = Vec::new();
 
-  let res =
-    var_regex.replace_all(&data, |caps: &regex::Captures| {
-      // Escaped $${...} -> literal ${...}
-      if caps.get(1).is_some() {
-        trace!("Unescaping variable {}", &caps[2]);
-        let unescaped = match mode {
-          InterpolationMode::Brackets => format!("[[{}]]", &caps[2]),
-          InterpolationMode::CurlyBrackets => format!("{{{{{}}}}}", &caps[2]),
-          InterpolationMode::EnvVar => format!("${{{}}}", &caps[2]),
-          InterpolationMode::Disabled | InterpolationMode::Inherit => unreachable!(),
-        };
-        return unescaped;
-      }
+  let res = var_regex.replace_all(&data, |caps: &regex::Captures| {
+    // Escaped $${...} -> literal ${...}
+    if caps.get(1).is_some() {
+      trace!("Unescaping variable {}", &caps[2]);
+      let unescaped = match mode {
+        InterpolationMode::Brackets => format!("[[{}]]", &caps[2]),
+        InterpolationMode::CurlyBrackets => {
+          format!("{{{{{}}}}}", &caps[2])
+        }
+        InterpolationMode::EnvVar => format!("${{{}}}", &caps[2]),
+        InterpolationMode::Disabled | InterpolationMode::Inherit => {
+          unreachable!()
+        }
+      };
+      return unescaped;
+    }
 
-      let capture = caps[2].trim();
+    let capture = caps[2].trim();
 
-      let (secret_name, missing_behavior) =
-        capture.split_once(':')
-        .map(|(name, behavior)| (name.trim(), behavior.trim()))
-        .unwrap_or((capture, ""));
+    let (secret_name, missing_behavior) = capture
+      .split_once(':')
+      .map(|(name, behavior)| (name.trim(), behavior.trim()))
+      .unwrap_or((capture, ""));
 
-      trace!(
-        name = secret_name,
-        behavior = missing_behavior,
-        "Got secret name and missing behavior"
-      );
+    trace!(
+      name = secret_name,
+      behavior = missing_behavior,
+      "Got secret name and missing behavior"
+    );
 
-      if let Some(value) = secrets.get(secret_name) {
-        trace!(name = secret_name, "Found secret");
-        return value.clone();
-      }
+    if let Some(value) = secrets.get(secret_name) {
+      trace!(name = secret_name, "Found secret");
+      return value.clone();
+    }
 
-      trace!(
-        name = secret_name,
-        "Did not find matching secret"
-      );
+    trace!(name = secret_name, "Did not find matching secret");
 
-      // Handle missing behavior
-      if let Some(missing_behavior) = missing_behavior.strip_prefix('-') {
-        trace!(
-          name = secret_name,
-          "Using 'default' missing behavior"
-        );
-        // Provide the rest of this value as default
-        return missing_behavior.trim().to_string();
-      }
-
-      if let Some(missing_behavior) = missing_behavior.strip_prefix('?') {
-        trace!(
-          name = secret_name,
-          "Using 'error message' missing behavior"
-        );
-        errors.push(format!(
-          "Missing secret '{secret_name}' with message: {}",
-          missing_behavior[1..].trim()
-        ));
-        return Default::default();
-      }
-
-      if missing_behavior.is_empty() {
-        trace!(
-          name = secret_name,
-          "Using 'none' missing behavior"
-        );
-        errors.push(format!(
-          "Missing secret '{secret_name}'"
-        ));
-        return Default::default();
-      }
-
-      trace!(
-        name = secret_name,
-        behavior = missing_behavior,
-        "Got invalid missing behavior"
-      );
-
-      errors.push(format!("Missing secret '{secret_name}' with invalid missing behavior: {missing_behavior}"));
-      Default::default()
-    });
+    missing_value(secret_name, missing_behavior, &mut errors)
+  });
 
   if errors.is_empty() {
     Ok(res.to_string())
@@ -442,5 +442,41 @@ mod tests {
       &provider_values,
     );
     assert!(values.is_empty());
+  }
+
+  #[test]
+  fn missing_behaviors_resolve_and_never_panic() {
+    let mut errors = Vec::new();
+    // Default substitutes without recording an error.
+    assert_eq!(
+      missing_value("A", "-fallback", &mut errors),
+      "fallback"
+    );
+    assert_eq!(missing_value("A", "-", &mut errors), "");
+    assert!(errors.is_empty());
+    // Message keeps its full text (regression: the first character
+    // was sliced off, and an empty message panicked).
+    missing_value("A", "?set this in vault", &mut errors);
+    assert_eq!(
+      errors.pop().unwrap(),
+      "Missing secret 'A' with message: set this in vault"
+    );
+    missing_value("A", "?", &mut errors);
+    assert_eq!(
+      errors.pop().unwrap(),
+      "Missing secret 'A' with message: "
+    );
+    missing_value("A", "?é", &mut errors);
+    assert_eq!(
+      errors.pop().unwrap(),
+      "Missing secret 'A' with message: é"
+    );
+    // No suffix and invalid suffix record errors.
+    missing_value("A", "", &mut errors);
+    assert_eq!(errors.pop().unwrap(), "Missing secret 'A'");
+    missing_value("A", "!x", &mut errors);
+    assert!(
+      errors.pop().unwrap().contains("invalid missing behavior")
+    );
   }
 }

@@ -63,6 +63,7 @@ export const OvhKms: EncryptionKeyKindModule = {
         ? "Certificate key requires a certificate path"
         : null,
   },
+  secretFields: ["credential", "certificate", "certificate_key"],
   // The create response returns the raw key once, worth saving as a
   // disaster recovery backup in case KMS access is ever lost.
   showCreatedKey: true,

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::time::Duration;
 
 use cicada_client::entities::{
   encryption_key::EncryptionKeyRecord,
@@ -9,7 +8,9 @@ use mogh_error::anyhow::{Context as _, anyhow};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::providers::ProviderCredential;
+use crate::clients::{
+  ProviderCredential, ensure_success, http_client,
+};
 
 /// The KV field holding a Vault encryption key's base64url master key.
 const KEY_FIELD: &str = "key";
@@ -60,7 +61,7 @@ impl Vault {
   /// bootstrap key), or the `token_path` file.
   pub fn from_encryption_key(
     record: &EncryptionKeyRecord,
-    credential: Option<crate::encryption::KeyCredential>,
+    credential: Option<crate::clients::KeyCredential>,
   ) -> mogh_error::anyhow::Result<Vault> {
     let token = match credential.and_then(|c| c.token) {
       Some(token) => ProviderCredential::Inline(token),
@@ -178,7 +179,7 @@ impl Vault {
         "Vault encryption key 'path' needs the full location of the key secret (`mount/sub/path`)"
       ));
     }
-    let client = client()?;
+    let client = http_client("Vault")?;
     let token = self.token().await?;
     let response = client
       .post(format!(
@@ -190,13 +191,7 @@ impl Vault {
       .send()
       .await
       .context("Failed to reach Vault endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "Vault store key failed | {status} | {body}"
-      ));
-    }
+    ensure_success(response, "Vault store key failed").await?;
     Ok(())
   }
 
@@ -217,7 +212,7 @@ impl Vault {
 
   /// Verify the endpoint / token without reading any secret.
   pub async fn probe(&self) -> mogh_error::anyhow::Result<()> {
-    let client = client()?;
+    let client = http_client("Vault")?;
     let token = self.token().await?;
     let response = client
       .get(format!("{}/v1/auth/token/lookup-self", self.endpoint))
@@ -225,11 +220,7 @@ impl Vault {
       .send()
       .await
       .context("Failed to reach Vault endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!("Vault probe failed | {status} | {body}"));
-    }
+    ensure_success(response, "Vault probe failed").await?;
     Ok(())
   }
 
@@ -241,7 +232,7 @@ impl Vault {
   ) -> mogh_error::anyhow::Result<
     Option<HashMap<String, serde_json::Value>>,
   > {
-    let client = client()?;
+    let client = http_client("Vault")?;
     let token = self.token().await?;
     let response = client
       .get(format!("{}/v1/{}/data/{path}", self.endpoint, self.mount))
@@ -249,16 +240,11 @@ impl Vault {
       .send()
       .await
       .context("Failed to reach Vault endpoint")?;
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
       return Ok(None);
     }
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "Vault read KV secret failed | {status} | {body}"
-      ));
-    }
+    let response =
+      ensure_success(response, "Vault read KV secret failed").await?;
     let res: ReadKvResponse = response
       .json()
       .await
@@ -293,7 +279,7 @@ impl Vault {
       .value()
       .await
       .context("Failed to read Vault AppRole secret id")?;
-    let response = client()?
+    let response = http_client("Vault")?
       .post(format!("{}/v1/auth/approle/login", self.endpoint))
       .json(&json!({
         "role_id": role_id,
@@ -302,13 +288,8 @@ impl Vault {
       .send()
       .await
       .context("Failed to reach Vault endpoint")?;
-    let status = response.status();
-    if !status.is_success() {
-      let body = response.text().await.unwrap_or_default();
-      return Err(anyhow!(
-        "Vault AppRole login failed | {status} | {body}"
-      ));
-    }
+    let response =
+      ensure_success(response, "Vault AppRole login failed").await?;
     let res: ApproleLoginResponse = response
       .json()
       .await
@@ -324,13 +305,6 @@ fn json_value(value: serde_json::Value) -> String {
     serde_json::Value::String(s) => s,
     value => value.to_string(),
   }
-}
-
-fn client() -> mogh_error::anyhow::Result<reqwest::Client> {
-  reqwest::Client::builder()
-    .timeout(Duration::from_secs(30))
-    .build()
-    .context("Failed to build Vault http client")
 }
 
 #[derive(Deserialize)]
