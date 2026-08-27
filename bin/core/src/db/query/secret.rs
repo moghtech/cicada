@@ -12,7 +12,8 @@ use cicada_client::{
     typeid::ResourceId as _,
   },
 };
-use mogh_error::{  AddStatusCode, AddStatusCodeError as _, StatusCode,
+use mogh_error::{
+  AddStatusCode, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use uuid::Uuid;
@@ -130,6 +131,9 @@ pub async fn list_environments(
   .fetch_all(pool())
   .await
   .context("Failed to query policies for environments")?;
+  let claims =
+    crate::db::query::secret_provider::list_environment_claims()
+      .await?;
 
   // BTreeMap for deterministic ordering by environment name.
   let mut environments: BTreeMap<String, EnvironmentEntity> =
@@ -145,6 +149,12 @@ pub async fn list_environments(
         .policies
         .push(PolicyId::from_u128(id.as_u128()));
     }
+  }
+  // An environment claimed by a provider exists even with no
+  // local secrets or policies referencing it.
+  for (name, provider) in claims {
+    environment_entry(&mut environments, name).provider =
+      Some(provider);
   }
   Ok(
     page.slice(
@@ -180,7 +190,15 @@ pub async fn get_environment(
   .fetch_all(pool())
   .await
   .context("Failed to query policies for environment")?;
-  if secrets.is_empty() && policies.is_empty() {
+  let provider = sqlx::query_scalar::<_, Uuid>(
+    "SELECT provider_id FROM secret_provider_environments
+     WHERE environment = $1",
+  )
+  .bind(name)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query provider claim for environment")?;
+  if secrets.is_empty() && policies.is_empty() && provider.is_none() {
     return Err(
       anyhow!("No environment named {name} is in use")
         .status_code(StatusCode::NOT_FOUND),
@@ -196,6 +214,11 @@ pub async fn get_environment(
       .into_iter()
       .map(|id| PolicyId::from_u128(id.as_u128()))
       .collect(),
+    provider: provider.map(|id| {
+      cicada_client::entities::secret_provider::SecretProviderId::from_u128(
+        id.as_u128(),
+      )
+    }),
     // Filled in per client by the api layer
     read: false,
     write: false,
@@ -211,6 +234,7 @@ fn environment_entry(
       name: name.clone(),
       secrets: Vec::new(),
       policies: Vec::new(),
+      provider: None,
       // Filled in per client by the api layer
       read: false,
       write: false,

@@ -71,6 +71,12 @@ export function useOmniSearch(): {
             onClick: () => nav("/secrets"),
           },
           {
+            id: "Providers",
+            label: "Providers",
+            leftSection: <ICONS.SecretProvider size="1.3rem" />,
+            onClick: () => nav("/secret-providers"),
+          },
+          {
             id: "Encryption",
             label: "Encryption",
             leftSection: <ICONS.EncryptionKey size="1.3rem" />,
@@ -128,6 +134,17 @@ export function useOmniSearch(): {
             label: secret.name,
             onClick: () => nav(`/secrets/${secret.id}`),
             leftSection: <ICONS.Secret size="1.3rem" />,
+          })) ?? [],
+      },
+
+      {
+        group: "Providers",
+        actions:
+          data?.secret_providers?.map((provider) => ({
+            id: provider.id,
+            label: provider.name,
+            onClick: () => nav(`/secret-providers/${provider.id}`),
+            leftSection: <ICONS.SecretProvider size="1.3rem" />,
           })) ?? [],
       },
 

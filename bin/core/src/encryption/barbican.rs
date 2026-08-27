@@ -1,6 +1,9 @@
 use std::time::Duration;
 
-use cicada_client::entities::encryption_key::EncryptionKeyRecord;
+use cicada_client::entities::{
+  encryption_key::EncryptionKeyRecord,
+  secret_provider::SecretProviderRecord,
+};
 use mogh_error::anyhow::{Context as _, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +33,17 @@ impl Barbican {
       record.auth_endpoint.clone(),
       record.kms_id.clone(),
       record.token_path.clone(),
+    )
+  }
+
+  pub fn from_provider(
+    record: &SecretProviderRecord,
+  ) -> mogh_error::anyhow::Result<Barbican> {
+    Barbican::new(
+      Some(record.endpoint.clone()),
+      record.auth_endpoint.clone(),
+      record.credential_id.clone(),
+      Some(record.token_path.clone()),
     )
   }
 
@@ -127,6 +141,20 @@ impl Barbican {
       .context("Failed to read Barbican secret payload")
   }
 
+  /// An authenticated session, acquiring the Keystone token once —
+  /// secret provider resolution makes several calls per pass.
+  pub async fn session(
+    &self,
+  ) -> mogh_error::anyhow::Result<BarbicanSession> {
+    let client = client()?;
+    let token = self.token(&client).await?;
+    Ok(BarbicanSession {
+      client,
+      token,
+      endpoint: self.endpoint.clone(),
+    })
+  }
+
   /// Obtain a Keystone token using the application credential.
   async fn token(
     &self,
@@ -169,6 +197,106 @@ impl Barbican {
       .map(ToString::to_string)
       .context("Keystone response missing X-Subject-Token header")
   }
+}
+
+/// A Key Manager session holding one Keystone token for many calls.
+pub struct BarbicanSession {
+  client: reqwest::Client,
+  token: String,
+  endpoint: String,
+}
+
+impl BarbicanSession {
+  /// Payload of the newest secret with the exact name, or None
+  /// when the Key Manager holds no secret with the name.
+  pub async fn fetch_secret_by_name(
+    &self,
+    name: &str,
+  ) -> mogh_error::anyhow::Result<Option<String>> {
+    let response = self
+      .client
+      .get(format!("{}/v1/secrets", self.endpoint))
+      .query(&[
+        ("name", name),
+        ("limit", "1"),
+        ("sort", "created:desc"),
+      ])
+      .header("X-Auth-Token", &self.token)
+      .send()
+      .await
+      .context("Failed to reach Barbican endpoint")?;
+    let status = response.status();
+    if !status.is_success() {
+      let body = response.text().await.unwrap_or_default();
+      return Err(anyhow!(
+        "Barbican list secrets failed | {status} | {body}"
+      ));
+    }
+    let res: ListSecretsResponse = response
+      .json()
+      .await
+      .context("Failed to parse Barbican list secrets response")?;
+    let Some(secret) = res.secrets.first() else {
+      return Ok(None);
+    };
+    let id = secret
+      .secret_ref
+      .trim_end_matches('/')
+      .rsplit('/')
+      .next()
+      .context("Invalid Barbican secret ref")?;
+    let response = self
+      .client
+      .get(format!("{}/v1/secrets/{id}/payload", self.endpoint))
+      .header("X-Auth-Token", &self.token)
+      .header("Accept", "text/plain")
+      .send()
+      .await
+      .context("Failed to reach Barbican endpoint")?;
+    let status = response.status();
+    if !status.is_success() {
+      let body = response.text().await.unwrap_or_default();
+      return Err(anyhow!(
+        "Barbican fetch secret payload failed | {status} | {body}"
+      ));
+    }
+    response
+      .text()
+      .await
+      .context("Failed to read Barbican secret payload")
+      .map(Some)
+  }
+
+  /// Cheap authenticated probe of the Key Manager.
+  pub async fn probe(&self) -> mogh_error::anyhow::Result<()> {
+    let response = self
+      .client
+      .get(format!("{}/v1/secrets", self.endpoint))
+      .query(&[("limit", "1")])
+      .header("X-Auth-Token", &self.token)
+      .send()
+      .await
+      .context("Failed to reach Barbican endpoint")?;
+    let status = response.status();
+    if !status.is_success() {
+      let body = response.text().await.unwrap_or_default();
+      return Err(anyhow!(
+        "Barbican probe failed | {status} | {body}"
+      ));
+    }
+    Ok(())
+  }
+}
+
+#[derive(Deserialize)]
+struct ListSecretsResponse {
+  #[serde(default)]
+  secrets: Vec<ListSecretsEntry>,
+}
+
+#[derive(Deserialize)]
+struct ListSecretsEntry {
+  secret_ref: String,
 }
 
 fn client() -> mogh_error::anyhow::Result<reqwest::Client> {

@@ -27,6 +27,7 @@ pub mod onboarding_key;
 pub mod policy;
 pub mod search;
 pub mod secret;
+pub mod secret_provider;
 pub mod user;
 
 pub struct ReadArgs {
@@ -93,6 +94,11 @@ enum ReadRequest {
   ListEnvironments(ListEnvironments),
   GetEnvironment(GetEnvironment),
   ListArchivedSecrets(ListArchivedSecrets),
+
+  // ==== SECRET PROVIDER ====
+  ListSecretProviders(ListSecretProviders),
+  ListArchivedSecretProviders(ListArchivedSecretProviders),
+  GetSecretProvider(GetSecretProvider),
 
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys(ListEncryptionKeys),

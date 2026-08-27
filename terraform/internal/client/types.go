@@ -79,6 +79,23 @@ type EncryptionKey struct {
 	UpdatedAt          string  `json:"updated_at"`
 }
 
+type SecretProvider struct {
+	Id           string   `json:"id"`
+	Name         string   `json:"name"`
+	Kind         string   `json:"kind"`
+	Mode         string   `json:"mode"`
+	Environments []string `json:"environments"`
+	Endpoint     string   `json:"endpoint"`
+	AuthEndpoint *string  `json:"auth_endpoint"`
+	CredentialId *string  `json:"credential_id"`
+	TokenPath    string   `json:"token_path"`
+	Path         string   `json:"path"`
+	Field        *string  `json:"field"`
+	CacheTtlSecs int64    `json:"cache_ttl_secs"`
+	CreatedAt    string   `json:"created_at"`
+	UpdatedAt    string   `json:"updated_at"`
+}
+
 type OnboardingKey struct {
 	Id        string   `json:"id"`
 	Name      string   `json:"name"`
@@ -111,6 +128,7 @@ type Environment struct {
 	Name     string   `json:"name"`
 	Secrets  []string `json:"secrets"`
 	Policies []string `json:"policies"`
+	Provider *string  `json:"provider"`
 	Read     bool     `json:"read"`
 	Write    bool     `json:"write"`
 }

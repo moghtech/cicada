@@ -8,6 +8,7 @@ use crate::{
     encryption_key::EncryptionKeyEntity,
     filesystem::FilesystemRecord, node::NodeListItem,
     policy::PolicyRecord, secret::SecretListItem,
+    secret_provider::SecretProviderRecord,
   },
 };
 
@@ -45,6 +46,7 @@ pub struct Search {
 pub struct SearchResponse {
   pub encryption_keys: Vec<EncryptionKeyEntity>,
   pub secrets: Vec<SecretListItem>,
+  pub secret_providers: Vec<SecretProviderRecord>,
   pub filesystems: Vec<FilesystemRecord>,
   pub nodes: Vec<NodeListItem>,
   pub policies: Vec<PolicyRecord>,

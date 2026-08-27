@@ -12,6 +12,7 @@ mod db;
 mod encryption;
 mod interpolate;
 mod permission;
+mod providers;
 
 async fn app() -> mogh_error::Result<()> {
   let startup_span = info_span!("CoreStartup");

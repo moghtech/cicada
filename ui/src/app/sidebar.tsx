@@ -25,6 +25,7 @@ export default function Sidebar({ close }: { close: () => void }) {
     location.pathname.startsWith("/policies");
   const encryptionPage = location.pathname.startsWith("/encryption-keys");
   const secretPage = location.pathname.startsWith("/secrets");
+  const providerPage = location.pathname.startsWith("/secret-providers");
   const filesystemPage = location.pathname.startsWith("/filesystems");
   const archivePage = location.pathname.startsWith("/archive");
   const { filesystem: selectedFilesystem, inode: _selectedInode } =
@@ -71,6 +72,14 @@ export default function Sidebar({ close }: { close: () => void }) {
             close={close}
           >
             Secrets
+          </SidebarLink>
+          <SidebarLink
+            selected={providerPage}
+            to="/secret-providers"
+            icon={ICONS.SecretProvider}
+            close={close}
+          >
+            Providers
           </SidebarLink>
           <SidebarLink
             selected={encryptionPage}

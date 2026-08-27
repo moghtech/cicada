@@ -22,6 +22,7 @@ pub mod node;
 pub mod onboarding_key;
 pub mod policy;
 pub mod secret;
+pub mod secret_provider;
 pub mod user;
 
 pub struct WriteArgs {
@@ -92,6 +93,14 @@ pub enum WriteRequest {
   DeleteSecret(DeleteSecret),
   BatchDeleteSecrets(BatchDeleteSecrets),
   RestoreSecret(RestoreSecret),
+
+  // ==== SECRET PROVIDER ====
+  CreateSecretProvider(CreateSecretProvider),
+  UpdateSecretProvider(UpdateSecretProvider),
+  TestSecretProvider(TestSecretProvider),
+  DeleteSecretProvider(DeleteSecretProvider),
+  BatchDeleteSecretProviders(BatchDeleteSecretProviders),
+  RestoreSecretProvider(RestoreSecretProvider),
 
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey(CreateEncryptionKey),

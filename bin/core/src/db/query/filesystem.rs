@@ -58,7 +58,7 @@ pub async fn list_archived_filesystems(
   let terms_sql = terms_clause("f.name", 4, terms);
   bind_terms(
     query_dyn(format!(
-    "SELECT f.*,
+      "SELECT f.*,
        COALESCE(c.folders, 0) AS folders,
        COALESCE(c.files, 0) AS files
      FROM filesystems f

@@ -142,6 +142,69 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         self.key = Some(secret_ref);
       }
 
+      EncryptionKeyKind::Vault => {
+        // kms_id doubles as the optional AppRole role id.
+        (
+          auth_endpoint,
+          key_id,
+          certificate_path,
+          certificate_key_path,
+        ) = Default::default();
+        let location = path
+          .take()
+          .context(
+            "Vault kind requires 'path' (KV v2 location, `mount/sub/path`)",
+          )
+          .status_code(StatusCode::BAD_REQUEST)?;
+        let vault = crate::providers::vault::Vault::new(
+          endpoint
+            .as_deref()
+            .context("Vault kind requires 'endpoint'")
+            .status_code(StatusCode::BAD_REQUEST)?,
+          &location,
+          token_path
+            .as_deref()
+            .context(
+              "Vault kind requires 'token_path' (Vault token file on the Core host)",
+            )
+            .status_code(StatusCode::BAD_REQUEST)?,
+          kms_id.clone(),
+        )
+        .status_code(StatusCode::BAD_REQUEST)?;
+        // Store the (generated or provided) key as a KV secret,
+        // keeping only its location on the row. Also proves the
+        // config / credentials work before the key is created.
+        match vault
+          .fetch_key()
+          .await
+          .context("Failed to read Vault key location")?
+        {
+          Some(existing) => {
+            // An existing key secret at the location is the
+            // source of truth, mirroring Disk key files.
+            let existing_encoded = existing.trim().to_string();
+            let existing_key =
+              base64url_to_array::<32>(existing_encoded.as_bytes())?;
+            if provided_key.is_some() && existing_key != key {
+              return Err(
+                anyhow!(
+                  "Vault already holds a key at path that does not match the provided key"
+                )
+                .status_code(StatusCode::BAD_REQUEST),
+              );
+            }
+            (key, encoded_key) = (existing_key, existing_encoded);
+          }
+          None => {
+            vault
+              .store_key(&encoded_key)
+              .await
+              .context("Failed to store key in Vault")?;
+          }
+        }
+        self.key = Some(vault.kv_location());
+      }
+
       EncryptionKeyKind::Disk => {
         (
           endpoint,
@@ -271,7 +334,9 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       if remote_field
         && !matches!(
           encryption_key.kind,
-          EncryptionKeyKind::OvhKms | EncryptionKeyKind::Barbican
+          EncryptionKeyKind::OvhKms
+            | EncryptionKeyKind::Barbican
+            | EncryptionKeyKind::Vault
         )
       {
         return Err(

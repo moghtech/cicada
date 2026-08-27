@@ -28,14 +28,16 @@ impl Resolve<ReadArgs> for GetCounts {
         .collect::<HashSet<_>>();
       Some(ids_uuid(&ids.into_iter().collect::<Vec<_>>())?)
     };
-    let (filesystems, secrets, encryption_keys) = tokio::try_join!(
+    let (filesystems, secrets, secret_providers, encryption_keys) = tokio::try_join!(
       query::filesystem::count_filesystems(filesystems),
       query::secret::count_secrets(),
+      query::secret_provider::count_secret_providers(),
       query::encryption_key::count_encryption_keys(),
     )?;
     Ok(GetCountsResponse {
       filesystems: filesystems as u32,
       secrets: secrets as u32,
+      secret_providers: secret_providers as u32,
       encryption_keys: encryption_keys as u32,
     })
   }

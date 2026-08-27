@@ -15,7 +15,7 @@ use crate::db::{
   row::{
     NODE_LIST_COLS, SECRET_LIST_COLS, encryption_key_record,
     filesystem_record, node_list_item, policy_record,
-    secret_list_item,
+    secret_list_item, secret_provider_record,
   },
   sql::{ids_uuid, like_pattern, query_dyn},
 };
@@ -43,6 +43,7 @@ pub async fn search(
     return Ok(SearchResponse {
       encryption_keys: Vec::new(),
       secrets: Vec::new(),
+      secret_providers: Vec::new(),
       filesystems: Vec::new(),
       nodes: Vec::new(),
       policies: Vec::new(),
@@ -52,65 +53,80 @@ pub async fn search(
   let filesystem_ids =
     filesystems.as_deref().map(ids_uuid).transpose()?;
 
-  let (encryption_keys, secrets, filesystem_rows, nodes, policies) =
-    tokio::try_join!(
-      query_dyn(format!(
-        "SELECT * FROM encryption_keys
+  let (
+    encryption_keys,
+    secret_providers,
+    secrets,
+    filesystem_rows,
+    nodes,
+    policies,
+  ) = tokio::try_join!(
+    query_dyn(format!(
+      "SELECT * FROM encryption_keys
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
-      ))
-      .bind(pattern.clone())
-      .bind(keyword.clone())
-      .fetch_all(pool()),
-      query_dyn(format!(
-        "SELECT {SECRET_LIST_COLS} FROM secrets
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .fetch_all(pool()),
+    query_dyn(format!(
+      "SELECT * FROM secret_providers
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
-      ))
-      .bind(pattern.clone())
-      .bind(keyword.clone())
-      .fetch_all(pool()),
-      query_dyn(format!(
-        "SELECT * FROM filesystems
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .fetch_all(pool()),
+    query_dyn(format!(
+      "SELECT {SECRET_LIST_COLS} FROM secrets
+         WHERE archived IS NULL
+           AND (name ILIKE $1 OR name % $2)
+         {RANKING}"
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .fetch_all(pool()),
+    query_dyn(format!(
+      "SELECT * FROM filesystems
          WHERE archived IS NULL
            AND ($3::uuid[] IS NULL OR id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
-      ))
-      .bind(pattern.clone())
-      .bind(keyword.clone())
-      .bind(filesystem_ids.clone())
-      .fetch_all(pool()),
-      query_dyn(format!(
-        "SELECT {NODE_LIST_COLS} FROM nodes
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .bind(filesystem_ids.clone())
+    .fetch_all(pool()),
+    query_dyn(format!(
+      "SELECT {NODE_LIST_COLS} FROM nodes
          WHERE archived IS NULL
            AND ($3::uuid[] IS NULL OR filesystem = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
-      ))
-      .bind(pattern.clone())
-      .bind(keyword.clone())
-      .bind(filesystem_ids.clone())
-      .fetch_all(pool()),
-      async {
-        if include_policies {
-          query_dyn(format!(
-            "SELECT * FROM policies
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .bind(filesystem_ids.clone())
+    .fetch_all(pool()),
+    async {
+      if include_policies {
+        query_dyn(format!(
+          "SELECT * FROM policies
              WHERE name ILIKE $1 OR name % $2
              {RANKING}"
-          ))
-          .bind(pattern.clone())
-          .bind(keyword.clone())
-          .fetch_all(pool())
-          .await
-        } else {
-          Ok(Vec::new())
-        }
-      },
-    )
-    .context("Failed to query database for search")?;
+        ))
+        .bind(pattern.clone())
+        .bind(keyword.clone())
+        .fetch_all(pool())
+        .await
+      } else {
+        Ok(Vec::new())
+      }
+    },
+  )
+  .context("Failed to query database for search")?;
 
   Ok(SearchResponse {
     encryption_keys: encryption_keys
@@ -123,6 +139,10 @@ pub async fn search(
     secrets: secrets
       .iter()
       .map(secret_list_item)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
+    secret_providers: secret_providers
+      .iter()
+      .map(secret_provider_record)
       .collect::<mogh_error::Result<Vec<_>>>()?,
     filesystems: filesystem_rows
       .iter()

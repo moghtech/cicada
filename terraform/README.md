@@ -83,6 +83,7 @@ Most resources require an **admin** user. The credentials are verified at plan t
 | `cicada_filesystem`      | Destroying deletes every node on it.                                                                                    |
 | `cicada_node`            | A file or folder. `parent` is an inode number (`1` = root, or `cicada_node.dir.inode`). Destroying a folder is recursive. Changing `filesystem` or `kind` replaces the node. |
 | `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment`.                                                      |
+| `cicada_secret_provider` | External secret manager (`Vault` / OpenBao or `Barbican`) resolved during interpolation for the environments it claims. Creating verifies the config against the remote store. Only `kind` forces a replacement. |
 | `cicada_policy`          | `groups` / `filesystems` / `environments` are sets.                                                                     |
 | `cicada_device`          | Register a device with a known public key. Devices are normally onboarded via an onboarding key instead.                |
 | `cicada_encryption_key`  | `Memory` or `Disk`. Only `name` updates in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |
@@ -94,9 +95,9 @@ All resources support `import` by id, eg. `tofu import cicada_filesystem.app fs_
 ## Data sources
 
 `cicada_filesystem` (id / name), `cicada_node` (id, or filesystem + path, optionally `interpolated`
-with `environments`), `cicada_secret` (id, or name + environment), `cicada_policy` (id / name),
-`cicada_device` (id), `cicada_encryption_key` (id / name), `cicada_onboarding_key` (id),
-`cicada_user` (id / username) and `cicada_environments`.
+with `environments`), `cicada_secret` (id, or name + environment), `cicada_secret_provider`
+(id / name), `cicada_policy` (id / name), `cicada_device` (id), `cicada_encryption_key` (id / name),
+`cicada_onboarding_key` (id), `cicada_user` (id / username) and `cicada_environments`.
 
 `cicada_node` with `interpolated = true` is a handy way to render a file with secrets filled in
 and hand the result to another provider:

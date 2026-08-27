@@ -52,6 +52,11 @@ export type ReadResponses = {
   GetEnvironment: Types.GetEnvironmentResponse;
   ListArchivedSecrets: Types.ListArchivedSecretsResponse;
 
+  // ==== SECRET PROVIDER ====
+  ListSecretProviders: Types.ListSecretProvidersResponse;
+  ListArchivedSecretProviders: Types.ListArchivedSecretProvidersResponse;
+  GetSecretProvider: Types.GetSecretProviderResponse;
+
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys: Types.ListEncryptionKeysResponse;
   ListArchivedEncryptionKeys: Types.ListArchivedEncryptionKeysResponse;
@@ -117,6 +122,14 @@ export type WriteResponses = {
   DeleteSecret: Types.DeleteSecretResponse;
   BatchDeleteSecrets: Types.BatchDeleteSecretsResponse;
   RestoreSecret: Types.RestoreSecretResponse;
+
+  // ==== SECRET PROVIDER ====
+  CreateSecretProvider: Types.CreateSecretProviderResponse;
+  UpdateSecretProvider: Types.UpdateSecretProviderResponse;
+  TestSecretProvider: Types.TestSecretProviderResponse;
+  DeleteSecretProvider: Types.DeleteSecretProviderResponse;
+  BatchDeleteSecretProviders: Types.BatchDeleteSecretProvidersResponse;
+  RestoreSecretProvider: Types.RestoreSecretProviderResponse;
 
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey: Types.CreateEncryptionKeyResponse;

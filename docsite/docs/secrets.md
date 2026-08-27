@@ -30,6 +30,23 @@ Environments are applied in order, and when the same secret name exists in sever
 
 A mount with no `env=` parameter has no secrets available at all — templates only ever resolve against environments you explicitly select (and that the device is granted by policy).
 
+## Secret Providers
+
+A **Secret Provider** connects an environment to an external secret manager — HashiCorp Vault / OpenBao or an OpenStack Key Manager (Barbican) — so templates can resolve values that never live in Cicada at all.
+
+A provider **claims** one or more environments. During interpolation, a name resolves per environment in the usual order (later environments win); within a claimed environment, a local secret takes precedence over the provider, which doubles as an override mechanism. An environment can only be claimed by one provider, so resolution is always unambiguous.
+
+Providers resolve names in one of two **modes**:
+
+- **Map** — one remote secret holds every name as a key → value map (a Vault KV secret's data, or a Barbican secret whose payload is a JSON object or `KEY=VALUE` lines). One fetch per TTL serves all names.
+- **Path** — each name is its own remote secret: Vault reads the KV secret at `path/{name}` (taking the configured `field`, default `value`); Barbican reads the payload of the secret named `{prefix}{name}`.
+
+Fetched values are cached in Core memory with a per-provider TTL (default 120 seconds), including misses in Path mode, so template reads don't hammer the remote store. Updating or deleting a provider drops its cache immediately.
+
+Credentials never touch the database: providers reference files on the Core host — a Vault token file (or an AppRole secret id, with the role id on the provider), or a Keystone application credential secret. Creating a provider verifies the config against the remote store first, and the **Test Provider** action re-checks connectivity any time.
+
+Access control is unchanged: environments are the permission unit, so a policy granting an environment grants the provider-backed values in it too.
+
 ## Rotation
 
 Because values are resolved at delivery time, rotating a secret is a single update in Cicada. Every tmpfs mount interpolating that secret picks up the new value on its next sync (60 seconds by default), and FUSE mounts serve it on the very next read. Nothing needs to be redeployed or re-provisioned.

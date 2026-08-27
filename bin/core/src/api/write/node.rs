@@ -58,11 +58,14 @@ impl Resolve<WriteArgs> for CreateNode {
         id
       } else {
         // Takes the first available encryption key
-        query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
-          .await?
-          .pop()
-          .context("No encryption keys")?
-          .id
+        query::encryption_key::list_all_encryption_keys(
+          &[],
+          Page::ALL,
+        )
+        .await?
+        .pop()
+        .context("No encryption keys")?
+        .id
       };
       Some((filesystem, encryption_key))
     } else {
@@ -595,10 +598,9 @@ impl Resolve<WriteArgs> for CopyNode {
       true,
     )
     .await?;
-    let filesystem = query::filesystem::get_filesystem(
-      source.filesystem.0.clone(),
-    )
-    .await?;
+    let filesystem =
+      query::filesystem::get_filesystem(source.filesystem.0.clone())
+        .await?;
     let parent = self.parent.unwrap_or(source.parent);
     let root =
       copy_node_tree(source, parent, self.name, &filesystem).await?;
@@ -692,13 +694,10 @@ async fn copy_node(
   else {
     return Ok(node);
   };
-  let bytes = decrypt_data::<_, Vec<u8>>(
-    &encryption_key.0,
-    data,
-    &source.id.0,
-  )
-  .await?
-  .context("Cannot copy file: encryption key unavailable")?;
+  let bytes =
+    decrypt_data::<_, Vec<u8>>(&encryption_key.0, data, &source.id.0)
+      .await?
+      .context("Cannot copy file: encryption key unavailable")?;
   let data =
     encrypt_data(&encryption_key.0, &bytes, &node.id.0).await?;
 

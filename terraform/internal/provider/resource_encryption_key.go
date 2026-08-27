@@ -51,7 +51,11 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.Id = types.StringValue(k.Id)
 	m.Name = types.StringValue(k.Name)
 	m.Kind = types.StringValue(k.Kind)
-	m.Path = types.StringPointerValue(k.Path)
+	// Vault keys keep the KV location in the API's `key` column, never
+	// returned; the configured `path` in state stays authoritative.
+	if k.Kind != "Vault" {
+		m.Path = types.StringPointerValue(k.Path)
+	}
 	m.Endpoint = types.StringPointerValue(k.Endpoint)
 	m.AuthEndpoint = types.StringPointerValue(k.AuthEndpoint)
 	m.KmsId = types.StringPointerValue(k.KmsId)
@@ -63,7 +67,7 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 		m.Initialized = types.BoolValue(*k.Initialized)
 	} else {
 		// Disk and Database keys are always usable.
-		m.Initialized = types.BoolValue(k.Kind != "Memory" && k.Kind != "OvhKms" && k.Kind != "Barbican")
+		m.Initialized = types.BoolValue(k.Kind != "Memory" && k.Kind != "OvhKms" && k.Kind != "Barbican" && k.Kind != "Vault")
 	}
 	m.CreatedAt = types.StringValue(k.CreatedAt)
 	m.UpdatedAt = types.StringValue(k.UpdatedAt)
@@ -87,10 +91,13 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"access alone cannot decrypt.\n" +
 			"- `Barbican` keys are stored as a secret in an OpenStack Key Manager, keeping only the secret " +
 			"ref on the database row, fetched (authenticated against Keystone with an application " +
-			"credential) on first use after each Cicada Core startup.\n\n" +
+			"credential) on first use after each Cicada Core startup.\n" +
+			"- `Vault` keys are stored as a KV v2 secret in a HashiCorp Vault or OpenBao (identical API), " +
+			"keeping only the KV location on the database row, fetched (authenticated with a token file on " +
+			"the Cicada Core host) on first use after each Cicada Core startup.\n\n" +
 			"Only `name`, `path`, `endpoint`, `auth_endpoint`, `token_path`, `certificate_path` and " +
 			"`certificate_key_path` can be changed in place; changing `kind`, `key`, `kms_id` or `key_id` " +
-			"replaces the key.\n\n" +
+			"(or `path` on a `Vault` key, whose KV location is fixed at creation) replaces the key.\n\n" +
 			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
 			"delete a key that is still referenced, so a rotation must create the new key and re-point every " +
 			"filesystem / node / secret before the old key is destroyed — `create_before_destroy` gives " +
@@ -108,29 +115,44 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 			},
 			"kind": schema.StringAttribute{
-				MarkdownDescription: "`Memory`, `Disk`, `Database`, `OvhKms` or `Barbican`.",
+				MarkdownDescription: "`Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`.",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:          []validator.String{stringvalidator.OneOf("Memory", "Disk", "Database", "OvhKms", "Barbican")},
+				Validators:          []validator.String{stringvalidator.OneOf("Memory", "Disk", "Database", "OvhKms", "Barbican", "Vault")},
 			},
 			"key": schema.StringAttribute{
-				MarkdownDescription: "`Disk` / `Database` / `Barbican` kinds only: the base64url encoded 32 byte master key. " +
-					"If omitted, one is generated. For `Disk` kind it is only used when the key file " +
-					"does not exist yet. The key is never read back from the API.",
+				MarkdownDescription: "`Disk` / `Database` / `Barbican` / `Vault` kinds only: the base64url encoded 32 byte master key. " +
+					"If omitted, one is generated. For `Disk` / `Vault` kinds it is only used when the key file / " +
+					"KV secret does not exist yet. The key is never read back from the API.",
 				Optional:      true,
 				Sensitive:     true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"path": schema.StringAttribute{
-				MarkdownDescription: "`Disk` kind only (required): path to the base64 encoded key file " +
+				MarkdownDescription: "`Disk` kind (required): path to the base64 encoded key file " +
 					"on the Cicada Core host's local disk. If the file exists the key is loaded from it, " +
-					"otherwise the key is written to it.",
+					"otherwise the key is written to it. `Vault` kind (required): the KV v2 location " +
+					"(`mount/sub/path`) to hold the key. If a secret with a `key` field already exists " +
+					"there, the key is loaded from it, otherwise the key is written to it. Changing the " +
+					"location of a `Vault` key replaces it.",
 				Optional: true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplaceIf(
+						func(ctx context.Context, req planmodifier.StringRequest, res *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+							var kind types.String
+							res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("kind"), &kind)...)
+							res.RequiresReplace = kind.ValueString() == "Vault"
+						},
+						"Replaces the key when the KV location of a Vault key changes.",
+						"Replaces the key when the KV location of a `Vault` key changes.",
+					),
+				},
 			},
 			"endpoint": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind (required): the regional KMS REST endpoint, " +
 					"eg. `https://eu-west-rbx.okms.ovh.net`. `Barbican` kind (required): the Key Manager " +
-					"endpoint, eg. `https://keymanager.example.com:9311`.",
+					"endpoint, eg. `https://keymanager.example.com:9311`. `Vault` kind (required): the " +
+					"server address, eg. `https://vault.example.com:8200`.",
 				Optional: true,
 			},
 			"auth_endpoint": schema.StringAttribute{
@@ -140,9 +162,11 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"kms_id": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind (required): the KMS (okms) domain id (UUID). " +
-					"`Barbican` kind (required): the Keystone application credential id (UUID).",
-				Optional:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+					"`Barbican` kind (required): the Keystone application credential id (UUID). " +
+					"`Vault` kind (optional): the AppRole role id — the key then logs in through " +
+					"`auth/approle/login` and `token_path` holds the secret id.",
+				Optional:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"key_id": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind only (required): the service key id (UUID) used to " +
@@ -154,7 +178,9 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "`OvhKms` kind (one of `token_path` / `certificate_path` required): " +
 					"path to a file on the Cicada Core host containing a bearer token (Personal Access Token " +
 					"or service account access token). `Barbican` kind (required): path to a file on the " +
-					"Cicada Core host containing the application credential secret.",
+					"Cicada Core host containing the application credential secret. `Vault` kind (required): " +
+					"path to a file on the Cicada Core host containing the Vault token — or the AppRole " +
+					"secret id when `kms_id` is set.",
 				Optional: true,
 			},
 			"certificate_path": schema.StringAttribute{
@@ -172,8 +198,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"initialized": schema.BoolAttribute{
 				MarkdownDescription: "Whether the key is currently loaded in Core memory (`Memory` keys need " +
 					"initialization after restart; `OvhKms` keys load themselves on first use).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				Computed:      true,
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"created_at": schema.StringAttribute{
 				MarkdownDescription: "Creation time (ISO 8601).",
@@ -213,9 +239,9 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 			"`Disk` keys load their key from a file on the Cicada Core host at `path`.")
 		return
 	}
-	if plan.Kind.ValueString() != "Disk" && !plan.Path.IsNull() {
-		res.Diagnostics.AddAttributeError(path.Root("path"), "Path is only valid for Disk encryption keys",
-			"Only `Disk` keys load their key from a file on the Cicada Core host.")
+	if plan.Kind.ValueString() != "Disk" && plan.Kind.ValueString() != "Vault" && !plan.Path.IsNull() {
+		res.Diagnostics.AddAttributeError(path.Root("path"), "Path is only valid for Disk and Vault encryption keys",
+			"Only `Disk` (key file) and `Vault` (KV location) keys use `path`.")
 		return
 	}
 	if plan.Kind.ValueString() == "OvhKms" {
@@ -243,6 +269,18 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		if !plan.KeyId.IsNull() || !plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() {
 			res.Diagnostics.AddAttributeError(path.Root("kind"), "Config is only valid for OvhKms encryption keys",
 				"`key_id`, `certificate_path` and `certificate_key_path` only apply to `OvhKms` keys.")
+			return
+		}
+	} else if plan.Kind.ValueString() == "Vault" {
+		if plan.Endpoint.IsNull() || plan.TokenPath.IsNull() || plan.Path.IsNull() {
+			res.Diagnostics.AddAttributeError(path.Root("kind"), "Missing Vault connection config",
+				"`Vault` keys require `endpoint`, `token_path` and `path` (the KV v2 location).")
+			return
+		}
+		if !plan.AuthEndpoint.IsNull() || !plan.KeyId.IsNull() ||
+			!plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() {
+			res.Diagnostics.AddAttributeError(path.Root("kind"), "Config is not valid for Vault encryption keys",
+				"`auth_endpoint`, `key_id`, `certificate_path` and `certificate_key_path` do not apply to `Vault` keys.")
 			return
 		}
 	} else if !plan.Endpoint.IsNull() || !plan.AuthEndpoint.IsNull() || !plan.KmsId.IsNull() || !plan.KeyId.IsNull() ||
@@ -324,6 +362,10 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	if plan.Kind.ValueString() == "Barbican" {
 		body["endpoint"] = optString(plan.Endpoint)
 		body["auth_endpoint"] = optString(plan.AuthEndpoint)
+		body["token_path"] = optString(plan.TokenPath)
+	}
+	if plan.Kind.ValueString() == "Vault" {
+		body["endpoint"] = optString(plan.Endpoint)
 		body["token_path"] = optString(plan.TokenPath)
 	}
 	var key client.EncryptionKey

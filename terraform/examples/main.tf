@@ -47,6 +47,19 @@ resource "cicada_secret" "db_password" {
   data        = "hunter2"
 }
 
+# Resolve names from an external secret manager during interpolation.
+# Commented out because creating a secret provider verifies the config
+# against the remote store, which must be reachable from Cicada Core.
+# resource "cicada_secret_provider" "vault" {
+#   name         = "tf-vault"
+#   kind         = "Vault" # or OpenBao, identical API
+#   mode         = "Map"   # the KV secret at `path` holds every name
+#   environments = ["prod"]
+#   endpoint     = "http://127.0.0.1:8200"
+#   token_path   = "/var/lib/cicada/vault-token"
+#   path         = "secret/cicada"
+# }
+
 resource "cicada_policy" "app_readers" {
   name         = "tf-app-readers"
   groups       = ["app-servers"]

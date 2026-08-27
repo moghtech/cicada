@@ -32,6 +32,13 @@ export default function HomePage() {
       description: "Manage encrypted secrets",
     },
     {
+      title: "Secret Providers",
+      icon: ICONS.SecretProvider,
+      path: "/secret-providers",
+      count: counts?.secret_providers,
+      description: "Resolve secrets from external managers",
+    },
+    {
       title: "Encryption Keys",
       icon: ICONS.EncryptionKey,
       path: "/encryption-keys",

@@ -405,20 +405,20 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up an encryption key by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":          lookupString("The encryption key id (`enckey_...`)."),
-			"name":        lookupString("The encryption key name."),
-			"kind":                 computedString("`Memory`, `Disk`, `Database`, `OvhKms` or `Barbican`."),
+			"id":                   lookupString("The encryption key id (`enckey_...`)."),
+			"name":                 lookupString("The encryption key name."),
+			"kind":                 computedString("`Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`."),
 			"path":                 computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
-			"endpoint":             computedString("`OvhKms` / `Barbican` kinds only: the remote KMS endpoint."),
+			"endpoint":             computedString("`OvhKms` / `Barbican` / `Vault` kinds only: the remote KMS endpoint."),
 			"auth_endpoint":        computedString("`Barbican` kind only: the Keystone identity endpoint."),
-			"kms_id":               computedString("`OvhKms` kind only: the KMS (okms) domain id (UUID)."),
+			"kms_id":               computedString("`OvhKms` kind: the KMS (okms) domain id (UUID). `Vault` kind: the AppRole role id."),
 			"key_id":               computedString("`OvhKms` kind only: the service key id (UUID) wrapping the master key."),
-			"token_path":           computedString("`OvhKms` kind only: path to the bearer token file on the Cicada Core host."),
+			"token_path":           computedString("`OvhKms` / `Barbican` / `Vault` kinds only: path to the credential file on the Cicada Core host."),
 			"certificate_path":     computedString("`OvhKms` kind only: path to the mTLS access certificate PEM file on the Cicada Core host."),
 			"certificate_key_path": computedString("`OvhKms` kind only: path to the mTLS access certificate's private key PEM file on the Cicada Core host."),
 			"initialized":          computedBool("Whether the key is currently usable."),
-			"created_at":  computedString("Creation time (ISO 8601)."),
-			"updated_at":  computedString("Last update time (ISO 8601)."),
+			"created_at":           computedString("Creation time (ISO 8601)."),
+			"updated_at":           computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -473,10 +473,114 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	if key.Initialized != nil {
 		m.Initialized = types.BoolValue(*key.Initialized)
 	} else {
-		m.Initialized = types.BoolValue(key.Kind != "Memory" && key.Kind != "OvhKms" && key.Kind != "Barbican")
+		m.Initialized = types.BoolValue(key.Kind != "Memory" && key.Kind != "OvhKms" && key.Kind != "Barbican" && key.Kind != "Vault")
 	}
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_secret_provider
+
+type secretProviderDataSource struct{ baseDataSource }
+
+func newSecretProviderDataSource() datasource.DataSource { return &secretProviderDataSource{} }
+
+type secretProviderDataSourceModel struct {
+	Id           types.String `tfsdk:"id"`
+	Name         types.String `tfsdk:"name"`
+	Kind         types.String `tfsdk:"kind"`
+	Mode         types.String `tfsdk:"mode"`
+	Environments types.Set    `tfsdk:"environments"`
+	Endpoint     types.String `tfsdk:"endpoint"`
+	AuthEndpoint types.String `tfsdk:"auth_endpoint"`
+	CredentialId types.String `tfsdk:"credential_id"`
+	TokenPath    types.String `tfsdk:"token_path"`
+	Path         types.String `tfsdk:"path"`
+	Field        types.String `tfsdk:"field"`
+	CacheTtlSecs types.Int64  `tfsdk:"cache_ttl_secs"`
+	CreatedAt    types.String `tfsdk:"created_at"`
+	UpdatedAt    types.String `tfsdk:"updated_at"`
+}
+
+func (d *secretProviderDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_secret_provider"
+}
+
+func (d *secretProviderDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a secret provider by `id` or `name`.",
+		Attributes: map[string]schema.Attribute{
+			"id":   lookupString("The secret provider id (`secprov_...`)."),
+			"name": lookupString("The secret provider name."),
+			"kind": computedString("`Vault` (also OpenBao) or `Barbican`."),
+			"mode": computedString("`Map` (one remote secret holds the name -> value map) or " +
+				"`Path` (a remote secret per name)."),
+			"environments":   computedStringSet("The secret environments the provider serves."),
+			"endpoint":       computedString("The remote store endpoint."),
+			"auth_endpoint":  computedString("`Barbican` kind only: the Keystone identity endpoint."),
+			"credential_id":  computedString("`Vault` kind: the AppRole role id (when AppRole auth is used). `Barbican` kind: the Keystone application credential id (UUID)."),
+			"token_path":     computedString("Path to the credential file on the Cicada Core host."),
+			"path":           computedString("The remote location names resolve under."),
+			"field":          computedString("`Vault` kind, `Path` mode only: the key within each fetched KV secret."),
+			"cache_ttl_secs": computedInt64("How long fetched values are served from the Cicada Core memory cache, in seconds."),
+			"created_at":     computedString("Creation time (ISO 8601)."),
+			"updated_at":     computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *secretProviderDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return exactlyOneOf("id", "name")
+}
+
+func (d *secretProviderDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m secretProviderDataSourceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var provider client.SecretProvider
+	if !m.Id.IsNull() {
+		if err := d.client.Read(ctx, "GetSecretProvider", map[string]any{"id": m.Id.ValueString()}, &provider); err != nil {
+			res.Diagnostics.AddError("Failed to read secret provider", err.Error())
+			return
+		}
+	} else {
+		// GetSecretProvider takes an id only; resolve the name through the list.
+		// limit 0 disables pagination: the lookup must scan every provider.
+		var providers []client.SecretProvider
+		if err := d.client.Read(ctx, "ListSecretProviders", map[string]any{"limit": 0}, &providers); err != nil {
+			res.Diagnostics.AddError("Failed to list secret providers", err.Error())
+			return
+		}
+		found := false
+		for _, p := range providers {
+			if p.Name == m.Name.ValueString() {
+				provider, found = p, true
+				break
+			}
+		}
+		if !found {
+			res.Diagnostics.AddError("Secret provider not found", "No secret provider named "+m.Name.ValueString())
+			return
+		}
+	}
+	m.Id = types.StringValue(provider.Id)
+	m.Name = types.StringValue(provider.Name)
+	m.Kind = types.StringValue(provider.Kind)
+	m.Mode = types.StringValue(provider.Mode)
+	m.Environments = stringSetValue(ctx, provider.Environments, &res.Diagnostics)
+	m.Endpoint = types.StringValue(provider.Endpoint)
+	m.AuthEndpoint = types.StringPointerValue(provider.AuthEndpoint)
+	m.CredentialId = types.StringPointerValue(provider.CredentialId)
+	m.TokenPath = types.StringValue(provider.TokenPath)
+	m.Path = types.StringValue(provider.Path)
+	m.Field = types.StringPointerValue(provider.Field)
+	m.CacheTtlSecs = types.Int64Value(provider.CacheTtlSecs)
+	m.CreatedAt = types.StringValue(provider.CreatedAt)
+	m.UpdatedAt = types.StringValue(provider.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
 }
 
@@ -622,6 +726,7 @@ type environmentModel struct {
 	Name     types.String `tfsdk:"name"`
 	Secrets  types.List   `tfsdk:"secrets"`
 	Policies types.List   `tfsdk:"policies"`
+	Provider types.String `tfsdk:"provider"`
 	Read     types.Bool   `tfsdk:"read"`
 	Write    types.Bool   `tfsdk:"write"`
 }
@@ -646,6 +751,7 @@ func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 						"name":     computedString("The environment name."),
 						"secrets":  computedStringList("Ids of secrets in the environment."),
 						"policies": computedStringList("Ids of policies granting the environment."),
+						"provider": computedString("Id of the secret provider claiming the environment, or null."),
 						"read":     computedBool("Whether the caller can read secrets in the environment."),
 						"write":    computedBool("Whether the caller can write secrets in the environment."),
 					},

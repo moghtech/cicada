@@ -14,6 +14,7 @@ mod onboarding_key;
 mod policy;
 mod search;
 mod secret;
+mod secret_provider;
 mod user;
 
 pub use api_key::*;
@@ -28,6 +29,7 @@ pub use onboarding_key::*;
 pub use policy::*;
 pub use search::*;
 pub use secret::*;
+pub use secret_provider::*;
 pub use user::*;
 
 //

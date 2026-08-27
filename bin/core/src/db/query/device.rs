@@ -31,11 +31,11 @@ pub async fn list_all_devices(
     terms,
   )
   .fetch_all(pool())
-    .await
-    .context("Failed to query for Devices")?
-    .iter()
-    .map(device_record)
-    .collect()
+  .await
+  .context("Failed to query for Devices")?
+  .iter()
+  .map(device_record)
+  .collect()
 }
 
 pub async fn get_device(

@@ -27,6 +27,7 @@ import {
   FileLock,
   Info,
   Settings,
+  Vault,
 } from "lucide-react";
 
 export const ICONS = {
@@ -43,6 +44,7 @@ export const ICONS = {
   Checkpoint: History,
   EncryptionKey: KeySquare,
   Secret: SquareAsterisk,
+  SecretProvider: Vault,
   Interpolation: SquareAsterisk,
   Permission: FileLock,
   Search,

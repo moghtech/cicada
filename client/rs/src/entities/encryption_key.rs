@@ -21,6 +21,7 @@ pub struct EncryptionKeyEntity {
   /// - Database
   /// - OvhKms
   /// - Barbican
+  /// - Vault
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
   /// Path to the key file on the Core host's local disk.
@@ -29,6 +30,8 @@ pub struct EncryptionKeyEntity {
   /// eg. `https://eu-west-rbx.okms.ovh.net`.
   /// For Barbican keys, the Key Manager endpoint,
   /// eg. `https://keymanager.example.com:9311`.
+  /// For Vault keys, the server address,
+  /// eg. `https://vault.example.com:8200`.
   pub endpoint: Option<String>,
   /// For Barbican keys:
   /// The Keystone identity endpoint used to authenticate,
@@ -37,6 +40,9 @@ pub struct EncryptionKeyEntity {
   /// For OvhKms keys, the KMS (okms) domain id (UUID).
   /// For Barbican keys, the Keystone application credential
   /// id (UUID).
+  /// For Vault keys (optional), the AppRole role id — the key
+  /// then logs in through `auth/approle/login` and `token_path`
+  /// holds the secret id.
   pub kms_id: Option<String>,
   /// For OvhKms keys:
   /// The remote service key id (UUID) used to wrap the master key.
@@ -46,6 +52,9 @@ pub struct EncryptionKeyEntity {
   /// access token).
   /// For Barbican keys, path to a file on the Core host
   /// containing the application credential secret.
+  /// For Vault keys, path to a file on the Core host containing
+  /// the Vault token — or the AppRole secret id when `kms_id`
+  /// is set.
   pub token_path: Option<String>,
   /// For OvhKms keys:
   /// Path to a PEM file on the Core host containing the mTLS
@@ -56,9 +65,9 @@ pub struct EncryptionKeyEntity {
   /// Path to a PEM file on the Core host containing the private
   /// key for the mTLS access certificate.
   pub certificate_key_path: Option<String>,
-  /// For Memory, OvhKms and Barbican keys:
+  /// For Memory and remote KMS (OvhKms / Barbican / Vault) keys:
   /// Whether the key is currently loaded in Core memory.
-  /// OvhKms and Barbican keys load themselves on first use.
+  /// Remote KMS keys load themselves on first use.
   pub initialized: Option<bool>,
   /// When the encryption key was archived (moved to the archive
   /// by a delete), as ISO8601 timestamp. Null for active keys.
@@ -91,6 +100,7 @@ pub struct EncryptionKeyRecord {
   /// - Database
   /// - OvhKms
   /// - Barbican
+  /// - Vault
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
   /// Path to the key file on the Core host's local disk.
@@ -101,11 +111,15 @@ pub struct EncryptionKeyRecord {
   /// which is only usable through the remote KMS.
   /// For Barbican keys, stores the secret ref of the key held
   /// in the Key Manager; no key material at all.
+  /// For Vault keys, stores the KV v2 location (`mount/sub/path`)
+  /// of the secret holding the key; no key material at all.
   pub key: Option<String>,
   /// For OvhKms keys, the regional KMS REST endpoint,
   /// eg. `https://eu-west-rbx.okms.ovh.net`.
   /// For Barbican keys, the Key Manager endpoint,
   /// eg. `https://keymanager.example.com:9311`.
+  /// For Vault keys, the server address,
+  /// eg. `https://vault.example.com:8200`.
   pub endpoint: Option<String>,
   /// For Barbican keys:
   /// The Keystone identity endpoint used to authenticate,
@@ -114,6 +128,9 @@ pub struct EncryptionKeyRecord {
   /// For OvhKms keys, the KMS (okms) domain id (UUID).
   /// For Barbican keys, the Keystone application credential
   /// id (UUID).
+  /// For Vault keys (optional), the AppRole role id — the key
+  /// then logs in through `auth/approle/login` and `token_path`
+  /// holds the secret id.
   pub kms_id: Option<String>,
   /// For OvhKms keys:
   /// The remote service key id (UUID) used to wrap the master key.
@@ -123,6 +140,9 @@ pub struct EncryptionKeyRecord {
   /// access token).
   /// For Barbican keys, path to a file on the Core host
   /// containing the application credential secret.
+  /// For Vault keys, path to a file on the Core host containing
+  /// the Vault token — or the AppRole secret id when `kms_id`
+  /// is set.
   pub token_path: Option<String>,
   /// For OvhKms keys:
   /// Path to a PEM file on the Core host containing the mTLS
@@ -206,6 +226,14 @@ pub enum EncryptionKeyKind {
   /// cannot decrypt and no key material has to be re-entered
   /// on restart.
   Barbican,
+  /// The key is stored as a KV version 2 secret in a HashiCorp
+  /// Vault or OpenBao (identical API), keeping only its KV
+  /// location on the database row. It is fetched through the
+  /// Vault REST API (authenticated with a token stored in a file
+  /// on the Core host) on first use after each startup, so
+  /// database access alone cannot decrypt and no key material
+  /// has to be re-entered on restart.
+  Vault,
 }
 
 impl EncryptionKeyKind {
@@ -216,6 +244,9 @@ impl EncryptionKeyKind {
   /// with Initialize as a manual override using the backed up
   /// key when the KMS is unreachable).
   pub fn tracks_initialization(&self) -> bool {
-    matches!(self, Self::Memory | Self::OvhKms | Self::Barbican)
+    matches!(
+      self,
+      Self::Memory | Self::OvhKms | Self::Barbican | Self::Vault
+    )
   }
 }

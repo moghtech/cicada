@@ -138,6 +138,16 @@ export enum EncryptionKeyKind {
 	 * on restart.
 	 */
 	Barbican = "Barbican",
+	/**
+	 * The key is stored as a KV version 2 secret in a HashiCorp
+	 * Vault or OpenBao (identical API), keeping only its KV
+	 * location on the database row. It is fetched through the
+	 * Vault REST API (authenticated with a token stored in a file
+	 * on the Core host) on first use after each startup, so
+	 * database access alone cannot decrypt and no key material
+	 * has to be re-entered on restart.
+	 */
+	Vault = "Vault",
 }
 
 /**
@@ -157,6 +167,7 @@ export interface EncryptionKeyEntity {
 	 * - Database
 	 * - OvhKms
 	 * - Barbican
+	 * - Vault
 	 */
 	kind: EncryptionKeyKind;
 	/**
@@ -169,6 +180,8 @@ export interface EncryptionKeyEntity {
 	 * eg. `https://eu-west-rbx.okms.ovh.net`.
 	 * For Barbican keys, the Key Manager endpoint,
 	 * eg. `https://keymanager.example.com:9311`.
+	 * For Vault keys, the server address,
+	 * eg. `https://vault.example.com:8200`.
 	 */
 	endpoint?: string;
 	/**
@@ -181,6 +194,9 @@ export interface EncryptionKeyEntity {
 	 * For OvhKms keys, the KMS (okms) domain id (UUID).
 	 * For Barbican keys, the Keystone application credential
 	 * id (UUID).
+	 * For Vault keys (optional), the AppRole role id — the key
+	 * then logs in through `auth/approle/login` and `token_path`
+	 * holds the secret id.
 	 */
 	kms_id?: string;
 	/**
@@ -194,6 +210,9 @@ export interface EncryptionKeyEntity {
 	 * access token).
 	 * For Barbican keys, path to a file on the Core host
 	 * containing the application credential secret.
+	 * For Vault keys, path to a file on the Core host containing
+	 * the Vault token — or the AppRole secret id when `kms_id`
+	 * is set.
 	 */
 	token_path?: string;
 	/**
@@ -210,9 +229,9 @@ export interface EncryptionKeyEntity {
 	 */
 	certificate_key_path?: string;
 	/**
-	 * For Memory, OvhKms and Barbican keys:
+	 * For Memory and remote KMS (OvhKms / Barbican / Vault) keys:
 	 * Whether the key is currently loaded in Core memory.
-	 * OvhKms and Barbican keys load themselves on first use.
+	 * Remote KMS keys load themselves on first use.
 	 */
 	initialized?: boolean;
 	/**
@@ -440,6 +459,145 @@ export interface PolicyRecord {
 /** Response for [BatchDeletePolicies]. */
 export type BatchDeletePoliciesResponse = PolicyRecord[];
 
+export type SecretProviderId = string;
+
+/** The available kinds of external secret providers. */
+export enum SecretProviderKind {
+	/**
+	 * HashiCorp Vault or OpenBao (identical API), reading from a
+	 * KV version 2 secrets engine, authenticated with a token
+	 * stored in a file on the Core host, or via AppRole login
+	 * when a role id is configured.
+	 */
+	Vault = "Vault",
+	/**
+	 * OpenStack Key Manager (Barbican), reading secret payloads
+	 * by name, authenticated against Keystone with an application
+	 * credential.
+	 */
+	Barbican = "Barbican",
+}
+
+/** How a secret provider maps variable names onto its store. */
+export enum SecretProviderMode {
+	/**
+	 * One remote secret holds every name as a key -> value map
+	 * (Vault: the KV secret's data; Barbican: a JSON object or
+	 * `KEY=VALUE` lines payload). One fetch per TTL serves all
+	 * names, including misses.
+	 */
+	Map = "Map",
+	/**
+	 * Each name is its own remote secret under `path` (Vault: the
+	 * KV secret at `path/{name}`, reading `field`; Barbican: the
+	 * payload of the secret named `{path}{name}`).
+	 */
+	Path = "Path",
+}
+
+/**
+ * An external secret manager resolved during file interpolation.
+ * 
+ * A provider claims one or more secret environments; a captured
+ * variable resolves per requested environment in the usual order
+ * (later environments win), with local secrets in an environment
+ * taking precedence over the provider claiming it. An environment
+ * can be claimed by at most one provider, so the resolution order
+ * is always unambiguous.
+ * 
+ * Credentials stay on the Core host as files referenced by
+ * `token_path`, never in the database.
+ */
+export interface SecretProviderRecord {
+	/** The unique secret provider id */
+	id: SecretProviderId;
+	/** The name of the secret provider. Must be unique. */
+	name: string;
+	/**
+	 * The kind of secret provider.
+	 * - Vault (also OpenBao)
+	 * - Barbican
+	 */
+	kind: SecretProviderKind;
+	/**
+	 * How variable names map onto the remote store.
+	 * - Map: one remote secret holds all the names as a key ->
+	 * value map.
+	 * - Path: each name is its own remote secret under `path`.
+	 */
+	mode: SecretProviderMode;
+	/**
+	 * The secret environments this provider serves. An environment
+	 * can be claimed by at most one active provider.
+	 */
+	environments: string[];
+	/**
+	 * For Vault providers, the server address,
+	 * eg. `https://vault.example.com:8200`.
+	 * For Barbican providers, the Key Manager endpoint,
+	 * eg. `https://keymanager.example.com:9311`.
+	 */
+	endpoint: string;
+	/**
+	 * For Barbican providers:
+	 * The Keystone identity endpoint used to authenticate,
+	 * eg. `https://keystone.example.com:5000`.
+	 */
+	auth_endpoint?: string;
+	/**
+	 * For Vault providers (optional):
+	 * The AppRole role id. When set, the provider logs in through
+	 * `auth/approle/login` instead of using a static token, and
+	 * `token_path` holds the secret id.
+	 * For Barbican providers:
+	 * The Keystone application credential id (UUID).
+	 */
+	credential_id?: string;
+	/**
+	 * For Vault providers, path to a file on the Core host
+	 * containing the Vault token — or the AppRole secret id when
+	 * `credential_id` is set.
+	 * For Barbican providers, path to a file on the Core host
+	 * containing the application credential secret.
+	 */
+	token_path: string;
+	/**
+	 * For Vault providers, the KV v2 location: `mount/sub/path`.
+	 * In Map mode the secret at `sub/path` holds the map; in Path
+	 * mode each name is read at `sub/path/{name}` (`sub/path` may
+	 * be omitted to read names directly under the mount).
+	 * For Barbican providers, the name of the secret holding the
+	 * map (Map mode), or the prefix prepended to each name
+	 * (Path mode, may be empty).
+	 */
+	path: string;
+	/**
+	 * Path mode, Vault providers only:
+	 * The key within each fetched KV secret holding the value.
+	 * Default: `value`.
+	 */
+	field?: string;
+	/**
+	 * How long fetched values are served from the Core memory
+	 * cache before being fetched again, in seconds.
+	 */
+	cache_ttl_secs: U64;
+	/**
+	 * When the secret provider was archived (moved to the archive
+	 * by a delete), as ISO8601 timestamp. Null for active
+	 * providers. Archived providers release their environment
+	 * claims and are not used for interpolation until restored.
+	 */
+	archived?: Iso8601Timestamp;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [BatchDeleteSecretProviders]. */
+export type BatchDeleteSecretProvidersResponse = SecretProviderRecord[];
+
 export type SecretId = string;
 
 /** Secrets over the API, with unencrypted data */
@@ -544,6 +702,7 @@ export interface EncryptionKeyRecord {
 	 * - Database
 	 * - OvhKms
 	 * - Barbican
+	 * - Vault
 	 */
 	kind: EncryptionKeyKind;
 	/**
@@ -558,6 +717,8 @@ export interface EncryptionKeyRecord {
 	 * which is only usable through the remote KMS.
 	 * For Barbican keys, stores the secret ref of the key held
 	 * in the Key Manager; no key material at all.
+	 * For Vault keys, stores the KV v2 location (`mount/sub/path`)
+	 * of the secret holding the key; no key material at all.
 	 */
 	key?: string;
 	/**
@@ -565,6 +726,8 @@ export interface EncryptionKeyRecord {
 	 * eg. `https://eu-west-rbx.okms.ovh.net`.
 	 * For Barbican keys, the Key Manager endpoint,
 	 * eg. `https://keymanager.example.com:9311`.
+	 * For Vault keys, the server address,
+	 * eg. `https://vault.example.com:8200`.
 	 */
 	endpoint?: string;
 	/**
@@ -577,6 +740,9 @@ export interface EncryptionKeyRecord {
 	 * For OvhKms keys, the KMS (okms) domain id (UUID).
 	 * For Barbican keys, the Keystone application credential
 	 * id (UUID).
+	 * For Vault keys (optional), the AppRole role id — the key
+	 * then logs in through `auth/approle/login` and `token_path`
+	 * holds the secret id.
 	 */
 	kms_id?: string;
 	/**
@@ -590,6 +756,9 @@ export interface EncryptionKeyRecord {
 	 * access token).
 	 * For Barbican keys, path to a file on the Core host
 	 * containing the application credential secret.
+	 * For Vault keys, path to a file on the Core host containing
+	 * the Vault token — or the AppRole secret id when `kms_id`
+	 * is set.
 	 */
 	token_path?: string;
 	/**
@@ -642,6 +811,9 @@ export type CreateNodeResponse = NodeEntity;
 /** Response for [CreatePolicy]. */
 export type CreatePolicyResponse = PolicyRecord;
 
+/** Response for [CreateSecretProvider]. */
+export type CreateSecretProviderResponse = SecretProviderRecord;
+
 /** Response for [CreateSecret]. */
 export type CreateSecretResponse = SecretEntity;
 
@@ -668,6 +840,9 @@ export type DeleteOnboardingKeyResponse = OnboardingKeyRecord;
 
 /** Response for [DeletePolicy]. */
 export type DeletePolicyResponse = PolicyRecord;
+
+/** Response for [DeleteSecretProvider]. */
+export type DeleteSecretProviderResponse = SecretProviderRecord;
 
 /** Response for [DeleteSecret]. */
 export type DeleteSecretResponse = SecretEntity;
@@ -725,6 +900,12 @@ export interface EnvironmentEntity {
 	/** The policies granting access to the environment */
 	policies: PolicyId[];
 	/**
+	 * The secret provider claiming the environment, if any.
+	 * Names not matched by a local secret in the environment
+	 * resolve through it during interpolation.
+	 */
+	provider?: SecretProviderId;
+	/**
 	 * Whether the requesting client can read secrets in the environment
 	 * (granted the environment by policy, or admin).
 	 */
@@ -778,6 +959,9 @@ export interface SecretListItem {
 
 /** Response for [GetSecretInfo]. */
 export type GetSecretInfoResponse = SecretListItem;
+
+/** Response for [GetSecretProvider]. */
+export type GetSecretProviderResponse = SecretProviderRecord;
 
 /** Response for [GetSecret]. */
 export type GetSecretResponse = SecretEntity;
@@ -952,6 +1136,9 @@ export interface ArchivedNodeListItem {
 /** Response for [ListArchivedNodes]. */
 export type ListArchivedNodesResponse = ArchivedNodeListItem[];
 
+/** Response for [ListArchivedSecretProviders]. */
+export type ListArchivedSecretProvidersResponse = SecretProviderRecord[];
+
 /** Response for [ListArchivedSecrets]. */
 export type ListArchivedSecretsResponse = SecretListItem[];
 
@@ -996,6 +1183,9 @@ export type ListOnboardingKeysResponse = OnboardingKeyRecord[];
 /** Response for [ListPolicies]. */
 export type ListPoliciesResponse = PolicyRecord[];
 
+/** Response for [ListSecretProviders]. */
+export type ListSecretProvidersResponse = SecretProviderRecord[];
+
 /** Response for [ListSecrets]. */
 export type ListSecretsResponse = SecretListItem[];
 
@@ -1038,6 +1228,9 @@ export type RestoreFilesystemResponse = FilesystemRecord;
 
 /** Response for [RestoreNode]. */
 export type RestoreNodeResponse = NodeEntity[];
+
+/** Response for [RestoreSecretProvider]. */
+export type RestoreSecretProviderResponse = SecretProviderRecord;
 
 /** Response for [RestoreSecret]. */
 export type RestoreSecretResponse = SecretEntity;
@@ -1092,6 +1285,9 @@ export type UpdateSecretDataResponse = SecretEntity;
 
 /** Response for [UpdateSecretEncryptionKey]. */
 export type UpdateSecretEncryptionKeyResponse = SecretEntity;
+
+/** Response for [UpdateSecretProvider]. */
+export type UpdateSecretProviderResponse = SecretProviderRecord;
 
 /** Response for [UpdateSecret]. */
 export type UpdateSecretResponse = SecretEntity;
@@ -1161,6 +1357,17 @@ export interface BatchDeleteOnboardingKeys {
 export interface BatchDeletePolicies {
 	/** The policy IDs */
 	ids: PolicyId[];
+}
+
+/**
+ * Batch delete secret providers, with the same
+ * archive-before-delete semantics as [DeleteSecretProvider]
+ * applied to each provider. Admin only.
+ * Response: [BatchDeleteSecretProvidersResponse].
+ */
+export interface BatchDeleteSecretProviders {
+	/** The secret provider IDs */
+	ids: SecretProviderId[];
 }
 
 /** Batch delete secrets. Response: [BatchDeleteSecretsResponse]. */
@@ -1267,14 +1474,20 @@ export interface CreateEncryptionKey {
 	 * If not provided, one will be generated.
 	 * For Disk kind, only used when the file at `path`
 	 * does not exist yet (it is written there).
+	 * For Vault kind, only used when no secret exists at `path`
+	 * yet (it is written there).
 	 * Not supported for OvhKms kind, which generates its
 	 * key inside the KMS.
 	 */
 	key?: string;
 	/**
-	 * Disk kind only (required). Path to the base64 encoded
+	 * For Disk kind (required), path to the base64 encoded
 	 * key file on the Core host's local disk. If the file exists,
 	 * the key is loaded from it, otherwise the key is written to it.
+	 * For Vault kind (required), the KV v2 location
+	 * (`mount/sub/path`) to hold the key. If a secret with a `key`
+	 * field already exists there, the key is loaded from it,
+	 * otherwise the key is written to it.
 	 */
 	path?: string;
 	/**
@@ -1282,6 +1495,8 @@ export interface CreateEncryptionKey {
 	 * eg. `https://eu-west-rbx.okms.ovh.net`.
 	 * For Barbican kind (required), the Key Manager endpoint,
 	 * eg. `https://keymanager.example.com:9311`.
+	 * For Vault kind (required), the server address,
+	 * eg. `https://vault.example.com:8200`.
 	 */
 	endpoint?: string;
 	/**
@@ -1293,6 +1508,9 @@ export interface CreateEncryptionKey {
 	 * For OvhKms kind (required), the KMS (okms) domain id (UUID).
 	 * For Barbican kind (required), the Keystone application
 	 * credential id (UUID).
+	 * For Vault kind (optional), the AppRole role id — the key
+	 * then logs in through `auth/approle/login` and `token_path`
+	 * holds the secret id.
 	 */
 	kms_id?: string;
 	/**
@@ -1306,6 +1524,9 @@ export interface CreateEncryptionKey {
 	 * token (Personal Access Token or service account access token).
 	 * For Barbican kind (required), path to a file on the Core host
 	 * containing the application credential secret.
+	 * For Vault kind (required), path to a file on the Core host
+	 * containing the Vault token — or the AppRole secret id when
+	 * `kms_id` is set.
 	 */
 	token_path?: string;
 	/**
@@ -1504,6 +1725,76 @@ export interface CreateSecret {
 	checkpoint_description?: string;
 }
 
+/**
+ * Create a secret provider. The provider config / credentials
+ * are verified against the remote store before the provider is
+ * created. Admin only. Response: [CreateSecretProviderResponse].
+ */
+export interface CreateSecretProvider {
+	/** The name of the secret provider */
+	name: string;
+	/** The kind of secret provider */
+	kind: SecretProviderKind;
+	/**
+	 * How variable names map onto the remote store.
+	 * Default: `Map`.
+	 */
+	mode?: SecretProviderMode;
+	/**
+	 * The secret environments this provider serves. An environment
+	 * can be claimed by at most one active provider.
+	 */
+	environments?: string[];
+	/**
+	 * For Vault kind (required), the server address,
+	 * eg. `https://vault.example.com:8200`.
+	 * For Barbican kind (required), the Key Manager endpoint,
+	 * eg. `https://keymanager.example.com:9311`.
+	 */
+	endpoint: string;
+	/**
+	 * Barbican kind only (required). The Keystone identity endpoint
+	 * used to authenticate, eg. `https://keystone.example.com:5000`.
+	 */
+	auth_endpoint?: string;
+	/**
+	 * For Vault kind (optional), the AppRole role id — the
+	 * provider then logs in through `auth/approle/login` and
+	 * `token_path` holds the secret id.
+	 * For Barbican kind (required), the Keystone application
+	 * credential id (UUID).
+	 */
+	credential_id?: string;
+	/**
+	 * For Vault kind (required), path to a file on the Core host
+	 * containing the Vault token — or the AppRole secret id when
+	 * `credential_id` is set.
+	 * For Barbican kind (required), path to a file on the Core
+	 * host containing the application credential secret.
+	 */
+	token_path: string;
+	/**
+	 * For Vault kind, the KV v2 location: `mount/sub/path`
+	 * (Map mode requires the full location of the map secret,
+	 * Path mode may pass just the mount).
+	 * For Barbican kind, the name of the secret holding the map
+	 * (Map mode, required), or the prefix prepended to each name
+	 * (Path mode, may be empty).
+	 */
+	path?: string;
+	/**
+	 * Path mode, Vault kind only (optional). The key within each
+	 * fetched KV secret holding the value. Default: `value`.
+	 */
+	field?: string;
+	/**
+	 * How long fetched values are served from the Core memory
+	 * cache before being fetched again, in seconds.
+	 * Default: `120`.
+	 */
+	cache_ttl_secs?: U64;
+}
+
 /** Create a local user with username and password. Response: [CreateUserResponse]. */
 export interface CreateUser {
 	/** The username of the user */
@@ -1619,6 +1910,19 @@ export interface DeleteSecret {
 	id: SecretId;
 }
 
+/**
+ * Delete a secret provider. Response: [DeleteSecretProviderResponse].
+ * 
+ * An active secret provider is moved to the archive, releasing
+ * its environment claims, from which it can be restored
+ * ([RestoreSecretProvider]) or deleted again. Deleting an already
+ * archived provider removes it permanently. Admin only.
+ */
+export interface DeleteSecretProvider {
+	/** The secret provider id */
+	id: SecretProviderId;
+}
+
 /** Delete a user. Response: [DeleteUserResponse]. */
 export interface DeleteUser {
 	/** The user ID */
@@ -1724,6 +2028,8 @@ export interface GetCountsResponse {
 	filesystems: number;
 	/** Active secrets. */
 	secrets: number;
+	/** Active secret providers. */
+	secret_providers: number;
 	/** Active encryption keys. */
 	encryption_keys: number;
 }
@@ -1820,6 +2126,12 @@ export interface GetSecret {
 export interface GetSecretInfo {
 	/** The secret id */
 	id: SecretId;
+}
+
+/** Get a secret provider. Response: [GetSecretProviderResponse]. */
+export interface GetSecretProvider {
+	/** The secret provider id */
+	id: SecretProviderId;
 }
 
 /** Get a specific user by id or name. Response: [GetUserResponse]. */
@@ -1939,6 +2251,26 @@ export interface ListArchivedFilesystems {
 export interface ListArchivedNodes {
 	/** Only list archived nodes on this filesystem. */
 	filesystem?: FilesystemId;
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+}
+
+/**
+ * List secret providers in the archive (deleted once, not yet
+ * restored or fully deleted). Admin only.
+ * Response: [ListArchivedSecretProvidersResponse].
+ */
+export interface ListArchivedSecretProviders {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
@@ -2125,6 +2457,22 @@ export interface ListPolicies {
 	page?: number;
 }
 
+/** List secret providers. Response: [ListSecretProvidersResponse]. */
+export interface ListSecretProviders {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+}
+
 /** List secrets. Response: [ListSecretsResponse]. */
 export interface ListSecrets {
 	/**
@@ -2296,6 +2644,19 @@ export interface RestoreSecret {
 	id: SecretId;
 }
 
+/**
+ * Restore an archived secret provider, re-claiming its
+ * environments. The restore fails if another provider claimed
+ * any of them in the meantime — edit that provider's
+ * environments first. If an active provider took the name, the
+ * restored provider is renamed with a ` (restored)` suffix.
+ * Admin only. Response: [RestoreSecretProviderResponse].
+ */
+export interface RestoreSecretProvider {
+	/** The secret provider id */
+	id: SecretProviderId;
+}
+
 /** Rotate a checkpoint's envelope encryption key. Response: [RotateCheckpointEnvelopeKeyResponse]. */
 export interface RotateCheckpointEnvelopeKey {
 	/** The checkpoint id */
@@ -2362,6 +2723,7 @@ export interface Search {
 export interface SearchResponse {
 	encryption_keys: EncryptionKeyEntity[];
 	secrets: SecretListItem[];
+	secret_providers: SecretProviderRecord[];
 	filesystems: FilesystemRecord[];
 	nodes: NodeListItem[];
 	policies: PolicyRecord[];
@@ -2393,6 +2755,26 @@ export interface SecretRecord {
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
 	updated_at: Iso8601Timestamp;
+}
+
+/**
+ * Test a secret provider against its remote store, bypassing the
+ * cache. Map mode fetches the map and returns the names it holds;
+ * Path mode verifies authentication. Admin only.
+ * Response: [TestSecretProviderResponse].
+ */
+export interface TestSecretProvider {
+	/** The secret provider ID */
+	id: SecretProviderId;
+}
+
+/** Response for [TestSecretProvider]. */
+export interface TestSecretProviderResponse {
+	/**
+	 * Map mode: the names held by the remote map.
+	 * Path mode: empty (only authentication is verified).
+	 */
+	names: string[];
 }
 
 /**
@@ -2470,13 +2852,14 @@ export interface UpdateEncryptionKey {
 	 * on the Core host's local disk.
 	 */
 	path?: string;
-	/** OvhKms / Barbican kinds only. Update the KMS endpoint. */
+	/** OvhKms / Barbican / Vault kinds only. Update the KMS endpoint. */
 	endpoint?: string;
 	/** Barbican kind only. Update the Keystone identity endpoint. */
 	auth_endpoint?: string;
 	/**
-	 * OvhKms / Barbican kinds only. Update the path to the bearer
-	 * token / application credential secret file on the Core host.
+	 * OvhKms / Barbican / Vault kinds only. Update the path to the
+	 * bearer token / application credential secret / Vault token
+	 * file on the Core host.
 	 */
 	token_path?: string;
 	/**
@@ -2712,6 +3095,45 @@ export interface UpdateSecretEncryptionKey {
 	encryption_key: EncryptionKeyId;
 }
 
+/**
+ * Update a secret provider. Fields left null are unchanged.
+ * Updating drops the provider's cached values. Admin only.
+ * Response: [UpdateSecretProviderResponse].
+ */
+export interface UpdateSecretProvider {
+	/** The secret provider ID */
+	id: SecretProviderId;
+	/** The name of the secret provider */
+	name?: string;
+	/** Update how variable names map onto the remote store. */
+	mode?: SecretProviderMode;
+	/** Replace the secret environments this provider serves. */
+	environments?: string[];
+	/** Update the remote store endpoint. */
+	endpoint?: string;
+	/** Barbican kind only. Update the Keystone identity endpoint. */
+	auth_endpoint?: string;
+	/**
+	 * Update the Vault AppRole role id / Keystone application
+	 * credential id.
+	 */
+	credential_id?: string;
+	/** Update the path to the credential file on the Core host. */
+	token_path?: string;
+	/** Update the remote location names resolve under. */
+	path?: string;
+	/**
+	 * Path mode, Vault kind only. Update the key within each
+	 * fetched KV secret holding the value.
+	 */
+	field?: string;
+	/**
+	 * Update how long fetched values are served from the Core
+	 * memory cache, in seconds.
+	 */
+	cache_ttl_secs?: U64;
+}
+
 /** Update a user. Response: [UpdateUserResponse]. */
 export interface UpdateUser {
 	/** The user ID */
@@ -2771,6 +3193,9 @@ export type ReadRequest =
 	| { type: "ListEnvironments", params: ListEnvironments }
 	| { type: "GetEnvironment", params: GetEnvironment }
 	| { type: "ListArchivedSecrets", params: ListArchivedSecrets }
+	| { type: "ListSecretProviders", params: ListSecretProviders }
+	| { type: "ListArchivedSecretProviders", params: ListArchivedSecretProviders }
+	| { type: "GetSecretProvider", params: GetSecretProvider }
 	| { type: "ListEncryptionKeys", params: ListEncryptionKeys }
 	| { type: "ListArchivedEncryptionKeys", params: ListArchivedEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
@@ -2874,6 +3299,12 @@ export type WriteRequest =
 	| { type: "DeleteSecret", params: DeleteSecret }
 	| { type: "BatchDeleteSecrets", params: BatchDeleteSecrets }
 	| { type: "RestoreSecret", params: RestoreSecret }
+	| { type: "CreateSecretProvider", params: CreateSecretProvider }
+	| { type: "UpdateSecretProvider", params: UpdateSecretProvider }
+	| { type: "TestSecretProvider", params: TestSecretProvider }
+	| { type: "DeleteSecretProvider", params: DeleteSecretProvider }
+	| { type: "BatchDeleteSecretProviders", params: BatchDeleteSecretProviders }
+	| { type: "RestoreSecretProvider", params: RestoreSecretProvider }
 	| { type: "CreateEncryptionKey", params: CreateEncryptionKey }
 	| { type: "UpdateEncryptionKey", params: UpdateEncryptionKey }
 	| { type: "InitializeEncryptionKey", params: InitializeEncryptionKey }

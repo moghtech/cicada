@@ -50,6 +50,10 @@ mod write {
     read::list_environments,
     read::get_environment,
     read::list_archived_secrets,
+    // SECRET PROVIDER
+    read::list_secret_providers,
+    read::list_archived_secret_providers,
+    read::get_secret_provider,
     // ENCRYPTION KEY
     read::list_encryption_keys,
     read::list_archived_encryption_keys,
@@ -108,6 +112,13 @@ mod write {
     write::delete_secret,
     write::batch_delete_secrets,
     write::restore_secret,
+    // SECRET PROVIDER
+    write::create_secret_provider,
+    write::update_secret_provider,
+    write::test_secret_provider,
+    write::delete_secret_provider,
+    write::batch_delete_secret_providers,
+    write::restore_secret_provider,
     // ENCRYPTION KEY
     write::create_encryption_key,
     write::update_encryption_key,

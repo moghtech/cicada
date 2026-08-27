@@ -159,6 +159,38 @@ impl EncryptionKeys {
 
         Ok(key)
       }
+      EncryptionKeyKind::Vault => {
+        let vault =
+          crate::providers::vault::Vault::from_encryption_key(
+            &encryption_key,
+          )?;
+
+        let contents = vault
+          .fetch_key()
+          .await
+          .context("Failed to fetch Vault encryption key")?
+          .context(
+            "Vault holds no key secret at the stored KV location",
+          )?;
+        let key = base64url_to_array(contents.trim().as_bytes())?;
+
+        verify_master_key(
+          &encryption_key.verification,
+          encryption_key.verification_encrypted,
+          encryption_key.verification_nonce,
+          key,
+        )
+        .context("Vault encryption key failed verification")?;
+
+        self.0.insert(id.to_string(), Some(key));
+
+        info!(
+          "Encryption key '{}' (kind: {}) has been initialized",
+          encryption_key.name, encryption_key.kind
+        );
+
+        Ok(key)
+      }
     }
   }
 
@@ -192,8 +224,11 @@ pub fn encryption_keys() -> &'static EncryptionKeys {
 /// first use. Failures do not block startup, and failed keys
 /// retry on first use.
 pub async fn initialize_encryption_keys() {
-  let keys = match query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
-    .await
+  let keys = match query::encryption_key::list_all_encryption_keys(
+    &[],
+    Page::ALL,
+  )
+  .await
   {
     Ok(keys) => keys,
     Err(e) => {

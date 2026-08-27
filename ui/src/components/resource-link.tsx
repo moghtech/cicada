@@ -8,6 +8,7 @@ import { Link } from "react-router-dom";
 export type ResourceType =
   | "EncryptionKey"
   | "Secret"
+  | "SecretProvider"
   | "Filesystem"
   | "Device"
   | "OnboardingKey";
@@ -16,6 +17,7 @@ export type ResourceType =
 type Resource =
   | Types.EncryptionKeyEntity
   | Types.SecretListItem
+  | Types.SecretProviderRecord
   | Types.FilesystemRecord
   | Types.DeviceRecord
   | Types.OnboardingKeyRecord;
@@ -38,6 +40,7 @@ export interface ResourceLinkProps {
 const GET = {
   EncryptionKey: "GetEncryptionKey",
   Secret: "GetSecretInfo",
+  SecretProvider: "GetSecretProvider",
   Filesystem: "GetFilesystem",
   Device: "GetDevice",
   OnboardingKey: "GetOnboardingKey",
@@ -49,6 +52,8 @@ function link(type: ResourceType, id: string) {
       return "/encryption-keys/" + id;
     case "Secret":
       return "/secrets/" + id;
+    case "SecretProvider":
+      return "/secret-providers/" + id;
     case "Filesystem":
       return "/filesystems/" + id;
     case "Device":

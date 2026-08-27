@@ -3,7 +3,7 @@ use typeshare::typeshare;
 
 use crate::entities::{
   EncryptedData, Iso8601Timestamp, encryption_key::EncryptionKeyId,
-  policy::PolicyId,
+  policy::PolicyId, secret_provider::SecretProviderId,
 };
 
 #[typeshare]
@@ -113,6 +113,10 @@ pub struct EnvironmentEntity {
   pub secrets: Vec<SecretId>,
   /// The policies granting access to the environment
   pub policies: Vec<PolicyId>,
+  /// The secret provider claiming the environment, if any.
+  /// Names not matched by a local secret in the environment
+  /// resolve through it during interpolation.
+  pub provider: Option<SecretProviderId>,
   /// Whether the requesting client can read secrets in the environment
   /// (granted the environment by policy, or admin).
   pub read: bool,

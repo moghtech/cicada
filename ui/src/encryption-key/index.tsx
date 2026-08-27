@@ -4,6 +4,7 @@ import { Types } from "cicada_client";
 import { ReactNode } from "react";
 import { Barbican } from "./barbican";
 import { OvhKms } from "./ovh";
+import { Vault } from "./vault";
 
 /** All create form values are strings, except the selected kind. */
 export type CreateEncryptionKeyValues = Record<string, string> & {
@@ -45,6 +46,7 @@ export const KIND_MODULES: Partial<
 > = {
   [Types.EncryptionKeyKind.OvhKms]: OvhKms,
   [Types.EncryptionKeyKind.Barbican]: Barbican,
+  [Types.EncryptionKeyKind.Vault]: Vault,
 };
 
 /** Kind specific config summary on the encryption key page. */

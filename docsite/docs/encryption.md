@@ -62,6 +62,25 @@ Startup loading, *Uninitialized* handling, Initialize / Uninitialize, archiving,
 Deleting the secret in the Key Manager (or losing the OpenStack project holding it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the Cicada key never touches the Barbican secret — clean it up in OpenStack when the key is permanently deleted.
 :::
 
+## Vault / OpenBao keys
+
+Vault keys store the master key as a KV version 2 secret in a [HashiCorp Vault](https://www.vaultproject.io/) or [OpenBao](https://openbao.org/) (identical API) — no key material ever touches Cicada's database, which holds only the KV location. On first use after each Core restart, the key is fetched through the Vault REST API, checked against the verification blob, and cached in Core memory — no initialization step, and a stolen database or backup is useless without access to your Vault.
+
+A Vault key is configured with:
+
+- **Vault Address** — eg. `https://vault.example.com:8200`.
+- **Token File** — a path on the **Core host** (never stored in the database) to a file holding a Vault token permitted to read (and, at creation, write) the KV location.
+- **AppRole Role ID** (optional) — set it to authenticate via [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) (`auth/approle/login`) instead of a static token; the token file then holds the **secret id**.
+- **KV Path** — the KV v2 location to hold the key, as `mount/sub/path`, eg. `secret/cicada/master-key`.
+
+Like Disk key files, an existing key secret at the location is the source of truth: if the KV path already holds a secret with a `key` field, that key is loaded (and checked against a supplied pre-existing key); otherwise the generated or supplied key is written there. Either way the create response returns the raw key **once**; save it as a disaster-recovery backup, which can be submitted through the key's **Initialize** action if Vault access is ever lost. Creating the key reads or stores the secret immediately, proving the config and credentials work before anything is encrypted under it.
+
+Startup loading, *Uninitialized* handling, Initialize / Uninitialize, archiving, and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
+
+:::warning
+Deleting the KV secret (or the token losing read access to it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the Cicada key never touches the Vault secret — clean it up in Vault when the key is permanently deleted.
+:::
+
 ## Database keys
 
 Database keys store the base64-encoded master key in the database row itself and load it automatically — no initialization step after restarts.

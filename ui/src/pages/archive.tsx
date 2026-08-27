@@ -25,6 +25,7 @@ type ArchivedType =
   | "Folder"
   | "File"
   | "Secret"
+  | "Secret Provider"
   | "Encryption Key";
 
 /** One row of the unified archive: an archived filesystem, the root
@@ -72,6 +73,7 @@ const TYPE_ICONS: Record<ArchivedType, (props: { size: string }) => ReactNode> =
     Folder: ICONS.Folder,
     File: ICONS.File,
     Secret: ICONS.Secret,
+    "Secret Provider": ICONS.SecretProvider,
     "Encryption Key": ICONS.EncryptionKey,
   };
 
@@ -126,6 +128,11 @@ export default function ArchivePage() {
     { limit: 0 },
     { enabled: isAdmin },
   );
+  const { data: archivedSecretProviders } = useRead(
+    "ListArchivedSecretProviders",
+    { limit: 0 },
+    { enabled: isAdmin },
+  );
   const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
   const filesystemName = useMemo(
     () =>
@@ -162,6 +169,13 @@ export default function ArchivePage() {
         location: secret.environment,
         archived: secret.archived,
       })) ?? []),
+      ...(archivedSecretProviders?.map((provider) => ({
+        type: "Secret Provider" as const,
+        id: provider.id,
+        name: provider.name,
+        location: provider.kind,
+        archived: provider.archived,
+      })) ?? []),
       ...(archivedEncryptionKeys?.map((key) => ({
         type: "Encryption Key" as const,
         id: key.id,
@@ -178,6 +192,7 @@ export default function ArchivePage() {
     archivedFilesystems,
     archivedNodes,
     archivedSecrets,
+    archivedSecretProviders,
     archivedEncryptionKeys,
     filesystemName,
   ]);
@@ -188,11 +203,13 @@ export default function ArchivePage() {
       ["ListArchivedNodes"],
       ["ListArchivedSecrets"],
       ["ListArchivedEncryptionKeys"],
+      ["ListArchivedSecretProviders"],
       ["ListFilesystems"],
       ["ListNodes"],
       ["ListSecrets"],
       ["ListEnvironments"],
       ["ListEncryptionKeys"],
+      ["ListSecretProviders"],
     );
 
   const { mutate: restoreFilesystem, isPending: restoreFilesystemPending } =
@@ -229,6 +246,19 @@ export default function ArchivePage() {
       },
     },
   );
+
+  const {
+    mutate: restoreSecretProvider,
+    isPending: restoreSecretProviderPending,
+  } = useWrite("RestoreSecretProvider", {
+    onSuccess: (provider) => {
+      notifications.show({
+        message: `Restored secret provider ${provider.name}.`,
+        color: "green",
+      });
+      invalidateArchive();
+    },
+  });
 
   const {
     mutate: restoreEncryptionKey,
@@ -268,6 +298,12 @@ export default function ArchivePage() {
     },
   );
   const {
+    mutateAsync: purgeSecretProvider,
+    isPending: purgeSecretProviderPending,
+  } = useWrite("DeleteSecretProvider", {
+    onSuccess: (provider) => purged(`secret provider ${provider.name}`),
+  });
+  const {
     mutateAsync: purgeEncryptionKey,
     isPending: purgeEncryptionKeyPending,
   } = useWrite("DeleteEncryptionKey", {
@@ -277,6 +313,7 @@ export default function ArchivePage() {
     purgeFilesystemPending ||
     purgeNodePending ||
     purgeSecretPending ||
+    purgeSecretProviderPending ||
     purgeEncryptionKeyPending;
 
   // Scopes the loading spinner to the row actually being restored.
@@ -288,6 +325,8 @@ export default function ArchivePage() {
         return restoreFilesystem({ id: row.id });
       case "Secret":
         return restoreSecret({ id: row.id });
+      case "Secret Provider":
+        return restoreSecretProvider({ id: row.id });
       case "Encryption Key":
         return restoreEncryptionKey({ id: row.id });
       default:
@@ -298,6 +337,7 @@ export default function ArchivePage() {
     restoreFilesystemPending ||
     restoreNodePending ||
     restoreSecretPending ||
+    restoreSecretProviderPending ||
     restoreEncryptionKeyPending;
 
   const purge = async (row: ArchivedRow) => {
@@ -306,6 +346,8 @@ export default function ArchivePage() {
         return await purgeFilesystem({ id: row.id });
       case "Secret":
         return await purgeSecret({ id: row.id });
+      case "Secret Provider":
+        return await purgeSecretProvider({ id: row.id });
       case "Encryption Key":
         return await purgeEncryptionKey({ id: row.id });
       default:

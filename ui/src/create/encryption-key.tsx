@@ -103,6 +103,7 @@ function CreateEncryptionKeyForm({
     },
   );
   const [kind, setKind] = useState(draft.kind);
+  const moduleValidators = kindValidators();
   const form = useForm<CreateEncryptionKeyValues>({
     mode: "uncontrolled",
     initialValues: draft,
@@ -114,11 +115,14 @@ function CreateEncryptionKeyForm({
         )
           ? null
           : "Invalid encryption key kind",
+      ...moduleValidators,
+      // `path` is shared between the built-in Disk kind and kind
+      // modules (Vault's KV location), so the checks are combined
+      // by hand rather than through the spread.
       path: (path, values) =>
         values.kind === Types.EncryptionKeyKind.Disk && !path.trim()
           ? "Path is required for Disk keys"
-          : null,
-      ...kindValidators(),
+          : (moduleValidators.path?.(path, values) ?? null),
     },
     // Pre-existing `key` is master key material and must never
     // sit in localStorage, so it is stripped from the draft.

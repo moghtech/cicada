@@ -40,6 +40,7 @@ async fn full_db_suite(pool: PgPool) {
   checkpoints_suite(&encryption_key).await;
   pagination_suite().await;
   search_suite().await;
+  secret_providers_suite().await;
   inode_allocation_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
   archive_suite().await;
@@ -209,6 +210,42 @@ async fn encryption_keys_suite()
   );
   assert_eq!(kms.certificate_path, None);
   assert_eq!(kms.certificate_key_path, None);
+
+  // Vault keys store the KV location and connection config.
+  let vault = query::encryption_key::create_encryption_key(
+    query::encryption_key::CreateEncryptionKeyQuery {
+      name: String::from("vault-key"),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::Vault,
+      key: Some(String::from("secret/cicada/master-key")),
+      path: None,
+      endpoint: Some(String::from("http://127.0.0.1:8200")),
+      auth_endpoint: None,
+      kms_id: None,
+      key_id: None,
+      token_path: Some(String::from("/var/lib/cicada/vault-token")),
+      certificate_path: None,
+      certificate_key_path: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+    },
+  )
+  .await
+  .unwrap();
+  let vault = query::encryption_key::get_encryption_key(&vault.id.0)
+    .await
+    .unwrap();
+  assert_eq!(vault.key.as_deref(), Some("secret/cicada/master-key"));
+  assert_eq!(
+    vault.endpoint.as_deref(),
+    Some("http://127.0.0.1:8200")
+  );
+  assert_eq!(
+    vault.token_path.as_deref(),
+    Some("/var/lib/cicada/vault-token")
+  );
+  assert!(vault.kind.tracks_initialization());
 
   query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
@@ -464,10 +501,14 @@ async fn nodes_suite()
   })
   .await
   .unwrap();
-  let children =
-    query::node::list_child_nodes(fs.id.clone(), folder.inode, &[], Page::ALL)
-      .await
-      .unwrap();
+  let children = query::node::list_child_nodes(
+    fs.id.clone(),
+    folder.inode,
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
   assert_eq!(
     children.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
     vec!["a-sub", "file.txt"],
@@ -497,10 +538,14 @@ async fn nodes_suite()
   .await
   .unwrap();
   assert_eq!(remaining, 0, "all nodes moved out of source fs");
-  let moved_children =
-    query::node::list_child_nodes(fs2.id.clone(), moved.inode, &[], Page::ALL)
-      .await
-      .unwrap();
+  let moved_children = query::node::list_child_nodes(
+    fs2.id.clone(),
+    moved.inode,
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
   assert_eq!(moved_children.len(), 2);
   for child in &moved_children {
     assert_eq!(child.parent, moved.inode);
@@ -585,7 +630,9 @@ async fn nodes_suite()
     0,
   );
   // Only the root of the archived subtree shows in the archive
-  let roots = query::node::list_archived_nodes(None, &[], Page::ALL).await.unwrap();
+  let roots = query::node::list_archived_nodes(None, &[], Page::ALL)
+    .await
+    .unwrap();
   assert_eq!(roots.len(), 1);
   assert_eq!(roots[0].node.id.0, moved.id.0);
   // The root reports what restores / deletes along with it
@@ -659,8 +706,9 @@ async fn checkpoints_suite(
   assert_eq!(only_prod.len(), 1);
   assert_eq!(only_prod[0].id.0, prod.id.0);
 
-  let environments =
-    query::secret::list_environments(&[], Page::ALL).await.unwrap();
+  let environments = query::secret::list_environments(&[], Page::ALL)
+    .await
+    .unwrap();
   assert_eq!(
     environments
       .iter()
@@ -669,14 +717,21 @@ async fn checkpoints_suite(
     vec!["base", "prod"],
   );
   assert_eq!(
-    query::secret::list_secrets(&[String::from("prod")], &[], Page::ALL)
-      .await
-      .unwrap()
-      .len(),
+    query::secret::list_secrets(
+      &[String::from("prod")],
+      &[],
+      Page::ALL
+    )
+    .await
+    .unwrap()
+    .len(),
     1
   );
   assert_eq!(
-    query::secret::list_secrets(&[], &[], Page::ALL).await.unwrap().len(),
+    query::secret::list_secrets(&[], &[], Page::ALL)
+      .await
+      .unwrap()
+      .len(),
     2
   );
 
@@ -797,11 +852,13 @@ async fn pagination_suite() {
     ("50%_off", "page-env-b"),
   ] {
     created.push(
-      query::secret::create_secret(query::secret::CreateSecretQuery {
-        name: String::from(name),
-        environment: String::from(environment),
-        description: String::new(),
-      })
+      query::secret::create_secret(
+        query::secret::CreateSecretQuery {
+          name: String::from(name),
+          environment: String::from(environment),
+          description: String::new(),
+        },
+      )
       .await
       .unwrap(),
     );
@@ -919,8 +976,9 @@ async fn pagination_suite() {
       .len(),
   );
   assert_eq!(
-    query::encryption_key::count_encryption_keys().await.unwrap()
-      as usize,
+    query::encryption_key::count_encryption_keys()
+      .await
+      .unwrap() as usize,
     query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
       .await
       .unwrap()
@@ -1056,6 +1114,292 @@ async fn search_suite() {
 /// retries (the old MAX(inode) + 1 scheme did at ~8 writers), and
 /// purging the node holding the highest inode never frees it for
 /// reuse.
+async fn secret_providers_suite() {
+  use cicada_client::{
+    api::write::UpdateSecretProvider,
+    entities::secret_provider::{
+      SecretProviderId, SecretProviderKind, SecretProviderMode,
+    },
+  };
+
+  fn vault_query(
+    name: &str,
+    environments: &[&str],
+  ) -> query::secret_provider::CreateSecretProviderQuery {
+    query::secret_provider::CreateSecretProviderQuery {
+      name: name.to_string(),
+      kind: SecretProviderKind::Vault,
+      mode: SecretProviderMode::Map,
+      environments: environments
+        .iter()
+        .map(ToString::to_string)
+        .collect(),
+      endpoint: String::from("http://127.0.0.1:8200"),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: String::from("/var/lib/cicada/vault-token"),
+      path: String::from("secret/cicada"),
+      field: None,
+      cache_ttl_secs: 120,
+    }
+  }
+
+  fn update_environments(
+    id: &SecretProviderId,
+    environments: &[&str],
+  ) -> UpdateSecretProvider {
+    UpdateSecretProvider {
+      id: id.clone(),
+      name: None,
+      mode: None,
+      environments: Some(
+        environments.iter().map(ToString::to_string).collect(),
+      ),
+      endpoint: None,
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: None,
+      path: None,
+      field: None,
+      cache_ttl_secs: None,
+    }
+  }
+
+  let vault = query::secret_provider::create_secret_provider(
+    vault_query("vault", &["sp-base", "sp-prod"]),
+  )
+  .await
+  .unwrap();
+  assert_eq!(vault.environments, ["sp-base", "sp-prod"]);
+  assert_eq!(
+    query::secret_provider::count_secret_providers()
+      .await
+      .unwrap(),
+    1
+  );
+
+  // Barbican providers store the Keystone connection config.
+  let barbican = query::secret_provider::create_secret_provider(
+    query::secret_provider::CreateSecretProviderQuery {
+      name: String::from("barbican"),
+      kind: SecretProviderKind::Barbican,
+      mode: SecretProviderMode::Path,
+      environments: vec![String::from("sp-staging")],
+      endpoint: String::from("https://keymanager.example.com:9311"),
+      auth_endpoint: Some(String::from(
+        "https://keystone.example.com:5000",
+      )),
+      credential_id: Some(String::from("app-cred-uuid")),
+      token_path: String::from("/var/lib/cicada/barbican-secret"),
+      path: String::from("cicada/"),
+      field: None,
+      cache_ttl_secs: 60,
+    },
+  )
+  .await
+  .unwrap();
+  let barbican =
+    query::secret_provider::get_secret_provider(&barbican.id.0)
+      .await
+      .unwrap();
+  assert_eq!(
+    barbican.auth_endpoint.as_deref(),
+    Some("https://keystone.example.com:5000")
+  );
+  assert_eq!(
+    barbican.credential_id.as_deref(),
+    Some("app-cred-uuid")
+  );
+  assert_eq!(barbican.mode, SecretProviderMode::Path);
+  assert_eq!(barbican.cache_ttl_secs, 60);
+
+  // No two providers can claim the same environment — the create
+  // rolls back entirely.
+  let err = query::secret_provider::create_secret_provider(
+    vault_query("thief", &["sp-fresh", "sp-prod"]),
+  )
+  .await
+  .unwrap_err();
+  assert!(
+    err.error.to_string().contains(
+      "Environment 'sp-prod' is already claimed by secret provider 'vault'"
+    ),
+    "{err:?}"
+  );
+  assert_eq!(
+    query::secret_provider::list_all_secret_providers(&[], Page::ALL)
+      .await
+      .unwrap()
+      .len(),
+    2
+  );
+
+  // Claims resolve by environment.
+  let claims = query::secret_provider::providers_for_environments(&[
+    String::from("sp-base"),
+    String::from("sp-staging"),
+    String::from("sp-unclaimed"),
+  ])
+  .await
+  .unwrap();
+  assert_eq!(claims.len(), 2);
+  assert_eq!(claims["sp-base"].id.0, vault.id.0);
+  assert_eq!(claims["sp-staging"].id.0, barbican.id.0);
+  assert!(!claims.contains_key("sp-unclaimed"));
+
+  // Updating environments re-claims, and cannot steal another
+  // provider's environment (the whole update rolls back).
+  let updated = query::secret_provider::update_secret_provider(
+    update_environments(&barbican.id, &["sp-staging", "sp-dev"]),
+  )
+  .await
+  .unwrap();
+  assert_eq!(updated.environments, ["sp-staging", "sp-dev"]);
+  let err = query::secret_provider::update_secret_provider(
+    update_environments(&barbican.id, &["sp-base"]),
+  )
+  .await
+  .unwrap_err();
+  assert!(
+    err.error.to_string().contains("already claimed"),
+    "{err:?}"
+  );
+  let claims = query::secret_provider::providers_for_environments(&[
+    String::from("sp-dev"),
+  ])
+  .await
+  .unwrap();
+  assert_eq!(claims["sp-dev"].id.0, barbican.id.0);
+
+  // Archiving releases the claims, so another provider can take
+  // the environments over.
+  let archived = query::secret_provider::delete_secret_provider(
+    vault.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  assert!(archived.archived.is_some());
+  assert!(
+    query::secret_provider::providers_for_environments(&[
+      String::from("sp-base")
+    ])
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  assert_eq!(
+    query::secret_provider::list_archived_secret_providers(
+      &[],
+      Page::ALL
+    )
+    .await
+    .unwrap()
+    .len(),
+    1
+  );
+  query::secret_provider::update_secret_provider(
+    update_environments(&barbican.id, &["sp-base"]),
+  )
+  .await
+  .unwrap();
+
+  // Restore fails while another provider claims sp-base, and
+  // succeeds once it is released.
+  let err =
+    query::secret_provider::restore_secret_provider(vault.id.clone())
+      .await
+      .unwrap_err();
+  assert!(
+    err.error.to_string().contains("already claimed"),
+    "{err:?}"
+  );
+  query::secret_provider::update_secret_provider(
+    update_environments(&barbican.id, &["sp-staging"]),
+  )
+  .await
+  .unwrap();
+  let restored =
+    query::secret_provider::restore_secret_provider(vault.id.clone())
+      .await
+      .unwrap();
+  assert!(restored.archived.is_none());
+  assert_eq!(restored.environments, ["sp-base", "sp-prod"]);
+
+  // Restoring under a taken name renames with the suffix.
+  query::secret_provider::delete_secret_provider(vault.id.0.clone())
+    .await
+    .unwrap();
+  query::secret_provider::create_secret_provider(vault_query(
+    "vault",
+    &[],
+  ))
+  .await
+  .unwrap();
+  let restored =
+    query::secret_provider::restore_secret_provider(vault.id.clone())
+      .await
+      .unwrap();
+  assert_eq!(restored.name, "vault (restored)");
+
+  // A second delete purges for real, cascading the claims.
+  query::secret_provider::delete_secret_provider(
+    restored.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  let purged = query::secret_provider::delete_secret_provider(
+    restored.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(purged.id.0, restored.id.0);
+  assert!(
+    query::secret_provider::get_secret_provider(&restored.id.0)
+      .await
+      .is_err()
+  );
+
+  // Batch delete archives active and purges archived providers.
+  query::secret_provider::delete_secret_provider(
+    barbican.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  let vault2 =
+    query::secret_provider::list_all_secret_providers(&[], Page::ALL)
+      .await
+      .unwrap()
+      .pop()
+      .unwrap();
+  let deleted =
+    query::secret_provider::batch_delete_secret_providers(vec![
+      barbican.id.clone(),
+      vault2.id.clone(),
+    ])
+    .await
+    .unwrap();
+  assert_eq!(deleted.len(), 2);
+  assert!(
+    query::secret_provider::get_secret_provider(&barbican.id.0)
+      .await
+      .is_err()
+  );
+  let archived =
+    query::secret_provider::get_secret_provider(&vault2.id.0)
+      .await
+      .unwrap();
+  assert!(archived.archived.is_some());
+  query::secret_provider::delete_secret_provider(vault2.id.0)
+    .await
+    .unwrap();
+  assert_eq!(
+    query::secret_provider::count_secret_providers()
+      .await
+      .unwrap(),
+    0
+  );
+}
+
 async fn inode_allocation_suite() {
   use cicada_client::api::write::CreateFilesystem;
   use cicada_client::entities::node::NodeKind;
@@ -1069,24 +1413,23 @@ async fn inode_allocation_suite() {
   .await
   .unwrap();
 
-  let created =
-    futures_util::future::join_all((0..24).map(|i| {
-      let filesystem = fs.id.clone();
-      async move {
-        query::node::create_node(query::node::CreateNodeQuery {
-          filesystem,
-          parent: 1,
-          name: format!("inode-{i}"),
-          kind: NodeKind::File,
-          perm: None,
-          checkpointing: None,
-          interpolation: None,
-        })
-        .await
-        .unwrap()
-      }
-    }))
-    .await;
+  let created = futures_util::future::join_all((0..24).map(|i| {
+    let filesystem = fs.id.clone();
+    async move {
+      query::node::create_node(query::node::CreateNodeQuery {
+        filesystem,
+        parent: 1,
+        name: format!("inode-{i}"),
+        kind: NodeKind::File,
+        perm: None,
+        checkpointing: None,
+        interpolation: None,
+      })
+      .await
+      .unwrap()
+    }
+  }))
+  .await;
   let inodes = created
     .iter()
     .map(|node| node.inode)
@@ -1102,18 +1445,17 @@ async fn inode_allocation_suite() {
   query::node::delete_node(highest.id.clone(), None)
     .await
     .unwrap();
-  let next =
-    query::node::create_node(query::node::CreateNodeQuery {
-      filesystem: fs.id.clone(),
-      parent: 1,
-      name: String::from("inode-after-purge"),
-      kind: NodeKind::File,
-      perm: None,
-      checkpointing: None,
-      interpolation: None,
-    })
-    .await
-    .unwrap();
+  let next = query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("inode-after-purge"),
+    kind: NodeKind::File,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
   assert!(
     next.inode > highest.inode,
     "purged inode must not be reused"
@@ -1173,9 +1515,10 @@ async fn archive_suite() {
       .await
       .unwrap();
   assert_eq!(archived.len(), 2);
-  let children = query::node::list_child_nodes(fs.id.clone(), 1, &[], Page::ALL)
-    .await
-    .unwrap();
+  let children =
+    query::node::list_child_nodes(fs.id.clone(), 1, &[], Page::ALL)
+      .await
+      .unwrap();
   assert_eq!(
     children.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
     vec!["root.txt"],
@@ -1190,10 +1533,13 @@ async fn archive_suite() {
   )
   .await
   .expect_err("archived nodes should not resolve by path");
-  let roots =
-    query::node::list_archived_nodes(Some(vec![fs.id.clone()]), &[], Page::ALL)
-      .await
-      .unwrap();
+  let roots = query::node::list_archived_nodes(
+    Some(vec![fs.id.clone()]),
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
   assert_eq!(roots.len(), 1);
   assert_eq!(roots[0].node.id.0, docs.id.0);
   assert_eq!(roots[0].folders, 0);
@@ -1262,10 +1608,13 @@ async fn archive_suite() {
       .await
       .unwrap();
   assert_eq!(archived.len(), 2, "re-stamps the archived file");
-  let roots =
-    query::node::list_archived_nodes(Some(vec![fs.id.clone()]), &[], Page::ALL)
-      .await
-      .unwrap();
+  let roots = query::node::list_archived_nodes(
+    Some(vec![fs.id.clone()]),
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
   assert_eq!(roots.len(), 1);
   assert_eq!(roots[0].node.id.0, sub.id.0);
   assert_eq!(roots[0].folders, 0);
@@ -1311,10 +1660,14 @@ async fn archive_suite() {
       .unwrap();
   assert!(archived_secret.archived.is_some());
   assert!(
-    query::secret::list_secrets(&[String::from("archive-env")], &[], Page::ALL)
-      .await
-      .unwrap()
-      .is_empty()
+    query::secret::list_secrets(
+      &[String::from("archive-env")],
+      &[],
+      Page::ALL
+    )
+    .await
+    .unwrap()
+    .is_empty()
   );
   query::secret::find_secret(cicada_client::api::read::FindSecret {
     name: String::from("api-key"),
@@ -1331,10 +1684,10 @@ async fn archive_suite() {
   );
   assert!(
     query::secret::list_archived_secrets(
-    Some(vec![String::from("unrelated-env")]),
-    &[],
-    Page::ALL,
-  )
+      Some(vec![String::from("unrelated-env")]),
+      &[],
+      Page::ALL,
+    )
     .await
     .unwrap()
     .is_empty()
@@ -1400,10 +1753,13 @@ async fn archive_suite() {
       .all(|k| k.id.0 != key.id.0)
   );
   assert_eq!(
-    query::encryption_key::list_archived_encryption_keys(&[], Page::ALL)
-      .await
-      .unwrap()
-      .len(),
+    query::encryption_key::list_archived_encryption_keys(
+      &[],
+      Page::ALL
+    )
+    .await
+    .unwrap()
+    .len(),
     1,
   );
 
@@ -1453,13 +1809,16 @@ async fn archive_suite() {
   query::filesystem::get_filesystem(String::from("archival"))
     .await
     .expect_err("archived filesystems should not resolve by name");
-  let archived_entry =
-    query::filesystem::list_archived_filesystems(None, &[], Page::ALL)
-      .await
-      .unwrap()
-      .into_iter()
-      .find(|f| f.filesystem.id.0 == fs.id.0)
-      .expect("archived filesystem should be listed");
+  let archived_entry = query::filesystem::list_archived_filesystems(
+    None,
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap()
+  .into_iter()
+  .find(|f| f.filesystem.id.0 == fs.id.0)
+  .expect("archived filesystem should be listed");
   // Counts cover all nodes on the filesystem, archived or not:
   // "docs (restored)" + new "docs" folders, and notes.txt,
   // root.txt, "root (restored).txt" files.
@@ -1492,7 +1851,10 @@ async fn archive_suite() {
   assert!(restored_fs.archived.is_none());
   // Its archived nodes are back in the node archive
   assert_eq!(
-    query::node::list_archived_nodes(None, &[], Page::ALL).await.unwrap().len(),
+    query::node::list_archived_nodes(None, &[], Page::ALL)
+      .await
+      .unwrap()
+      .len(),
     1,
   );
 
@@ -1526,10 +1888,14 @@ async fn archive_suite() {
   .await
   .unwrap();
   assert!(
-    query::filesystem::list_archived_filesystems(None, &[], Page::ALL)
-      .await
-      .unwrap()
-      .is_empty()
+    query::filesystem::list_archived_filesystems(
+      None,
+      &[],
+      Page::ALL
+    )
+    .await
+    .unwrap()
+    .is_empty()
   );
 
   // Clean up the archived secrets for later suites
@@ -1594,7 +1960,8 @@ async fn policies_suite(
 async fn groups_suite() {
   // alice (admins) exists from users_suite; the dev-access
   // policy (devs) was deleted in policies_suite.
-  let groups = query::group::list_groups(&[], Page::ALL).await.unwrap();
+  let groups =
+    query::group::list_groups(&[], Page::ALL).await.unwrap();
   let admins = groups
     .iter()
     .find(|g| g.name == "admins")

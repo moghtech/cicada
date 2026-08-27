@@ -30,6 +30,9 @@ pub mod policy;
 /// Store encrypted secret information
 /// which can be interpolated into files.
 pub mod secret;
+/// External secret managers (Vault / OpenBao, Barbican)
+/// resolved during file interpolation.
+pub mod secret_provider;
 /// Call the Cicada API using API keys.
 pub mod typeid;
 /// Cicada users.

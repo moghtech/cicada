@@ -42,17 +42,25 @@ pub struct CreateEncryptionKey {
   /// If not provided, one will be generated.
   /// For Disk kind, only used when the file at `path`
   /// does not exist yet (it is written there).
+  /// For Vault kind, only used when no secret exists at `path`
+  /// yet (it is written there).
   /// Not supported for OvhKms kind, which generates its
   /// key inside the KMS.
   pub key: Option<String>,
-  /// Disk kind only (required). Path to the base64 encoded
+  /// For Disk kind (required), path to the base64 encoded
   /// key file on the Core host's local disk. If the file exists,
   /// the key is loaded from it, otherwise the key is written to it.
+  /// For Vault kind (required), the KV v2 location
+  /// (`mount/sub/path`) to hold the key. If a secret with a `key`
+  /// field already exists there, the key is loaded from it,
+  /// otherwise the key is written to it.
   pub path: Option<String>,
   /// For OvhKms kind (required), the regional KMS REST endpoint,
   /// eg. `https://eu-west-rbx.okms.ovh.net`.
   /// For Barbican kind (required), the Key Manager endpoint,
   /// eg. `https://keymanager.example.com:9311`.
+  /// For Vault kind (required), the server address,
+  /// eg. `https://vault.example.com:8200`.
   pub endpoint: Option<String>,
   /// Barbican kind only (required). The Keystone identity endpoint
   /// used to authenticate, eg. `https://keystone.example.com:5000`.
@@ -60,6 +68,9 @@ pub struct CreateEncryptionKey {
   /// For OvhKms kind (required), the KMS (okms) domain id (UUID).
   /// For Barbican kind (required), the Keystone application
   /// credential id (UUID).
+  /// For Vault kind (optional), the AppRole role id — the key
+  /// then logs in through `auth/approle/login` and `token_path`
+  /// holds the secret id.
   pub kms_id: Option<String>,
   /// OvhKms kind only (required). The remote service key id (UUID)
   /// used to wrap the master key.
@@ -69,6 +80,9 @@ pub struct CreateEncryptionKey {
   /// token (Personal Access Token or service account access token).
   /// For Barbican kind (required), path to a file on the Core host
   /// containing the application credential secret.
+  /// For Vault kind (required), path to a file on the Core host
+  /// containing the Vault token — or the AppRole secret id when
+  /// `kms_id` is set.
   pub token_path: Option<String>,
   /// OvhKms kind only (one of `token_path` / `certificate_path`
   /// required). Path to a PEM file on the Core host containing the
@@ -117,14 +131,15 @@ pub struct UpdateEncryptionKey {
   /// on the Core host's local disk.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
-  /// OvhKms / Barbican kinds only. Update the KMS endpoint.
+  /// OvhKms / Barbican / Vault kinds only. Update the KMS endpoint.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
   /// Barbican kind only. Update the Keystone identity endpoint.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
-  /// OvhKms / Barbican kinds only. Update the path to the bearer
-  /// token / application credential secret file on the Core host.
+  /// OvhKms / Barbican / Vault kinds only. Update the path to the
+  /// bearer token / application credential secret / Vault token
+  /// file on the Core host.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
   /// OvhKms kind only. Update the path to the mTLS access

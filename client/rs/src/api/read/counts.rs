@@ -40,6 +40,8 @@ pub struct GetCountsResponse {
   pub filesystems: u32,
   /// Active secrets.
   pub secrets: u32,
+  /// Active secret providers.
+  pub secret_providers: u32,
   /// Active encryption keys.
   pub encryption_keys: u32,
 }
