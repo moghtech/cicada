@@ -1,0 +1,179 @@
+use serde::{Deserialize, Serialize};
+use strum::{AsRefStr, Display, EnumString};
+use typeshare::typeshare;
+
+use crate::entities::{
+  ClientType, Iso8601Timestamp, typeid::ResourceId,
+};
+
+/// The audit trail: one record per read / write api request,
+/// recording who (the authenticated user / device), when, and what
+/// (the request method and the resource it addressed). Requests
+/// addressing several resources (batch deletes, node creates)
+/// produce one record per resource, so filtering by a target
+/// surfaces every operation that touched it.
+///
+/// Records never store request payloads — secret values and file
+/// contents must not leak into the audit trail.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LogRecord {
+  /// The unique log id
+  pub id: LogId,
+  /// Whether the request was a read or a write.
+  pub operation: LogOperation,
+  /// The request method, eg. `CreateSecret`.
+  pub method: String,
+  /// The authenticated client which made the request.
+  pub actor: LogActor,
+  /// The resource the request addressed, if it addressed one.
+  pub target: Option<LogTarget>,
+  /// The error message when the request failed. Null for
+  /// successful requests.
+  pub error: Option<String>,
+  // ===============
+  // = TIMESTAMPS =
+  // ===============
+  /// Created at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub created_at: Iso8601Timestamp,
+  /// Updated at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub updated_at: Iso8601Timestamp,
+}
+
+#[typeshare(serialized_as = "string")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LogId(pub String);
+
+crate::resource_id!(LogId, "log");
+
+/// The audited operation classes.
+#[typeshare]
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Hash,
+  Serialize,
+  Deserialize,
+  Display,
+  EnumString,
+  AsRefStr,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum LogOperation {
+  /// A `/read` api request.
+  Read,
+  /// A `/write` api request.
+  Write,
+}
+
+/// The authenticated client which made an audited request. The
+/// name is a snapshot from request time, so records outlive the
+/// actor (and survive renames) without a foreign key.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LogActor {
+  /// The kind of client: User / Device / OnboardingKey.
+  pub kind: ClientType,
+  /// The client id (a user / device / onboarding key id).
+  pub id: String,
+  /// The username / device name / onboarding key name at request
+  /// time.
+  pub name: String,
+}
+
+/// The resource an audited request addressed. At least one of
+/// `id` / `name` is set: requests referencing a resource by id
+/// carry the id, requests referencing one by name (creates,
+/// id-or-name lookups that were names) carry the name.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LogTarget {
+  /// The kind of resource.
+  pub kind: LogTargetKind,
+  /// The resource id, when the request referenced it by id.
+  pub id: Option<String>,
+  /// The resource name, when the request referenced it by name.
+  pub name: Option<String>,
+}
+
+/// The kinds of resources an audited request can address.
+#[typeshare]
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Hash,
+  Serialize,
+  Deserialize,
+  Display,
+  EnumString,
+  AsRefStr,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum LogTargetKind {
+  Filesystem,
+  Node,
+  Secret,
+  /// Secret environments are named, not id'd — environment
+  /// targets only carry a name.
+  Environment,
+  SecretProvider,
+  EncryptionKey,
+  Checkpoint,
+  Policy,
+  User,
+  Device,
+  OnboardingKey,
+  ApiKey,
+}
+
+impl LogTargetKind {
+  /// The [ResourceId::PREFIX] for ids of this kind, or None for
+  /// kinds without ids (environments).
+  pub fn id_prefix(self) -> Option<&'static str> {
+    use crate::entities::{
+      api_key::ApiKeyId, checkpoint::CheckpointId, device::DeviceId,
+      encryption_key::EncryptionKeyId, filesystem::FilesystemId,
+      node::NodeId, onboarding_key::OnboardingKeyId,
+      policy::PolicyId, secret::SecretId,
+      secret_provider::SecretProviderId, user::UserId,
+    };
+    match self {
+      LogTargetKind::Filesystem => Some(FilesystemId::PREFIX),
+      LogTargetKind::Node => Some(NodeId::PREFIX),
+      LogTargetKind::Secret => Some(SecretId::PREFIX),
+      LogTargetKind::Environment => None,
+      LogTargetKind::SecretProvider => Some(SecretProviderId::PREFIX),
+      LogTargetKind::EncryptionKey => Some(EncryptionKeyId::PREFIX),
+      LogTargetKind::Checkpoint => Some(CheckpointId::PREFIX),
+      LogTargetKind::Policy => Some(PolicyId::PREFIX),
+      LogTargetKind::User => Some(UserId::PREFIX),
+      LogTargetKind::Device => Some(DeviceId::PREFIX),
+      LogTargetKind::OnboardingKey => Some(OnboardingKeyId::PREFIX),
+      LogTargetKind::ApiKey => Some(ApiKeyId::PREFIX),
+    }
+  }
+}
+
+/// The [ResourceId::PREFIX] for actor ids of the given client type.
+pub fn actor_id_prefix(kind: ClientType) -> &'static str {
+  use crate::entities::{
+    device::DeviceId, onboarding_key::OnboardingKeyId, user::UserId,
+  };
+  match kind {
+    ClientType::User => UserId::PREFIX,
+    ClientType::Device => DeviceId::PREFIX,
+    ClientType::OnboardingKey => OnboardingKeyId::PREFIX,
+  }
+}

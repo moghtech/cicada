@@ -18,6 +18,7 @@ use cicada_client::entities::{
   filesystem::{
     ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
   },
+  log::{LogActor, LogId, LogRecord, LogTarget, actor_id_prefix},
   node::{ArchivedNodeListItem, NodeId, NodeListItem, NodeRecord},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
   policy::{PolicyId, PolicyRecord},
@@ -423,6 +424,53 @@ pub fn checkpoint_record(
       .context("Checkpoint row missing encrypted data")?,
     created_at: item.created_at,
     updated_at: item.updated_at,
+  })
+}
+
+pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
+  use cicada_client::entities::typeid::encode;
+  let actor_kind = r
+    .try_get::<String, _>("actor_type")?
+    .parse()
+    .context("Invalid ClientType in database")?;
+  let actor_id = encode(
+    actor_id_prefix(actor_kind),
+    r.try_get::<Uuid, _>("actor_id")?.as_u128(),
+  );
+  let target = r
+    .try_get::<Option<String>, _>("target_type")?
+    .map(|kind| {
+      let kind = kind
+        .parse::<cicada_client::entities::log::LogTargetKind>()
+        .context("Invalid LogTargetKind in database")?;
+      let id = r
+        .try_get::<Option<Uuid>, _>("target_id")?
+        .and_then(|id| {
+          kind.id_prefix().map(|prefix| encode(prefix, id.as_u128()))
+        });
+      mogh_error::Result::Ok(LogTarget {
+        kind,
+        id,
+        name: r.try_get("target_name")?,
+      })
+    })
+    .transpose()?;
+  Ok(LogRecord {
+    id: get_id::<LogId>(r, "id")?,
+    operation: r
+      .try_get::<String, _>("operation")?
+      .parse()
+      .context("Invalid LogOperation in database")?,
+    method: r.try_get("method")?,
+    actor: LogActor {
+      kind: actor_kind,
+      id: actor_id,
+      name: r.try_get("actor_name")?,
+    },
+    target,
+    error: r.try_get("error")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
   })
 }
 

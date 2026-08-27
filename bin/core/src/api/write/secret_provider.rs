@@ -20,9 +20,14 @@ use crate::{
 const DEFAULT_CACHE_TTL_SECS: u64 = 120;
 
 fn trimmed(field: Option<String>) -> Option<String> {
-  field
-    .map(|f| f.trim().to_string())
-    .filter(|f| !f.is_empty())
+  field.and_then(|f| {
+    let t = f.trim();
+    if t.is_empty() {
+      None
+    } else {
+      Some(t.to_string())
+    }
+  })
 }
 
 /// Trims the environment names, dropping empties and duplicates
@@ -57,7 +62,7 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       .status_code(StatusCode::BAD_REQUEST)?;
     let path = trimmed(self.path).unwrap_or_default();
     let mut auth_endpoint = trimmed(self.auth_endpoint);
-    let mut credential_id = trimmed(self.credential_id);
+    let credential_id = trimmed(self.credential_id);
     let mut field = trimmed(self.field);
 
     match self.kind {

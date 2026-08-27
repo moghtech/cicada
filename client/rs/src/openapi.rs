@@ -66,6 +66,8 @@ mod write {
     read::list_groups,
     // API KEY
     read::list_api_keys,
+    // LOG
+    read::list_logs,
     // =======
     //  WRITE
     // =======

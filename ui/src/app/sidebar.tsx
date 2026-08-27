@@ -28,6 +28,7 @@ export default function Sidebar({ close }: { close: () => void }) {
   const providerPage = location.pathname.startsWith("/secret-providers");
   const filesystemPage = location.pathname.startsWith("/filesystems");
   const archivePage = location.pathname.startsWith("/archive");
+  const logsPage = location.pathname.startsWith("/logs");
   const { filesystem: selectedFilesystem, inode: _selectedInode } =
     useParams() as {
       filesystem?: string;
@@ -97,6 +98,16 @@ export default function Sidebar({ close }: { close: () => void }) {
               close={close}
             >
               Access
+            </SidebarLink>
+          )}
+          {isAdmin && (
+            <SidebarLink
+              selected={logsPage}
+              to="/logs"
+              icon={ICONS.Log}
+              close={close}
+            >
+              Logs
             </SidebarLink>
           )}
 

@@ -1174,6 +1174,114 @@ export interface GroupEntity {
 /** Response for [ListGroups]. */
 export type ListGroupsResponse = GroupEntity[];
 
+export type LogId = string;
+
+/** The audited operation classes. */
+export enum LogOperation {
+	/** A `/read` api request. */
+	Read = "Read",
+	/** A `/write` api request. */
+	Write = "Write",
+}
+
+/**
+ * The types of clients which can
+ * authenticate with the Cicada API.
+ */
+export enum ClientType {
+	User = "User",
+	Device = "Device",
+	OnboardingKey = "OnboardingKey",
+}
+
+/**
+ * The authenticated client which made an audited request. The
+ * name is a snapshot from request time, so records outlive the
+ * actor (and survive renames) without a foreign key.
+ */
+export interface LogActor {
+	/** The kind of client: User / Device / OnboardingKey. */
+	kind: ClientType;
+	/** The client id (a user / device / onboarding key id). */
+	id: string;
+	/**
+	 * The username / device name / onboarding key name at request
+	 * time.
+	 */
+	name: string;
+}
+
+/** The kinds of resources an audited request can address. */
+export enum LogTargetKind {
+	Filesystem = "Filesystem",
+	Node = "Node",
+	Secret = "Secret",
+	/**
+	 * Secret environments are named, not id'd — environment
+	 * targets only carry a name.
+	 */
+	Environment = "Environment",
+	SecretProvider = "SecretProvider",
+	EncryptionKey = "EncryptionKey",
+	Checkpoint = "Checkpoint",
+	Policy = "Policy",
+	User = "User",
+	Device = "Device",
+	OnboardingKey = "OnboardingKey",
+	ApiKey = "ApiKey",
+}
+
+/**
+ * The resource an audited request addressed. At least one of
+ * `id` / `name` is set: requests referencing a resource by id
+ * carry the id, requests referencing one by name (creates,
+ * id-or-name lookups that were names) carry the name.
+ */
+export interface LogTarget {
+	/** The kind of resource. */
+	kind: LogTargetKind;
+	/** The resource id, when the request referenced it by id. */
+	id?: string;
+	/** The resource name, when the request referenced it by name. */
+	name?: string;
+}
+
+/**
+ * The audit trail: one record per read / write api request,
+ * recording who (the authenticated user / device), when, and what
+ * (the request method and the resource it addressed). Requests
+ * addressing several resources (batch deletes, node creates)
+ * produce one record per resource, so filtering by a target
+ * surfaces every operation that touched it.
+ * 
+ * Records never store request payloads — secret values and file
+ * contents must not leak into the audit trail.
+ */
+export interface LogRecord {
+	/** The unique log id */
+	id: LogId;
+	/** Whether the request was a read or a write. */
+	operation: LogOperation;
+	/** The request method, eg. `CreateSecret`. */
+	method: string;
+	/** The authenticated client which made the request. */
+	actor: LogActor;
+	/** The resource the request addressed, if it addressed one. */
+	target?: LogTarget;
+	/**
+	 * The error message when the request failed. Null for
+	 * successful requests.
+	 */
+	error?: string;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [ListLogs]. */
+export type ListLogsResponse = LogRecord[];
+
 /** Response for [ListNodes]. */
 export type ListNodesResponse = NodeListItem[];
 
@@ -2405,6 +2513,46 @@ export interface ListGroups {
 	page?: number;
 }
 
+/**
+ * List audit logs, most recent first. Admin only.
+ * Response: [ListLogsResponse].
+ */
+export interface ListLogs {
+	/**
+	 * Only list logs for these operations (Read / Write).
+	 * Empty: all operations.
+	 */
+	operations?: LogOperation[];
+	/**
+	 * Only list logs from these actors, as user / device /
+	 * onboarding key ids. Empty: all actors.
+	 */
+	actors?: string[];
+	/**
+	 * Only list logs targeting these resources, as ids of any
+	 * resource type. Empty: all targets.
+	 */
+	targets?: string[];
+	/**
+	 * Only list logs targeting these kinds of resources.
+	 * Empty: all target kinds.
+	 */
+	target_kinds?: LogTargetKind[];
+	/**
+	 * Only list entries whose method, actor name or target name
+	 * contains every term as a case insensitive substring.
+	 * Empty: no term filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+}
+
 /** List filesystem nodes. Response: [ListNodesResponse]. */
 export interface ListNodes {
 	/** Filesystem id */
@@ -3150,16 +3298,6 @@ export interface UpdateUser {
 	super_admin?: boolean;
 }
 
-/**
- * The types of clients which can
- * authenticate with the Cicada API.
- */
-export enum ClientType {
-	User = "User",
-	Device = "Device",
-	OnboardingKey = "OnboardingKey",
-}
-
 export type ReadRequest = 
 	| { type: "GetVersion", params: GetVersion }
 	| { type: "GetCoreInfo", params: GetCoreInfo }
@@ -3200,7 +3338,8 @@ export type ReadRequest =
 	| { type: "ListArchivedEncryptionKeys", params: ListArchivedEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
 	| { type: "GetEncryptionKeyUsage", params: GetEncryptionKeyUsage }
-	| { type: "ListApiKeys", params: ListApiKeys };
+	| { type: "ListApiKeys", params: ListApiKeys }
+	| { type: "ListLogs", params: ListLogs };
 
 export enum Timelength {
 	/** `1-sec` */

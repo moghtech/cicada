@@ -28,6 +28,7 @@ import {
   Info,
   Settings,
   Vault,
+  ScrollText,
 } from "lucide-react";
 
 export const ICONS = {
@@ -45,6 +46,7 @@ export const ICONS = {
   EncryptionKey: KeySquare,
   Secret: SquareAsterisk,
   SecretProvider: Vault,
+  Log: ScrollText,
   Interpolation: SquareAsterisk,
   Permission: FileLock,
   Search,

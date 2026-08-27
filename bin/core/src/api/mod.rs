@@ -11,6 +11,7 @@ use crate::{
   config::{core_config, core_keys},
 };
 
+mod audit;
 mod openapi;
 mod read;
 mod write;

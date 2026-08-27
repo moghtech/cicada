@@ -65,6 +65,9 @@ export type ReadResponses = {
 
   // ==== API KEY ====
   ListApiKeys: Types.ListApiKeysResponse;
+
+  // ==== LOG ====
+  ListLogs: Types.ListLogsResponse;
 };
 
 export type WriteResponses = {

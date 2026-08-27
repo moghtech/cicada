@@ -20,6 +20,8 @@ pub mod external_login;
 pub mod filesystem;
 /// Assign groups to users and devices for access
 pub mod group;
+/// The audit trail of read / write api requests.
+pub mod log;
 /// Nodes represent entries in a filesystem.
 /// They represent either Files or Folders.
 pub mod node;

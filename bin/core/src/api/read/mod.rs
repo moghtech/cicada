@@ -9,10 +9,21 @@ use strum::{Display, EnumDiscriminants};
 use typeshare::typeshare;
 use ulid::Ulid;
 
+use cicada_client::entities::{
+  checkpoint::CheckpointTarget,
+  filesystem::FilesystemId,
+  log::{LogOperation, LogTargetKind},
+  policy::PolicyId,
+  user::UserId,
+};
+
 use crate::auth::CicadaAuthImpl;
 use crate::config::{core_config, core_keys};
 use crate::{
-  api::Variant, auth::middleware::Client, db::query::user::get_user,
+  api::Variant,
+  api::audit::{self, AuditTarget},
+  auth::middleware::Client,
+  db::query::user::get_user,
 };
 
 pub mod api_key;
@@ -22,6 +33,7 @@ pub mod device;
 pub mod encryption_key;
 pub mod filesystem;
 pub mod group;
+pub mod log;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
@@ -108,6 +120,80 @@ enum ReadRequest {
 
   // ==== API KEY ====
   ListApiKeys(ListApiKeys),
+
+  // ==== LOG ====
+  ListLogs(ListLogs),
+}
+
+impl ReadRequest {
+  /// The resources the request addresses, for the audit trail.
+  fn audit_targets(&self) -> Vec<AuditTarget> {
+    use LogTargetKind::*;
+    use ReadRequest::*;
+    let target = match self {
+      // Requests addressing no particular resource.
+      GetVersion(_) | GetCoreInfo(_) | Search(_) | GetCounts(_)
+      | ListGroups(_) | ListUsers(_) | ListDevices(_)
+      | ListOnboardingKeys(_) | ListPolicies(_)
+      | ListFilesystems(_) | ListArchivedFilesystems(_)
+      | ListArchivedNodes(_) | ListSecrets(_) | ListEnvironments(_)
+      | ListArchivedSecrets(_) | ListSecretProviders(_)
+      | ListArchivedSecretProviders(_) | ListEncryptionKeys(_)
+      | ListArchivedEncryptionKeys(_) | ListApiKeys(_)
+      | ListLogs(_) => None,
+
+      GetUsername(r) => {
+        AuditTarget::id_or_name::<UserId>(User, &r.user_id)
+      }
+      GetUser(r) => AuditTarget::id_or_name::<UserId>(User, &r.id),
+      GetDevice(r) => AuditTarget::id(Device, &r.id),
+      GetOnboardingKey(r) => AuditTarget::id(OnboardingKey, &r.id),
+      GetPolicy(r) => {
+        AuditTarget::id_or_name::<PolicyId>(Policy, &r.id)
+      }
+      GetFilesystem(r) => {
+        AuditTarget::id_or_name::<FilesystemId>(Filesystem, &r.id)
+      }
+      ListNodes(r) => AuditTarget::id(Filesystem, &r.filesystem),
+      GetNode(r) => AuditTarget::id(Node, &r.id),
+      FindNode(r) => AuditTarget::id(Filesystem, &r.filesystem),
+      FindNodeWithPath(r) => {
+        return [
+          AuditTarget::id(Filesystem, &r.filesystem),
+          AuditTarget::name(Node, r.path.display().to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+      }
+      ListCheckpoints(r) => match &r.target {
+        CheckpointTarget::Node(id) => AuditTarget::id(Node, id),
+        CheckpointTarget::Secret(id) => AuditTarget::id(Secret, id),
+      },
+      GetCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
+      GetCheckpointInfo(r) => AuditTarget::id(Checkpoint, &r.id),
+      GetSecret(r) => AuditTarget::id(Secret, &r.id),
+      GetSecretInfo(r) => AuditTarget::id(Secret, &r.id),
+      FindSecret(r) => {
+        return [
+          AuditTarget::name(Secret, &r.name),
+          AuditTarget::name(Environment, &r.environment),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+      }
+      GetEnvironment(r) => AuditTarget::name(Environment, &r.name),
+      GetSecretProvider(r) => {
+        AuditTarget::id(SecretProvider, &r.id)
+      }
+      GetEncryptionKey(r) => AuditTarget::id(EncryptionKey, &r.id),
+      GetEncryptionKeyUsage(r) => {
+        AuditTarget::id(EncryptionKey, &r.id)
+      }
+    };
+    target.into_iter().collect()
+  }
 }
 
 pub fn router() -> Router {
@@ -143,7 +229,12 @@ async fn handler(
 
   debug!("READ REQUEST {req_id} | METHOD: {method} | {client}");
 
-  let res = request.resolve(&ReadArgs { client }).await;
+  let targets = request.audit_targets();
+  let res = request
+    .resolve(&ReadArgs {
+      client: client.clone(),
+    })
+    .await;
 
   if let Err(e) = &res {
     debug!(
@@ -151,6 +242,14 @@ async fn handler(
       e.error
     );
   }
+
+  audit::record(
+    LogOperation::Read,
+    method,
+    &client,
+    targets,
+    res.as_ref().err(),
+  );
 
   res.map(|res| res.0)
 }

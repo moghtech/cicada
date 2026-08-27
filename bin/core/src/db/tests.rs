@@ -46,6 +46,7 @@ async fn full_db_suite(pool: PgPool) {
   archive_suite().await;
   policies_suite(&filesystem).await;
   groups_suite().await;
+  logs_suite().await;
 }
 
 async fn users_suite() {
@@ -1968,4 +1969,249 @@ async fn groups_suite() {
     .expect("admins group should exist");
   assert_eq!(admins.users.len(), 1);
   assert!(!groups.iter().any(|g| g.name == "devs"));
+}
+
+async fn logs_suite() {
+  use cicada_client::entities::{
+    ClientType,
+    log::{LogOperation, LogTargetKind},
+    typeid::decode_any,
+  };
+
+  use crate::db::query::log::{CreateLogQuery, LogFilters};
+  use crate::db::sql::new_id;
+
+  let alice = new_id();
+  let laptop = new_id();
+  let filesystem = new_id();
+  let secret = new_id();
+
+  // A read addressing no particular resource.
+  query::log::create_log(CreateLogQuery {
+    operation: LogOperation::Read,
+    method: String::from("ListSecrets"),
+    actor_type: ClientType::User,
+    actor_id: alice,
+    actor_name: String::from("alice"),
+    target_type: None,
+    target_id: None,
+    target_name: None,
+    error: None,
+  })
+  .await
+  .unwrap();
+  // A create, targeting the created secret by name.
+  query::log::create_log(CreateLogQuery {
+    operation: LogOperation::Write,
+    method: String::from("CreateSecret"),
+    actor_type: ClientType::User,
+    actor_id: alice,
+    actor_name: String::from("alice"),
+    target_type: Some(LogTargetKind::Secret),
+    target_id: None,
+    target_name: Some(String::from("db-password")),
+    error: None,
+  })
+  .await
+  .unwrap();
+  // A device read targeting a filesystem by id.
+  query::log::create_log(CreateLogQuery {
+    operation: LogOperation::Read,
+    method: String::from("GetFilesystem"),
+    actor_type: ClientType::Device,
+    actor_id: laptop,
+    actor_name: String::from("laptop"),
+    target_type: Some(LogTargetKind::Filesystem),
+    target_id: Some(filesystem),
+    target_name: None,
+    error: None,
+  })
+  .await
+  .unwrap();
+  // A failed write targeting a secret by id.
+  query::log::create_log(CreateLogQuery {
+    operation: LogOperation::Write,
+    method: String::from("DeleteSecret"),
+    actor_type: ClientType::User,
+    actor_id: alice,
+    actor_name: String::from("alice"),
+    target_type: Some(LogTargetKind::Secret),
+    target_id: Some(secret),
+    target_name: None,
+    error: Some(String::from("secret is in use")),
+  })
+  .await
+  .unwrap();
+
+  // The full list comes back newest first with round tripped
+  // typeid encodings.
+  let all =
+    query::log::list_logs(LogFilters::default(), &[], Page::ALL)
+      .await
+      .unwrap();
+  assert_eq!(all.len(), 4);
+  assert!(
+    all.windows(2).all(|w| w[0].created_at >= w[1].created_at)
+  );
+  let delete = &all[0];
+  assert_eq!(delete.method, "DeleteSecret");
+  assert_eq!(delete.operation, LogOperation::Write);
+  assert_eq!(delete.actor.kind, ClientType::User);
+  assert!(delete.actor.id.starts_with("user_"), "{}", delete.actor.id);
+  assert_eq!(
+    decode_any(&delete.actor.id).unwrap(),
+    alice.as_u128()
+  );
+  let target = delete.target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Secret);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    secret.as_u128()
+  );
+  assert_eq!(target.name, None);
+  assert_eq!(delete.error.as_deref(), Some("secret is in use"));
+
+  let create = all
+    .iter()
+    .find(|log| log.method == "CreateSecret")
+    .unwrap();
+  let target = create.target.as_ref().unwrap();
+  assert_eq!(target.id, None);
+  assert_eq!(target.name.as_deref(), Some("db-password"));
+  assert_eq!(create.error, None);
+  let get_fs = all
+    .iter()
+    .find(|log| log.method == "GetFilesystem")
+    .unwrap();
+  assert!(get_fs.actor.id.starts_with("dev_"), "{}", get_fs.actor.id);
+  assert!(
+    get_fs
+      .target
+      .as_ref()
+      .unwrap()
+      .id
+      .as_ref()
+      .unwrap()
+      .starts_with("fs_")
+  );
+  assert!(
+    all
+      .iter()
+      .find(|log| log.method == "ListSecrets")
+      .unwrap()
+      .target
+      .is_none()
+  );
+
+  // Each filter narrows independently; empty means no filter.
+  let reads = query::log::list_logs(
+    LogFilters {
+      operations: vec![LogOperation::Read],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(reads.len(), 2);
+  assert!(
+    reads.iter().all(|log| log.operation == LogOperation::Read)
+  );
+  let by_alice = query::log::list_logs(
+    LogFilters {
+      actors: vec![alice],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(by_alice.len(), 3);
+  let on_filesystem = query::log::list_logs(
+    LogFilters {
+      targets: vec![filesystem],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(on_filesystem.len(), 1);
+  assert_eq!(on_filesystem[0].method, "GetFilesystem");
+  let on_secrets = query::log::list_logs(
+    LogFilters {
+      target_kinds: vec![LogTargetKind::Secret],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(on_secrets.len(), 2);
+  // Filters compose: alice's failed secret writes.
+  let combined = query::log::list_logs(
+    LogFilters {
+      operations: vec![LogOperation::Write],
+      actors: vec![alice],
+      targets: vec![secret],
+      target_kinds: vec![LogTargetKind::Secret],
+    },
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(combined.len(), 1);
+  assert_eq!(combined[0].method, "DeleteSecret");
+
+  // Terms match method, actor name and target name, all case
+  // insensitive substrings, ANDed together.
+  let by_method = query::log::list_logs(
+    LogFilters::default(),
+    &[String::from("getfiles")],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(by_method.len(), 1);
+  let by_actor_and_target = query::log::list_logs(
+    LogFilters::default(),
+    &[String::from("alice"), String::from("db-pass")],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(by_actor_and_target.len(), 1);
+  assert_eq!(by_actor_and_target[0].method, "CreateSecret");
+
+  // Pagination.
+  let page = query::log::list_logs(
+    LogFilters::default(),
+    &[],
+    Page { limit: 3, page: 0 },
+  )
+  .await
+  .unwrap();
+  assert_eq!(page.len(), 3);
+  let page = query::log::list_logs(
+    LogFilters::default(),
+    &[],
+    Page { limit: 3, page: 1 },
+  )
+  .await
+  .unwrap();
+  assert_eq!(page.len(), 1);
+
+  // Audit enrichment lookups tolerate missing nodes.
+  assert_eq!(query::log::node_audit_info(new_id()).await.unwrap(), None);
+
+  // Purge so later suites see an unchanged db.
+  sqlx::query("DELETE FROM logs")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
 }

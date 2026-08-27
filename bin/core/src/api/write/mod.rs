@@ -10,8 +10,14 @@ use strum::{Display, EnumDiscriminants};
 use typeshare::typeshare;
 use ulid::Ulid;
 
+use cicada_client::entities::log::{LogOperation, LogTargetKind};
+
 use crate::auth::CicadaAuthImpl;
-use crate::{api::Variant, auth::middleware::Client};
+use crate::{
+  api::Variant,
+  api::audit::{self, AuditTarget},
+  auth::middleware::Client,
+};
 
 pub mod api_key;
 pub mod checkpoint;
@@ -123,6 +129,191 @@ pub enum WriteRequest {
   BatchDeleteApiKeys(BatchDeleteApiKeys),
 }
 
+impl WriteRequest {
+  /// The resources the request addresses, for the audit trail.
+  /// Batch requests return one target per id, producing one audit
+  /// record per resource.
+  fn audit_targets(&self) -> Vec<AuditTarget> {
+    use LogTargetKind::*;
+    use WriteRequest::*;
+    let target = match self {
+      // ==== USER ====
+      CreateUser(r) => AuditTarget::name(User, &r.username),
+      UpdateUser(r) => AuditTarget::id(User, &r.id),
+      DeleteUser(r) => AuditTarget::id(User, &r.id),
+      BatchDeleteUsers(r) => {
+        return AuditTarget::ids(User, &r.ids);
+      }
+
+      // ==== DEVICE ====
+      CreateDevice(r) => AuditTarget::name(Device, &r.name),
+      UpdateDevice(r) => AuditTarget::id(Device, &r.id),
+      DeleteDevice(r) => AuditTarget::id(Device, &r.id),
+      BatchDeleteDevices(r) => {
+        return AuditTarget::ids(Device, &r.ids);
+      }
+
+      // ==== ONBOARDING KEY ====
+      CreateOnboardingKey(r) => {
+        AuditTarget::name(OnboardingKey, &r.name)
+      }
+      UpdateOnboardingKey(r) => {
+        AuditTarget::id(OnboardingKey, &r.id)
+      }
+      DeleteOnboardingKey(r) => {
+        AuditTarget::id(OnboardingKey, &r.id)
+      }
+      BatchDeleteOnboardingKeys(r) => {
+        return AuditTarget::ids(OnboardingKey, &r.ids);
+      }
+
+      // ==== FILESYSTEM ====
+      CreateFilesystem(r) => AuditTarget::name(Filesystem, &r.name),
+      UpdateFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
+      DeleteFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
+      BatchDeleteFilesystems(r) => {
+        return AuditTarget::ids(Filesystem, &r.ids);
+      }
+      RestoreFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
+
+      // ==== NODE ====
+      CreateNode(r) => {
+        return [
+          AuditTarget::name(Node, &r.name),
+          AuditTarget::id(Filesystem, &r.filesystem),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+      }
+      UpdateNode(r) => AuditTarget::id(Node, &r.id),
+      UpdateNodeData(r) => AuditTarget::id(Node, &r.id),
+      UpdateNodeDataBytes(r) => {
+        AuditTarget::id(Filesystem, &r.filesystem)
+      }
+      UpdateNodeEncryptionKey(r) => AuditTarget::id(Node, &r.id),
+      RotateNodeEnvelopeKey(r) => AuditTarget::id(Node, &r.id),
+      MoveNode(r) => {
+        return [
+          AuditTarget::id(Node, &r.id),
+          r.filesystem
+            .as_ref()
+            .and_then(|fs| AuditTarget::id(Filesystem, fs)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+      }
+      CopyNode(r) => AuditTarget::id(Node, &r.id),
+      DeleteNode(r) => AuditTarget::id(Node, &r.id),
+      BatchDeleteNodes(r) => {
+        return AuditTarget::ids(Node, &r.ids);
+      }
+      RestoreNode(r) => AuditTarget::id(Node, &r.id),
+
+      // ==== CHECKPOINT ====
+      UpdateCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
+      UpdateCheckpointEncryptionKey(r) => {
+        AuditTarget::id(Checkpoint, &r.id)
+      }
+      RotateCheckpointEnvelopeKey(r) => {
+        AuditTarget::id(Checkpoint, &r.id)
+      }
+      DeleteCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
+      BatchDeleteCheckpoints(r) => {
+        return AuditTarget::ids(Checkpoint, &r.ids);
+      }
+
+      // ==== SECRET ====
+      CreateSecret(r) => {
+        return [
+          AuditTarget::name(Secret, &r.name),
+          AuditTarget::name(Environment, &r.environment),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+      }
+      UpdateSecret(r) => AuditTarget::id(Secret, &r.id),
+      UpdateSecretData(r) => AuditTarget::id(Secret, &r.id),
+      UpdateSecretEncryptionKey(r) => AuditTarget::id(Secret, &r.id),
+      RotateSecretEnvelopeKey(r) => AuditTarget::id(Secret, &r.id),
+      DeleteSecret(r) => AuditTarget::id(Secret, &r.id),
+      BatchDeleteSecrets(r) => {
+        return AuditTarget::ids(Secret, &r.ids);
+      }
+      RestoreSecret(r) => AuditTarget::id(Secret, &r.id),
+
+      // ==== SECRET PROVIDER ====
+      CreateSecretProvider(r) => {
+        AuditTarget::name(SecretProvider, &r.name)
+      }
+      UpdateSecretProvider(r) => {
+        AuditTarget::id(SecretProvider, &r.id)
+      }
+      TestSecretProvider(r) => {
+        AuditTarget::id(SecretProvider, &r.id)
+      }
+      DeleteSecretProvider(r) => {
+        AuditTarget::id(SecretProvider, &r.id)
+      }
+      BatchDeleteSecretProviders(r) => {
+        return AuditTarget::ids(SecretProvider, &r.ids);
+      }
+      RestoreSecretProvider(r) => {
+        AuditTarget::id(SecretProvider, &r.id)
+      }
+
+      // ==== ENCRYPTION KEY ====
+      CreateEncryptionKey(r) => {
+        AuditTarget::name(EncryptionKey, &r.name)
+      }
+      UpdateEncryptionKey(r) => {
+        AuditTarget::id(EncryptionKey, &r.id)
+      }
+      InitializeEncryptionKey(r) => {
+        AuditTarget::id(EncryptionKey, &r.id)
+      }
+      UninitializeEncryptionKey(r) => {
+        AuditTarget::id(EncryptionKey, &r.id)
+      }
+      RotateEncryptionKey(r) => {
+        return [
+          AuditTarget::id(EncryptionKey, &r.from),
+          AuditTarget::id(EncryptionKey, &r.to),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+      }
+      DeleteEncryptionKey(r) => {
+        AuditTarget::id(EncryptionKey, &r.id)
+      }
+      BatchDeleteEncryptionKeys(r) => {
+        return AuditTarget::ids(EncryptionKey, &r.ids);
+      }
+      RestoreEncryptionKey(r) => {
+        AuditTarget::id(EncryptionKey, &r.id)
+      }
+
+      // ==== POLICY ====
+      CreatePolicy(r) => AuditTarget::name(Policy, &r.name),
+      UpdatePolicy(r) => AuditTarget::id(Policy, &r.id),
+      DeletePolicy(r) => AuditTarget::id(Policy, &r.id),
+      BatchDeletePolicies(r) => {
+        return AuditTarget::ids(Policy, &r.ids);
+      }
+
+      // ==== API KEY ====
+      UpdateApiKey(r) => AuditTarget::id(ApiKey, &r.id),
+      BatchDeleteApiKeys(r) => {
+        return AuditTarget::ids(ApiKey, &r.ids);
+      }
+    };
+    target.into_iter().collect()
+  }
+}
+
 pub fn router() -> Router {
   Router::new()
     .route("/", post(handler))
@@ -166,7 +357,12 @@ async fn task(
 
   info!("WRITE REQUEST {req_id} | METHOD: {method} | {client}",);
 
-  let res = request.resolve(&WriteArgs { client }).await;
+  let targets = request.audit_targets();
+  let res = request
+    .resolve(&WriteArgs {
+      client: client.clone(),
+    })
+    .await;
 
   if let Err(e) = &res {
     warn!(
@@ -174,6 +370,14 @@ async fn task(
       e.error
     );
   }
+
+  audit::record(
+    LogOperation::Write,
+    method,
+    &client,
+    targets,
+    res.as_ref().err(),
+  );
 
   res.map(|res| res.0)
 }

@@ -74,23 +74,34 @@ pub fn decode(
     .strip_prefix(prefix)
     .and_then(|rest| rest.strip_prefix('_'))
     .ok_or_else(invalid)?;
+  decode_suffix(suffix).ok_or_else(invalid)
+}
+
+/// Decodes a well formed id of any resource type, returning the
+/// 128 bit value — for callers matching ids across several types
+/// (eg. the audit log actor / target filters).
+pub fn decode_any(id: &str) -> Option<u128> {
+  let (_, suffix) = id.rsplit_once('_')?;
+  decode_suffix(suffix)
+}
+
+fn decode_suffix(suffix: &str) -> Option<u128> {
   if suffix.len() != 26 {
-    return Err(invalid());
+    return None;
   }
   let mut value: u128 = 0;
   for (i, c) in suffix.bytes().enumerate() {
     let digit = ALPHABET
       .iter()
-      .position(|&a| a == c.to_ascii_lowercase())
-      .ok_or_else(invalid)?;
+      .position(|&a| a == c.to_ascii_lowercase())?;
     // The first character encodes only 3 bits: anything above
     // '7' would overflow 128 bits.
     if i == 0 && digit > 7 {
-      return Err(invalid());
+      return None;
     }
     value = (value << 5) | digit as u128;
   }
-  Ok(value)
+  Some(value)
 }
 
 #[cfg(test)]

@@ -88,6 +88,12 @@ export function useOmniSearch(): {
             leftSection: <ICONS.Archive size="1.3rem" />,
             onClick: () => nav("/archive"),
           },
+          {
+            id: "Logs",
+            label: "Logs",
+            leftSection: <ICONS.Log size="1.3rem" />,
+            onClick: () => nav("/logs"),
+          },
         ].filter((item) => {
           if (!item) return;
           const label = item.label.toLowerCase();
