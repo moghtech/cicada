@@ -128,6 +128,16 @@ export enum EncryptionKeyKind {
 	 * on restart.
 	 */
 	OvhKms = "OvhKms",
+	/**
+	 * The key is stored as a secret in an OpenStack Key Manager
+	 * (Barbican), keeping only its secret ref on the database
+	 * row. It is fetched through the Key Manager REST API
+	 * (authenticated via a Keystone application credential) on
+	 * first use after each startup, so database access alone
+	 * cannot decrypt and no key material has to be re-entered
+	 * on restart.
+	 */
+	Barbican = "Barbican",
 }
 
 /**
@@ -146,6 +156,7 @@ export interface EncryptionKeyEntity {
 	 * - Disk
 	 * - Database
 	 * - OvhKms
+	 * - Barbican
 	 */
 	kind: EncryptionKeyKind;
 	/**
@@ -154,13 +165,22 @@ export interface EncryptionKeyEntity {
 	 */
 	path?: string;
 	/**
-	 * For OvhKms keys:
-	 * The regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`.
+	 * For OvhKms keys, the regional KMS REST endpoint,
+	 * eg. `https://eu-west-rbx.okms.ovh.net`.
+	 * For Barbican keys, the Key Manager endpoint,
+	 * eg. `https://keymanager.example.com:9311`.
 	 */
 	endpoint?: string;
 	/**
-	 * For OvhKms keys:
-	 * The KMS (okms) domain id (UUID).
+	 * For Barbican keys:
+	 * The Keystone identity endpoint used to authenticate,
+	 * eg. `https://keystone.example.com:5000`.
+	 */
+	auth_endpoint?: string;
+	/**
+	 * For OvhKms keys, the KMS (okms) domain id (UUID).
+	 * For Barbican keys, the Keystone application credential
+	 * id (UUID).
 	 */
 	kms_id?: string;
 	/**
@@ -169,9 +189,11 @@ export interface EncryptionKeyEntity {
 	 */
 	key_id?: string;
 	/**
-	 * For OvhKms keys:
-	 * Path to a file on the Core host containing a bearer token
-	 * (Personal Access Token or service account access token).
+	 * For OvhKms keys, path to a file on the Core host containing
+	 * a bearer token (Personal Access Token or service account
+	 * access token).
+	 * For Barbican keys, path to a file on the Core host
+	 * containing the application credential secret.
 	 */
 	token_path?: string;
 	/**
@@ -188,9 +210,9 @@ export interface EncryptionKeyEntity {
 	 */
 	certificate_key_path?: string;
 	/**
-	 * For Memory and OvhKms keys:
+	 * For Memory, OvhKms and Barbican keys:
 	 * Whether the key is currently loaded in Core memory.
-	 * OvhKms keys load themselves on first use.
+	 * OvhKms and Barbican keys load themselves on first use.
 	 */
 	initialized?: boolean;
 	/**
@@ -518,6 +540,7 @@ export interface EncryptionKeyRecord {
 	 * - Disk
 	 * - Database
 	 * - OvhKms
+	 * - Barbican
 	 */
 	kind: EncryptionKeyKind;
 	/**
@@ -530,16 +553,27 @@ export interface EncryptionKeyRecord {
 	 * store the base64url encoded key.
 	 * For OvhKms keys, stores the KMS-wrapped (JWE) master key,
 	 * which is only usable through the remote KMS.
+	 * For Barbican keys, stores the secret ref of the key held
+	 * in the Key Manager; no key material at all.
 	 */
 	key?: string;
 	/**
-	 * For OvhKms keys:
-	 * The regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`.
+	 * For OvhKms keys, the regional KMS REST endpoint,
+	 * eg. `https://eu-west-rbx.okms.ovh.net`.
+	 * For Barbican keys, the Key Manager endpoint,
+	 * eg. `https://keymanager.example.com:9311`.
 	 */
 	endpoint?: string;
 	/**
-	 * For OvhKms keys:
-	 * The KMS (okms) domain id (UUID).
+	 * For Barbican keys:
+	 * The Keystone identity endpoint used to authenticate,
+	 * eg. `https://keystone.example.com:5000`.
+	 */
+	auth_endpoint?: string;
+	/**
+	 * For OvhKms keys, the KMS (okms) domain id (UUID).
+	 * For Barbican keys, the Keystone application credential
+	 * id (UUID).
 	 */
 	kms_id?: string;
 	/**
@@ -548,9 +582,11 @@ export interface EncryptionKeyRecord {
 	 */
 	key_id?: string;
 	/**
-	 * For OvhKms keys:
-	 * Path to a file on the Core host containing a bearer token
-	 * (Personal Access Token or service account access token).
+	 * For OvhKms keys, path to a file on the Core host containing
+	 * a bearer token (Personal Access Token or service account
+	 * access token).
+	 * For Barbican keys, path to a file on the Core host
+	 * containing the application credential secret.
 	 */
 	token_path?: string;
 	/**
@@ -1209,11 +1245,22 @@ export interface CreateEncryptionKey {
 	 */
 	path?: string;
 	/**
-	 * OvhKms kind only (required). The regional KMS REST endpoint,
+	 * For OvhKms kind (required), the regional KMS REST endpoint,
 	 * eg. `https://eu-west-rbx.okms.ovh.net`.
+	 * For Barbican kind (required), the Key Manager endpoint,
+	 * eg. `https://keymanager.example.com:9311`.
 	 */
 	endpoint?: string;
-	/** OvhKms kind only (required). The KMS (okms) domain id (UUID). */
+	/**
+	 * Barbican kind only (required). The Keystone identity endpoint
+	 * used to authenticate, eg. `https://keystone.example.com:5000`.
+	 */
+	auth_endpoint?: string;
+	/**
+	 * For OvhKms kind (required), the KMS (okms) domain id (UUID).
+	 * For Barbican kind (required), the Keystone application
+	 * credential id (UUID).
+	 */
 	kms_id?: string;
 	/**
 	 * OvhKms kind only (required). The remote service key id (UUID)
@@ -1221,9 +1268,11 @@ export interface CreateEncryptionKey {
 	 */
 	key_id?: string;
 	/**
-	 * OvhKms kind only (one of `token_path` / `certificate_path`
-	 * required). Path to a file on the Core host containing a bearer
+	 * For OvhKms kind (one of `token_path` / `certificate_path`
+	 * required), path to a file on the Core host containing a bearer
 	 * token (Personal Access Token or service account access token).
+	 * For Barbican kind (required), path to a file on the Core host
+	 * containing the application credential secret.
 	 */
 	token_path?: string;
 	/**
@@ -2145,11 +2194,13 @@ export interface UpdateEncryptionKey {
 	 * on the Core host's local disk.
 	 */
 	path?: string;
-	/** OvhKms kind only. Update the regional KMS REST endpoint. */
+	/** OvhKms / Barbican kinds only. Update the KMS endpoint. */
 	endpoint?: string;
+	/** Barbican kind only. Update the Keystone identity endpoint. */
+	auth_endpoint?: string;
 	/**
-	 * OvhKms kind only. Update the path to the bearer token file
-	 * on the Core host.
+	 * OvhKms / Barbican kinds only. Update the path to the bearer
+	 * token / application credential secret file on the Core host.
 	 */
 	token_path?: string;
 	/**

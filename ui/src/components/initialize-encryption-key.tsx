@@ -3,7 +3,7 @@ import { Button, Group, Modal, PasswordInput, Text } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { Types } from "cicada_client";
+import { kindInitializable } from "@/encryption-key";
 import { Plus, SquareArrowUp } from "lucide-react";
 import { FC } from "react";
 
@@ -20,11 +20,7 @@ const InitializeEncryptionKey = ({
   const key = useRead("ListEncryptionKeys", {}).data?.find(
     (key) => key.id === key_id,
   );
-  if (
-    !key ||
-    (key.kind !== Types.EncryptionKeyKind.Memory &&
-      key.kind !== Types.EncryptionKeyKind.OvhKms)
-  ) {
+  if (!key || !kindInitializable(key.kind)) {
     return;
   }
   return (

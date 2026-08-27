@@ -182,6 +182,7 @@ pub fn encryption_key_record(
     key: r.try_get("key")?,
     path: r.try_get("path")?,
     endpoint: r.try_get("endpoint")?,
+    auth_endpoint: r.try_get("auth_endpoint")?,
     kms_id: r.try_get("kms_id")?,
     key_id: r.try_get("key_id")?,
     token_path: r.try_get("token_path")?,

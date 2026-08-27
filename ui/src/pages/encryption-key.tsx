@@ -3,6 +3,7 @@ import {
   EncryptionKeyKindInfo,
   InfoRow,
   kindDescription,
+  kindInitializable,
 } from "@/encryption-key";
 import CheckpointLink from "@/components/checkpoint-link";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
@@ -113,8 +114,7 @@ export default function EncryptionKeyPage() {
   });
 
   const manageable =
-    encryptionKey?.kind === Types.EncryptionKeyKind.Memory ||
-    encryptionKey?.kind === Types.EncryptionKeyKind.OvhKms;
+    !!encryptionKey && kindInitializable(encryptionKey.kind);
 
   return (
     <PageGuard

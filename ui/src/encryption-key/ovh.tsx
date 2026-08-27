@@ -18,21 +18,21 @@ export const OvhKms: EncryptionKeyKindModule = {
   },
   validate: {
     endpoint: (endpoint) =>
-      endpoint.trim() ? null : "Endpoint is required for OvhKms keys",
+      endpoint?.trim() ? null : "Endpoint is required for OvhKms keys",
     kms_id: (kms_id) =>
-      kms_id.trim() ? null : "KMS ID is required for OvhKms keys",
+      kms_id?.trim() ? null : "KMS ID is required for OvhKms keys",
     key_id: (key_id) =>
-      key_id.trim() ? null : "Service key ID is required for OvhKms keys",
+      key_id?.trim() ? null : "Service key ID is required for OvhKms keys",
     token_path: (token_path, values) =>
-      !token_path.trim() && !values.certificate_path.trim()
+      !token_path?.trim() && !values.certificate_path?.trim()
         ? "One of token path / certificate path is required"
         : null,
     certificate_path: (certificate_path, values) =>
-      !certificate_path.trim() && !values.token_path.trim()
+      !certificate_path?.trim() && !values.token_path?.trim()
         ? "One of token path / certificate path is required"
         : null,
     certificate_key_path: (certificate_key_path, values) =>
-      certificate_key_path.trim() && !values.certificate_path.trim()
+      certificate_key_path?.trim() && !values.certificate_path?.trim()
         ? "Certificate key requires a certificate path"
         : null,
   },
@@ -42,6 +42,7 @@ export const OvhKms: EncryptionKeyKindModule = {
   // The key is generated inside the KMS (datakey flow), so a
   // pre-existing key cannot be used.
   hideKeyInput: true,
+  initializable: true,
   Fields: ({ form }) => (
     <>
       <TextInput

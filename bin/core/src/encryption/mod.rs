@@ -16,6 +16,7 @@ use mogh_error::anyhow::{Context as _, anyhow};
 
 use crate::db::query;
 
+pub mod barbican;
 pub mod okms;
 
 #[derive(Default)]
@@ -118,6 +119,36 @@ impl EncryptionKeys {
           key,
         )
         .context("OvhKms encryption key failed verification")?;
+
+        self.0.insert(id.to_string(), Some(key));
+
+        info!(
+          "Encryption key '{}' (kind: {}) has been initialized",
+          encryption_key.name, encryption_key.kind
+        );
+
+        Ok(key)
+      }
+      EncryptionKeyKind::Barbican => {
+        let barbican =
+          barbican::Barbican::from_record(&encryption_key)?;
+        let secret_ref = encryption_key.key.context(
+          "Barbican encryption key missing stored secret ref",
+        )?;
+
+        let contents = barbican
+          .fetch_secret(&secret_ref)
+          .await
+          .context("Failed to fetch Barbican encryption key")?;
+        let key = base64url_to_array(contents.trim().as_bytes())?;
+
+        verify_master_key(
+          &encryption_key.verification,
+          encryption_key.verification_encrypted,
+          encryption_key.verification_nonce,
+          key,
+        )
+        .context("Barbican encryption key failed verification")?;
 
         self.0.insert(id.to_string(), Some(key));
 

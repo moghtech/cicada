@@ -3,9 +3,7 @@ use std::collections::HashMap;
 use cicada_client::{
   api::read::SearchResponse,
   entities::{
-    encryption_key::{
-      EncryptionKeyEntity, EncryptionKeyKind, EncryptionKeyRecord,
-    },
+    encryption_key::{EncryptionKeyEntity, EncryptionKeyRecord},
     filesystem::FilesystemId,
   },
 };
@@ -81,13 +79,12 @@ pub async fn search(
 fn encryption_key_entity(
   key: EncryptionKeyRecord,
 ) -> EncryptionKeyEntity {
-  let initialized = match key.kind {
-    // OvhKms keys load themselves on first use, so uninitialized
-    // means not-yet-loaded rather than unusable.
-    EncryptionKeyKind::Memory | EncryptionKeyKind::OvhKms => {
-      crate::encryption::encryption_keys().contains(&key.id.0)
-    }
-    EncryptionKeyKind::Disk | EncryptionKeyKind::Database => true,
+  // Remote KMS kinds load themselves on first use, so
+  // uninitialized means not-yet-loaded rather than unusable.
+  let initialized = if key.kind.tracks_initialization() {
+    crate::encryption::encryption_keys().contains(&key.id.0)
+  } else {
+    true
   };
   EncryptionKeyEntity {
     id: key.id,
@@ -95,6 +92,7 @@ fn encryption_key_entity(
     kind: key.kind,
     path: key.path,
     endpoint: key.endpoint,
+    auth_endpoint: key.auth_endpoint,
     kms_id: key.kms_id,
     key_id: key.key_id,
     token_path: key.token_path,

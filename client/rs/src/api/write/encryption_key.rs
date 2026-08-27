@@ -49,17 +49,26 @@ pub struct CreateEncryptionKey {
   /// key file on the Core host's local disk. If the file exists,
   /// the key is loaded from it, otherwise the key is written to it.
   pub path: Option<String>,
-  /// OvhKms kind only (required). The regional KMS REST endpoint,
+  /// For OvhKms kind (required), the regional KMS REST endpoint,
   /// eg. `https://eu-west-rbx.okms.ovh.net`.
+  /// For Barbican kind (required), the Key Manager endpoint,
+  /// eg. `https://keymanager.example.com:9311`.
   pub endpoint: Option<String>,
-  /// OvhKms kind only (required). The KMS (okms) domain id (UUID).
+  /// Barbican kind only (required). The Keystone identity endpoint
+  /// used to authenticate, eg. `https://keystone.example.com:5000`.
+  pub auth_endpoint: Option<String>,
+  /// For OvhKms kind (required), the KMS (okms) domain id (UUID).
+  /// For Barbican kind (required), the Keystone application
+  /// credential id (UUID).
   pub kms_id: Option<String>,
   /// OvhKms kind only (required). The remote service key id (UUID)
   /// used to wrap the master key.
   pub key_id: Option<String>,
-  /// OvhKms kind only (one of `token_path` / `certificate_path`
-  /// required). Path to a file on the Core host containing a bearer
+  /// For OvhKms kind (one of `token_path` / `certificate_path`
+  /// required), path to a file on the Core host containing a bearer
   /// token (Personal Access Token or service account access token).
+  /// For Barbican kind (required), path to a file on the Core host
+  /// containing the application credential secret.
   pub token_path: Option<String>,
   /// OvhKms kind only (one of `token_path` / `certificate_path`
   /// required). Path to a PEM file on the Core host containing the
@@ -108,11 +117,14 @@ pub struct UpdateEncryptionKey {
   /// on the Core host's local disk.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
-  /// OvhKms kind only. Update the regional KMS REST endpoint.
+  /// OvhKms / Barbican kinds only. Update the KMS endpoint.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
-  /// OvhKms kind only. Update the path to the bearer token file
-  /// on the Core host.
+  /// Barbican kind only. Update the Keystone identity endpoint.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub auth_endpoint: Option<String>,
+  /// OvhKms / Barbican kinds only. Update the path to the bearer
+  /// token / application credential secret file on the Core host.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
   /// OvhKms kind only. Update the path to the mTLS access

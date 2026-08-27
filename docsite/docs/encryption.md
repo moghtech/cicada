@@ -6,7 +6,7 @@ Encryption keys are managed by admins in the UI or over the API. You can run eve
 
 ## Memory keys
 
-The recommended kind. The 32-byte master key is **never persisted anywhere**: when you create a Memory key, Cicada generates it (or accepts one you supply) and returns it **once**, in the create response. Store it somewhere safe — a password manager, a KMS, a hardware token. It cannot be retrieved from Cicada again.
+The 32-byte master key is **never persisted anywhere**: when you create a Memory key, Cicada generates it (or accepts one you supply) and returns it **once**, in the create response. Store it somewhere safe — a password manager, a KMS, a hardware token. It cannot be retrieved from Cicada again.
 
 Because the key lives only in Core's process memory, it must be **initialized after every Core restart**: an admin submits the key material via the UI's Initialize prompt or the `InitializeEncryptionKey` API call. Until then, the key shows an *Uninitialized* badge, data bound to it cannot be read or written, and devices mounting affected filesystems receive no contents.
 
@@ -21,14 +21,6 @@ Anyone with database access sees only ciphertext, and a stolen database backup i
 Disk keys point at a base64-encoded key file on the **Core host's local disk**, at a path you choose when creating the key. If the file already exists, its key is used; otherwise Cicada generates a key (or takes one you supply) and writes it to the path, readable only by the Core process user. The key loads automatically — no initialization step after restarts — and is checked against the verification blob every time it is loaded, so a swapped or corrupted file is rejected rather than silently encrypting new data under the wrong key.
 
 Because the key never touches the database, Disk keys avoid key / data colocation whenever Core runs on a different system than the database: a stolen database or backup alone is not enough to decrypt. Anyone with filesystem access to the Core host still gets the key, though — for stronger isolation use Memory keys.
-
-## Database keys
-
-Database keys store the base64-encoded master key in the database row itself and load it automatically — no initialization step after restarts.
-
-:::danger
-Database keys are an **unsafe development convenience, not for production**. The master key sits next to the data it encrypts, so database access means plaintext access.
-:::
 
 ## OVH KMS keys
 
@@ -51,6 +43,33 @@ Only one KMS round trip is made per key per Core process lifetime, so read and w
 Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped master key permanently unrecoverable — every Cicada key wrapped by it dies with it, after the cached copy drops. Treat the KMS service key's lifecycle as part of your [backup story](./setup/backup.md).
 :::
 
+## OpenStack Key Manager (Barbican) keys
+
+Barbican keys store the master key as a secret in an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/) — no key material ever touches Cicada's database, which holds only the secret ref. On first use after each Core restart, the key is fetched through the Key Manager REST API, checked against the verification blob, and cached in Core memory — no initialization step, and a stolen database or backup is useless without access to your OpenStack project.
+
+A Barbican key is configured with:
+
+- **Key Manager Endpoint** — eg. `https://keymanager.example.com:9311`.
+- **Keystone Endpoint** — the identity endpoint used to authenticate, eg. `https://keystone.example.com:5000`.
+- **Application Credential ID** — the id (UUID) of a [Keystone application credential](https://docs.openstack.org/keystone/latest/user/application_credentials.html) with access to the Key Manager.
+- **Credential Secret File** — a path on the **Core host** (never stored in the database) to a file holding the application credential secret.
+
+Unlike OvhKms keys, you may supply a pre-existing key at creation — Barbican stores whatever Cicada gives it. Either way the create response returns the raw key **once**; save it as a disaster-recovery backup, which can be submitted through the key's **Initialize** action if Key Manager access is ever lost. Creating the key stores the secret immediately, proving the config and credentials work before anything is encrypted under it.
+
+Startup loading, *Uninitialized* handling, Initialize / Uninitialize, archiving, and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
+
+:::warning
+Deleting the secret in the Key Manager (or losing the OpenStack project holding it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the Cicada key never touches the Barbican secret — clean it up in OpenStack when the key is permanently deleted.
+:::
+
+## Database keys
+
+Database keys store the base64-encoded master key in the database row itself and load it automatically — no initialization step after restarts.
+
+:::danger
+Database keys are an **unsafe development convenience, not for production**. The master key sits next to the data it encrypts, so database access means plaintext access.
+:::
+
 ## Rotation
 
 Rotating a resource to a different encryption key re-encrypts only the wrapped data keys, not the data itself, so rotation is cheap. A resource's checkpoints are rotated along with it, so history is never stranded on an old key. Both the old and new key must be initialized to rotate.
@@ -59,4 +78,4 @@ An encryption key's page shows everything encrypted with it — filesystems usin
 
 ## Deleting is archiving
 
-Deleting an encryption key is blocked while any resource still references it — bulk move everything onto another key first. Deleting an unreferenced key moves it to the [archive](./checkpoints.md#archive): the key record (including a KMS-wrapped blob) is kept, but the key is hidden from listings, skipped at startup, and cannot be used or initialized until **restored**. This makes archiving a clean way to retire, say, an OvhKms key without Core contacting the KMS on every boot — restore it whenever it is needed again. Restoring initializes the key on the spot (except Memory kinds, which always need their key material submitted), so a restored key is immediately ready for use. Deleting an **archived** key removes it permanently.
+Deleting an encryption key is blocked while any resource still references it — bulk move everything onto another key first. Deleting an unreferenced key moves it to the [archive](./checkpoints.md#archive): the key record (including any KMS-wrapped blob or remote secret ref) is kept, but the key is hidden from listings, skipped at startup, and cannot be used or initialized until **restored**. This makes archiving a clean way to retire, say, an OvhKms key without Core contacting the KMS on every boot — restore it whenever it is needed again. Restoring initializes the key on the spot (except Memory kinds, which always need their key material submitted), so a restored key is immediately ready for use. Deleting an **archived** key removes it permanently.

@@ -68,6 +68,7 @@ type EncryptionKey struct {
 	Kind               string  `json:"kind"`
 	Path               *string `json:"path"`
 	Endpoint           *string `json:"endpoint"`
+	AuthEndpoint       *string `json:"auth_endpoint"`
 	KmsId              *string `json:"kms_id"`
 	KeyId              *string `json:"key_id"`
 	TokenPath          *string `json:"token_path"`

@@ -2,6 +2,7 @@ import { Group, Text } from "@mantine/core";
 import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
+import { Barbican } from "./barbican";
 import { OvhKms } from "./ovh";
 
 /** All create form values are strings, except the selected kind. */
@@ -32,6 +33,9 @@ export interface EncryptionKeyKindModule {
   showCreatedKey?: boolean;
   /** Whether to hide the pre-existing key input for this kind. */
   hideKeyInput?: boolean;
+  /** Whether the kind supports Initialize / Uninitialize, with
+   * Initialize as a manual override using the backed up key. */
+  initializable?: boolean;
   /** Kind specific config summary, rendered on the key's page. */
   Info?: (props: { encryptionKey: Types.EncryptionKeyEntity }) => ReactNode;
 }
@@ -40,6 +44,7 @@ export const KIND_MODULES: Partial<
   Record<Types.EncryptionKeyKind, EncryptionKeyKindModule>
 > = {
   [Types.EncryptionKeyKind.OvhKms]: OvhKms,
+  [Types.EncryptionKeyKind.Barbican]: Barbican,
 };
 
 /** Kind specific config summary on the encryption key page. */
@@ -62,6 +67,18 @@ const BUILT_IN_DESCRIPTIONS: Partial<
   [Types.EncryptionKeyKind.Database]:
     "Stored on the database row itself. Unsafe development option, not for production.",
 };
+
+/** Whether the kind supports Initialize / Uninitialize:
+ * Memory keys, plus provider kinds that opt in (for which
+ * Initialize is a manual override using the backed up key). */
+export function kindInitializable(
+  kind: Types.EncryptionKeyKind,
+): boolean {
+  return (
+    kind === Types.EncryptionKeyKind.Memory ||
+    !!KIND_MODULES[kind]?.initializable
+  );
+}
 
 /** One line explanation of the kind, shown on the key's page. */
 export function kindDescription(

@@ -1,7 +1,7 @@
 use cicada_client::{
   api::read::*,
   entities::encryption_key::{
-    EncryptionKeyEntity, EncryptionKeyKind, EncryptionKeyRecord,
+    EncryptionKeyEntity, EncryptionKeyRecord,
   },
 };
 use mogh_resolver::Resolve;
@@ -13,13 +13,12 @@ use crate::{
 pub fn convert_encryption_key(
   key: EncryptionKeyRecord,
 ) -> EncryptionKeyEntity {
-  let initialized = match key.kind {
-    // OvhKms keys load themselves on first use, so uninitialized
-    // means not-yet-loaded rather than unusable.
-    EncryptionKeyKind::Memory | EncryptionKeyKind::OvhKms => {
-      encryption_keys().contains(&key.id.0)
-    }
-    EncryptionKeyKind::Disk | EncryptionKeyKind::Database => true,
+  // Remote KMS kinds load themselves on first use, so
+  // uninitialized means not-yet-loaded rather than unusable.
+  let initialized = if key.kind.tracks_initialization() {
+    encryption_keys().contains(&key.id.0)
+  } else {
+    true
   };
   EncryptionKeyEntity {
     id: key.id,
@@ -27,6 +26,7 @@ pub fn convert_encryption_key(
     kind: key.kind,
     path: key.path,
     endpoint: key.endpoint,
+    auth_endpoint: key.auth_endpoint,
     kms_id: key.kms_id,
     key_id: key.key_id,
     token_path: key.token_path,

@@ -1,0 +1,194 @@
+use std::time::Duration;
+
+use cicada_client::entities::encryption_key::EncryptionKeyRecord;
+use mogh_error::anyhow::{Context as _, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+/// Client for the OpenStack Key Manager (Barbican) v1 REST
+/// API, used to store / fetch the base64url encoded master key of
+/// Barbican kind encryption keys as a Key Manager secret. Called
+/// once per key per Core process lifetime (plus once at key
+/// creation), so clients and Keystone tokens are acquired per call.
+pub struct Barbican {
+  /// Key Manager endpoint, eg. `https://keymanager.example.com:9311`
+  endpoint: String,
+  /// Keystone identity endpoint, eg. `https://keystone.example.com:5000`
+  auth_endpoint: String,
+  /// The Keystone application credential id (UUID).
+  credential_id: String,
+  /// Path to a file containing the application credential secret.
+  credential_secret_path: String,
+}
+
+impl Barbican {
+  pub fn from_record(
+    record: &EncryptionKeyRecord,
+  ) -> mogh_error::anyhow::Result<Barbican> {
+    Barbican::new(
+      record.endpoint.clone(),
+      record.auth_endpoint.clone(),
+      record.kms_id.clone(),
+      record.token_path.clone(),
+    )
+  }
+
+  pub fn new(
+    endpoint: Option<String>,
+    auth_endpoint: Option<String>,
+    kms_id: Option<String>,
+    token_path: Option<String>,
+  ) -> mogh_error::anyhow::Result<Barbican> {
+    Ok(Barbican {
+      endpoint: endpoint
+        .context("Barbican encryption key missing 'endpoint'")?
+        .trim_end_matches('/')
+        .to_string(),
+      auth_endpoint: auth_endpoint
+        .context("Barbican encryption key missing 'auth_endpoint'")?
+        .trim_end_matches('/')
+        .trim_end_matches("/v3")
+        .to_string(),
+      credential_id: kms_id.context(
+        "Barbican encryption key missing 'kms_id' (application credential id)",
+      )?,
+      credential_secret_path: token_path.context(
+        "Barbican encryption key missing 'token_path' (application credential secret file)",
+      )?,
+    })
+  }
+
+  /// Store the base64url encoded key as a Key Manager secret.
+  /// Returns the secret ref to store on the encryption key record.
+  pub async fn store_secret(
+    &self,
+    name: &str,
+    payload: &str,
+  ) -> mogh_error::anyhow::Result<String> {
+    let client = client()?;
+    let token = self.token(&client).await?;
+    let response = client
+      .post(format!("{}/v1/secrets", self.endpoint))
+      .header("X-Auth-Token", token)
+      .json(&StoreSecretRequest {
+        name,
+        payload,
+        payload_content_type: "text/plain",
+      })
+      .send()
+      .await
+      .context("Failed to reach Barbican endpoint")?;
+    let status = response.status();
+    if !status.is_success() {
+      let body = response.text().await.unwrap_or_default();
+      return Err(anyhow!(
+        "Barbican store secret failed | {status} | {body}"
+      ));
+    }
+    let res: StoreSecretResponse = response
+      .json()
+      .await
+      .context("Failed to parse Barbican store secret response")?;
+    Ok(res.secret_ref)
+  }
+
+  /// Fetch the base64url encoded key stored at the secret ref
+  /// by [Barbican::store_secret].
+  pub async fn fetch_secret(
+    &self,
+    secret_ref: &str,
+  ) -> mogh_error::anyhow::Result<String> {
+    // The stored ref may carry an internal host; only its secret
+    // id is used, against the configured endpoint.
+    let id = secret_ref
+      .trim_end_matches('/')
+      .rsplit('/')
+      .next()
+      .context("Invalid Barbican secret ref")?;
+    let client = client()?;
+    let token = self.token(&client).await?;
+    let response = client
+      .get(format!("{}/v1/secrets/{id}/payload", self.endpoint))
+      .header("X-Auth-Token", token)
+      .header("Accept", "text/plain")
+      .send()
+      .await
+      .context("Failed to reach Barbican endpoint")?;
+    let status = response.status();
+    if !status.is_success() {
+      let body = response.text().await.unwrap_or_default();
+      return Err(anyhow!(
+        "Barbican fetch secret failed | {status} | {body}"
+      ));
+    }
+    response
+      .text()
+      .await
+      .context("Failed to read Barbican secret payload")
+  }
+
+  /// Obtain a Keystone token using the application credential.
+  async fn token(
+    &self,
+    client: &reqwest::Client,
+  ) -> mogh_error::anyhow::Result<String> {
+    let secret = tokio::fs::read_to_string(
+      &self.credential_secret_path,
+    )
+    .await
+    .context(
+      "Failed to read Barbican application credential secret file",
+    )?;
+    let response = client
+      .post(format!("{}/v3/auth/tokens", self.auth_endpoint))
+      .json(&json!({
+        "auth": {
+          "identity": {
+            "methods": ["application_credential"],
+            "application_credential": {
+              "id": self.credential_id,
+              "secret": secret.trim(),
+            }
+          }
+        }
+      }))
+      .send()
+      .await
+      .context("Failed to reach Keystone endpoint")?;
+    let status = response.status();
+    if !status.is_success() {
+      let body = response.text().await.unwrap_or_default();
+      return Err(anyhow!(
+        "Keystone authentication failed | {status} | {body}"
+      ));
+    }
+    response
+      .headers()
+      .get("X-Subject-Token")
+      .and_then(|token| token.to_str().ok())
+      .map(ToString::to_string)
+      .context("Keystone response missing X-Subject-Token header")
+  }
+}
+
+fn client() -> mogh_error::anyhow::Result<reqwest::Client> {
+  reqwest::Client::builder()
+    .timeout(Duration::from_secs(30))
+    .build()
+    .context("Failed to build Barbican http client")
+}
+
+#[derive(Serialize)]
+struct StoreSecretRequest<'a> {
+  /// Label shown in the Key Manager, set to the cicada key name.
+  name: &'a str,
+  /// The base64url encoded key, stored as a text secret.
+  payload: &'a str,
+  payload_content_type: &'a str,
+}
+
+#[derive(Deserialize)]
+struct StoreSecretResponse {
+  /// Href of the created secret.
+  secret_ref: String,
+}

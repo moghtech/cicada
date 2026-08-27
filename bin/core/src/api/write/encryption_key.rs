@@ -48,6 +48,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         .filter(|f| !f.is_empty())
     };
     let mut endpoint = trimmed(self.endpoint.take());
+    let mut auth_endpoint = trimmed(self.auth_endpoint.take());
     let mut kms_id = trimmed(self.kms_id.take());
     let mut key_id = trimmed(self.key_id.take());
     let mut token_path = trimmed(self.token_path.take());
@@ -61,6 +62,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         path = None;
         (
           endpoint,
+          auth_endpoint,
           kms_id,
           key_id,
           token_path,
@@ -73,6 +75,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         path = None;
         (
           endpoint,
+          auth_endpoint,
           kms_id,
           key_id,
           token_path,
@@ -84,6 +87,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
 
       EncryptionKeyKind::OvhKms => {
         path = None;
+        auth_endpoint = None;
         // The KMS datakey flow has no way to wrap caller
         // provided bytes, only keys it generates itself.
         if provided_key.is_some() {
@@ -118,9 +122,30 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         self.key = Some(wrapped);
       }
 
+      EncryptionKeyKind::Barbican => {
+        path = None;
+        (certificate_path, certificate_key_path) = Default::default();
+        let barbican = crate::encryption::barbican::Barbican::new(
+          endpoint.clone(),
+          auth_endpoint.clone(),
+          kms_id.clone(),
+          token_path.clone(),
+        )
+        .status_code(StatusCode::BAD_REQUEST)?;
+        // Store the (generated or provided) key as a Key Manager
+        // secret, keeping only its ref on the row. Also proves the
+        // config / credentials work before the key is created.
+        let secret_ref = barbican
+          .store_secret(&self.name, &encoded_key)
+          .await
+          .context("Failed to store key in Barbican")?;
+        self.key = Some(secret_ref);
+      }
+
       EncryptionKeyKind::Disk => {
         (
           endpoint,
+          auth_endpoint,
           kms_id,
           key_id,
           token_path,
@@ -177,6 +202,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           key: self.key,
           path,
           endpoint,
+          auth_endpoint,
           kms_id,
           key_id,
           token_path,
@@ -226,11 +252,12 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let kms_field = self.endpoint.is_some()
-      || self.token_path.is_some()
-      || self.certificate_path.is_some()
+    let remote_field = self.endpoint.is_some()
+      || self.auth_endpoint.is_some()
+      || self.token_path.is_some();
+    let certificate_field = self.certificate_path.is_some()
       || self.certificate_key_path.is_some();
-    if self.path.is_some() || kms_field {
+    if self.path.is_some() || remote_field || certificate_field {
       let encryption_key =
         query::encryption_key::get_encryption_key(&self.id.0).await?;
       if self.path.is_some()
@@ -241,12 +268,25 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
             .status_code(StatusCode::BAD_REQUEST),
         );
       }
-      if kms_field
+      if remote_field
+        && !matches!(
+          encryption_key.kind,
+          EncryptionKeyKind::OvhKms | EncryptionKeyKind::Barbican
+        )
+      {
+        return Err(
+          anyhow!(
+            "'endpoint' / 'auth_endpoint' / 'token_path' can only be updated on remote KMS kind keys"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      if certificate_field
         && !matches!(encryption_key.kind, EncryptionKeyKind::OvhKms)
       {
         return Err(
           anyhow!(
-            "'endpoint' / 'token_path' / 'certificate_path' / 'certificate_key_path' can only be updated on 'OvhKms' kind keys"
+            "'certificate_path' / 'certificate_key_path' can only be updated on 'OvhKms' kind keys"
           )
           .status_code(StatusCode::BAD_REQUEST),
         );
@@ -275,16 +315,12 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
       );
     }
 
-    // Validate it is Memory or OvhKms kind key.
-    // For OvhKms keys this is a manual override: the backed up
-    // key from the create response can be submitted when the
+    // For remote KMS kinds this is a manual override: the backed
+    // up key from the create response can be submitted when the
     // KMS is unreachable or gone.
-    if !matches!(
-      encryption_key.kind,
-      EncryptionKeyKind::Memory | EncryptionKeyKind::OvhKms
-    ) {
+    if !encryption_key.kind.tracks_initialization() {
       return Err(
-        anyhow!("Key at id is not 'Memory' or 'OvhKms' kind")
+        anyhow!("Key kind does not support initialization")
           .status_code(StatusCode::BAD_REQUEST),
       );
     }

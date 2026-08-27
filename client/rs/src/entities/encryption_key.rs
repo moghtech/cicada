@@ -20,22 +20,32 @@ pub struct EncryptionKeyEntity {
   /// - Disk
   /// - Database
   /// - OvhKms
+  /// - Barbican
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
   /// Path to the key file on the Core host's local disk.
   pub path: Option<String>,
-  /// For OvhKms keys:
-  /// The regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`.
+  /// For OvhKms keys, the regional KMS REST endpoint,
+  /// eg. `https://eu-west-rbx.okms.ovh.net`.
+  /// For Barbican keys, the Key Manager endpoint,
+  /// eg. `https://keymanager.example.com:9311`.
   pub endpoint: Option<String>,
-  /// For OvhKms keys:
-  /// The KMS (okms) domain id (UUID).
+  /// For Barbican keys:
+  /// The Keystone identity endpoint used to authenticate,
+  /// eg. `https://keystone.example.com:5000`.
+  pub auth_endpoint: Option<String>,
+  /// For OvhKms keys, the KMS (okms) domain id (UUID).
+  /// For Barbican keys, the Keystone application credential
+  /// id (UUID).
   pub kms_id: Option<String>,
   /// For OvhKms keys:
   /// The remote service key id (UUID) used to wrap the master key.
   pub key_id: Option<String>,
-  /// For OvhKms keys:
-  /// Path to a file on the Core host containing a bearer token
-  /// (Personal Access Token or service account access token).
+  /// For OvhKms keys, path to a file on the Core host containing
+  /// a bearer token (Personal Access Token or service account
+  /// access token).
+  /// For Barbican keys, path to a file on the Core host
+  /// containing the application credential secret.
   pub token_path: Option<String>,
   /// For OvhKms keys:
   /// Path to a PEM file on the Core host containing the mTLS
@@ -46,9 +56,9 @@ pub struct EncryptionKeyEntity {
   /// Path to a PEM file on the Core host containing the private
   /// key for the mTLS access certificate.
   pub certificate_key_path: Option<String>,
-  /// For Memory and OvhKms keys:
+  /// For Memory, OvhKms and Barbican keys:
   /// Whether the key is currently loaded in Core memory.
-  /// OvhKms keys load themselves on first use.
+  /// OvhKms and Barbican keys load themselves on first use.
   pub initialized: Option<bool>,
   /// When the encryption key was archived (moved to the archive
   /// by a delete), as ISO8601 timestamp. Null for active keys.
@@ -80,6 +90,7 @@ pub struct EncryptionKeyRecord {
   /// - Disk
   /// - Database
   /// - OvhKms
+  /// - Barbican
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
   /// Path to the key file on the Core host's local disk.
@@ -88,19 +99,30 @@ pub struct EncryptionKeyRecord {
   /// store the base64url encoded key.
   /// For OvhKms keys, stores the KMS-wrapped (JWE) master key,
   /// which is only usable through the remote KMS.
+  /// For Barbican keys, stores the secret ref of the key held
+  /// in the Key Manager; no key material at all.
   pub key: Option<String>,
-  /// For OvhKms keys:
-  /// The regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`.
+  /// For OvhKms keys, the regional KMS REST endpoint,
+  /// eg. `https://eu-west-rbx.okms.ovh.net`.
+  /// For Barbican keys, the Key Manager endpoint,
+  /// eg. `https://keymanager.example.com:9311`.
   pub endpoint: Option<String>,
-  /// For OvhKms keys:
-  /// The KMS (okms) domain id (UUID).
+  /// For Barbican keys:
+  /// The Keystone identity endpoint used to authenticate,
+  /// eg. `https://keystone.example.com:5000`.
+  pub auth_endpoint: Option<String>,
+  /// For OvhKms keys, the KMS (okms) domain id (UUID).
+  /// For Barbican keys, the Keystone application credential
+  /// id (UUID).
   pub kms_id: Option<String>,
   /// For OvhKms keys:
   /// The remote service key id (UUID) used to wrap the master key.
   pub key_id: Option<String>,
-  /// For OvhKms keys:
-  /// Path to a file on the Core host containing a bearer token
-  /// (Personal Access Token or service account access token).
+  /// For OvhKms keys, path to a file on the Core host containing
+  /// a bearer token (Personal Access Token or service account
+  /// access token).
+  /// For Barbican keys, path to a file on the Core host
+  /// containing the application credential secret.
   pub token_path: Option<String>,
   /// For OvhKms keys:
   /// Path to a PEM file on the Core host containing the mTLS
@@ -176,4 +198,24 @@ pub enum EncryptionKeyKind {
   /// cannot decrypt and no key material has to be re-entered
   /// on restart.
   OvhKms,
+  /// The key is stored as a secret in an OpenStack Key Manager
+  /// (Barbican), keeping only its secret ref on the database
+  /// row. It is fetched through the Key Manager REST API
+  /// (authenticated via a Keystone application credential) on
+  /// first use after each startup, so database access alone
+  /// cannot decrypt and no key material has to be re-entered
+  /// on restart.
+  Barbican,
+}
+
+impl EncryptionKeyKind {
+  /// Whether `initialized` tracks the key's presence in Core
+  /// memory, with Initialize / Uninitialize supported. True for
+  /// Memory keys (whose material must be submitted after every
+  /// startup) and the remote KMS kinds (which load themselves,
+  /// with Initialize as a manual override using the backed up
+  /// key when the KMS is unreachable).
+  pub fn tracks_initialization(&self) -> bool {
+    matches!(self, Self::Memory | Self::OvhKms | Self::Barbican)
+  }
 }

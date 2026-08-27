@@ -175,6 +175,9 @@ async fn encryption_keys_suite()
       endpoint: Some(String::from(
         "https://eu-west-rbx.okms.ovh.net",
       )),
+      auth_endpoint: Some(String::from(
+        "https://keystone.example.com:5000",
+      )),
       kms_id: Some(String::from("kms-uuid")),
       key_id: Some(String::from("service-key-uuid")),
       token_path: Some(String::from("/var/lib/cicada/okms-token")),
@@ -212,6 +215,7 @@ async fn encryption_keys_suite()
       key: None,
       path: None,
       endpoint: None,
+      auth_endpoint: None,
       kms_id: None,
       key_id: None,
       token_path: None,
@@ -240,6 +244,7 @@ async fn encryption_key_usage_suite(
       key: None,
       path: Some(String::from("/var/lib/cicada/other-key")),
       endpoint: None,
+      auth_endpoint: None,
       kms_id: None,
       key_id: None,
       token_path: None,
@@ -987,6 +992,7 @@ async fn archive_suite() {
         key: None,
         path: None,
         endpoint: None,
+        auth_endpoint: None,
         kms_id: None,
         key_id: None,
         token_path: None,

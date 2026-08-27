@@ -386,6 +386,7 @@ type encryptionKeyDataSourceModel struct {
 	Kind               types.String `tfsdk:"kind"`
 	Path               types.String `tfsdk:"path"`
 	Endpoint           types.String `tfsdk:"endpoint"`
+	AuthEndpoint       types.String `tfsdk:"auth_endpoint"`
 	KmsId              types.String `tfsdk:"kms_id"`
 	KeyId              types.String `tfsdk:"key_id"`
 	TokenPath          types.String `tfsdk:"token_path"`
@@ -406,9 +407,10 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 		Attributes: map[string]schema.Attribute{
 			"id":          lookupString("The encryption key id (`enckey_...`)."),
 			"name":        lookupString("The encryption key name."),
-			"kind":                 computedString("`Memory`, `Disk`, `Database` or `OvhKms`."),
+			"kind":                 computedString("`Memory`, `Disk`, `Database`, `OvhKms` or `Barbican`."),
 			"path":                 computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
-			"endpoint":             computedString("`OvhKms` kind only: the regional KMS REST endpoint."),
+			"endpoint":             computedString("`OvhKms` / `Barbican` kinds only: the remote KMS endpoint."),
+			"auth_endpoint":        computedString("`Barbican` kind only: the Keystone identity endpoint."),
 			"kms_id":               computedString("`OvhKms` kind only: the KMS (okms) domain id (UUID)."),
 			"key_id":               computedString("`OvhKms` kind only: the service key id (UUID) wrapping the master key."),
 			"token_path":           computedString("`OvhKms` kind only: path to the bearer token file on the Cicada Core host."),
@@ -461,6 +463,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Kind = types.StringValue(key.Kind)
 	m.Path = types.StringPointerValue(key.Path)
 	m.Endpoint = types.StringPointerValue(key.Endpoint)
+	m.AuthEndpoint = types.StringPointerValue(key.AuthEndpoint)
 	m.KmsId = types.StringPointerValue(key.KmsId)
 	m.KeyId = types.StringPointerValue(key.KeyId)
 	m.TokenPath = types.StringPointerValue(key.TokenPath)
@@ -469,7 +472,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	if key.Initialized != nil {
 		m.Initialized = types.BoolValue(*key.Initialized)
 	} else {
-		m.Initialized = types.BoolValue(key.Kind != "Memory" && key.Kind != "OvhKms")
+		m.Initialized = types.BoolValue(key.Kind != "Memory" && key.Kind != "OvhKms" && key.Kind != "Barbican")
 	}
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)
