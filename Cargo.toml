@@ -72,7 +72,6 @@ chrono = { version = "0.4.45", features = ["serde"] }
 
 # MISC
 uuid = { version = "1.25.0", features = ["v7"] }
-fuzzy-matcher = "0.3.7"
 typeshare = "1.0.5"
 colored = "3.1.1"
 dashmap = "6.2.1"

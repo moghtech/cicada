@@ -57,7 +57,7 @@ export default function DevicePage() {
     });
 
   // The policies which apply to this device through its groups.
-  const { data: policies } = useRead("ListPolicies", {});
+  const { data: policies } = useRead("ListPolicies", { limit: 0 });
   const appliedPolicies = useMemo(
     () =>
       policies?.filter((policy) =>

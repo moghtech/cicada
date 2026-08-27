@@ -12,17 +12,31 @@ use crate::db::sql::{id_uuid, ids_uuid};
 use crate::db::{
   pool,
   row::{api_key_record, api_key_record_no_secret},
-  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+  sql::{
+    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
+  },
 };
 
 pub async fn list_api_keys(
   user: UserId,
+  terms: &[String],
+  page: Page,
 ) -> mogh_error::Result<Vec<ApiKeyRecord>> {
-  sqlx::query(
-    "SELECT * FROM api_keys WHERE user_id = $1
-     ORDER BY LOWER(name), name",
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 4, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM api_keys
+       WHERE user_id = $1{terms_sql}
+       ORDER BY LOWER(name), name
+       LIMIT NULLIF($2, 0) OFFSET $3"
+    ))
+    .bind(id_uuid(&user)?)
+    .bind(limit)
+    .bind(offset),
+    terms,
   )
-  .bind(id_uuid(&user)?)
   .fetch_all(pool())
   .await
   .context("Failed to query database for api keys")?

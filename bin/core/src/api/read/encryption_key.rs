@@ -7,7 +7,9 @@ use cicada_client::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::read::ReadArgs, db::query, encryption::encryption_keys,
+  api::read::ReadArgs,
+  db::{query, sql::Page},
+  encryption::encryption_keys,
 };
 
 pub fn convert_encryption_key(
@@ -45,9 +47,12 @@ impl Resolve<ReadArgs> for ListArchivedEncryptionKeys {
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let keys = query::encryption_key::list_archived_encryption_keys()
-      .await?
-      .into_iter()
+    let keys = query::encryption_key::list_archived_encryption_keys(
+      &self.terms,
+      Page::api(self.limit, self.page),
+    )
+    .await?
+    .into_iter()
       .map(convert_encryption_key)
       .collect();
     Ok(keys)
@@ -59,9 +64,12 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
     self,
     _: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let keys = query::encryption_key::list_all_encryption_keys()
-      .await?
-      .into_iter()
+    let keys = query::encryption_key::list_all_encryption_keys(
+      &self.terms,
+      Page::api(self.limit, self.page),
+    )
+    .await?
+    .into_iter()
       .map(convert_encryption_key)
       .collect();
     Ok(keys)

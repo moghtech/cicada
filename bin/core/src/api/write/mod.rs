@@ -71,6 +71,7 @@ pub enum WriteRequest {
   UpdateNodeEncryptionKey(UpdateNodeEncryptionKey),
   RotateNodeEnvelopeKey(RotateNodeEnvelopeKey),
   MoveNode(MoveNode),
+  CopyNode(CopyNode),
   DeleteNode(DeleteNode),
   BatchDeleteNodes(BatchDeleteNodes),
   RestoreNode(RestoreNode),

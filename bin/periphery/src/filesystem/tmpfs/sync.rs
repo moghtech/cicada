@@ -510,6 +510,10 @@ fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
       .read(ListNodes {
         filesystem: options.filesystem.clone(),
         parent,
+        // limit 0 ensures the full list
+        terms: Vec::new(),
+        limit: Some(0),
+        page: None,
       })
       .with_context(|| {
         format!(

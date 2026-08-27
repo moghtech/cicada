@@ -16,10 +16,7 @@ import { ChevronRight, Link2 } from "lucide-react";
 import { MouseEvent } from "react";
 import { Link } from "react-router-dom";
 import { useNodeContextMenu } from "@/components/node-context-menu";
-import {
-  nodeDragSourceProps,
-  nodeDropTargetProps,
-} from "@/lib/node-drag";
+import { nodeDragSourceProps, nodeDropTargetProps } from "@/lib/node-drag";
 
 /* This value must not be a node path */
 const CHILD_VALUE_IDENTIFIER = "__CHILD__";
@@ -35,9 +32,7 @@ export default function FilesystemTree({
   selectedFilesystem,
   selectedInode: _selectedInode,
 }: FilesystemTreeProps) {
-  const filesystem = useRead("ListFilesystems", {}).data?.find(
-    (fs) => fs.id === _filesystem,
-  );
+  const filesystem = useRead("GetFilesystem", { id: _filesystem }).data;
   const nodeContextMenu = useNodeContextMenu();
 
   if (!filesystem) {
@@ -92,7 +87,8 @@ function NodeTree({
   selectedInode: number | undefined;
   onNodeContextMenu: (node: Types.NodeListItem, e: MouseEvent) => void;
 }) {
-  const nodes = useRead("ListNodes", { filesystem, parent }).data ?? [];
+  const nodes =
+    useRead("ListNodes", { filesystem, parent, limit: 0 }).data ?? [];
 
   const data: TreeNodeData[] = nodes.map((node) => ({
     value: `${node.filesystem}/${node.inode}/${node.id}`,
@@ -166,8 +162,7 @@ const renderNode: (
                   ? "2px solid var(--mantine-color-blue-5)"
                   : "";
               },
-              onMoveNode: (id) =>
-                moveNode({ id, filesystem, parent: inode }),
+              onMoveNode: (id) => moveNode({ id, filesystem, parent: inode }),
             })
           : {})}
         variant={selectedInode === inode ? "default" : "subtle"}

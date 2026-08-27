@@ -395,6 +395,50 @@ pub type MoveNodeResponse = NodeEntity;
 #[cfg(feature = "utoipa")]
 #[utoipa::path(
   post,
+  path = "/write/CopyNode",
+  description = "Copy a node, recursively for folders.",
+  request_body(content = CopyNode),
+  responses(
+    (status = 200, description = "The root of the copy", body = CopyNodeResponse),
+    (status = 404, description = "Failed to find node with given id", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn copy_node() {}
+
+/// Copy a node. Folders copy recursively with everything under
+/// them, entirely server side, from a snapshot of the source tree
+/// (a copy landing inside the tree is not picked up again). File
+/// data is decrypted and re-encrypted per copy — envelopes bind to
+/// node ids, so ciphertext cannot be shared between nodes. Not
+/// transactional: a failure part way leaves the nodes copied so
+/// far in place. Response: [CopyNodeResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(CopyNodeResponse)]
+#[error(mogh_error::Error)]
+pub struct CopyNode {
+  /// The node id to copy
+  pub id: NodeId,
+  /// The name for the copy
+  pub name: String,
+  /// The destination parent inode, on the node's filesystem.
+  /// Default: the source node's parent (copy alongside).
+  #[cfg_attr(feature = "utoipa", schema(minimum = 1))]
+  pub parent: Option<U64>,
+}
+
+/// Response for [CopyNode].
+#[typeshare]
+pub type CopyNodeResponse = NodeEntity;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
   path = "/write/DeleteNode",
   description = "Delete a node",
   request_body(content = DeleteNode),

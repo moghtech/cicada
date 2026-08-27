@@ -35,7 +35,17 @@ pub fn list_encryption_keys() {}
 #[empty_traits(CicadaReadRequest)]
 #[response(ListEncryptionKeysResponse)]
 #[error(mogh_error::Error)]
-pub struct ListEncryptionKeys {}
+pub struct ListEncryptionKeys {
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
+}
 
 /// Response for [ListEncryptionKeys].
 #[typeshare]
@@ -65,7 +75,17 @@ pub fn list_archived_encryption_keys() {}
 #[empty_traits(CicadaReadRequest)]
 #[response(ListArchivedEncryptionKeysResponse)]
 #[error(mogh_error::Error)]
-pub struct ListArchivedEncryptionKeys {}
+pub struct ListArchivedEncryptionKeys {
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
+}
 
 /// Response for [ListArchivedEncryptionKeys].
 #[typeshare]

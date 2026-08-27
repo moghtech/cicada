@@ -8,13 +8,29 @@ use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
   pool,
   row::device_record,
-  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+  sql::{
+    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
+  },
 };
 
-pub async fn list_all_devices()
--> mogh_error::Result<Vec<DeviceRecord>> {
-  sqlx::query("SELECT * FROM devices ORDER BY LOWER(name), name")
-    .fetch_all(pool())
+pub async fn list_all_devices(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<DeviceRecord>> {
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 3, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM devices WHERE TRUE{terms_sql}
+       ORDER BY LOWER(name), name
+       LIMIT NULLIF($1, 0) OFFSET $2"
+    ))
+    .bind(limit)
+    .bind(offset),
+    terms,
+  )
+  .fetch_all(pool())
     .await
     .context("Failed to query for Devices")?
     .iter()

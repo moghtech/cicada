@@ -4,6 +4,7 @@ use typeshare::typeshare;
 
 mod api_key;
 mod checkpoint;
+mod counts;
 mod device;
 mod encryption_key;
 mod filesystem;
@@ -17,6 +18,7 @@ mod user;
 
 pub use api_key::*;
 pub use checkpoint::*;
+pub use counts::*;
 pub use device::*;
 pub use encryption_key::*;
 pub use filesystem::*;

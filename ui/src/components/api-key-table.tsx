@@ -1,11 +1,7 @@
-import {
-  DataTable,
-  EnableSwitch,
-  filterBySplit,
-  SearchInput,
-  SortableHeader,
-} from "mogh_ui";
-import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import { TablePagination } from "./pagination";
+import { keepPreviousData } from "@tanstack/react-query";
+import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
+import { useInvalidate, useListParams, useRead, useWrite } from "@/lib/hooks";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
 import { notifications } from "@mantine/notifications";
@@ -18,7 +14,10 @@ export interface ApiKeyTableProps {}
 export default function ApiKeyTable({}: ApiKeyTableProps) {
   const inv = useInvalidate();
 
-  const { data } = useRead("ListApiKeys", {});
+  const { search, setSearch, page, setPage, params } = useListParams();
+  const { data } = useRead("ListApiKeys", params, {
+    placeholderData: keepPreviousData,
+  });
 
   const byId = useMemo(
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
@@ -44,40 +43,14 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
     },
   });
 
-  const [search, setSearch] = useState("");
-  const apiKeys = filterBySplit(data, search, (k) => k.name);
-
-  return (
-    <Stack>
-      <Group>
-        <CreateApiKey />
-        <ConfirmDelete
-          name=""
-          entityType={selectedIds.length === 1 ? "Api Key" : "Api Keys"}
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
-        />
-        <SearchInput value={search} onSearch={setSearch} />
-      </Group>
+  // Memoized on the (debounced) query result: search keystrokes
+  // re-render the page, but the table only re-renders when its
+  // rows or selection change.
+  const Table = useMemo(
+    () => (
       <DataTable
         tableKey="api-key-table-v1"
-        data={apiKeys}
+        data={data ?? []}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -127,6 +100,42 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
           },
         ]}
       />
+    ),
+    [data, selected],
+  );
+
+  return (
+    <Stack>
+      <Group>
+        <CreateApiKey />
+        <ConfirmDelete
+          name=""
+          entityType={selectedIds.length === 1 ? "Api Key" : "Api Keys"}
+          onConfirm={async () => {
+            if (selectedIds.length) {
+              await batchDelete({ ids: selectedIds });
+            }
+          }}
+          disabled={!selectedIds.length}
+          info={
+            <>
+              <Text fw="bold" fz="lg">
+                To Delete:
+              </Text>
+              <List>
+                {selectedIds.map((id) => (
+                  <List.Item key={id}>{byId?.[id]}</List.Item>
+                ))}
+              </List>
+            </>
+          }
+        />
+
+        <SearchInput value={search} onSearch={setSearch} />
+
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
+      {Table}
     </Stack>
   );
 }

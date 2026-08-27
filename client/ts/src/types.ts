@@ -521,6 +521,9 @@ export interface UserRecord {
 /** Response for [BatchDeleteUsers]. */
 export type BatchDeleteUsersResponse = UserRecord[];
 
+/** Response for [CopyNode]. */
+export type CopyNodeResponse = NodeEntity;
+
 /** Response for [CreateDevice]. */
 export type CreateDeviceResponse = DeviceRecord;
 
@@ -683,6 +686,27 @@ export type FindNodeWithPathResponse = NodeEntity;
 /** Response for [FindSecret]. */
 export type FindSecretResponse = SecretEntity;
 
+/** Checkpoints queryable as a list */
+export interface CheckpointListItem {
+	/** The unique checkpoint id */
+	id: CheckpointId;
+	/** The associated node or secret */
+	target: CheckpointTarget;
+	/** The optional name of the checkpoint */
+	name: string;
+	/** The optional description for the checkpoint */
+	description: string;
+	/** The encryption key used with data */
+	encryption_key: EncryptionKeyId;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [GetCheckpointInfo]. */
+export type GetCheckpointInfoResponse = CheckpointListItem;
+
 /** Response for [GetCheckpoint]. */
 export type GetCheckpointResponse = CheckpointEntity;
 
@@ -691,6 +715,29 @@ export type GetDeviceResponse = DeviceRecord;
 
 /** Response for [GetEncryptionKey]. */
 export type GetEncryptionKeyResponse = EncryptionKeyEntity;
+
+/** A secret environment, with the secrets and policies referencing it. */
+export interface EnvironmentEntity {
+	/** The name of the environment */
+	name: string;
+	/** The secrets in the environment */
+	secrets: SecretId[];
+	/** The policies granting access to the environment */
+	policies: PolicyId[];
+	/**
+	 * Whether the requesting client can read secrets in the environment
+	 * (granted the environment by policy, or admin).
+	 */
+	read: boolean;
+	/**
+	 * Whether the requesting client can create / update / delete
+	 * secrets in the environment (`secret_write` policy, or admin).
+	 */
+	write: boolean;
+}
+
+/** Response for [GetEnvironment]. */
+export type GetEnvironmentResponse = EnvironmentEntity;
 
 /** Response for [GetFilesystem]. */
 export type GetFilesystemResponse = FilesystemRecord;
@@ -703,6 +750,34 @@ export type GetOnboardingKeyResponse = OnboardingKeyRecord;
 
 /** Response for [GetPolicy]. */
 export type GetPolicyResponse = PolicyRecord;
+
+export interface SecretListItem {
+	/** The unique secret id */
+	id: SecretId;
+	/** The name of the secret */
+	name: string;
+	/**
+	 * The environment the secret belongs to.
+	 * A secret name must be unique within an environment.
+	 */
+	environment: string;
+	/** An optional description for the secret */
+	description: string;
+	/** The master encryption key for this secret. */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * When the secret was archived (moved to the archive by a
+	 * delete), as ISO8601 timestamp. Null for active secrets.
+	 */
+	archived?: Iso8601Timestamp;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [GetSecretInfo]. */
+export type GetSecretInfoResponse = SecretListItem;
 
 /** Response for [GetSecret]. */
 export type GetSecretResponse = SecretEntity;
@@ -877,51 +952,8 @@ export interface ArchivedNodeListItem {
 /** Response for [ListArchivedNodes]. */
 export type ListArchivedNodesResponse = ArchivedNodeListItem[];
 
-export interface SecretListItem {
-	/** The unique secret id */
-	id: SecretId;
-	/** The name of the secret */
-	name: string;
-	/**
-	 * The environment the secret belongs to.
-	 * A secret name must be unique within an environment.
-	 */
-	environment: string;
-	/** An optional description for the secret */
-	description: string;
-	/** The master encryption key for this secret. */
-	encryption_key?: EncryptionKeyId;
-	/**
-	 * When the secret was archived (moved to the archive by a
-	 * delete), as ISO8601 timestamp. Null for active secrets.
-	 */
-	archived?: Iso8601Timestamp;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
-}
-
 /** Response for [ListArchivedSecrets]. */
 export type ListArchivedSecretsResponse = SecretListItem[];
-
-/** Checkpoints queryable as a list */
-export interface CheckpointListItem {
-	/** The unique checkpoint id */
-	id: CheckpointId;
-	/** The associated node or secret */
-	target: CheckpointTarget;
-	/** The optional name of the checkpoint */
-	name: string;
-	/** The optional description for the checkpoint */
-	description: string;
-	/** The encryption key used with data */
-	encryption_key: EncryptionKeyId;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
-}
 
 /** Response for [ListCheckpoints]. */
 export type ListCheckpointsResponse = CheckpointListItem[];
@@ -931,26 +963,6 @@ export type ListDevicesResponse = DeviceRecord[];
 
 /** Response for [ListEncryptionKeys]. */
 export type ListEncryptionKeysResponse = EncryptionKeyEntity[];
-
-/** A secret environment, with the secrets and policies referencing it. */
-export interface EnvironmentEntity {
-	/** The name of the environment */
-	name: string;
-	/** The secrets in the environment */
-	secrets: SecretId[];
-	/** The policies granting access to the environment */
-	policies: PolicyId[];
-	/**
-	 * Whether the requesting client can read secrets in the environment
-	 * (granted the environment by policy, or admin).
-	 */
-	read: boolean;
-	/**
-	 * Whether the requesting client can create / update / delete
-	 * secrets in the environment (`secret_write` policy, or admin).
-	 */
-	write: boolean;
-}
 
 /** Response for [ListEnvironments]. */
 export type ListEnvironmentsResponse = EnvironmentEntity[];
@@ -1209,6 +1221,27 @@ export interface CheckpointRecord {
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
 	updated_at: Iso8601Timestamp;
+}
+
+/**
+ * Copy a node. Folders copy recursively with everything under
+ * them, entirely server side, from a snapshot of the source tree
+ * (a copy landing inside the tree is not picked up again). File
+ * data is decrypted and re-encrypted per copy — envelopes bind to
+ * node ids, so ciphertext cannot be shared between nodes. Not
+ * transactional: a failure part way leaves the nodes copied so
+ * far in place. Response: [CopyNodeResponse].
+ */
+export interface CopyNode {
+	/** The node id to copy */
+	id: NodeId;
+	/** The name for the copy */
+	name: string;
+	/**
+	 * The destination parent inode, on the node's filesystem.
+	 * Default: the source node's parent (copy alongside).
+	 */
+	parent?: U64;
 }
 
 /** Create a device. Response: [CreateDeviceResponse]. */
@@ -1652,6 +1685,16 @@ export interface GetCheckpoint {
 }
 
 /**
+ * Get a checkpoint's list info (name, target, timestamps) by id,
+ * without fetching or decrypting its data — for rendering
+ * references cheaply. Response: [GetCheckpointInfoResponse].
+ */
+export interface GetCheckpointInfo {
+	/** Checkpoint id */
+	id: CheckpointId;
+}
+
+/**
  * Get info about the configuration of the Cicada Core.
  * Response: [GetCoreInfoResponse].
  */
@@ -1664,6 +1707,25 @@ export interface GetCoreInfoResponse {
 	title: string;
 	/** Public key for Core / Periphery authentication. */
 	public_key: string;
+}
+
+/**
+ * Get counts of active (non archived) resources, for dashboards —
+ * cheaper than listing. The filesystem count only includes
+ * filesystems the client's policies grant.
+ * Response: [GetCountsResponse].
+ */
+export interface GetCounts {
+}
+
+/** Response for [GetCounts]. */
+export interface GetCountsResponse {
+	/** Active filesystems the client can access. */
+	filesystems: number;
+	/** Active secrets. */
+	secrets: number;
+	/** Active encryption keys. */
+	encryption_keys: number;
 }
 
 /** Get a device by id. Response: [DeviceRecord]. */
@@ -1700,6 +1762,17 @@ export interface GetEncryptionKeyUsageResponse {
 	checkpoints: CheckpointListItem[];
 }
 
+/**
+ * Get a single secret environment by name, including the calling
+ * client's read / write access to it — cheaper than
+ * [ListEnvironments] when only one environment matters.
+ * Response: [GetEnvironmentResponse].
+ */
+export interface GetEnvironment {
+	/** The environment name */
+	name: string;
+}
+
 /** Get a specific filesystem by id or name. Response: [GetFilesystemResponse]. */
 export interface GetFilesystem {
 	/** Filesystem id or name */
@@ -1734,6 +1807,17 @@ export interface GetPolicy {
 
 /** Get a secret. Response: [SecretEntity]. */
 export interface GetSecret {
+	/** The secret id */
+	id: SecretId;
+}
+
+/**
+ * Get a secret's list info (name, environment, encryption key) by
+ * id, without fetching or decrypting its data — for rendering
+ * references cheaply. Visible to any authenticated client, like
+ * [ListSecrets]. Response: [GetSecretInfoResponse].
+ */
+export interface GetSecretInfo {
 	/** The secret id */
 	id: SecretId;
 }
@@ -1791,6 +1875,18 @@ export interface InitializeEncryptionKey {
 
 /** List api keys. Response: [ListApiKeysResponse]. */
 export interface ListApiKeys {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /**
@@ -1799,6 +1895,18 @@ export interface ListApiKeys {
  * Response: [ListArchivedEncryptionKeysResponse].
  */
 export interface ListArchivedEncryptionKeys {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /**
@@ -1806,6 +1914,18 @@ export interface ListArchivedEncryptionKeys {
  * or fully deleted). Response: [ListArchivedFilesystemsResponse].
  */
 export interface ListArchivedFilesystems {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /**
@@ -1819,6 +1939,18 @@ export interface ListArchivedFilesystems {
 export interface ListArchivedNodes {
 	/** Only list archived nodes on this filesystem. */
 	filesystem?: FilesystemId;
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /**
@@ -1826,20 +1958,68 @@ export interface ListArchivedNodes {
  * fully deleted). Response: [ListArchivedSecretsResponse].
  */
 export interface ListArchivedSecrets {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List checkpoints. Response: [ListCheckpointsResponse]. */
 export interface ListCheckpoints {
 	/** Get checkpoints for this node (file) or secret */
 	target: CheckpointTarget;
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List devices. Response: [ListDevicesResponse]. */
 export interface ListDevices {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List encryption keys. Response: [ListEncryptionKeysResponse]. */
 export interface ListEncryptionKeys {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /**
@@ -1847,14 +2027,50 @@ export interface ListEncryptionKeys {
  * Response: [ListEnvironmentsResponse].
  */
 export interface ListEnvironments {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List filesystems. Response: [ListFilesystemsResponse]. */
 export interface ListFilesystems {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List groups. Response: [ListGroupsResponse]. */
 export interface ListGroups {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List filesystem nodes. Response: [ListNodesResponse]. */
@@ -1863,14 +2079,50 @@ export interface ListNodes {
 	filesystem: FilesystemId;
 	/** parent inode number. Default: `1` (the root node) */
 	parent: U64;
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List onboarding keys. Response: [ListOnboardingKeysResponse]. */
 export interface ListOnboardingKeys {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List policies. Response: [ListPoliciesResponse]. */
 export interface ListPolicies {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List secrets. Response: [ListSecretsResponse]. */
@@ -1880,10 +2132,34 @@ export interface ListSecrets {
 	 * If empty, returns all available secrets.
 	 */
 	environments?: string[];
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** List users. Response: [ListUsersResponse]. */
 export interface ListUsers {
+	/**
+	 * Only list users whose username contains every term as a
+	 * case insensitive substring. Empty: no username filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
 }
 
 /** Move a filesystem node, including between filesystems. Response: [MoveNodeResponse]. */
@@ -2467,6 +2743,7 @@ export type ReadRequest =
 	| { type: "GetCoreInfo", params: GetCoreInfo }
 	| { type: "GetUsername", params: GetUsername }
 	| { type: "Search", params: Search }
+	| { type: "GetCounts", params: GetCounts }
 	| { type: "ListGroups", params: ListGroups }
 	| { type: "ListUsers", params: ListUsers }
 	| { type: "GetUser", params: GetUser }
@@ -2486,10 +2763,13 @@ export type ReadRequest =
 	| { type: "ListArchivedNodes", params: ListArchivedNodes }
 	| { type: "ListCheckpoints", params: ListCheckpoints }
 	| { type: "GetCheckpoint", params: GetCheckpoint }
+	| { type: "GetCheckpointInfo", params: GetCheckpointInfo }
 	| { type: "ListSecrets", params: ListSecrets }
 	| { type: "GetSecret", params: GetSecret }
+	| { type: "GetSecretInfo", params: GetSecretInfo }
 	| { type: "FindSecret", params: FindSecret }
 	| { type: "ListEnvironments", params: ListEnvironments }
+	| { type: "GetEnvironment", params: GetEnvironment }
 	| { type: "ListArchivedSecrets", params: ListArchivedSecrets }
 	| { type: "ListEncryptionKeys", params: ListEncryptionKeys }
 	| { type: "ListArchivedEncryptionKeys", params: ListArchivedEncryptionKeys }
@@ -2577,6 +2857,7 @@ export type WriteRequest =
 	| { type: "UpdateNodeEncryptionKey", params: UpdateNodeEncryptionKey }
 	| { type: "RotateNodeEnvelopeKey", params: RotateNodeEnvelopeKey }
 	| { type: "MoveNode", params: MoveNode }
+	| { type: "CopyNode", params: CopyNode }
 	| { type: "DeleteNode", params: DeleteNode }
 	| { type: "BatchDeleteNodes", params: BatchDeleteNodes }
 	| { type: "RestoreNode", params: RestoreNode }

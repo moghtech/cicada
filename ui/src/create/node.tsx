@@ -71,9 +71,7 @@ function CreateNodeForm({
       close();
     },
   });
-  const filesystem = useRead("ListFilesystems", {}).data?.find(
-    (fs) => fs.id === _filesystem,
-  );
+  const filesystem = useRead("GetFilesystem", { id: _filesystem }).data;
   const form = useForm({
     mode: "uncontrolled",
     initialValues: {

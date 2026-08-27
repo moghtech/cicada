@@ -7,9 +7,8 @@ use cicada_client::{
     filesystem::FilesystemId,
   },
 };
-use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use mogh_error::anyhow::Context as _;
-use sqlx::{Row as _, postgres::PgRow};
+use sqlx::postgres::PgRow;
 
 use crate::db::{
   pool,
@@ -18,61 +17,130 @@ use crate::db::{
     filesystem_record, node_list_item, policy_record,
     secret_list_item,
   },
-  sql::query_dyn,
+  sql::{ids_uuid, like_pattern, query_dyn},
 };
 use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
+/// Top name matches for the keyword per category, matched and
+/// ranked in SQL via pg_trgm (migration 0007): a name matches when
+/// it contains the keyword as a (case insensitive) substring or is
+/// trigram-similar to it (typo tolerance); substring matches rank
+/// first, then by similarity. Archived rows never appear.
+///
+/// `filesystems` narrows filesystem / node results for non admin
+/// clients (None: no narrowing) — applied in SQL, before the per
+/// category limit, so permitted matches are never crowded out by
+/// unpermitted ones. Policies are searched only for admins
+/// (`include_policies`).
 pub async fn search(
   keyword: String,
+  filesystems: Option<Vec<FilesystemId>>,
+  include_policies: bool,
 ) -> mogh_error::Result<SearchResponse> {
-  let matcher = SkimMatcherV2::default();
+  let keyword = keyword.trim().to_string();
+  if keyword.is_empty() {
+    return Ok(SearchResponse {
+      encryption_keys: Vec::new(),
+      secrets: Vec::new(),
+      filesystems: Vec::new(),
+      nodes: Vec::new(),
+      policies: Vec::new(),
+    });
+  }
+  let pattern = like_pattern(&keyword);
+  let filesystem_ids =
+    filesystems.as_deref().map(ids_uuid).transpose()?;
 
-  let encryption_keys =
-    top_active_matches("encryption_keys", "*", &matcher, &keyword)
-      .await?
+  let (encryption_keys, secrets, filesystem_rows, nodes, policies) =
+    tokio::try_join!(
+      query_dyn(format!(
+        "SELECT * FROM encryption_keys
+         WHERE archived IS NULL
+           AND (name ILIKE $1 OR name % $2)
+         {RANKING}"
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .fetch_all(pool()),
+      query_dyn(format!(
+        "SELECT {SECRET_LIST_COLS} FROM secrets
+         WHERE archived IS NULL
+           AND (name ILIKE $1 OR name % $2)
+         {RANKING}"
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .fetch_all(pool()),
+      query_dyn(format!(
+        "SELECT * FROM filesystems
+         WHERE archived IS NULL
+           AND ($3::uuid[] IS NULL OR id = ANY($3))
+           AND (name ILIKE $1 OR name % $2)
+         {RANKING}"
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .bind(filesystem_ids.clone())
+      .fetch_all(pool()),
+      query_dyn(format!(
+        "SELECT {NODE_LIST_COLS} FROM nodes
+         WHERE archived IS NULL
+           AND ($3::uuid[] IS NULL OR filesystem = ANY($3))
+           AND (name ILIKE $1 OR name % $2)
+         {RANKING}"
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .bind(filesystem_ids.clone())
+      .fetch_all(pool()),
+      async {
+        if include_policies {
+          query_dyn(format!(
+            "SELECT * FROM policies
+             WHERE name ILIKE $1 OR name % $2
+             {RANKING}"
+          ))
+          .bind(pattern.clone())
+          .bind(keyword.clone())
+          .fetch_all(pool())
+          .await
+        } else {
+          Ok(Vec::new())
+        }
+      },
+    )
+    .context("Failed to query database for search")?;
+
+  Ok(SearchResponse {
+    encryption_keys: encryption_keys
       .iter()
       .map(encryption_key_record)
       .collect::<mogh_error::Result<Vec<_>>>()?
       .into_iter()
       .map(encryption_key_entity)
-      .collect();
-
-  let secrets = top_active_matches(
-    "secrets",
-    SECRET_LIST_COLS,
-    &matcher,
-    &keyword,
-  )
-  .await?
-  .iter()
-  .map(secret_list_item)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
-
-  let filesystems =
-    top_active_matches("filesystems", "*", &matcher, &keyword)
-      .await?
+      .collect(),
+    secrets: secrets
+      .iter()
+      .map(secret_list_item)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
+    filesystems: filesystem_rows
       .iter()
       .map(filesystem_record)
-      .collect::<mogh_error::Result<Vec<_>>>()?;
-
-  let nodes =
-    top_active_matches("nodes", NODE_LIST_COLS, &matcher, &keyword)
-      .await?
+      .collect::<mogh_error::Result<Vec<_>>>()?,
+    nodes: nodes
       .iter()
       .map(node_list_item)
-      .collect::<mogh_error::Result<Vec<_>>>()?;
-
-  let policies = matched_policies(&matcher, &keyword).await?;
-
-  Ok(SearchResponse {
-    encryption_keys,
-    secrets,
-    filesystems,
-    nodes,
-    policies,
+      .collect::<mogh_error::Result<Vec<_>>>()?,
+    policies: hydrate_policies(policies).await?,
   })
 }
+
+/// The shared ranking / limit tail: substring matches first, then
+/// most trigram-similar, name as a deterministic tiebreak.
+const RANKING: &str = "ORDER BY name ILIKE $1 DESC,
+   similarity(name, $2) DESC, name
+ LIMIT 5";
 
 /// Convert an [EncryptionKeyRecord] to the non-sensitive
 /// [EncryptionKeyEntity], with `initialized` status.
@@ -105,71 +173,17 @@ fn encryption_key_entity(
   }
 }
 
-/// Fetch all rows from a table and return the top 5 fuzzy matches
-/// on `name` against the keyword. `columns` excludes data envelopes
-/// from tables that carry them.
-async fn top_matches(
-  table: &str,
-  columns: &str,
-  matcher: &SkimMatcherV2,
-  keyword: &str,
-) -> mogh_error::Result<Vec<PgRow>> {
-  top_matches_filtered(table, columns, "", matcher, keyword).await
-}
-
-/// [top_matches] for tables with an `archived` column: archived
-/// rows never appear in search results.
-async fn top_active_matches(
-  table: &str,
-  columns: &str,
-  matcher: &SkimMatcherV2,
-  keyword: &str,
-) -> mogh_error::Result<Vec<PgRow>> {
-  top_matches_filtered(
-    table,
-    columns,
-    "WHERE archived IS NULL",
-    matcher,
-    keyword,
-  )
-  .await
-}
-
-async fn top_matches_filtered(
-  table: &str,
-  columns: &str,
-  filter: &str,
-  matcher: &SkimMatcherV2,
-  keyword: &str,
-) -> mogh_error::Result<Vec<PgRow>> {
-  let rows =
-    query_dyn(format!("SELECT {columns} FROM {table} {filter}"))
-      .fetch_all(pool())
-      .await
-      .with_context(|| {
-        format!("Failed to query {table} for search")
-      })?;
-  let mut scored = rows
-    .into_iter()
-    .filter_map(|row| {
-      let name = row.try_get::<String, _>("name").ok()?;
-      let score = matcher.fuzzy_match(&name, keyword)?;
-      (score > 0).then_some((score, row))
-    })
-    .collect::<Vec<_>>();
-  scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-  Ok(scored.into_iter().take(5).map(|(_, row)| row).collect())
-}
-
-/// Top 5 policy matches, with filesystem id vecs hydrated
-/// from the policy join table.
-async fn matched_policies(
-  matcher: &SkimMatcherV2,
-  keyword: &str,
+/// Assemble [PolicyRecord]s from matched rows, with filesystem id
+/// vecs hydrated from the policy join table.
+async fn hydrate_policies(
+  rows: Vec<PgRow>,
 ) -> mogh_error::Result<
   Vec<cicada_client::entities::policy::PolicyRecord>,
 > {
-  let rows = top_matches("policies", "*", matcher, keyword).await?;
+  use sqlx::Row as _;
+  if rows.is_empty() {
+    return Ok(Vec::new());
+  }
   let ids = rows
     .iter()
     .map(|row| row.try_get::<Uuid, _>("id"))

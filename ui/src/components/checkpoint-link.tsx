@@ -7,14 +7,24 @@ import { Link } from "react-router-dom";
 
 export interface CheckpointLinkProps {
   id: string;
-  target: Types.CheckpointTarget;
+  /**
+   * The already loaded checkpoint (eg. the table row the link
+   * renders in). When absent, it is fetched by id.
+   */
+  checkpoint?: Types.CheckpointListItem;
 }
 
-export default function CheckpointLink({ id, target }: CheckpointLinkProps) {
-  const checkpoint = useRead("ListCheckpoints", { target }).data?.find(
-    (r) => r.id === id,
-  );
-  const encryptionKeys = useRead("ListEncryptionKeys", {}).data;
+export default function CheckpointLink({
+  id,
+  checkpoint: provided,
+}: CheckpointLinkProps) {
+  const fetched = useRead(
+    "GetCheckpointInfo",
+    { id },
+    { enabled: !provided },
+  ).data;
+  const checkpoint = provided ?? fetched;
+  const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
   const Icon = ICONS.Checkpoint;
   const intention =
     checkpoint?.encryption_key &&

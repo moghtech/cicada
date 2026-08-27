@@ -33,9 +33,11 @@ const NodePage = () => {
     defaultValue: [],
   });
 
-  const filesystem = useRead("ListFilesystems", {}).data?.find(
-    (fs) => fs.id === _filesystem,
-  );
+  const filesystem = useRead(
+    "GetFilesystem",
+    { id: _filesystem! },
+    { enabled: !!_filesystem },
+  ).data;
 
   if (inode === 1 || node?.kind === "Folder") {
     return (

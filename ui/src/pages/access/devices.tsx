@@ -1,12 +1,14 @@
+import { TablePagination } from "@/components/pagination";
+import { keepPreviousData } from "@tanstack/react-query";
 import ConfirmDelete from "@/components/confirm-delete";
+import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
 import {
-  DataTable,
-  EnableSwitch,
-  filterBySplit,
-  SearchInput,
-  SortableHeader,
-} from "mogh_ui";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+  useInvalidate,
+  useListParams,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { Group, List, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -19,7 +21,10 @@ export default function DevicesPage() {
   useSetTitle("Devices");
 
   const inv = useInvalidate();
-  const { data } = useRead("ListDevices", {});
+  const { search, setSearch, page, setPage, params } = useListParams();
+  const { data } = useRead("ListDevices", params, {
+    placeholderData: keepPreviousData,
+  });
   const byId = useMemo(
     () =>
       data &&
@@ -47,39 +52,14 @@ export default function DevicesPage() {
       inv(["ListDevices"]);
     },
   });
-  const [search, setSearch] = useState("");
-  const devices = filterBySplit(data, search, (device) => device.name);
-  return (
-    <>
-      <Group>
-        <CreateDevice />
-        <ConfirmDelete
-          name=""
-          entityType={"Device" + (selectedIds.length === 1 ? "" : "s")}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
-        />
-        <SearchInput value={search} onSearch={setSearch} />
-      </Group>
+  // Memoized on the (debounced) query result: search keystrokes
+  // re-render the page, but the table only re-renders when its
+  // rows or selection change.
+  const Table = useMemo(
+    () => (
       <DataTable
         tableKey="devices-table-v1"
-        data={devices}
+        data={data ?? []}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -91,7 +71,11 @@ export default function DevicesPage() {
             ),
             accessorKey: "name",
             cell: ({ row }) => (
-              <ResourceLink type="Device" id={row.original.id} />
+              <ResourceLink
+                type="Device"
+                id={row.original.id}
+                resource={row.original}
+              />
             ),
           },
           {
@@ -139,6 +123,40 @@ export default function DevicesPage() {
           },
         ]}
       />
+    ),
+    [data, selected],
+  );
+  return (
+    <>
+      <Group>
+        <CreateDevice />
+        <ConfirmDelete
+          name=""
+          entityType={"Device" + (selectedIds.length === 1 ? "" : "s")}
+          info={
+            <>
+              <Text fw="bold" fz="lg">
+                To Delete:
+              </Text>
+              <List>
+                {selectedIds.map((id) => (
+                  <List.Item key={id}>{byId?.[id]}</List.Item>
+                ))}
+              </List>
+            </>
+          }
+          onConfirm={async () => {
+            if (selectedIds.length) {
+              await batchDelete({ ids: selectedIds });
+            }
+          }}
+          disabled={!selectedIds.length}
+        />
+        <SearchInput value={search} onSearch={setSearch} />
+
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
+      {Table}
     </>
   );
 }

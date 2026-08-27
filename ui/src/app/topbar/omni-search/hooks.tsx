@@ -45,7 +45,7 @@ export function useOmniSearch(): {
     { enabled: !!search },
   );
 
-  const filesystems = useRead("ListFilesystems", {}).data;
+  const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
 
   const _actions = useMemo(() => {
     return [

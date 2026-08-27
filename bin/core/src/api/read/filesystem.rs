@@ -5,7 +5,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::query,
+  db::{query, sql::Page},
   permission::{
     ensure_client_filesystem_permission, list_filesystems_for_client,
   },
@@ -16,7 +16,12 @@ impl Resolve<ReadArgs> for ListFilesystems {
     self,
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    list_filesystems_for_client(client).await
+    list_filesystems_for_client(
+      client,
+      &self.terms,
+      Page::api(self.limit, self.page),
+    )
+    .await
   }
 }
 
@@ -42,6 +47,7 @@ impl Resolve<ReadArgs> for ListArchivedFilesystems {
     self,
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    let page = Page::api(self.limit, self.page);
     // Non admin clients only see archived filesystems their
     // policies grant them.
     let ids = if client.is_admin_user() {
@@ -55,6 +61,11 @@ impl Resolve<ReadArgs> for ListArchivedFilesystems {
           .collect(),
       )
     };
-    query::filesystem::list_archived_filesystems(ids).await
+    query::filesystem::list_archived_filesystems(
+      ids,
+      &self.terms,
+      page,
+    )
+    .await
   }
 }

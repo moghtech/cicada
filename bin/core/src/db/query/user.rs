@@ -12,15 +12,29 @@ use crate::db::sql::{id_uuid, ids_uuid, maybe_id, parse_id};
 use crate::db::{
   pool,
   row::{external_login_record, user_list_item, user_record},
-  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+  sql::{
+    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
+  },
 };
 use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
-pub async fn list_all_users() -> mogh_error::Result<Vec<UserListItem>>
-{
-  sqlx::query(
-    "SELECT * FROM users ORDER BY LOWER(username), username",
+pub async fn list_all_users(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<UserListItem>> {
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("username", 3, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM users WHERE TRUE{terms_sql}
+       ORDER BY LOWER(username), username
+       LIMIT NULLIF($1, 0) OFFSET $2"
+    ))
+    .bind(limit)
+    .bind(offset),
+    terms,
   )
   .fetch_all(pool())
   .await

@@ -8,7 +8,13 @@ import {
   SortableHeader,
 } from "mogh_ui";
 import CreateNode from "@/create/node";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  usePagination,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Flex, Group, List, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
@@ -24,10 +30,9 @@ import CheckpointingModeSelector from "@/components/checkpointing-mode-selector"
 import NodeLink from "@/components/node-link";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
 import { useNodeContextMenu } from "@/components/node-context-menu";
-import {
-  nodeDragSourceProps,
-  nodeDropTargetProps,
-} from "@/lib/node-drag";
+import { nodeDragSourceProps, nodeDropTargetProps } from "@/lib/node-drag";
+import { TablePagination } from "@/components/pagination";
+import { keepPreviousData } from "@tanstack/react-query";
 
 const FolderPage = ({
   filesystem,
@@ -63,14 +68,20 @@ const FolderPage = ({
     defaultValue: {},
   });
 
+  const {
+    page,
+    setPage,
+    params: pageParams,
+  } = usePagination([filesystem?.id, node?.inode]);
   const children =
     useRead(
       "ListNodes",
       {
         filesystem: filesystem?.id!,
         parent: node?.inode ?? 1,
+        ...pageParams,
       },
-      { enabled: !!filesystem?.id },
+      { enabled: !!filesystem?.id, placeholderData: keepPreviousData },
     ).data ?? [];
   const byId = useMemo(
     () =>
@@ -194,6 +205,12 @@ const FolderPage = ({
               </List>
             </>
           }
+        />
+
+        <TablePagination
+          page={page}
+          setPage={setPage}
+          count={children.length}
         />
       </Group>
 

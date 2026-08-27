@@ -106,7 +106,7 @@ export default function FilePage({
     ).result;
   })();
 
-  const missingKey = useRead("ListEncryptionKeys", {}).data?.find(
+  const missingKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
     (key) =>
       !!node && typeof node.data !== "string" && key.id === node.encryption_key,
   );

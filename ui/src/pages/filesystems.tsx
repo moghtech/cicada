@@ -1,12 +1,14 @@
-import {
-  DataTable,
-  filterBySplit,
-  Page,
-  SearchInput,
-  SortableHeader,
-} from "mogh_ui";
+import { TablePagination } from "@/components/pagination";
+import { keepPreviousData } from "@tanstack/react-query";
+import { DataTable, Page, SearchInput, SortableHeader } from "mogh_ui";
 import CreateFilesystem from "@/create/filesystem";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useListParams,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
@@ -20,7 +22,10 @@ const FilesystemsPage = () => {
 
   const inv = useInvalidate();
 
-  const { data } = useRead("ListFilesystems", {});
+  const { search, setSearch, page, setPage, params } = useListParams();
+  const { data } = useRead("ListFilesystems", params, {
+    placeholderData: keepPreviousData,
+  });
   const byId = useMemo(
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
@@ -40,50 +45,14 @@ const FilesystemsPage = () => {
     },
   });
 
-  const [search, setSearch] = useState("");
-  const filesystems = filterBySplit(
-    data,
-    search,
-    (filesystem) => filesystem.name,
-  );
-
-  return (
-    <Page
-      title="Filesystems"
-      icon={ICONS.Filesystem}
-      actions={
-        <>
-          <CreateFilesystem />
-          <ConfirmDelete
-            name=""
-            entityType={"Filesystem" + (selectedIds.length === 1 ? "" : "s")}
-            note="The filesystems move to the Archive, where they can be restored or permanently deleted."
-            onConfirm={async () => {
-              if (selectedIds.length) {
-                await batchDelete({ ids: selectedIds });
-              }
-            }}
-            disabled={!selectedIds.length}
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedIds.map((id) => (
-                    <List.Item key={id}>{byId?.[id]}</List.Item>
-                  ))}
-                </List>
-              </>
-            }
-          />
-          <SearchInput value={search} onSearch={setSearch} />
-        </>
-      }
-    >
+  // Memoized on the (debounced) query result: search keystrokes
+  // re-render the page, but the table only re-renders when its
+  // rows or selection change.
+  const Table = useMemo(
+    () => (
       <DataTable
         tableKey="filesystems-table-v1"
-        data={filesystems}
+        data={data ?? []}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -95,7 +64,11 @@ const FilesystemsPage = () => {
             ),
             accessorKey: "name",
             cell: ({ row }) => (
-              <ResourceLink type="Filesystem" id={row.original.id} />
+              <ResourceLink
+                type="Filesystem"
+                id={row.original.id}
+                resource={row.original}
+              />
             ),
           },
           {
@@ -131,6 +104,47 @@ const FilesystemsPage = () => {
           },
         ]}
       />
+    ),
+    [data, selected],
+  );
+
+  return (
+    <Page
+      title="Filesystems"
+      icon={ICONS.Filesystem}
+      actions={
+        <>
+          <CreateFilesystem />
+          <ConfirmDelete
+            name=""
+            entityType={"Filesystem" + (selectedIds.length === 1 ? "" : "s")}
+            note="The filesystems move to the Archive, where they can be restored or permanently deleted."
+            onConfirm={async () => {
+              if (selectedIds.length) {
+                await batchDelete({ ids: selectedIds });
+              }
+            }}
+            disabled={!selectedIds.length}
+            info={
+              <>
+                <Text fw="bold" fz="lg">
+                  To Delete:
+                </Text>
+                <List>
+                  {selectedIds.map((id) => (
+                    <List.Item key={id}>{byId?.[id]}</List.Item>
+                  ))}
+                </List>
+              </>
+            }
+          />
+          <SearchInput value={search} onSearch={setSearch} />
+
+          <TablePagination page={page} setPage={setPage} count={data?.length} />
+        </>
+      }
+    >
+      {Table}
     </Page>
   );
 };

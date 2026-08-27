@@ -5,6 +5,7 @@ export type ReadResponses = {
   GetCoreInfo: Types.GetCoreInfoResponse;
   GetUsername: Types.GetUsernameResponse;
   Search: Types.SearchResponse;
+  GetCounts: Types.GetCountsResponse;
 
   // ==== GROUP ====
   ListGroups: Types.ListGroupsResponse;
@@ -40,12 +41,15 @@ export type ReadResponses = {
   // ==== CHECKPOINT ====
   ListCheckpoints: Types.ListCheckpointsResponse;
   GetCheckpoint: Types.GetCheckpointResponse;
+  GetCheckpointInfo: Types.GetCheckpointInfoResponse;
 
   // ==== SECRET ====
   ListSecrets: Types.ListSecretsResponse;
   GetSecret: Types.GetSecretResponse;
+  GetSecretInfo: Types.GetSecretInfoResponse;
   FindSecret: Types.FindSecretResponse;
   ListEnvironments: Types.ListEnvironmentsResponse;
+  GetEnvironment: Types.GetEnvironmentResponse;
   ListArchivedSecrets: Types.ListArchivedSecretsResponse;
 
   // ==== ENCRYPTION KEY ====
@@ -92,6 +96,7 @@ export type WriteResponses = {
   UpdateNodeEncryptionKey: Types.UpdateNodeEncryptionKeyResponse;
   RotateNodeEnvelopeKey: Types.RotateNodeEnvelopeKeyResponse;
   MoveNode: Types.MoveNodeResponse;
+  CopyNode: Types.CopyNodeResponse;
   DeleteNode: Types.DeleteNodeResponse;
   BatchDeleteNodes: Types.BatchDeleteNodesResponse;
   RestoreNode: Types.RestoreNodeResponse;

@@ -66,10 +66,14 @@ table, each file checksummed.
   `list_groups`' four queries and the policy member hydration into
   one query each. Worth doing if tree depth / round trips ever show
   up in profiles.
-- Fuzzy search scores names in Rust (`fuzzy-matcher`) over full
-  table scans. The `pg_trgm` extension + a GIN index would push
-  scoring into SQL, at the cost of requiring the extension in every
-  deployment. Revisit if searched tables stop being small.
+- ~~Fuzzy search scores names in Rust over full table scans.~~
+  Taken (0007): `pg_trgm` trigram GIN indexes on every searched
+  name column serve both the `List*` `terms` filters (written as
+  one `ILIKE` clause per term — `ILIKE ALL(array)` is not
+  indexable) and the Search endpoint's substring + similarity
+  matching in SQL. Deployments therefore need the extension
+  available (bundled in the standard postgres images; trusted, so
+  no superuser needed).
 
 ## Changing row shapes
 

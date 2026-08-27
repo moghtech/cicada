@@ -12,10 +12,36 @@ export type ResourceType =
   | "Device"
   | "OnboardingKey";
 
+/** The list item / record shape ResourceLink renders. */
+type Resource =
+  | Types.EncryptionKeyEntity
+  | Types.SecretListItem
+  | Types.FilesystemRecord
+  | Types.DeviceRecord
+  | Types.OnboardingKeyRecord;
+
 export interface ResourceLinkProps {
   type: ResourceType;
   id: string;
+  /**
+   * The already loaded resource (eg. the table row the link
+   * renders in). When absent, it is fetched by id.
+   */
+  resource?: Resource;
 }
+
+/**
+ * The per-id read request for each resource type. Secrets use
+ * GetSecretInfo: GetSecret decrypts the data, which a link label
+ * must not pay for.
+ */
+const GET = {
+  EncryptionKey: "GetEncryptionKey",
+  Secret: "GetSecretInfo",
+  Filesystem: "GetFilesystem",
+  Device: "GetDevice",
+  OnboardingKey: "GetOnboardingKey",
+} as const;
 
 function link(type: ResourceType, id: string) {
   switch (type) {
@@ -32,9 +58,14 @@ function link(type: ResourceType, id: string) {
   }
 }
 
-export default function ResourceLink({ type, id }: ResourceLinkProps) {
-  const resource = useRead(`List${type}s`, {}).data?.find((r) => r.id === id);
-  const encryptionKeys = useRead("ListEncryptionKeys", {}).data;
+export default function ResourceLink({
+  type,
+  id,
+  resource: provided,
+}: ResourceLinkProps) {
+  const fetched = useRead(GET[type], { id }, { enabled: !provided }).data;
+  const resource = provided ?? (fetched as Resource | undefined);
+  const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
   const Icon = ICONS[type];
   const intention =
     type === "EncryptionKey"

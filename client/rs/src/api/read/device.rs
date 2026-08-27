@@ -29,7 +29,17 @@ pub fn list_devices() {}
 #[empty_traits(CicadaReadRequest)]
 #[response(ListDevicesResponse)]
 #[error(mogh_error::Error)]
-pub struct ListDevices {}
+pub struct ListDevices {
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
+}
 
 /// Response for [ListDevices].
 #[typeshare]

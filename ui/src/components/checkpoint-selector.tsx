@@ -1,4 +1,4 @@
-import { useRead } from "@/lib/hooks";
+import { useRead, useSelectorSearch } from "@/lib/hooks";
 import {
   ActionIcon,
   Button,
@@ -12,7 +12,7 @@ import {
 import { ChevronsUpDown } from "lucide-react";
 import { ReactNode } from "react";
 import { ICONS } from "@/lib/icons";
-import { hexColorByIntention, useSearchCombobox, filterBySplit } from "mogh_ui";
+import { hexColorByIntention, useSearchCombobox } from "mogh_ui";
 import { Types } from "cicada_client";
 
 export interface CheckpointSelectorProps extends ComboboxProps {
@@ -45,21 +45,26 @@ export default function CheckpointSelector({
   excludeId,
   ...comboboxProps
 }: CheckpointSelectorProps) {
+  const { search, setSearch, combobox } = useSearchCombobox();
+  // Options are searched server side, newest first.
   const { data: _checkpoints, isPending } = useRead("ListCheckpoints", {
     target,
+    ...useSelectorSearch(search),
   });
-  const checkpoints = excludeId
-    ? _checkpoints?.filter((c) => c.id !== excludeId)
-    : _checkpoints;
+  const filtered = excludeId
+    ? (_checkpoints?.filter((c) => c.id !== excludeId) ?? [])
+    : (_checkpoints ?? []);
 
-  const selectedCheckpoint = checkpoints?.find((s) => s.id === selected);
+  // Resolved by id, so the label holds while the search narrows
+  // the options away from the selected checkpoint.
+  const selectedCheckpoint = useRead(
+    "GetCheckpointInfo",
+    { id: selected! },
+    { enabled: !!selected },
+  ).data;
   const name = selectedCheckpoint?.name || selectedCheckpoint?.created_at;
 
   const intention = !selectedCheckpoint ? "None" : "Good";
-
-  const { search, setSearch, combobox } = useSearchCombobox();
-
-  const filtered = filterBySplit(checkpoints, search, (item) => item.name);
 
   const Selector = (
     <Combobox

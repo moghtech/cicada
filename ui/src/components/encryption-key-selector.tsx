@@ -1,4 +1,4 @@
-import { useRead } from "@/lib/hooks";
+import { useRead, useSelectorSearch } from "@/lib/hooks";
 import {
   ActionIcon,
   Button,
@@ -12,7 +12,7 @@ import {
 import { ChevronsUpDown } from "lucide-react";
 import { ReactNode, useEffect } from "react";
 import { ICONS } from "@/lib/icons";
-import { hexColorByIntention, useSearchCombobox, filterBySplit } from "mogh_ui";
+import { hexColorByIntention, useSearchCombobox } from "mogh_ui";
 
 export interface EncryptionKeySelectorProps extends ComboboxProps {
   label?: ReactNode;
@@ -40,7 +40,16 @@ export default function EncryptionKeySelector({
   clearable,
   ...comboboxProps
 }: EncryptionKeySelectorProps) {
-  const { data: encryptionKeys, isPending } = useRead("ListEncryptionKeys", {});
+  const { search, setSearch, combobox } = useSearchCombobox();
+  // Options are searched server side. The list orders by creation,
+  // so sort the returned page by name for the dropdown.
+  const { data: encryptionKeys, isPending } = useRead(
+    "ListEncryptionKeys",
+    useSelectorSearch(search),
+  );
+  const filtered = [...(encryptionKeys ?? [])].sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
 
   const firstEncryptionKey = defaultKey ?? encryptionKeys?.[0]?.id;
   useEffect(() => {
@@ -51,7 +60,13 @@ export default function EncryptionKeySelector({
       onSelect?.(firstEncryptionKey);
   }, [firstEncryptionKey]);
 
-  const selectedEncryptionKey = encryptionKeys?.find((s) => s.id === selected);
+  // Resolved by id, so the label holds while the search narrows
+  // the options away from the selected key.
+  const selectedEncryptionKey = useRead(
+    "GetEncryptionKey",
+    { id: selected! },
+    { enabled: !!selected },
+  ).data;
   const name = selectedEncryptionKey?.name;
 
   const intention = !selectedEncryptionKey
@@ -59,22 +74,6 @@ export default function EncryptionKeySelector({
     : selectedEncryptionKey.initialized
       ? "Good"
       : "Critical";
-
-  const { search, setSearch, combobox } = useSearchCombobox();
-
-  const filtered = filterBySplit(
-    encryptionKeys,
-    search,
-    (item) => item.name,
-  ).sort((a, b) => {
-    if (a.name > b.name) {
-      return 1;
-    } else if (a.name < b.name) {
-      return -1;
-    } else {
-      return 0;
-    }
-  });
 
   const Selector = (
     <Combobox

@@ -3,7 +3,10 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::query::{self, policy::list_all_policies},
+  db::{
+    query::{self, policy::list_all_policies},
+    sql::Page,
+  },
 };
 
 impl Resolve<ReadArgs> for ListPolicies {
@@ -12,7 +15,8 @@ impl Resolve<ReadArgs> for ListPolicies {
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    list_all_policies().await
+    list_all_policies(&self.terms, Page::api(self.limit, self.page))
+      .await
   }
 }
 

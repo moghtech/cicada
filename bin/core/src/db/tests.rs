@@ -19,7 +19,7 @@ use cicada_client::{
 };
 use sqlx::PgPool;
 
-use crate::db::query;
+use crate::db::{query, sql::Page};
 
 fn encrypted_data(tag: &str) -> EncryptedData {
   EncryptedData {
@@ -38,6 +38,9 @@ async fn full_db_suite(pool: PgPool) {
   let encryption_key = encryption_keys_suite().await;
   let filesystem = nodes_suite().await;
   checkpoints_suite(&encryption_key).await;
+  pagination_suite().await;
+  search_suite().await;
+  inode_allocation_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
   archive_suite().await;
   policies_suite(&filesystem).await;
@@ -462,7 +465,7 @@ async fn nodes_suite()
   .await
   .unwrap();
   let children =
-    query::node::list_child_nodes(fs.id.clone(), folder.inode)
+    query::node::list_child_nodes(fs.id.clone(), folder.inode, &[], Page::ALL)
       .await
       .unwrap();
   assert_eq!(
@@ -495,7 +498,7 @@ async fn nodes_suite()
   .unwrap();
   assert_eq!(remaining, 0, "all nodes moved out of source fs");
   let moved_children =
-    query::node::list_child_nodes(fs2.id.clone(), moved.inode)
+    query::node::list_child_nodes(fs2.id.clone(), moved.inode, &[], Page::ALL)
       .await
       .unwrap();
   assert_eq!(moved_children.len(), 2);
@@ -575,14 +578,14 @@ async fn nodes_suite()
   assert_eq!(archived.len(), 3);
   assert!(archived.iter().all(|n| n.archived.is_some()));
   assert_eq!(
-    query::node::list_child_nodes(fs2.id.clone(), 1)
+    query::node::list_child_nodes(fs2.id.clone(), 1, &[], Page::ALL)
       .await
       .unwrap()
       .len(),
     0,
   );
   // Only the root of the archived subtree shows in the archive
-  let roots = query::node::list_archived_nodes(None).await.unwrap();
+  let roots = query::node::list_archived_nodes(None, &[], Page::ALL).await.unwrap();
   assert_eq!(roots.len(), 1);
   assert_eq!(roots[0].node.id.0, moved.id.0);
   // The root reports what restores / deletes along with it
@@ -600,7 +603,7 @@ async fn nodes_suite()
     .unwrap();
   assert_eq!(left, 0, "no orphan nodes left");
   assert!(
-    query::node::list_archived_nodes(None)
+    query::node::list_archived_nodes(None, &[], Page::ALL)
       .await
       .unwrap()
       .is_empty()
@@ -657,7 +660,7 @@ async fn checkpoints_suite(
   assert_eq!(only_prod[0].id.0, prod.id.0);
 
   let environments =
-    query::secret::list_environments().await.unwrap();
+    query::secret::list_environments(&[], Page::ALL).await.unwrap();
   assert_eq!(
     environments
       .iter()
@@ -666,14 +669,14 @@ async fn checkpoints_suite(
     vec!["base", "prod"],
   );
   assert_eq!(
-    query::secret::list_secrets(&[String::from("prod")])
+    query::secret::list_secrets(&[String::from("prod")], &[], Page::ALL)
       .await
       .unwrap()
       .len(),
     1
   );
   assert_eq!(
-    query::secret::list_secrets(&[]).await.unwrap().len(),
+    query::secret::list_secrets(&[], &[], Page::ALL).await.unwrap().len(),
     2
   );
 
@@ -716,10 +719,38 @@ async fn checkpoints_suite(
 
   let listed = query::checkpoint::list_checkpoints(
     CheckpointTarget::Secret(secret.id.clone()),
+    &[],
+    Page::ALL,
   )
   .await
   .unwrap();
   assert_eq!(listed.len(), 1);
+
+  // Point lookups return the same list items without the data
+  // envelopes.
+  let info =
+    query::checkpoint::get_checkpoint_list_item(&checkpoint.id.0)
+      .await
+      .unwrap();
+  assert_eq!(info.name, "v1");
+  assert!(matches!(
+    info.target,
+    CheckpointTarget::Secret(ref id) if id.0 == secret.id.0
+  ));
+  let secret_info = query::secret::get_secret_list_item(&secret.id.0)
+    .await
+    .unwrap();
+  assert_eq!(secret_info.name, "db-password");
+  assert_eq!(secret_info.environment, "base");
+  let environment =
+    query::secret::get_environment("base").await.unwrap();
+  assert_eq!(
+    environment.secrets.iter().map(|s| &s.0).collect::<Vec<_>>(),
+    vec![&secret.id.0],
+  );
+  query::secret::get_environment("not-an-environment")
+    .await
+    .expect_err("unused environment should 404");
 
   // Archiving the secret (first delete) keeps its checkpoints
   let archived_secret =
@@ -750,6 +781,349 @@ async fn checkpoints_suite(
   query::secret::delete_secret(prod.id.0.clone())
     .await
     .unwrap();
+}
+
+/// Pagination and term search through both paths: SQL
+/// LIMIT/OFFSET and ILIKE (secrets), and the in-memory
+/// [Page::slice] and [crate::db::sql::terms_match] of aggregated
+/// lists (environments).
+async fn pagination_suite() {
+  let mut created = Vec::new();
+  for (name, environment) in [
+    ("pa", "page-env-a"),
+    ("pb", "page-env-a"),
+    ("pc", "page-env-a"),
+    ("pd", "page-env-b"),
+    ("50%_off", "page-env-b"),
+  ] {
+    created.push(
+      query::secret::create_secret(query::secret::CreateSecretQuery {
+        name: String::from(name),
+        environment: String::from(environment),
+        description: String::new(),
+      })
+      .await
+      .unwrap(),
+    );
+  }
+
+  let env_a = [String::from("page-env-a")];
+  let names = |secrets: Vec<
+    cicada_client::entities::secret::SecretListItem,
+  >| {
+    secrets.into_iter().map(|s| s.name).collect::<Vec<_>>()
+  };
+
+  let first = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 0 },
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(first), vec!["pa", "pb"]);
+  let second = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 1 },
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(second), vec!["pc"]);
+  let past_end = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 5 },
+  )
+  .await
+  .unwrap();
+  assert!(past_end.is_empty());
+  // limit 0 disables pagination, whatever the page
+  let all = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 0, page: 3 },
+  )
+  .await
+  .unwrap();
+  assert_eq!(all.len(), 3);
+
+  let envs =
+    query::secret::list_environments(&[], Page { limit: 1, page: 1 })
+      .await
+      .unwrap();
+  assert_eq!(
+    envs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+    vec!["page-env-b"],
+  );
+
+  // Term search: every term a case insensitive substring of name.
+  let searched = query::secret::list_secrets(
+    &env_a,
+    &[String::from("P"), String::from("c")],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(searched), vec!["pc"]);
+  // ILIKE wildcards in terms are escaped: "5%o" matches nothing
+  // (would match "50%_off" if % passed through as a wildcard),
+  // while a literal "%_of" substring matches.
+  let env_b = [String::from("page-env-b")];
+  let wildcard = query::secret::list_secrets(
+    &env_b,
+    &[String::from("5%o")],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert!(wildcard.is_empty());
+  let literal = query::secret::list_secrets(
+    &env_b,
+    &[String::from("%_of")],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(literal), vec!["50%_off"]);
+
+  // The in-memory term filter (environments) matches the same way.
+  let searched_envs = query::secret::list_environments(
+    &[String::from("ENV-B")],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    searched_envs
+      .iter()
+      .map(|e| e.name.as_str())
+      .collect::<Vec<_>>(),
+    vec!["page-env-b"],
+  );
+
+  // Counts match the unpaginated lists.
+  assert_eq!(
+    query::secret::count_secrets().await.unwrap() as usize,
+    query::secret::list_secrets(&[], &[], Page::ALL)
+      .await
+      .unwrap()
+      .len(),
+  );
+  assert_eq!(
+    query::filesystem::count_filesystems(None).await.unwrap()
+      as usize,
+    query::filesystem::list_all_filesystems(&[], Page::ALL)
+      .await
+      .unwrap()
+      .len(),
+  );
+  assert_eq!(
+    query::encryption_key::count_encryption_keys().await.unwrap()
+      as usize,
+    query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
+      .await
+      .unwrap()
+      .len(),
+  );
+
+  // Purge (archive + delete) so later suites see an unchanged db.
+  for secret in created {
+    query::secret::delete_secret(secret.id.0.clone())
+      .await
+      .unwrap();
+    query::secret::delete_secret(secret.id.0.clone())
+      .await
+      .unwrap();
+  }
+}
+
+/// The Search endpoint's pg_trgm matching: substring and
+/// typo-tolerant similarity matches, archived exclusion, and the
+/// filesystem narrowing applied before the per category limit.
+async fn search_suite() {
+  use cicada_client::api::write::CreateFilesystem;
+  use cicada_client::entities::node::NodeKind;
+
+  let create_fs = async |name: &str| {
+    query::filesystem::create_filesystem(CreateFilesystem {
+      name: String::from(name),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+    })
+    .await
+    .unwrap()
+  };
+  let fs_a = create_fs("srch-fs-alpha").await;
+  let fs_b = create_fs("srch-fs-beta").await;
+  let create_node = async |fs: &str, name: String| {
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem: cicada_client::entities::filesystem::FilesystemId(
+        String::from(fs),
+      ),
+      parent: 1,
+      name,
+      kind: NodeKind::File,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap()
+  };
+  // One matching node on the permitted filesystem, six on the
+  // other: with post-hoc filtering the permitted node could be
+  // crowded out of the top 5 — narrowing in SQL must find it.
+  create_node(&fs_a.id.0, String::from("srch-node-mine")).await;
+  for i in 0..6 {
+    create_node(&fs_b.id.0, format!("srch-node-other-{i}")).await;
+  }
+
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("alpha-config"),
+      environment: String::from("srch-env"),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+
+  // Substring match, case insensitive.
+  let res = query::search::search(String::from("ALPHA"), None, true)
+    .await
+    .unwrap();
+  assert_eq!(res.filesystems.len(), 1);
+  assert_eq!(res.filesystems[0].name, "srch-fs-alpha");
+  assert_eq!(res.secrets.len(), 1);
+  assert_eq!(res.secrets[0].name, "alpha-config");
+
+  // Typo tolerance via trigram similarity (no substring match).
+  let res =
+    query::search::search(String::from("alpha-cofnig"), None, true)
+      .await
+      .unwrap();
+  assert_eq!(
+    res.secrets.iter().map(|s| &s.name).collect::<Vec<_>>(),
+    vec!["alpha-config"],
+  );
+
+  // Filesystem narrowing applies before the limit: the permitted
+  // node surfaces even with more matches on other filesystems.
+  let res = query::search::search(
+    String::from("srch-node"),
+    Some(vec![fs_a.id.clone()]),
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    res.nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),
+    vec!["srch-node-mine"],
+  );
+  assert!(res.policies.is_empty());
+  let unrestricted =
+    query::search::search(String::from("srch-node"), None, true)
+      .await
+      .unwrap();
+  assert_eq!(unrestricted.nodes.len(), 5);
+
+  // Archived rows never match; empty keywords match nothing.
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  let res = query::search::search(String::from("alpha"), None, true)
+    .await
+    .unwrap();
+  assert!(res.secrets.is_empty());
+  let res = query::search::search(String::from("  "), None, true)
+    .await
+    .unwrap();
+  assert!(res.filesystems.is_empty() && res.nodes.is_empty());
+
+  // Purge everything so later suites see an unchanged db.
+  query::secret::delete_secret(secret.id.0).await.unwrap();
+  for fs in [fs_a, fs_b] {
+    query::filesystem::delete_filesystem(fs.id.clone())
+      .await
+      .unwrap();
+    query::filesystem::delete_filesystem(fs.id).await.unwrap();
+  }
+}
+
+/// Inode allocation from the per-filesystem counter row:
+/// concurrent creates into one filesystem never collide or exhaust
+/// retries (the old MAX(inode) + 1 scheme did at ~8 writers), and
+/// purging the node holding the highest inode never frees it for
+/// reuse.
+async fn inode_allocation_suite() {
+  use cicada_client::api::write::CreateFilesystem;
+  use cicada_client::entities::node::NodeKind;
+
+  let fs = query::filesystem::create_filesystem(CreateFilesystem {
+    name: String::from("inode-fs"),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+  })
+  .await
+  .unwrap();
+
+  let created =
+    futures_util::future::join_all((0..24).map(|i| {
+      let filesystem = fs.id.clone();
+      async move {
+        query::node::create_node(query::node::CreateNodeQuery {
+          filesystem,
+          parent: 1,
+          name: format!("inode-{i}"),
+          kind: NodeKind::File,
+          perm: None,
+          checkpointing: None,
+          interpolation: None,
+        })
+        .await
+        .unwrap()
+      }
+    }))
+    .await;
+  let inodes = created
+    .iter()
+    .map(|node| node.inode)
+    .collect::<std::collections::HashSet<_>>();
+  assert_eq!(inodes.len(), 24, "all inodes distinct");
+  assert!(inodes.iter().all(|inode| *inode >= 2));
+
+  // Purge (archive + delete) the highest inode: it stays allocated.
+  let highest = created.iter().max_by_key(|node| node.inode).unwrap();
+  query::node::delete_node(highest.id.clone(), None)
+    .await
+    .unwrap();
+  query::node::delete_node(highest.id.clone(), None)
+    .await
+    .unwrap();
+  let next =
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from("inode-after-purge"),
+      kind: NodeKind::File,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap();
+  assert!(
+    next.inode > highest.inode,
+    "purged inode must not be reused"
+  );
+
+  // Purge the filesystem so later suites see an unchanged db.
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id).await.unwrap();
 }
 
 async fn archive_suite() {
@@ -799,7 +1173,7 @@ async fn archive_suite() {
       .await
       .unwrap();
   assert_eq!(archived.len(), 2);
-  let children = query::node::list_child_nodes(fs.id.clone(), 1)
+  let children = query::node::list_child_nodes(fs.id.clone(), 1, &[], Page::ALL)
     .await
     .unwrap();
   assert_eq!(
@@ -817,7 +1191,7 @@ async fn archive_suite() {
   .await
   .expect_err("archived nodes should not resolve by path");
   let roots =
-    query::node::list_archived_nodes(Some(vec![fs.id.clone()]))
+    query::node::list_archived_nodes(Some(vec![fs.id.clone()]), &[], Page::ALL)
       .await
       .unwrap();
   assert_eq!(roots.len(), 1);
@@ -889,7 +1263,7 @@ async fn archive_suite() {
       .unwrap();
   assert_eq!(archived.len(), 2, "re-stamps the archived file");
   let roots =
-    query::node::list_archived_nodes(Some(vec![fs.id.clone()]))
+    query::node::list_archived_nodes(Some(vec![fs.id.clone()]), &[], Page::ALL)
       .await
       .unwrap();
   assert_eq!(roots.len(), 1);
@@ -937,7 +1311,7 @@ async fn archive_suite() {
       .unwrap();
   assert!(archived_secret.archived.is_some());
   assert!(
-    query::secret::list_secrets(&[String::from("archive-env")])
+    query::secret::list_secrets(&[String::from("archive-env")], &[], Page::ALL)
       .await
       .unwrap()
       .is_empty()
@@ -949,16 +1323,18 @@ async fn archive_suite() {
   .await
   .expect_err("archived secrets should not be findable");
   assert_eq!(
-    query::secret::list_archived_secrets(None)
+    query::secret::list_archived_secrets(None, &[], Page::ALL)
       .await
       .unwrap()
       .len(),
     1,
   );
   assert!(
-    query::secret::list_archived_secrets(Some(vec![String::from(
-      "unrelated-env"
-    )]))
+    query::secret::list_archived_secrets(
+    Some(vec![String::from("unrelated-env")]),
+    &[],
+    Page::ALL,
+  )
     .await
     .unwrap()
     .is_empty()
@@ -1017,14 +1393,14 @@ async fn archive_suite() {
       .unwrap();
   assert!(archived_key.archived.is_some());
   assert!(
-    query::encryption_key::list_all_encryption_keys()
+    query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
       .await
       .unwrap()
       .iter()
       .all(|k| k.id.0 != key.id.0)
   );
   assert_eq!(
-    query::encryption_key::list_archived_encryption_keys()
+    query::encryption_key::list_archived_encryption_keys(&[], Page::ALL)
       .await
       .unwrap()
       .len(),
@@ -1068,7 +1444,7 @@ async fn archive_suite() {
       .unwrap();
   assert!(archived_fs.archived.is_some());
   assert!(
-    !query::filesystem::list_all_filesystems()
+    !query::filesystem::list_all_filesystems(&[], Page::ALL)
       .await
       .unwrap()
       .iter()
@@ -1078,7 +1454,7 @@ async fn archive_suite() {
     .await
     .expect_err("archived filesystems should not resolve by name");
   let archived_entry =
-    query::filesystem::list_archived_filesystems(None)
+    query::filesystem::list_archived_filesystems(None, &[], Page::ALL)
       .await
       .unwrap()
       .into_iter()
@@ -1092,7 +1468,7 @@ async fn archive_suite() {
   // Nodes on an archived filesystem leave the node archive (the
   // filesystem itself is the archive entry)
   assert!(
-    query::node::list_archived_nodes(None)
+    query::node::list_archived_nodes(None, &[], Page::ALL)
       .await
       .unwrap()
       .is_empty()
@@ -1116,7 +1492,7 @@ async fn archive_suite() {
   assert!(restored_fs.archived.is_none());
   // Its archived nodes are back in the node archive
   assert_eq!(
-    query::node::list_archived_nodes(None).await.unwrap().len(),
+    query::node::list_archived_nodes(None, &[], Page::ALL).await.unwrap().len(),
     1,
   );
 
@@ -1150,7 +1526,7 @@ async fn archive_suite() {
   .await
   .unwrap();
   assert!(
-    query::filesystem::list_archived_filesystems(None)
+    query::filesystem::list_archived_filesystems(None, &[], Page::ALL)
       .await
       .unwrap()
       .is_empty()
@@ -1218,7 +1594,7 @@ async fn policies_suite(
 async fn groups_suite() {
   // alice (admins) exists from users_suite; the dev-access
   // policy (devs) was deleted in policies_suite.
-  let groups = query::group::list_groups().await.unwrap();
+  let groups = query::group::list_groups(&[], Page::ALL).await.unwrap();
   let admins = groups
     .iter()
     .find(|g| g.name == "admins")

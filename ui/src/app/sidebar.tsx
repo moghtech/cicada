@@ -34,7 +34,7 @@ export default function Sidebar({ close }: { close: () => void }) {
     };
 
   const [search, setSearch] = useState("");
-  const filesystems = useRead("ListFilesystems", {}).data;
+  const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
   const filteredFs = useMemo(
     () => filterBySplit(filesystems, search, (fs) => fs.name),
     [search, filesystems],

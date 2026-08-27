@@ -14,9 +14,12 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::WriteArgs,
-  db::query::{
-    self, checkpoint::CreateCheckpointQuery,
-    secret::CreateSecretQuery,
+  db::{
+    query::{
+      self, checkpoint::CreateCheckpointQuery,
+      secret::CreateSecretQuery,
+    },
+    sql::Page,
   },
   encryption::{
     decrypt_secret, decrypt_secrets, encrypt_data,
@@ -54,7 +57,7 @@ impl Resolve<WriteArgs> for CreateSecret {
     let encryption_key = if let Some(id) = self.encryption_key {
       id
     } else {
-      query::encryption_key::list_all_encryption_keys()
+      query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
         .await?
         .pop()
         .context("No encryption keys")?
@@ -161,7 +164,7 @@ impl Resolve<WriteArgs> for UpdateSecretData {
       id
     } else {
       // Takes the first available encryption key
-      query::encryption_key::list_all_encryption_keys()
+      query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
         .await?
         .pop()
         .context("No encryption keys")?

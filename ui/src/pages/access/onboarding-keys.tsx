@@ -1,7 +1,15 @@
+import { TablePagination } from "@/components/pagination";
+import { keepPreviousData } from "@tanstack/react-query";
 import ConfirmDelete from "@/components/confirm-delete";
 import { DataTable, SortableHeader } from "mogh_ui";
 import CreateOnboardingKey from "@/create/onboarding-key";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  usePagination,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { Group, List, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -11,9 +19,12 @@ import ResourceLink from "@/components/resource-link";
 
 export default function OnboardingKeysPage() {
   useSetTitle("Onboarding");
-  
+
   const inv = useInvalidate();
-  const { data } = useRead("ListOnboardingKeys", {});
+  const { page, setPage, params } = usePagination();
+  const { data } = useRead("ListOnboardingKeys", params, {
+    placeholderData: keepPreviousData,
+  });
   const byId = useMemo(
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
@@ -59,6 +70,8 @@ export default function OnboardingKeysPage() {
             </>
           }
         />
+
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       <DataTable
         tableKey="onboarding-keys-table-v1"
@@ -74,7 +87,11 @@ export default function OnboardingKeysPage() {
             ),
             accessorKey: "name",
             cell: ({ row }) => (
-              <ResourceLink type="OnboardingKey" id={row.original.id} />
+              <ResourceLink
+                type="OnboardingKey"
+                id={row.original.id}
+                resource={row.original}
+              />
             ),
           },
           {

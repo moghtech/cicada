@@ -6,11 +6,17 @@ use cicada_client::entities::{
 };
 use mogh_error::anyhow::Context as _;
 
-use crate::db::pool;
+use crate::db::{
+  pool,
+  sql::{Page, terms_match},
+};
 use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
-pub async fn list_groups() -> mogh_error::Result<Vec<GroupEntity>> {
+pub async fn list_groups(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<GroupEntity>> {
   let users = sqlx::query_as::<_, (Uuid, Vec<String>)>(
     "SELECT id, groups FROM users WHERE cardinality(groups) > 0",
   )
@@ -68,7 +74,14 @@ pub async fn list_groups() -> mogh_error::Result<Vec<GroupEntity>> {
     }
   }
 
-  Ok(groups.into_values().collect())
+  Ok(
+    page.slice(
+      groups
+        .into_values()
+        .filter(|group| terms_match(&group.name, terms))
+        .collect(),
+    ),
+  )
 }
 
 fn group_entry(

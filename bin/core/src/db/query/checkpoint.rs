@@ -18,24 +18,35 @@ use crate::db::{
     CHECKPOINT_LIST_COLS, checkpoint_list_item, checkpoint_record,
   },
   sql::{
-    InsertBuilder, UpdateBuilder, encrypted_data_update, query_dyn,
-    set_fields, set_opt_fields,
+    InsertBuilder, Page, UpdateBuilder, bind_terms,
+    encrypted_data_update, query_dyn, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
 
 pub async fn list_checkpoints(
   target: CheckpointTarget,
+  terms: &[String],
+  page: Page,
 ) -> mogh_error::Result<Vec<CheckpointListItem>> {
   let (target_column, id) = match &target {
     CheckpointTarget::Node(id) => ("node_id", id_uuid(id)?),
     CheckpointTarget::Secret(id) => ("secret_id", id_uuid(id)?),
   };
-  query_dyn(format!(
-    "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints
-     WHERE {target_column} = $1
-     ORDER BY created_at DESC"
-  ))
-  .bind(id)
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 4, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints
+       WHERE {target_column} = $1{terms_sql}
+       ORDER BY created_at DESC
+       LIMIT NULLIF($2, 0) OFFSET $3"
+    ))
+    .bind(id)
+    .bind(limit)
+    .bind(offset),
+    terms,
+  )
   .fetch_all(pool())
   .await
   .context("Failed to query database for checkpoints")?
@@ -64,6 +75,23 @@ pub async fn list_checkpoint_records(
   .iter()
   .map(checkpoint_record)
   .collect()
+}
+
+/// A checkpoint's list item (no data envelope) by id.
+pub async fn get_checkpoint_list_item(
+  checkpoint_id: &str,
+) -> mogh_error::Result<CheckpointListItem> {
+  query_dyn(format!(
+    "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints WHERE id = $1"
+  ))
+  .bind(parse_id::<CheckpointId>(checkpoint_id)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for checkpoint")?
+  .as_ref()
+  .map(checkpoint_list_item)
+  .context("No checkpoint found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn get_checkpoint(

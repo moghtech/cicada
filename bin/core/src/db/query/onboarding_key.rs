@@ -11,13 +11,27 @@ use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
   pool,
   row::onboarding_key_record,
-  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+  sql::{
+    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
+  },
 };
 
-pub async fn list_all_onboarding_keys()
--> mogh_error::Result<Vec<OnboardingKeyRecord>> {
-  sqlx::query(
-    "SELECT * FROM onboarding_keys ORDER BY LOWER(name), name",
+pub async fn list_all_onboarding_keys(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<OnboardingKeyRecord>> {
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 3, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM onboarding_keys WHERE TRUE{terms_sql}
+       ORDER BY LOWER(name), name
+       LIMIT NULLIF($1, 0) OFFSET $2"
+    ))
+    .bind(limit)
+    .bind(offset),
+    terms,
   )
   .fetch_all(pool())
   .await

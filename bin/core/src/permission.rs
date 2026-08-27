@@ -16,17 +16,20 @@ use crate::{
       policy::list_policies_for_client,
     },
     row::filesystem_record,
+    sql::{Page, bind_terms, query_dyn, terms_clause},
   },
   encryption::Interpolation,
 };
 
 pub async fn list_filesystems_for_client(
   client: &Client,
+  terms: &[String],
+  page: Page,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
   if let Client::User(user) = client
     && user.admin
   {
-    return list_all_filesystems().await;
+    return list_all_filesystems(terms, page).await;
   }
 
   let filesystem_ids = list_policies_for_client(client)
@@ -36,12 +39,20 @@ pub async fn list_filesystems_for_client(
     .map(|id| crate::db::sql::id_uuid(&id))
     .collect::<mogh_error::Result<HashSet<_>>>()?;
 
-  sqlx::query(
-    "SELECT * FROM filesystems
-     WHERE id = ANY($1) AND archived IS NULL
-     ORDER BY LOWER(name), name",
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 4, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM filesystems
+       WHERE id = ANY($1) AND archived IS NULL{terms_sql}
+       ORDER BY LOWER(name), name
+       LIMIT NULLIF($2, 0) OFFSET $3"
+    ))
+    .bind(filesystem_ids.into_iter().collect::<Vec<_>>())
+    .bind(limit)
+    .bind(offset),
+    terms,
   )
-  .bind(filesystem_ids.into_iter().collect::<Vec<_>>())
   .fetch_all(pool())
   .await
   .context("Failed to query database for filesystems")?

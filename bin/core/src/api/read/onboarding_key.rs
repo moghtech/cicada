@@ -3,7 +3,10 @@ use cicada_client::api::read::{
 };
 use mogh_resolver::Resolve;
 
-use crate::{api::read::ReadArgs, db::query};
+use crate::{
+  api::read::ReadArgs,
+  db::{query, sql::Page},
+};
 
 impl Resolve<ReadArgs> for ListOnboardingKeys {
   async fn resolve(
@@ -11,7 +14,11 @@ impl Resolve<ReadArgs> for ListOnboardingKeys {
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::onboarding_key::list_all_onboarding_keys().await
+    query::onboarding_key::list_all_onboarding_keys(
+      &self.terms,
+      Page::api(self.limit, self.page),
+    )
+    .await
   }
 }
 

@@ -1,6 +1,5 @@
 import {
   DataTable,
-  filterBySplit,
   Page,
   SearchInput,
   SharedTextUpdate,
@@ -9,7 +8,13 @@ import {
 } from "mogh_ui";
 import CreateSecret from "@/create/secret";
 import EditSecretModal from "@/components/edit-secret-modal";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useListParams,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Button, List, Text } from "@mantine/core";
 import { useMemo, useState } from "react";
@@ -21,6 +26,8 @@ import ResourceLink from "@/components/resource-link";
 import EnvironmentSelector, {
   EnvironmentMultiSelector,
 } from "@/components/environment-selector";
+import { TablePagination } from "@/components/pagination";
+import { keepPreviousData } from "@tanstack/react-query";
 
 export default function SecretsPage() {
   useSetTitle("Secrets");
@@ -46,9 +53,16 @@ export default function SecretsPage() {
       },
       { replace: true },
     );
-  const { data } = useRead("ListSecrets", { environments });
+  const { search, setSearch, page, setPage, params } = useListParams([
+    environments,
+  ]);
+  const { data } = useRead(
+    "ListSecrets",
+    { environments, ...params },
+    { placeholderData: keepPreviousData },
+  );
   // Per environment read / write access of the current user.
-  const { data: environmentAccess } = useRead("ListEnvironments", {});
+  const { data: environmentAccess } = useRead("ListEnvironments", { limit: 0 });
   const canWrite = (environment: string) =>
     environmentAccess?.find((e) => e.name === environment)?.write ?? false;
   const byId = useMemo(
@@ -77,57 +91,16 @@ export default function SecretsPage() {
     },
   });
 
-  const [search, setSearch] = useState("");
-  const secrets = filterBySplit(
-    data,
-    search,
-    (secret) => `${secret.name} ${secret.environment}`,
-  );
   const [updateMenuData, setUpdateMenuData] = useSharedTextUpdateData();
 
-  return (
-    <Page
-      title="Secrets"
-      icon={ICONS.Secret}
-      actions={
-        <>
-          <CreateSecret />
-          <ConfirmDelete
-            name=""
-            entityType="Secrets"
-            note="The secrets move to the Archive, where they can be restored or permanently deleted."
-            onConfirm={async () => {
-              if (selectedIds.length) {
-                await batchDelete({ ids: selectedIds });
-              }
-            }}
-            disabled={!selectedIds.length}
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedIds.map((id) => (
-                    <List.Item key={id}>{byId?.[id]}</List.Item>
-                  ))}
-                </List>
-              </>
-            }
-          />
-          <EnvironmentMultiSelector
-            value={environments}
-            onChange={setEnvironments}
-            placeholder="All environments"
-            w={{ base: "100%", sm: 300 }}
-          />
-          <SearchInput value={search} onSearch={setSearch} />
-        </>
-      }
-    >
+  // Memoized on the (debounced) query result: search keystrokes
+  // re-render the page, but the table only re-renders when its
+  // rows, selection, or environment access change.
+  const Table = useMemo(
+    () => (
       <DataTable
         tableKey="secrets-table-v1"
-        data={secrets}
+        data={data ?? []}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -142,7 +115,11 @@ export default function SecretsPage() {
             ),
             accessorKey: "name",
             cell: ({ row }) => (
-              <ResourceLink type="Secret" id={row.original.id} />
+              <ResourceLink
+                type="Secret"
+                id={row.original.id}
+                resource={row.original}
+              />
             ),
           },
           {
@@ -278,6 +255,54 @@ export default function SecretsPage() {
           },
         ]}
       />
+    ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data, selected, environmentAccess],
+  );
+
+  return (
+    <Page
+      title="Secrets"
+      icon={ICONS.Secret}
+      actions={
+        <>
+          <CreateSecret />
+          <ConfirmDelete
+            name=""
+            entityType="Secrets"
+            note="The secrets move to the Archive, where they can be restored or permanently deleted."
+            onConfirm={async () => {
+              if (selectedIds.length) {
+                await batchDelete({ ids: selectedIds });
+              }
+            }}
+            disabled={!selectedIds.length}
+            info={
+              <>
+                <Text fw="bold" fz="lg">
+                  To Delete:
+                </Text>
+                <List>
+                  {selectedIds.map((id) => (
+                    <List.Item key={id}>{byId?.[id]}</List.Item>
+                  ))}
+                </List>
+              </>
+            }
+          />
+          <EnvironmentMultiSelector
+            value={environments}
+            onChange={setEnvironments}
+            placeholder="All environments"
+            w={{ base: "100%", sm: 300 }}
+          />
+          <SearchInput value={search} onSearch={setSearch} />
+
+          <TablePagination page={page} setPage={setPage} count={data?.length} />
+        </>
+      }
+    >
+      {Table}
 
       <SharedTextUpdate data={updateMenuData} setData={setUpdateMenuData} />
     </Page>

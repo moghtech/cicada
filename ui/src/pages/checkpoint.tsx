@@ -53,9 +53,12 @@ export default function CheckpointPage() {
   useSetTitle(checkpoint?.name + (target ? " | " + target?.name : ""));
 
   // The containing filesystem, for the Node breadcrumb path.
-  const filesystem = useRead("ListFilesystems", {}).data?.find(
-    (fs) => fs.id === (target as Types.NodeEntity | undefined)?.filesystem,
-  );
+  const targetFilesystem = (target as Types.NodeEntity | undefined)?.filesystem;
+  const filesystem = useRead(
+    "GetFilesystem",
+    { id: targetFilesystem! },
+    { enabled: !!targetFilesystem },
+  ).data;
 
   const { mutateAsync: updateCheckpoint } = useWrite("UpdateCheckpoint", {
     onSuccess: () => {
@@ -67,7 +70,7 @@ export default function CheckpointPage() {
     },
   });
 
-  const encryptionKeys = useRead("ListEncryptionKeys", {}).data;
+  const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
   const missingKey = encryptionKeys?.find(
     (key) => checkpoint?.data === null && key.id === checkpoint?.encryption_key,
   );

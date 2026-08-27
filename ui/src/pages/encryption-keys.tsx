@@ -1,13 +1,15 @@
-import {
-  DataTable,
-  filterBySplit,
-  Page,
-  SearchInput,
-  SortableHeader,
-} from "mogh_ui";
+import { TablePagination } from "@/components/pagination";
+import { keepPreviousData } from "@tanstack/react-query";
+import { DataTable, Page, SearchInput, SortableHeader } from "mogh_ui";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import CreateEncryptionKey from "@/create/encryption-key";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useListParams,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Badge, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
@@ -21,7 +23,10 @@ const EncryptionKeysPage = () => {
 
   const inv = useInvalidate();
 
-  const { data } = useRead("ListEncryptionKeys", {});
+  const { search, setSearch, page, setPage, params } = useListParams();
+  const { data } = useRead("ListEncryptionKeys", params, {
+    placeholderData: keepPreviousData,
+  });
   const byId = useMemo(
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
@@ -41,52 +46,14 @@ const EncryptionKeysPage = () => {
     },
   });
 
-  const [search, setSearch] = useState("");
-  const encryptionKeys = filterBySplit(
-    data,
-    search,
-    (encryptionKey) => encryptionKey.name,
-  );
-
-  return (
-    <Page
-      title="Encryption Keys"
-      icon={ICONS.EncryptionKey}
-      actions={
-        <>
-          <CreateEncryptionKey />
-          <ConfirmDelete
-            name=""
-            entityType={
-              "Encryption Key" + (selectedIds.length === 1 ? "" : "s")
-            }
-            onConfirm={async () => {
-              if (selectedIds.length) {
-                await batchDelete({ ids: selectedIds });
-              }
-            }}
-            disabled={!selectedIds.length}
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedIds.map((id) => (
-                    <List.Item key={id}>{byId?.[id]}</List.Item>
-                  ))}
-                </List>
-              </>
-            }
-            note="The keys move to the Archive, where they can be restored or permanently deleted."
-          />
-          <SearchInput value={search} onSearch={setSearch} />
-        </>
-      }
-    >
+  // Memoized on the (debounced) query result: search keystrokes
+  // re-render the page, but the table only re-renders when its
+  // rows or selection change.
+  const Table = useMemo(
+    () => (
       <DataTable
         tableKey="encryption-keys-table-v1"
-        data={encryptionKeys}
+        data={data ?? []}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -98,7 +65,11 @@ const EncryptionKeysPage = () => {
             ),
             accessorKey: "name",
             cell: ({ row }) => (
-              <ResourceLink type="EncryptionKey" id={row.original.id} />
+              <ResourceLink
+                type="EncryptionKey"
+                id={row.original.id}
+                resource={row.original}
+              />
             ),
           },
           {
@@ -151,6 +122,49 @@ const EncryptionKeysPage = () => {
           },
         ]}
       />
+    ),
+    [data, selected],
+  );
+
+  return (
+    <Page
+      title="Encryption Keys"
+      icon={ICONS.EncryptionKey}
+      actions={
+        <>
+          <CreateEncryptionKey />
+          <ConfirmDelete
+            name=""
+            entityType={
+              "Encryption Key" + (selectedIds.length === 1 ? "" : "s")
+            }
+            onConfirm={async () => {
+              if (selectedIds.length) {
+                await batchDelete({ ids: selectedIds });
+              }
+            }}
+            disabled={!selectedIds.length}
+            info={
+              <>
+                <Text fw="bold" fz="lg">
+                  To Delete:
+                </Text>
+                <List>
+                  {selectedIds.map((id) => (
+                    <List.Item key={id}>{byId?.[id]}</List.Item>
+                  ))}
+                </List>
+              </>
+            }
+            note="The keys move to the Archive, where they can be restored or permanently deleted."
+          />
+          <SearchInput value={search} onSearch={setSearch} />
+
+          <TablePagination page={page} setPage={setPage} count={data?.length} />
+        </>
+      }
+    >
+      {Table}
     </Page>
   );
 };

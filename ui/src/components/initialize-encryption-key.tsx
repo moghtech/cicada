@@ -17,7 +17,7 @@ const InitializeEncryptionKey = ({
   onInit?: () => void;
 }) => {
   const [opened, { open, close }] = useDisclosure(false);
-  const key = useRead("ListEncryptionKeys", {}).data?.find(
+  const key = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
     (key) => key.id === key_id,
   );
   if (!key || !kindInitializable(key.kind)) {

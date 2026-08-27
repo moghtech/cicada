@@ -50,6 +50,10 @@ impl Filesystem for FuseFs {
     let nodes = match cicada().read(ListNodes {
       filesystem: self.filesystem.clone(),
       parent: ino,
+      // limit 0 ensures the full list
+      terms: Vec::new(),
+      limit: Some(0),
+      page: None,
     }) {
       Ok(node) => node,
       Err(e) => {

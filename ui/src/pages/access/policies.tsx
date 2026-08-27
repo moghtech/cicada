@@ -1,15 +1,17 @@
+import { TablePagination } from "@/components/pagination";
+import { keepPreviousData } from "@tanstack/react-query";
 import ConfirmDelete from "@/components/confirm-delete";
 import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
 import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
 import {
-  DataTable,
-  EnableSwitch,
-  filterBySplit,
-  SearchInput,
-  SortableHeader,
-} from "mogh_ui";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+  useInvalidate,
+  useListParams,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import { Group, List, Text, TextInput } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -20,7 +22,10 @@ export default function PoliciesPage() {
   useSetTitle("Policies");
 
   const inv = useInvalidate();
-  const { data } = useRead("ListPolicies", {});
+  const { search, setSearch, page, setPage, params } = useListParams();
+  const { data } = useRead("ListPolicies", params, {
+    placeholderData: keepPreviousData,
+  });
   const byId = useMemo(
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
@@ -46,39 +51,14 @@ export default function PoliciesPage() {
       inv(["ListPolicies"], ["ListEnvironments"]);
     },
   });
-  const [search, setSearch] = useState("");
-  const policies = filterBySplit(data, search, (policy) => policy.name);
-  return (
-    <>
-      <Group>
-        <CreatePolicy />
-        <ConfirmDelete
-          name=""
-          entityType={selectedIds.length === 1 ? "Policy" : "Policies"}
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
-        />
-        <SearchInput value={search} onSearch={setSearch} />
-      </Group>
+  // Memoized on the (debounced) query result: search keystrokes
+  // re-render the page, but the table only re-renders when its
+  // rows or selection change.
+  const Table = useMemo(
+    () => (
       <DataTable
         tableKey="policies-table-v1"
-        data={policies}
+        data={data ?? []}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -210,6 +190,40 @@ export default function PoliciesPage() {
           },
         ]}
       />
+    ),
+    [data, selected],
+  );
+  return (
+    <>
+      <Group>
+        <CreatePolicy />
+        <ConfirmDelete
+          name=""
+          entityType={selectedIds.length === 1 ? "Policy" : "Policies"}
+          onConfirm={async () => {
+            if (selectedIds.length) {
+              await batchDelete({ ids: selectedIds });
+            }
+          }}
+          disabled={!selectedIds.length}
+          info={
+            <>
+              <Text fw="bold" fz="lg">
+                To Delete:
+              </Text>
+              <List>
+                {selectedIds.map((id) => (
+                  <List.Item key={id}>{byId?.[id]}</List.Item>
+                ))}
+              </List>
+            </>
+          }
+        />
+        <SearchInput value={search} onSearch={setSearch} />
+
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
+      {Table}
     </>
   );
 }

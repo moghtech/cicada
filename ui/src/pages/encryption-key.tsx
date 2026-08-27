@@ -113,8 +113,7 @@ export default function EncryptionKeyPage() {
     },
   });
 
-  const manageable =
-    !!encryptionKey && kindInitializable(encryptionKey.kind);
+  const manageable = !!encryptionKey && kindInitializable(encryptionKey.kind);
 
   return (
     <PageGuard
@@ -403,7 +402,7 @@ function EncryptionKeyUsage({
                   cell: ({ row }) => (
                     <CheckpointLink
                       id={row.original.id}
-                      target={row.original.target}
+                      checkpoint={row.original}
                     />
                   ),
                 },
@@ -553,9 +552,7 @@ function UsageLink({
 }
 
 function FilesystemName({ id }: { id: string }) {
-  const filesystem = useRead("ListFilesystems", {}).data?.find(
-    (f) => f.id === id,
-  );
+  const filesystem = useRead("GetFilesystem", { id }).data;
   return (
     <UsageLink
       to={`/filesystems/${id}`}

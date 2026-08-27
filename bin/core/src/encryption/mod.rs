@@ -14,7 +14,7 @@ use mogh_encryption::{
 };
 use mogh_error::anyhow::{Context as _, anyhow};
 
-use crate::db::query;
+use crate::db::{query, sql::Page};
 
 pub mod barbican;
 pub mod okms;
@@ -192,7 +192,7 @@ pub fn encryption_keys() -> &'static EncryptionKeys {
 /// first use. Failures do not block startup, and failed keys
 /// retry on first use.
 pub async fn initialize_encryption_keys() {
-  let keys = match query::encryption_key::list_all_encryption_keys()
+  let keys = match query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
     .await
   {
     Ok(keys) => keys,

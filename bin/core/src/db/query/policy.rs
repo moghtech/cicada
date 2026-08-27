@@ -19,7 +19,10 @@ use crate::{
   db::{
     pool,
     row::policy_record,
-    sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+    sql::{
+      InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
+      set_fields, set_opt_fields, terms_clause,
+    },
   },
 };
 use cicada_client::entities::typeid::ResourceId as _;
@@ -94,17 +97,29 @@ async fn replace_filesystems(
   Ok(())
 }
 
-pub async fn list_all_policies()
--> mogh_error::Result<Vec<PolicyRecord>> {
+pub async fn list_all_policies(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<PolicyRecord>> {
   let mut conn = pool()
     .acquire()
     .await
     .context("Failed to acquire database connection")?;
-  let rows =
-    sqlx::query("SELECT * FROM policies ORDER BY LOWER(name), name")
-      .fetch_all(&mut *conn)
-      .await
-      .context("Failed to query for Policies")?;
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 3, terms);
+  let rows = bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM policies WHERE TRUE{terms_sql}
+       ORDER BY LOWER(name), name
+       LIMIT NULLIF($1, 0) OFFSET $2"
+    ))
+    .bind(limit)
+    .bind(offset),
+    terms,
+  )
+  .fetch_all(&mut *conn)
+  .await
+  .context("Failed to query for Policies")?;
   hydrate_policies(&mut conn, rows).await
 }
 

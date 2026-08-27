@@ -17,6 +17,7 @@ use crate::{
 
 pub mod api_key;
 pub mod checkpoint;
+pub mod counts;
 pub mod device;
 pub mod encryption_key;
 pub mod filesystem;
@@ -46,6 +47,7 @@ enum ReadRequest {
   GetCoreInfo(GetCoreInfo),
   GetUsername(GetUsername),
   Search(Search),
+  GetCounts(GetCounts),
 
   // ==== GROUP ====
   ListGroups(ListGroups),
@@ -81,12 +83,15 @@ enum ReadRequest {
   // ==== CHECKPOINT ====
   ListCheckpoints(ListCheckpoints),
   GetCheckpoint(GetCheckpoint),
+  GetCheckpointInfo(GetCheckpointInfo),
 
   // ==== SECRET ====
   ListSecrets(ListSecrets),
   GetSecret(GetSecret),
+  GetSecretInfo(GetSecretInfo),
   FindSecret(FindSecret),
   ListEnvironments(ListEnvironments),
+  GetEnvironment(GetEnvironment),
   ListArchivedSecrets(ListArchivedSecrets),
 
   // ==== ENCRYPTION KEY ====

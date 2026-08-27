@@ -35,6 +35,15 @@ pub fn list_checkpoints() {}
 pub struct ListCheckpoints {
   /// Get checkpoints for this node (file) or secret
   pub target: CheckpointTarget,
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
 }
 
 /// Response for [ListCheckpoints].
@@ -71,3 +80,37 @@ pub struct GetCheckpoint {
 /// Response for [GetCheckpoint].
 #[typeshare]
 pub type GetCheckpointResponse = CheckpointEntity;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/GetCheckpointInfo",
+  description = "Get a checkpoint's list info by id, without its data",
+  request_body(content = GetCheckpointInfo),
+  responses(
+    (status = 200, description = "The checkpoint info", body = GetCheckpointInfoResponse),
+    (status = 404, description = "Failed to find checkpoint with given id", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn get_checkpoint_info() {}
+
+/// Get a checkpoint's list info (name, target, timestamps) by id,
+/// without fetching or decrypting its data — for rendering
+/// references cheaply. Response: [GetCheckpointInfoResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetCheckpointInfoResponse)]
+#[error(mogh_error::Error)]
+pub struct GetCheckpointInfo {
+  /// Checkpoint id
+  pub id: CheckpointId,
+}
+
+/// Response for [GetCheckpointInfo].
+#[typeshare]
+pub type GetCheckpointInfoResponse = CheckpointListItem;

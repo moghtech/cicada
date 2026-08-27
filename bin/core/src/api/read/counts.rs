@@ -1,0 +1,42 @@
+use std::collections::HashSet;
+
+use cicada_client::api::read::{GetCounts, GetCountsResponse};
+use mogh_resolver::Resolve;
+
+use crate::{
+  api::read::ReadArgs,
+  db::{
+    query::{self, policy::list_policies_for_client},
+    sql::ids_uuid,
+  },
+};
+
+impl Resolve<ReadArgs> for GetCounts {
+  async fn resolve(
+    self,
+    ReadArgs { client }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    // Non admin clients only count the filesystems their policies
+    // grant, matching what ListFilesystems shows them.
+    let filesystems = if client.is_admin_user() {
+      None
+    } else {
+      let ids = list_policies_for_client(client)
+        .await?
+        .into_iter()
+        .flat_map(|p| p.filesystems)
+        .collect::<HashSet<_>>();
+      Some(ids_uuid(&ids.into_iter().collect::<Vec<_>>())?)
+    };
+    let (filesystems, secrets, encryption_keys) = tokio::try_join!(
+      query::filesystem::count_filesystems(filesystems),
+      query::secret::count_secrets(),
+      query::encryption_key::count_encryption_keys(),
+    )?;
+    Ok(GetCountsResponse {
+      filesystems: filesystems as u32,
+      secrets: secrets as u32,
+      encryption_keys: encryption_keys as u32,
+    })
+  }
+}

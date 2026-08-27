@@ -2,12 +2,16 @@ use cicada_client::{
   api::{
     read::FindNode,
     write::{
-      BatchDeleteNodes, CreateNode, DeleteNode, MoveNode,
+      BatchDeleteNodes, CopyNode, CreateNode, DeleteNode, MoveNode,
       RestoreNode, RotateNodeEnvelopeKey, UpdateNode, UpdateNodeData,
       UpdateNodeDataBytes, UpdateNodeEncryptionKey,
     },
   },
-  entities::{checkpoint::CheckpointTarget, node::NodeKind},
+  entities::{
+    checkpoint::CheckpointTarget,
+    filesystem::FilesystemRecord,
+    node::{NodeKind, NodeRecord},
+  },
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use mogh_error::anyhow::Context as _;
@@ -15,13 +19,16 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::WriteArgs,
-  db::query::{
-    self, checkpoint::CreateCheckpointQuery, node::CreateNodeQuery,
+  db::{
+    query::{
+      self, checkpoint::CreateCheckpointQuery, node::CreateNodeQuery,
+    },
+    sql::Page,
   },
   encryption::{
-    decrypt_node, decrypt_nodes, encrypt_data,
-    rotate_checkpoint_encryption_keys, rotate_encryption_key,
-    rotate_envelope_key,
+    Interpolation, decrypt_data, decrypt_node, decrypt_nodes,
+    encrypt_data, rotate_checkpoint_encryption_keys,
+    rotate_encryption_key, rotate_envelope_key,
   },
   permission::{
     client_interpolation, ensure_client_filesystem_permission,
@@ -51,7 +58,7 @@ impl Resolve<WriteArgs> for CreateNode {
         id
       } else {
         // Takes the first available encryption key
-        query::encryption_key::list_all_encryption_keys()
+        query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
           .await?
           .pop()
           .context("No encryption keys")?
@@ -178,7 +185,7 @@ impl Resolve<WriteArgs> for UpdateNodeData {
       id
     } else {
       // Takes the first available encryption key
-      query::encryption_key::list_all_encryption_keys()
+      query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
         .await?
         .pop()
         .context("No encryption keys")?
@@ -270,7 +277,7 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
       id
     } else {
       // Takes the first available encryption key
-      query::encryption_key::list_all_encryption_keys()
+      query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
         .await?
         .pop()
         .context("No encryption keys")?
@@ -572,4 +579,153 @@ impl Resolve<WriteArgs> for RestoreNode {
     .await?;
     Ok(decrypt_nodes(restored, &interpolation).await)
   }
+}
+
+//
+
+impl Resolve<WriteArgs> for CopyNode {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let source = query::node::get_node(&self.id.0).await?;
+    ensure_client_filesystem_permission(
+      client,
+      source.filesystem.clone(),
+      true,
+    )
+    .await?;
+    let filesystem = query::filesystem::get_filesystem(
+      source.filesystem.0.clone(),
+    )
+    .await?;
+    let parent = self.parent.unwrap_or(source.parent);
+    let root =
+      copy_node_tree(source, parent, self.name, &filesystem).await?;
+    decrypt_node(root, &Interpolation::Disabled).await
+  }
+}
+
+/// Copy `source` under `parent` with `name`, recursively for
+/// folders. The tree is snapshotted before anything is created, so
+/// a copy landing inside the source tree (copying a folder into
+/// itself or a subfolder) is not picked up and copied again. Not
+/// transactional: a failure part way leaves the nodes copied so
+/// far in place.
+async fn copy_node_tree(
+  source: NodeRecord,
+  parent: u64,
+  name: String,
+  filesystem: &FilesystemRecord,
+) -> mogh_error::Result<NodeRecord> {
+  // Snapshot: every node under the source, discovered parent
+  // first, before any copy exists. Only ids and inodes are held —
+  // file data is fetched per node while copying.
+  let source_inode = source.inode;
+  let source_kind = source.kind;
+  let mut pending = Vec::new();
+  let mut folders = match source_kind {
+    NodeKind::Folder => vec![source_inode],
+    NodeKind::File => Vec::new(),
+  };
+  while let Some(folder_inode) = folders.pop() {
+    for child in query::node::list_child_nodes(
+      filesystem.id.clone(),
+      folder_inode,
+      &[],
+      Page::ALL,
+    )
+    .await?
+    {
+      if let NodeKind::Folder = child.kind {
+        folders.push(child.inode);
+      }
+      pending.push(child);
+    }
+  }
+
+  let root = copy_node(source, parent, name, filesystem).await?;
+
+  // Source folder inode -> its copy's inode, so every pending node
+  // lands under the copy of its parent. Discovery order guarantees
+  // a parent's mapping exists before its children come up.
+  let mut copied_folders =
+    std::collections::HashMap::from([(source_inode, root.inode)]);
+  for child in pending {
+    let parent = *copied_folders
+      .get(&child.parent)
+      .context("Copy walk missed a parent folder")?;
+    let record = query::node::get_node(&child.id.0).await?;
+    let name = record.name.clone();
+    let source_inode = record.inode;
+    let copied = copy_node(record, parent, name, filesystem).await?;
+    if let NodeKind::Folder = copied.kind {
+      copied_folders.insert(source_inode, copied.inode);
+    }
+  }
+
+  Ok(root)
+}
+
+/// Copy a single node row under `parent` with `name`. File data is
+/// decrypted and re-encrypted for the new node — envelopes bind to
+/// node ids, so ciphertext cannot be shared between rows. Copied
+/// files checkpoint like fresh writes when checkpointing applies.
+async fn copy_node(
+  source: NodeRecord,
+  parent: u64,
+  name: String,
+  filesystem: &FilesystemRecord,
+) -> mogh_error::Result<NodeRecord> {
+  let node = query::node::create_node(CreateNodeQuery {
+    filesystem: source.filesystem.clone(),
+    parent,
+    name,
+    perm: source.perm,
+    kind: source.kind,
+    checkpointing: Some(source.checkpointing),
+    interpolation: Some(source.interpolation),
+  })
+  .await?;
+  let (Some(data), Some(encryption_key)) =
+    (source.data, source.encryption_key)
+  else {
+    return Ok(node);
+  };
+  let bytes = decrypt_data::<_, Vec<u8>>(
+    &encryption_key.0,
+    data,
+    &source.id.0,
+  )
+  .await?
+  .context("Cannot copy file: encryption key unavailable")?;
+  let data =
+    encrypt_data(&encryption_key.0, &bytes, &node.id.0).await?;
+
+  let checkpoint = node
+    .checkpointing
+    .maybe_inherit(filesystem.checkpointing)
+    .enabled()
+    // Doing like this only clones when necessary
+    .then(|| (node.id.clone(), encryption_key.clone(), data.clone()));
+
+  let (node, _) = tokio::try_join!(
+    query::node::update_node_data(node.id, encryption_key, data),
+    async {
+      if let Some((id, encryption_key, data)) = checkpoint {
+        query::checkpoint::create_checkpoint(CreateCheckpointQuery {
+          target: CheckpointTarget::Node(id),
+          name: Some(String::from("Copy file")),
+          description: None,
+          encryption_key,
+          data,
+        })
+        .await
+        .map(|_| ())
+      } else {
+        Ok(())
+      }
+    },
+  )?;
+  Ok(node)
 }

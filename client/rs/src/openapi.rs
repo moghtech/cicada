@@ -22,6 +22,7 @@ mod write {
     read::get_core_info,
     read::get_username,
     read::search,
+    read::get_counts,
     // DEVICE
     read::list_devices,
     read::get_device,
@@ -40,11 +41,14 @@ mod write {
     // CHECKPOINT
     read::list_checkpoints,
     read::get_checkpoint,
+    read::get_checkpoint_info,
     // SECRET
     read::list_secrets,
     read::get_secret,
+    read::get_secret_info,
     read::find_secret,
     read::list_environments,
+    read::get_environment,
     read::list_archived_secrets,
     // ENCRYPTION KEY
     read::list_encryption_keys,
@@ -85,6 +89,7 @@ mod write {
     write::update_node_encryption_key,
     write::rotate_node_envelope_key,
     write::move_node,
+    write::copy_node,
     write::delete_node,
     write::batch_delete_nodes,
     write::restore_node,

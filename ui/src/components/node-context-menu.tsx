@@ -23,43 +23,6 @@ import {
   useState,
 } from "react";
 
-/** Recursively copy `source` (including folder contents) under `parent`.
- * File contents are fetched with GetNode, since list rows don't carry data. */
-async function copyNodeRecursive(
-  source: Types.NodeListItem,
-  parent: number,
-  name: string,
-) {
-  const data =
-    source.kind === Types.NodeKind.File
-      ? ((await cicada_client().read("GetNode", { id: source.id })).data ??
-        undefined)
-      : undefined;
-  const created = await cicada_client().write("CreateNode", {
-    filesystem: source.filesystem,
-    parent,
-    name,
-    kind: source.kind,
-    perm: source.perm,
-    checkpointing: source.checkpointing,
-    interpolation: source.interpolation,
-    encryption_key: source.encryption_key ?? undefined,
-    data,
-  });
-  if (source.kind === Types.NodeKind.Folder) {
-    const children = await cicada_client().read("ListNodes", {
-      filesystem: source.filesystem,
-      parent: source.inode,
-    });
-    // Siblings copy concurrently — distinct names, independent creates.
-    await Promise.all(
-      children.map((child) =>
-        copyNodeRecursive(child, created.inode, child.name),
-      ),
-    );
-  }
-}
-
 /** Suggest a copy name with ` (copy)` inserted before the file extension
  * (`config.toml` -> `config (copy).toml`), numbered to avoid
  * collisions with `siblings`. */
@@ -136,14 +99,15 @@ function NodeContextMenu({
     null,
   );
 
-  // Used to suggest a collision free copy name. Served from the query
-  // cache, since whatever opened the menu already lists these nodes.
+  // Used to suggest a collision free copy name — needs every
+  // sibling (limit 0), or the suggestion could collide off page.
   const siblings =
     useRead(
       "ListNodes",
       {
         filesystem: state?.node.filesystem ?? "",
         parent: state?.node.parent ?? 1,
+        limit: 0,
       },
       { enabled: !!state },
     ).data ?? [];
@@ -175,15 +139,22 @@ function NodeContextMenu({
       },
     },
   );
-  // Covers the multi request copy submit,
-  // which a single mutation's isPending can't.
-  const [submitPending, setSubmitPending] = useState(false);
-  const pending = submitPending || renamePending;
+  // The whole tree copies server side (folders recursively, data
+  // re-encrypted per copy).
+  const { mutateAsync: copyNode, isPending: copyPending } = useWrite(
+    "CopyNode",
+    {
+      onSuccess: () => inv(["ListNodes"]),
+    },
+  );
+  const pending = copyPending || renamePending;
 
   // The filesystem name labels the root entry of the move locations.
-  const filesystemName = useRead("ListFilesystems", {}).data?.find(
-    (fs) => fs.id === state?.node.filesystem,
-  )?.name;
+  const filesystemName = useRead(
+    "GetFilesystem",
+    { id: state?.node.filesystem! },
+    { enabled: !!state },
+  ).data?.name;
 
   // On entering the name input for a file, place the cursor before the
   // extension so the stem can be edited while the extension stays.
@@ -227,23 +198,16 @@ function NodeContextMenu({
         // Notified by useWrite. Keep the input open to fix the name.
       }
     } else if (state.mode === "copy") {
-      setSubmitPending(true);
       try {
-        await copyNodeRecursive(state.node, state.node.parent, state.input);
+        await copyNode({ id: state.node.id, name: state.input });
         notifications.show({
           message: `Copied ${state.node.kind.toLowerCase()} ${state.node.name} to ${state.input}.`,
           color: "green",
         });
         setState(null);
-      } catch (err) {
-        console.error("Copy failed:", err);
-        notifications.show({
-          message: `Failed to copy ${state.node.name}. See console for details.`,
-          color: "red",
-        });
+      } catch {
+        // Notified by useWrite. Keep the input open to fix the name.
       }
-      setSubmitPending(false);
-      inv(["ListNodes"]);
     }
   };
 
@@ -359,32 +323,31 @@ function NodeContextMenu({
                   <Loader size="sm" />
                 </Center>
               ) : (
-                [
-                  { inode: 1, name: filesystemName ?? "/" },
-                  ...state.chain,
-                ].map((location, i) => {
-                  const Icon = i === 0 ? ICONS.Filesystem : ICONS.Folder;
-                  const current = location.inode === state.node.parent;
-                  return (
-                    <Menu.Item
-                      key={location.inode}
-                      leftSection={<Icon size="1rem" />}
-                      // Indent to draw the location hierarchy.
-                      pl={`${8 + i * 16}px`}
-                      disabled={current || movePending}
-                      rightSection={
-                        current && (
-                          <Text size="xs" c="dimmed" ml="xs">
-                            current
-                          </Text>
-                        )
-                      }
-                      onClick={() => moveTo(location.inode)}
-                    >
-                      {location.name}
-                    </Menu.Item>
-                  );
-                })
+                [{ inode: 1, name: filesystemName ?? "/" }, ...state.chain].map(
+                  (location, i) => {
+                    const Icon = i === 0 ? ICONS.Filesystem : ICONS.Folder;
+                    const current = location.inode === state.node.parent;
+                    return (
+                      <Menu.Item
+                        key={location.inode}
+                        leftSection={<Icon size="1rem" />}
+                        // Indent to draw the location hierarchy.
+                        pl={`${8 + i * 16}px`}
+                        disabled={current || movePending}
+                        rightSection={
+                          current && (
+                            <Text size="xs" c="dimmed" ml="xs">
+                              current
+                            </Text>
+                          )
+                        }
+                        onClick={() => moveTo(location.inode)}
+                      >
+                        {location.name}
+                      </Menu.Item>
+                    );
+                  },
+                )
               )}
             </>
           ) : (
@@ -397,7 +360,9 @@ function NodeContextMenu({
                   ref={inputRef}
                   placeholder="Enter name"
                   value={state.input}
-                  onChange={(e) => setState({ ...state, input: e.target.value })}
+                  onChange={(e) =>
+                    setState({ ...state, input: e.target.value })
+                  }
                   onKeyDown={(e) => e.key === "Enter" && submit()}
                   disabled={pending}
                   autoFocus

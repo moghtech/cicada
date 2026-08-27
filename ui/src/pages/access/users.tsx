@@ -1,12 +1,20 @@
+import { TablePagination } from "@/components/pagination";
+import { keepPreviousData } from "@tanstack/react-query";
 import {
   DataTable,
   EnableSwitch,
-  filterBySplit,
   SearchInput,
   SortableHeader,
   useLoginOptions,
 } from "mogh_ui";
-import { useInvalidate, useRead, useSetTitle, useUser, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useListParams,
+  useRead,
+  useSetTitle,
+  useUser,
+  useWrite,
+} from "@/lib/hooks";
 import { RowSelectionState } from "@tanstack/react-table";
 import { useMemo, useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
@@ -17,11 +25,14 @@ import CreateUser from "@/create/user";
 
 export default function UsersPage() {
   useSetTitle("Users");
-  
+
   const client = useUser().data;
   const loginOptions = useLoginOptions().data;
   const inv = useInvalidate();
-  const { data } = useRead("ListUsers", {});
+  const { search, setSearch, page, setPage, params } = useListParams();
+  const { data } = useRead("ListUsers", params, {
+    placeholderData: keepPreviousData,
+  });
   const byId = useMemo(
     () =>
       data && Object.fromEntries(data.map((user) => [user.id, user.username])),
@@ -42,39 +53,14 @@ export default function UsersPage() {
   const { mutate: updateUser } = useWrite("UpdateUser", {
     onSuccess: () => inv(["ListUsers"]),
   });
-  const [search, setSearch] = useState("");
-  const users = filterBySplit(data, search, (user) => user.username);
-  return (
-    <>
-      <Group>
-        {loginOptions?.local && <CreateUser />}
-        <ConfirmDelete
-          name=""
-          entityType={"User" + (selectedIds.length === 1 ? "" : "s")}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
-        />
-        <SearchInput value={search} onSearch={setSearch} />
-      </Group>
+  // Memoized on the (debounced) query result: search keystrokes
+  // re-render the page, but the table only re-renders when its
+  // rows or selection change.
+  const Table = useMemo(
+    () => (
       <DataTable
         tableKey="users-table-v1"
-        data={users}
+        data={data ?? []}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -160,6 +146,42 @@ export default function UsersPage() {
           },
         ]}
       />
+    ),
+    [data, selected, client?.super_admin],
+  );
+  return (
+    <>
+      <Group>
+        {loginOptions?.local && <CreateUser />}
+
+        <ConfirmDelete
+          name=""
+          entityType={"User" + (selectedIds.length === 1 ? "" : "s")}
+          info={
+            <>
+              <Text fw="bold" fz="lg">
+                To Delete:
+              </Text>
+              <List>
+                {selectedIds.map((id) => (
+                  <List.Item key={id}>{byId?.[id]}</List.Item>
+                ))}
+              </List>
+            </>
+          }
+          onConfirm={async () => {
+            if (selectedIds.length) {
+              await batchDelete({ ids: selectedIds });
+            }
+          }}
+          disabled={!selectedIds.length}
+        />
+
+        <SearchInput value={search} onSearch={setSearch} />
+
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
+      {Table}
     </>
   );
 }

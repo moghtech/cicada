@@ -52,7 +52,14 @@ pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
 {
   FILESYSTEM_MOUNT_OPTIONS
     .get_or_init(|| {
-      let Ok(filesystems) = cicada().read(ListFilesystems {})
+      // limit 0 = the full list: mount resolution needs every
+      // filesystem, never a default-sized page.
+      let Ok(filesystems) = cicada()
+        .read(ListFilesystems {
+          terms: Vec::new(),
+          limit: Some(0),
+          page: None,
+        })
         .inspect_err(|e| error!("[FATAL] Failed to list cicada filesystems | {e:#}"))
       else {
         std::process::exit(1)

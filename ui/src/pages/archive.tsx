@@ -117,16 +117,16 @@ export default function ArchivePage() {
 
   const inv = useInvalidate();
 
-  const { data: archivedFilesystems } = useRead("ListArchivedFilesystems", {});
-  const { data: archivedNodes } = useRead("ListArchivedNodes", {});
-  const { data: archivedSecrets } = useRead("ListArchivedSecrets", {});
+  const { data: archivedFilesystems } = useRead("ListArchivedFilesystems", { limit: 0 });
+  const { data: archivedNodes } = useRead("ListArchivedNodes", { limit: 0 });
+  const { data: archivedSecrets } = useRead("ListArchivedSecrets", { limit: 0 });
   const isAdmin = useUser().data?.admin ?? false;
   const { data: archivedEncryptionKeys } = useRead(
     "ListArchivedEncryptionKeys",
-    {},
+    { limit: 0 },
     { enabled: isAdmin },
   );
-  const filesystems = useRead("ListFilesystems", {}).data;
+  const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
   const filesystemName = useMemo(
     () =>
       filesystems && Object.fromEntries(filesystems.map((f) => [f.id, f.name])),

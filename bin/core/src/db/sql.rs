@@ -237,6 +237,118 @@ macro_rules! set_opt_fields {
 }
 pub(crate) use set_opt_fields;
 
+/// The pagination params shared by the `List*` apis. Requests
+/// which omit `limit` get [Page::DEFAULT_LIMIT] items; an explicit
+/// `limit` of 0 disables pagination, returning everything in one
+/// response (clients which need the complete list — periphery
+/// mounts, terraform lookups, pickers — must ask for it).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Page {
+  /// Items per page. 0 disables pagination.
+  pub limit: u32,
+  /// The zero-indexed page to fetch.
+  pub page: u32,
+}
+
+impl Page {
+  /// The page size for requests which don't specify one.
+  pub const DEFAULT_LIMIT: u32 = 50;
+
+  /// The full list, pagination disabled — for internal callers
+  /// which need every row (permission checks, key rotation, tests).
+  pub const ALL: Page = Page { limit: 0, page: 0 };
+
+  /// From the optional wire params on a `List*` request.
+  pub fn api(limit: Option<u32>, page: Option<u32>) -> Page {
+    Page {
+      limit: limit.unwrap_or(Self::DEFAULT_LIMIT),
+      page: page.unwrap_or(0),
+    }
+  }
+
+  /// Bind values for a ` LIMIT NULLIF($a, 0) OFFSET $b` tail on a
+  /// list query: `LIMIT NULL` (no limit) when pagination is
+  /// disabled, so the tail can be part of the static SQL.
+  pub fn binds(self) -> (i64, i64) {
+    (self.limit as i64, self.limit as i64 * self.page as i64)
+  }
+
+  /// Paginates a list assembled in memory rather than in SQL
+  /// (environments, groups aggregate rows across tables in Rust).
+  pub fn slice<T>(self, items: Vec<T>) -> Vec<T> {
+    if self.limit == 0 {
+      return items;
+    }
+    items
+      .into_iter()
+      .skip(self.limit as usize * self.page as usize)
+      .take(self.limit as usize)
+      .collect()
+  }
+}
+
+/// `ILIKE` pattern matching names which contain `term` as a
+/// (case insensitive) substring: LIKE wildcards escaped, wrapped
+/// in `%`.
+pub fn like_pattern(term: &str) -> String {
+  format!(
+    "%{}%",
+    term
+      .replace('\\', "\\\\")
+      .replace('%', "\\%")
+      .replace('_', "\\_")
+  )
+}
+
+/// The [like_pattern]s for a terms search, bound by [bind_terms].
+pub fn like_patterns(terms: &[String]) -> Vec<String> {
+  terms.iter().map(|term| like_pattern(term)).collect()
+}
+
+/// SQL fragment of ` AND {column} ILIKE $n` clauses — one per
+/// search term, numbered from `first` (the position after the
+/// query's fixed binds; [bind_terms] the patterns last). Entries
+/// match when the column contains every term as a (case
+/// insensitive) substring; no terms adds no clauses. Written as
+/// individual clauses rather than `ILIKE ALL(array)` because only
+/// these are served by the trigram indexes (migration 0007).
+pub fn terms_clause(
+  column: &str,
+  first: usize,
+  terms: &[String],
+) -> String {
+  (0..terms.len())
+    .map(|i| format!(" AND {column} ILIKE ${}", first + i))
+    .collect()
+}
+
+/// Binds the [like_patterns] for a [terms_clause], after the
+/// query's fixed binds.
+pub fn bind_terms(
+  mut query: sqlx::query::Query<
+    'static,
+    Postgres,
+    sqlx::postgres::PgArguments,
+  >,
+  terms: &[String],
+) -> sqlx::query::Query<'static, Postgres, sqlx::postgres::PgArguments>
+{
+  for pattern in like_patterns(terms) {
+    query = query.bind(pattern);
+  }
+  query
+}
+
+/// Whether a name contains every term as a case insensitive
+/// substring — the in-memory equivalent of [like_patterns] +
+/// `ILIKE ALL` for lists aggregated in Rust (environments, groups).
+pub fn terms_match(name: &str, terms: &[String]) -> bool {
+  let name = name.to_lowercase();
+  terms
+    .iter()
+    .all(|term| name.contains(&term.to_lowercase()))
+}
+
 /// [sqlx::query] for SQL assembled with `format!`. sqlx 0.9
 /// requires explicitly asserting that dynamic SQL is injection
 /// safe: everything cicada interpolates into query strings is a
@@ -265,20 +377,6 @@ pub fn restored_name(name: &str, attempt: u32) -> String {
       format!("{}{marker}{}", &name[..i], &name[i..])
     }
     _ => format!("{name}{marker}"),
-  }
-}
-
-/// If the error is a unique constraint violation, returns the
-/// violated constraint's name (empty string if the driver
-/// did not report one).
-pub fn unique_violation(e: &sqlx::Error) -> Option<String> {
-  match e {
-    sqlx::Error::Database(db)
-      if db.kind() == sqlx::error::ErrorKind::UniqueViolation =>
-    {
-      Some(db.constraint().unwrap_or_default().to_string())
-    }
-    _ => None,
   }
 }
 
@@ -313,6 +411,23 @@ mod tests {
     std::thread::sleep(std::time::Duration::from_millis(2));
     let later = FilesystemId::from_u128(new_id().as_u128());
     assert!(later.0 > id.0);
+  }
+
+  #[test]
+  fn page_defaults_and_explicit_zero() {
+    // Omitted limit = the default page size, explicit 0 = all.
+    let default = Page::api(None, None);
+    assert_eq!(default.limit, Page::DEFAULT_LIMIT);
+    assert_eq!(default.binds(), (50, 0));
+    assert_eq!(Page::api(Some(0), Some(3)).binds(), (0, 0));
+    assert_eq!(Page::api(Some(20), Some(3)).binds(), (20, 60));
+    let items = (0..120).collect::<Vec<_>>();
+    assert_eq!(Page::ALL.slice(items.clone()).len(), 120);
+    assert_eq!(default.slice(items.clone()), (0..50).collect::<Vec<_>>());
+    assert_eq!(
+      Page { limit: 50, page: 2 }.slice(items),
+      (100..120).collect::<Vec<_>>()
+    );
   }
 
   #[test]

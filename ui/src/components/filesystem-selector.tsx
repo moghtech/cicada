@@ -1,4 +1,4 @@
-import { useRead } from "@/lib/hooks";
+import { useRead, useSelectorSearch } from "@/lib/hooks";
 import {
   ActionIcon,
   Button,
@@ -12,7 +12,7 @@ import {
 import { ChevronsUpDown } from "lucide-react";
 import { ReactNode, useEffect } from "react";
 import { ICONS } from "@/lib/icons";
-import { hexColorByIntention, useSearchCombobox, filterBySplit } from "mogh_ui";
+import { hexColorByIntention, useSearchCombobox } from "mogh_ui";
 
 export interface FilesystemSelectorProps extends ComboboxProps {
   label?: ReactNode;
@@ -40,9 +40,14 @@ export default function FilesystemSelector({
   clearable,
   ...comboboxProps
 }: FilesystemSelectorProps) {
-  const { data: filesystems, isPending } = useRead("ListFilesystems", {});
+  const { search, setSearch, combobox } = useSearchCombobox();
+  // Options come name-ordered and searched from the server.
+  const { data: filtered, isPending } = useRead(
+    "ListFilesystems",
+    useSelectorSearch(search),
+  );
 
-  const firstFilesystem = defaultKey ?? filesystems?.[0]?.id;
+  const firstFilesystem = defaultKey ?? filtered?.[0]?.id;
   useEffect(() => {
     autoSelectFirst &&
       !clearable &&
@@ -51,24 +56,16 @@ export default function FilesystemSelector({
       onSelect?.(firstFilesystem);
   }, [firstFilesystem]);
 
-  const selectedFilesystem = filesystems?.find((s) => s.id === selected);
+  // Resolved by id, so the label holds while the search narrows
+  // the options away from the selected filesystem.
+  const selectedFilesystem = useRead(
+    "GetFilesystem",
+    { id: selected! },
+    { enabled: !!selected },
+  ).data;
   const name = selectedFilesystem?.name;
 
   const intention = !selectedFilesystem ? "None" : "Good";
-
-  const { search, setSearch, combobox } = useSearchCombobox();
-
-  const filtered = filterBySplit(filesystems, search, (item) => item.name).sort(
-    (a, b) => {
-      if (a.name > b.name) {
-        return 1;
-      } else if (a.name < b.name) {
-        return -1;
-      } else {
-        return 0;
-      }
-    },
-  );
 
   const Selector = (
     <Combobox
@@ -130,7 +127,7 @@ export default function FilesystemSelector({
           placeholder="Search"
         />
         <Combobox.Options mah={224} style={{ overflowY: "auto" }}>
-          {filtered.map((filesystem) => (
+          {filtered?.map((filesystem) => (
             <Combobox.Option key={filesystem.id} value={filesystem.id}>
               <Group gap="xs">
                 <ICONS.Filesystem
@@ -141,7 +138,7 @@ export default function FilesystemSelector({
               </Group>
             </Combobox.Option>
           ))}
-          {filtered.length === 0 && (
+          {filtered?.length === 0 && (
             <Combobox.Empty>No results.</Combobox.Empty>
           )}
         </Combobox.Options>

@@ -11,7 +11,7 @@ export interface NodeLinkProps {
 }
 
 export default function NodeLink({ node }: NodeLinkProps) {
-  const encryptionKeys = useRead("ListEncryptionKeys", {}).data;
+  const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
 
   if (!node) {
     return (

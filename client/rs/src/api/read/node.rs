@@ -42,6 +42,15 @@ pub struct ListNodes {
   #[cfg_attr(feature = "utoipa", schema(minimum = 1))]
   #[serde(default = "default_parent")]
   pub parent: U64,
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
 }
 
 fn default_parent() -> u64 {
@@ -253,6 +262,15 @@ pub fn list_archived_nodes() {}
 pub struct ListArchivedNodes {
   /// Only list archived nodes on this filesystem.
   pub filesystem: Option<FilesystemId>,
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
 }
 
 /// Response for [ListArchivedNodes].

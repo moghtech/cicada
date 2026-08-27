@@ -441,8 +441,9 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 		}
 	} else {
 		// GetEncryptionKey takes an id only; resolve the name through the list.
+		// limit 0 disables pagination: the lookup must scan every key.
 		var keys []client.EncryptionKey
-		if err := d.client.Read(ctx, "ListEncryptionKeys", nil, &keys); err != nil {
+		if err := d.client.Read(ctx, "ListEncryptionKeys", map[string]any{"limit": 0}, &keys); err != nil {
 			res.Diagnostics.AddError("Failed to list encryption keys", err.Error())
 			return
 		}
@@ -655,8 +656,9 @@ func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 }
 
 func (d *environmentsDataSource) Read(ctx context.Context, _ datasource.ReadRequest, res *datasource.ReadResponse) {
+	// limit 0 disables pagination: the data source exposes every environment.
 	var envs []client.Environment
-	if err := d.client.Read(ctx, "ListEnvironments", nil, &envs); err != nil {
+	if err := d.client.Read(ctx, "ListEnvironments", map[string]any{"limit": 0}, &envs); err != nil {
 		res.Diagnostics.AddError("Failed to list environments", err.Error())
 		return
 	}

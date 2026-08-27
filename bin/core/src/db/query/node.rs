@@ -19,9 +19,7 @@ use mogh_error::{
 };
 use sqlx::{Postgres, QueryBuilder, Transaction};
 
-use crate::db::sql::{
-  id_uuid, ids_uuid, new_id, parse_id, restored_name,
-};
+use crate::db::sql::{id_uuid, ids_uuid, parse_id, restored_name};
 use crate::db::{
   pool,
   row::{
@@ -29,8 +27,9 @@ use crate::db::{
     node_record,
   },
   sql::{
-    UpdateBuilder, encrypted_data_update, query_dyn, set_opt_fields,
-    unique_violation,
+    InsertBuilder, Page, UpdateBuilder, bind_terms,
+    encrypted_data_update, query_dyn, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
 use uuid::Uuid;
@@ -38,14 +37,25 @@ use uuid::Uuid;
 pub async fn list_child_nodes(
   filesystem: FilesystemId,
   parent: u64,
+  terms: &[String],
+  page: Page,
 ) -> mogh_error::Result<Vec<NodeListItem>> {
-  query_dyn(format!(
-    "SELECT {NODE_LIST_COLS} FROM nodes
-     WHERE filesystem = $1 AND parent = $2 AND archived IS NULL
-     ORDER BY kind DESC, LOWER(name), name"
-  ))
-  .bind(id_uuid(&filesystem)?)
-  .bind(parent as i64)
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 5, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT {NODE_LIST_COLS} FROM nodes
+       WHERE filesystem = $1 AND parent = $2
+         AND archived IS NULL{terms_sql}
+       ORDER BY kind DESC, LOWER(name), name
+       LIMIT NULLIF($3, 0) OFFSET $4"
+    ))
+    .bind(id_uuid(&filesystem)?)
+    .bind(parent as i64)
+    .bind(limit)
+    .bind(offset),
+    terms,
+  )
   .fetch_all(pool())
   .await
   .context("Failed to query database for nodes")?
@@ -174,69 +184,66 @@ pub struct CreateNodeQuery {
   pub interpolation: Option<InterpolationMode>,
 }
 
+/// Atomically allocate the next inode on a filesystem from its
+/// counter row (created on first use — allocation starts at 2, the
+/// root inode 1 has no row). Inodes are never reused, even after
+/// the node holding the highest one is purged. Inside a
+/// transaction, the first allocation locks the counter row,
+/// serializing every other allocation on the filesystem until
+/// commit.
+pub async fn allocate_inode<'e, E>(
+  filesystem: Uuid,
+  executor: E,
+) -> mogh_error::Result<i64>
+where
+  E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+  Ok(
+    sqlx::query_scalar::<_, i64>(
+      "INSERT INTO inode_counters (filesystem, last_inode)
+       VALUES ($1, 2)
+       ON CONFLICT (filesystem)
+       DO UPDATE SET last_inode = inode_counters.last_inode + 1
+       RETURNING last_inode",
+    )
+    .bind(filesystem)
+    .fetch_one(executor)
+    .await
+    .context("Failed to allocate inode for new Node")?,
+  )
+}
+
 pub async fn create_node(
   body: CreateNodeQuery,
 ) -> mogh_error::Result<NodeRecord> {
-  let now = chrono::Utc::now();
-  // Handwritten instead of InsertBuilder: the inode value is a
-  // subquery, allocated atomically in the insert statement
-  // (per-filesystem max + 1, starting at 2 — the root inode 1 has
-  // no row). Retry a few times in case a concurrent create for the
-  // same filesystem wins the (filesystem, inode) unique race.
   let filesystem = id_uuid(&body.filesystem)?;
-  for _ in 0..5 {
-    let res = sqlx::query(
-      "INSERT INTO nodes
-        (id, filesystem, inode, parent, name, perm, kind, checkpointing, interpolation, created_at, updated_at)
-       VALUES (
-        $1, $2,
-        (SELECT COALESCE(MAX(inode), 1) + 1 FROM nodes WHERE filesystem = $2),
-        $3, $4, $5, $6, $7, $8, $9, $9
-       )
-       RETURNING *",
-    )
-    .bind(new_id())
-    .bind(filesystem)
-    .bind(body.parent as i64)
-    .bind(&body.name)
-    .bind(body.perm.map(|p| p as i32))
-    .bind(body.kind.as_ref())
+  let inode = allocate_inode(filesystem, pool()).await?;
+  let mut insert = InsertBuilder::new("nodes");
+  set_fields!(insert, body: {
+    filesystem => filesystem,
+    inode => inode,
+    parent => body.parent as i64,
+    name,
+    perm => body.perm.map(|p| p as i32),
+    kind => body.kind.as_ref().to_string(),
     // Nodes inherit from the filesystem unless told otherwise
     // (the enum defaults are the filesystem level defaults).
-    .bind(
-      body
-        .checkpointing
-        .unwrap_or(CheckpointingMode::Inherit)
-        .as_ref(),
-    )
-    .bind(
-      body
-        .interpolation
-        .unwrap_or(InterpolationMode::Inherit)
-        .as_ref(),
-    )
-    .bind(now)
-    .fetch_one(pool())
-    .await;
-    match res {
-      Ok(row) => return node_record(&row),
-      Err(e)
-        if unique_violation(&e)
-          .is_some_and(|constraint| constraint.contains("inode")) =>
-      {
-        // (filesystem, inode) race — re-derive the max inode.
-        continue;
-      }
-      Err(e) => {
-        return Err(e)
-          .context("Failed to create Node on database")?;
-      }
-    }
-  }
-  Err(
-    anyhow!("Failed to allocate inode for new Node after retries")
-      .into(),
-  )
+    checkpointing => body
+      .checkpointing
+      .unwrap_or(CheckpointingMode::Inherit)
+      .as_ref()
+      .to_string(),
+    interpolation => body
+      .interpolation
+      .unwrap_or(InterpolationMode::Inherit)
+      .as_ref()
+      .to_string(),
+  });
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create Node on database")
+    .map(|row| node_record(&row))?
 }
 
 pub async fn update_node(
@@ -400,15 +407,10 @@ pub async fn move_node(
       .context("No node found at given id")
       .status_code(StatusCode::NOT_FOUND)??;
 
-  let mut next_inode: i64 = sqlx::query_scalar(
-    "SELECT COALESCE(MAX(inode), 1) FROM nodes WHERE filesystem = $1",
-  )
-  .bind(filesystem)
-  .fetch_one(&mut *tx)
-  .await
-  .context("Failed to query database for max inode")?;
-
-  next_inode += 1;
+  // Allocating inside the transaction locks the target
+  // filesystem's counter row, so concurrent creates cannot race
+  // the move's inode allocations.
+  let root_inode = allocate_inode(filesystem, &mut *tx).await?;
   let root_row = sqlx::query(
     "UPDATE nodes
      SET filesystem = $1, parent = $2, inode = $3
@@ -416,7 +418,7 @@ pub async fn move_node(
   )
   .bind(filesystem)
   .bind(new_parent)
-  .bind(next_inode)
+  .bind(root_inode)
   .bind(id)
   .fetch_one(&mut *tx)
   .await
@@ -426,7 +428,7 @@ pub async fn move_node(
   // Breadth-first re-home of all descendants, keyed by their
   // pre-move (filesystem, parent inode).
   let mut queue =
-    vec![(id_uuid(&orig.filesystem)?, orig.inode as i64, next_inode)];
+    vec![(id_uuid(&orig.filesystem)?, orig.inode as i64, root_inode)];
   while let Some((old_fs, old_parent, new_parent_inode)) = queue.pop()
   {
     let children: Vec<(Uuid, i64)> = sqlx::query_as(
@@ -439,7 +441,7 @@ pub async fn move_node(
     .await
     .context("Failed to query database for child nodes")?;
     for (child_id, child_old_inode) in children {
-      next_inode += 1;
+      let child_inode = allocate_inode(filesystem, &mut *tx).await?;
       sqlx::query(
         "UPDATE nodes
          SET filesystem = $1, parent = $2, inode = $3
@@ -447,12 +449,12 @@ pub async fn move_node(
       )
       .bind(filesystem)
       .bind(new_parent_inode)
-      .bind(next_inode)
+      .bind(child_inode)
       .bind(child_id)
       .execute(&mut *tx)
       .await
       .context("Failed to move child node")?;
-      queue.push((old_fs, child_old_inode, next_inode));
+      queue.push((old_fs, child_old_inode, child_inode));
     }
   }
 
@@ -699,9 +701,13 @@ async fn archive_subtrees(
 /// filesystem itself is in the filesystem archive.
 pub async fn list_archived_nodes(
   filesystems: Option<Vec<FilesystemId>>,
+  terms: &[String],
+  page: Page,
 ) -> mogh_error::Result<Vec<ArchivedNodeListItem>> {
   let filesystems =
     filesystems.as_deref().map(ids_uuid).transpose()?;
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("r.name", 4, terms);
   let cols = NODE_LIST_COLS
     .split(", ")
     .map(|col| format!("r.{}", col.trim()))
@@ -711,8 +717,9 @@ pub async fn list_archived_nodes(
   // would restore / delete along with it, walked with a recursive
   // CTE (roots and descendants are disjoint by construction: a
   // root's parent is not archived, a descendant's parent is).
-  query_dyn(format!(
-    "WITH RECURSIVE roots AS (
+  bind_terms(
+    query_dyn(format!(
+      "WITH RECURSIVE roots AS (
        SELECT n.* FROM nodes n
        JOIN filesystems f ON f.id = n.filesystem
        WHERE n.archived IS NOT NULL
@@ -752,9 +759,15 @@ pub async fn list_archived_nodes(
      LEFT JOIN counts c ON c.root_id = r.id
      LEFT JOIN nodes p
        ON p.filesystem = r.filesystem AND p.inode = r.parent
-     ORDER BY r.archived DESC, LOWER(r.name), r.name"
-  ))
-  .bind(filesystems)
+     WHERE TRUE{terms_sql}
+     ORDER BY r.archived DESC, LOWER(r.name), r.name
+     LIMIT NULLIF($2, 0) OFFSET $3"
+    ))
+    .bind(filesystems)
+    .bind(limit)
+    .bind(offset),
+    terms,
+  )
   .fetch_all(pool())
   .await
   .context("Failed to query database for archived nodes")?

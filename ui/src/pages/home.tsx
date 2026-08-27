@@ -8,9 +8,7 @@ import { type LucideIcon } from "lucide-react";
 export default function HomePage() {
   useSetTitle(undefined);
 
-  const { data: filesystems } = useRead("ListFilesystems", {});
-  const { data: secrets } = useRead("ListSecrets", {});
-  const { data: encryptionKeys } = useRead("ListEncryptionKeys", {});
+  const { data: counts } = useRead("GetCounts", {});
 
   const sections: {
     title: string;
@@ -23,21 +21,21 @@ export default function HomePage() {
       title: "Filesystems",
       icon: ICONS.Filesystem,
       path: "/filesystems",
-      count: filesystems?.length,
+      count: counts?.filesystems,
       description: "Manage filesystems and browse files",
     },
     {
       title: "Secrets",
       icon: ICONS.Secret,
       path: "/secrets",
-      count: secrets?.length,
+      count: counts?.secrets,
       description: "Manage encrypted secrets",
     },
     {
       title: "Encryption Keys",
       icon: ICONS.EncryptionKey,
       path: "/encryption-keys",
-      count: encryptionKeys?.length,
+      count: counts?.encryption_keys,
       description: "Manage encryption keys",
     },
     {

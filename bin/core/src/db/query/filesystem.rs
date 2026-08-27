@@ -13,14 +13,28 @@ use crate::db::sql::{id_uuid, ids_uuid, maybe_id, restored_name};
 use crate::db::{
   pool,
   row::{archived_filesystem_list_item, filesystem_record},
-  sql::{InsertBuilder, UpdateBuilder, set_fields, set_opt_fields},
+  sql::{
+    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
+  },
 };
 
-pub async fn list_all_filesystems()
--> mogh_error::Result<Vec<FilesystemRecord>> {
-  sqlx::query(
-    "SELECT * FROM filesystems WHERE archived IS NULL
-     ORDER BY LOWER(name), name",
+pub async fn list_all_filesystems(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<FilesystemRecord>> {
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 3, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM filesystems
+       WHERE archived IS NULL{terms_sql}
+       ORDER BY LOWER(name), name
+       LIMIT NULLIF($1, 0) OFFSET $2"
+    ))
+    .bind(limit)
+    .bind(offset),
+    terms,
   )
   .fetch_all(pool())
   .await
@@ -36,9 +50,14 @@ pub async fn list_all_filesystems()
 /// restore and are deleted on a permanent delete).
 pub async fn list_archived_filesystems(
   ids: Option<Vec<FilesystemId>>,
+  terms: &[String],
+  page: Page,
 ) -> mogh_error::Result<Vec<ArchivedFilesystemListItem>> {
   let ids = ids.as_deref().map(ids_uuid).transpose()?;
-  sqlx::query(
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("f.name", 4, terms);
+  bind_terms(
+    query_dyn(format!(
     "SELECT f.*,
        COALESCE(c.folders, 0) AS folders,
        COALESCE(c.files, 0) AS files
@@ -52,15 +71,39 @@ pub async fn list_archived_filesystems(
      ) c ON c.filesystem = f.id
      WHERE f.archived IS NOT NULL
        AND ($1::uuid[] IS NULL OR f.id = ANY($1))
-     ORDER BY f.archived DESC, LOWER(f.name), f.name",
+       {terms_sql}
+     ORDER BY f.archived DESC, LOWER(f.name), f.name
+     LIMIT NULLIF($2, 0) OFFSET $3"
+    ))
+    .bind(ids)
+    .bind(limit)
+    .bind(offset),
+    terms,
   )
-  .bind(ids)
   .fetch_all(pool())
   .await
   .context("Failed to query database for archived filesystems")?
   .iter()
   .map(archived_filesystem_list_item)
   .collect()
+}
+
+/// Active filesystem count, optionally narrowed to the given ids
+/// (permission narrowing for non admin clients).
+pub async fn count_filesystems(
+  ids: Option<Vec<uuid::Uuid>>,
+) -> mogh_error::Result<i64> {
+  Ok(
+    sqlx::query_scalar::<_, i64>(
+      "SELECT COUNT(*) FROM filesystems
+       WHERE archived IS NULL
+         AND ($1::uuid[] IS NULL OR id = ANY($1))",
+    )
+    .bind(ids)
+    .fetch_one(pool())
+    .await
+    .context("Failed to count filesystems")?,
+  )
 }
 
 pub async fn get_filesystem(

@@ -13,7 +13,8 @@ import {
   type ReadResponses,
   type WriteResponses,
 } from "cicada_client";
-import { useEffect } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { useDebouncedValue } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 
 export function cicada_client() {
@@ -135,4 +136,59 @@ export function useSetTitle(more?: string) {
       document.title = title;
     }
   }, [title]);
+}
+
+// ============== LIST PARAMS ==============
+
+/** Matches the server's default `List*` page size. */
+export const PAGE_SIZE = 50;
+
+/**
+ * Page state for a paginated `List*` table. Spread `params` into
+ * the request. `deps` are filters feeding the same query — when one
+ * changes, the page resets to the first.
+ */
+export function usePagination(deps: unknown[] = []) {
+  const [page, setPage] = useState(0);
+  useEffect(() => {
+    setPage(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, deps);
+  return { page, setPage, params: { limit: PAGE_SIZE, page } };
+}
+
+/**
+ * Search + page state for a server-side `List*` table. `terms` are
+ * the debounced search split on whitespace (the server matches
+ * names containing every term, like `filterBySplit` did client
+ * side), and the page resets when the search or a `deps` filter
+ * changes. Spread `params` into the request.
+ */
+export function useListParams(deps: unknown[] = []) {
+  const [search, setSearch] = useState("");
+  const [debounced] = useDebouncedValue(search, 200);
+  const terms = useMemo(
+    () => debounced.split(" ").filter(Boolean),
+    [debounced],
+  );
+  const { page, setPage, params } = usePagination([debounced, ...deps]);
+  return { search, setSearch, page, setPage, params: { terms, ...params } };
+}
+
+/** The option page size for search driven selector dropdowns. */
+export const SELECTOR_LIMIT = 10;
+
+/**
+ * Server-driven option search for selector dropdowns: the
+ * (debounced) search input becomes the request's `terms`, options
+ * capped at [SELECTOR_LIMIT]. Spread the result into the List*
+ * request params.
+ */
+export function useSelectorSearch(search: string) {
+  const [debounced] = useDebouncedValue(search, 200);
+  const terms = useMemo(
+    () => debounced.split(" ").filter(Boolean),
+    [debounced],
+  );
+  return { terms, limit: SELECTOR_LIMIT };
 }

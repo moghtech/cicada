@@ -41,16 +41,18 @@ export default function SecretPage() {
 
   // Without write access on the environment, the page is view only.
   const write =
-    useRead("ListEnvironments", {}).data?.find(
-      (e) => e.name === secret?.environment,
-    )?.write ?? false;
+    useRead(
+      "GetEnvironment",
+      { name: secret?.environment! },
+      { enabled: !!secret?.environment },
+    ).data?.write ?? false;
 
   const [{ data }, setEdit] = useLocalStorage<{ data: string | undefined }>({
     key: `secret-${secret?.id}-edit-v1`,
     defaultValue: { data: undefined },
   });
 
-  const missingKey = useRead("ListEncryptionKeys", {}).data?.find(
+  const missingKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
     (key) =>
       !!secret &&
       typeof secret.data !== "string" &&

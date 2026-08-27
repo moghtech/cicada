@@ -25,16 +25,27 @@ use crate::db::{
     secret_record,
   },
   sql::{
-    InsertBuilder, UpdateBuilder, query_dyn, set_fields,
-    set_opt_fields,
+    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
   },
 };
 
-pub async fn list_all_encryption_keys()
--> mogh_error::Result<Vec<EncryptionKeyRecord>> {
-  sqlx::query(
-    "SELECT * FROM encryption_keys \
-    WHERE archived IS NULL ORDER BY created_at ASC",
+pub async fn list_all_encryption_keys(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 3, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM encryption_keys \
+      WHERE archived IS NULL{terms_sql} \
+      ORDER BY created_at ASC \
+      LIMIT NULLIF($1, 0) OFFSET $2"
+    ))
+    .bind(limit)
+    .bind(offset),
+    terms,
   )
   .fetch_all(pool())
   .await
@@ -44,11 +55,22 @@ pub async fn list_all_encryption_keys()
   .collect()
 }
 
-pub async fn list_archived_encryption_keys()
--> mogh_error::Result<Vec<EncryptionKeyRecord>> {
-  sqlx::query(
-    "SELECT * FROM encryption_keys \
-    WHERE archived IS NOT NULL ORDER BY archived DESC",
+pub async fn list_archived_encryption_keys(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 3, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM encryption_keys \
+      WHERE archived IS NOT NULL{terms_sql} \
+      ORDER BY archived DESC \
+      LIMIT NULLIF($1, 0) OFFSET $2"
+    ))
+    .bind(limit)
+    .bind(offset),
+    terms,
   )
   .fetch_all(pool())
   .await
@@ -56,6 +78,18 @@ pub async fn list_archived_encryption_keys()
   .iter()
   .map(encryption_key_record)
   .collect()
+}
+
+/// Active encryption key count.
+pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
+  Ok(
+    sqlx::query_scalar::<_, i64>(
+      "SELECT COUNT(*) FROM encryption_keys WHERE archived IS NULL",
+    )
+    .fetch_one(pool())
+    .await
+    .context("Failed to count encryption keys")?,
+  )
 }
 
 /// Whether anything references the key: filesystems using it as

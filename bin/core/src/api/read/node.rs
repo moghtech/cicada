@@ -5,7 +5,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::query,
+  db::{query, sql::Page},
   encryption::decrypt_node,
   permission::{
     client_interpolation, ensure_client_filesystem_permission,
@@ -23,7 +23,13 @@ impl Resolve<ReadArgs> for ListNodes {
       false,
     )
     .await?;
-    query::node::list_child_nodes(self.filesystem, self.parent).await
+    query::node::list_child_nodes(
+      self.filesystem,
+      self.parent,
+      &self.terms,
+      Page::api(self.limit, self.page),
+    )
+    .await
   }
 }
 
@@ -99,6 +105,7 @@ impl Resolve<ReadArgs> for ListArchivedNodes {
     self,
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    let page = Page::api(self.limit, self.page);
     // Non admin clients only see archived nodes on filesystems
     // their policies grant them.
     let filesystems = if let Some(filesystem) = self.filesystem {
@@ -120,6 +127,7 @@ impl Resolve<ReadArgs> for ListArchivedNodes {
           .collect(),
       )
     };
-    query::node::list_archived_nodes(filesystems).await
+    query::node::list_archived_nodes(filesystems, &self.terms, page)
+      .await
   }
 }

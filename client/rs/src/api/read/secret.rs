@@ -36,6 +36,15 @@ pub struct ListSecrets {
   /// If empty, returns all available secrets.
   #[serde(default)]
   pub environments: Vec<String>,
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
 }
 
 /// Response for [ListSecrets].
@@ -73,6 +82,41 @@ pub struct GetSecret {
 /// Response for [GetSecret].
 #[typeshare]
 pub type GetSecretResponse = SecretEntity;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/GetSecretInfo",
+  description = "Get a secret's list info by id, without its data",
+  request_body(content = GetSecretInfo),
+  responses(
+    (status = 200, description = "The secret info", body = GetSecretInfoResponse),
+    (status = 404, description = "Failed to find secret with given id", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn get_secret_info() {}
+
+/// Get a secret's list info (name, environment, encryption key) by
+/// id, without fetching or decrypting its data — for rendering
+/// references cheaply. Visible to any authenticated client, like
+/// [ListSecrets]. Response: [GetSecretInfoResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetSecretInfoResponse)]
+#[error(mogh_error::Error)]
+pub struct GetSecretInfo {
+  /// The secret id
+  pub id: SecretId,
+}
+
+/// Response for [GetSecretInfo].
+#[typeshare]
+pub type GetSecretInfoResponse = SecretListItem;
 
 //
 
@@ -143,11 +187,56 @@ pub fn list_environments() {}
 #[empty_traits(CicadaReadRequest)]
 #[response(ListEnvironmentsResponse)]
 #[error(mogh_error::Error)]
-pub struct ListEnvironments {}
+pub struct ListEnvironments {
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
+}
 
 /// Response for [ListEnvironments].
 #[typeshare]
 pub type ListEnvironmentsResponse = Vec<EnvironmentEntity>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/GetEnvironment",
+  description = "Get a secret environment by name",
+  request_body(content = GetEnvironment),
+  responses(
+    (status = 200, description = "The environment", body = GetEnvironmentResponse),
+    (status = 404, description = "No environment with given name in use", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn get_environment() {}
+
+/// Get a single secret environment by name, including the calling
+/// client's read / write access to it — cheaper than
+/// [ListEnvironments] when only one environment matters.
+/// Response: [GetEnvironmentResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetEnvironmentResponse)]
+#[error(mogh_error::Error)]
+pub struct GetEnvironment {
+  /// The environment name
+  pub name: String,
+}
+
+/// Response for [GetEnvironment].
+#[typeshare]
+pub type GetEnvironmentResponse = EnvironmentEntity;
 
 //
 
@@ -172,7 +261,17 @@ pub fn list_archived_secrets() {}
 #[empty_traits(CicadaReadRequest)]
 #[response(ListArchivedSecretsResponse)]
 #[error(mogh_error::Error)]
-pub struct ListArchivedSecrets {}
+pub struct ListArchivedSecrets {
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
+}
 
 /// Response for [ListArchivedSecrets].
 #[typeshare]
