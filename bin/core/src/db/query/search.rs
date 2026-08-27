@@ -186,6 +186,8 @@ fn encryption_key_entity(
     token_path: key.token_path,
     certificate_path: key.certificate_path,
     certificate_key_path: key.certificate_key_path,
+    credential_set: key.credential_set,
+    credential_encryption_key: key.credential_encryption_key,
     archived: key.archived,
     initialized: Some(initialized),
     created_at: key.created_at,

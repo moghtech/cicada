@@ -1,4 +1,4 @@
-import { TextInput } from "@mantine/core";
+import { PasswordInput, TextInput } from "@mantine/core";
 import { InfoRow } from ".";
 import type { EncryptionKeyKindModule } from ".";
 
@@ -11,14 +11,19 @@ export const Vault: EncryptionKeyKindModule = {
     endpoint: "",
     kms_id: "",
     token_path: "",
+    credential: "",
   },
   validate: {
     endpoint: (endpoint) =>
       endpoint?.trim() ? null : "Vault address is required for Vault keys",
-    token_path: (token_path) =>
-      token_path?.trim()
-        ? null
-        : "Token file path is required for Vault keys",
+    credential: (credential, values) =>
+      values.credential_source === "Database" && !credential
+        ? "Token is required for Vault keys"
+        : null,
+    token_path: (token_path, values) =>
+      values.credential_source === "File" && !token_path?.trim()
+        ? "Token file path is required for Vault keys"
+        : null,
     path: (path) => {
       const trimmed = path?.trim().replace(/^\/+|\/+$/g, "") ?? "";
       if (!trimmed) return "KV path is required for Vault keys";
@@ -32,7 +37,7 @@ export const Vault: EncryptionKeyKindModule = {
   // disaster recovery backup in case Vault access is ever lost.
   showCreatedKey: true,
   initializable: true,
-  Fields: ({ form }) => (
+  Fields: ({ form, credentialSource }) => (
     <>
       <TextInput
         {...form.getInputProps("endpoint")}
@@ -47,13 +52,23 @@ export const Vault: EncryptionKeyKindModule = {
         placeholder="Log in via AppRole instead of a static token"
         key={form.key("kms_id")}
       />
-      <TextInput
-        {...form.getInputProps("token_path")}
-        withAsterisk
-        label="Token / Secret ID File Path"
-        placeholder="Path to Vault token (or AppRole secret id) file on the Core host"
-        key={form.key("token_path")}
-      />
+      {credentialSource === "Database" ? (
+        <PasswordInput
+          {...form.getInputProps("credential")}
+          withAsterisk
+          label="Token / Secret ID"
+          placeholder="Vault token (or AppRole secret id)"
+          key={form.key("credential")}
+        />
+      ) : (
+        <TextInput
+          {...form.getInputProps("token_path")}
+          withAsterisk
+          label="Token / Secret ID File Path"
+          placeholder="Path to Vault token (or AppRole secret id) file on the Core host"
+          key={form.key("token_path")}
+        />
+      )}
       <TextInput
         {...form.getInputProps("path")}
         withAsterisk

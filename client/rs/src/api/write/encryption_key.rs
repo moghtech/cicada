@@ -83,6 +83,8 @@ pub struct CreateEncryptionKey {
   /// For Vault kind (required), path to a file on the Core host
   /// containing the Vault token, or the AppRole secret id when
   /// `kms_id` is set.
+  /// Remote kinds may store the credential inline instead: see
+  /// `credential` / `certificate`.
   pub token_path: Option<String>,
   /// OvhKms kind only (one of `token_path` / `certificate_path`
   /// required). Path to a PEM file on the Core host containing the
@@ -93,6 +95,28 @@ pub struct CreateEncryptionKey {
   /// host containing the private key for the mTLS access
   /// certificate, when it is not combined into `certificate_path`.
   pub certificate_key_path: Option<String>,
+  /// Remote kinds only: the KMS credential, stored on the
+  /// database encrypted under `credential_encryption_key` instead
+  /// of a file on the Core host. For OvhKms, the bearer token;
+  /// for Barbican, the application credential secret; for Vault,
+  /// the token, or the AppRole secret id when `kms_id` is set.
+  /// Write-only: never returned by reads. Cannot be combined with
+  /// the credential file path fields.
+  pub credential: Option<String>,
+  /// OvhKms kind only: the mTLS access certificate PEM, stored on
+  /// the database encrypted under `credential_encryption_key`.
+  /// May also hold the private key (combined PEM) when
+  /// `certificate_key` is not passed. Write-only. Cannot be
+  /// combined with the credential file path fields.
+  pub certificate: Option<String>,
+  /// OvhKms kind only: the private key PEM for `certificate`,
+  /// when it is not combined into it. Write-only.
+  pub certificate_key: Option<String>,
+  /// The local bootstrap key the inline credential is encrypted
+  /// under. Must be a Disk or Memory kind key. Required alongside
+  /// `credential` / `certificate`: the choice of bootstrap key is
+  /// a security decision, so there is no default.
+  pub credential_encryption_key: Option<EncryptionKeyId>,
 }
 
 /// Response for [CreateEncryptionKey].
@@ -150,11 +174,75 @@ pub struct UpdateEncryptionKey {
   /// certificate's private key PEM file on the Core host.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_key_path: Option<String>,
+  /// Remote kinds only. Store the KMS credential inline on the
+  /// database (encrypted under `credential_encryption_key` when
+  /// given, else the key's current bootstrap key), switching the
+  /// key off (and clearing) its credential file paths. Cannot be
+  /// combined with the file path fields.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub credential: Option<String>,
+  /// OvhKms kind only. Store the mTLS access certificate PEM
+  /// inline, alongside (or instead of) `credential`. May hold the
+  /// private key combined, or pass it via `certificate_key`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub certificate: Option<String>,
+  /// OvhKms kind only. The private key PEM for `certificate`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub certificate_key: Option<String>,
+  /// The local bootstrap key (Disk or Memory kind) for the inline
+  /// credential. Only valid alongside `credential` /
+  /// `certificate`; use [UpdateEncryptionKeyCredentialKey] to
+  /// move a stored credential to another bootstrap key.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub credential_encryption_key: Option<EncryptionKeyId>,
+  /// Switch the key back to credential files on the Core host,
+  /// clearing any stored inline credential. The file path fields
+  /// carry the new paths.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub clear_credential: Option<bool>,
 }
 
 /// Response for [UpdateEncryptionKey].
 #[typeshare]
 pub type UpdateEncryptionKeyResponse = EncryptionKeyRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/UpdateEncryptionKeyCredentialKey",
+  description = "Update the bootstrap key of an encryption key's inline credential",
+  request_body(content = UpdateEncryptionKeyCredentialKey),
+  responses(
+    (status = 200, description = "The updated encryption key", body = UpdateEncryptionKeyCredentialKeyResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn update_encryption_key_credential_key() {}
+
+/// Move an encryption key's stored inline credential onto another
+/// local bootstrap key (Disk or Memory kind), re-encrypting its
+/// envelope key with the new master key. No-op for keys using
+/// credential files. Admin only.
+/// Response: [UpdateEncryptionKeyCredentialKeyResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(UpdateEncryptionKeyCredentialKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct UpdateEncryptionKeyCredentialKey {
+  /// The encryption key ID
+  pub id: EncryptionKeyId,
+  /// The new bootstrap key ID (Disk or Memory kind)
+  pub credential_encryption_key: EncryptionKeyId,
+}
+
+/// Response for [UpdateEncryptionKeyCredentialKey].
+#[typeshare]
+pub type UpdateEncryptionKeyCredentialKeyResponse =
+  EncryptionKeyRecord;
 
 //
 
@@ -285,6 +373,10 @@ pub struct RotateEncryptionKeyResponse {
   pub checkpoints: u32,
   /// Number of secret provider credentials moved to the target key.
   pub secret_providers: u32,
+  /// Number of encryption key inline credentials moved to the
+  /// target key. Requires the target to be a Disk or Memory kind
+  /// key when nonzero.
+  pub encryption_keys: u32,
 }
 
 //

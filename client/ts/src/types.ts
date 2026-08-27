@@ -229,6 +229,19 @@ export interface EncryptionKeyEntity {
 	 */
 	certificate_key_path?: string;
 	/**
+	 * Remote KMS kinds only: whether an inline credential is
+	 * stored (encrypted) on the database instead of files on the
+	 * Core host. The credential itself is write-only and never
+	 * returned.
+	 */
+	credential_set: boolean;
+	/**
+	 * The local bootstrap key (Disk or Memory kind) the inline
+	 * credential is encrypted under. Null when the key uses
+	 * credential files on the Core host.
+	 */
+	credential_encryption_key?: EncryptionKeyId;
+	/**
 	 * For Memory and remote KMS (OvhKms / Barbican / Vault) keys:
 	 * Whether the key is currently loaded in Core memory.
 	 * Remote KMS keys load themselves on first use.
@@ -791,6 +804,19 @@ export interface EncryptionKeyRecord {
 	 * key for the mTLS access certificate.
 	 */
 	certificate_key_path?: string;
+	/**
+	 * Remote KMS kinds only: whether an inline credential is
+	 * stored (encrypted) on the database instead of files on the
+	 * Core host. The credential itself is write-only and never
+	 * returned.
+	 */
+	credential_set: boolean;
+	/**
+	 * The local bootstrap key (Disk or Memory kind) the inline
+	 * credential is encrypted under. Null when the key uses
+	 * credential files on the Core host.
+	 */
+	credential_encryption_key?: EncryptionKeyId;
 	/** 32 random bytes base64url encoded */
 	verification: string;
 	/**
@@ -1384,6 +1410,9 @@ export type UpdateCheckpointResponse = CheckpointEntity;
 /** Response for [UpdateDevice]. */
 export type UpdateDeviceResponse = DeviceRecord;
 
+/** Response for [UpdateEncryptionKeyCredentialKey]. */
+export type UpdateEncryptionKeyCredentialKeyResponse = EncryptionKeyRecord;
+
 /** Response for [UpdateEncryptionKey]. */
 export type UpdateEncryptionKeyResponse = EncryptionKeyRecord;
 
@@ -1658,6 +1687,8 @@ export interface CreateEncryptionKey {
 	 * For Vault kind (required), path to a file on the Core host
 	 * containing the Vault token, or the AppRole secret id when
 	 * `kms_id` is set.
+	 * Remote kinds may store the credential inline instead: see
+	 * `credential` / `certificate`.
 	 */
 	token_path?: string;
 	/**
@@ -1673,6 +1704,36 @@ export interface CreateEncryptionKey {
 	 * certificate, when it is not combined into `certificate_path`.
 	 */
 	certificate_key_path?: string;
+	/**
+	 * Remote kinds only: the KMS credential, stored on the
+	 * database encrypted under `credential_encryption_key` instead
+	 * of a file on the Core host. For OvhKms, the bearer token;
+	 * for Barbican, the application credential secret; for Vault,
+	 * the token, or the AppRole secret id when `kms_id` is set.
+	 * Write-only: never returned by reads. Cannot be combined with
+	 * the credential file path fields.
+	 */
+	credential?: string;
+	/**
+	 * OvhKms kind only: the mTLS access certificate PEM, stored on
+	 * the database encrypted under `credential_encryption_key`.
+	 * May also hold the private key (combined PEM) when
+	 * `certificate_key` is not passed. Write-only. Cannot be
+	 * combined with the credential file path fields.
+	 */
+	certificate?: string;
+	/**
+	 * OvhKms kind only: the private key PEM for `certificate`,
+	 * when it is not combined into it. Write-only.
+	 */
+	certificate_key?: string;
+	/**
+	 * The local bootstrap key the inline credential is encrypted
+	 * under. Must be a Disk or Memory kind key. Required alongside
+	 * `credential` / `certificate`: the choice of bootstrap key is
+	 * a security decision, so there is no default.
+	 */
+	credential_encryption_key?: EncryptionKeyId;
 }
 
 /** Create a filesystem. Response: [CreateFilesystemResponse]. */
@@ -2214,6 +2275,11 @@ export interface GetEncryptionKeyUsageResponse {
 	 * this key.
 	 */
 	secret_providers: SecretProviderRecord[];
+	/**
+	 * Remote encryption keys whose inline KMS credential is
+	 * encrypted with this key (as their bootstrap key).
+	 */
+	encryption_keys: EncryptionKeyEntity[];
 }
 
 /**
@@ -2882,6 +2948,12 @@ export interface RotateEncryptionKeyResponse {
 	checkpoints: number;
 	/** Number of secret provider credentials moved to the target key. */
 	secret_providers: number;
+	/**
+	 * Number of encryption key inline credentials moved to the
+	 * target key. Requires the target to be a Disk or Memory kind
+	 * key when nonzero.
+	 */
+	encryption_keys: number;
 }
 
 /** Rotate a filesystem node's envelope encryption key. Response: [RotateNodeEnvelopeKeyResponse]. */
@@ -3074,6 +3146,49 @@ export interface UpdateEncryptionKey {
 	 * certificate's private key PEM file on the Core host.
 	 */
 	certificate_key_path?: string;
+	/**
+	 * Remote kinds only. Store the KMS credential inline on the
+	 * database (encrypted under `credential_encryption_key` when
+	 * given, else the key's current bootstrap key), switching the
+	 * key off (and clearing) its credential file paths. Cannot be
+	 * combined with the file path fields.
+	 */
+	credential?: string;
+	/**
+	 * OvhKms kind only. Store the mTLS access certificate PEM
+	 * inline, alongside (or instead of) `credential`. May hold the
+	 * private key combined, or pass it via `certificate_key`.
+	 */
+	certificate?: string;
+	/** OvhKms kind only. The private key PEM for `certificate`. */
+	certificate_key?: string;
+	/**
+	 * The local bootstrap key (Disk or Memory kind) for the inline
+	 * credential. Only valid alongside `credential` /
+	 * `certificate`; use [UpdateEncryptionKeyCredentialKey] to
+	 * move a stored credential to another bootstrap key.
+	 */
+	credential_encryption_key?: EncryptionKeyId;
+	/**
+	 * Switch the key back to credential files on the Core host,
+	 * clearing any stored inline credential. The file path fields
+	 * carry the new paths.
+	 */
+	clear_credential?: boolean;
+}
+
+/**
+ * Move an encryption key's stored inline credential onto another
+ * local bootstrap key (Disk or Memory kind), re-encrypting its
+ * envelope key with the new master key. No-op for keys using
+ * credential files. Admin only.
+ * Response: [UpdateEncryptionKeyCredentialKeyResponse].
+ */
+export interface UpdateEncryptionKeyCredentialKey {
+	/** The encryption key ID */
+	id: EncryptionKeyId;
+	/** The new bootstrap key ID (Disk or Memory kind) */
+	credential_encryption_key: EncryptionKeyId;
 }
 
 /** Update a filesystem. Response: [UpdateFilesystemResponse]. */
@@ -3532,6 +3647,7 @@ export type WriteRequest =
 	| { type: "RestoreSecretProvider", params: RestoreSecretProvider }
 	| { type: "CreateEncryptionKey", params: CreateEncryptionKey }
 	| { type: "UpdateEncryptionKey", params: UpdateEncryptionKey }
+	| { type: "UpdateEncryptionKeyCredentialKey", params: UpdateEncryptionKeyCredentialKey }
 	| { type: "InitializeEncryptionKey", params: InitializeEncryptionKey }
 	| { type: "UninitializeEncryptionKey", params: UninitializeEncryptionKey }
 	| { type: "RotateEncryptionKey", params: RotateEncryptionKey }

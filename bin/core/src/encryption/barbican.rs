@@ -27,16 +27,26 @@ pub struct Barbican {
 }
 
 impl Barbican {
-  /// Encryption keys are the root of trust, so their credential
-  /// always stays on disk as a file referenced by `token_path`.
+  /// For Barbican kind encryption keys, the application
+  /// credential secret comes from the decrypted inline credential
+  /// (wrapped by a local bootstrap key), or the `token_path` file.
   pub fn from_record(
     record: &EncryptionKeyRecord,
+    credential: Option<crate::encryption::KeyCredential>,
   ) -> mogh_error::anyhow::Result<Barbican> {
-    Barbican::new(
+    let secret = match credential.and_then(|c| c.token) {
+      Some(secret) => ProviderCredential::Inline(secret),
+      None => ProviderCredential::File(
+        record.token_path.clone().context(
+          "Barbican encryption key missing 'token_path' (application credential secret file)",
+        )?,
+      ),
+    };
+    Barbican::with_credential(
       record.endpoint.clone(),
       record.auth_endpoint.clone(),
       record.kms_id.clone(),
-      record.token_path.clone(),
+      secret,
     )
   }
 
@@ -52,23 +62,7 @@ impl Barbican {
     )
   }
 
-  pub fn new(
-    endpoint: Option<String>,
-    auth_endpoint: Option<String>,
-    kms_id: Option<String>,
-    token_path: Option<String>,
-  ) -> mogh_error::anyhow::Result<Barbican> {
-    Barbican::with_credential(
-      endpoint,
-      auth_endpoint,
-      kms_id,
-      ProviderCredential::File(token_path.context(
-        "Barbican encryption key missing 'token_path' (application credential secret file)",
-      )?),
-    )
-  }
-
-  fn with_credential(
+  pub fn with_credential(
     endpoint: Option<String>,
     auth_endpoint: Option<String>,
     kms_id: Option<String>,

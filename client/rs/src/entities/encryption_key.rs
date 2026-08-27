@@ -65,6 +65,15 @@ pub struct EncryptionKeyEntity {
   /// Path to a PEM file on the Core host containing the private
   /// key for the mTLS access certificate.
   pub certificate_key_path: Option<String>,
+  /// Remote KMS kinds only: whether an inline credential is
+  /// stored (encrypted) on the database instead of files on the
+  /// Core host. The credential itself is write-only and never
+  /// returned.
+  pub credential_set: bool,
+  /// The local bootstrap key (Disk or Memory kind) the inline
+  /// credential is encrypted under. Null when the key uses
+  /// credential files on the Core host.
+  pub credential_encryption_key: Option<EncryptionKeyId>,
   /// For Memory and remote KMS (OvhKms / Barbican / Vault) keys:
   /// Whether the key is currently loaded in Core memory.
   /// Remote KMS keys load themselves on first use.
@@ -153,6 +162,15 @@ pub struct EncryptionKeyRecord {
   /// Path to a PEM file on the Core host containing the private
   /// key for the mTLS access certificate.
   pub certificate_key_path: Option<String>,
+  /// Remote KMS kinds only: whether an inline credential is
+  /// stored (encrypted) on the database instead of files on the
+  /// Core host. The credential itself is write-only and never
+  /// returned.
+  pub credential_set: bool,
+  /// The local bootstrap key (Disk or Memory kind) the inline
+  /// credential is encrypted under. Null when the key uses
+  /// credential files on the Core host.
+  pub credential_encryption_key: Option<EncryptionKeyId>,
   /// 32 random bytes base64url encoded
   pub verification: String,
   /// verification bytes encrypted using the master key

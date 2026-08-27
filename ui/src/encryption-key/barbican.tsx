@@ -1,4 +1,4 @@
-import { TextInput } from "@mantine/core";
+import { PasswordInput, TextInput } from "@mantine/core";
 import { CopyText } from "mogh_ui";
 import { InfoRow } from ".";
 import type { EncryptionKeyKindModule } from ".";
@@ -14,6 +14,7 @@ export const Barbican: EncryptionKeyKindModule = {
     auth_endpoint: "",
     kms_id: "",
     token_path: "",
+    credential: "",
   },
   validate: {
     endpoint: (endpoint) =>
@@ -26,16 +27,20 @@ export const Barbican: EncryptionKeyKindModule = {
       kms_id?.trim()
         ? null
         : "Application credential ID is required for Barbican keys",
-    token_path: (token_path) =>
-      token_path?.trim()
-        ? null
-        : "Credential secret file path is required for Barbican keys",
+    credential: (credential, values) =>
+      values.credential_source === "Database" && !credential
+        ? "Application credential secret is required for Barbican keys"
+        : null,
+    token_path: (token_path, values) =>
+      values.credential_source === "File" && !token_path?.trim()
+        ? "Credential secret file path is required for Barbican keys"
+        : null,
   },
   // The create response returns the raw key once, worth saving as a
   // disaster recovery backup in case Key Manager access is ever lost.
   showCreatedKey: true,
   initializable: true,
-  Fields: ({ form }) => (
+  Fields: ({ form, credentialSource }) => (
     <>
       <TextInput
         {...form.getInputProps("endpoint")}
@@ -58,13 +63,23 @@ export const Barbican: EncryptionKeyKindModule = {
         placeholder="The Keystone application credential id (UUID)"
         key={form.key("kms_id")}
       />
-      <TextInput
-        {...form.getInputProps("token_path")}
-        withAsterisk
-        label="Credential Secret File Path"
-        placeholder="Path to application credential secret file on the Core host"
-        key={form.key("token_path")}
-      />
+      {credentialSource === "Database" ? (
+        <PasswordInput
+          {...form.getInputProps("credential")}
+          withAsterisk
+          label="Application Credential Secret"
+          placeholder="The Keystone application credential secret"
+          key={form.key("credential")}
+        />
+      ) : (
+        <TextInput
+          {...form.getInputProps("token_path")}
+          withAsterisk
+          label="Credential Secret File Path"
+          placeholder="Path to application credential secret file on the Core host"
+          key={form.key("token_path")}
+        />
+      )}
     </>
   ),
   Info: ({ encryptionKey }) => (

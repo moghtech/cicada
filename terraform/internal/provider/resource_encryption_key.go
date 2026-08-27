@@ -29,24 +29,29 @@ type encryptionKeyResource struct {
 }
 
 type encryptionKeyModel struct {
-	Id                 types.String `tfsdk:"id"`
-	Name               types.String `tfsdk:"name"`
-	Kind               types.String `tfsdk:"kind"`
-	Key                types.String `tfsdk:"key"`
-	Path               types.String `tfsdk:"path"`
-	Endpoint           types.String `tfsdk:"endpoint"`
-	AuthEndpoint       types.String `tfsdk:"auth_endpoint"`
-	KmsId              types.String `tfsdk:"kms_id"`
-	KeyId              types.String `tfsdk:"key_id"`
-	TokenPath          types.String `tfsdk:"token_path"`
-	CertificatePath    types.String `tfsdk:"certificate_path"`
-	CertificateKeyPath types.String `tfsdk:"certificate_key_path"`
-	Initialized        types.Bool   `tfsdk:"initialized"`
-	CreatedAt          types.String `tfsdk:"created_at"`
-	UpdatedAt          types.String `tfsdk:"updated_at"`
+	Id                      types.String `tfsdk:"id"`
+	Name                    types.String `tfsdk:"name"`
+	Kind                    types.String `tfsdk:"kind"`
+	Key                     types.String `tfsdk:"key"`
+	Path                    types.String `tfsdk:"path"`
+	Endpoint                types.String `tfsdk:"endpoint"`
+	AuthEndpoint            types.String `tfsdk:"auth_endpoint"`
+	KmsId                   types.String `tfsdk:"kms_id"`
+	KeyId                   types.String `tfsdk:"key_id"`
+	TokenPath               types.String `tfsdk:"token_path"`
+	CertificatePath         types.String `tfsdk:"certificate_path"`
+	CertificateKeyPath      types.String `tfsdk:"certificate_key_path"`
+	Credential              types.String `tfsdk:"credential"`
+	Certificate             types.String `tfsdk:"certificate"`
+	CertificateKey          types.String `tfsdk:"certificate_key"`
+	CredentialEncryptionKey types.String `tfsdk:"credential_encryption_key"`
+	Initialized             types.Bool   `tfsdk:"initialized"`
+	CreatedAt               types.String `tfsdk:"created_at"`
+	UpdatedAt               types.String `tfsdk:"updated_at"`
 }
 
-// fromApi maps the entity. `key` is never returned by the API, so it is kept from config / state.
+// fromApi maps the entity. `key` and the inline credential parts are
+// never returned by the API, so they are kept from config / state.
 func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.Id = types.StringValue(k.Id)
 	m.Name = types.StringValue(k.Name)
@@ -63,6 +68,7 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.TokenPath = types.StringPointerValue(k.TokenPath)
 	m.CertificatePath = types.StringPointerValue(k.CertificatePath)
 	m.CertificateKeyPath = types.StringPointerValue(k.CertificateKeyPath)
+	m.CredentialEncryptionKey = types.StringPointerValue(k.CredentialEncryptionKey)
 	if k.Initialized != nil {
 		m.Initialized = types.BoolValue(*k.Initialized)
 	} else {
@@ -95,8 +101,13 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"- `Vault` keys are stored as a KV v2 secret in a HashiCorp Vault or OpenBao (identical API), " +
 			"keeping only the KV location on the database row, fetched (authenticated with a token file on " +
 			"the Cicada Core host) on first use after each Cicada Core startup.\n\n" +
-			"Only `name`, `path`, `endpoint`, `auth_endpoint`, `token_path`, `certificate_path` and " +
-			"`certificate_key_path` can be changed in place; changing `kind`, `key`, `kms_id` or `key_id` " +
+			"Remote kinds supply their KMS credential exactly one of two ways: `credential` (plus " +
+			"`certificate` / `certificate_key` for `OvhKms` mTLS), stored on the Cicada database envelope " +
+			"encrypted under a local `credential_encryption_key` bootstrap key (`Disk` or `Memory` kind); " +
+			"or the `token_path` / `certificate_path` / `certificate_key_path` files on the Cicada Core " +
+			"host, read on use so they can be rotated externally.\n\n" +
+			"Only `name`, `path`, `endpoint`, `auth_endpoint`, the credential fields and the credential " +
+			"file paths can be changed in place; changing `kind`, `key`, `kms_id` or `key_id` " +
 			"(or `path` on a `Vault` key, whose KV location is fixed at creation) replaces the key.\n\n" +
 			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
 			"delete a key that is still referenced, so a rotation must create the new key and re-point every " +
@@ -195,6 +206,37 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"combined into `certificate_path`.",
 				Optional: true,
 			},
+			"credential": schema.StringAttribute{
+				MarkdownDescription: "Remote kinds only: the KMS credential, stored on the Cicada database " +
+					"encrypted under `credential_encryption_key` instead of files on the Core host. " +
+					"`OvhKms` kind: the bearer token. `Barbican` kind: the application credential secret. " +
+					"`Vault` kind: the token, or the AppRole secret id when `kms_id` is set. Write-only: " +
+					"never read back from the API. Cannot be combined with the credential file path fields.",
+				Optional:  true,
+				Sensitive: true,
+			},
+			"certificate": schema.StringAttribute{
+				MarkdownDescription: "`OvhKms` kind only: the mTLS access certificate PEM, stored on the " +
+					"Cicada database encrypted under `credential_encryption_key`. May also hold the private " +
+					"key (combined PEM) when `certificate_key` is not set. Write-only.",
+				Optional:  true,
+				Sensitive: true,
+			},
+			"certificate_key": schema.StringAttribute{
+				MarkdownDescription: "`OvhKms` kind only: the private key PEM for `certificate`, when it is " +
+					"not combined into it. Write-only.",
+				Optional:  true,
+				Sensitive: true,
+				Validators: []validator.String{
+					stringvalidator.AlsoRequires(path.MatchRoot("certificate")),
+				},
+			},
+			"credential_encryption_key": schema.StringAttribute{
+				MarkdownDescription: "The local bootstrap key (`Disk` or `Memory` kind, `enckey_...`) the " +
+					"inline credential is encrypted under. Required alongside `credential` / `certificate`; " +
+					"null when credential files are used.",
+				Optional: true,
+			},
 			"initialized": schema.BoolAttribute{
 				MarkdownDescription: "Whether the key is currently loaded in Core memory (`Memory` keys need " +
 					"initialization after restart; `OvhKms` keys load themselves on first use).",
@@ -244,15 +286,33 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 			"Only `Disk` (key file) and `Vault` (KV location) keys use `path`.")
 		return
 	}
+	inline := !plan.Credential.IsNull() || !plan.Certificate.IsNull()
+	if inline {
+		if !plan.TokenPath.IsNull() || !plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() {
+			res.Diagnostics.AddAttributeError(path.Root("credential"), "Inline credential cannot be combined with credential file paths",
+				"Use `credential` / `certificate` (stored encrypted on the Cicada database), or the `*_path` fields (files on the Core host), not both.")
+			return
+		}
+		if plan.CredentialEncryptionKey.IsNull() {
+			res.Diagnostics.AddAttributeError(path.Root("credential_encryption_key"), "Inline credentials require a bootstrap key",
+				"Set `credential_encryption_key` to a local `Disk` or `Memory` kind key to encrypt the credential under.")
+			return
+		}
+	} else if !plan.CredentialEncryptionKey.IsNull() {
+		res.Diagnostics.AddAttributeError(path.Root("credential_encryption_key"), "Bootstrap key only applies to inline credentials",
+			"`credential_encryption_key` requires `credential` / `certificate`.")
+		return
+	}
 	if plan.Kind.ValueString() == "OvhKms" {
 		if plan.Endpoint.IsNull() || plan.KmsId.IsNull() || plan.KeyId.IsNull() {
 			res.Diagnostics.AddAttributeError(path.Root("kind"), "Missing OvhKms connection config",
 				"`OvhKms` keys require `endpoint`, `kms_id` and `key_id`.")
 			return
 		}
-		if plan.TokenPath.IsNull() && plan.CertificatePath.IsNull() {
+		if plan.TokenPath.IsNull() && plan.CertificatePath.IsNull() && !inline {
 			res.Diagnostics.AddAttributeError(path.Root("kind"), "Missing OvhKms credentials",
-				"`OvhKms` keys require one of `token_path` / `certificate_path`.")
+				"`OvhKms` keys require a bearer token or mTLS certificate: `credential` / `certificate` "+
+					"(stored encrypted on the Cicada database) or `token_path` / `certificate_path` (files on the Core host).")
 			return
 		}
 		if !plan.AuthEndpoint.IsNull() {
@@ -261,46 +321,53 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 			return
 		}
 	} else if plan.Kind.ValueString() == "Barbican" {
-		if plan.Endpoint.IsNull() || plan.AuthEndpoint.IsNull() || plan.KmsId.IsNull() || plan.TokenPath.IsNull() {
+		if plan.Endpoint.IsNull() || plan.AuthEndpoint.IsNull() || plan.KmsId.IsNull() ||
+			(plan.TokenPath.IsNull() && plan.Credential.IsNull()) {
 			res.Diagnostics.AddAttributeError(path.Root("kind"), "Missing Barbican connection config",
-				"`Barbican` keys require `endpoint`, `auth_endpoint`, `kms_id` and `token_path`.")
+				"`Barbican` keys require `endpoint`, `auth_endpoint`, `kms_id` and one of `credential` / `token_path`.")
 			return
 		}
-		if !plan.KeyId.IsNull() || !plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() {
+		if !plan.KeyId.IsNull() || !plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() || !plan.Certificate.IsNull() {
 			res.Diagnostics.AddAttributeError(path.Root("kind"), "Config is only valid for OvhKms encryption keys",
-				"`key_id`, `certificate_path` and `certificate_key_path` only apply to `OvhKms` keys.")
+				"`key_id`, `certificate`, `certificate_path` and `certificate_key_path` only apply to `OvhKms` keys.")
 			return
 		}
 	} else if plan.Kind.ValueString() == "Vault" {
-		if plan.Endpoint.IsNull() || plan.TokenPath.IsNull() || plan.Path.IsNull() {
+		if plan.Endpoint.IsNull() || plan.Path.IsNull() ||
+			(plan.TokenPath.IsNull() && plan.Credential.IsNull()) {
 			res.Diagnostics.AddAttributeError(path.Root("kind"), "Missing Vault connection config",
-				"`Vault` keys require `endpoint`, `token_path` and `path` (the KV v2 location).")
+				"`Vault` keys require `endpoint`, `path` (the KV v2 location) and one of `credential` / `token_path`.")
 			return
 		}
 		if !plan.AuthEndpoint.IsNull() || !plan.KeyId.IsNull() ||
-			!plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() {
+			!plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() || !plan.Certificate.IsNull() {
 			res.Diagnostics.AddAttributeError(path.Root("kind"), "Config is not valid for Vault encryption keys",
-				"`auth_endpoint`, `key_id`, `certificate_path` and `certificate_key_path` do not apply to `Vault` keys.")
+				"`auth_endpoint`, `key_id`, `certificate`, `certificate_path` and `certificate_key_path` do not apply to `Vault` keys.")
 			return
 		}
 	} else if !plan.Endpoint.IsNull() || !plan.AuthEndpoint.IsNull() || !plan.KmsId.IsNull() || !plan.KeyId.IsNull() ||
-		!plan.TokenPath.IsNull() || !plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() {
+		!plan.TokenPath.IsNull() || !plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() || inline {
 		res.Diagnostics.AddAttributeError(path.Root("kind"), "KMS config is only valid for remote KMS encryption keys",
-			"`endpoint`, `auth_endpoint`, `kms_id`, `key_id`, `token_path` and `certificate_path` only apply to `OvhKms` / `Barbican` keys.")
+			"`endpoint`, `auth_endpoint`, `kms_id`, `key_id`, `credential`, `certificate`, `token_path` and "+
+				"`certificate_path` only apply to `OvhKms` / `Barbican` / `Vault` keys.")
 		return
 	}
 	body := map[string]any{
-		"name":                 plan.Name.ValueString(),
-		"kind":                 plan.Kind.ValueString(),
-		"key":                  optString(plan.Key),
-		"path":                 optString(plan.Path),
-		"endpoint":             optString(plan.Endpoint),
-		"auth_endpoint":        optString(plan.AuthEndpoint),
-		"kms_id":               optString(plan.KmsId),
-		"key_id":               optString(plan.KeyId),
-		"token_path":           optString(plan.TokenPath),
-		"certificate_path":     optString(plan.CertificatePath),
-		"certificate_key_path": optString(plan.CertificateKeyPath),
+		"name":                      plan.Name.ValueString(),
+		"kind":                      plan.Kind.ValueString(),
+		"key":                       optString(plan.Key),
+		"path":                      optString(plan.Path),
+		"endpoint":                  optString(plan.Endpoint),
+		"auth_endpoint":             optString(plan.AuthEndpoint),
+		"kms_id":                    optString(plan.KmsId),
+		"key_id":                    optString(plan.KeyId),
+		"token_path":                optString(plan.TokenPath),
+		"certificate_path":          optString(plan.CertificatePath),
+		"certificate_key_path":      optString(plan.CertificateKeyPath),
+		"credential":                optString(plan.Credential),
+		"certificate":               optString(plan.Certificate),
+		"certificate_key":           optString(plan.CertificateKey),
+		"credential_encryption_key": optString(plan.CredentialEncryptionKey),
 	}
 	// CreateEncryptionKey returns the full record, which includes the key material for
 	// Disk and Database keys; only the entity fields are kept.
@@ -353,20 +420,36 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 		body["path"] = optString(plan.Path)
 	}
 	// KMS connection fields can only be sent for remote KMS kind keys.
-	if plan.Kind.ValueString() == "OvhKms" {
+	kind := plan.Kind.ValueString()
+	remote := kind == "OvhKms" || kind == "Barbican" || kind == "Vault"
+	if remote {
 		body["endpoint"] = optString(plan.Endpoint)
-		body["token_path"] = optString(plan.TokenPath)
-		body["certificate_path"] = optString(plan.CertificatePath)
-		body["certificate_key_path"] = optString(plan.CertificateKeyPath)
 	}
-	if plan.Kind.ValueString() == "Barbican" {
-		body["endpoint"] = optString(plan.Endpoint)
+	if kind == "Barbican" {
 		body["auth_endpoint"] = optString(plan.AuthEndpoint)
-		body["token_path"] = optString(plan.TokenPath)
 	}
-	if plan.Kind.ValueString() == "Vault" {
-		body["endpoint"] = optString(plan.Endpoint)
+	// The credential source in the plan wins: the API treats each
+	// as a switch to that source, so re-sending the planned one
+	// keeps the stored credential in sync and applies source /
+	// bootstrap key changes.
+	inlinePlan := !plan.Credential.IsNull() || !plan.Certificate.IsNull()
+	wasInline := !state.Credential.IsNull() || !state.Certificate.IsNull()
+	if inlinePlan {
+		body["credential"] = optString(plan.Credential)
+		body["certificate"] = optString(plan.Certificate)
+		body["certificate_key"] = optString(plan.CertificateKey)
+		body["credential_encryption_key"] = optString(plan.CredentialEncryptionKey)
+	} else if remote {
+		if wasInline {
+			// Switched back to credential files: clear the stored
+			// inline credential alongside setting the paths.
+			body["clear_credential"] = true
+		}
 		body["token_path"] = optString(plan.TokenPath)
+		if kind == "OvhKms" {
+			body["certificate_path"] = optString(plan.CertificatePath)
+			body["certificate_key_path"] = optString(plan.CertificateKeyPath)
+		}
 	}
 	var key client.EncryptionKey
 	if err := r.client.Write(ctx, "UpdateEncryptionKey", body, &key); err != nil {

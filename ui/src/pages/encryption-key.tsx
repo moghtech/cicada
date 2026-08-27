@@ -68,6 +68,19 @@ export default function EncryptionKeyPage() {
     },
   });
 
+  const {
+    mutate: updateCredentialKey,
+    isPending: updateCredentialKeyPending,
+  } = useWrite("UpdateEncryptionKeyCredentialKey", {
+    onSuccess: () => {
+      inv(["GetEncryptionKey"], ["GetEncryptionKeyUsage"]);
+      notifications.show({
+        message: "Moved the KMS credential to the bootstrap key.",
+        color: "green",
+      });
+    },
+  });
+
   const { mutate: uninit, isPending: uninitPending } = useWrite(
     "UninitializeEncryptionKey",
     {
@@ -156,7 +169,8 @@ export default function EncryptionKeyPage() {
                         usage.nodes.length +
                         usage.secrets.length +
                         usage.checkpoints.length +
-                        usage.secret_providers.length >
+                        usage.secret_providers.length +
+                        usage.encryption_keys.length >
                       0
                     : true
                 }
@@ -206,6 +220,40 @@ export default function EncryptionKeyPage() {
                   <InfoRow label="Key File">{encryptionKey.path}</InfoRow>
                 )}
               <EncryptionKeyKindInfo encryptionKey={encryptionKey} />
+              {encryptionKey.credential_set && (
+                <InfoRow label="KMS Credential">
+                  <Group gap="md" wrap="nowrap" align="center">
+                    <Text>Encrypted on database</Text>
+                    {isAdmin && !archived ? (
+                      <EncryptionKeySelector
+                        selected={
+                          encryptionKey.credential_encryption_key ??
+                          undefined
+                        }
+                        onSelect={(credential_encryption_key) =>
+                          updateCredentialKey({
+                            id: encryptionKey.id,
+                            credential_encryption_key,
+                          })
+                        }
+                        kinds={[
+                          Types.EncryptionKeyKind.Disk,
+                          Types.EncryptionKeyKind.Memory,
+                        ]}
+                        targetProps={{
+                          w: { base: "100%", xs: 260 },
+                          loading: updateCredentialKeyPending,
+                        }}
+                      />
+                    ) : (
+                      <Text c="dimmed" size="sm">
+                        Bootstrap key:{" "}
+                        {encryptionKey.credential_encryption_key}
+                      </Text>
+                    )}
+                  </Group>
+                </InfoRow>
+              )}
               {encryptionKey.archived && (
                 <InfoRow label="Archived At">
                   {new Date(encryptionKey.archived).toLocaleString()}
@@ -263,7 +311,8 @@ function EncryptionKeyUsage({
     usage.nodes.length +
     usage.secrets.length +
     usage.checkpoints.length +
-    usage.secret_providers.length;
+    usage.secret_providers.length +
+    usage.encryption_keys.length;
 
   return (
     <>
@@ -425,6 +474,42 @@ function EncryptionKeyUsage({
           </UsageSection>
         )}
 
+        {usage.encryption_keys.length > 0 && (
+          <UsageSection
+            title="Encryption Key Credentials (bootstrapped)"
+            count={usage.encryption_keys.length}
+          >
+            <DataTable
+              tableKey="enckey-usage-encryption-keys-v1"
+              data={usage.encryption_keys}
+              columns={[
+                {
+                  header: ({ column }) => (
+                    <SortableHeader column={column} title="Name" />
+                  ),
+                  accessorKey: "name",
+                  cell: ({ row }) => (
+                    <UsageLink
+                      to={`/encryption-keys/${row.original.id}`}
+                      icon={<ICONS.EncryptionKey size="1rem" />}
+                      name={row.original.name}
+                    />
+                  ),
+                },
+                {
+                  header: "Kind",
+                  accessorKey: "kind",
+                },
+                {
+                  header: "Status",
+                  accessorKey: "archived",
+                  cell: ({ row }) => <ArchivedBadge item={row.original} />,
+                },
+              ]}
+            />
+          </UsageSection>
+        )}
+
         {usage.secret_providers.length > 0 && (
           <UsageSection
             title="Secret Provider Credentials"
@@ -481,8 +566,9 @@ function BulkMove({
       notifications.show({
         message:
           `Moved ${moved.filesystems} filesystems, ${moved.nodes} files, ` +
-          `${moved.secrets} secrets, ${moved.checkpoints} checkpoints ` +
-          `and ${moved.secret_providers} provider credentials.`,
+          `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
+          `${moved.secret_providers} provider credentials ` +
+          `and ${moved.encryption_keys} key credentials.`,
         color: "green",
       });
       inv(
@@ -492,6 +578,8 @@ function BulkMove({
         ["ListSecrets"],
         ["ListCheckpoints"],
         ["ListSecretProviders"],
+        ["ListEncryptionKeys"],
+        ["GetEncryptionKey"],
       );
       setTarget(undefined);
       setSource(undefined);

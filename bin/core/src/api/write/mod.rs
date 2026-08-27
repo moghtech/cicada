@@ -113,6 +113,7 @@ pub enum WriteRequest {
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey(CreateEncryptionKey),
   UpdateEncryptionKey(UpdateEncryptionKey),
+  UpdateEncryptionKeyCredentialKey(UpdateEncryptionKeyCredentialKey),
   InitializeEncryptionKey(InitializeEncryptionKey),
   UninitializeEncryptionKey(UninitializeEncryptionKey),
   RotateEncryptionKey(RotateEncryptionKey),
@@ -277,6 +278,9 @@ impl WriteRequest {
         AuditTarget::name(EncryptionKey, &r.name)
       }
       UpdateEncryptionKey(r) => {
+        AuditTarget::id(EncryptionKey, &r.id)
+      }
+      UpdateEncryptionKeyCredentialKey(r) => {
         AuditTarget::id(EncryptionKey, &r.id)
       }
       InitializeEncryptionKey(r) => {

@@ -190,6 +190,16 @@ pub fn encryption_key_record(
     token_path: r.try_get("token_path")?,
     certificate_path: r.try_get("certificate_path")?,
     certificate_key_path: r.try_get("certificate_key_path")?,
+    // The credential envelope itself is never mapped onto the
+    // record: it is write-only over the API, and read via
+    // get_encryption_key_credential when loading the key.
+    credential_set: r
+      .try_get::<Option<String>, _>("credential_data")?
+      .is_some(),
+    credential_encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "credential_encryption_key",
+    )?,
     verification: r.try_get("verification")?,
     verification_encrypted: r.try_get("verification_encrypted")?,
     verification_nonce: r.try_get("verification_nonce")?,

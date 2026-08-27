@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use cicada_client::entities::{
   EncryptedData, InterpolationMode,
   checkpoint::{CheckpointEntity, CheckpointRecord},
-  encryption_key::EncryptionKeyKind,
+  encryption_key::{EncryptionKeyKind, EncryptionKeyRecord},
   node::{NodeEntity, NodeRecord},
   secret::{SecretEntity, SecretRecord},
 };
@@ -13,11 +13,92 @@ use mogh_encryption::{
   AssociatedData, BASE64URL, EnvelopeEncryptedData, xchacha20poly1305,
 };
 use mogh_error::anyhow::{Context as _, anyhow};
+use serde::{Deserialize, Serialize};
 
 use crate::db::{query, sql::Page};
 
 pub mod barbican;
 pub mod okms;
+
+/// The decrypted inline credential of a remote encryption key,
+/// stored JSON-serialized in the key's credential envelope. Each
+/// kind uses the parts it needs.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct KeyCredential {
+  /// OvhKms bearer token / Vault token (or AppRole secret id) /
+  /// Barbican application credential secret.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub token: Option<String>,
+  /// OvhKms mTLS access certificate PEM, with its private key
+  /// appended.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub certificate: Option<String>,
+}
+
+/// Resolve a remote key's inline credential: fetch the envelope,
+/// load the bootstrap key, decrypt and parse. None when the key
+/// uses credential files on the Core host.
+///
+/// Returns an explicitly boxed `Send` future to break the
+/// `get_or_insert` -> `resolve_key_credential` -> `get_or_insert`
+/// future cycle (both its size and its auto-trait computation).
+/// The hierarchy is two levels by construction: bootstrap keys
+/// are local kinds, which never resolve a credential themselves.
+fn resolve_key_credential<'a>(
+  record: &'a EncryptionKeyRecord,
+) -> std::pin::Pin<
+  Box<
+    dyn Future<Output = mogh_error::Result<Option<KeyCredential>>>
+      + Send
+      + 'a,
+  >,
+> {
+  Box::pin(async move {
+    if !record.credential_set {
+      return Ok(None);
+    }
+    let bootstrap =
+      record.credential_encryption_key.as_ref().context(
+        "Encryption key has an inline credential but no bootstrap key",
+      )?;
+    let data =
+      query::encryption_key::get_encryption_key_credential(
+        &record.id,
+      )
+      .await?
+      .context(
+        "Encryption key inline credential missing from database",
+      )?;
+    let master = encryption_keys()
+      .get_or_insert(&bootstrap.0)
+      .await
+      .map_err(|e| {
+        e.error.context(
+          "Failed to load the bootstrap key holding the KMS credential",
+        )
+      })?;
+    let data = EnvelopeEncryptedData {
+      key: mogh_encryption::EncryptedData {
+        data: data.key,
+        nonce: data.key_nonce,
+      },
+      data: mogh_encryption::EncryptedData {
+        data: data.data,
+        nonce: data.data_nonce,
+      },
+    };
+    let bytes = xchacha20poly1305::envelope_decrypt(
+      &data,
+      master,
+      &record.id.0,
+    )
+    .context("Failed to decrypt encryption key credential")?;
+    serde_json::from_slice(&bytes)
+      .context("Invalid encryption key credential payload")
+      .map(Some)
+      .map_err(Into::into)
+  })
+}
 
 #[derive(Default)]
 pub struct EncryptionKeys(DashMap<String, Option<[u8; 32]>>);
@@ -99,7 +180,10 @@ impl EncryptionKeys {
         Ok(key)
       }
       EncryptionKeyKind::OvhKms => {
-        let okms = okms::Okms::from_record(&encryption_key)?;
+        let credential =
+          resolve_key_credential(&encryption_key).await?;
+        let okms =
+          okms::Okms::from_record(&encryption_key, credential)?;
         let wrapped = encryption_key
           .key
           .context("OvhKms encryption key missing wrapped key")?;
@@ -130,8 +214,12 @@ impl EncryptionKeys {
         Ok(key)
       }
       EncryptionKeyKind::Barbican => {
-        let barbican =
-          barbican::Barbican::from_record(&encryption_key)?;
+        let credential =
+          resolve_key_credential(&encryption_key).await?;
+        let barbican = barbican::Barbican::from_record(
+          &encryption_key,
+          credential,
+        )?;
         let secret_ref = encryption_key.key.context(
           "Barbican encryption key missing stored secret ref",
         )?;
@@ -160,9 +248,12 @@ impl EncryptionKeys {
         Ok(key)
       }
       EncryptionKeyKind::Vault => {
+        let credential =
+          resolve_key_credential(&encryption_key).await?;
         let vault =
           crate::providers::vault::Vault::from_encryption_key(
             &encryption_key,
+            credential,
           )?;
 
         let contents = vault
@@ -239,10 +330,21 @@ pub async fn initialize_encryption_keys() {
       return;
     }
   };
-  let initialize = keys
+  // Local kinds load first: remote kinds with an inline
+  // credential decrypt it under a local bootstrap key. A remote
+  // key bootstrapped by a Memory key stays unloadable (and warns)
+  // until the Memory key is initialized; it retries on use.
+  let (local, remote): (Vec<_>, Vec<_>) = keys
     .into_iter()
     .filter(|key| !matches!(key.kind, EncryptionKeyKind::Memory))
-    .map(|key| async move {
+    .partition(|key| {
+      matches!(
+        key.kind,
+        EncryptionKeyKind::Disk | EncryptionKeyKind::Database
+      )
+    });
+  for keys in [local, remote] {
+    let initialize = keys.into_iter().map(|key| async move {
       if let Err(e) = encryption_keys().get_or_insert(&key.id.0).await
       {
         warn!(
@@ -251,7 +353,8 @@ pub async fn initialize_encryption_keys() {
         );
       }
     });
-  futures_util::future::join_all(initialize).await;
+    futures_util::future::join_all(initialize).await;
+  }
 }
 
 /// Verify candidate master key material by decrypting the stored

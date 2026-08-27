@@ -34,6 +34,8 @@ pub fn convert_encryption_key(
     token_path: key.token_path,
     certificate_path: key.certificate_path,
     certificate_key_path: key.certificate_key_path,
+    credential_set: key.credential_set,
+    credential_encryption_key: key.credential_encryption_key,
     archived: key.archived,
     created_at: key.created_at,
     updated_at: key.updated_at,
@@ -99,28 +101,41 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
     client.admin_only()?;
     // Ensure 404 on a bad id rather than empty usage.
     query::encryption_key::get_encryption_key(&self.id.0).await?;
-    let (filesystems, nodes, secrets, checkpoints, secret_providers) =
-      tokio::try_join!(
-        query::encryption_key::list_filesystems_by_encryption_key(
-          &self.id
-        ),
-        query::encryption_key::list_nodes_by_encryption_key(&self.id),
-        query::encryption_key::list_secrets_by_encryption_key(
-          &self.id
-        ),
-        query::encryption_key::list_checkpoints_by_encryption_key(
-          &self.id
-        ),
-        query::encryption_key::list_secret_providers_by_encryption_key(
-          &self.id
-        ),
-      )?;
+    let (
+      filesystems,
+      nodes,
+      secrets,
+      checkpoints,
+      secret_providers,
+      encryption_keys,
+    ) = tokio::try_join!(
+      query::encryption_key::list_filesystems_by_encryption_key(
+        &self.id
+      ),
+      query::encryption_key::list_nodes_by_encryption_key(&self.id),
+      query::encryption_key::list_secrets_by_encryption_key(
+        &self.id
+      ),
+      query::encryption_key::list_checkpoints_by_encryption_key(
+        &self.id
+      ),
+      query::encryption_key::list_secret_providers_by_encryption_key(
+        &self.id
+      ),
+      query::encryption_key::list_encryption_keys_by_credential_key(
+        &self.id
+      ),
+    )?;
     Ok(GetEncryptionKeyUsageResponse {
       filesystems,
       nodes,
       secrets,
       checkpoints,
       secret_providers,
+      encryption_keys: encryption_keys
+        .into_iter()
+        .map(convert_encryption_key)
+        .collect(),
     })
   }
 }

@@ -41,6 +41,7 @@ async fn full_db_suite(pool: PgPool) {
   pagination_suite().await;
   search_suite().await;
   secret_providers_suite().await;
+  encryption_key_credentials_suite().await;
   inode_allocation_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
   archive_suite().await;
@@ -172,6 +173,9 @@ async fn encryption_keys_suite()
   // OvhKms keys store the KMS-wrapped key and connection config.
   let kms = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      id: crate::db::sql::new_id(),
+      credential_encryption_key: None,
+      credential: None,
       name: String::from("kms-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::OvhKms,
@@ -215,6 +219,9 @@ async fn encryption_keys_suite()
   // Vault keys store the KV location and connection config.
   let vault = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      id: crate::db::sql::new_id(),
+      credential_encryption_key: None,
+      credential: None,
       name: String::from("vault-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Vault,
@@ -250,6 +257,9 @@ async fn encryption_keys_suite()
 
   query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      id: crate::db::sql::new_id(),
+      credential_encryption_key: None,
+      credential: None,
       name: String::from("main-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
@@ -279,6 +289,9 @@ async fn encryption_key_usage_suite(
 
   let other =
     ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      id: crate::db::sql::new_id(),
+      credential_encryption_key: None,
+      credential: None,
       name: String::from("other-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
@@ -1437,6 +1450,9 @@ async fn secret_providers_suite() {
   // back as the envelope, and switched to / from token_path.
   let encryption_key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
+      id: crate::db::sql::new_id(),
+      credential_encryption_key: None,
+      credential: None,
       name: String::from("sp-credential-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Database,
@@ -1572,6 +1588,175 @@ async fn secret_providers_suite() {
   query::encryption_key::delete_encryption_key(encryption_key.id.0)
     .await
     .unwrap();
+}
+
+/// Inline KMS credentials on remote encryption keys: stored
+/// atomically with the row, read back as the envelope, moved
+/// between bootstrap keys, cleared on the switch back to files,
+/// and counted by the bootstrap key's usage.
+async fn encryption_key_credentials_suite() {
+  use cicada_client::{
+    api::write::UpdateEncryptionKey,
+    entities::encryption_key::EncryptionKeyKind,
+  };
+
+  use crate::db::query::encryption_key as ek;
+  use crate::db::sql::{id_uuid, new_id};
+
+  fn disk_key_query(
+    name: &str,
+  ) -> ek::CreateEncryptionKeyQuery {
+    ek::CreateEncryptionKeyQuery {
+      id: new_id(),
+      credential_encryption_key: None,
+      credential: None,
+      name: name.to_string(),
+      kind: EncryptionKeyKind::Disk,
+      key: None,
+      path: Some(format!("/var/lib/cicada/{name}.key")),
+      endpoint: None,
+      auth_endpoint: None,
+      kms_id: None,
+      key_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+    }
+  }
+
+  fn update_body(
+    id: &cicada_client::entities::encryption_key::EncryptionKeyId,
+    token_path: Option<String>,
+  ) -> UpdateEncryptionKey {
+    UpdateEncryptionKey {
+      id: id.clone(),
+      name: None,
+      path: None,
+      endpoint: None,
+      auth_endpoint: None,
+      token_path,
+      certificate_path: None,
+      certificate_key_path: None,
+      credential: None,
+      certificate: None,
+      certificate_key: None,
+      credential_encryption_key: None,
+      clear_credential: None,
+    }
+  }
+
+  let bootstrap =
+    ek::create_encryption_key(disk_key_query("boot-a"))
+      .await
+      .unwrap();
+  let bootstrap2 =
+    ek::create_encryption_key(disk_key_query("boot-b"))
+      .await
+      .unwrap();
+
+  // A remote key created with an inline credential.
+  let mut remote_query = disk_key_query("remote-vault");
+  remote_query.kind = EncryptionKeyKind::Vault;
+  remote_query.path = None;
+  remote_query.key = Some(String::from("secret/cicada/master"));
+  remote_query.endpoint = Some(String::from("http://127.0.0.1:8200"));
+  remote_query.credential_encryption_key =
+    Some(id_uuid(&bootstrap.id).unwrap());
+  remote_query.credential = Some(encrypted_data("kms"));
+  let remote =
+    ek::create_encryption_key(remote_query).await.unwrap();
+  assert!(remote.credential_set);
+  assert_eq!(
+    remote.credential_encryption_key.as_ref().unwrap().0,
+    bootstrap.id.0
+  );
+  assert!(remote.token_path.is_none());
+  let stored = ek::get_encryption_key_credential(&remote.id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(stored.key, "kms-key");
+  assert_eq!(stored.data, "kms-data");
+
+  // The bootstrap key is pinned by the wrapped credential.
+  assert!(ek::encryption_key_in_use(&bootstrap.id).await.unwrap());
+  assert_eq!(
+    ek::list_encryption_keys_by_credential_key(&bootstrap.id)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+
+  // Moving the credential onto another bootstrap key releases
+  // the old one.
+  ek::update_encryption_key_credential(
+    &remote.id,
+    &bootstrap2.id,
+    encrypted_data("moved"),
+  )
+  .await
+  .unwrap();
+  assert!(!ek::encryption_key_in_use(&bootstrap.id).await.unwrap());
+  assert!(ek::encryption_key_in_use(&bootstrap2.id).await.unwrap());
+  let stored = ek::get_encryption_key_credential(&remote.id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(stored.data, "moved-data");
+
+  // Switching back to a credential file clears the envelope...
+  let cleared = ek::update_encryption_key(
+    update_body(
+      &remote.id,
+      Some(String::from("/var/lib/cicada/vault-token")),
+    ),
+    ek::UpdateKeyCredential::Clear,
+  )
+  .await
+  .unwrap();
+  assert!(!cleared.credential_set);
+  assert!(cleared.credential_encryption_key.is_none());
+  assert_eq!(
+    cleared.token_path.as_deref(),
+    Some("/var/lib/cicada/vault-token")
+  );
+  assert!(
+    ek::get_encryption_key_credential(&remote.id)
+      .await
+      .unwrap()
+      .is_none()
+  );
+  assert!(
+    !ek::encryption_key_in_use(&bootstrap2.id).await.unwrap()
+  );
+
+  // ...and switching back to inline clears the file path.
+  let inlined = ek::update_encryption_key(
+    update_body(&remote.id, None),
+    ek::UpdateKeyCredential::Inline(
+      bootstrap.id.clone(),
+      encrypted_data("switched"),
+    ),
+  )
+  .await
+  .unwrap();
+  assert!(inlined.credential_set);
+  assert!(inlined.token_path.is_none());
+  assert_eq!(
+    inlined.credential_encryption_key.as_ref().unwrap().0,
+    bootstrap.id.0
+  );
+
+  // Cleanup: the dependent key goes first (a bootstrap key purge
+  // is blocked by the database while referenced).
+  for key in [remote.id, bootstrap.id, bootstrap2.id] {
+    ek::delete_encryption_key(key.0.clone()).await.unwrap();
+    ek::delete_encryption_key(key.0).await.unwrap();
+  }
 }
 
 async fn inode_allocation_suite() {
@@ -1890,6 +2075,9 @@ async fn archive_suite() {
   let create_key = |name: &str| {
     query::encryption_key::create_encryption_key(
       query::encryption_key::CreateEncryptionKeyQuery {
+        id: crate::db::sql::new_id(),
+        credential_encryption_key: None,
+        credential: None,
         name: String::from(name),
         kind: cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
         key: None,

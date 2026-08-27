@@ -6,6 +6,20 @@ import { Barbican } from "./barbican";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
 
+/** Where a remote kind's KMS credential lives: encrypted on the
+ * database under a local bootstrap key, or files on the Core
+ * host. */
+export type KeyCredentialSource = "Database" | "File";
+
+export const KEY_CREDENTIAL_SOURCE_DESCRIPTIONS: Record<
+  KeyCredentialSource,
+  string
+> = {
+  Database:
+    "The KMS credential is stored on the database, encrypted under a local Disk or Memory bootstrap key.",
+  File: "The KMS credential is read from files on the Core host, so it can be rotated externally.",
+};
+
 /** All create form values are strings, except the selected kind. */
 export type CreateEncryptionKeyValues = Record<string, string> & {
   name: string;
@@ -26,9 +40,11 @@ export interface EncryptionKeyKindModule {
     string,
     (value: string, values: CreateEncryptionKeyValues) => string | null
   >;
-  /** Inputs rendered below the kind selector while selected. */
+  /** Inputs rendered below the kind selector while selected. The
+   * credential inputs switch on the selected credential source. */
   Fields: (props: {
     form: UseFormReturnType<CreateEncryptionKeyValues>;
+    credentialSource: KeyCredentialSource;
   }) => ReactNode;
   /** Whether the create response shows the raw key once, for backup. */
   showCreatedKey?: boolean;

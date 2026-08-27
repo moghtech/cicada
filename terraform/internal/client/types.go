@@ -74,9 +74,13 @@ type EncryptionKey struct {
 	TokenPath          *string `json:"token_path"`
 	CertificatePath    *string `json:"certificate_path"`
 	CertificateKeyPath *string `json:"certificate_key_path"`
-	Initialized        *bool   `json:"initialized"`
-	CreatedAt          string  `json:"created_at"`
-	UpdatedAt          string  `json:"updated_at"`
+	// The inline credential is write-only: the API only reports
+	// whether one is stored, and the bootstrap key wrapping it.
+	CredentialSet           bool    `json:"credential_set"`
+	CredentialEncryptionKey *string `json:"credential_encryption_key"`
+	Initialized             *bool   `json:"initialized"`
+	CreatedAt               string  `json:"created_at"`
+	UpdatedAt               string  `json:"updated_at"`
 }
 
 type SecretProvider struct {

@@ -126,6 +126,7 @@ mod write {
     // ENCRYPTION KEY
     write::create_encryption_key,
     write::update_encryption_key,
+    write::update_encryption_key_credential_key,
     write::initialize_encryption_key,
     write::uninitialize_encryption_key,
     write::rotate_encryption_key,

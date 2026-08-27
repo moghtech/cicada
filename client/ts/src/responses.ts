@@ -139,6 +139,7 @@ export type WriteResponses = {
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey: Types.CreateEncryptionKeyResponse;
   UpdateEncryptionKey: Types.UpdateEncryptionKeyResponse;
+  UpdateEncryptionKeyCredentialKey: Types.UpdateEncryptionKeyCredentialKeyResponse;
   InitializeEncryptionKey: Types.InitializeEncryptionKeyResponse;
   UninitializeEncryptionKey: Types.UninitializeEncryptionKeyResponse;
   RotateEncryptionKey: Types.RotateEncryptionKeyResponse;

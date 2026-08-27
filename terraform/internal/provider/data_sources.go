@@ -381,20 +381,22 @@ type encryptionKeyDataSource struct{ baseDataSource }
 func newEncryptionKeyDataSource() datasource.DataSource { return &encryptionKeyDataSource{} }
 
 type encryptionKeyDataSourceModel struct {
-	Id                 types.String `tfsdk:"id"`
-	Name               types.String `tfsdk:"name"`
-	Kind               types.String `tfsdk:"kind"`
-	Path               types.String `tfsdk:"path"`
-	Endpoint           types.String `tfsdk:"endpoint"`
-	AuthEndpoint       types.String `tfsdk:"auth_endpoint"`
-	KmsId              types.String `tfsdk:"kms_id"`
-	KeyId              types.String `tfsdk:"key_id"`
-	TokenPath          types.String `tfsdk:"token_path"`
-	CertificatePath    types.String `tfsdk:"certificate_path"`
-	CertificateKeyPath types.String `tfsdk:"certificate_key_path"`
-	Initialized        types.Bool   `tfsdk:"initialized"`
-	CreatedAt          types.String `tfsdk:"created_at"`
-	UpdatedAt          types.String `tfsdk:"updated_at"`
+	Id                      types.String `tfsdk:"id"`
+	Name                    types.String `tfsdk:"name"`
+	Kind                    types.String `tfsdk:"kind"`
+	Path                    types.String `tfsdk:"path"`
+	Endpoint                types.String `tfsdk:"endpoint"`
+	AuthEndpoint            types.String `tfsdk:"auth_endpoint"`
+	KmsId                   types.String `tfsdk:"kms_id"`
+	KeyId                   types.String `tfsdk:"key_id"`
+	TokenPath               types.String `tfsdk:"token_path"`
+	CertificatePath         types.String `tfsdk:"certificate_path"`
+	CertificateKeyPath      types.String `tfsdk:"certificate_key_path"`
+	CredentialSet           types.Bool   `tfsdk:"credential_set"`
+	CredentialEncryptionKey types.String `tfsdk:"credential_encryption_key"`
+	Initialized             types.Bool   `tfsdk:"initialized"`
+	CreatedAt               types.String `tfsdk:"created_at"`
+	UpdatedAt               types.String `tfsdk:"updated_at"`
 }
 
 func (d *encryptionKeyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -405,20 +407,22 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up an encryption key by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":                   lookupString("The encryption key id (`enckey_...`)."),
-			"name":                 lookupString("The encryption key name."),
-			"kind":                 computedString("`Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`."),
-			"path":                 computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
-			"endpoint":             computedString("`OvhKms` / `Barbican` / `Vault` kinds only: the remote KMS endpoint."),
-			"auth_endpoint":        computedString("`Barbican` kind only: the Keystone identity endpoint."),
-			"kms_id":               computedString("`OvhKms` kind: the KMS (okms) domain id (UUID). `Vault` kind: the AppRole role id."),
-			"key_id":               computedString("`OvhKms` kind only: the service key id (UUID) wrapping the master key."),
-			"token_path":           computedString("`OvhKms` / `Barbican` / `Vault` kinds only: path to the credential file on the Cicada Core host."),
-			"certificate_path":     computedString("`OvhKms` kind only: path to the mTLS access certificate PEM file on the Cicada Core host."),
-			"certificate_key_path": computedString("`OvhKms` kind only: path to the mTLS access certificate's private key PEM file on the Cicada Core host."),
-			"initialized":          computedBool("Whether the key is currently usable."),
-			"created_at":           computedString("Creation time (ISO 8601)."),
-			"updated_at":           computedString("Last update time (ISO 8601)."),
+			"id":                        lookupString("The encryption key id (`enckey_...`)."),
+			"name":                      lookupString("The encryption key name."),
+			"kind":                      computedString("`Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`."),
+			"path":                      computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
+			"endpoint":                  computedString("`OvhKms` / `Barbican` / `Vault` kinds only: the remote KMS endpoint."),
+			"auth_endpoint":             computedString("`Barbican` kind only: the Keystone identity endpoint."),
+			"kms_id":                    computedString("`OvhKms` kind: the KMS (okms) domain id (UUID). `Vault` kind: the AppRole role id."),
+			"key_id":                    computedString("`OvhKms` kind only: the service key id (UUID) wrapping the master key."),
+			"token_path":                computedString("`OvhKms` / `Barbican` / `Vault` kinds only: path to the credential file on the Cicada Core host."),
+			"certificate_path":          computedString("`OvhKms` kind only: path to the mTLS access certificate PEM file on the Cicada Core host."),
+			"certificate_key_path":      computedString("`OvhKms` kind only: path to the mTLS access certificate's private key PEM file on the Cicada Core host."),
+			"credential_set":            computedBool("Whether an inline KMS credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
+			"credential_encryption_key": computedString("The local bootstrap key the inline credential is encrypted under, when one is stored."),
+			"initialized":               computedBool("Whether the key is currently usable."),
+			"created_at":                computedString("Creation time (ISO 8601)."),
+			"updated_at":                computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -470,6 +474,8 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.TokenPath = types.StringPointerValue(key.TokenPath)
 	m.CertificatePath = types.StringPointerValue(key.CertificatePath)
 	m.CertificateKeyPath = types.StringPointerValue(key.CertificateKeyPath)
+	m.CredentialSet = types.BoolValue(key.CredentialSet)
+	m.CredentialEncryptionKey = types.StringPointerValue(key.CredentialEncryptionKey)
 	if key.Initialized != nil {
 		m.Initialized = types.BoolValue(*key.Initialized)
 	} else {

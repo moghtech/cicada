@@ -5,6 +5,45 @@ use data_encoding::BASE64;
 use mogh_error::anyhow::{Context as _, anyhow};
 use serde::{Deserialize, Serialize};
 
+use crate::{encryption::KeyCredential, providers::ProviderCredential};
+
+/// The mTLS identity source: PEM files on the Core host (with the
+/// private key appended from its own file when split out), or the
+/// decrypted inline PEM (private key included).
+pub enum CertificateSource {
+  Files {
+    certificate_path: String,
+    key_path: Option<String>,
+  },
+  Inline(String),
+}
+
+impl CertificateSource {
+  /// The identity PEM bytes: certificate blocks with the private
+  /// key appended, as `reqwest::Identity::from_pem` expects.
+  async fn pem(&self) -> mogh_error::anyhow::Result<Vec<u8>> {
+    match self {
+      Self::Inline(pem) => Ok(pem.clone().into_bytes()),
+      Self::Files {
+        certificate_path,
+        key_path,
+      } => {
+        let mut pem = tokio::fs::read(certificate_path)
+          .await
+          .context("Failed to read OVH KMS access certificate file")?;
+        if let Some(key_path) = key_path {
+          let key = tokio::fs::read(key_path).await.context(
+            "Failed to read OVH KMS access certificate key file",
+          )?;
+          pem.push(b'\n');
+          pem.extend_from_slice(&key);
+        }
+        Ok(pem)
+      }
+    }
+  }
+}
+
 /// Client for the OVHcloud KMS (okms) data plane REST API,
 /// used to wrap / unwrap the 32 byte master key of OvhKms kind
 /// encryption keys. Called once per key per Core process lifetime
@@ -16,29 +55,38 @@ pub struct Okms {
   kms_id: String,
   /// The service key id (UUID) wrapping the master key.
   key_id: String,
-  /// Path to a file containing a bearer token (PAT or service
-  /// account access token).
-  token_path: Option<String>,
-  /// Path to a PEM file containing the mTLS access certificate.
-  /// Also holds the private key (combined PEM) when
-  /// `certificate_key_path` is not set.
-  certificate_path: Option<String>,
-  /// Path to a PEM file containing the private key for the mTLS
-  /// access certificate.
-  certificate_key_path: Option<String>,
+  /// A bearer token (PAT or service account access token).
+  token: Option<ProviderCredential>,
+  /// The mTLS access certificate identity.
+  certificate: Option<CertificateSource>,
 }
 
 impl Okms {
   pub fn from_record(
     record: &EncryptionKeyRecord,
+    credential: Option<KeyCredential>,
   ) -> mogh_error::anyhow::Result<Okms> {
+    let (token, certificate) = match credential {
+      Some(credential) => (
+        credential.token.map(ProviderCredential::Inline),
+        credential.certificate.map(CertificateSource::Inline),
+      ),
+      None => (
+        record.token_path.clone().map(ProviderCredential::File),
+        record.certificate_path.clone().map(|certificate_path| {
+          CertificateSource::Files {
+            certificate_path,
+            key_path: record.certificate_key_path.clone(),
+          }
+        }),
+      ),
+    };
     Okms::new(
       record.endpoint.clone(),
       record.kms_id.clone(),
       record.key_id.clone(),
-      record.token_path.clone(),
-      record.certificate_path.clone(),
-      record.certificate_key_path.clone(),
+      token,
+      certificate,
     )
   }
 
@@ -46,18 +94,12 @@ impl Okms {
     endpoint: Option<String>,
     kms_id: Option<String>,
     key_id: Option<String>,
-    token_path: Option<String>,
-    certificate_path: Option<String>,
-    certificate_key_path: Option<String>,
+    token: Option<ProviderCredential>,
+    certificate: Option<CertificateSource>,
   ) -> mogh_error::anyhow::Result<Okms> {
-    if token_path.is_none() && certificate_path.is_none() {
+    if token.is_none() && certificate.is_none() {
       return Err(anyhow!(
-        "OvhKms encryption key requires one of 'token_path' / 'certificate_path'"
-      ));
-    }
-    if certificate_key_path.is_some() && certificate_path.is_none() {
-      return Err(anyhow!(
-        "OvhKms encryption key 'certificate_key_path' requires 'certificate_path'"
+        "OvhKms encryption key requires a bearer token or an mTLS access certificate"
       ));
     }
     Ok(Okms {
@@ -69,9 +111,8 @@ impl Okms {
         .context("OvhKms encryption key missing 'kms_id'")?,
       key_id: key_id
         .context("OvhKms encryption key missing 'key_id'")?,
-      token_path,
-      certificate_path,
-      certificate_key_path,
+      token,
+      certificate,
     })
   }
 
@@ -122,11 +163,12 @@ impl Okms {
         "{endpoint}/api/{kms_id}/v1/servicekey/{key_id}/{operation}"
       ))
       .json(body);
-    if let Some(token_path) = &self.token_path {
-      let token = tokio::fs::read_to_string(token_path)
+    if let Some(token) = &self.token {
+      let token = token
+        .value()
         .await
-        .context("Failed to read OVH KMS bearer token file")?;
-      request = request.bearer_auth(token.trim());
+        .context("Failed to read OVH KMS bearer token")?;
+      request = request.bearer_auth(token);
     }
     let response = request
       .send()
@@ -150,23 +192,12 @@ impl Okms {
   ) -> mogh_error::anyhow::Result<reqwest::Client> {
     let mut builder =
       reqwest::Client::builder().timeout(Duration::from_secs(30));
-    if let Some(certificate_path) = &self.certificate_path {
-      let mut pem = tokio::fs::read(certificate_path)
-        .await
-        .context("Failed to read OVH KMS access certificate file")?;
+    if let Some(certificate) = &self.certificate {
       // Identity::from_pem takes the certificate and private key
-      // as blocks of a single buffer, so a separate key file is
-      // appended to the certificate contents.
-      if let Some(certificate_key_path) = &self.certificate_key_path {
-        let key =
-          tokio::fs::read(certificate_key_path).await.context(
-            "Failed to read OVH KMS access certificate key file",
-          )?;
-        pem.push(b'\n');
-        pem.extend_from_slice(&key);
-      }
+      // as blocks of a single buffer.
+      let pem = certificate.pem().await?;
       let identity = reqwest::Identity::from_pem(&pem).context(
-        "Invalid OVH KMS access certificate / key files, expected PEM contents",
+        "Invalid OVH KMS access certificate / key, expected PEM contents",
       )?;
       builder = builder.identity(identity);
     }

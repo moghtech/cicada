@@ -9,6 +9,7 @@ import {
   Stack,
   Text,
 } from "@mantine/core";
+import { Types } from "cicada_client";
 import { ChevronsUpDown } from "lucide-react";
 import { ReactNode, useEffect } from "react";
 import { ICONS } from "@/lib/icons";
@@ -24,6 +25,8 @@ export interface EncryptionKeySelectorProps extends ComboboxProps {
   placeholder?: string;
   targetProps?: ButtonProps;
   clearable?: boolean;
+  /** Restrict the options to these key kinds. */
+  kinds?: Types.EncryptionKeyKind[];
 }
 
 export default function EncryptionKeySelector({
@@ -38,6 +41,7 @@ export default function EncryptionKeySelector({
   onOptionSubmit,
   targetProps,
   clearable,
+  kinds,
   ...comboboxProps
 }: EncryptionKeySelectorProps) {
   const { search, setSearch, combobox } = useSearchCombobox();
@@ -47,11 +51,14 @@ export default function EncryptionKeySelector({
     "ListEncryptionKeys",
     useSelectorSearch(search),
   );
-  const filtered = [...(encryptionKeys ?? [])].sort((a, b) =>
+  const kindMatches = (encryptionKeys ?? []).filter(
+    (key) => !kinds || kinds.includes(key.kind),
+  );
+  const filtered = [...kindMatches].sort((a, b) =>
     a.name.localeCompare(b.name),
   );
 
-  const firstEncryptionKey = defaultKey ?? encryptionKeys?.[0]?.id;
+  const firstEncryptionKey = defaultKey ?? kindMatches[0]?.id;
   useEffect(() => {
     autoSelectFirst &&
       !clearable &&

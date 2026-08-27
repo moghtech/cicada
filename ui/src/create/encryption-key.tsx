@@ -2,10 +2,13 @@ import { CopyButton, fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
   CreateEncryptionKeyValues,
+  KEY_CREDENTIAL_SOURCE_DESCRIPTIONS,
   KIND_MODULES,
+  KeyCredentialSource,
   kindInitialValues,
   kindValidators,
 } from "@/encryption-key";
+import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {
   ActionIcon,
   Button,
@@ -30,6 +33,8 @@ const EMPTY_DRAFT: CreateEncryptionKeyValues = {
   kind: Types.EncryptionKeyKind.Memory,
   key: "",
   path: "",
+  credential_source: "Database",
+  credential_encryption_key: "",
   ...kindInitialValues(),
 };
 
@@ -39,7 +44,7 @@ export default function CreateEncryptionKey() {
   // The dropdown unmounts on close, so the in-progress key
   // lives here (persisted) and is restored when reopened.
   const [draft, setDraft] = useLocalStorage<CreateEncryptionKeyValues>({
-    key: "create-encryption-key-draft-v1",
+    key: "create-encryption-key-draft-v2",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -104,10 +109,14 @@ function CreateEncryptionKeyForm({
     },
   );
   const [kind, setKind] = useState(draft.kind);
+  const [credentialSource, setCredentialSource] =
+    useState<KeyCredentialSource>(
+      (draft.credential_source as KeyCredentialSource) ?? "Database",
+    );
   const moduleValidators = kindValidators();
   const form = useForm<CreateEncryptionKeyValues>({
     mode: "uncontrolled",
-    initialValues: draft,
+    initialValues: { ...EMPTY_DRAFT, ...draft },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
       kind: (kind: string) =>
@@ -124,16 +133,33 @@ function CreateEncryptionKeyForm({
         values.kind === Types.EncryptionKeyKind.Disk && !path.trim()
           ? "Path is required for Disk keys"
           : (moduleValidators.path?.(path, values) ?? null),
+      credential_encryption_key: (credential_encryption_key, values) =>
+        KIND_MODULES[values.kind] &&
+        values.credential_source === "Database" &&
+        !credential_encryption_key
+          ? "Database-stored credentials need a bootstrap key"
+          : null,
     },
-    // Pre-existing `key` is master key material and must never
-    // sit in localStorage, so it is stripped from the draft.
-    onValuesChange: (values) => setDraft({ ...values, key: "" }),
+    // Pre-existing `key` is master key material, and the inline
+    // credential parts are secrets: none of them may ever sit in
+    // localStorage, so they are stripped from the draft.
+    onValuesChange: (values) =>
+      setDraft({
+        ...values,
+        key: "",
+        credential: "",
+        certificate: "",
+        certificate_key: "",
+      }),
   });
   const clear = () => {
     form.setValues(EMPTY_DRAFT);
     form.resetDirty(EMPTY_DRAFT);
     setDraft(EMPTY_DRAFT);
     setKind(EMPTY_DRAFT.kind);
+    setCredentialSource(
+      EMPTY_DRAFT.credential_source as KeyCredentialSource,
+    );
   };
 
   if (created?.key) {
@@ -168,7 +194,15 @@ function CreateEncryptionKeyForm({
       renderRoot={(props) => (
         <form
           {...props}
-          onSubmit={form.onSubmit((form) => createEncryptionKey(form))}
+          onSubmit={form.onSubmit((values) =>
+            // Empty strings mean "not set": stripped so optional
+            // typed fields (ids) deserialize as null.
+            createEncryptionKey(
+              Object.fromEntries(
+                Object.entries(values).filter(([, v]) => v !== ""),
+              ) as CreateEncryptionKeyValues,
+            ),
+          )}
         />
       )}
     >
@@ -220,7 +254,51 @@ function CreateEncryptionKeyForm({
           key={form.key("path")}
         />
       )}
-      {KindModule && <KindModule.Fields form={form} />}
+      {KindModule && (
+        <Select
+          {...form.getInputProps("credential_source")}
+          onChange={(value) => {
+            if (value) {
+              form.setFieldValue("credential_source", value);
+              setCredentialSource(value as KeyCredentialSource);
+            }
+          }}
+          label="Credential Storage"
+          description={
+            KEY_CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource]
+          }
+          key={form.key("credential_source")}
+          data={[
+            { value: "Database", label: "Encrypted on Database" },
+            { value: "File", label: "Files on Core Host" },
+          ]}
+          allowDeselect={false}
+          comboboxProps={{ withinPortal: false }}
+        />
+      )}
+      {KindModule && (
+        <KindModule.Fields
+          form={form}
+          credentialSource={credentialSource}
+        />
+      )}
+      {KindModule && credentialSource === "Database" && (
+        <EncryptionKeySelector
+          label="Credential Bootstrap Key"
+          selected={
+            form.getValues().credential_encryption_key || undefined
+          }
+          onSelect={(id) =>
+            form.setFieldValue("credential_encryption_key", id)
+          }
+          kinds={[
+            Types.EncryptionKeyKind.Disk,
+            Types.EncryptionKeyKind.Memory,
+          ]}
+          placeholder="Local Disk / Memory key to encrypt the credential under"
+          withinPortal={false}
+        />
+      )}
       {!KindModule?.hideKeyInput && (
         <TextInput
           {...form.getInputProps("key")}

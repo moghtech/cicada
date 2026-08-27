@@ -55,11 +55,22 @@ impl Vault {
 
   /// For Vault kind encryption keys, the KV location of the key
   /// secret is stored in the record's `key` column, and the
-  /// AppRole role id (if any) in `kms_id`. Encryption keys are
-  /// the root of trust, so their credential always stays on disk.
+  /// AppRole role id (if any) in `kms_id`. The token comes from
+  /// the decrypted inline credential (wrapped by a local
+  /// bootstrap key), or the `token_path` file.
   pub fn from_encryption_key(
     record: &EncryptionKeyRecord,
+    credential: Option<crate::encryption::KeyCredential>,
   ) -> mogh_error::anyhow::Result<Vault> {
+    let token = match credential.and_then(|c| c.token) {
+      Some(token) => ProviderCredential::Inline(token),
+      None => ProviderCredential::File(
+        record
+          .token_path
+          .clone()
+          .context("Vault encryption key missing 'token_path'")?,
+      ),
+    };
     Vault::new(
       record
         .endpoint
@@ -69,12 +80,7 @@ impl Vault {
         .key
         .as_deref()
         .context("Vault encryption key missing stored KV location")?,
-      ProviderCredential::File(
-        record
-          .token_path
-          .clone()
-          .context("Vault encryption key missing 'token_path'")?,
-      ),
+      token,
       record.kms_id.clone(),
     )
   }

@@ -95,8 +95,9 @@ pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
 
 /// Whether anything references the key: filesystems using it as
 /// their default key, nodes / secrets / checkpoints (including
-/// archived ones) pointing at it, or secret providers holding an
-/// inline credential encrypted with it.
+/// archived ones) pointing at it, secret providers holding an
+/// inline credential encrypted with it, or remote encryption keys
+/// using it as their credential bootstrap key.
 pub async fn encryption_key_in_use(
   id: &EncryptionKeyId,
 ) -> mogh_error::Result<bool> {
@@ -105,7 +106,8 @@ pub async fn encryption_key_in_use(
       OR EXISTS(SELECT 1 FROM nodes WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM secrets WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM checkpoints WHERE encryption_key = $1)
-      OR EXISTS(SELECT 1 FROM secret_providers WHERE encryption_key = $1)",
+      OR EXISTS(SELECT 1 FROM secret_providers WHERE encryption_key = $1)
+      OR EXISTS(SELECT 1 FROM encryption_keys WHERE credential_encryption_key = $1)",
   )
   .bind(id_uuid(id)?)
   .fetch_one(pool())
@@ -129,6 +131,9 @@ pub async fn get_encryption_key(
 }
 
 pub struct CreateEncryptionKeyQuery {
+  /// Caller generated, so the inline credential can be encrypted
+  /// (with the id as associated data) before the insert.
+  pub id: uuid::Uuid,
   pub name: String,
   pub kind: EncryptionKeyKind,
   pub key: Option<String>,
@@ -140,6 +145,8 @@ pub struct CreateEncryptionKeyQuery {
   pub token_path: Option<String>,
   pub certificate_path: Option<String>,
   pub certificate_key_path: Option<String>,
+  pub credential_encryption_key: Option<uuid::Uuid>,
+  pub credential: Option<cicada_client::entities::EncryptedData>,
   pub verification: String,
   pub verification_encrypted: String,
   pub verification_nonce: String,
@@ -148,7 +155,7 @@ pub struct CreateEncryptionKeyQuery {
 pub async fn create_encryption_key(
   body: CreateEncryptionKeyQuery,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  let mut insert = InsertBuilder::new("encryption_keys");
+  let mut insert = InsertBuilder::with_id("encryption_keys", body.id);
   set_fields!(insert, body: {
     name,
     kind => body.kind.as_ref().to_string(),
@@ -161,10 +168,18 @@ pub async fn create_encryption_key(
     token_path,
     certificate_path,
     certificate_key_path,
+    credential_encryption_key,
     verification,
     verification_encrypted,
     verification_nonce,
   });
+  if let Some(credential) = body.credential {
+    insert
+      .set("credential_key", credential.key)
+      .set("credential_key_nonce", credential.key_nonce)
+      .set("credential_data", credential.data)
+      .set("credential_data_nonce", credential.data_nonce);
+  }
   insert
     .fetch_created(pool())
     .await
@@ -172,9 +187,27 @@ pub async fn create_encryption_key(
     .map(|row| encryption_key_record(&row))?
 }
 
+/// How an update changes an encryption key's credential source.
+pub enum UpdateKeyCredential {
+  /// Leave the credential columns untouched.
+  Keep,
+  /// Store the encrypted inline credential under the bootstrap
+  /// key, clearing the credential file path columns.
+  Inline(EncryptionKeyId, cicada_client::entities::EncryptedData),
+  /// Switch back to credential files, clearing any stored inline
+  /// credential (the update body carries the new paths).
+  Clear,
+}
+
 pub async fn update_encryption_key(
   body: UpdateEncryptionKey,
+  credential: UpdateKeyCredential,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
+  let id = id_uuid(&body.id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
   let mut update = UpdateBuilder::new("encryption_keys");
   set_opt_fields!(update, body: {
     name,
@@ -185,14 +218,142 @@ pub async fn update_encryption_key(
     certificate_path,
     certificate_key_path,
   });
-  update
-    .fetch_updated(id_uuid(&body.id)?, pool())
+  let mut encryption_key = update
+    .fetch_updated(id, &mut *tx)
     .await
     .context("Failed to update encryption key")?
     .as_ref()
     .map(encryption_key_record)
     .context("Failed to find encryption key with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)??;
+  match credential {
+    UpdateKeyCredential::Keep => {}
+    UpdateKeyCredential::Inline(bootstrap, credential) => {
+      encryption_key = set_key_credential_columns(
+        &mut *tx,
+        id,
+        &bootstrap,
+        credential,
+      )
+      .await?;
+    }
+    UpdateKeyCredential::Clear => {
+      encryption_key = sqlx::query(
+        "UPDATE encryption_keys SET \
+        credential_encryption_key = NULL, \
+        credential_key = NULL, credential_key_nonce = NULL, \
+        credential_data = NULL, credential_data_nonce = NULL \
+        WHERE id = $1 RETURNING *",
+      )
+      .bind(id)
+      .fetch_one(&mut *tx)
+      .await
+      .context("Failed to clear encryption key credential")
+      .map(|row| encryption_key_record(&row))??;
+    }
+  }
+  tx.commit()
+    .await
+    .context("Failed to commit encryption key update")?;
+  Ok(encryption_key)
+}
+
+/// The stored inline credential envelope, if set.
+pub async fn get_encryption_key_credential(
+  id: &EncryptionKeyId,
+) -> mogh_error::Result<
+  Option<cicada_client::entities::EncryptedData>,
+> {
+  use sqlx::Row as _;
+  let row = sqlx::query(
+    "SELECT credential_key, credential_key_nonce, \
+    credential_data, credential_data_nonce \
+    FROM encryption_keys WHERE id = $1",
+  )
+  .bind(id_uuid(id)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query encryption key credential")?
+  .context("No encryption key found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?;
+  let Some(key) =
+    row.try_get::<Option<String>, _>("credential_key")?
+  else {
+    return Ok(None);
+  };
+  Ok(Some(cicada_client::entities::EncryptedData {
+    key,
+    key_nonce: row.try_get("credential_key_nonce")?,
+    data: row.try_get("credential_data")?,
+    data_nonce: row.try_get("credential_data_nonce")?,
+  }))
+}
+
+/// Store the (encrypted) inline credential under the bootstrap
+/// key, taking the encryption key off its credential files. Used
+/// when updates / rotations replace the stored credential.
+pub async fn update_encryption_key_credential(
+  id: &EncryptionKeyId,
+  bootstrap: &EncryptionKeyId,
+  credential: cicada_client::entities::EncryptedData,
+) -> mogh_error::Result<EncryptionKeyRecord> {
+  set_key_credential_columns(
+    pool(),
+    id_uuid(id)?,
+    bootstrap,
+    credential,
+  )
+  .await
+}
+
+async fn set_key_credential_columns<'e, E>(
+  executor: E,
+  id: uuid::Uuid,
+  bootstrap: &EncryptionKeyId,
+  credential: cicada_client::entities::EncryptedData,
+) -> mogh_error::Result<EncryptionKeyRecord>
+where
+  E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+  sqlx::query(
+    "UPDATE encryption_keys SET credential_encryption_key = $2, \
+    credential_key = $3, credential_key_nonce = $4, \
+    credential_data = $5, credential_data_nonce = $6, \
+    token_path = NULL, certificate_path = NULL, \
+    certificate_key_path = NULL \
+    WHERE id = $1 RETURNING *",
+  )
+  .bind(id)
+  .bind(id_uuid(bootstrap)?)
+  .bind(credential.key)
+  .bind(credential.key_nonce)
+  .bind(credential.data)
+  .bind(credential.data_nonce)
+  .fetch_optional(executor)
+  .await
+  .context("Failed to store encryption key credential")?
+  .as_ref()
+  .map(encryption_key_record)
+  .context("No encryption key found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Remote encryption keys whose inline credential is encrypted
+/// with the key (as their bootstrap key).
+pub async fn list_encryption_keys_by_credential_key(
+  id: &EncryptionKeyId,
+) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
+  sqlx::query(
+    "SELECT * FROM encryption_keys \
+    WHERE credential_encryption_key = $1 ORDER BY name ASC",
+  )
+  .bind(id_uuid(id)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query encryption keys by bootstrap key")?
+  .iter()
+  .map(encryption_key_record)
+  .collect()
 }
 
 /// Archive-before-delete: an already archived encryption key is

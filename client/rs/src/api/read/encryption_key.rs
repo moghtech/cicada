@@ -171,4 +171,7 @@ pub struct GetEncryptionKeyUsageResponse {
   /// Secret providers whose inline credential is encrypted with
   /// this key.
   pub secret_providers: Vec<SecretProviderRecord>,
+  /// Remote encryption keys whose inline KMS credential is
+  /// encrypted with this key (as their bootstrap key).
+  pub encryption_keys: Vec<EncryptionKeyEntity>,
 }
