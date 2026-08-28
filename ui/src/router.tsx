@@ -25,7 +25,6 @@ const Node = lazy(() => import("@/pages/node"));
 const Checkpoint = lazy(() => import("@/pages/checkpoint"));
 const Secrets = lazy(() => import("@/pages/secrets"));
 const Secret = lazy(() => import("@/pages/secret"));
-const Providers = lazy(() => import("@/pages/providers"));
 const FilesystemProvider = lazy(() => import("@/pages/filesystem-provider"));
 const SecretProvider = lazy(() => import("@/pages/secret-provider"));
 const EncryptionKeys = lazy(() => import("@/pages/encryption-keys"));
@@ -77,7 +76,6 @@ export const Router = () => {
               path="onboarding-keys/:onboardingKey"
               element={<OnboardingKey />}
             />
-            <Route path="providers" element={<Providers />} />
             <Route path="encryption-keys" element={<EncryptionKeys />} />
             <Route
               path="encryption-keys/:encryptionKey"

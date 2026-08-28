@@ -86,7 +86,7 @@ export default function SecretPage() {
       onSuccess: () => {
         notifications.show({ message: "Secret deleted.", color: "green" });
         inv(["ListSecrets"]);
-        nav("/secrets");
+        nav("/secrets?tab=secrets");
       },
     });
 
@@ -97,7 +97,7 @@ export default function SecretPage() {
     >
       {secret && (
         <EntityPage
-          backTo="/secrets"
+          backTo="/secrets?tab=secrets"
           breadcrumbs={
             <PageBreadcrumbs
               items={[

@@ -19,7 +19,7 @@
     "@tanstack/react-query": "^5.102.4",
     "@tanstack/react-table": "^9.1.2",
     "lucide-react": "^1.34.0",
-    "mogh_ui": "^1.2.6",
+    "mogh_ui": "^1.2.8",
     "mogh_auth_client": "^1.7.1",
     "monaco-editor": "^0.56.0",
     "monaco-yaml": "^5.5.1",

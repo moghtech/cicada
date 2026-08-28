@@ -62,7 +62,7 @@ export function useOmniSearch(): {
             id: "Filesystems",
             label: "Filesystems",
             leftSection: <ICONS.Filesystem size="1.3rem" />,
-            onClick: () => nav("/filesystem"),
+            onClick: () => nav("/filesystems"),
           },
           {
             id: "Secrets",
@@ -74,13 +74,13 @@ export function useOmniSearch(): {
             id: "File Providers",
             label: "File Providers",
             leftSection: <ICONS.FilesystemProvider size="1.3rem" />,
-            onClick: () => nav("/providers?tab=file-providers"),
+            onClick: () => nav("/filesystems?tab=file-providers"),
           },
           {
             id: "Providers",
             label: "Secret Providers",
             leftSection: <ICONS.SecretProvider size="1.3rem" />,
-            onClick: () => nav("/providers?tab=secret-providers"),
+            onClick: () => nav("/secrets?tab=secret-providers"),
           },
           {
             id: "Encryption",

@@ -22,21 +22,14 @@ export default function HomePage() {
       icon: ICONS.Filesystem,
       path: "/filesystems",
       count: counts?.filesystems,
-      description: "Manage filesystems and browse files",
+      description: "Manage filesystems, browse files, and sync from git",
     },
     {
       title: "Secrets",
       icon: ICONS.Secret,
       path: "/secrets",
       count: counts?.secrets,
-      description: "Manage encrypted secrets",
-    },
-    {
-      title: "Providers",
-      icon: ICONS.Provider,
-      path: "/providers",
-      count: undefined,
-      description: "Sync filesystems and resolve secrets from external sources",
+      description: "Manage encrypted secrets and external secret providers",
     },
     {
       title: "Encryption Keys",

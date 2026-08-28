@@ -1,6 +1,6 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, Page, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateFilesystem from "@/create/filesystem";
 import {
   useInvalidate,
@@ -9,13 +9,12 @@ import {
   useSetTitle,
   useWrite,
 } from "@/lib/hooks";
-import { ICONS } from "@/lib/icons";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
-import { List, Text } from "@mantine/core";
+import { Group, List, Text } from "@mantine/core";
 
 const FilesystemsPage = () => {
   useSetTitle("Filesystems");
@@ -109,43 +108,38 @@ const FilesystemsPage = () => {
   );
 
   return (
-    <Page
-      title="Filesystems"
-      icon={ICONS.Filesystem}
-      actions={
-        <>
-          <CreateFilesystem />
-          <ConfirmDelete
-            name=""
-            entityType={"Filesystem" + (selectedIds.length === 1 ? "" : "s")}
-            note="The filesystems move to the Archive, where they can be restored or permanently deleted."
-            onConfirm={async () => {
-              if (selectedIds.length) {
-                await batchDelete({ ids: selectedIds });
-              }
-            }}
-            disabled={!selectedIds.length}
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedIds.map((id) => (
-                    <List.Item key={id}>{byId?.[id]}</List.Item>
-                  ))}
-                </List>
-              </>
+    <>
+      <Group>
+        <CreateFilesystem />
+        <ConfirmDelete
+          name=""
+          entityType={"Filesystem" + (selectedIds.length === 1 ? "" : "s")}
+          note="The filesystems move to the Archive, where they can be restored or permanently deleted."
+          onConfirm={async () => {
+            if (selectedIds.length) {
+              await batchDelete({ ids: selectedIds });
             }
-          />
-          <SearchInput value={search} onSearch={setSearch} />
+          }}
+          disabled={!selectedIds.length}
+          info={
+            <>
+              <Text fw="bold" fz="lg">
+                To Delete:
+              </Text>
+              <List>
+                {selectedIds.map((id) => (
+                  <List.Item key={id}>{byId?.[id]}</List.Item>
+                ))}
+              </List>
+            </>
+          }
+        />
+        <SearchInput value={search} onSearch={setSearch} />
 
-          <TablePagination page={page} setPage={setPage} count={data?.length} />
-        </>
-      }
-    >
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
       {Table}
-    </Page>
+    </>
   );
 };
 

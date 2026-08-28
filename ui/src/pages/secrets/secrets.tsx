@@ -1,7 +1,6 @@
 import {
   CopyButton,
   DataTable,
-  Page,
   SearchInput,
   SharedTextUpdate,
   SortableHeader,
@@ -16,7 +15,6 @@ import {
   useSetTitle,
   useWrite,
 } from "@/lib/hooks";
-import { ICONS } from "@/lib/icons";
 import { Button, Group, List, Text } from "@mantine/core";
 import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
@@ -265,50 +263,45 @@ export default function SecretsPage() {
   );
 
   return (
-    <Page
-      title="Secrets"
-      icon={ICONS.Secret}
-      actions={
-        <>
-          <CreateSecret />
-          <ConfirmDelete
-            name=""
-            entityType="Secrets"
-            note="The secrets move to the Archive, where they can be restored or permanently deleted."
-            onConfirm={async () => {
-              if (selectedIds.length) {
-                await batchDelete({ ids: selectedIds });
-              }
-            }}
-            disabled={!selectedIds.length}
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedIds.map((id) => (
-                    <List.Item key={id}>{byId?.[id]}</List.Item>
-                  ))}
-                </List>
-              </>
+    <>
+      <Group>
+        <CreateSecret />
+        <ConfirmDelete
+          name=""
+          entityType="Secrets"
+          note="The secrets move to the Archive, where they can be restored or permanently deleted."
+          onConfirm={async () => {
+            if (selectedIds.length) {
+              await batchDelete({ ids: selectedIds });
             }
-          />
-          <EnvironmentMultiSelector
-            value={environments}
-            onChange={setEnvironments}
-            placeholder="All environments"
-            w={{ base: "100%", sm: 300 }}
-          />
-          <SearchInput value={search} onSearch={setSearch} />
+          }}
+          disabled={!selectedIds.length}
+          info={
+            <>
+              <Text fw="bold" fz="lg">
+                To Delete:
+              </Text>
+              <List>
+                {selectedIds.map((id) => (
+                  <List.Item key={id}>{byId?.[id]}</List.Item>
+                ))}
+              </List>
+            </>
+          }
+        />
+        <EnvironmentMultiSelector
+          value={environments}
+          onChange={setEnvironments}
+          placeholder="All environments"
+          w={{ base: "100%", sm: 300 }}
+        />
+        <SearchInput value={search} onSearch={setSearch} />
 
-          <TablePagination page={page} setPage={setPage} count={data?.length} />
-        </>
-      }
-    >
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
       {Table}
 
       <SharedTextUpdate data={updateMenuData} setData={setUpdateMenuData} />
-    </Page>
+    </>
   );
 }

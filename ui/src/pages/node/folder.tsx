@@ -141,7 +141,7 @@ const FolderPage = ({
       backTo={
         node
           ? `/filesystems/${node.filesystem}${node.parent === 1 ? "" : "/" + node.parent}`
-          : "/filesystems"
+          : "/filesystems?tab=filesystems"
       }
       breadcrumbs={<NodeBreadcrumbs filesystem={filesystem} node={node} />}
     >

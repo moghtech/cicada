@@ -128,7 +128,7 @@ export default function FilesystemProviderPage() {
             : "Moved filesystem provider to the Archive.",
           color: "green",
         });
-        nav("/providers?tab=file-providers");
+        nav("/filesystems?tab=file-providers");
       },
     },
   );
@@ -139,7 +139,7 @@ export default function FilesystemProviderPage() {
       error={!provider ? "Filesystem Provider could not be found." : undefined}
     >
       {provider && (
-        <EntityPage title={provider.name} backTo="/providers?tab=file-providers">
+        <EntityPage title={provider.name} backTo="/filesystems?tab=file-providers">
           <EntityHeader
             name={provider.name}
             state="Filesystem Provider"
