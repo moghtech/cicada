@@ -9,13 +9,7 @@ use strum::{Display, EnumDiscriminants};
 use typeshare::typeshare;
 use ulid::Ulid;
 
-use cicada_client::entities::{
-  checkpoint::CheckpointTarget,
-  filesystem::FilesystemId,
-  log::{LogOperation, LogTargetKind},
-  policy::PolicyId,
-  user::UserId,
-};
+use cicada_client::entities::log::{LogOperation, LogTargetKind};
 
 use crate::auth::CicadaAuthImpl;
 use crate::config::{core_config, core_keys};
@@ -132,88 +126,90 @@ enum ReadRequest {
 }
 
 impl ReadRequest {
-  /// The resources the request addresses, for the audit trail.
-  fn audit_targets(&self) -> Vec<AuditTarget> {
+  /// The resources the request addresses, for the audit trail —
+  /// None for reads that are not audited.
+  ///
+  /// Only reads that can return sensitive content — decrypted
+  /// secret values, file contents, checkpoint contents — are
+  /// recorded. Metadata reads (lists, info / config lookups,
+  /// version, counts, search) fire on every page view and would
+  /// drown the trail in noise. Writes are all audited, see
+  /// [WriteRequest::audit_targets](super::write).
+  fn audit_targets(&self) -> Option<Vec<AuditTarget>> {
     use LogTargetKind::*;
     use ReadRequest::*;
     let target = match self {
-      // Requests addressing no particular resource.
+      // Metadata reads: names, ids, config — never secret values
+      // or file contents. Not audited.
       GetVersion(_)
       | GetCoreInfo(_)
+      | GetUsername(_)
       | Search(_)
       | GetCounts(_)
       | ListGroups(_)
       | ListUsers(_)
+      | GetUser(_)
       | ListDevices(_)
+      | GetDevice(_)
       | ListOnboardingKeys(_)
+      | GetOnboardingKey(_)
       | ListPolicies(_)
+      | GetPolicy(_)
       | ListFilesystems(_)
+      | GetFilesystem(_)
       | ListArchivedFilesystems(_)
+      | ListNodes(_)
       | ListArchivedNodes(_)
+      | ListCheckpoints(_)
+      | GetCheckpointInfo(_)
       | ListSecrets(_)
+      | GetSecretInfo(_)
       | ListEnvironments(_)
+      | GetEnvironment(_)
       | ListArchivedSecrets(_)
       | ListSecretProviders(_)
       | ListArchivedSecretProviders(_)
+      | GetSecretProvider(_)
       | ListFilesystemProviders(_)
       | ListArchivedFilesystemProviders(_)
+      | GetFilesystemProvider(_)
       | ListEncryptionKeys(_)
       | ListArchivedEncryptionKeys(_)
+      | GetEncryptionKey(_)
+      | GetEncryptionKeyUsage(_)
       | ListApiKeys(_)
-      | ListLogs(_) => None,
+      | ListLogs(_) => return None,
 
-      GetUsername(r) => {
-        AuditTarget::id_or_name::<UserId>(User, &r.user_id)
+      // Content reads: the response carries decrypted secret
+      // values or file / checkpoint contents.
+      GetSecret(r) => AuditTarget::id(Secret, &r.id),
+      FindSecret(r) => {
+        return Some(
+          [
+            AuditTarget::name(Secret, &r.name),
+            AuditTarget::name(Environment, &r.environment),
+          ]
+          .into_iter()
+          .flatten()
+          .collect(),
+        );
       }
-      GetUser(r) => AuditTarget::id_or_name::<UserId>(User, &r.id),
-      GetDevice(r) => AuditTarget::id(Device, &r.id),
-      GetOnboardingKey(r) => AuditTarget::id(OnboardingKey, &r.id),
-      GetPolicy(r) => {
-        AuditTarget::id_or_name::<PolicyId>(Policy, &r.id)
-      }
-      GetFilesystem(r) => {
-        AuditTarget::id_or_name::<FilesystemId>(Filesystem, &r.id)
-      }
-      ListNodes(r) => AuditTarget::id(Filesystem, &r.filesystem),
       GetNode(r) => AuditTarget::id(Node, &r.id),
       FindNode(r) => AuditTarget::id(Filesystem, &r.filesystem),
       FindNodeWithPath(r) => {
-        return [
-          AuditTarget::id(Filesystem, &r.filesystem),
-          AuditTarget::name(Node, r.path.display().to_string()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        return Some(
+          [
+            AuditTarget::id(Filesystem, &r.filesystem),
+            AuditTarget::name(Node, r.path.display().to_string()),
+          ]
+          .into_iter()
+          .flatten()
+          .collect(),
+        );
       }
-      ListCheckpoints(r) => match &r.target {
-        CheckpointTarget::Node(id) => AuditTarget::id(Node, id),
-        CheckpointTarget::Secret(id) => AuditTarget::id(Secret, id),
-      },
       GetCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
-      GetCheckpointInfo(r) => AuditTarget::id(Checkpoint, &r.id),
-      GetSecret(r) => AuditTarget::id(Secret, &r.id),
-      GetSecretInfo(r) => AuditTarget::id(Secret, &r.id),
-      FindSecret(r) => {
-        return [
-          AuditTarget::name(Secret, &r.name),
-          AuditTarget::name(Environment, &r.environment),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-      }
-      GetEnvironment(r) => AuditTarget::name(Environment, &r.name),
-      GetSecretProvider(r) => AuditTarget::id(SecretProvider, &r.id),
-      GetFilesystemProvider(r) => {
-        AuditTarget::id(FilesystemProvider, &r.id)
-      }
-      GetEncryptionKey(r) => AuditTarget::id(EncryptionKey, &r.id),
-      GetEncryptionKeyUsage(r) => {
-        AuditTarget::id(EncryptionKey, &r.id)
-      }
     };
-    target.into_iter().collect()
+    Some(target.into_iter().collect())
   }
 }
 
@@ -264,13 +260,15 @@ async fn handler(
     );
   }
 
-  audit::record(
-    LogOperation::Read,
-    method,
-    &client,
-    targets,
-    res.as_ref().err(),
-  );
+  if let Some(targets) = targets {
+    audit::record(
+      LogOperation::Read,
+      method,
+      &client,
+      targets,
+      res.as_ref().err(),
+    );
+  }
 
   res.map(|res| res.0)
 }

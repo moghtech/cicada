@@ -6,9 +6,12 @@ use crate::entities::{
   ClientType, Iso8601Timestamp, typeid::ResourceId,
 };
 
-/// The audit trail: one record per read / write api request,
-/// recording who (the authenticated user / device), when, and what
-/// (the request method and the resource it addressed). Requests
+/// The audit trail: who (the authenticated user / device), when,
+/// and what (the request method and the resource it addressed).
+/// Every write api request is recorded; read requests are recorded
+/// when they can return sensitive content (decrypted secret
+/// values, file / checkpoint contents) — metadata reads (lists,
+/// info lookups, version, counts, search) are not. Requests
 /// addressing several resources (batch deletes, node creates)
 /// produce one record per resource, so filtering by a target
 /// surfaces every operation that touched it.

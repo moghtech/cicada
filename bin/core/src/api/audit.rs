@@ -1,8 +1,9 @@
-//! Records the audit trail (the `logs` table) for read / write
-//! api requests: who made the request, the method, and the
-//! resource(s) it addressed. Recording runs on a spawned task and
-//! never fails the request: a failure to record is logged and
-//! dropped.
+//! Records the audit trail (the `logs` table): who made the
+//! request, the method, and the resource(s) it addressed. Every
+//! write request is recorded; reads only when they can return
+//! sensitive content (see `ReadRequest::audit_targets`). Recording
+//! runs on a spawned task and never fails the request: a failure
+//! to record is logged and dropped.
 
 use cicada_client::entities::{
   ClientType,
@@ -16,7 +17,6 @@ use crate::{
   db::query::log::{
     CreateLogQuery, create_log, node_audit_info, target_name,
   },
-  db::sql::maybe_id,
 };
 
 /// A resource a request addresses, extracted from the request
@@ -61,25 +61,6 @@ impl AuditTarget {
     })
   }
 
-  /// A target from an id-or-name lookup: a well formed id of type
-  /// `T` is recorded as the id, anything else as the name.
-  pub fn id_or_name<T: ResourceId>(
-    kind: LogTargetKind,
-    id_or_name: &str,
-  ) -> Option<AuditTarget> {
-    Some(match maybe_id::<T>(id_or_name) {
-      Some(id) => AuditTarget {
-        kind,
-        id: Some(id),
-        name: None,
-      },
-      None => AuditTarget {
-        kind,
-        id: None,
-        name: Some(id_or_name.to_string()),
-      },
-    })
-  }
 }
 
 /// Records one audit log per target (one target-less log for
