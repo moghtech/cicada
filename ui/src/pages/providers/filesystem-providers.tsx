@@ -1,6 +1,6 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, Page, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateFilesystemProvider from "@/create/filesystem-provider";
 import {
   useInvalidate,
@@ -10,7 +10,6 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
-import { ICONS } from "@/lib/icons";
 import { Group, List, Text, Tooltip } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
@@ -138,47 +137,42 @@ const FilesystemProvidersPage = () => {
   );
 
   return (
-    <Page
-      title="Filesystem Providers"
-      icon={ICONS.FilesystemProvider}
-      actions={
-        <>
-          {isAdmin && <CreateFilesystemProvider />}
-          {isAdmin && (
-            <ConfirmDelete
-              name=""
-              entityType={
-                "Filesystem Provider" + (selectedIds.length === 1 ? "" : "s")
+    <>
+      <Group>
+        {isAdmin && <CreateFilesystemProvider />}
+        {isAdmin && (
+          <ConfirmDelete
+            name=""
+            entityType={
+              "Filesystem Provider" + (selectedIds.length === 1 ? "" : "s")
+            }
+            onConfirm={async () => {
+              if (selectedIds.length) {
+                await batchDelete({ ids: selectedIds });
               }
-              onConfirm={async () => {
-                if (selectedIds.length) {
-                  await batchDelete({ ids: selectedIds });
-                }
-              }}
-              disabled={!selectedIds.length}
-              info={
-                <>
-                  <Text fw="bold" fz="lg">
-                    To Delete:
-                  </Text>
-                  <List>
-                    {selectedIds.map((id) => (
-                      <List.Item key={id}>{byId?.[id]}</List.Item>
-                    ))}
-                  </List>
-                </>
-              }
-              note="The providers move to the Archive, where they can be restored or permanently deleted. Syncing stops, but the claimed filesystems stay locked until the provider is permanently deleted."
-            />
-          )}
-          <SearchInput value={search} onSearch={setSearch} />
+            }}
+            disabled={!selectedIds.length}
+            info={
+              <>
+                <Text fw="bold" fz="lg">
+                  To Delete:
+                </Text>
+                <List>
+                  {selectedIds.map((id) => (
+                    <List.Item key={id}>{byId?.[id]}</List.Item>
+                  ))}
+                </List>
+              </>
+            }
+            note="The providers move to the Archive, where they can be restored or permanently deleted. Syncing stops, but the claimed filesystems stay locked until the provider is permanently deleted."
+          />
+        )}
+        <SearchInput value={search} onSearch={setSearch} />
 
-          <TablePagination page={page} setPage={setPage} count={data?.length} />
-        </>
-      }
-    >
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
       {Table}
-    </Page>
+    </>
   );
 };
 

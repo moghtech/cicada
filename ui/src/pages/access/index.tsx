@@ -4,8 +4,9 @@ import UsersPage from "./users";
 import DevicesPage from "./devices";
 import OnboardingKeysPage from "./onboarding-keys";
 import PoliciesPage from "./policies";
+import LogsPage from "./logs";
 
-type Tab = "Users" | "Devices" | "Onboarding" | "Policies";
+type Tab = "Users" | "Devices" | "Onboarding" | "Policies" | "Logs";
 
 export default function AccessTabs() {
   return (
@@ -23,6 +24,11 @@ export default function AccessTabs() {
           tab: "Policies",
           icon: ICONS.Policy,
           content: PoliciesPage,
+        },
+        {
+          tab: "Logs",
+          icon: ICONS.Log,
+          content: LogsPage,
         },
       ]}
       color="orange"

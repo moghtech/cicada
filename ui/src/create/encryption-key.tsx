@@ -2,7 +2,6 @@ import { CopyButton, fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
   CreateEncryptionKeyValues,
-  KEY_CREDENTIAL_SOURCE_DESCRIPTIONS,
   KIND_MODULES,
   KeyCredentialSource,
   kindInitialValues,
@@ -28,6 +27,7 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { CircleCheckBig, Plus, X } from "lucide-react";
 import { useState } from "react";
+import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/encryption-key";
 
 const EMPTY_DRAFT: CreateEncryptionKeyValues = {
   name: "",
@@ -110,10 +110,9 @@ function CreateEncryptionKeyForm({
     },
   );
   const [kind, setKind] = useState(draft.kind);
-  const [credentialSource, setCredentialSource] =
-    useState<KeyCredentialSource>(
-      (draft.credential_source as KeyCredentialSource) ?? "Database",
-    );
+  const [credentialSource, setCredentialSource] = useState<KeyCredentialSource>(
+    (draft.credential_source as KeyCredentialSource) ?? "Database",
+  );
   const moduleValidators = kindValidators();
   const form = useForm<CreateEncryptionKeyValues>({
     mode: "uncontrolled",
@@ -148,9 +147,7 @@ function CreateEncryptionKeyForm({
       setDraft({
         ...values,
         key: "",
-        ...Object.fromEntries(
-          kindSecretFields().map((field) => [field, ""]),
-        ),
+        ...Object.fromEntries(kindSecretFields().map((field) => [field, ""])),
       }),
   });
   const clear = () => {
@@ -158,9 +155,7 @@ function CreateEncryptionKeyForm({
     form.resetDirty(EMPTY_DRAFT);
     setDraft(EMPTY_DRAFT);
     setKind(EMPTY_DRAFT.kind);
-    setCredentialSource(
-      EMPTY_DRAFT.credential_source as KeyCredentialSource,
-    );
+    setCredentialSource(EMPTY_DRAFT.credential_source as KeyCredentialSource);
   };
 
   if (created?.key) {
@@ -187,7 +182,7 @@ function CreateEncryptionKeyForm({
 
   return (
     <Stack
-      gap="sm"
+      gap="md"
       onClick={(e) => e.stopPropagation()}
       mah="calc(100vh - 300px)"
       pr="8px"
@@ -211,9 +206,7 @@ function CreateEncryptionKeyForm({
             ) {
               fields.add("path");
             }
-            for (const field of Object.keys(
-              module?.initialValues ?? {},
-            )) {
+            for (const field of Object.keys(module?.initialValues ?? {})) {
               fields.add(field);
             }
             if (module) {
@@ -235,8 +228,7 @@ function CreateEncryptionKeyForm({
             createEncryptionKey(
               Object.fromEntries(
                 Object.entries(values).filter(
-                  ([field, value]) =>
-                    fields.has(field) && value !== "",
+                  ([field, value]) => fields.has(field) && value !== "",
                 ),
               ) as CreateEncryptionKeyValues,
             );
@@ -293,48 +285,48 @@ function CreateEncryptionKeyForm({
         />
       )}
       {KindModule && (
-        <Select
-          {...form.getInputProps("credential_source")}
-          onChange={(value) => {
-            if (value) {
-              form.setFieldValue("credential_source", value);
-              setCredentialSource(value as KeyCredentialSource);
-            }
-          }}
-          label="Credential Storage"
-          description={
-            KEY_CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource]
-          }
-          key={form.key("credential_source")}
-          data={[
-            { value: "Database", label: "Encrypted on Database" },
-            { value: "File", label: "Files on Core Host" },
-          ]}
-          allowDeselect={false}
-          comboboxProps={{ withinPortal: false }}
-        />
-      )}
-      {KindModule && (
         <KindModule.Fields
           form={form}
           credentialSource={credentialSource}
-        />
-      )}
-      {KindModule && credentialSource === "Database" && (
-        <EncryptionKeySelector
-          label="Credential Bootstrap Key"
-          selected={
-            form.getValues().credential_encryption_key || undefined
+          credentialSelect={
+            <>
+              <Select
+                {...form.getInputProps("credential_source")}
+                onChange={(value) => {
+                  if (value) {
+                    form.setFieldValue("credential_source", value);
+                    setCredentialSource(value as KeyCredentialSource);
+                  }
+                }}
+                label="Credential Storage"
+                description={CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource]}
+                key={form.key("credential_source")}
+                data={[
+                  { value: "Database", label: "Encrypted on Database" },
+                  { value: "File", label: "Files on Core Host" },
+                ]}
+                allowDeselect={false}
+                comboboxProps={{ withinPortal: false }}
+              />
+              {credentialSource === "Database" && (
+                <EncryptionKeySelector
+                  label="Credential Encryption Key"
+                  selected={
+                    form.getValues().credential_encryption_key || undefined
+                  }
+                  onSelect={(id) =>
+                    form.setFieldValue("credential_encryption_key", id)
+                  }
+                  kinds={[
+                    Types.EncryptionKeyKind.Disk,
+                    Types.EncryptionKeyKind.Memory,
+                  ]}
+                  placeholder="Local key to encrypt the credential"
+                  withinPortal={false}
+                />
+              )}
+            </>
           }
-          onSelect={(id) =>
-            form.setFieldValue("credential_encryption_key", id)
-          }
-          kinds={[
-            Types.EncryptionKeyKind.Disk,
-            Types.EncryptionKeyKind.Memory,
-          ]}
-          placeholder="Local Disk / Memory key to encrypt the credential under"
-          withinPortal={false}
         />
       )}
       {!KindModule?.hideKeyInput && (

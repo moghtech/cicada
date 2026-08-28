@@ -1,4 +1,5 @@
 import {
+  CopyButton,
   DataTable,
   Page,
   SearchInput,
@@ -16,7 +17,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Button, List, Text } from "@mantine/core";
+import { Button, Group, List, Text } from "@mantine/core";
 import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -115,11 +116,14 @@ export default function SecretsPage() {
             ),
             accessorKey: "name",
             cell: ({ row }) => (
-              <ResourceLink
-                type="Secret"
-                id={row.original.id}
-                resource={row.original}
-              />
+              <Group gap="xs" wrap="nowrap" justify="space-between">
+                <ResourceLink
+                  type="Secret"
+                  id={row.original.id}
+                  resource={row.original}
+                />
+                <CopyButton content={row.original.name} />
+              </Group>
             ),
           },
           {

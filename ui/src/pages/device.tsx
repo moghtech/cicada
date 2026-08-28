@@ -52,7 +52,7 @@ export default function DevicePage() {
           color: "green",
         });
         inv(["ListDevices"]);
-        nav("/devices");
+        nav("/access?tab=devices");
       },
     });
 
@@ -72,7 +72,7 @@ export default function DevicePage() {
       error={!device ? "404: No device found" : undefined}
     >
       {device && (
-        <EntityPage backTo="/access">
+        <EntityPage backTo="/access?tab=devices">
           <EntityHeader
             name={device?.name}
             state="Device"

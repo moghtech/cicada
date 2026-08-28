@@ -141,7 +141,7 @@ export function useSetTitle(more?: string) {
 // ============== LIST PARAMS ==============
 
 /** Matches the server's default `List*` page size. */
-export const PAGE_SIZE = 50;
+export const PAGE_SIZE = 30;
 
 /**
  * Page state for a paginated `List*` table. Spread `params` into

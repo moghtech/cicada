@@ -177,7 +177,7 @@ impl Barbican {
       }))
       .send()
       .await
-      .context("Failed to reach Keystone endpoint")?;
+      .context("Failed to reach Keystone auth endpoint")?;
     let response =
       ensure_success(response, "Keystone authentication failed")
         .await?;

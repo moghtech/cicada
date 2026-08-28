@@ -32,18 +32,11 @@ export default function HomePage() {
       description: "Manage encrypted secrets",
     },
     {
-      title: "Secret Providers",
-      icon: ICONS.SecretProvider,
-      path: "/secret-providers",
-      count: counts?.secret_providers,
-      description: "Resolve secrets from external managers",
-    },
-    {
-      title: "Filesystem Providers",
-      icon: ICONS.FilesystemProvider,
-      path: "/filesystem-providers",
-      count: counts?.filesystem_providers,
-      description: "Sync filesystems from git repositories",
+      title: "Providers",
+      icon: ICONS.Provider,
+      path: "/providers",
+      count: undefined,
+      description: "Sync filesystems and resolve secrets from external sources",
     },
     {
       title: "Encryption Keys",

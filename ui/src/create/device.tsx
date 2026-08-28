@@ -62,7 +62,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
 
   return (
     <Stack
-      gap="sm"
+      gap="md"
       onClick={(e) => e.stopPropagation()}
       mah="calc(100vh - 300px)"
       pr="8px"

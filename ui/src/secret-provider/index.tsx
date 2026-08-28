@@ -65,15 +65,6 @@ export interface SecretProviderKindModule {
   Info?: (props: { provider: Types.SecretProviderRecord }) => ReactNode;
 }
 
-export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<
-  CredentialSource,
-  string
-> = {
-  Database:
-    "The credential is stored on the database, encrypted under an encryption key.",
-  File: "The credential is read from a file on the Core host, so it can be rotated externally.",
-};
-
 /** The credential row on a provider's page: the stored-encrypted
  * marker, or the Core host file path. */
 export function CredentialInfo({

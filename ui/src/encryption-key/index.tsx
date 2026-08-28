@@ -14,20 +14,18 @@ import { mergeKindValidators } from "@/lib/kind-modules";
  * host. */
 export type KeyCredentialSource = CredentialSource;
 
-export const KEY_CREDENTIAL_SOURCE_DESCRIPTIONS: Record<
-  KeyCredentialSource,
-  string
-> = {
-  Database:
-    "The KMS credential is stored on the database, encrypted under a local Disk or Memory bootstrap key.",
-  File: "The KMS credential is read from files on the Core host, so it can be rotated externally.",
-};
-
 /** All create form values are strings, except the selected kind. */
 export type CreateEncryptionKeyValues = Record<string, string> & {
   name: string;
   kind: Types.EncryptionKeyKind;
 };
+
+export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
+  {
+    Database:
+      "The credential is stored on the database, encrypted under an encryption key.",
+    File: "The credential is read from a file on the Core host.",
+  };
 
 /** Everything the frontend needs to support an encryption key kind
  * beyond the shared name / kind / key fields. New encryption key
@@ -45,10 +43,14 @@ export interface EncryptionKeyKindModule {
     (value: string, values: CreateEncryptionKeyValues) => string | null
   >;
   /** Inputs rendered below the kind selector while selected. The
-   * credential inputs switch on the selected credential source. */
+   * credential inputs switch on the selected credential source, and
+   * the module renders `credentialSelect` (the Credential Storage
+   * selector, plus the bootstrap key selector when storing on the
+   * database) directly above them. */
   Fields: (props: {
     form: UseFormReturnType<CreateEncryptionKeyValues>;
     credentialSource: KeyCredentialSource;
+    credentialSelect: ReactNode;
   }) => ReactNode;
   /** Form fields holding secret material, stripped from the
    * localStorage draft by the create form. */
@@ -82,23 +84,20 @@ export function EncryptionKeyKindInfo({
   return Info ? <Info encryptionKey={encryptionKey} /> : null;
 }
 
-const BUILT_IN_DESCRIPTIONS: Partial<
-  Record<Types.EncryptionKeyKind, string>
-> = {
-  [Types.EncryptionKeyKind.Memory]:
-    "Held only in Core's memory: the key material must be submitted again after every Core restart.",
-  [Types.EncryptionKeyKind.Disk]:
-    "Loaded automatically from a key file on the Core host's local disk.",
-  [Types.EncryptionKeyKind.Database]:
-    "Stored on the database row itself. Unsafe development option, not for production.",
-};
+const BUILT_IN_DESCRIPTIONS: Partial<Record<Types.EncryptionKeyKind, string>> =
+  {
+    [Types.EncryptionKeyKind.Memory]:
+      "Held only in Core's memory: the key material must be submitted again after every Core restart.",
+    [Types.EncryptionKeyKind.Disk]:
+      "Loaded automatically from a key file on the Core host's local disk.",
+    [Types.EncryptionKeyKind.Database]:
+      "Stored on the database row itself. Unsafe development option, not for production.",
+  };
 
 /** Whether the kind supports Initialize / Uninitialize:
  * Memory keys, plus provider kinds that opt in (for which
  * Initialize is a manual override using the backed up key). */
-export function kindInitializable(
-  kind: Types.EncryptionKeyKind,
-): boolean {
+export function kindInitializable(kind: Types.EncryptionKeyKind): boolean {
   return (
     kind === Types.EncryptionKeyKind.Memory ||
     !!KIND_MODULES[kind]?.initializable
@@ -149,7 +148,5 @@ export function kindInitialValues(): Record<string, string> {
 
 /** Merge the module validators, gated on their kind being selected. */
 export function kindValidators() {
-  return mergeKindValidators<CreateEncryptionKeyValues>(
-    KIND_MODULES,
-  );
+  return mergeKindValidators<CreateEncryptionKeyValues>(KIND_MODULES);
 }

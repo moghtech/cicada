@@ -58,7 +58,7 @@ export default function OnboardingKeyPage() {
       error={!onboardingKey ? "404: No onboarding key found" : undefined}
     >
       {onboardingKey && (
-        <EntityPage backTo="/access">
+        <EntityPage backTo="/access?tab=onboarding">
           <EntityHeader
             name={onboardingKey.name}
             state="Onboarding Key"

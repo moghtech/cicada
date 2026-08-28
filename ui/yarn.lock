@@ -689,10 +689,10 @@ mogh_auth_client@^1.7.1:
   dependencies:
     jwt-decode "^4.0.0"
 
-mogh_ui@^1.2.5:
-  version "1.2.5"
-  resolved "https://registry.yarnpkg.com/mogh_ui/-/mogh_ui-1.2.5.tgz#acd891b6b7091fcf021f78a5380ef372dfa300f2"
-  integrity sha512-gOwuXBJNWVf+DrJjmBZBoKWZ/LHWiu/cfRTX81O1o1JXdjuj1xLzm8ZvPgIdmnr4RHJQz3N59qM5tyoSbg9GwA==
+mogh_ui@^1.2.6:
+  version "1.2.7"
+  resolved "https://registry.yarnpkg.com/mogh_ui/-/mogh_ui-1.2.7.tgz#17a3994a928cbfc8baf79031b2bcd7121fd1d29a"
+  integrity sha512-kQZuStgvzx2Qpis/fF0lHIa5ptlHIzrxjL1suajqcjxIcHCeLCeIeRvExeo0/vQECYbx+PEU6UboACOSlIzIow==
 
 monaco-editor@^0.56.0:
   version "0.56.0"

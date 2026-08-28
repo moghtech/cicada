@@ -116,7 +116,7 @@ export default function SecretProviderPage() {
             : "Moved secret provider to the Archive.",
           color: "green",
         });
-        nav("/secret-providers");
+        nav("/providers?tab=secret-providers");
       },
     },
   );
@@ -127,7 +127,7 @@ export default function SecretProviderPage() {
       error={!provider ? "Secret Provider could not be found." : undefined}
     >
       {provider && (
-        <EntityPage title={provider.name} backTo="/secret-providers">
+        <EntityPage title={provider.name} backTo="/providers?tab=secret-providers">
           <EntityHeader
             name={provider.name}
             state="Secret Provider"

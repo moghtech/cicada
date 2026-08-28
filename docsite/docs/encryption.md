@@ -50,7 +50,7 @@ Barbican keys store the master key as a secret in an [OpenStack Key Manager](htt
 A Barbican key is configured with:
 
 - **Key Manager Endpoint** — eg. `https://keymanager.example.com:9311`.
-- **Keystone Endpoint** — the identity endpoint used to authenticate, eg. `https://keystone.example.com:5000`.
+- **Keystone Auth Endpoint** — the identity endpoint used to authenticate, eg. `https://keystone.example.com:5000`.
 - **Application Credential ID** — the id (UUID) of a [Keystone application credential](https://docs.openstack.org/keystone/latest/user/application_credentials.html) with access to the Key Manager.
 - The **application credential secret** — supplied inline (stored encrypted, see [KMS credential storage](#kms-credential-storage)) or as a file path on the **Core host**.
 

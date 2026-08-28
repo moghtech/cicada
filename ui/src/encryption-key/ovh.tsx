@@ -71,7 +71,7 @@ export const OvhKms: EncryptionKeyKindModule = {
   // pre-existing key cannot be used.
   hideKeyInput: true,
   initializable: true,
-  Fields: ({ form, credentialSource }) => (
+  Fields: ({ form, credentialSource, credentialSelect }) => (
     <>
       <TextInput
         {...form.getInputProps("endpoint")}
@@ -94,6 +94,7 @@ export const OvhKms: EncryptionKeyKindModule = {
         placeholder="The service key id (UUID) wrapping the key"
         key={form.key("key_id")}
       />
+      {credentialSelect}
       {credentialSource === "Database" ? (
         <>
           <PasswordInput

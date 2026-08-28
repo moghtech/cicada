@@ -22,7 +22,7 @@ export const Barbican: EncryptionKeyKindModule = {
     auth_endpoint: (auth_endpoint) =>
       auth_endpoint?.trim()
         ? null
-        : "Keystone endpoint is required for Barbican keys",
+        : "Keystone auth endpoint is required for Barbican keys",
     kms_id: (kms_id) =>
       kms_id?.trim()
         ? null
@@ -41,7 +41,7 @@ export const Barbican: EncryptionKeyKindModule = {
   // disaster recovery backup in case Key Manager access is ever lost.
   showCreatedKey: true,
   initializable: true,
-  Fields: ({ form, credentialSource }) => (
+  Fields: ({ form, credentialSource, credentialSelect }) => (
     <>
       <TextInput
         {...form.getInputProps("endpoint")}
@@ -53,7 +53,7 @@ export const Barbican: EncryptionKeyKindModule = {
       <TextInput
         {...form.getInputProps("auth_endpoint")}
         withAsterisk
-        label="Keystone Endpoint"
+        label="Keystone Auth Endpoint"
         placeholder="https://keystone.example.com:5000"
         key={form.key("auth_endpoint")}
       />
@@ -64,6 +64,7 @@ export const Barbican: EncryptionKeyKindModule = {
         placeholder="The Keystone application credential id (UUID)"
         key={form.key("kms_id")}
       />
+      {credentialSelect}
       {credentialSource === "Database" ? (
         <PasswordInput
           {...form.getInputProps("credential")}
@@ -91,7 +92,7 @@ export const Barbican: EncryptionKeyKindModule = {
         </InfoRow>
       )}
       {encryptionKey.auth_endpoint && (
-        <InfoRow label="Keystone Endpoint">
+        <InfoRow label="Keystone Auth Endpoint">
           {encryptionKey.auth_endpoint}
         </InfoRow>
       )}

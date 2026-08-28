@@ -1,6 +1,6 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, Page, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateSecretProvider from "@/create/secret-provider";
 import {
   useInvalidate,
@@ -10,7 +10,6 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
-import { ICONS } from "@/lib/icons";
 import { Badge, Group, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
@@ -113,47 +112,42 @@ const SecretProvidersPage = () => {
   );
 
   return (
-    <Page
-      title="Secret Providers"
-      icon={ICONS.SecretProvider}
-      actions={
-        <>
-          {isAdmin && <CreateSecretProvider />}
-          {isAdmin && (
-            <ConfirmDelete
-              name=""
-              entityType={
-                "Secret Provider" + (selectedIds.length === 1 ? "" : "s")
+    <>
+      <Group>
+        {isAdmin && <CreateSecretProvider />}
+        {isAdmin && (
+          <ConfirmDelete
+            name=""
+            entityType={
+              "Secret Provider" + (selectedIds.length === 1 ? "" : "s")
+            }
+            onConfirm={async () => {
+              if (selectedIds.length) {
+                await batchDelete({ ids: selectedIds });
               }
-              onConfirm={async () => {
-                if (selectedIds.length) {
-                  await batchDelete({ ids: selectedIds });
-                }
-              }}
-              disabled={!selectedIds.length}
-              info={
-                <>
-                  <Text fw="bold" fz="lg">
-                    To Delete:
-                  </Text>
-                  <List>
-                    {selectedIds.map((id) => (
-                      <List.Item key={id}>{byId?.[id]}</List.Item>
-                    ))}
-                  </List>
-                </>
-              }
-              note="The providers move to the Archive, releasing their environments, where they can be restored or permanently deleted."
-            />
-          )}
-          <SearchInput value={search} onSearch={setSearch} />
+            }}
+            disabled={!selectedIds.length}
+            info={
+              <>
+                <Text fw="bold" fz="lg">
+                  To Delete:
+                </Text>
+                <List>
+                  {selectedIds.map((id) => (
+                    <List.Item key={id}>{byId?.[id]}</List.Item>
+                  ))}
+                </List>
+              </>
+            }
+            note="The providers move to the Archive, releasing their environments, where they can be restored or permanently deleted."
+          />
+        )}
+        <SearchInput value={search} onSearch={setSearch} />
 
-          <TablePagination page={page} setPage={setPage} count={data?.length} />
-        </>
-      }
-    >
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
       {Table}
-    </Page>
+    </>
   );
 };
 

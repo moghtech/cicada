@@ -1,7 +1,6 @@
 import { fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
-  CREDENTIAL_SOURCE_DESCRIPTIONS,
   CreateSecretProviderValues,
   CredentialSource,
   KIND_MODULES,
@@ -29,6 +28,7 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus, X } from "lucide-react";
 import { useState } from "react";
+import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/encryption-key";
 
 const EMPTY_DRAFT: CreateSecretProviderValues = {
   name: "",
@@ -149,7 +149,7 @@ function CreateSecretProviderForm({
 
   return (
     <Stack
-      gap="sm"
+      gap="md"
       onClick={(e) => e.stopPropagation()}
       mah="calc(100vh - 300px)"
       pr="8px"

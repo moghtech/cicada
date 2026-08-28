@@ -1,6 +1,6 @@
 import { useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/secret-provider";
+import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/encryption-key";
 import type { CredentialSource } from "@/lib/kind-modules";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {
@@ -155,7 +155,7 @@ function CreateFilesystemProviderForm({
 
   return (
     <Stack
-      gap="sm"
+      gap="md"
       onClick={(e) => e.stopPropagation()}
       mah="calc(100vh - 300px)"
       pr="8px"

@@ -25,17 +25,13 @@ const Node = lazy(() => import("@/pages/node"));
 const Checkpoint = lazy(() => import("@/pages/checkpoint"));
 const Secrets = lazy(() => import("@/pages/secrets"));
 const Secret = lazy(() => import("@/pages/secret"));
-const SecretProviders = lazy(() => import("@/pages/secret-providers"));
-const FilesystemProviders = lazy(
-  () => import("@/pages/filesystem-providers"),
-);
+const Providers = lazy(() => import("@/pages/providers"));
 const FilesystemProvider = lazy(() => import("@/pages/filesystem-provider"));
 const SecretProvider = lazy(() => import("@/pages/secret-provider"));
 const EncryptionKeys = lazy(() => import("@/pages/encryption-keys"));
 const EncryptionKey = lazy(() => import("@/pages/encryption-key"));
 const UserDisabled = lazy(() => import("@/pages/user-disabled"));
 const Archive = lazy(() => import("@/pages/archive"));
-const Logs = lazy(() => import("@/pages/logs"));
 
 export const Router = () => {
   // Handle exchange token loop to avoid showing login flash
@@ -63,6 +59,16 @@ export const Router = () => {
             <Route path="filesystems" element={<Filesystems />} />
             <Route path="filesystems/:filesystem" element={<Node />} />
             <Route path="filesystems/:filesystem/:inode" element={<Node />} />
+            <Route
+              path="filesystem-providers/:filesystemProvider"
+              element={<FilesystemProvider />}
+            />
+            <Route path="secrets" element={<Secrets />} />
+            <Route path="secrets/:secret" element={<Secret />} />
+            <Route
+              path="secret-providers/:secretProvider"
+              element={<SecretProvider />}
+            />
             <Route path="checkpoints/:checkpoint" element={<Checkpoint />} />
             <Route path="profile" element={<Profile />} />
             <Route path="access" element={<Access />} />
@@ -71,28 +77,13 @@ export const Router = () => {
               path="onboarding-keys/:onboardingKey"
               element={<OnboardingKey />}
             />
+            <Route path="providers" element={<Providers />} />
             <Route path="encryption-keys" element={<EncryptionKeys />} />
             <Route
               path="encryption-keys/:encryptionKey"
               element={<EncryptionKey />}
             />
-            <Route path="secrets" element={<Secrets />} />
-            <Route path="secret-providers" element={<SecretProviders />} />
-            <Route
-              path="secret-providers/:secretProvider"
-              element={<SecretProvider />}
-            />
-            <Route
-              path="filesystem-providers"
-              element={<FilesystemProviders />}
-            />
-            <Route
-              path="filesystem-providers/:filesystemProvider"
-              element={<FilesystemProvider />}
-            />
             <Route path="archive" element={<Archive />} />
-            <Route path="logs" element={<Logs />} />
-            <Route path="secrets/:secret" element={<Secret />} />
           </Route>
         </Route>
       </Routes>

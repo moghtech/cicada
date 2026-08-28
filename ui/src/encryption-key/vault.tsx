@@ -38,7 +38,7 @@ export const Vault: EncryptionKeyKindModule = {
   // disaster recovery backup in case Vault access is ever lost.
   showCreatedKey: true,
   initializable: true,
-  Fields: ({ form, credentialSource }) => (
+  Fields: ({ form, credentialSource, credentialSelect }) => (
     <>
       <TextInput
         {...form.getInputProps("endpoint")}
@@ -53,6 +53,7 @@ export const Vault: EncryptionKeyKindModule = {
         placeholder="Log in via AppRole instead of a static token"
         key={form.key("kms_id")}
       />
+      {credentialSelect}
       {credentialSource === "Database" ? (
         <PasswordInput
           {...form.getInputProps("credential")}

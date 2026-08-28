@@ -23,15 +23,14 @@ export default function Sidebar({ close }: { close: () => void }) {
     location.pathname.startsWith("/devices") ||
     location.pathname.startsWith("/onboarding-keys") ||
     location.pathname.startsWith("/policies");
+  const providersPage =
+    location.pathname.startsWith("/providers") ||
+    location.pathname.startsWith("/filesystem-providers") ||
+    location.pathname.startsWith("/secret-providers");
   const encryptionPage = location.pathname.startsWith("/encryption-keys");
   const secretPage = location.pathname.startsWith("/secrets");
-  const providerPage = location.pathname.startsWith("/secret-providers");
-  const filesystemProviderPage = location.pathname.startsWith(
-    "/filesystem-providers",
-  );
   const filesystemPage = location.pathname.startsWith("/filesystems");
   const archivePage = location.pathname.startsWith("/archive");
-  const logsPage = location.pathname.startsWith("/logs");
   const { filesystem: selectedFilesystem, inode: _selectedInode } =
     useParams() as {
       filesystem?: string;
@@ -78,28 +77,20 @@ export default function Sidebar({ close }: { close: () => void }) {
             Secrets
           </SidebarLink>
           <SidebarLink
-            selected={providerPage}
-            to="/secret-providers"
-            icon={ICONS.SecretProvider}
-            close={close}
-          >
-            Providers
-          </SidebarLink>
-          <SidebarLink
-            selected={filesystemProviderPage}
-            to="/filesystem-providers"
-            icon={ICONS.FilesystemProvider}
-            close={close}
-          >
-            File Providers
-          </SidebarLink>
-          <SidebarLink
             selected={encryptionPage}
             to="/encryption-keys"
             icon={ICONS.EncryptionKey}
             close={close}
           >
             Encryption
+          </SidebarLink>
+          <SidebarLink
+            selected={providersPage}
+            to="/providers"
+            icon={ICONS.Provider}
+            close={close}
+          >
+            Providers
           </SidebarLink>
           {isAdmin && (
             <SidebarLink
@@ -109,16 +100,6 @@ export default function Sidebar({ close }: { close: () => void }) {
               close={close}
             >
               Access
-            </SidebarLink>
-          )}
-          {isAdmin && (
-            <SidebarLink
-              selected={logsPage}
-              to="/logs"
-              icon={ICONS.Log}
-              close={close}
-            >
-              Logs
             </SidebarLink>
           )}
 

@@ -1,5 +1,5 @@
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, Page, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import {
   Badge,
   Group,
@@ -175,7 +175,10 @@ export default function LogsPage() {
                 >
                   <Group gap="xs" wrap="nowrap" w="fit-content">
                     <Icon size="1rem" />
-                    <Text className="text-ellipsis" maw={{ base: 150, lg: 250 }}>
+                    <Text
+                      className="text-ellipsis"
+                      maw={{ base: 150, lg: 250 }}
+                    >
                       {target.name ?? target.id}
                     </Text>
                   </Group>
@@ -212,54 +215,47 @@ export default function LogsPage() {
   );
 
   return (
-    <Page
-      title="Logs"
-      icon={ICONS.Log}
-      actions={
-        <>
-          <Select
-            data={Object.values(Types.LogOperation)}
-            value={operations[0] ?? null}
-            onChange={(operation) =>
-              setOperations(operation ? [operation] : [])
-            }
-            placeholder="All operations"
-            clearable
-            w={{ base: "100%", sm: 150 }}
-          />
-          <UserMultiSelector
-            value={users}
-            onChange={setUsers}
-            placeholder="All users"
-            w={{ base: "100%", sm: 180 }}
-          />
-          <DeviceMultiSelector
-            value={devices}
-            onChange={setDevices}
-            placeholder="All devices"
-            w={{ base: "100%", sm: 180 }}
-          />
-          <FilesystemMultiSelector
-            value={filesystems}
-            onChange={setFilesystems}
-            placeholder="All filesystems"
-            w={{ base: "100%", sm: 180 }}
-          />
-          <MultiSelect
-            data={Object.values(Types.LogTargetKind)}
-            value={kinds}
-            onChange={setKinds}
-            placeholder="All target kinds"
-            clearable
-            w={{ base: "100%", sm: 180 }}
-          />
-          <SearchInput value={search} onSearch={setSearch} />
+    <>
+      <Group>
+        <Select
+          data={Object.values(Types.LogOperation)}
+          value={operations[0] ?? null}
+          onChange={(operation) => setOperations(operation ? [operation] : [])}
+          placeholder="All operations"
+          clearable
+          w={{ base: "100%", sm: 150 }}
+        />
+        <UserMultiSelector
+          value={users}
+          onChange={setUsers}
+          placeholder="All users"
+          w={{ base: "100%", sm: 180 }}
+        />
+        <DeviceMultiSelector
+          value={devices}
+          onChange={setDevices}
+          placeholder="All devices"
+          w={{ base: "100%", sm: 180 }}
+        />
+        <FilesystemMultiSelector
+          value={filesystems}
+          onChange={setFilesystems}
+          placeholder="All filesystems"
+          w={{ base: "100%", sm: 180 }}
+        />
+        <MultiSelect
+          data={Object.values(Types.LogTargetKind)}
+          value={kinds}
+          onChange={setKinds}
+          placeholder="All target kinds"
+          clearable
+          w={{ base: "100%", sm: 180 }}
+        />
+        <SearchInput value={search} onSearch={setSearch} />
 
-          <TablePagination page={page} setPage={setPage} count={data?.length} />
-        </>
-      }
-    >
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
       {Table}
-    </Page>
+    </>
   );
 }

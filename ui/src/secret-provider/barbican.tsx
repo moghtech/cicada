@@ -23,7 +23,7 @@ export const Barbican: SecretProviderKindModule = {
     auth_endpoint: (auth_endpoint) =>
       auth_endpoint?.trim()
         ? null
-        : "Keystone endpoint is required for Barbican providers",
+        : "Keystone auth endpoint is required for Barbican providers",
     credential_id: (credential_id) =>
       credential_id?.trim()
         ? null
@@ -45,7 +45,7 @@ export const Barbican: SecretProviderKindModule = {
       <TextInput
         {...form.getInputProps("auth_endpoint")}
         withAsterisk
-        label="Keystone Endpoint"
+        label="Keystone Auth Endpoint"
         placeholder="https://keystone.example.com:5000"
         key={form.key("auth_endpoint")}
       />
@@ -77,19 +77,17 @@ export const Barbican: SecretProviderKindModule = {
     <>
       <InfoRow label="Key Manager Endpoint">{provider.endpoint}</InfoRow>
       {provider.auth_endpoint && (
-        <InfoRow label="Keystone Endpoint">{provider.auth_endpoint}</InfoRow>
+        <InfoRow label="Keystone Auth Endpoint">
+          {provider.auth_endpoint}
+        </InfoRow>
       )}
       {provider.credential_id && (
         <InfoRow label="App Credential ID">
           <CopyText content={provider.credential_id} />
         </InfoRow>
       )}
-      <CredentialInfo
-        provider={provider}
-        fileLabel="Credential Secret File"
-      />
-      {(provider.path ||
-        provider.mode === Types.SecretProviderMode.Map) && (
+      <CredentialInfo provider={provider} fileLabel="Credential Secret File" />
+      {(provider.path || provider.mode === Types.SecretProviderMode.Map) && (
         <InfoRow
           label={
             provider.mode === Types.SecretProviderMode.Map

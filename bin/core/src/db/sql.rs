@@ -273,7 +273,7 @@ pub struct Page {
 
 impl Page {
   /// The page size for requests which don't specify one.
-  pub const DEFAULT_LIMIT: u32 = 50;
+  pub const DEFAULT_LIMIT: u32 = 30;
 
   /// The full list, pagination disabled, for internal callers
   /// which need every row (permission checks, key rotation, tests).
