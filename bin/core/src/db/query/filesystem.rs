@@ -27,12 +27,14 @@ pub async fn list_all_filesystems(
   page: Page,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
   let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("name", 3, terms);
+  let terms_sql = terms_clause("f.name", 3, terms);
   bind_terms(
     query_dyn(format!(
-      "SELECT * FROM filesystems
-       WHERE archived IS NULL{terms_sql}
-       ORDER BY LOWER(name), name
+      "SELECT f.*, fp.provider_id FROM filesystems f
+       LEFT JOIN filesystem_provider_filesystems fp
+         ON fp.filesystem = f.id
+       WHERE f.archived IS NULL{terms_sql}
+       ORDER BY LOWER(f.name), f.name
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
@@ -61,10 +63,12 @@ pub async fn list_archived_filesystems(
   let terms_sql = terms_clause("f.name", 4, terms);
   bind_terms(
     query_dyn(format!(
-      "SELECT f.*,
+      "SELECT f.*, fp.provider_id,
        COALESCE(c.folders, 0) AS folders,
        COALESCE(c.files, 0) AS files
      FROM filesystems f
+     LEFT JOIN filesystem_provider_filesystems fp
+       ON fp.filesystem = f.id
      LEFT JOIN (
        SELECT filesystem,
          COUNT(*) FILTER (WHERE kind = 'Folder') AS folders,
@@ -113,8 +117,10 @@ pub async fn get_filesystem(
   id_or_name: String,
 ) -> mogh_error::Result<FilesystemRecord> {
   sqlx::query(
-    "SELECT * FROM filesystems
-     WHERE (id = $1 OR name = $2) AND archived IS NULL",
+    "SELECT f.*, fp.provider_id FROM filesystems f
+     LEFT JOIN filesystem_provider_filesystems fp
+       ON fp.filesystem = f.id
+     WHERE (f.id = $1 OR f.name = $2) AND f.archived IS NULL",
   )
   .bind(maybe_id::<FilesystemId>(&id_or_name))
   .bind(&id_or_name)

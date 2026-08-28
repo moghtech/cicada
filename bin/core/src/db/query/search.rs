@@ -44,6 +44,7 @@ pub async fn search(
       encryption_keys: Vec::new(),
       secrets: Vec::new(),
       secret_providers: Vec::new(),
+      filesystem_providers: Vec::new(),
       filesystems: Vec::new(),
       nodes: Vec::new(),
       policies: Vec::new(),
@@ -56,6 +57,7 @@ pub async fn search(
   let (
     encryption_keys,
     secret_providers,
+    filesystem_providers,
     secrets,
     filesystem_rows,
     nodes,
@@ -72,6 +74,15 @@ pub async fn search(
     .fetch_all(pool()),
     query_dyn(format!(
       "SELECT * FROM secret_providers
+         WHERE archived IS NULL
+           AND (name ILIKE $1 OR name % $2)
+         {RANKING}"
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .fetch_all(pool()),
+    query_dyn(format!(
+      "SELECT * FROM filesystem_providers
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
@@ -139,6 +150,13 @@ pub async fn search(
     secrets: secrets
       .iter()
       .map(secret_list_item)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
+    // Search results skip claim hydration.
+    filesystem_providers: filesystem_providers
+      .iter()
+      .map(|row| {
+        crate::db::row::filesystem_provider_record(row, Vec::new())
+      })
       .collect::<mogh_error::Result<Vec<_>>>()?,
     secret_providers: secret_providers
       .iter()

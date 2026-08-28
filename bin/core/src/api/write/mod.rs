@@ -24,6 +24,7 @@ pub mod checkpoint;
 pub mod device;
 pub mod encryption_key;
 pub mod filesystem;
+pub mod filesystem_provider;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
@@ -33,6 +34,19 @@ pub mod user;
 
 pub struct WriteArgs {
   client: Client,
+}
+
+/// Trim an optional request string, mapping whitespace-only to
+/// None. Shared by the write handlers' field normalization.
+pub(crate) fn trimmed(field: Option<String>) -> Option<String> {
+  field.and_then(|field| {
+    let trimmed = field.trim();
+    if trimmed.is_empty() {
+      None
+    } else {
+      Some(trimmed.to_string())
+    }
+  })
 }
 
 #[typeshare]
@@ -99,6 +113,21 @@ pub enum WriteRequest {
   DeleteSecret(DeleteSecret),
   BatchDeleteSecrets(BatchDeleteSecrets),
   RestoreSecret(RestoreSecret),
+
+  // ==== FILESYSTEM PROVIDER ====
+  CreateFilesystemProvider(CreateFilesystemProvider),
+  UpdateFilesystemProvider(UpdateFilesystemProvider),
+  UpdateFilesystemProviderEncryptionKey(
+    UpdateFilesystemProviderEncryptionKey,
+  ),
+  RotateFilesystemProviderEnvelopeKey(
+    RotateFilesystemProviderEnvelopeKey,
+  ),
+  RefreshFilesystemProvider(RefreshFilesystemProvider),
+  TestFilesystemProvider(TestFilesystemProvider),
+  DeleteFilesystemProvider(DeleteFilesystemProvider),
+  BatchDeleteFilesystemProviders(BatchDeleteFilesystemProviders),
+  RestoreFilesystemProvider(RestoreFilesystemProvider),
 
   // ==== SECRET PROVIDER ====
   CreateSecretProvider(CreateSecretProvider),
@@ -244,6 +273,35 @@ impl WriteRequest {
         return AuditTarget::ids(Secret, &r.ids);
       }
       RestoreSecret(r) => AuditTarget::id(Secret, &r.id),
+
+      // ==== FILESYSTEM PROVIDER ====
+      CreateFilesystemProvider(r) => {
+        AuditTarget::name(FilesystemProvider, &r.name)
+      }
+      UpdateFilesystemProvider(r) => {
+        AuditTarget::id(FilesystemProvider, &r.id)
+      }
+      UpdateFilesystemProviderEncryptionKey(r) => {
+        AuditTarget::id(FilesystemProvider, &r.id)
+      }
+      RotateFilesystemProviderEnvelopeKey(r) => {
+        AuditTarget::id(FilesystemProvider, &r.id)
+      }
+      RefreshFilesystemProvider(r) => {
+        AuditTarget::id(FilesystemProvider, &r.id)
+      }
+      TestFilesystemProvider(r) => {
+        AuditTarget::id(FilesystemProvider, &r.id)
+      }
+      DeleteFilesystemProvider(r) => {
+        AuditTarget::id(FilesystemProvider, &r.id)
+      }
+      BatchDeleteFilesystemProviders(r) => {
+        return AuditTarget::ids(FilesystemProvider, &r.ids);
+      }
+      RestoreFilesystemProvider(r) => {
+        AuditTarget::id(FilesystemProvider, &r.id)
+      }
 
       // ==== SECRET PROVIDER ====
       CreateSecretProvider(r) => {

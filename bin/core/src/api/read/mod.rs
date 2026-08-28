@@ -32,6 +32,7 @@ pub mod counts;
 pub mod device;
 pub mod encryption_key;
 pub mod filesystem;
+pub mod filesystem_provider;
 pub mod group;
 pub mod log;
 pub mod node;
@@ -112,6 +113,11 @@ enum ReadRequest {
   ListArchivedSecretProviders(ListArchivedSecretProviders),
   GetSecretProvider(GetSecretProvider),
 
+  // ==== FILESYSTEM PROVIDER ====
+  ListFilesystemProviders(ListFilesystemProviders),
+  ListArchivedFilesystemProviders(ListArchivedFilesystemProviders),
+  GetFilesystemProvider(GetFilesystemProvider),
+
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys(ListEncryptionKeys),
   ListArchivedEncryptionKeys(ListArchivedEncryptionKeys),
@@ -132,14 +138,28 @@ impl ReadRequest {
     use ReadRequest::*;
     let target = match self {
       // Requests addressing no particular resource.
-      GetVersion(_) | GetCoreInfo(_) | Search(_) | GetCounts(_)
-      | ListGroups(_) | ListUsers(_) | ListDevices(_)
-      | ListOnboardingKeys(_) | ListPolicies(_)
-      | ListFilesystems(_) | ListArchivedFilesystems(_)
-      | ListArchivedNodes(_) | ListSecrets(_) | ListEnvironments(_)
-      | ListArchivedSecrets(_) | ListSecretProviders(_)
-      | ListArchivedSecretProviders(_) | ListEncryptionKeys(_)
-      | ListArchivedEncryptionKeys(_) | ListApiKeys(_)
+      GetVersion(_)
+      | GetCoreInfo(_)
+      | Search(_)
+      | GetCounts(_)
+      | ListGroups(_)
+      | ListUsers(_)
+      | ListDevices(_)
+      | ListOnboardingKeys(_)
+      | ListPolicies(_)
+      | ListFilesystems(_)
+      | ListArchivedFilesystems(_)
+      | ListArchivedNodes(_)
+      | ListSecrets(_)
+      | ListEnvironments(_)
+      | ListArchivedSecrets(_)
+      | ListSecretProviders(_)
+      | ListArchivedSecretProviders(_)
+      | ListFilesystemProviders(_)
+      | ListArchivedFilesystemProviders(_)
+      | ListEncryptionKeys(_)
+      | ListArchivedEncryptionKeys(_)
+      | ListApiKeys(_)
       | ListLogs(_) => None,
 
       GetUsername(r) => {
@@ -184,8 +204,9 @@ impl ReadRequest {
         .collect();
       }
       GetEnvironment(r) => AuditTarget::name(Environment, &r.name),
-      GetSecretProvider(r) => {
-        AuditTarget::id(SecretProvider, &r.id)
+      GetSecretProvider(r) => AuditTarget::id(SecretProvider, &r.id),
+      GetFilesystemProvider(r) => {
+        AuditTarget::id(FilesystemProvider, &r.id)
       }
       GetEncryptionKey(r) => AuditTarget::id(EncryptionKey, &r.id),
       GetEncryptionKeyUsage(r) => {

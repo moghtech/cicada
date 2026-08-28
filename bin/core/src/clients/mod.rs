@@ -10,6 +10,7 @@ use mogh_error::anyhow::{Context as _, anyhow};
 use serde::{Deserialize, Serialize};
 
 pub mod barbican;
+pub mod git;
 pub mod okms;
 pub mod vault;
 

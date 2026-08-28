@@ -33,6 +33,10 @@ mod write {
     read::list_filesystems,
     read::get_filesystem,
     read::list_archived_filesystems,
+    // FILESYSTEM PROVIDER
+    read::list_filesystem_providers,
+    read::list_archived_filesystem_providers,
+    read::get_filesystem_provider,
     // NODE
     read::list_nodes,
     read::get_node,
@@ -123,6 +127,16 @@ mod write {
     write::delete_secret,
     write::batch_delete_secrets,
     write::restore_secret,
+    // FILESYSTEM PROVIDER
+    write::create_filesystem_provider,
+    write::update_filesystem_provider,
+    write::update_filesystem_provider_encryption_key,
+    write::rotate_filesystem_provider_envelope_key,
+    write::refresh_filesystem_provider,
+    write::test_filesystem_provider,
+    write::delete_filesystem_provider,
+    write::batch_delete_filesystem_providers,
+    write::restore_filesystem_provider,
     // SECRET PROVIDER
     write::create_secret_provider,
     write::update_secret_provider,

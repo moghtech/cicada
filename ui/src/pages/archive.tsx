@@ -26,6 +26,7 @@ type ArchivedType =
   | "File"
   | "Secret"
   | "Secret Provider"
+  | "Filesystem Provider"
   | "Encryption Key";
 
 /** One row of the unified archive: an archived filesystem, the root
@@ -74,6 +75,7 @@ const TYPE_ICONS: Record<ArchivedType, (props: { size: string }) => ReactNode> =
     File: ICONS.File,
     Secret: ICONS.Secret,
     "Secret Provider": ICONS.SecretProvider,
+    "Filesystem Provider": ICONS.FilesystemProvider,
     "Encryption Key": ICONS.EncryptionKey,
   };
 
@@ -133,6 +135,11 @@ export default function ArchivePage() {
     { limit: 0 },
     { enabled: isAdmin },
   );
+  const { data: archivedFilesystemProviders } = useRead(
+    "ListArchivedFilesystemProviders",
+    { limit: 0 },
+    { enabled: isAdmin },
+  );
   const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
   const filesystemName = useMemo(
     () =>
@@ -176,6 +183,13 @@ export default function ArchivePage() {
         location: provider.kind,
         archived: provider.archived,
       })) ?? []),
+      ...(archivedFilesystemProviders?.map((provider) => ({
+        type: "Filesystem Provider" as const,
+        id: provider.id,
+        name: provider.name,
+        location: provider.kind,
+        archived: provider.archived,
+      })) ?? []),
       ...(archivedEncryptionKeys?.map((key) => ({
         type: "Encryption Key" as const,
         id: key.id,
@@ -193,6 +207,7 @@ export default function ArchivePage() {
     archivedNodes,
     archivedSecrets,
     archivedSecretProviders,
+    archivedFilesystemProviders,
     archivedEncryptionKeys,
     filesystemName,
   ]);
@@ -204,12 +219,15 @@ export default function ArchivePage() {
       ["ListArchivedSecrets"],
       ["ListArchivedEncryptionKeys"],
       ["ListArchivedSecretProviders"],
+      ["ListArchivedFilesystemProviders"],
       ["ListFilesystems"],
       ["ListNodes"],
       ["ListSecrets"],
       ["ListEnvironments"],
       ["ListEncryptionKeys"],
       ["ListSecretProviders"],
+      ["ListFilesystemProviders"],
+      ["GetFilesystem"],
     );
 
   const { mutate: restoreFilesystem, isPending: restoreFilesystemPending } =
@@ -261,6 +279,19 @@ export default function ArchivePage() {
   });
 
   const {
+    mutate: restoreFilesystemProvider,
+    isPending: restoreFilesystemProviderPending,
+  } = useWrite("RestoreFilesystemProvider", {
+    onSuccess: (provider) => {
+      notifications.show({
+        message: `Restored filesystem provider ${provider.name}.`,
+        color: "green",
+      });
+      invalidateArchive();
+    },
+  });
+
+  const {
     mutate: restoreEncryptionKey,
     isPending: restoreEncryptionKeyPending,
   } = useWrite("RestoreEncryptionKey", {
@@ -304,6 +335,12 @@ export default function ArchivePage() {
     onSuccess: (provider) => purged(`secret provider ${provider.name}`),
   });
   const {
+    mutateAsync: purgeFilesystemProvider,
+    isPending: purgeFilesystemProviderPending,
+  } = useWrite("DeleteFilesystemProvider", {
+    onSuccess: (provider) => purged(`filesystem provider ${provider.name}`),
+  });
+  const {
     mutateAsync: purgeEncryptionKey,
     isPending: purgeEncryptionKeyPending,
   } = useWrite("DeleteEncryptionKey", {
@@ -314,6 +351,7 @@ export default function ArchivePage() {
     purgeNodePending ||
     purgeSecretPending ||
     purgeSecretProviderPending ||
+    purgeFilesystemProviderPending ||
     purgeEncryptionKeyPending;
 
   // Scopes the loading spinner to the row actually being restored.
@@ -327,6 +365,8 @@ export default function ArchivePage() {
         return restoreSecret({ id: row.id });
       case "Secret Provider":
         return restoreSecretProvider({ id: row.id });
+      case "Filesystem Provider":
+        return restoreFilesystemProvider({ id: row.id });
       case "Encryption Key":
         return restoreEncryptionKey({ id: row.id });
       default:
@@ -338,6 +378,7 @@ export default function ArchivePage() {
     restoreNodePending ||
     restoreSecretPending ||
     restoreSecretProviderPending ||
+    restoreFilesystemProviderPending ||
     restoreEncryptionKeyPending;
 
   const purge = async (row: ArchivedRow) => {
@@ -348,6 +389,8 @@ export default function ArchivePage() {
         return await purgeSecret({ id: row.id });
       case "Secret Provider":
         return await purgeSecretProvider({ id: row.id });
+      case "Filesystem Provider":
+        return await purgeFilesystemProvider({ id: row.id });
       case "Encryption Key":
         return await purgeEncryptionKey({ id: row.id });
       default:
@@ -375,6 +418,13 @@ export default function ArchivePage() {
           </Text>
         ) : undefined;
       }
+      case "Filesystem Provider":
+        return (
+          <Text>
+            The claimed filesystems are released and become editable through
+            the API again. Their files remain.
+          </Text>
+        );
       default:
         return undefined;
     }

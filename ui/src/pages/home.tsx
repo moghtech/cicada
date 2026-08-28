@@ -39,6 +39,13 @@ export default function HomePage() {
       description: "Resolve secrets from external managers",
     },
     {
+      title: "Filesystem Providers",
+      icon: ICONS.FilesystemProvider,
+      path: "/filesystem-providers",
+      count: counts?.filesystem_providers,
+      description: "Sync filesystems from git repositories",
+    },
+    {
       title: "Encryption Keys",
       icon: ICONS.EncryptionKey,
       path: "/encryption-keys",

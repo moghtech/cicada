@@ -34,6 +34,7 @@ import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmFileSave from "@/components/confirm-file-save";
 import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
+import ManagedByProvider from "@/components/managed-by-provider";
 
 /**
  * View model for the file Config component.
@@ -147,6 +148,11 @@ export default function FilePage({
   const useInterpolatedNode =
     interpolated && !interpolatedErrorMessage && !!interpolatedNode;
 
+  // A filesystem claimed by a filesystem provider changes through
+  // the repository: the file's contents, name and permission are
+  // read only here.
+  const managed = !!filesystem?.provider;
+
   return (
     <EntityPage
       backTo={
@@ -160,8 +166,10 @@ export default function FilePage({
         state="File"
         icon={ICONS.File}
         intent={node?.data === null ? "Critical" : "Good"}
-        onRename={async (name) =>
-          node && (await updateNode({ id: node?.id, name }))
+        onRename={
+          managed
+            ? undefined
+            : async (name) => node && (await updateNode({ id: node?.id, name }))
         }
         action={
           <ConfirmDelete
@@ -170,11 +178,12 @@ export default function FilePage({
             note="The file moves to the Archive, where it can be restored or permanently deleted."
             onConfirm={async () => node && deleteNode({ id: node.id })}
             loading={deleteNodePending}
-            disabled={false}
+            disabled={managed}
             iconOnly
           />
         }
       />
+      <ManagedByProvider filesystem={filesystem} />
       <Group>
         <Button
           leftSection={<History size="1rem" />}
@@ -185,7 +194,9 @@ export default function FilePage({
         >
           Reset
         </Button>
-        <ConfirmFileSave node={node} data={data} setEdit={setEdit} />
+        {!managed && (
+          <ConfirmFileSave node={node} data={data} setEdit={setEdit} />
+        )}
         <Group gap="xs">
           <EnvironmentMultiSelector
             value={environments}
@@ -297,9 +308,11 @@ export default function FilePage({
                   : (node.data ?? "")
               }
               onValueChange={
-                useInterpolatedNode ? undefined : (data) => setEdit({ data })
+                useInterpolatedNode || managed
+                  ? undefined
+                  : (data) => setEdit({ data })
               }
-              readOnly={useInterpolatedNode}
+              readOnly={useInterpolatedNode || managed}
             />
 
             <CheckpointTable target={{ type: "Node", id: node.id }} />
@@ -330,17 +343,24 @@ export default function FilePage({
           disabled={false}
           groups={{
             "": [
-              {
-                label: "Permission",
-                labelHidden: true,
-                fields: {
-                  perm: {
-                    label: "Permission",
-                    description: "The file permission, as an octal like 0o644.",
-                    placeholder: "0o644",
-                  },
-                },
-              },
+              // The permission comes from the repository (the
+              // executable bit) on a managed filesystem.
+              ...(managed
+                ? []
+                : [
+                    {
+                      label: "Permission",
+                      labelHidden: true,
+                      fields: {
+                        perm: {
+                          label: "Permission",
+                          description:
+                            "The file permission, as an octal like 0o644.",
+                          placeholder: "0o644",
+                        },
+                      },
+                    },
+                  ]),
               {
                 label: "Checkpointing",
                 labelHidden: true,

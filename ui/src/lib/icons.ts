@@ -29,6 +29,7 @@ import {
   Settings,
   Vault,
   ScrollText,
+  FolderGit2,
 } from "lucide-react";
 
 export const ICONS = {
@@ -46,6 +47,7 @@ export const ICONS = {
   EncryptionKey: KeySquare,
   Secret: SquareAsterisk,
   SecretProvider: Vault,
+  FilesystemProvider: FolderGit2,
   Log: ScrollText,
   Interpolation: SquareAsterisk,
   Permission: FileLock,

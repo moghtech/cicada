@@ -110,6 +110,7 @@ pub async fn encryption_key_in_use(
       OR EXISTS(SELECT 1 FROM secrets WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM checkpoints WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM secret_providers WHERE encryption_key = $1)
+      OR EXISTS(SELECT 1 FROM filesystem_providers WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM encryption_keys WHERE credential_encryption_key = $1)",
   )
   .bind(id_uuid(id)?)
@@ -597,7 +598,7 @@ pub async fn list_checkpoint_records_by_encryption_key(
 pub async fn repoint_encryption_key(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,
-) -> mogh_error::Result<(u64, u64, u64, u64)> {
+) -> mogh_error::Result<(u64, u64, u64, u64, u64)> {
   let from = id_uuid(from)?;
   let to = id_uuid(to)?;
   let filesystems = sqlx::query(
@@ -639,7 +640,23 @@ pub async fn repoint_encryption_key(
   .await
   .context("Failed to re-point secret provider encryption keys")?
   .rows_affected();
-  Ok((filesystems, nodes, secrets, secret_providers))
+  let filesystem_providers = sqlx::query(
+    "UPDATE filesystem_providers SET encryption_key = $2 \
+    WHERE encryption_key = $1 AND credential_data IS NULL",
+  )
+  .bind(from)
+  .bind(to)
+  .execute(pool())
+  .await
+  .context("Failed to re-point filesystem provider encryption keys")?
+  .rows_affected();
+  Ok((
+    filesystems,
+    nodes,
+    secrets,
+    secret_providers,
+    filesystem_providers,
+  ))
 }
 
 /// Batch [delete_encryption_key]: archived ids are deleted for

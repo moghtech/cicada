@@ -63,6 +63,26 @@ resource "cicada_secret" "db_password" {
 #   path = "secret/cicada"
 # }
 
+# Sync filesystems from a git repository. Commented out because
+# creating a filesystem provider verifies the repository is
+# reachable from Cicada Core, then runs the first sync.
+# resource "cicada_filesystem_provider" "repo" {
+#   name     = "tf-repo"
+#   endpoint = "https://github.com/org/configs.git"
+#   git_ref  = "main" # optional, defaults to the remote HEAD
+#   # At most one of `credential` (stored encrypted on the Cicada
+#   # database) / `token_path` (file on the Cicada Core host);
+#   # omit both for a public repository:
+#   credential = var.github_token
+#   # token_path = "/var/lib/cicada/github-token"
+#   filesystems = [
+#     # Each claim materializes one repo subfolder into one
+#     # filesystem. While claimed, the filesystem's files change
+#     # through commits, not the API.
+#     { filesystem = cicada_filesystem.app.id, subpath = "apps/web" },
+#   ]
+# }
+
 resource "cicada_policy" "app_readers" {
   name         = "tf-app-readers"
   groups       = ["app-servers"]

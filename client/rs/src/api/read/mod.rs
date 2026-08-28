@@ -15,6 +15,7 @@ mod onboarding_key;
 mod policy;
 mod search;
 mod secret;
+mod filesystem_provider;
 mod secret_provider;
 mod user;
 
@@ -31,6 +32,7 @@ pub use onboarding_key::*;
 pub use policy::*;
 pub use search::*;
 pub use secret::*;
+pub use filesystem_provider::*;
 pub use secret_provider::*;
 pub use user::*;
 

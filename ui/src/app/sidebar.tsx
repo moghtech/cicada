@@ -26,6 +26,9 @@ export default function Sidebar({ close }: { close: () => void }) {
   const encryptionPage = location.pathname.startsWith("/encryption-keys");
   const secretPage = location.pathname.startsWith("/secrets");
   const providerPage = location.pathname.startsWith("/secret-providers");
+  const filesystemProviderPage = location.pathname.startsWith(
+    "/filesystem-providers",
+  );
   const filesystemPage = location.pathname.startsWith("/filesystems");
   const archivePage = location.pathname.startsWith("/archive");
   const logsPage = location.pathname.startsWith("/logs");
@@ -81,6 +84,14 @@ export default function Sidebar({ close }: { close: () => void }) {
             close={close}
           >
             Providers
+          </SidebarLink>
+          <SidebarLink
+            selected={filesystemProviderPage}
+            to="/filesystem-providers"
+            icon={ICONS.FilesystemProvider}
+            close={close}
+          >
+            File Providers
           </SidebarLink>
           <SidebarLink
             selected={encryptionPage}

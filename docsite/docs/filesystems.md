@@ -19,6 +19,18 @@ Each node carries its own settings:
 
 Interpolation mode, checkpointing mode, and encryption key are also configured on the filesystem itself, as defaults. Files default to `Inherit` for the interpolation and checkpointing modes, so in the common case you set these once per filesystem and never think about them per file. Any individual file can override the default — for example, disabling interpolation on a file that legitimately contains `[[...]]` text, or pointing an especially sensitive file at a different encryption key.
 
+## Filesystem Providers
+
+A **Filesystem Provider** syncs a filesystem's contents from a git repository instead of the API, so config that already lives in git can be delivered — encrypted, access-controlled, and secret-interpolated — without maintaining it twice.
+
+A provider points at one https clone URL and **claims** one or more filesystems. Each claim maps a repo subfolder (or the repo root) onto its filesystem, optionally pinned to its own branch or tag; unpinned claims follow the provider's default ref (or the remote HEAD). A filesystem can only be claimed by one provider.
+
+Syncing materializes the repo contents as ordinary nodes: files are stored encrypted under the filesystem's default encryption key, interpolate secrets like any other file, and deliver through mounts unchanged. The executable bit maps to permission `0755` (everything else gets the defaults). The repository is the source of truth — while a filesystem is claimed, its file tree is read-only in the UI and API, and edits happen through commits. Files removed from the repo are archived, not destroyed. Filesystem-level settings (name, defaults, encryption key) stay editable.
+
+The repository is polled for changes (default every 300 seconds; `0` disables polling), and the **Refresh** action syncs immediately. Only changed files are re-encrypted on sync. A private repository's https token is stored like a [secret provider credential](./secrets.md#secret-providers): encrypted on the database under an encryption key, or read from a file on the Core host; public repositories need no credential at all.
+
+Deleting a provider archives it: syncing stops, but the claims keep their filesystems locked so half-stale trees aren't edited by accident. Restoring resumes syncing. Permanently deleting the provider from the archive releases the claims — the synced files remain, and become editable again.
+
 ## Deleting is archiving
 
 Deleting a file, folder, or filesystem moves it to the **archive** rather than destroying it. Archived data stays encrypted in the database and can be inspected or restored later. See [Checkpoints and Archive](./checkpoints.md).

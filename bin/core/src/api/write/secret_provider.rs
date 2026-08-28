@@ -15,7 +15,7 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::{WriteArgs, trimmed},
   db::{
     query::{
       self,
@@ -33,17 +33,6 @@ use crate::{
 
 /// The default TTL for provider value caching, in seconds.
 const DEFAULT_CACHE_TTL_SECS: u64 = 120;
-
-fn trimmed(field: Option<String>) -> Option<String> {
-  field.and_then(|f| {
-    let t = f.trim();
-    if t.is_empty() {
-      None
-    } else {
-      Some(t.to_string())
-    }
-  })
-}
 
 /// Trims the environment names, dropping empties and duplicates
 /// (a duplicate would conflict with the provider's own claim).

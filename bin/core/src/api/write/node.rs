@@ -37,6 +37,7 @@ use crate::{
     encrypt_data, rotate_checkpoint_encryption_keys,
     rotate_encryption_key, rotate_envelope_key,
   },
+  filesystem_providers::ensure_filesystem_not_managed,
   permission::{
     client_interpolation, ensure_client_filesystem_permission,
   },
@@ -53,6 +54,7 @@ impl Resolve<WriteArgs> for CreateNode {
       true,
     )
     .await?;
+    ensure_filesystem_not_managed(&self.filesystem).await?;
     // For files, resolve the filesystem / encryption key before
     // inserting, so a missing key does not leave behind an empty node.
     let file = if let NodeKind::File = self.kind {
@@ -154,10 +156,18 @@ impl Resolve<WriteArgs> for UpdateNode {
       query::node::get_node_list_item(self.id.clone()).await?;
     ensure_client_filesystem_permission(
       client,
-      node.filesystem,
+      node.filesystem.clone(),
       true,
     )
     .await?;
+    // Renames, reparenting and perm changes conflict with the
+    // synced tree; the per-node modes stay editable.
+    if self.name.is_some()
+      || self.perm.is_some()
+      || self.parent.is_some()
+    {
+      ensure_filesystem_not_managed(&node.filesystem).await?;
+    }
     let interpolation = client_interpolation(
       client,
       self.interpolated.unwrap_or_default(),
@@ -184,6 +194,7 @@ impl Resolve<WriteArgs> for UpdateNodeData {
       true,
     )
     .await?;
+    ensure_filesystem_not_managed(&node.filesystem).await?;
 
     let filesystem =
       query::filesystem::get_filesystem(node.filesystem.0.clone())
@@ -272,6 +283,7 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
       true,
     )
     .await?;
+    ensure_filesystem_not_managed(&node.filesystem).await?;
 
     let filesystem =
       query::filesystem::get_filesystem(node.filesystem.0.clone())
@@ -476,15 +488,21 @@ impl Resolve<WriteArgs> for MoveNode {
       query::node::get_node_list_item(self.id.clone()).await?;
     ensure_client_filesystem_permission(
       client,
-      node.filesystem,
+      node.filesystem.clone(),
       true,
     )
     .await?;
+    ensure_filesystem_not_managed(&node.filesystem).await?;
 
     // If moving filesystem, ensure also has write permission on this one.
     if let Some(filesystem) = self.filesystem.clone() {
-      ensure_client_filesystem_permission(client, filesystem, true)
-        .await?;
+      ensure_client_filesystem_permission(
+        client,
+        filesystem.clone(),
+        true,
+      )
+      .await?;
+      ensure_filesystem_not_managed(&filesystem).await?;
     }
 
     let interpolation = client_interpolation(
@@ -510,10 +528,11 @@ impl Resolve<WriteArgs> for DeleteNode {
       query::node::get_node_list_item(self.id.clone()).await?;
     ensure_client_filesystem_permission(
       client,
-      node.filesystem,
+      node.filesystem.clone(),
       true,
     )
     .await?;
+    ensure_filesystem_not_managed(&node.filesystem).await?;
     let deleted =
       query::node::delete_node(self.id, self.move_children).await?;
     let interpolation = client_interpolation(
@@ -534,6 +553,11 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let ids = if client.is_admin_user() {
+      for id in &self.ids {
+        let node =
+          query::node::get_node_list_item(id.clone()).await?;
+        ensure_filesystem_not_managed(&node.filesystem).await?;
+      }
       self.ids
     } else {
       // filter out any ids client doesn't
@@ -546,10 +570,11 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
             query::node::get_node_list_item(id.clone()).await?;
           ensure_client_filesystem_permission(
             client,
-            node.filesystem,
+            node.filesystem.clone(),
             true,
           )
           .await?;
+          ensure_filesystem_not_managed(&node.filesystem).await?;
           Result::<_, mogh_error::Error>::Ok(id)
         })
         .collect::<FuturesUnordered<_>>()
@@ -584,10 +609,11 @@ impl Resolve<WriteArgs> for RestoreNode {
       query::node::get_node_list_item(self.id.clone()).await?;
     ensure_client_filesystem_permission(
       client,
-      node.filesystem,
+      node.filesystem.clone(),
       true,
     )
     .await?;
+    ensure_filesystem_not_managed(&node.filesystem).await?;
     let restored = query::node::restore_node(self.id).await?;
     let interpolation = client_interpolation(
       client,
@@ -613,6 +639,8 @@ impl Resolve<WriteArgs> for CopyNode {
       true,
     )
     .await?;
+    // The copy lands in the same (source) filesystem.
+    ensure_filesystem_not_managed(&source.filesystem).await?;
     let filesystem =
       query::filesystem::get_filesystem(source.filesystem.0.clone())
         .await?;

@@ -8,6 +8,7 @@ use crate::{
     checkpoint::CheckpointListItem,
     encryption_key::{EncryptionKeyEntity, EncryptionKeyId},
     filesystem::FilesystemRecord,
+    filesystem_provider::FilesystemProviderRecord,
     node::NodeListItem,
     secret::SecretListItem,
     secret_provider::SecretProviderRecord,
@@ -171,6 +172,9 @@ pub struct GetEncryptionKeyUsageResponse {
   /// Secret providers whose inline credential is encrypted with
   /// this key.
   pub secret_providers: Vec<SecretProviderRecord>,
+  /// Filesystem providers whose inline credential is encrypted
+  /// with this key.
+  pub filesystem_providers: Vec<FilesystemProviderRecord>,
   /// Remote encryption keys whose inline KMS credential is
   /// encrypted with this key (as their bootstrap key).
   pub encryption_keys: Vec<EncryptionKeyEntity>,

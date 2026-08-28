@@ -11,6 +11,7 @@ mod clients;
 mod config;
 mod db;
 mod encryption;
+mod filesystem_providers;
 mod interpolate;
 mod permission;
 mod providers;
@@ -52,6 +53,12 @@ async fn app() -> mogh_error::Result<()> {
     tokio::spawn(
       crate::encryption::initialize_encryption_keys()
         .instrument(info_span!("InitializeEncryptionKeys")),
+    );
+
+    // Sync filesystem providers whose poll interval elapses.
+    tokio::spawn(
+      crate::filesystem_providers::poll_loop()
+        .instrument(info_span!("FilesystemProviderSync")),
     );
 
     mogh_error::Ok(())

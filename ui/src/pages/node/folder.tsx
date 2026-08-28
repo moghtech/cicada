@@ -29,6 +29,7 @@ import ResourceLink from "@/components/resource-link";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import NodeLink from "@/components/node-link";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
+import ManagedByProvider from "@/components/managed-by-provider";
 import { useNodeContextMenu } from "@/components/node-context-menu";
 import { nodeDragSourceProps, nodeDropTargetProps } from "@/lib/node-drag";
 import { TablePagination } from "@/components/pagination";
@@ -128,6 +129,10 @@ const FolderPage = ({
     },
   });
 
+  // A filesystem claimed by a filesystem provider changes through
+  // the repository: the node write controls are disabled.
+  const managed = !!filesystem?.provider;
+
   return (
     <EntityPage
       backTo={
@@ -142,11 +147,14 @@ const FolderPage = ({
         state={node ? "Folder" : "Filesystem"}
         icon={node ? ICONS.Folder : ICONS.Filesystem}
         intent="Good"
-        onRename={async (name) =>
-          node
-            ? await updateNode({ id: node?.id, name })
-            : filesystem &&
-              (await updateFilesystem({ id: filesystem?.id, name }))
+        onRename={
+          node && managed
+            ? undefined
+            : async (name) =>
+                node
+                  ? await updateNode({ id: node?.id, name })
+                  : filesystem &&
+                    (await updateFilesystem({ id: filesystem?.id, name }))
         }
         action={
           <ConfirmDelete
@@ -159,13 +167,15 @@ const FolderPage = ({
                 : filesystem && deleteFilesystem({ id: filesystem.id })
             }
             loading={node ? deleteFolderPending : deleteFilesystemPending}
-            disabled={false}
+            disabled={!!node && managed}
             iconOnly
           />
         }
       />
+      <ManagedByProvider filesystem={filesystem} />
       <Group>
         {filesystem &&
+          !managed &&
           Object.values(Types.NodeKind).map((kind) => (
             <CreateNode
               key={kind}
@@ -183,7 +193,7 @@ const FolderPage = ({
               await batchDelete({ ids: selectedIds });
             }
           }}
-          disabled={!selectedIds.length}
+          disabled={managed || !selectedIds.length}
           info={
             <>
               <Text fw="bold" fz="lg">

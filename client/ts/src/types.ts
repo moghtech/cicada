@@ -264,7 +264,149 @@ export interface EncryptionKeyEntity {
 /** Response for [BatchDeleteEncryptionKeys]. */
 export type BatchDeleteEncryptionKeysResponse = EncryptionKeyEntity[];
 
+export type FilesystemProviderId = string;
+
+/** The available kinds of external filesystem providers. */
+export enum FilesystemProviderKind {
+	/**
+	 * A Git repository fetched over https (authenticated with an
+	 * optional token) or from a local path.
+	 */
+	Git = "Git",
+}
+
+export type U64 = number;
+
 export type FilesystemId = string;
+
+/**
+ * One filesystem a provider populates: the repo subfolder it
+ * materializes, an optional ref override, and its sync status.
+ */
+export interface FilesystemClaim {
+	/** The claimed filesystem. */
+	filesystem: FilesystemId;
+	/**
+	 * The repo subfolder this filesystem materializes.
+	 * Empty = the repo root.
+	 */
+	subpath?: string;
+	/**
+	 * Branch / tag override for this claim.
+	 * Null = the provider's `git_ref`.
+	 */
+	git_ref?: string;
+	/**
+	 * The commit of the last successful sync.
+	 * Read-only: ignored on writes.
+	 */
+	synced_commit?: string;
+	/**
+	 * When this claim last synced successfully, as ISO8601
+	 * timestamp. Read-only: ignored on writes.
+	 */
+	last_sync?: Iso8601Timestamp;
+	/**
+	 * The error of this claim's last sync attempt (missing
+	 * subpath, unknown ref, archived filesystem). Read-only:
+	 * ignored on writes.
+	 */
+	last_error?: string;
+}
+
+/**
+ * An external source (a Git repository) populating whole
+ * filesystems by materialized sync.
+ * 
+ * A provider claims one or more filesystems; each claim maps a
+ * repo subfolder (at a branch / tag, or the remote HEAD) onto
+ * one filesystem, and Core reconciles the git tree into ordinary
+ * nodes — encrypted at rest and interpolation-eligible, so
+ * devices see plain files. Git is the source of truth: node-tree
+ * writes on claimed filesystems are rejected (filesystem-level
+ * settings stay editable), deletions in git archive nodes, and
+ * no checkpoints are written (git already is the history). A
+ * filesystem can be claimed by at most one provider.
+ * 
+ * The credential (an https token) is optional — public
+ * repositories need none — and stored either inline on the
+ * database (encrypted under `encryption_key`, the default) or as
+ * a file on the Core host referenced by `token_path` (allowing
+ * external rotation). Inline credentials are write-only over the
+ * API: records only expose `credential_set`.
+ */
+export interface FilesystemProviderRecord {
+	/** The unique filesystem provider id */
+	id: FilesystemProviderId;
+	/** The name of the filesystem provider. Must be unique. */
+	name: string;
+	/**
+	 * The kind of filesystem provider.
+	 * - Git
+	 */
+	kind: FilesystemProviderKind;
+	/**
+	 * The https clone URL,
+	 * eg. `https://github.com/org/configs.git`.
+	 */
+	endpoint: string;
+	/**
+	 * The default branch / tag claims sync from.
+	 * Null = the remote HEAD.
+	 */
+	git_ref?: string;
+	/** Seconds between automatic syncs. 0 = manual Refresh only. */
+	poll_interval_secs: U64;
+	/**
+	 * Whether an inline credential is stored (encrypted) on the
+	 * database. The credential itself is write-only and never
+	 * returned. When false and `token_path` is also null, the
+	 * repository is accessed anonymously.
+	 */
+	credential_set: boolean;
+	/**
+	 * The encryption key the inline credential is encrypted
+	 * under. Null when the provider uses `token_path` or no
+	 * credential.
+	 */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * Path to a file on the Core host containing the https token,
+	 * read on use so it can be rotated externally. Null when an
+	 * inline credential is stored (or none is needed).
+	 */
+	token_path?: string;
+	/**
+	 * The filesystems this provider populates, each from its own
+	 * repo subfolder.
+	 */
+	filesystems: FilesystemClaim[];
+	/**
+	 * When the repository was last fetched successfully, as
+	 * ISO8601 timestamp.
+	 */
+	last_fetch?: Iso8601Timestamp;
+	/**
+	 * The error of the last sync attempt, when it failed before
+	 * reaching the claims (unreachable remote, bad credentials).
+	 * Per-claim failures live on the claims instead.
+	 */
+	last_error?: string;
+	/**
+	 * When the filesystem provider was archived (moved to the
+	 * archive by a delete), as ISO8601 timestamp. Null for active
+	 * providers. Archived providers stop syncing but keep their
+	 * filesystem claims until restored or permanently deleted.
+	 */
+	archived?: Iso8601Timestamp;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [BatchDeleteFilesystemProviders]. */
+export type BatchDeleteFilesystemProvidersResponse = FilesystemProviderRecord[];
 
 /** Set the checkpointing mode for files */
 export enum CheckpointingMode {
@@ -321,6 +463,12 @@ export interface FilesystemRecord {
 	/** The filesystem default encryption key. */
 	encryption_key?: EncryptionKeyId;
 	/**
+	 * The filesystem provider claiming (and populating) this
+	 * filesystem, if any. Node-tree writes are rejected while
+	 * claimed; filesystem-level settings stay editable.
+	 */
+	provider?: FilesystemProviderId;
+	/**
 	 * When the filesystem was archived (moved to the archive by a
 	 * delete), as ISO8601 timestamp. Null for active filesystems.
 	 */
@@ -335,8 +483,6 @@ export interface FilesystemRecord {
 export type BatchDeleteFilesystemsResponse = FilesystemRecord[];
 
 export type NodeId = string;
-
-export type U64 = number;
 
 /** Nodes can be either folders or files. */
 export enum NodeKind {
@@ -385,6 +531,12 @@ export interface NodeEntity {
 	 * the encryption key is not initialized.
 	 */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * The git blob this node's data was synced from, when the
+	 * filesystem is populated by a filesystem provider. Null on
+	 * hand-managed nodes.
+	 */
+	synced_oid?: string;
 	/**
 	 * Data associated with the node.
 	 * For files, this contains the file contents.
@@ -846,6 +998,9 @@ export interface EncryptionKeyRecord {
 /** Response for [CreateEncryptionKey]. */
 export type CreateEncryptionKeyResponse = EncryptionKeyRecord;
 
+/** Response for [CreateFilesystemProvider]. */
+export type CreateFilesystemProviderResponse = FilesystemProviderRecord;
+
 /** Response for [CreateFilesystem]. */
 export type CreateFilesystemResponse = FilesystemRecord;
 
@@ -872,6 +1027,9 @@ export type DeleteDeviceResponse = DeviceRecord;
 
 /** Response for [DeleteEncryptionKey]. */
 export type DeleteEncryptionKeyResponse = EncryptionKeyEntity;
+
+/** Response for [DeleteFilesystemProvider]. */
+export type DeleteFilesystemProviderResponse = FilesystemProviderRecord;
 
 /** Response for [DeleteFilesystem]. */
 export type DeleteFilesystemResponse = FilesystemRecord;
@@ -963,6 +1121,9 @@ export interface EnvironmentEntity {
 
 /** Response for [GetEnvironment]. */
 export type GetEnvironmentResponse = EnvironmentEntity;
+
+/** Response for [GetFilesystemProvider]. */
+export type GetFilesystemProviderResponse = FilesystemProviderRecord;
 
 /** Response for [GetFilesystem]. */
 export type GetFilesystemResponse = FilesystemRecord;
@@ -1094,6 +1255,9 @@ export type ListApiKeysResponse = ApiKeyRecord[];
 /** Response for [ListArchivedEncryptionKeys]. */
 export type ListArchivedEncryptionKeysResponse = EncryptionKeyEntity[];
 
+/** Response for [ListArchivedFilesystemProviders]. */
+export type ListArchivedFilesystemProvidersResponse = FilesystemProviderRecord[];
+
 /**
  * An archived filesystem in the archive listing, with counts of
  * the nodes on it. Unlike node archive counts, these cover all
@@ -1149,6 +1313,12 @@ export interface NodeListItem {
 	/** The encryption key used with data */
 	encryption_key?: EncryptionKeyId;
 	/**
+	 * The git blob this node's data was synced from, when the
+	 * filesystem is populated by a filesystem provider. Null on
+	 * hand-managed nodes.
+	 */
+	synced_oid?: string;
+	/**
 	 * When the node was archived (moved to the archive by a delete),
 	 * as ISO8601 timestamp. Null for active nodes.
 	 */
@@ -1197,6 +1367,9 @@ export type ListEncryptionKeysResponse = EncryptionKeyEntity[];
 
 /** Response for [ListEnvironments]. */
 export type ListEnvironmentsResponse = EnvironmentEntity[];
+
+/** Response for [ListFilesystemProviders]. */
+export type ListFilesystemProvidersResponse = FilesystemProviderRecord[];
 
 /** Response for [ListFilesystems]. */
 export type ListFilesystemsResponse = FilesystemRecord[];
@@ -1266,6 +1439,7 @@ export enum LogTargetKind {
 	 */
 	Environment = "Environment",
 	SecretProvider = "SecretProvider",
+	FilesystemProvider = "FilesystemProvider",
 	EncryptionKey = "EncryptionKey",
 	Checkpoint = "Checkpoint",
 	Policy = "Policy",
@@ -1372,8 +1546,14 @@ export type ListUsersResponse = UserListItem[];
 /** Response for [MoveNode]. */
 export type MoveNodeResponse = NodeEntity;
 
+/** Response for [RefreshFilesystemProvider]. */
+export type RefreshFilesystemProviderResponse = FilesystemProviderRecord;
+
 /** Response for [RestoreEncryptionKey]. */
 export type RestoreEncryptionKeyResponse = EncryptionKeyEntity;
+
+/** Response for [RestoreFilesystemProvider]. */
+export type RestoreFilesystemProviderResponse = FilesystemProviderRecord;
 
 /** Response for [RestoreFilesystem]. */
 export type RestoreFilesystemResponse = FilesystemRecord;
@@ -1389,6 +1569,9 @@ export type RestoreSecretResponse = SecretEntity;
 
 /** Response for [RotateCheckpointEnvelopeKey]. */
 export type RotateCheckpointEnvelopeKeyResponse = CheckpointEntity;
+
+/** Response for [RotateFilesystemProviderEnvelopeKey]. */
+export type RotateFilesystemProviderEnvelopeKeyResponse = FilesystemProviderRecord;
 
 /** Response for [RotateNodeEnvelopeKey]. */
 export type RotateNodeEnvelopeKeyResponse = NodeEntity;
@@ -1416,6 +1599,12 @@ export type UpdateEncryptionKeyCredentialKeyResponse = EncryptionKeyRecord;
 
 /** Response for [UpdateEncryptionKey]. */
 export type UpdateEncryptionKeyResponse = EncryptionKeyRecord;
+
+/** Response for [UpdateFilesystemProviderEncryptionKey]. */
+export type UpdateFilesystemProviderEncryptionKeyResponse = FilesystemProviderRecord;
+
+/** Response for [UpdateFilesystemProvider]. */
+export type UpdateFilesystemProviderResponse = FilesystemProviderRecord;
 
 /** Response for [UpdateFilesystem]. */
 export type UpdateFilesystemResponse = FilesystemRecord;
@@ -1482,6 +1671,17 @@ export interface BatchDeleteDevices {
 export interface BatchDeleteEncryptionKeys {
 	/** The encryption key IDs */
 	ids: EncryptionKeyId[];
+}
+
+/**
+ * Batch delete filesystem providers, with the same
+ * archive-before-delete semantics as [DeleteFilesystemProvider]
+ * applied to each provider. Admin only.
+ * Response: [BatchDeleteFilesystemProvidersResponse].
+ */
+export interface BatchDeleteFilesystemProviders {
+	/** The filesystem provider IDs */
+	ids: FilesystemProviderId[];
 }
 
 /** Batch delete filesystems. Response: [BatchDeleteFilesystemsResponse]. */
@@ -1760,6 +1960,59 @@ export interface CreateFilesystem {
 	 * Otherwise uses the current global default.
 	 */
 	encryption_key?: EncryptionKeyId;
+}
+
+/**
+ * Create a filesystem provider. The repository (and each claim's
+ * ref) is verified against the remote before the provider is
+ * created, and the claimed filesystems sync immediately after.
+ * Admin only. Response: [CreateFilesystemProviderResponse].
+ */
+export interface CreateFilesystemProvider {
+	/** The name of the filesystem provider */
+	name: string;
+	/** The kind of filesystem provider. Default: `Git`. */
+	kind?: FilesystemProviderKind;
+	/**
+	 * The https clone URL,
+	 * eg. `https://github.com/org/configs.git`.
+	 */
+	endpoint: string;
+	/**
+	 * The default branch / tag claims sync from.
+	 * Default: the remote HEAD.
+	 */
+	git_ref?: string;
+	/**
+	 * Seconds between automatic syncs; `0` syncs only on
+	 * [RefreshFilesystemProvider]. Default: `300`.
+	 */
+	poll_interval_secs?: U64;
+	/**
+	 * The https token, stored on the database encrypted under
+	 * `encryption_key`. Write-only: never returned by reads. At
+	 * most one of `credential` / `token_path`; omit both for a
+	 * public repository.
+	 */
+	credential?: string;
+	/**
+	 * The encryption key for `credential`. Defaults to the most
+	 * recently created key. Only valid with `credential`.
+	 */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * Path to a file on the Core host holding the https token,
+	 * read on use (so the file can be rotated externally). At most
+	 * one of `credential` / `token_path`.
+	 */
+	token_path?: string;
+	/**
+	 * The filesystems this provider populates, each from its own
+	 * repo subfolder. A filesystem can be claimed by at most one
+	 * provider; claiming rejects all node-tree writes on it. The
+	 * claims' status fields are ignored.
+	 */
+	filesystems?: FilesystemClaim[];
 }
 
 /** Create filesystem node. Response: [CreateNodeResponse]. */
@@ -2062,6 +2315,24 @@ export interface DeleteFilesystem {
 }
 
 /**
+ * Delete a filesystem provider.
+ * Response: [DeleteFilesystemProviderResponse].
+ * 
+ * An active provider is moved to the archive, where syncing
+ * stops but its filesystem claims are kept (the filesystems
+ * stay read-only with their last synced content), and from
+ * which it can be restored ([RestoreFilesystemProvider]) or
+ * deleted again. Deleting an already archived provider removes
+ * it permanently, releasing its claims (the filesystems become
+ * ordinary writable filesystems with their current content).
+ * Admin only.
+ */
+export interface DeleteFilesystemProvider {
+	/** The filesystem provider id */
+	id: FilesystemProviderId;
+}
+
+/**
  * Delete a filesystem node. Response: [DeleteNodeResponse].
  * 
  * An active node is moved to the archive (folders take their whole
@@ -2235,6 +2506,8 @@ export interface GetCountsResponse {
 	secrets: number;
 	/** Active secret providers. */
 	secret_providers: number;
+	/** Active filesystem providers. */
+	filesystem_providers: number;
 	/** Active encryption keys. */
 	encryption_keys: number;
 }
@@ -2277,6 +2550,11 @@ export interface GetEncryptionKeyUsageResponse {
 	 */
 	secret_providers: SecretProviderRecord[];
 	/**
+	 * Filesystem providers whose inline credential is encrypted
+	 * with this key.
+	 */
+	filesystem_providers: FilesystemProviderRecord[];
+	/**
 	 * Remote encryption keys whose inline KMS credential is
 	 * encrypted with this key (as their bootstrap key).
 	 */
@@ -2298,6 +2576,15 @@ export interface GetEnvironment {
 export interface GetFilesystem {
 	/** Filesystem id or name */
 	id: string;
+}
+
+/**
+ * Get a filesystem provider.
+ * Response: [GetFilesystemProviderResponse].
+ */
+export interface GetFilesystemProvider {
+	/** The filesystem provider id */
+	id: FilesystemProviderId;
 }
 
 /** Get a node. Response: [NodeEntity]. */
@@ -2422,6 +2709,26 @@ export interface ListApiKeys {
  * Response: [ListArchivedEncryptionKeysResponse].
  */
 export interface ListArchivedEncryptionKeys {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+}
+
+/**
+ * List filesystem providers in the archive (deleted once, not
+ * yet restored or fully deleted). Admin only.
+ * Response: [ListArchivedFilesystemProvidersResponse].
+ */
+export interface ListArchivedFilesystemProviders {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
@@ -2574,6 +2881,25 @@ export interface ListEncryptionKeys {
  * Response: [ListEnvironmentsResponse].
  */
 export interface ListEnvironments {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+}
+
+/**
+ * List filesystem providers.
+ * Response: [ListFilesystemProvidersResponse].
+ */
+export interface ListFilesystemProviders {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
@@ -2821,6 +3147,12 @@ export interface NodeRecord {
 	/** The encryption key used with data */
 	encryption_key?: EncryptionKeyId;
 	/**
+	 * The git blob this node's data was synced from, when the
+	 * filesystem is populated by a filesystem provider. Null on
+	 * hand-managed nodes.
+	 */
+	synced_oid?: string;
+	/**
 	 * Data associated with the node.
 	 * For files, this contains the file contents.
 	 */
@@ -2834,6 +3166,17 @@ export interface NodeRecord {
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
 	updated_at: Iso8601Timestamp;
+}
+
+/**
+ * Fetch the repository and sync every claim now, instead of
+ * waiting for the next poll. Per-claim failures land in the
+ * claims' status; a fetch-level failure errors. Admin only.
+ * Response: [RefreshFilesystemProviderResponse].
+ */
+export interface RefreshFilesystemProvider {
+	/** The filesystem provider id */
+	id: FilesystemProviderId;
 }
 
 /**
@@ -2863,6 +3206,18 @@ export interface RestoreEncryptionKey {
 export interface RestoreFilesystem {
 	/** The filesystem ID */
 	id: FilesystemId;
+}
+
+/**
+ * Restore an archived filesystem provider, resuming its syncs
+ * (the claims were kept through the archive). If an active
+ * provider took the name, the restored provider is renamed with
+ * a ` (restored)` suffix. Admin only.
+ * Response: [RestoreFilesystemProviderResponse].
+ */
+export interface RestoreFilesystemProvider {
+	/** The filesystem provider id */
+	id: FilesystemProviderId;
 }
 
 /**
@@ -2953,11 +3308,27 @@ export interface RotateEncryptionKeyResponse {
 	/** Number of secret provider credentials moved to the target key. */
 	secret_providers: number;
 	/**
+	 * Number of filesystem provider credentials moved to the
+	 * target key.
+	 */
+	filesystem_providers: number;
+	/**
 	 * Number of encryption key inline credentials moved to the
 	 * target key. Requires the target to be a Disk or Memory kind
 	 * key when nonzero.
 	 */
 	encryption_keys: number;
+}
+
+/**
+ * Re-encrypt a filesystem provider's stored inline credential
+ * with a freshly generated envelope key. No-op for providers
+ * without a stored credential. Admin only.
+ * Response: [RotateFilesystemProviderEnvelopeKeyResponse].
+ */
+export interface RotateFilesystemProviderEnvelopeKey {
+	/** The filesystem provider ID */
+	id: FilesystemProviderId;
 }
 
 /** Rotate a filesystem node's envelope encryption key. Response: [RotateNodeEnvelopeKeyResponse]. */
@@ -3002,6 +3373,11 @@ export interface SearchResponse {
 	encryption_keys: EncryptionKeyEntity[];
 	secrets: SecretListItem[];
 	secret_providers: SecretProviderRecord[];
+	/**
+	 * Filesystem providers whose name matches. Claims are not
+	 * hydrated in search results.
+	 */
+	filesystem_providers: FilesystemProviderRecord[];
 	filesystems: FilesystemRecord[];
 	nodes: NodeListItem[];
 	policies: PolicyRecord[];
@@ -3033,6 +3409,26 @@ export interface SecretRecord {
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
 	updated_at: Iso8601Timestamp;
+}
+
+/**
+ * Test a filesystem provider against its repository: lists the
+ * remote's branches and tags, verifying the endpoint and
+ * credentials. Admin only.
+ * Response: [TestFilesystemProviderResponse].
+ */
+export interface TestFilesystemProvider {
+	/** The filesystem provider ID */
+	id: FilesystemProviderId;
+}
+
+/** Response for [TestFilesystemProvider]. */
+export interface TestFilesystemProviderResponse {
+	/**
+	 * The remote's refs (`HEAD`, `refs/heads/...`,
+	 * `refs/tags/...`).
+	 */
+	refs: string[];
 }
 
 /**
@@ -3216,6 +3612,77 @@ export interface UpdateFilesystem {
 	interpolation?: InterpolationMode;
 	/** The default encryption key */
 	encryption_key?: EncryptionKeyId;
+}
+
+/**
+ * Update a filesystem provider. Fields left null are unchanged.
+ * Changes affecting what a sync produces (endpoint, refs, claims,
+ * credential) trigger an immediate sync. Admin only.
+ * Response: [UpdateFilesystemProviderResponse].
+ */
+export interface UpdateFilesystemProvider {
+	/** The filesystem provider ID */
+	id: FilesystemProviderId;
+	/** The name of the filesystem provider */
+	name?: string;
+	/** Update the clone URL. */
+	endpoint?: string;
+	/**
+	 * Update the default branch / tag. An empty string clears it
+	 * (back to the remote HEAD).
+	 */
+	git_ref?: string;
+	/**
+	 * Update the automatic sync interval, in seconds
+	 * (`0` = manual Refresh only).
+	 */
+	poll_interval_secs?: U64;
+	/**
+	 * Store an inline https token on the database (encrypted under
+	 * `encryption_key` when given, else the provider's current
+	 * key, else the most recently created key), switching the
+	 * provider off `token_path`. Cannot be combined with
+	 * `token_path`.
+	 */
+	credential?: string;
+	/**
+	 * The encryption key for `credential`. Only valid alongside
+	 * `credential`; use [UpdateFilesystemProviderEncryptionKey] to
+	 * move a stored credential to another key.
+	 */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * Update the path to the token file on the Core host,
+	 * switching the provider off (and clearing) any stored inline
+	 * credential. Cannot be combined with `credential`.
+	 */
+	token_path?: string;
+	/**
+	 * Clear the credential entirely (public repository): drops any
+	 * stored inline credential and `token_path`.
+	 */
+	clear_credential?: boolean;
+	/**
+	 * Replace the claimed filesystems. A claim kept with an
+	 * unchanged subpath / ref keeps its sync status; a changed or
+	 * released one resets. The claims' status fields in the
+	 * request are ignored.
+	 */
+	filesystems?: FilesystemClaim[];
+}
+
+/**
+ * Move a filesystem provider's stored inline credential onto
+ * another encryption key, re-encrypting its envelope key with
+ * the new master key. No-op for providers without a stored
+ * credential. Admin only.
+ * Response: [UpdateFilesystemProviderEncryptionKeyResponse].
+ */
+export interface UpdateFilesystemProviderEncryptionKey {
+	/** The filesystem provider ID */
+	id: FilesystemProviderId;
+	/** The new encryption key ID */
+	encryption_key: EncryptionKeyId;
 }
 
 /** Update a filesystem node. Response: [UpdateNodeResponse]. */
@@ -3536,6 +4003,9 @@ export type ReadRequest =
 	| { type: "ListSecretProviders", params: ListSecretProviders }
 	| { type: "ListArchivedSecretProviders", params: ListArchivedSecretProviders }
 	| { type: "GetSecretProvider", params: GetSecretProvider }
+	| { type: "ListFilesystemProviders", params: ListFilesystemProviders }
+	| { type: "ListArchivedFilesystemProviders", params: ListArchivedFilesystemProviders }
+	| { type: "GetFilesystemProvider", params: GetFilesystemProvider }
 	| { type: "ListEncryptionKeys", params: ListEncryptionKeys }
 	| { type: "ListArchivedEncryptionKeys", params: ListArchivedEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
@@ -3640,6 +4110,15 @@ export type WriteRequest =
 	| { type: "DeleteSecret", params: DeleteSecret }
 	| { type: "BatchDeleteSecrets", params: BatchDeleteSecrets }
 	| { type: "RestoreSecret", params: RestoreSecret }
+	| { type: "CreateFilesystemProvider", params: CreateFilesystemProvider }
+	| { type: "UpdateFilesystemProvider", params: UpdateFilesystemProvider }
+	| { type: "UpdateFilesystemProviderEncryptionKey", params: UpdateFilesystemProviderEncryptionKey }
+	| { type: "RotateFilesystemProviderEnvelopeKey", params: RotateFilesystemProviderEnvelopeKey }
+	| { type: "RefreshFilesystemProvider", params: RefreshFilesystemProvider }
+	| { type: "TestFilesystemProvider", params: TestFilesystemProvider }
+	| { type: "DeleteFilesystemProvider", params: DeleteFilesystemProvider }
+	| { type: "BatchDeleteFilesystemProviders", params: BatchDeleteFilesystemProviders }
+	| { type: "RestoreFilesystemProvider", params: RestoreFilesystemProvider }
 	| { type: "CreateSecretProvider", params: CreateSecretProvider }
 	| { type: "UpdateSecretProvider", params: UpdateSecretProvider }
 	| { type: "UpdateSecretProviderEncryptionKey", params: UpdateSecretProviderEncryptionKey }

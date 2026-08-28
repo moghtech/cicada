@@ -41,6 +41,10 @@ pub struct NodeListItem {
   pub interpolation: InterpolationMode,
   /// The encryption key used with data
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The git blob this node's data was synced from, when the
+  /// filesystem is populated by a filesystem provider. Null on
+  /// hand-managed nodes.
+  pub synced_oid: Option<String>,
   /// When the node was archived (moved to the archive by a delete),
   /// as ISO8601 timestamp. Null for active nodes.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
@@ -89,6 +93,10 @@ pub struct NodeEntity {
   /// If this is not null while data is, it means
   /// the encryption key is not initialized.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The git blob this node's data was synced from, when the
+  /// filesystem is populated by a filesystem provider. Null on
+  /// hand-managed nodes.
+  pub synced_oid: Option<String>,
   /// Data associated with the node.
   /// For files, this contains the file contents.
   pub data: Option<String>,
@@ -138,6 +146,10 @@ pub struct NodeRecord {
   pub interpolation: InterpolationMode,
   /// The encryption key used with data
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The git blob this node's data was synced from, when the
+  /// filesystem is populated by a filesystem provider. Null on
+  /// hand-managed nodes.
+  pub synced_oid: Option<String>,
   /// Data associated with the node.
   /// For files, this contains the file contents.
   pub data: Option<EncryptedData>,
@@ -169,6 +181,7 @@ impl NodeRecord {
       created_at: self.created_at,
       updated_at: self.updated_at,
       encryption_key: self.encryption_key,
+      synced_oid: self.synced_oid,
       data,
     }
   }

@@ -18,6 +18,9 @@ use cicada_client::entities::{
   filesystem::{
     ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
   },
+  filesystem_provider::{
+    FilesystemClaim, FilesystemProviderId, FilesystemProviderRecord,
+  },
   log::{LogActor, LogId, LogRecord, LogTarget, actor_id_prefix},
   node::{ArchivedNodeListItem, NodeId, NodeListItem, NodeRecord},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
@@ -43,6 +46,16 @@ fn get_opt_id<T: ResourceId>(
     r.try_get::<Option<Uuid>, _>(col)?
       .map(|id| T::from_u128(id.as_u128())),
   )
+}
+
+/// Read an optional id column that only some queries select (the
+/// filesystem queries join the provider claim; secondary queries
+/// like search do not, and their rows read as None).
+fn get_joined_id<T: ResourceId>(r: &PgRow, col: &str) -> Option<T> {
+  r.try_get::<Option<Uuid>, _>(col)
+    .ok()
+    .flatten()
+    .map(|id| T::from_u128(id.as_u128()))
 }
 
 fn get_ts(r: &PgRow, col: &str) -> sqlx::Result<Iso8601Timestamp> {
@@ -242,6 +255,7 @@ pub fn filesystem_record(
       r,
       "encryption_key",
     )?,
+    provider: get_joined_id::<FilesystemProviderId>(r, "provider_id"),
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
@@ -265,7 +279,7 @@ pub fn archived_filesystem_list_item(
 /// it over the wire just to discard it (the old `OMIT data`).
 pub const NODE_LIST_COLS: &str = "id, filesystem, inode, parent, \
   name, perm, kind, checkpointing, interpolation, encryption_key, \
-  archived, created_at, updated_at";
+  synced_oid, archived, created_at, updated_at";
 
 pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
   Ok(NodeListItem {
@@ -295,6 +309,7 @@ pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
       r,
       "encryption_key",
     )?,
+    synced_oid: r.try_get("synced_oid")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
@@ -327,6 +342,7 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
     checkpointing: item.checkpointing,
     interpolation: item.interpolation,
     encryption_key: item.encryption_key,
+    synced_oid: item.synced_oid,
     data: opt_encrypted_data(r)?,
     archived: item.archived,
     created_at: item.created_at,
@@ -369,6 +385,57 @@ pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
     archived: item.archived,
     created_at: item.created_at,
     updated_at: item.updated_at,
+  })
+}
+
+/// The claim vec lives in a junction table and is hydrated
+/// separately by the filesystem provider query module.
+pub fn filesystem_provider_record(
+  r: &PgRow,
+  filesystems: Vec<FilesystemClaim>,
+) -> mogh_error::Result<FilesystemProviderRecord> {
+  Ok(FilesystemProviderRecord {
+    id: get_id::<FilesystemProviderId>(r, "id")?,
+    name: r.try_get("name")?,
+    kind: r
+      .try_get::<String, _>("kind")?
+      .parse()
+      .context("Invalid FilesystemProviderKind in database")?,
+    endpoint: r.try_get("endpoint")?,
+    git_ref: r.try_get("git_ref")?,
+    poll_interval_secs: r.try_get::<i64, _>("poll_interval_secs")?
+      as u64,
+    // The credential envelope itself is never mapped onto the
+    // record: it is write-only over the API, and read via
+    // get_filesystem_provider_credential when syncing.
+    credential_set: r
+      .try_get::<Option<String>, _>("credential_data")?
+      .is_some(),
+    encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "encryption_key",
+    )?,
+    token_path: r.try_get("token_path")?,
+    filesystems,
+    last_fetch: get_opt_ts(r, "last_fetch")?,
+    last_error: r.try_get("last_error")?,
+    archived: get_opt_ts(r, "archived")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+/// One claim row of the filesystem provider junction table.
+pub fn filesystem_claim(
+  r: &PgRow,
+) -> mogh_error::Result<FilesystemClaim> {
+  Ok(FilesystemClaim {
+    filesystem: get_id::<FilesystemId>(r, "filesystem")?,
+    subpath: r.try_get("subpath")?,
+    git_ref: r.try_get("git_ref")?,
+    synced_commit: r.try_get("synced_commit")?,
+    last_sync: get_opt_ts(r, "last_sync")?,
+    last_error: r.try_get("last_error")?,
   })
 }
 

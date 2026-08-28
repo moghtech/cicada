@@ -376,6 +376,9 @@ pub struct RotateEncryptionKeyResponse {
   pub checkpoints: u32,
   /// Number of secret provider credentials moved to the target key.
   pub secret_providers: u32,
+  /// Number of filesystem provider credentials moved to the
+  /// target key.
+  pub filesystem_providers: u32,
   /// Number of encryption key inline credentials moved to the
   /// target key. Requires the target to be a Disk or Memory kind
   /// key when nonzero.

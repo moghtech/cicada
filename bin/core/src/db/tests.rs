@@ -42,6 +42,7 @@ async fn full_db_suite(pool: PgPool) {
   search_suite().await;
   secret_providers_suite().await;
   encryption_key_credentials_suite().await;
+  filesystem_providers_suite().await;
   inode_allocation_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
   archive_suite().await;
@@ -391,13 +392,13 @@ async fn encryption_key_usage_suite(
   );
 
   // Repoint moves only rows without a data envelope
-  let (filesystems, nodes, secrets, secret_providers) =
+  let (filesystems, nodes, secrets, secret_providers, fs_providers) =
     ek::repoint_encryption_key(&encryption_key.id, &other.id)
       .await
       .unwrap();
   assert_eq!(
-    (filesystems, nodes, secrets, secret_providers),
-    (1, 0, 0, 0)
+    (filesystems, nodes, secrets, secret_providers, fs_providers),
+    (1, 0, 0, 0, 0)
   );
   assert_eq!(
     ek::list_filesystems_by_encryption_key(&other.id)
@@ -1804,6 +1805,436 @@ async fn encryption_key_credentials_suite() {
     ek::delete_encryption_key(key.0.clone()).await.unwrap();
     ek::delete_encryption_key(key.0).await.unwrap();
   }
+}
+
+/// Filesystem providers at the query layer: claims hydrate onto
+/// records, exclusivity is a database constraint with friendly
+/// conflict errors, claim replacement keeps / resets sync status
+/// by whether the mapping changed, archive keeps claims while
+/// purge releases them (clearing the synced markers), and the
+/// poll query respects intervals.
+async fn filesystem_providers_suite() {
+  use cicada_client::{
+    api::write::CreateFilesystem,
+    entities::{
+      filesystem_provider::{
+        FilesystemClaim, FilesystemProviderKind,
+      },
+      node::NodeKind,
+    },
+  };
+
+  use crate::db::query::filesystem_provider as fp;
+  use crate::db::sql::new_id;
+
+  let fs_a = query::filesystem::create_filesystem(CreateFilesystem {
+    name: String::from("fp-a"),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+  })
+  .await
+  .unwrap();
+  let fs_b = query::filesystem::create_filesystem(CreateFilesystem {
+    name: String::from("fp-b"),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+  })
+  .await
+  .unwrap();
+
+  let claim =
+    |fs: &cicada_client::entities::filesystem::FilesystemRecord,
+     subpath: &str,
+     git_ref: Option<&str>| {
+      FilesystemClaim {
+        filesystem: fs.id.clone(),
+        subpath: subpath.to_string(),
+        git_ref: git_ref.map(String::from),
+        synced_commit: None,
+        last_sync: None,
+        last_error: None,
+      }
+    };
+
+  let provider = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      id: new_id(),
+      name: String::from("repo"),
+      kind: FilesystemProviderKind::Git,
+      endpoint: String::from("https://example.com/configs.git"),
+      git_ref: None,
+      poll_interval_secs: 300,
+      token_path: None,
+      encryption_key: None,
+      credential: None,
+      filesystems: vec![
+        claim(&fs_a, "apps/a", None),
+        claim(&fs_b, "apps/b", Some("dev")),
+      ],
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(provider.filesystems.len(), 2);
+  assert_eq!(fp::count_filesystem_providers().await.unwrap(), 1);
+
+  // The claim is visible from the filesystem side, on the guard
+  // query and on the joined filesystem record.
+  let (holder, holder_name, holder_archived) =
+    fp::provider_claiming(&fs_a.id).await.unwrap().unwrap();
+  assert_eq!(holder.0, provider.id.0);
+  assert_eq!(holder_name, "repo");
+  assert!(!holder_archived);
+  let fs_a_record =
+    query::filesystem::get_filesystem(fs_a.id.0.clone())
+      .await
+      .unwrap();
+  assert_eq!(fs_a_record.provider.as_ref().unwrap().0, provider.id.0);
+
+  // A second provider cannot claim fs_a.
+  let err = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      id: new_id(),
+      name: String::from("thief"),
+      kind: FilesystemProviderKind::Git,
+      endpoint: String::from("https://example.com/other.git"),
+      git_ref: None,
+      poll_interval_secs: 300,
+      token_path: None,
+      encryption_key: None,
+      credential: None,
+      filesystems: vec![claim(&fs_a, "", None)],
+    },
+  )
+  .await
+  .unwrap_err();
+  assert!(
+    err.error.to_string().contains("already claimed"),
+    "{err:?}"
+  );
+
+  // Sync status round trips, and claim replacement keeps the
+  // status for an unchanged mapping while resetting a changed one.
+  fp::update_fetch_status(&provider.id, None).await.unwrap();
+  fp::update_claim_status(&fs_a.id, Ok("commit-1"))
+    .await
+    .unwrap();
+  fp::update_claim_status(&fs_b.id, Err("boom"))
+    .await
+    .unwrap();
+  let refreshed =
+    fp::get_filesystem_provider(&provider.id.0).await.unwrap();
+  assert!(refreshed.last_fetch.is_some());
+  let claim_a = refreshed
+    .filesystems
+    .iter()
+    .find(|c| c.filesystem.0 == fs_a.id.0)
+    .unwrap();
+  assert_eq!(claim_a.synced_commit.as_deref(), Some("commit-1"));
+  assert!(claim_a.last_error.is_none());
+  let claim_b = refreshed
+    .filesystems
+    .iter()
+    .find(|c| c.filesystem.0 == fs_b.id.0)
+    .unwrap();
+  assert_eq!(claim_b.last_error.as_deref(), Some("boom"));
+
+  let updated = fp::update_filesystem_provider(
+    fp::UpdateFilesystemProviderQuery {
+      id: provider.id.clone(),
+      name: None,
+      endpoint: None,
+      git_ref: Some(Some(String::from("main"))),
+      poll_interval_secs: Some(0),
+      token_path: None,
+      filesystems: Some(vec![
+        // Unchanged mapping: status kept.
+        claim(&fs_a, "apps/a", None),
+        // Changed subpath: status reset.
+        claim(&fs_b, "apps/b2", Some("dev")),
+      ]),
+    },
+    fp::UpdateCredential::Keep,
+  )
+  .await
+  .unwrap();
+  assert_eq!(updated.git_ref.as_deref(), Some("main"));
+  assert_eq!(updated.poll_interval_secs, 0);
+  let claim_a = updated
+    .filesystems
+    .iter()
+    .find(|c| c.filesystem.0 == fs_a.id.0)
+    .unwrap();
+  assert_eq!(claim_a.synced_commit.as_deref(), Some("commit-1"));
+  let claim_b = updated
+    .filesystems
+    .iter()
+    .find(|c| c.filesystem.0 == fs_b.id.0)
+    .unwrap();
+  assert_eq!(claim_b.subpath, "apps/b2");
+  assert!(claim_b.synced_commit.is_none());
+  // The changed mapping also drops the stale error status.
+  assert!(claim_b.last_error.is_none());
+
+  // Poll query: interval 0 is never due; 300 with a stale fetch is.
+  assert!(
+    fp::list_filesystem_providers_to_sync()
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  fp::update_filesystem_provider(
+    fp::UpdateFilesystemProviderQuery {
+      id: provider.id.clone(),
+      name: None,
+      endpoint: None,
+      git_ref: None,
+      poll_interval_secs: Some(300),
+      token_path: None,
+      filesystems: None,
+    },
+    fp::UpdateCredential::Keep,
+  )
+  .await
+  .unwrap();
+  // last_fetch was just now: not due yet.
+  assert!(
+    fp::list_filesystem_providers_to_sync()
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  sqlx::query(
+    "UPDATE filesystem_providers \
+    SET last_fetch = now() - interval '1 hour' WHERE id = $1",
+  )
+  .bind(crate::db::sql::id_uuid(&provider.id).unwrap())
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(
+    fp::list_filesystem_providers_to_sync().await.unwrap().len(),
+    1
+  );
+
+  // Inline credential storage, sharing the secret provider shape.
+  fp::update_filesystem_provider(
+    fp::UpdateFilesystemProviderQuery {
+      id: provider.id.clone(),
+      name: None,
+      endpoint: None,
+      git_ref: None,
+      poll_interval_secs: None,
+      token_path: None,
+      filesystems: None,
+    },
+    fp::UpdateCredential::Inline(
+      // Uses the encryption key created by the earlier suites?
+      // No: create a fresh Database kind key.
+      {
+        let key = query::encryption_key::create_encryption_key(
+          query::encryption_key::CreateEncryptionKeyQuery {
+            id: new_id(),
+            credential_encryption_key: None,
+            credential: None,
+            name: String::from("fp-cred-key"),
+            kind:
+              cicada_client::entities::encryption_key::EncryptionKeyKind::Database,
+            key: Some(String::from("k")),
+            path: None,
+            endpoint: None,
+            auth_endpoint: None,
+            kms_id: None,
+            key_id: None,
+            token_path: None,
+            certificate_path: None,
+            certificate_key_path: None,
+            verification: String::from("v"),
+            verification_encrypted: String::from("ve"),
+            verification_nonce: String::from("vn"),
+          },
+        )
+        .await
+        .unwrap();
+        key.id
+      },
+      encrypted_data("fp"),
+    ),
+  )
+  .await
+  .unwrap();
+  let stored = fp::get_filesystem_provider_credential(&provider.id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(stored.data, "fp-data");
+  let key_id = fp::get_filesystem_provider(&provider.id.0)
+    .await
+    .unwrap()
+    .encryption_key
+    .unwrap();
+  assert!(
+    query::encryption_key::encryption_key_in_use(&key_id)
+      .await
+      .unwrap()
+  );
+  // Clear drops the credential (public repository).
+  fp::update_filesystem_provider(
+    fp::UpdateFilesystemProviderQuery {
+      id: provider.id.clone(),
+      name: None,
+      endpoint: None,
+      git_ref: None,
+      poll_interval_secs: None,
+      token_path: None,
+      filesystems: None,
+    },
+    fp::UpdateCredential::Clear,
+  )
+  .await
+  .unwrap();
+  assert!(
+    fp::get_filesystem_provider_credential(&provider.id)
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  // A node with a synced marker, to verify the purge clears it.
+  let node = query::node::create_node(
+    crate::db::query::node::CreateNodeQuery {
+      filesystem: fs_a.id.clone(),
+      parent: 1,
+      name: String::from("synced.txt"),
+      kind: NodeKind::File,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    },
+  )
+  .await
+  .unwrap();
+  query::node::update_node_from_sync(
+    node.id.clone(),
+    key_id.clone(),
+    encrypted_data("blob"),
+    "oid-1",
+    None,
+  )
+  .await
+  .unwrap();
+
+  // Releasing a claim through an update clears the filesystem's
+  // synced markers: it is hand-managed again, and a later
+  // re-claim must not trust the stale oids.
+  fp::update_filesystem_provider(
+    fp::UpdateFilesystemProviderQuery {
+      id: provider.id.clone(),
+      name: None,
+      endpoint: None,
+      git_ref: None,
+      poll_interval_secs: None,
+      token_path: None,
+      filesystems: Some(vec![claim(&fs_b, "apps/b2", Some("dev"))]),
+    },
+    fp::UpdateCredential::Keep,
+  )
+  .await
+  .unwrap();
+  assert!(fp::provider_claiming(&fs_a.id).await.unwrap().is_none());
+  let released = query::node::get_node(&node.id.0).await.unwrap();
+  assert!(released.synced_oid.is_none());
+
+  // Re-claim and re-mark for the archive / purge flow below.
+  fp::update_filesystem_provider(
+    fp::UpdateFilesystemProviderQuery {
+      id: provider.id.clone(),
+      name: None,
+      endpoint: None,
+      git_ref: None,
+      poll_interval_secs: None,
+      token_path: None,
+      filesystems: Some(vec![
+        claim(&fs_a, "apps/a", None),
+        claim(&fs_b, "apps/b2", Some("dev")),
+      ]),
+    },
+    fp::UpdateCredential::Keep,
+  )
+  .await
+  .unwrap();
+  query::node::update_node_from_sync(
+    node.id.clone(),
+    key_id.clone(),
+    encrypted_data("blob"),
+    "oid-1",
+    None,
+  )
+  .await
+  .unwrap();
+
+  // Archiving keeps the claims (and still blocks rival claims,
+  // naming the archived holder).
+  let archived =
+    fp::delete_filesystem_provider(provider.id.0.clone())
+      .await
+      .unwrap();
+  assert!(archived.archived.is_some());
+  assert_eq!(archived.filesystems.len(), 2);
+  let (_, _, holder_archived) =
+    fp::provider_claiming(&fs_a.id).await.unwrap().unwrap();
+  assert!(holder_archived);
+  let err = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      id: new_id(),
+      name: String::from("thief"),
+      kind: FilesystemProviderKind::Git,
+      endpoint: String::from("https://example.com/other.git"),
+      git_ref: None,
+      poll_interval_secs: 300,
+      token_path: None,
+      encryption_key: None,
+      credential: None,
+      filesystems: vec![claim(&fs_a, "", None)],
+    },
+  )
+  .await
+  .unwrap_err();
+  assert!(err.error.to_string().contains("(archived)"), "{err:?}");
+
+  // Restore resumes with the claims intact.
+  let restored = fp::restore_filesystem_provider(provider.id.clone())
+    .await
+    .unwrap();
+  assert!(restored.archived.is_none());
+  assert_eq!(restored.filesystems.len(), 2);
+
+  // Purge releases the claims and clears the synced markers.
+  fp::delete_filesystem_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+  fp::delete_filesystem_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+  assert!(fp::provider_claiming(&fs_a.id).await.unwrap().is_none());
+  let node = query::node::get_node(&node.id.0).await.unwrap();
+  assert!(node.synced_oid.is_none());
+
+  // Cleanup: the filesystems go first (their nodes pin the key).
+  for fs in [fs_a.id, fs_b.id] {
+    query::filesystem::delete_filesystem(fs.clone())
+      .await
+      .unwrap();
+    query::filesystem::delete_filesystem(fs).await.unwrap();
+  }
+  query::encryption_key::delete_encryption_key(key_id.0.clone())
+    .await
+    .unwrap();
+  query::encryption_key::delete_encryption_key(key_id.0)
+    .await
+    .unwrap();
 }
 
 async fn inode_allocation_suite() {

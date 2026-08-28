@@ -494,6 +494,17 @@ function EncryptionKeyUsage({
           })}
           extra={[{ header: "Kind", accessorKey: "kind" }]}
         />
+
+        <UsageTable
+          title="Filesystem Provider Credentials"
+          tableKey="enckey-usage-filesystem-providers-v1"
+          data={usage.filesystem_providers}
+          link={(provider) => ({
+            to: `/filesystem-providers/${provider.id}`,
+            icon: <ICONS.FilesystemProvider size="1rem" />,
+          })}
+          extra={[{ header: "Kind", accessorKey: "kind" }]}
+        />
       </Section>
     </>
   );
@@ -516,7 +527,7 @@ function BulkMove({
         message:
           `Moved ${moved.filesystems} filesystems, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
-          `${moved.secret_providers} provider credentials ` +
+          `${moved.secret_providers + moved.filesystem_providers} provider credentials ` +
           `and ${moved.encryption_keys} key credentials.`,
         color: "green",
       });
@@ -527,6 +538,7 @@ function BulkMove({
         ["ListSecrets"],
         ["ListCheckpoints"],
         ["ListSecretProviders"],
+        ["ListFilesystemProviders"],
         ["ListEncryptionKeys"],
         ["GetEncryptionKey"],
       );

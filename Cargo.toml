@@ -75,6 +75,10 @@ uuid = { version = "1.25.0", features = ["v7"] }
 typeshare = "1.0.5"
 colored = "3.1.1"
 dashmap = "6.2.1"
+gix = { version = "0.87.1", features = [
+  "blocking-network-client",
+  "blocking-http-transport-reqwest-rust-tls",
+] }
 fuser = "0.18.0"
 regex = "1.13.1"
 libc = "0.2.189"

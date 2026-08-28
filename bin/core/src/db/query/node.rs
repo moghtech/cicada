@@ -270,6 +270,49 @@ pub async fn update_node(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// Every active node of the filesystem, for the filesystem
+/// provider reconciler.
+pub async fn list_filesystem_nodes(
+  filesystem: &FilesystemId,
+) -> mogh_error::Result<Vec<NodeListItem>> {
+  query_dyn(format!(
+    "SELECT {NODE_LIST_COLS} FROM nodes \
+    WHERE filesystem = $1 AND archived IS NULL"
+  ))
+  .bind(id_uuid(filesystem)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query filesystem nodes")?
+  .iter()
+  .map(node_list_item)
+  .collect()
+}
+
+/// A data write from the filesystem provider reconciler: the
+/// encrypted blob contents, the git blob id it came from, and the
+/// perm derived from the blob's executable bit.
+pub async fn update_node_from_sync(
+  id: NodeId,
+  encryption_key: EncryptionKeyId,
+  data: EncryptedData,
+  synced_oid: &str,
+  perm: Option<u16>,
+) -> mogh_error::Result<()> {
+  let mut update = crate::db::sql::encrypted_data_update(
+    "nodes",
+    id_uuid(&encryption_key)?,
+    data,
+  );
+  update.set("synced_oid", synced_oid.to_string());
+  update.set("perm", perm.map(|perm| perm as i32));
+  update
+    .fetch_updated(id_uuid(&id)?, pool())
+    .await
+    .context("Failed to write synced node data")?
+    .context("Synced node disappeared")?;
+  Ok(())
+}
+
 pub async fn update_node_data(
   id: NodeId,
   encryption_key: EncryptionKeyId,

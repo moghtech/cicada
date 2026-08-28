@@ -965,6 +965,37 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       moved_encryption_keys += 1;
     }
 
+    let mut moved_filesystem_providers = 0u32;
+    for provider in
+      query::filesystem_provider::list_filesystem_providers_by_encryption_key(
+        &self.from,
+      )
+      .await?
+    {
+      let Some(data) =
+        query::filesystem_provider::get_filesystem_provider_credential(
+          &provider.id,
+        )
+        .await?
+      else {
+        continue;
+      };
+      let data = crate::encryption::rotate_encryption_key(
+        &self.from.0,
+        data,
+        &provider.id.0,
+        &self.to.0,
+      )
+      .await?;
+      query::filesystem_provider::update_filesystem_provider_credential(
+        &provider.id,
+        &self.to,
+        data,
+      )
+      .await?;
+      moved_filesystem_providers += 1;
+    }
+
     // Re-point rows that reference the key without holding data:
     // filesystem default keys and empty nodes / secrets /
     // provider credentials.
@@ -973,6 +1004,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       nodes_repointed,
       secrets_repointed,
       providers_repointed,
+      fs_providers_repointed,
     ) = query::encryption_key::repoint_encryption_key(
       &self.from, &self.to,
     )
@@ -984,6 +1016,8 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       secrets: secrets + secrets_repointed as u32,
       checkpoints,
       secret_providers: secret_providers + providers_repointed as u32,
+      filesystem_providers: moved_filesystem_providers
+        + fs_providers_repointed as u32,
       encryption_keys: moved_encryption_keys,
     })
   }

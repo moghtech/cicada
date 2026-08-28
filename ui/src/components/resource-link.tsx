@@ -9,6 +9,7 @@ export type ResourceType =
   | "EncryptionKey"
   | "Secret"
   | "SecretProvider"
+  | "FilesystemProvider"
   | "Filesystem"
   | "Device"
   | "OnboardingKey";
@@ -18,6 +19,7 @@ type Resource =
   | Types.EncryptionKeyEntity
   | Types.SecretListItem
   | Types.SecretProviderRecord
+  | Types.FilesystemProviderRecord
   | Types.FilesystemRecord
   | Types.DeviceRecord
   | Types.OnboardingKeyRecord;
@@ -41,6 +43,7 @@ const GET = {
   EncryptionKey: "GetEncryptionKey",
   Secret: "GetSecretInfo",
   SecretProvider: "GetSecretProvider",
+  FilesystemProvider: "GetFilesystemProvider",
   Filesystem: "GetFilesystem",
   Device: "GetDevice",
   OnboardingKey: "GetOnboardingKey",
@@ -54,6 +57,8 @@ function link(type: ResourceType, id: string) {
       return "/secrets/" + id;
     case "SecretProvider":
       return "/secret-providers/" + id;
+    case "FilesystemProvider":
+      return "/filesystem-providers/" + id;
     case "Filesystem":
       return "/filesystems/" + id;
     case "Device":

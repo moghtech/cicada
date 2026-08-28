@@ -107,6 +107,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       secrets,
       checkpoints,
       secret_providers,
+      filesystem_providers,
       encryption_keys,
     ) = tokio::try_join!(
       query::encryption_key::list_filesystems_by_encryption_key(
@@ -120,6 +121,9 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       query::encryption_key::list_secret_providers_by_encryption_key(
         &self.id
       ),
+      query::filesystem_provider::list_filesystem_providers_by_encryption_key(
+        &self.id
+      ),
       query::encryption_key::list_encryption_keys_by_credential_key(
         &self.id
       ),
@@ -130,6 +134,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       secrets,
       checkpoints,
       secret_providers,
+      filesystem_providers,
       encryption_keys: encryption_keys
         .into_iter()
         .map(convert_encryption_key)

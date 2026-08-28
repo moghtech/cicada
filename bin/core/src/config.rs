@@ -225,6 +225,7 @@ pub fn core_config() -> &'static CoreConfig {
       ssl_cert_file: env
         .cicada_ssl_cert_file
         .unwrap_or(config.ssl_cert_file),
+      repo_cache_dir: config.repo_cache_dir,
       ui_path: env.cicada_ui_path.unwrap_or(config.ui_path),
       ui_index_force_no_cache: env
         .cicada_ui_index_force_no_cache

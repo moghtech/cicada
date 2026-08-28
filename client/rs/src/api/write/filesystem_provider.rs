@@ -1,0 +1,413 @@
+use mogh_resolver::Resolve;
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::{
+  api::write::CicadaWriteRequest,
+  entities::{
+    U64,
+    encryption_key::EncryptionKeyId,
+    filesystem_provider::{
+      FilesystemClaim, FilesystemProviderId, FilesystemProviderKind,
+      FilesystemProviderRecord,
+    },
+  },
+};
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/CreateFilesystemProvider",
+  description = "Create a new filesystem provider",
+  request_body(content = CreateFilesystemProvider),
+  responses(
+    (status = 200, description = "The created filesystem provider", body = CreateFilesystemProviderResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn create_filesystem_provider() {}
+
+/// Create a filesystem provider. The repository (and each claim's
+/// ref) is verified against the remote before the provider is
+/// created, and the claimed filesystems sync immediately after.
+/// Admin only. Response: [CreateFilesystemProviderResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(CreateFilesystemProviderResponse)]
+#[error(mogh_error::Error)]
+pub struct CreateFilesystemProvider {
+  /// The name of the filesystem provider
+  pub name: String,
+  /// The kind of filesystem provider. Default: `Git`.
+  pub kind: Option<FilesystemProviderKind>,
+  /// The https clone URL,
+  /// eg. `https://github.com/org/configs.git`.
+  pub endpoint: String,
+  /// The default branch / tag claims sync from.
+  /// Default: the remote HEAD.
+  pub git_ref: Option<String>,
+  /// Seconds between automatic syncs; `0` syncs only on
+  /// [RefreshFilesystemProvider]. Default: `300`.
+  pub poll_interval_secs: Option<U64>,
+  /// The https token, stored on the database encrypted under
+  /// `encryption_key`. Write-only: never returned by reads. At
+  /// most one of `credential` / `token_path`; omit both for a
+  /// public repository.
+  pub credential: Option<String>,
+  /// The encryption key for `credential`. Defaults to the most
+  /// recently created key. Only valid with `credential`.
+  pub encryption_key: Option<EncryptionKeyId>,
+  /// Path to a file on the Core host holding the https token,
+  /// read on use (so the file can be rotated externally). At most
+  /// one of `credential` / `token_path`.
+  pub token_path: Option<String>,
+  /// The filesystems this provider populates, each from its own
+  /// repo subfolder. A filesystem can be claimed by at most one
+  /// provider; claiming rejects all node-tree writes on it. The
+  /// claims' status fields are ignored.
+  #[serde(default)]
+  pub filesystems: Vec<FilesystemClaim>,
+}
+
+/// Response for [CreateFilesystemProvider].
+#[typeshare]
+pub type CreateFilesystemProviderResponse = FilesystemProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/UpdateFilesystemProvider",
+  description = "Update a filesystem provider",
+  request_body(content = UpdateFilesystemProvider),
+  responses(
+    (status = 200, description = "The updated filesystem provider", body = UpdateFilesystemProviderResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn update_filesystem_provider() {}
+
+/// Update a filesystem provider. Fields left null are unchanged.
+/// Changes affecting what a sync produces (endpoint, refs, claims,
+/// credential) trigger an immediate sync. Admin only.
+/// Response: [UpdateFilesystemProviderResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(UpdateFilesystemProviderResponse)]
+#[error(mogh_error::Error)]
+pub struct UpdateFilesystemProvider {
+  /// The filesystem provider ID
+  pub id: FilesystemProviderId,
+  /// The name of the filesystem provider
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  /// Update the clone URL.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub endpoint: Option<String>,
+  /// Update the default branch / tag. An empty string clears it
+  /// (back to the remote HEAD).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub git_ref: Option<String>,
+  /// Update the automatic sync interval, in seconds
+  /// (`0` = manual Refresh only).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub poll_interval_secs: Option<U64>,
+  /// Store an inline https token on the database (encrypted under
+  /// `encryption_key` when given, else the provider's current
+  /// key, else the most recently created key), switching the
+  /// provider off `token_path`. Cannot be combined with
+  /// `token_path`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub credential: Option<String>,
+  /// The encryption key for `credential`. Only valid alongside
+  /// `credential`; use [UpdateFilesystemProviderEncryptionKey] to
+  /// move a stored credential to another key.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub encryption_key: Option<EncryptionKeyId>,
+  /// Update the path to the token file on the Core host,
+  /// switching the provider off (and clearing) any stored inline
+  /// credential. Cannot be combined with `credential`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub token_path: Option<String>,
+  /// Clear the credential entirely (public repository): drops any
+  /// stored inline credential and `token_path`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub clear_credential: Option<bool>,
+  /// Replace the claimed filesystems. A claim kept with an
+  /// unchanged subpath / ref keeps its sync status; a changed or
+  /// released one resets. The claims' status fields in the
+  /// request are ignored.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub filesystems: Option<Vec<FilesystemClaim>>,
+}
+
+/// Response for [UpdateFilesystemProvider].
+#[typeshare]
+pub type UpdateFilesystemProviderResponse = FilesystemProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/UpdateFilesystemProviderEncryptionKey",
+  description = "Update the encryption key of a filesystem provider's inline credential",
+  request_body(content = UpdateFilesystemProviderEncryptionKey),
+  responses(
+    (status = 200, description = "The updated filesystem provider", body = UpdateFilesystemProviderEncryptionKeyResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn update_filesystem_provider_encryption_key() {}
+
+/// Move a filesystem provider's stored inline credential onto
+/// another encryption key, re-encrypting its envelope key with
+/// the new master key. No-op for providers without a stored
+/// credential. Admin only.
+/// Response: [UpdateFilesystemProviderEncryptionKeyResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(UpdateFilesystemProviderEncryptionKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct UpdateFilesystemProviderEncryptionKey {
+  /// The filesystem provider ID
+  pub id: FilesystemProviderId,
+  /// The new encryption key ID
+  pub encryption_key: EncryptionKeyId,
+}
+
+/// Response for [UpdateFilesystemProviderEncryptionKey].
+#[typeshare]
+pub type UpdateFilesystemProviderEncryptionKeyResponse =
+  FilesystemProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RotateFilesystemProviderEnvelopeKey",
+  description = "Rotate the envelope key of a filesystem provider's inline credential",
+  request_body(content = RotateFilesystemProviderEnvelopeKey),
+  responses(
+    (status = 200, description = "The updated filesystem provider", body = RotateFilesystemProviderEnvelopeKeyResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn rotate_filesystem_provider_envelope_key() {}
+
+/// Re-encrypt a filesystem provider's stored inline credential
+/// with a freshly generated envelope key. No-op for providers
+/// without a stored credential. Admin only.
+/// Response: [RotateFilesystemProviderEnvelopeKeyResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RotateFilesystemProviderEnvelopeKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct RotateFilesystemProviderEnvelopeKey {
+  /// The filesystem provider ID
+  pub id: FilesystemProviderId,
+}
+
+/// Response for [RotateFilesystemProviderEnvelopeKey].
+#[typeshare]
+pub type RotateFilesystemProviderEnvelopeKeyResponse =
+  FilesystemProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RefreshFilesystemProvider",
+  description = "Sync a filesystem provider's claims now",
+  request_body(content = RefreshFilesystemProvider),
+  responses(
+    (status = 200, description = "The refreshed filesystem provider", body = RefreshFilesystemProviderResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn refresh_filesystem_provider() {}
+
+/// Fetch the repository and sync every claim now, instead of
+/// waiting for the next poll. Per-claim failures land in the
+/// claims' status; a fetch-level failure errors. Admin only.
+/// Response: [RefreshFilesystemProviderResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RefreshFilesystemProviderResponse)]
+#[error(mogh_error::Error)]
+pub struct RefreshFilesystemProvider {
+  /// The filesystem provider id
+  pub id: FilesystemProviderId,
+}
+
+/// Response for [RefreshFilesystemProvider].
+#[typeshare]
+pub type RefreshFilesystemProviderResponse = FilesystemProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/TestFilesystemProvider",
+  description = "Test a filesystem provider against its repository",
+  request_body(content = TestFilesystemProvider),
+  responses(
+    (status = 200, description = "The test result", body = TestFilesystemProviderResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn test_filesystem_provider() {}
+
+/// Test a filesystem provider against its repository: lists the
+/// remote's branches and tags, verifying the endpoint and
+/// credentials. Admin only.
+/// Response: [TestFilesystemProviderResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(TestFilesystemProviderResponse)]
+#[error(mogh_error::Error)]
+pub struct TestFilesystemProvider {
+  /// The filesystem provider ID
+  pub id: FilesystemProviderId,
+}
+
+/// Response for [TestFilesystemProvider].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TestFilesystemProviderResponse {
+  /// The remote's refs (`HEAD`, `refs/heads/...`,
+  /// `refs/tags/...`).
+  pub refs: Vec<String>,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/DeleteFilesystemProvider",
+  description = "Delete a filesystem provider",
+  request_body(content = DeleteFilesystemProvider),
+  responses(
+    (status = 200, description = "The deleted filesystem provider", body = DeleteFilesystemProviderResponse),
+    (status = 404, description = "Filesystem provider not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn delete_filesystem_provider() {}
+
+/// Delete a filesystem provider.
+/// Response: [DeleteFilesystemProviderResponse].
+///
+/// An active provider is moved to the archive, where syncing
+/// stops but its filesystem claims are kept (the filesystems
+/// stay read-only with their last synced content), and from
+/// which it can be restored ([RestoreFilesystemProvider]) or
+/// deleted again. Deleting an already archived provider removes
+/// it permanently, releasing its claims (the filesystems become
+/// ordinary writable filesystems with their current content).
+/// Admin only.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(DeleteFilesystemProviderResponse)]
+#[error(mogh_error::Error)]
+pub struct DeleteFilesystemProvider {
+  /// The filesystem provider id
+  pub id: FilesystemProviderId,
+}
+
+/// Response for [DeleteFilesystemProvider].
+#[typeshare]
+pub type DeleteFilesystemProviderResponse = FilesystemProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/BatchDeleteFilesystemProviders",
+  description = "Batch delete many filesystem providers.",
+  request_body(content = BatchDeleteFilesystemProviders),
+  responses(
+    (status = 200, description = "The deleted filesystem providers", body = BatchDeleteFilesystemProvidersResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn batch_delete_filesystem_providers() {}
+
+/// Batch delete filesystem providers, with the same
+/// archive-before-delete semantics as [DeleteFilesystemProvider]
+/// applied to each provider. Admin only.
+/// Response: [BatchDeleteFilesystemProvidersResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(BatchDeleteFilesystemProvidersResponse)]
+#[error(mogh_error::Error)]
+pub struct BatchDeleteFilesystemProviders {
+  /// The filesystem provider IDs
+  pub ids: Vec<FilesystemProviderId>,
+}
+
+/// Response for [BatchDeleteFilesystemProviders].
+#[typeshare]
+pub type BatchDeleteFilesystemProvidersResponse =
+  Vec<FilesystemProviderRecord>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RestoreFilesystemProvider",
+  description = "Restore an archived filesystem provider",
+  request_body(content = RestoreFilesystemProvider),
+  responses(
+    (status = 200, description = "The restored filesystem provider", body = RestoreFilesystemProviderResponse),
+    (status = 404, description = "Filesystem provider not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn restore_filesystem_provider() {}
+
+/// Restore an archived filesystem provider, resuming its syncs
+/// (the claims were kept through the archive). If an active
+/// provider took the name, the restored provider is renamed with
+/// a ` (restored)` suffix. Admin only.
+/// Response: [RestoreFilesystemProviderResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RestoreFilesystemProviderResponse)]
+#[error(mogh_error::Error)]
+pub struct RestoreFilesystemProvider {
+  /// The filesystem provider id
+  pub id: FilesystemProviderId,
+}
+
+/// Response for [RestoreFilesystemProvider].
+#[typeshare]
+pub type RestoreFilesystemProviderResponse = FilesystemProviderRecord;

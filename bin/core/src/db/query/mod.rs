@@ -10,5 +10,6 @@ pub mod onboarding_key;
 pub mod policy;
 pub mod search;
 pub mod secret;
+pub mod filesystem_provider;
 pub mod secret_provider;
 pub mod user;

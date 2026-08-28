@@ -57,6 +57,11 @@ export type ReadResponses = {
   ListArchivedSecretProviders: Types.ListArchivedSecretProvidersResponse;
   GetSecretProvider: Types.GetSecretProviderResponse;
 
+  // ==== FILESYSTEM PROVIDER ====
+  ListFilesystemProviders: Types.ListFilesystemProvidersResponse;
+  ListArchivedFilesystemProviders: Types.ListArchivedFilesystemProvidersResponse;
+  GetFilesystemProvider: Types.GetFilesystemProviderResponse;
+
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys: Types.ListEncryptionKeysResponse;
   ListArchivedEncryptionKeys: Types.ListArchivedEncryptionKeysResponse;
@@ -135,6 +140,17 @@ export type WriteResponses = {
   DeleteSecretProvider: Types.DeleteSecretProviderResponse;
   BatchDeleteSecretProviders: Types.BatchDeleteSecretProvidersResponse;
   RestoreSecretProvider: Types.RestoreSecretProviderResponse;
+
+  // ==== FILESYSTEM PROVIDER ====
+  CreateFilesystemProvider: Types.CreateFilesystemProviderResponse;
+  UpdateFilesystemProvider: Types.UpdateFilesystemProviderResponse;
+  UpdateFilesystemProviderEncryptionKey: Types.UpdateFilesystemProviderEncryptionKeyResponse;
+  RotateFilesystemProviderEnvelopeKey: Types.RotateFilesystemProviderEnvelopeKeyResponse;
+  RefreshFilesystemProvider: Types.RefreshFilesystemProviderResponse;
+  TestFilesystemProvider: Types.TestFilesystemProviderResponse;
+  DeleteFilesystemProvider: Types.DeleteFilesystemProviderResponse;
+  BatchDeleteFilesystemProviders: Types.BatchDeleteFilesystemProvidersResponse;
+  RestoreFilesystemProvider: Types.RestoreFilesystemProviderResponse;
 
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey: Types.CreateEncryptionKeyResponse;

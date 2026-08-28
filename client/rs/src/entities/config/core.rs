@@ -372,6 +372,13 @@ pub struct CoreConfig {
   #[serde(default = "default_ssl_cert_file")]
   pub ssl_cert_file: String,
 
+  /// Directory holding the bare repository caches of Git kind
+  /// filesystem providers. Purely a cache — safe to clear, and a
+  /// tmpfs mount works — refetched on the next sync.
+  /// Default: `/repo-cache`.
+  #[serde(default = "default_repo_cache_dir")]
+  pub repo_cache_dir: String,
+
   // =======
   // = DEV =
   // =======
@@ -388,6 +395,10 @@ pub struct CoreConfig {
 
 fn default_title() -> String {
   String::from("Cicada")
+}
+
+fn default_repo_cache_dir() -> String {
+  String::from("/repo-cache")
 }
 
 fn default_host() -> String {
@@ -462,6 +473,7 @@ impl Default for CoreConfig {
       ssl_enabled: Default::default(),
       ssl_key_file: default_ssl_key_file(),
       ssl_cert_file: default_ssl_cert_file(),
+      repo_cache_dir: default_repo_cache_dir(),
       ui_path: default_ui_path(),
       ui_index_force_no_cache: Default::default(),
     }
@@ -509,6 +521,7 @@ impl CoreConfig {
       ssl_enabled: config.ssl_enabled,
       ssl_key_file: config.ssl_key_file,
       ssl_cert_file: config.ssl_cert_file,
+      repo_cache_dir: config.repo_cache_dir,
       ui_path: config.ui_path,
       ui_index_force_no_cache: config.ui_index_force_no_cache,
     }

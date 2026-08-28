@@ -129,6 +129,7 @@ pub enum LogTargetKind {
   /// targets only carry a name.
   Environment,
   SecretProvider,
+  FilesystemProvider,
   EncryptionKey,
   Checkpoint,
   Policy,
@@ -147,6 +148,7 @@ impl LogTargetKind {
       encryption_key::EncryptionKeyId, filesystem::FilesystemId,
       node::NodeId, onboarding_key::OnboardingKeyId,
       policy::PolicyId, secret::SecretId,
+      filesystem_provider::FilesystemProviderId,
       secret_provider::SecretProviderId, user::UserId,
     };
     match self {
@@ -155,6 +157,9 @@ impl LogTargetKind {
       LogTargetKind::Secret => Some(SecretId::PREFIX),
       LogTargetKind::Environment => None,
       LogTargetKind::SecretProvider => Some(SecretProviderId::PREFIX),
+      LogTargetKind::FilesystemProvider => {
+        Some(FilesystemProviderId::PREFIX)
+      }
       LogTargetKind::EncryptionKey => Some(EncryptionKeyId::PREFIX),
       LogTargetKind::Checkpoint => Some(CheckpointId::PREFIX),
       LogTargetKind::Policy => Some(PolicyId::PREFIX),

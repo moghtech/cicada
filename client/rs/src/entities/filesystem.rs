@@ -4,6 +4,7 @@ use typeshare::typeshare;
 use crate::entities::{
   CheckpointingMode, InterpolationMode, Iso8601Timestamp, U64,
   encryption_key::EncryptionKeyId,
+  filesystem_provider::FilesystemProviderId,
 };
 
 #[typeshare]
@@ -20,6 +21,10 @@ pub struct FilesystemRecord {
   pub interpolation: InterpolationMode,
   /// The filesystem default encryption key.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The filesystem provider claiming (and populating) this
+  /// filesystem, if any. Node-tree writes are rejected while
+  /// claimed; filesystem-level settings stay editable.
+  pub provider: Option<FilesystemProviderId>,
   /// When the filesystem was archived (moved to the archive by a
   /// delete), as ISO8601 timestamp. Null for active filesystems.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
