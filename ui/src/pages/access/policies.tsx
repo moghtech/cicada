@@ -102,6 +102,7 @@ export default function PoliciesPage() {
                 onCheckedChange={(enabled) =>
                   updatePolicy({ id: row.original.id, enabled })
                 }
+                redDisabled={false}
               />
             ),
           },
@@ -142,6 +143,7 @@ export default function PoliciesPage() {
                 onCheckedChange={(filesystem_write) =>
                   updatePolicy({ id: row.original.id, filesystem_write })
                 }
+                redDisabled={false}
               />
             ),
           },
@@ -169,6 +171,7 @@ export default function PoliciesPage() {
                 onCheckedChange={(secret_write) =>
                   updatePolicy({ id: row.original.id, secret_write })
                 }
+                redDisabled={false}
               />
             ),
           },

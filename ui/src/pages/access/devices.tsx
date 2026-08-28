@@ -89,6 +89,7 @@ export default function DevicesPage() {
                 onCheckedChange={(enabled) =>
                   updateDevice({ id: row.original.id, enabled })
                 }
+                redDisabled={false}
               />
             ),
           },

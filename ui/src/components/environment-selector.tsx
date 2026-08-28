@@ -60,8 +60,15 @@ export function EnvironmentMultiSelector(props: EnvironmentMultiSelectorProps) {
       // Options are already narrowed by the server; filtering them
       // again against the un-debounced input would flash empty.
       filter={({ options }) => options}
-      styles={{ inputField: { width: 150 } }}
-      miw="max-content"
+      styles={{
+        pillsList: {
+          flexWrap: "nowrap",
+          overflowX: "auto",
+          scrollbarWidth: "none",
+        },
+        pill: { flexShrink: 0 },
+        inputField: { width: 200 },
+      }}
       searchValue={search}
       onSearchChange={(search) => setSearch(search)}
       clearable

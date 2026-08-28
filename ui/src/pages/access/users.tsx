@@ -83,6 +83,7 @@ export default function UsersPage() {
                 onCheckedChange={(enabled) =>
                   updateUser({ id: row.original.id, enabled })
                 }
+                redDisabled={false}
               />
             ),
           },
@@ -97,6 +98,7 @@ export default function UsersPage() {
                 onCheckedChange={(admin) =>
                   updateUser({ id: row.original.id, admin })
                 }
+                redDisabled={false}
               />
             ),
           },
@@ -112,6 +114,7 @@ export default function UsersPage() {
                   updateUser({ id: row.original.id, super_admin })
                 }
                 disabled={!client?.super_admin}
+                redDisabled={false}
               />
             ),
           },

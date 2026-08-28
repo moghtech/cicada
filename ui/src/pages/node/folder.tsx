@@ -58,9 +58,12 @@ const FolderPage = ({
       },
     });
   const { mutateAsync: updateFilesystem } = useWrite("UpdateFilesystem", {
-    onSuccess: () => {
-      inv(["ListFilesystems"]);
-      notifications.show({ message: "Updated filesystem.", color: "green" });
+    onSuccess: (updated) => {
+      inv(["ListFilesystems"], ["GetFilesystem", { id: updated.id }]);
+      notifications.show({
+        message: `Updated filesystem '${updated.name}'.`,
+        color: "green",
+      });
     },
   });
 

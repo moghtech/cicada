@@ -47,8 +47,15 @@ export default function FilesystemMultiSelector({
       // Options are already narrowed by the server; filtering them
       // again against the un-debounced input would flash empty.
       filter={({ options }) => options}
-      styles={{ inputField: { width: 120 } }}
-      miw="max-content"
+      styles={{
+        pillsList: {
+          flexWrap: "nowrap",
+          overflowX: "auto",
+          scrollbarWidth: "none",
+        },
+        pill: { flexShrink: 0 },
+        inputField: { width: 120 },
+      }}
       searchable
       clearable
       searchValue={search}
