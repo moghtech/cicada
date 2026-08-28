@@ -85,7 +85,7 @@ export default function FilesystemClaimsEditor({
             withinPortal={withinPortal}
             targetProps={{
               variant: "default",
-              w: { base: "100%", xs: 190 },
+              w: { base: "100%", xs: 240 },
             }}
           />
           <TextInput

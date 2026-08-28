@@ -2,7 +2,6 @@ import { useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/secret-provider";
 import type { CredentialSource } from "@/lib/kind-modules";
-import FilesystemClaimsEditor from "@/components/filesystem-claims-editor";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {
   ActionIcon,
@@ -72,7 +71,7 @@ export default function CreateFilesystemProvider() {
       opened={opened}
       position="bottom-start"
       offset={16}
-      width="640"
+      width="600"
       onChange={toggle}
       trapFocus
     >
@@ -285,23 +284,6 @@ function CreateFilesystemProviderForm({
           key={form.key("token_path")}
         />
       )}
-      <Stack gap="0.1rem">
-        <Text size="sm" fw="600">
-          Filesystems
-        </Text>
-        <Text size="xs" c="dimmed" mb="0.3rem">
-          The filesystems this provider populates, each from its own repo
-          subfolder. Claimed filesystems change through the repository, not
-          the API.
-        </Text>
-        <FilesystemClaimsEditor
-          value={form.getValues().filesystems}
-          onChange={(filesystems) =>
-            form.setFieldValue("filesystems", filesystems)
-          }
-          withinPortal={false}
-        />
-      </Stack>
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"
