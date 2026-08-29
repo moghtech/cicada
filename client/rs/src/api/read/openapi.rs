@@ -1,0 +1,70 @@
+use utoipa::OpenApi;
+
+use crate::api::read;
+
+#[derive(OpenApi)]
+#[openapi(
+  paths(
+    read::get_version,
+    read::get_core_info,
+    read::get_username,
+    read::search,
+    read::get_counts,
+    // DEVICE
+    read::list_devices,
+    read::get_device,
+    // ONBOARDING KEY
+    read::list_onboarding_keys,
+    read::get_onboarding_key,
+    // FILESYSTEM
+    read::list_filesystems,
+    read::get_filesystem,
+    read::list_archived_filesystems,
+    // FILESYSTEM PROVIDER
+    read::list_filesystem_providers,
+    read::list_archived_filesystem_providers,
+    read::get_filesystem_provider,
+    // NODE
+    read::list_nodes,
+    read::get_node,
+    read::find_node,
+    read::find_node_with_path,
+    read::list_archived_nodes,
+    // CHECKPOINT
+    read::list_checkpoints,
+    read::get_checkpoint,
+    read::get_checkpoint_info,
+    // SECRET
+    read::list_secrets,
+    read::get_secret,
+    read::get_secret_info,
+    read::find_secret,
+    read::list_environments,
+    read::get_environment,
+    read::list_archived_secrets,
+    // SECRET PROVIDER
+    read::list_secret_mappings,
+    read::get_secret_mapping,
+    read::list_secret_providers,
+    read::list_archived_secret_providers,
+    read::get_secret_provider,
+    // ENCRYPTION KEY
+    read::list_encryption_keys,
+    read::list_archived_encryption_keys,
+    read::get_encryption_key,
+    read::get_encryption_key_usage,
+    // POLICY
+    read::list_policies,
+    read::get_policy,
+    // GROUP
+    read::list_groups,
+    // API KEY
+    read::list_api_keys,
+    // USER
+    read::list_users,
+    read::get_user,
+    // LOG
+    read::list_logs,
+  ),
+)]
+pub struct CicadaReadApi;

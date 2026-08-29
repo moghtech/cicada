@@ -2,6 +2,9 @@ use mogh_resolver::{HasResponse, Resolve};
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
+#[cfg(feature = "utoipa")]
+pub mod openapi;
+
 mod api_key;
 mod checkpoint;
 mod counts;

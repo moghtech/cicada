@@ -61,6 +61,10 @@
 //! ```
 
 pub mod read;
+/// OpenAPI documentation for the Vault / OpenBao compatible API
+/// (documentation stubs only, no typed request methods).
+#[cfg(feature = "utoipa")]
+pub mod vault;
 pub mod write;
 
 pub mod auth {

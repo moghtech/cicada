@@ -1,5 +1,8 @@
 use mogh_resolver::HasResponse;
 
+#[cfg(feature = "utoipa")]
+pub mod openapi;
+
 mod api_key;
 mod checkpoint;
 mod device;
