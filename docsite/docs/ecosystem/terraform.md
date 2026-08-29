@@ -55,7 +55,7 @@ A few things to know:
 - All resources support `import` by id (e.g. `tofu import cicada_filesystem.app fs_01m0...`).
 - `cicada_onboarding_key.private_key` is returned only at creation and kept (sensitive) in state; `expires` cannot be changed after creation.
 - `cicada_encryption_key` can only update its name in place, and Core refuses to delete a key still referenced by data — use `create_before_destroy` when rotating.
-- `cicada_filesystem_provider` claims filesystems for git-backed sync; destroying it archives the provider, and its claims keep the filesystems locked until it is permanently deleted from the Archive page.
+- `cicada_filesystem_provider` is the git host (base URL + token); a `cicada_filesystem` names its repository in its `source` block for git-backed sync. Destroying a provider archives it, and the sources pointing at it keep those filesystems locked until it is permanently deleted from the Archive page.
 - In `EnvVar` interpolation mode, write placeholders as `$${SECRET}` in HCL, since Terraform claims the `${...}` syntax for itself.
 
 A full worked example covering every resource and data source is in [`terraform/examples/main.tf`](https://github.com/moghtech/cicada/blob/main/terraform/examples/main.tf).

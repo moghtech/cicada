@@ -10,7 +10,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
-import { Group, List, Text, Tooltip } from "@mantine/core";
+import { Group, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -77,7 +77,7 @@ const FilesystemProvidersPage = () => {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Repository" />
+              <SortableHeader column={column} title="Endpoint" />
             ),
             accessorKey: "endpoint",
             cell: ({ row }) => (
@@ -87,48 +87,20 @@ const FilesystemProvidersPage = () => {
             ),
           },
           {
-            header: "Filesystems",
-            accessorKey: "filesystems",
-            enableSorting: false,
-            cell: ({ row }) => (
-              <Group gap="xs">
-                {row.original.filesystems.map((claim) => (
-                  <ResourceLink
-                    key={claim.filesystem}
-                    type="Filesystem"
-                    id={claim.filesystem}
-                  />
-                ))}
-              </Group>
-            ),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Last Fetch" />
-            ),
-            accessorKey: "last_fetch",
-            cell: ({ row }) =>
-              row.original.last_error ? (
-                <Tooltip label={row.original.last_error} multiline maw={400}>
-                  <Text c="red" size="sm">
-                    Fetch Error
-                  </Text>
-                </Tooltip>
-              ) : row.original.last_fetch ? (
-                new Date(row.original.last_fetch).toLocaleString()
-              ) : (
-                <Text c="dimmed" span>
-                  —
-                </Text>
-              ),
-          },
-          {
             header: ({ column }) => (
               <SortableHeader column={column} title="Created At" />
             ),
             accessorKey: "created_at",
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Updated At" />
+            ),
+            accessorKey: "updated_at",
+            cell: ({ row }) =>
+              new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
@@ -164,7 +136,7 @@ const FilesystemProvidersPage = () => {
                 </List>
               </>
             }
-            note="The providers move to the Archive, where they can be restored or permanently deleted. Syncing stops, but the claimed filesystems stay locked until the provider is permanently deleted."
+            note="The providers move to the Archive, where they can be restored or permanently deleted. Syncing stops, but the sourced filesystems stay locked until the provider is permanently deleted."
           />
         )}
         <SearchInput value={search} onSearch={setSearch} />

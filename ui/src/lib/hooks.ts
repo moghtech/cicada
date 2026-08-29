@@ -192,3 +192,28 @@ export function useSelectorSearch(search: string) {
   );
   return { terms, limit: SELECTOR_LIMIT };
 }
+
+
+/** The node's ancestor folders (excluding the root), walked up
+ * the parent chain. Shared by the breadcrumbs and the repo deep
+ * links (same query key, so the walk runs once per node). */
+export function useNodeAncestors(node: Types.NodeEntity | undefined) {
+  return useQuery({
+    queryKey: ["NodeAncestors", node?.filesystem, node?.inode],
+    enabled: !!node,
+    queryFn: async () => {
+      const chain: { inode: number; name: string }[] = [];
+      let parent = node!.parent;
+      while (parent > 1) {
+        const n = await cicada_client().read("FindNode", {
+          filesystem: node!.filesystem,
+          inode: parent,
+          interpolated: false,
+        });
+        chain.unshift({ inode: n.inode, name: n.name });
+        parent = n.parent;
+      }
+      return chain;
+    },
+  });
+}

@@ -20,6 +20,7 @@ impl Resolve<ReadArgs> for ListFilesystems {
       client,
       &self.terms,
       Page::api(self.limit, self.page),
+      self.provider.as_ref(),
     )
     .await
   }

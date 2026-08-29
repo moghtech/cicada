@@ -1,3 +1,4 @@
+import FilesystemSourceLink from "@/components/filesystem-source-link";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import {
   Alert,
@@ -34,7 +35,6 @@ import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmFileSave from "@/components/confirm-file-save";
 import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
-import ManagedByProvider from "@/components/managed-by-provider";
 
 /**
  * View model for the file Config component.
@@ -148,9 +148,9 @@ export default function FilePage({
   const useInterpolatedNode =
     interpolated && !interpolatedErrorMessage && !!interpolatedNode;
 
-  // A filesystem claimed by a filesystem provider changes through
-  // the repository: the file's contents, name and permission are
-  // read only here.
+  // A filesystem sourced from a filesystem provider changes
+  // through the repository: the file's contents, name and
+  // permission are read only here.
   const managed = !!filesystem?.provider;
 
   return (
@@ -164,6 +164,7 @@ export default function FilePage({
       <EntityHeader
         name={node?.name}
         state="File"
+        status={<FilesystemSourceLink filesystem={filesystem} />}
         icon={ICONS.File}
         intent={node?.data === null ? "Critical" : "Good"}
         onRename={
@@ -183,19 +184,20 @@ export default function FilePage({
           />
         }
       />
-      <ManagedByProvider filesystem={filesystem} />
       <Group>
-        <Button
-          leftSection={<History size="1rem" />}
-          // An empty string is a real draft (the user cleared the
-          // file), so only `undefined` means there is nothing to reset.
-          disabled={!node || data === undefined}
-          onClick={() => setEdit({ data: undefined })}
-        >
-          Reset
-        </Button>
         {!managed && (
-          <ConfirmFileSave node={node} data={data} setEdit={setEdit} />
+          <>
+            <Button
+              leftSection={<History size="1rem" />}
+              // An empty string is a real draft (the user cleared the
+              // file), so only `undefined` means there is nothing to reset.
+              disabled={!node || data === undefined}
+              onClick={() => setEdit({ data: undefined })}
+            >
+              Reset
+            </Button>
+            <ConfirmFileSave node={node} data={data} setEdit={setEdit} />
+          </>
         )}
         <Group gap="xs">
           <EnvironmentMultiSelector

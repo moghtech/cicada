@@ -277,56 +277,21 @@ export enum FilesystemProviderKind {
 
 export type U64 = number;
 
-export type FilesystemId = string;
-
 /**
- * One filesystem a provider populates: the repo subfolder it
- * materializes, an optional ref override, and its sync status.
- */
-export interface FilesystemClaim {
-	/** The claimed filesystem. */
-	filesystem: FilesystemId;
-	/**
-	 * The repo subfolder this filesystem materializes.
-	 * Empty = the repo root.
-	 */
-	subpath?: string;
-	/**
-	 * Branch / tag override for this claim.
-	 * Null = the provider's `git_ref`.
-	 */
-	git_ref?: string;
-	/**
-	 * The commit of the last successful sync.
-	 * Read-only: ignored on writes.
-	 */
-	synced_commit?: string;
-	/**
-	 * When this claim last synced successfully, as ISO8601
-	 * timestamp. Read-only: ignored on writes.
-	 */
-	last_sync?: Iso8601Timestamp;
-	/**
-	 * The error of this claim's last sync attempt (missing
-	 * subpath, unknown ref, archived filesystem). Read-only:
-	 * ignored on writes.
-	 */
-	last_error?: string;
-}
-
-/**
- * An external source (a Git repository) populating whole
- * filesystems by materialized sync.
+ * A git host (endpoint + credential) filesystems sync from.
  * 
- * A provider claims one or more filesystems; each claim maps a
- * repo subfolder (at a branch / tag, or the remote HEAD) onto
- * one filesystem, and Core reconciles the git tree into ordinary
+ * The provider carries what its repositories share: the base URL
+ * (eg. `https://github.com`) and the access token. Filesystems
+ * name the repository themselves — a
+ * [crate::entities::filesystem::FilesystemSource] maps a repo
+ * subfolder (at a branch / tag, or the remote HEAD) onto the
+ * filesystem, and Core reconciles the git tree into ordinary
  * nodes — encrypted at rest and interpolation-eligible, so
- * devices see plain files. Git is the source of truth: node-tree
- * writes on claimed filesystems are rejected (filesystem-level
- * settings stay editable), deletions in git archive nodes, and
- * no checkpoints are written (git already is the history). A
- * filesystem can be claimed by at most one provider.
+ * devices see plain files. Git is the source of truth for
+ * sourced filesystems: node-tree writes are rejected
+ * (filesystem-level settings stay editable), deletions in git
+ * archive nodes, and no checkpoints are written (git already is
+ * the history).
  * 
  * The credential (an https token) is optional — public
  * repositories need none — and stored either inline on the
@@ -346,16 +311,14 @@ export interface FilesystemProviderRecord {
 	 */
 	kind: FilesystemProviderKind;
 	/**
-	 * The https clone URL,
-	 * eg. `https://github.com/org/configs.git`.
+	 * The base https URL repository paths are appended to,
+	 * eg. `https://github.com`.
 	 */
 	endpoint: string;
 	/**
-	 * The default branch / tag claims sync from.
-	 * Null = the remote HEAD.
+	 * Seconds between automatic syncs of the filesystems sourced
+	 * from this provider. 0 = manual Refresh only.
 	 */
-	git_ref?: string;
-	/** Seconds between automatic syncs. 0 = manual Refresh only. */
 	poll_interval_secs: U64;
 	/**
 	 * Whether an inline credential is stored (encrypted) on the
@@ -377,26 +340,16 @@ export interface FilesystemProviderRecord {
 	 */
 	token_path?: string;
 	/**
-	 * The filesystems this provider populates, each from its own
-	 * repo subfolder.
+	 * When the provider's sourced filesystems last synced, as
+	 * ISO8601 timestamp. Drives the automatic sync schedule;
+	 * per-filesystem outcomes live on the filesystem sources.
 	 */
-	filesystems: FilesystemClaim[];
-	/**
-	 * When the repository was last fetched successfully, as
-	 * ISO8601 timestamp.
-	 */
-	last_fetch?: Iso8601Timestamp;
-	/**
-	 * The error of the last sync attempt, when it failed before
-	 * reaching the claims (unreachable remote, bad credentials).
-	 * Per-claim failures live on the claims instead.
-	 */
-	last_error?: string;
+	last_sync?: Iso8601Timestamp;
 	/**
 	 * When the filesystem provider was archived (moved to the
 	 * archive by a delete), as ISO8601 timestamp. Null for active
 	 * providers. Archived providers stop syncing but keep their
-	 * filesystem claims until restored or permanently deleted.
+	 * filesystem sources until restored or permanently deleted.
 	 */
 	archived?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
@@ -407,6 +360,8 @@ export interface FilesystemProviderRecord {
 
 /** Response for [BatchDeleteFilesystemProviders]. */
 export type BatchDeleteFilesystemProvidersResponse = FilesystemProviderRecord[];
+
+export type FilesystemId = string;
 
 /** Set the checkpointing mode for files */
 export enum CheckpointingMode {
@@ -451,6 +406,20 @@ export enum InterpolationMode {
 	Disabled = "Disabled",
 }
 
+/**
+ * A filesystem, optionally populated from an external git
+ * source: `provider` + `repo` (with optional `git_ref` /
+ * `subpath`) point at a repository on a filesystem provider,
+ * materialized by sync (see
+ * [crate::entities::filesystem_provider::FilesystemProviderRecord]).
+ * 
+ * While `provider` is set, git is the source of truth: node-tree
+ * writes are rejected (filesystem-level settings stay editable),
+ * deletions in git archive nodes, and no checkpoints are written
+ * (git already is the history). Clearing the source releases the
+ * filesystem back to an ordinary hand-managed one with its
+ * current content.
+ */
 export interface FilesystemRecord {
 	/** The unique filesystem id */
 	id: FilesystemId;
@@ -463,11 +432,49 @@ export interface FilesystemRecord {
 	/** The filesystem default encryption key. */
 	encryption_key?: EncryptionKeyId;
 	/**
-	 * The filesystem provider claiming (and populating) this
-	 * filesystem, if any. Node-tree writes are rejected while
-	 * claimed; filesystem-level settings stay editable.
+	 * The filesystem provider this filesystem sources its content
+	 * from — the provider carries the endpoint and credential.
+	 * Null = a hand-managed (local) filesystem; set together with
+	 * `repo`.
 	 */
 	provider?: FilesystemProviderId;
+	/**
+	 * The source repository path on the provider, appended to its
+	 * endpoint to form the clone URL. Eg. `org/configs` on
+	 * `https://github.com`. Set together with `provider`.
+	 */
+	repo?: string;
+	/**
+	 * The full URL of the source repository (the provider's
+	 * endpoint joined with `repo`),
+	 * eg. `https://github.com/org/configs`. Derived, read-only;
+	 * null for local filesystems.
+	 */
+	link?: string;
+	/** The branch / tag synced from. Null = the remote HEAD. */
+	git_ref?: string;
+	/**
+	 * The repo subfolder this filesystem materializes
+	 * (empty = the repo root) — or a single file, which becomes
+	 * the only file at the filesystem root.
+	 */
+	subpath?: string;
+	/**
+	 * The commit of the last successful sync.
+	 * Read-only sync status.
+	 */
+	synced_commit?: string;
+	/**
+	 * When this filesystem last synced successfully, as ISO8601
+	 * timestamp. Read-only sync status.
+	 */
+	last_sync?: Iso8601Timestamp;
+	/**
+	 * The error of the last sync attempt (unreachable remote, bad
+	 * credentials, missing subpath, unknown ref). Read-only sync
+	 * status.
+	 */
+	last_error?: string;
 	/**
 	 * When the filesystem was archived (moved to the archive by a
 	 * delete), as ISO8601 timestamp. Null for active filesystems.
@@ -1552,6 +1559,9 @@ export type MoveNodeResponse = NodeEntity;
 /** Response for [RefreshFilesystemProvider]. */
 export type RefreshFilesystemProviderResponse = FilesystemProviderRecord;
 
+/** Response for [RefreshFilesystem]. */
+export type RefreshFilesystemResponse = FilesystemRecord;
+
 /** Response for [RestoreEncryptionKey]. */
 export type RestoreEncryptionKeyResponse = EncryptionKeyEntity;
 
@@ -1963,12 +1973,34 @@ export interface CreateFilesystem {
 	 * Otherwise uses the current global default.
 	 */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * Populate the filesystem from a repository on this filesystem
+	 * provider (requires `repo` too). The repository and ref are
+	 * verified against the remote, and the filesystem syncs
+	 * immediately after the create. While sourced, node-tree
+	 * writes are rejected — git is the source of truth.
+	 */
+	provider?: FilesystemProviderId;
+	/**
+	 * The source repository path on the provider,
+	 * eg. `org/configs`. Required with `provider`.
+	 */
+	repo?: string;
+	/** The branch / tag to sync from. Default: the remote HEAD. */
+	git_ref?: string;
+	/**
+	 * The repo subfolder — or single file — to materialize.
+	 * Default: the repo root.
+	 */
+	subpath?: string;
 }
 
 /**
- * Create a filesystem provider. The repository (and each claim's
- * ref) is verified against the remote before the provider is
- * created, and the claimed filesystems sync immediately after.
+ * Create a filesystem provider: a git host (endpoint +
+ * credential) filesystems source their repositories from.
+ * Point filesystems at its repositories afterwards with
+ * [crate::api::write::CreateFilesystem] /
+ * [crate::api::write::UpdateFilesystem] `source`.
  * Admin only. Response: [CreateFilesystemProviderResponse].
  */
 export interface CreateFilesystemProvider {
@@ -1977,25 +2009,22 @@ export interface CreateFilesystemProvider {
 	/** The kind of filesystem provider. Default: `Git`. */
 	kind?: FilesystemProviderKind;
 	/**
-	 * The https clone URL,
-	 * eg. `https://github.com/org/configs.git`.
+	 * The base https URL repository paths are appended to,
+	 * eg. `https://github.com`.
 	 */
 	endpoint: string;
 	/**
-	 * The default branch / tag claims sync from.
-	 * Default: the remote HEAD.
-	 */
-	git_ref?: string;
-	/**
-	 * Seconds between automatic syncs; `0` syncs only on
-	 * [RefreshFilesystemProvider]. Default: `300`.
+	 * Seconds between automatic syncs of the filesystems sourced
+	 * from this provider; `0` syncs only on
+	 * [RefreshFilesystemProvider] /
+	 * [crate::api::write::RefreshFilesystem]. Default: `300`.
 	 */
 	poll_interval_secs?: U64;
 	/**
 	 * The https token, stored on the database encrypted under
 	 * `encryption_key`. Write-only: never returned by reads. At
-	 * most one of `credential` / `token_path`; omit both for a
-	 * public repository.
+	 * most one of `credential` / `token_path`; omit both for
+	 * public repositories.
 	 */
 	credential?: string;
 	/**
@@ -2009,13 +2038,6 @@ export interface CreateFilesystemProvider {
 	 * one of `credential` / `token_path`.
 	 */
 	token_path?: string;
-	/**
-	 * The filesystems this provider populates, each from its own
-	 * repo subfolder. A filesystem can be claimed by at most one
-	 * provider; claiming rejects all node-tree writes on it. The
-	 * claims' status fields are ignored.
-	 */
-	filesystems?: FilesystemClaim[];
 }
 
 /** Create filesystem node. Response: [CreateNodeResponse]. */
@@ -2322,13 +2344,13 @@ export interface DeleteFilesystem {
  * Response: [DeleteFilesystemProviderResponse].
  * 
  * An active provider is moved to the archive, where syncing
- * stops but its filesystem claims are kept (the filesystems
- * stay read-only with their last synced content), and from
- * which it can be restored ([RestoreFilesystemProvider]) or
- * deleted again. Deleting an already archived provider removes
- * it permanently, releasing its claims (the filesystems become
- * ordinary writable filesystems with their current content).
- * Admin only.
+ * stops but the filesystem sources pointing at it are kept (the
+ * filesystems stay read-only with their last synced content),
+ * and from which it can be restored
+ * ([RestoreFilesystemProvider]) or deleted again. Deleting an
+ * already archived provider removes it permanently, releasing
+ * the sources (the filesystems become ordinary writable
+ * filesystems with their current content). Admin only.
  */
 export interface DeleteFilesystemProvider {
 	/** The filesystem provider id */
@@ -2931,6 +2953,11 @@ export interface ListFilesystems {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Only list filesystems sourced from this filesystem
+	 * provider. Default: no source filter.
+	 */
+	provider?: FilesystemProviderId;
 }
 
 /** List groups. Response: [ListGroupsResponse]. */
@@ -3172,9 +3199,21 @@ export interface NodeRecord {
 }
 
 /**
- * Fetch the repository and sync every claim now, instead of
- * waiting for the next poll. Per-claim failures land in the
- * claims' status; a fetch-level failure errors. Admin only.
+ * Fetch the filesystem's source repository and sync now, instead
+ * of waiting for the provider's next poll. Errors if the
+ * filesystem has no source. Admin only.
+ * Response: [RefreshFilesystemResponse].
+ */
+export interface RefreshFilesystem {
+	/** The filesystem ID */
+	id: FilesystemId;
+}
+
+/**
+ * Fetch the provider's repositories and sync every filesystem
+ * sourced from it now, instead of waiting for the next poll.
+ * Per-filesystem failures land in the sources' status and
+ * summarize into the returned error. Admin only.
  * Response: [RefreshFilesystemProviderResponse].
  */
 export interface RefreshFilesystemProvider {
@@ -3213,9 +3252,9 @@ export interface RestoreFilesystem {
 
 /**
  * Restore an archived filesystem provider, resuming its syncs
- * (the claims were kept through the archive). If an active
- * provider took the name, the restored provider is renamed with
- * a ` (restored)` suffix. Admin only.
+ * (the filesystem sources were kept through the archive). If an
+ * active provider took the name, the restored provider is
+ * renamed with a ` (restored)` suffix. Admin only.
  * Response: [RestoreFilesystemProviderResponse].
  */
 export interface RestoreFilesystemProvider {
@@ -3415,14 +3454,19 @@ export interface SecretRecord {
 }
 
 /**
- * Test a filesystem provider against its repository: lists the
- * remote's branches and tags, verifying the endpoint and
- * credentials. Admin only.
+ * Test a filesystem provider against one of its repositories:
+ * lists the remote's branches and tags, verifying the endpoint,
+ * credentials and repository. Admin only.
  * Response: [TestFilesystemProviderResponse].
  */
 export interface TestFilesystemProvider {
 	/** The filesystem provider ID */
 	id: FilesystemProviderId;
+	/**
+	 * The repository path to test, appended to the provider's
+	 * endpoint. Eg. `org/configs`.
+	 */
+	repo: string;
 }
 
 /** Response for [TestFilesystemProvider]. */
@@ -3615,12 +3659,47 @@ export interface UpdateFilesystem {
 	interpolation?: InterpolationMode;
 	/** The default encryption key */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * Move the source onto this filesystem provider (or, together
+	 * with `repo`, set a source on a local filesystem). Source
+	 * fields left null keep their current values; the merged
+	 * source is verified against the remote and the filesystem
+	 * syncs immediately after the update. An update that leaves
+	 * the source unchanged skips both. A source kept with an
+	 * unchanged provider / repo / ref / subpath keeps its sync
+	 * status. Requires admin.
+	 */
+	provider?: FilesystemProviderId;
+	/**
+	 * Update the source repository path on the provider. Requires
+	 * admin.
+	 */
+	repo?: string;
+	/**
+	 * Update the branch / tag synced from. An empty string clears
+	 * it (back to the remote HEAD). Requires admin.
+	 */
+	git_ref?: string;
+	/**
+	 * Update the repo subfolder — or single file — to
+	 * materialize. An empty string resets to the repo root.
+	 * Requires admin.
+	 */
+	subpath?: string;
+	/**
+	 * Clear the source (provider, repo, ref, subpath and sync
+	 * status), releasing the filesystem back to an ordinary
+	 * hand-managed one with its current content. Cannot be
+	 * combined with the source fields. Requires admin.
+	 */
+	clear_source?: boolean;
 }
 
 /**
  * Update a filesystem provider. Fields left null are unchanged.
- * Changes affecting what a sync produces (endpoint, refs, claims,
- * credential) trigger an immediate sync. Admin only.
+ * Changes affecting how the repositories are reached (endpoint,
+ * credential) trigger an immediate sync of the sourced
+ * filesystems. Admin only.
  * Response: [UpdateFilesystemProviderResponse].
  */
 export interface UpdateFilesystemProvider {
@@ -3628,13 +3707,8 @@ export interface UpdateFilesystemProvider {
 	id: FilesystemProviderId;
 	/** The name of the filesystem provider */
 	name?: string;
-	/** Update the clone URL. */
+	/** Update the base URL. */
 	endpoint?: string;
-	/**
-	 * Update the default branch / tag. An empty string clears it
-	 * (back to the remote HEAD).
-	 */
-	git_ref?: string;
 	/**
 	 * Update the automatic sync interval, in seconds
 	 * (`0` = manual Refresh only).
@@ -3661,17 +3735,10 @@ export interface UpdateFilesystemProvider {
 	 */
 	token_path?: string;
 	/**
-	 * Clear the credential entirely (public repository): drops any
-	 * stored inline credential and `token_path`.
+	 * Clear the credential entirely (public repositories): drops
+	 * any stored inline credential and `token_path`.
 	 */
 	clear_credential?: boolean;
-	/**
-	 * Replace the claimed filesystems. A claim kept with an
-	 * unchanged subpath / ref keeps its sync status; a changed or
-	 * released one resets. The claims' status fields in the
-	 * request are ignored.
-	 */
-	filesystems?: FilesystemClaim[];
 }
 
 /**
@@ -4089,6 +4156,7 @@ export type WriteRequest =
 	| { type: "DeleteFilesystem", params: DeleteFilesystem }
 	| { type: "BatchDeleteFilesystems", params: BatchDeleteFilesystems }
 	| { type: "RestoreFilesystem", params: RestoreFilesystem }
+	| { type: "RefreshFilesystem", params: RefreshFilesystem }
 	| { type: "CreateNode", params: CreateNode }
 	| { type: "UpdateNode", params: UpdateNode }
 	| { type: "UpdateNodeData", params: UpdateNodeData }

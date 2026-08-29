@@ -69,6 +69,8 @@ export default function CheckpointTable({ target }: CheckpointTableProps) {
     [data],
   );
 
+  if (!search && !page && !data?.length) return null;
+
   return (
     <Section
       title="Checkpoints"
@@ -82,18 +84,5 @@ export default function CheckpointTable({ target }: CheckpointTableProps) {
     >
       {Table}
     </Section>
-  );
-
-  return (
-    <>
-      <Group>
-        <Group></Group>
-
-        <SearchInput value={search} onSearch={setSearch} />
-
-        <TablePagination page={page} setPage={setPage} count={data?.length} />
-      </Group>
-      {Table}
-    </>
   );
 }

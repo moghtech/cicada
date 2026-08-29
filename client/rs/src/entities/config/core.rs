@@ -194,6 +194,8 @@ pub struct Env {
   /// Override `ssl_cert_file`
   pub cicada_ssl_cert_file: Option<String>,
 
+  /// Override `repo_cache_path`
+  pub cicada_repo_cache_path: Option<String>,
   /// Override `ui_path`
   pub cicada_ui_path: Option<String>,
   /// Override `ui_index_force_no_cache`
@@ -376,8 +378,8 @@ pub struct CoreConfig {
   /// filesystem providers. Purely a cache — safe to clear, and a
   /// tmpfs mount works — refetched on the next sync.
   /// Default: `/repo-cache`.
-  #[serde(default = "default_repo_cache_dir")]
-  pub repo_cache_dir: String,
+  #[serde(default = "default_repo_cache_path")]
+  pub repo_cache_path: String,
 
   // =======
   // = DEV =
@@ -397,7 +399,7 @@ fn default_title() -> String {
   String::from("Cicada")
 }
 
-fn default_repo_cache_dir() -> String {
+fn default_repo_cache_path() -> String {
   String::from("/repo-cache")
 }
 
@@ -473,7 +475,7 @@ impl Default for CoreConfig {
       ssl_enabled: Default::default(),
       ssl_key_file: default_ssl_key_file(),
       ssl_cert_file: default_ssl_cert_file(),
-      repo_cache_dir: default_repo_cache_dir(),
+      repo_cache_path: default_repo_cache_path(),
       ui_path: default_ui_path(),
       ui_index_force_no_cache: Default::default(),
     }
@@ -521,7 +523,7 @@ impl CoreConfig {
       ssl_enabled: config.ssl_enabled,
       ssl_key_file: config.ssl_key_file,
       ssl_cert_file: config.ssl_cert_file,
-      repo_cache_dir: config.repo_cache_dir,
+      repo_cache_path: config.repo_cache_path,
       ui_path: config.ui_path,
       ui_index_force_no_cache: config.ui_index_force_no_cache,
     }

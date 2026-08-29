@@ -100,6 +100,7 @@ mod write {
     write::delete_filesystem,
     write::batch_delete_filesystems,
     write::restore_filesystem,
+    write::refresh_filesystem,
     // NODE
     write::create_node,
     write::update_node,

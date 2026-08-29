@@ -19,7 +19,7 @@ use cicada_client::entities::{
     ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
   },
   filesystem_provider::{
-    FilesystemClaim, FilesystemProviderId, FilesystemProviderRecord,
+    FilesystemProviderId, FilesystemProviderRecord,
   },
   log::{LogActor, LogId, LogRecord, LogTarget, actor_id_prefix},
   node::{ArchivedNodeListItem, NodeId, NodeListItem, NodeRecord},
@@ -34,7 +34,10 @@ use sqlx::{Row as _, postgres::PgRow};
 use uuid::Uuid;
 
 /// Reads a UUID id column as its typed, TypeID formatted id.
-fn get_id<T: ResourceId>(r: &PgRow, col: &str) -> sqlx::Result<T> {
+pub(crate) fn get_id<T: ResourceId>(
+  r: &PgRow,
+  col: &str,
+) -> sqlx::Result<T> {
   Ok(T::from_u128(r.try_get::<Uuid, _>(col)?.as_u128()))
 }
 
@@ -46,16 +49,6 @@ fn get_opt_id<T: ResourceId>(
     r.try_get::<Option<Uuid>, _>(col)?
       .map(|id| T::from_u128(id.as_u128())),
   )
-}
-
-/// Read an optional id column that only some queries select (the
-/// filesystem queries join the provider claim; secondary queries
-/// like search do not, and their rows read as None).
-fn get_joined_id<T: ResourceId>(r: &PgRow, col: &str) -> Option<T> {
-  r.try_get::<Option<Uuid>, _>(col)
-    .ok()
-    .flatten()
-    .map(|id| T::from_u128(id.as_u128()))
 }
 
 fn get_ts(r: &PgRow, col: &str) -> sqlx::Result<Iso8601Timestamp> {
@@ -236,6 +229,22 @@ pub fn encryption_key_record(
 pub fn filesystem_record(
   r: &PgRow,
 ) -> mogh_error::Result<FilesystemRecord> {
+  // Selected by queries that include
+  // query::filesystem::provider_endpoint_col; rows without it
+  // (plain RETURNING * inserts) derive no link.
+  let provider_endpoint =
+    match r.try_get::<Option<String>, _>("provider_endpoint") {
+      Ok(endpoint) => endpoint,
+      Err(sqlx::Error::ColumnNotFound(_)) => None,
+      Err(e) => return Err(e.into()),
+    };
+  let repo: Option<String> = r.try_get("repo")?;
+  let link = match (&provider_endpoint, &repo) {
+    (Some(endpoint), Some(repo)) => {
+      Some(crate::filesystem_providers::repo_url(endpoint, repo))
+    }
+    _ => None,
+  };
   Ok(FilesystemRecord {
     id: get_id::<FilesystemId>(r, "id")?,
     name: r.try_get("name")?,
@@ -255,7 +264,14 @@ pub fn filesystem_record(
       r,
       "encryption_key",
     )?,
-    provider: get_joined_id::<FilesystemProviderId>(r, "provider_id"),
+    provider: get_opt_id::<FilesystemProviderId>(r, "provider")?,
+    repo,
+    link,
+    git_ref: r.try_get("git_ref")?,
+    subpath: r.try_get("subpath")?,
+    synced_commit: r.try_get("synced_commit")?,
+    last_sync: get_opt_ts(r, "last_sync")?,
+    last_error: r.try_get("last_error")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
@@ -388,11 +404,8 @@ pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
   })
 }
 
-/// The claim vec lives in a junction table and is hydrated
-/// separately by the filesystem provider query module.
 pub fn filesystem_provider_record(
   r: &PgRow,
-  filesystems: Vec<FilesystemClaim>,
 ) -> mogh_error::Result<FilesystemProviderRecord> {
   Ok(FilesystemProviderRecord {
     id: get_id::<FilesystemProviderId>(r, "id")?,
@@ -402,7 +415,6 @@ pub fn filesystem_provider_record(
       .parse()
       .context("Invalid FilesystemProviderKind in database")?,
     endpoint: r.try_get("endpoint")?,
-    git_ref: r.try_get("git_ref")?,
     poll_interval_secs: r.try_get::<i64, _>("poll_interval_secs")?
       as u64,
     // The credential envelope itself is never mapped onto the
@@ -416,26 +428,10 @@ pub fn filesystem_provider_record(
       "encryption_key",
     )?,
     token_path: r.try_get("token_path")?,
-    filesystems,
-    last_fetch: get_opt_ts(r, "last_fetch")?,
-    last_error: r.try_get("last_error")?,
+    last_sync: get_opt_ts(r, "last_sync")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
-  })
-}
-
-/// One claim row of the filesystem provider junction table.
-pub fn filesystem_claim(
-  r: &PgRow,
-) -> mogh_error::Result<FilesystemClaim> {
-  Ok(FilesystemClaim {
-    filesystem: get_id::<FilesystemId>(r, "filesystem")?,
-    subpath: r.try_get("subpath")?,
-    git_ref: r.try_get("git_ref")?,
-    synced_commit: r.try_get("synced_commit")?,
-    last_sync: get_opt_ts(r, "last_sync")?,
-    last_error: r.try_get("last_error")?,
   })
 }
 

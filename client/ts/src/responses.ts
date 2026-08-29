@@ -100,6 +100,7 @@ export type WriteResponses = {
   DeleteFilesystem: Types.DeleteFilesystemResponse;
   BatchDeleteFilesystems: Types.BatchDeleteFilesystemsResponse;
   RestoreFilesystem: Types.RestoreFilesystemResponse;
+  RefreshFilesystem: Types.RefreshFilesystemResponse;
 
   // ==== NODE ====
   CreateNode: Types.CreateNodeResponse;

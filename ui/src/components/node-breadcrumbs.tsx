@@ -1,5 +1,4 @@
-import { cicada_client } from "@/lib/hooks";
-import { useQuery } from "@tanstack/react-query";
+import { useNodeAncestors } from "@/lib/hooks";
 import { Types } from "cicada_client";
 import { PageBreadcrumbs, PageBreadcrumbsProps } from "mogh_ui";
 
@@ -20,24 +19,7 @@ export default function NodeBreadcrumbs({
   ...props
 }: NodePathProps) {
   // Walk the parent chain up to the root (inode 1).
-  const { data: ancestors } = useQuery({
-    queryKey: ["NodeAncestors", node?.filesystem, node?.inode],
-    enabled: !!node,
-    queryFn: async () => {
-      const chain: { inode: number; name: string }[] = [];
-      let parent = node!.parent;
-      while (parent > 1) {
-        const n = await cicada_client().read("FindNode", {
-          filesystem: node!.filesystem,
-          inode: parent,
-          interpolated: false,
-        });
-        chain.unshift({ inode: n.inode, name: n.name });
-        parent = n.parent;
-      }
-      return chain;
-    },
-  });
+  const { data: ancestors } = useNodeAncestors(node);
 
   if (!node) return null;
 

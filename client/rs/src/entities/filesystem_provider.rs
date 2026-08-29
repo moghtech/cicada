@@ -4,21 +4,22 @@ use typeshare::typeshare;
 
 use crate::entities::{
   Iso8601Timestamp, U64, encryption_key::EncryptionKeyId,
-  filesystem::FilesystemId,
 };
 
-/// An external source (a Git repository) populating whole
-/// filesystems by materialized sync.
+/// A git host (endpoint + credential) filesystems sync from.
 ///
-/// A provider claims one or more filesystems; each claim maps a
-/// repo subfolder (at a branch / tag, or the remote HEAD) onto
-/// one filesystem, and Core reconciles the git tree into ordinary
+/// The provider carries what its repositories share: the base URL
+/// (eg. `https://github.com`) and the access token. Filesystems
+/// name the repository themselves — a
+/// [crate::entities::filesystem::FilesystemSource] maps a repo
+/// subfolder (at a branch / tag, or the remote HEAD) onto the
+/// filesystem, and Core reconciles the git tree into ordinary
 /// nodes — encrypted at rest and interpolation-eligible, so
-/// devices see plain files. Git is the source of truth: node-tree
-/// writes on claimed filesystems are rejected (filesystem-level
-/// settings stay editable), deletions in git archive nodes, and
-/// no checkpoints are written (git already is the history). A
-/// filesystem can be claimed by at most one provider.
+/// devices see plain files. Git is the source of truth for
+/// sourced filesystems: node-tree writes are rejected
+/// (filesystem-level settings stay editable), deletions in git
+/// archive nodes, and no checkpoints are written (git already is
+/// the history).
 ///
 /// The credential (an https token) is optional — public
 /// repositories need none — and stored either inline on the
@@ -37,13 +38,11 @@ pub struct FilesystemProviderRecord {
   /// The kind of filesystem provider.
   /// - Git
   pub kind: FilesystemProviderKind,
-  /// The https clone URL,
-  /// eg. `https://github.com/org/configs.git`.
+  /// The base https URL repository paths are appended to,
+  /// eg. `https://github.com`.
   pub endpoint: String,
-  /// The default branch / tag claims sync from.
-  /// Null = the remote HEAD.
-  pub git_ref: Option<String>,
-  /// Seconds between automatic syncs. 0 = manual Refresh only.
+  /// Seconds between automatic syncs of the filesystems sourced
+  /// from this provider. 0 = manual Refresh only.
   pub poll_interval_secs: U64,
   /// Whether an inline credential is stored (encrypted) on the
   /// database. The credential itself is write-only and never
@@ -58,21 +57,15 @@ pub struct FilesystemProviderRecord {
   /// read on use so it can be rotated externally. Null when an
   /// inline credential is stored (or none is needed).
   pub token_path: Option<String>,
-  /// The filesystems this provider populates, each from its own
-  /// repo subfolder.
-  pub filesystems: Vec<FilesystemClaim>,
-  /// When the repository was last fetched successfully, as
-  /// ISO8601 timestamp.
+  /// When the provider's sourced filesystems last synced, as
+  /// ISO8601 timestamp. Drives the automatic sync schedule;
+  /// per-filesystem outcomes live on the filesystem sources.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
-  pub last_fetch: Option<Iso8601Timestamp>,
-  /// The error of the last sync attempt, when it failed before
-  /// reaching the claims (unreachable remote, bad credentials).
-  /// Per-claim failures live on the claims instead.
-  pub last_error: Option<String>,
+  pub last_sync: Option<Iso8601Timestamp>,
   /// When the filesystem provider was archived (moved to the
   /// archive by a delete), as ISO8601 timestamp. Null for active
   /// providers. Archived providers stop syncing but keep their
-  /// filesystem claims until restored or permanently deleted.
+  /// filesystem sources until restored or permanently deleted.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
@@ -81,37 +74,6 @@ pub struct FilesystemProviderRecord {
   /// Updated at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
-}
-
-/// One filesystem a provider populates: the repo subfolder it
-/// materializes, an optional ref override, and its sync status.
-#[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct FilesystemClaim {
-  /// The claimed filesystem.
-  pub filesystem: FilesystemId,
-  /// The repo subfolder this filesystem materializes.
-  /// Empty = the repo root.
-  #[serde(default)]
-  pub subpath: String,
-  /// Branch / tag override for this claim.
-  /// Null = the provider's `git_ref`.
-  pub git_ref: Option<String>,
-  /// The commit of the last successful sync.
-  /// Read-only: ignored on writes.
-  #[serde(default)]
-  pub synced_commit: Option<String>,
-  /// When this claim last synced successfully, as ISO8601
-  /// timestamp. Read-only: ignored on writes.
-  #[serde(default)]
-  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
-  pub last_sync: Option<Iso8601Timestamp>,
-  /// The error of this claim's last sync attempt (missing
-  /// subpath, unknown ref, archived filesystem). Read-only:
-  /// ignored on writes.
-  #[serde(default)]
-  pub last_error: Option<String>,
 }
 
 #[typeshare(serialized_as = "string")]

@@ -63,24 +63,30 @@ resource "cicada_secret" "db_password" {
 #   path = "secret/cicada"
 # }
 
-# Sync filesystems from a git repository. Commented out because
-# creating a filesystem provider verifies the repository is
-# reachable from Cicada Core, then runs the first sync.
-# resource "cicada_filesystem_provider" "repo" {
-#   name     = "tf-repo"
-#   endpoint = "https://github.com/org/configs.git"
-#   git_ref  = "main" # optional, defaults to the remote HEAD
+# Sync filesystems from git. The provider is the git host (base
+# URL + credential); each filesystem names its repository with
+# `source_provider` + `repo`. Commented out because setting a
+# source verifies the repository is reachable from Cicada Core,
+# then runs the first sync.
+# resource "cicada_filesystem_provider" "github" {
+#   name     = "tf-github"
+#   endpoint = "https://github.com"
 #   # At most one of `credential` (stored encrypted on the Cicada
 #   # database) / `token_path` (file on the Cicada Core host);
-#   # omit both for a public repository:
+#   # omit both for public repositories:
 #   credential = var.github_token
 #   # token_path = "/var/lib/cicada/github-token"
-#   filesystems = [
-#     # Each claim materializes one repo subfolder into one
-#     # filesystem. While claimed, the filesystem's files change
-#     # through commits, not the API.
-#     { filesystem = cicada_filesystem.app.id, subpath = "apps/web" },
-#   ]
+# }
+#
+# resource "cicada_filesystem" "synced" {
+#   name = "tf-synced"
+#   # Materializes one repo subfolder into the filesystem. While
+#   # sourced, the filesystem's files change through commits, not
+#   # the API.
+#   source_provider = cicada_filesystem_provider.github.id
+#   repo            = "org/configs"
+#   git_ref         = "main"     # optional, defaults to the remote HEAD
+#   subpath         = "apps/web" # optional, defaults to the repo root
 # }
 
 resource "cicada_policy" "app_readers" {

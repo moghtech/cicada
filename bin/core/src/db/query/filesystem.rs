@@ -1,7 +1,10 @@
 use cicada_client::{
   api::write::{CreateFilesystem, UpdateFilesystem},
-  entities::filesystem::{
-    ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
+  entities::{
+    filesystem::{
+      ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
+    },
+    filesystem_provider::FilesystemProviderId,
   },
 };
 use mogh_error::{
@@ -9,6 +12,9 @@ use mogh_error::{
   anyhow::{Context as _, anyhow},
 };
 
+use crate::db::query::filesystem_source::{
+  Source, clear_source, set_source,
+};
 use crate::db::sql::{
   id_uuid, ids_uuid, maybe_id, restored_name_candidates,
   restored_names_exhausted,
@@ -22,23 +28,37 @@ use crate::db::{
   },
 };
 
+/// Selects the source provider's endpoint alongside `*` (as
+/// `provider_endpoint`), so records carry the derived `link`
+/// (see row::filesystem_record). `table` names / aliases the
+/// filesystems table in the surrounding query. Works in RETURNING
+/// clauses too; queries that skip it yield `link: null`.
+pub(crate) fn provider_endpoint_col(table: &str) -> String {
+  format!(
+    "(SELECT endpoint FROM filesystem_providers p \
+    WHERE p.id = {table}.provider) AS provider_endpoint"
+  )
+}
+
 pub async fn list_all_filesystems(
   terms: &[String],
   page: Page,
+  provider: Option<&FilesystemProviderId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
   let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("f.name", 3, terms);
+  let terms_sql = terms_clause("name", 4, terms);
+  let endpoint = provider_endpoint_col("filesystems");
   bind_terms(
     query_dyn(format!(
-      "SELECT f.*, fp.provider_id FROM filesystems f
-       LEFT JOIN filesystem_provider_filesystems fp
-         ON fp.filesystem = f.id
-       WHERE f.archived IS NULL{terms_sql}
-       ORDER BY LOWER(f.name), f.name
+      "SELECT *, {endpoint} FROM filesystems
+       WHERE archived IS NULL
+         AND ($3::uuid IS NULL OR provider = $3){terms_sql}
+       ORDER BY LOWER(name), name
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
-    .bind(offset),
+    .bind(offset)
+    .bind(provider.map(id_uuid).transpose()?),
     terms,
   )
   .fetch_all(pool())
@@ -61,14 +81,13 @@ pub async fn list_archived_filesystems(
   let ids = ids.as_deref().map(ids_uuid).transpose()?;
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("f.name", 4, terms);
+  let endpoint = provider_endpoint_col("f");
   bind_terms(
     query_dyn(format!(
-      "SELECT f.*, fp.provider_id,
+      "SELECT f.*, {endpoint},
        COALESCE(c.folders, 0) AS folders,
        COALESCE(c.files, 0) AS files
      FROM filesystems f
-     LEFT JOIN filesystem_provider_filesystems fp
-       ON fp.filesystem = f.id
      LEFT JOIN (
        SELECT filesystem,
          COUNT(*) FILTER (WHERE kind = 'Folder') AS folders,
@@ -116,12 +135,11 @@ pub async fn count_filesystems(
 pub async fn get_filesystem(
   id_or_name: String,
 ) -> mogh_error::Result<FilesystemRecord> {
-  sqlx::query(
-    "SELECT f.*, fp.provider_id FROM filesystems f
-     LEFT JOIN filesystem_provider_filesystems fp
-       ON fp.filesystem = f.id
-     WHERE (f.id = $1 OR f.name = $2) AND f.archived IS NULL",
-  )
+  query_dyn(format!(
+    "SELECT *, {} FROM filesystems
+     WHERE (id = $1 OR name = $2) AND archived IS NULL",
+    provider_endpoint_col("filesystems"),
+  ))
   .bind(maybe_id::<FilesystemId>(&id_or_name))
   .bind(&id_or_name)
   .fetch_optional(pool())
@@ -133,6 +151,8 @@ pub async fn get_filesystem(
   .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// Create the filesystem, its (already normalized and verified)
+/// source fields included.
 pub async fn create_filesystem(
   body: CreateFilesystem,
 ) -> mogh_error::Result<FilesystemRecord> {
@@ -144,6 +164,10 @@ pub async fn create_filesystem(
     interpolation =>
       body.interpolation.unwrap_or_default().as_ref().to_string(),
     encryption_key => body.encryption_key.as_ref().map(id_uuid).transpose()?,
+    provider => body.provider.as_ref().map(id_uuid).transpose()?,
+    repo,
+    git_ref,
+    subpath => body.subpath.clone().unwrap_or_default(),
   });
   insert
     .fetch_created(pool())
@@ -152,24 +176,71 @@ pub async fn create_filesystem(
     .map(|row| filesystem_record(&row))?
 }
 
-pub async fn update_filesystem(
-  body: UpdateFilesystem,
+/// The record by id, archived or not: the read-back of the write
+/// paths, which must not 404 a write that landed on an archived
+/// filesystem (unlike [get_filesystem], which serves reads of
+/// active filesystems only).
+async fn fetch_any(
+  id: &FilesystemId,
 ) -> mogh_error::Result<FilesystemRecord> {
+  query_dyn(format!(
+    "SELECT *, {} FROM filesystems WHERE id = $1",
+    provider_endpoint_col("filesystems"),
+  ))
+  .bind(id_uuid(id)?)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query database for filesystem")?
+    .as_ref()
+    .map(filesystem_record)
+    .context("Failed to find filesystem with given parameters.")
+    .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// How an update changes the filesystem's source, resolved by the
+/// write handler (which merges the request's partial source
+/// fields with the current source and verifies the result).
+pub enum SourceChange {
+  /// Leave the source columns untouched.
+  Keep,
+  /// Write the merged source.
+  Set(Source),
+  /// Release the source (back to a hand-managed filesystem).
+  Clear,
+}
+
+pub async fn update_filesystem(
+  body: &UpdateFilesystem,
+  source: SourceChange,
+) -> mogh_error::Result<FilesystemRecord> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  // With no scalar field set this still bumps updated_at, and
+  // doubles as the existence check.
   let mut update = UpdateBuilder::new("filesystems");
   set_opt_fields!(update, body: {
-    name,
+    name => body.name.clone(),
     checkpointing => body.checkpointing.map(|v| v.as_ref().to_string()),
     interpolation => body.interpolation.map(|v| v.as_ref().to_string()),
     encryption_key => body.encryption_key.as_ref().map(id_uuid).transpose()?,
   });
   update
-    .fetch_updated(id_uuid(&body.id)?, pool())
+    .fetch_updated(id_uuid(&body.id)?, &mut *tx)
     .await
     .context("Failed to update filesystem")?
-    .as_ref()
-    .map(filesystem_record)
     .context("Failed to find filesystem with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)?;
+  match &source {
+    SourceChange::Keep => {}
+    SourceChange::Set(source) => set_source(&mut tx, source).await?,
+    SourceChange::Clear => clear_source(&mut tx, &body.id).await?,
+  }
+  tx.commit()
+    .await
+    .context("Failed to commit filesystem update")?;
+  fetch_any(&body.id).await
 }
 
 /// Archive-before-delete: an already archived filesystem is deleted
@@ -178,10 +249,11 @@ pub async fn delete_filesystem(
   id: FilesystemId,
 ) -> mogh_error::Result<FilesystemRecord> {
   let id = id_uuid(&id)?;
-  let purged = sqlx::query(
+  let purged = query_dyn(format!(
     "DELETE FROM filesystems
-     WHERE id = $1 AND archived IS NOT NULL RETURNING *",
-  )
+     WHERE id = $1 AND archived IS NOT NULL RETURNING *, {}",
+    provider_endpoint_col("filesystems"),
+  ))
   .bind(id)
   .fetch_optional(pool())
   .await
@@ -189,10 +261,11 @@ pub async fn delete_filesystem(
   if let Some(row) = &purged {
     return filesystem_record(row);
   }
-  sqlx::query(
+  query_dyn(format!(
     "UPDATE filesystems SET archived = now()
-     WHERE id = $1 RETURNING *",
-  )
+     WHERE id = $1 RETURNING *, {}",
+    provider_endpoint_col("filesystems"),
+  ))
   .bind(id)
   .fetch_optional(pool())
   .await
@@ -213,10 +286,11 @@ pub async fn batch_delete_filesystems(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
-  let mut deleted = sqlx::query(
+  let mut deleted = query_dyn(format!(
     "DELETE FROM filesystems
-     WHERE id = ANY($1) AND archived IS NOT NULL RETURNING *",
-  )
+     WHERE id = ANY($1) AND archived IS NOT NULL RETURNING *, {}",
+    provider_endpoint_col("filesystems"),
+  ))
   .bind(&ids)
   .fetch_all(&mut *tx)
   .await
@@ -224,10 +298,11 @@ pub async fn batch_delete_filesystems(
   .iter()
   .map(filesystem_record)
   .collect::<mogh_error::Result<Vec<_>>>()?;
-  let archived = sqlx::query(
+  let archived = query_dyn(format!(
     "UPDATE filesystems SET archived = now()
-     WHERE id = ANY($1) AND archived IS NULL RETURNING *",
-  )
+     WHERE id = ANY($1) AND archived IS NULL RETURNING *, {}",
+    provider_endpoint_col("filesystems"),
+  ))
   .bind(&ids)
   .fetch_all(&mut *tx)
   .await
@@ -288,10 +363,11 @@ pub async fn restore_filesystem(
   let name =
     free.ok_or_else(|| restored_names_exhausted(&filesystem.name))?;
 
-  let restored = sqlx::query(
+  let restored = query_dyn(format!(
     "UPDATE filesystems SET archived = NULL, name = $2
-     WHERE id = $1 RETURNING *",
-  )
+     WHERE id = $1 RETURNING *, {}",
+    provider_endpoint_col("filesystems"),
+  ))
   .bind(id)
   .bind(&name)
   .fetch_one(&mut *tx)

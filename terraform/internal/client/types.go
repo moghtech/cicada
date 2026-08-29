@@ -8,8 +8,19 @@ type Filesystem struct {
 	Checkpointing string  `json:"checkpointing"`
 	Interpolation string  `json:"interpolation"`
 	EncryptionKey *string `json:"encryption_key"`
-	CreatedAt     string  `json:"created_at"`
-	UpdatedAt     string  `json:"updated_at"`
+	// The git source: `Provider` + `Repo` are set together;
+	// nil `Provider` means a local (hand-managed) filesystem.
+	Provider *string `json:"provider"`
+	Repo     *string `json:"repo"`
+	GitRef   *string `json:"git_ref"`
+	Subpath  string  `json:"subpath"`
+	// Sync status, read-only and excluded from the Terraform
+	// models (it changes outside Terraform's control).
+	SyncedCommit *string `json:"synced_commit"`
+	LastSync     *string `json:"last_sync"`
+	LastError    *string `json:"last_error"`
+	CreatedAt    string  `json:"created_at"`
+	UpdatedAt    string  `json:"updated_at"`
 }
 
 type Node struct {
@@ -104,34 +115,20 @@ type SecretProvider struct {
 	UpdatedAt     string  `json:"updated_at"`
 }
 
-type FilesystemClaim struct {
-	Filesystem string  `json:"filesystem"`
-	Subpath    string  `json:"subpath"`
-	GitRef     *string `json:"git_ref"`
-	// Sync status, read-only and excluded from the Terraform
-	// models (it changes outside Terraform's control).
-	SyncedCommit *string `json:"synced_commit,omitempty"`
-	LastSync     *string `json:"last_sync,omitempty"`
-	LastError    *string `json:"last_error,omitempty"`
-}
-
 type FilesystemProvider struct {
-	Id               string  `json:"id"`
-	Name             string  `json:"name"`
-	Kind             string  `json:"kind"`
-	Endpoint         string  `json:"endpoint"`
-	GitRef           *string `json:"git_ref"`
-	PollIntervalSecs int64   `json:"poll_interval_secs"`
+	Id               string `json:"id"`
+	Name             string `json:"name"`
+	Kind             string `json:"kind"`
+	Endpoint         string `json:"endpoint"`
+	PollIntervalSecs int64  `json:"poll_interval_secs"`
 	// The inline credential is write-only: the API only reports
 	// whether one is stored, and the key it is encrypted under.
-	CredentialSet bool              `json:"credential_set"`
-	EncryptionKey *string           `json:"encryption_key"`
-	TokenPath     *string           `json:"token_path"`
-	Filesystems   []FilesystemClaim `json:"filesystems"`
-	LastFetch     *string           `json:"last_fetch"`
-	LastError     *string           `json:"last_error"`
-	CreatedAt     string            `json:"created_at"`
-	UpdatedAt     string            `json:"updated_at"`
+	CredentialSet bool    `json:"credential_set"`
+	EncryptionKey *string `json:"encryption_key"`
+	TokenPath     *string `json:"token_path"`
+	LastSync      *string `json:"last_sync"`
+	CreatedAt     string  `json:"created_at"`
+	UpdatedAt     string  `json:"updated_at"`
 }
 
 type OnboardingKey struct {

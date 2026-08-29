@@ -8,6 +8,7 @@ use crate::{
     CheckpointingMode, InterpolationMode,
     encryption_key::EncryptionKeyId,
     filesystem::{FilesystemId, FilesystemRecord},
+    filesystem_provider::FilesystemProviderId,
   },
 };
 
@@ -49,6 +50,20 @@ pub struct CreateFilesystem {
   /// Choose a specific encryption key.
   /// Otherwise uses the current global default.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// Populate the filesystem from a repository on this filesystem
+  /// provider (requires `repo` too). The repository and ref are
+  /// verified against the remote, and the filesystem syncs
+  /// immediately after the create. While sourced, node-tree
+  /// writes are rejected — git is the source of truth.
+  pub provider: Option<FilesystemProviderId>,
+  /// The source repository path on the provider,
+  /// eg. `org/configs`. Required with `provider`.
+  pub repo: Option<String>,
+  /// The branch / tag to sync from. Default: the remote HEAD.
+  pub git_ref: Option<String>,
+  /// The repo subfolder — or single file — to materialize.
+  /// Default: the repo root.
+  pub subpath: Option<String>,
 }
 
 /// Response for [CreateFilesystem].
@@ -98,11 +113,74 @@ pub struct UpdateFilesystem {
   /// The default encryption key
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
+  /// Move the source onto this filesystem provider (or, together
+  /// with `repo`, set a source on a local filesystem). Source
+  /// fields left null keep their current values; the merged
+  /// source is verified against the remote and the filesystem
+  /// syncs immediately after the update. An update that leaves
+  /// the source unchanged skips both. A source kept with an
+  /// unchanged provider / repo / ref / subpath keeps its sync
+  /// status. Requires admin.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub provider: Option<FilesystemProviderId>,
+  /// Update the source repository path on the provider. Requires
+  /// admin.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub repo: Option<String>,
+  /// Update the branch / tag synced from. An empty string clears
+  /// it (back to the remote HEAD). Requires admin.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub git_ref: Option<String>,
+  /// Update the repo subfolder — or single file — to
+  /// materialize. An empty string resets to the repo root.
+  /// Requires admin.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub subpath: Option<String>,
+  /// Clear the source (provider, repo, ref, subpath and sync
+  /// status), releasing the filesystem back to an ordinary
+  /// hand-managed one with its current content. Cannot be
+  /// combined with the source fields. Requires admin.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub clear_source: Option<bool>,
 }
 
 /// Response for [UpdateFilesystem].
 #[typeshare]
 pub type UpdateFilesystemResponse = FilesystemRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RefreshFilesystem",
+  description = "Sync a filesystem from its source now",
+  request_body(content = RefreshFilesystem),
+  responses(
+    (status = 200, description = "The refreshed filesystem", body = RefreshFilesystemResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn refresh_filesystem() {}
+
+/// Fetch the filesystem's source repository and sync now, instead
+/// of waiting for the provider's next poll. Errors if the
+/// filesystem has no source. Admin only.
+/// Response: [RefreshFilesystemResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RefreshFilesystemResponse)]
+#[error(mogh_error::Error)]
+pub struct RefreshFilesystem {
+  /// The filesystem ID
+  pub id: FilesystemId,
+}
+
+/// Response for [RefreshFilesystem].
+#[typeshare]
+pub type RefreshFilesystemResponse = FilesystemRecord;
 
 //
 

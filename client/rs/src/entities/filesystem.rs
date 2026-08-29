@@ -7,6 +7,18 @@ use crate::entities::{
   filesystem_provider::FilesystemProviderId,
 };
 
+/// A filesystem, optionally populated from an external git
+/// source: `provider` + `repo` (with optional `git_ref` /
+/// `subpath`) point at a repository on a filesystem provider,
+/// materialized by sync (see
+/// [crate::entities::filesystem_provider::FilesystemProviderRecord]).
+///
+/// While `provider` is set, git is the source of truth: node-tree
+/// writes are rejected (filesystem-level settings stay editable),
+/// deletions in git archive nodes, and no checkpoints are written
+/// (git already is the history). Clearing the source releases the
+/// filesystem back to an ordinary hand-managed one with its
+/// current content.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -21,10 +33,38 @@ pub struct FilesystemRecord {
   pub interpolation: InterpolationMode,
   /// The filesystem default encryption key.
   pub encryption_key: Option<EncryptionKeyId>,
-  /// The filesystem provider claiming (and populating) this
-  /// filesystem, if any. Node-tree writes are rejected while
-  /// claimed; filesystem-level settings stay editable.
+  /// The filesystem provider this filesystem sources its content
+  /// from — the provider carries the endpoint and credential.
+  /// Null = a hand-managed (local) filesystem; set together with
+  /// `repo`.
   pub provider: Option<FilesystemProviderId>,
+  /// The source repository path on the provider, appended to its
+  /// endpoint to form the clone URL. Eg. `org/configs` on
+  /// `https://github.com`. Set together with `provider`.
+  pub repo: Option<String>,
+  /// The full URL of the source repository (the provider's
+  /// endpoint joined with `repo`),
+  /// eg. `https://github.com/org/configs`. Derived, read-only;
+  /// null for local filesystems.
+  pub link: Option<String>,
+  /// The branch / tag synced from. Null = the remote HEAD.
+  pub git_ref: Option<String>,
+  /// The repo subfolder this filesystem materializes
+  /// (empty = the repo root) — or a single file, which becomes
+  /// the only file at the filesystem root.
+  #[serde(default)]
+  pub subpath: String,
+  /// The commit of the last successful sync.
+  /// Read-only sync status.
+  pub synced_commit: Option<String>,
+  /// When this filesystem last synced successfully, as ISO8601
+  /// timestamp. Read-only sync status.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub last_sync: Option<Iso8601Timestamp>,
+  /// The error of the last sync attempt (unreachable remote, bad
+  /// credentials, missing subpath, unknown ref). Read-only sync
+  /// status.
+  pub last_error: Option<String>,
   /// When the filesystem was archived (moved to the archive by a
   /// delete), as ISO8601 timestamp. Null for active filesystems.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]

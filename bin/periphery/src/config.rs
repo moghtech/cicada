@@ -59,6 +59,7 @@ pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
           terms: Vec::new(),
           limit: Some(0),
           page: None,
+          provider: None,
         })
         .inspect_err(|e| error!("[FATAL] Failed to list cicada filesystems | {e:#}"))
       else {

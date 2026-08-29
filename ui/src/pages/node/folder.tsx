@@ -1,3 +1,4 @@
+import FilesystemSourceLink from "@/components/filesystem-source-link";
 import ConfirmDelete from "@/components/confirm-delete";
 import {
   Config,
@@ -16,7 +17,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Flex, Group, List, Text } from "@mantine/core";
+import { Flex, Group, List, Select, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -29,11 +30,16 @@ import ResourceLink from "@/components/resource-link";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import NodeLink from "@/components/node-link";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
-import ManagedByProvider from "@/components/managed-by-provider";
 import { useNodeContextMenu } from "@/components/node-context-menu";
 import { nodeDragSourceProps, nodeDropTargetProps } from "@/lib/node-drag";
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
+import FilesystemProviderSelector from "@/components/filesystem-provider-selector";
+
+/** Marks a pending "back to Local" in the filesystem config
+ * draft (the record's provider field has no null); the save
+ * handler maps it to `clear_source`. */
+const CLEAR_SOURCE = "__clear__";
 
 const FolderPage = ({
   filesystem,
@@ -132,9 +138,15 @@ const FolderPage = ({
     },
   });
 
-  // A filesystem claimed by a filesystem provider changes through
-  // the repository: the node write controls are disabled.
+  // A filesystem sourced from a filesystem provider changes
+  // through the repository: the node write controls are disabled.
   const managed = !!filesystem?.provider;
+  // Whether the source config rows show: the draft provider (an
+  // explicit null in the update marks a pending "back to Local").
+  const showGitSource =
+    update.provider === undefined
+      ? !!filesystem?.provider
+      : update.provider !== CLEAR_SOURCE;
 
   return (
     <EntityPage
@@ -148,6 +160,7 @@ const FolderPage = ({
       <EntityHeader
         name={node?.name ?? filesystem?.name}
         state={node ? "Folder" : "Filesystem"}
+        status={<FilesystemSourceLink filesystem={filesystem} />}
         icon={node ? ICONS.Folder : ICONS.Filesystem}
         intent="Good"
         onRename={
@@ -175,7 +188,6 @@ const FolderPage = ({
           />
         }
       />
-      <ManagedByProvider filesystem={filesystem} />
       <Group>
         {filesystem &&
           !managed &&
@@ -317,11 +329,89 @@ const FolderPage = ({
           update={update}
           setUpdate={setUpdate}
           onSave={async () => {
-            await updateFilesystem({ id: filesystem.id, ...update });
+            const { provider, repo, git_ref, subpath, ...rest } = update;
+            await updateFilesystem(
+              provider === CLEAR_SOURCE
+                ? // Back to Local: release the source.
+                  { id: filesystem.id, ...rest, clear_source: true }
+                : {
+                    id: filesystem.id,
+                    ...rest,
+                    provider,
+                    repo,
+                    git_ref,
+                    subpath,
+                  },
+            );
           }}
           disabled={false}
           groups={{
             "": [
+              {
+                label: "Source",
+                labelHidden: true,
+                fields: {
+                  ["source" as any]: () => (
+                    <ConfigItem
+                      label="Source"
+                      description="Files can be stored locally, or sourced from a git repository on a filesystem provider."
+                    >
+                      <Select
+                        value={showGitSource ? "Git Repository" : "Local"}
+                        data={["Local", "Git Repository"]}
+                        onChange={(mode) =>
+                          setUpdate({
+                            provider:
+                              mode === "Local"
+                                ? CLEAR_SOURCE
+                                : (filesystem.provider ?? ""),
+                          })
+                        }
+                        w={{ base: "85%", lg: 400 }}
+                      />
+                    </ConfigItem>
+                  ),
+                  provider:
+                    showGitSource &&
+                    ((provider, set) => (
+                      <ConfigItem
+                        label="Git Provider"
+                        description="The git provider for the repository containing the files."
+                      >
+                        <FilesystemProviderSelector
+                          selected={provider}
+                          onSelect={(provider) => set({ provider })}
+                          targetProps={{
+                            w: { base: "85%", lg: 400 },
+                          }}
+                        />
+                      </ConfigItem>
+                    )),
+                  repo: {
+                    hidden: !showGitSource,
+                    label: "Repository",
+                    description: "The repository containing the files.",
+                    placeholder: "Repository (org/configs)",
+                    type: "string",
+                  },
+                  git_ref: {
+                    hidden: !showGitSource,
+                    label: "Branch / Tag",
+                    description:
+                      "The specific branch or tag to use. Empty: the remote HEAD.",
+                    placeholder: "Ref (remote HEAD)",
+                    type: "string",
+                  },
+                  subpath: {
+                    hidden: !showGitSource,
+                    label: "Repo Subpath",
+                    description:
+                      "Sync a specific folder or file inside the repository. A file becomes the only file at the filesystem root.",
+                    placeholder: "Subpath (repo root)",
+                    type: "string",
+                  },
+                },
+              },
               {
                 label: "Checkpointing",
                 labelHidden: true,

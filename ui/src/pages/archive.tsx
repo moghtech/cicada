@@ -421,7 +421,7 @@ export default function ArchivePage() {
       case "Filesystem Provider":
         return (
           <Text>
-            The claimed filesystems are released and become editable through
+            The sourced filesystems are released and become editable through
             the API again. Their files remain.
           </Text>
         );

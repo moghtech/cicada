@@ -2,9 +2,7 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
-    encryption_key::EncryptionKeyId,
-    filesystem_provider::{FilesystemClaim, FilesystemProviderId},
-    typeid::ResourceId as _,
+    encryption_key::EncryptionKeyId, typeid::ResourceId as _,
   },
 };
 use mogh_error::anyhow::{Context as _, anyhow};
@@ -13,7 +11,6 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{WriteArgs, trimmed},
-  clients::git::GitRef,
   db::{
     query::{
       self,
@@ -28,8 +25,7 @@ use crate::{
     encrypt_data, rotate_encryption_key, rotate_envelope_key,
   },
   filesystem_providers::{
-    cache_dir, git_client, remove_cache, resolve_token, sync_lock,
-    sync_provider,
+    probe_repo, remove_cache, sync_lock, sync_provider,
   },
 };
 
@@ -63,108 +59,6 @@ async fn credential_encryption_key(
   Ok(query::encryption_key::default_encryption_key().await?.id)
 }
 
-/// Normalize and validate the claims: subpaths trimmed of slashes
-/// with no `.` / `..` / empty components, refs trimmed, no
-/// filesystem listed twice, and every filesystem existing and
-/// active. Status fields are cleared (they are read-only).
-async fn fix_claims(
-  claims: Vec<FilesystemClaim>,
-) -> mogh_error::Result<Vec<FilesystemClaim>> {
-  let mut fixed = Vec::<FilesystemClaim>::new();
-  for mut claim in claims {
-    claim.subpath =
-      claim.subpath.trim().trim_matches('/').to_string();
-    if claim.subpath.split('/').any(|component| {
-      !claim.subpath.is_empty()
-        && (component.is_empty()
-          || component == "."
-          || component == "..")
-    }) {
-      return Err(
-        anyhow!(
-          "Invalid claim subpath '{}': no empty, '.' or '..' components",
-          claim.subpath
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-    claim.git_ref = trimmed(claim.git_ref);
-    claim.synced_commit = None;
-    claim.last_sync = None;
-    claim.last_error = None;
-    if fixed
-      .iter()
-      .any(|other| other.filesystem.0 == claim.filesystem.0)
-    {
-      return Err(
-        anyhow!(
-          "Filesystem '{}' is listed more than once",
-          claim.filesystem.0
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-    // Ensure the filesystem exists and is active.
-    query::filesystem::get_filesystem(claim.filesystem.0.clone())
-      .await
-      .map_err(|e| {
-        e.error.context(format!(
-          "Claimed filesystem '{}' not found (or archived)",
-          claim.filesystem.0
-        ))
-      })?;
-    fixed.push(claim);
-  }
-  Ok(fixed)
-}
-
-/// Verify every claim's effective ref exists on the remote.
-fn ensure_refs_exist(
-  remote_refs: &[(String, String)],
-  provider_ref: Option<&str>,
-  claims: &[FilesystemClaim],
-) -> mogh_error::Result<()> {
-  let has_ref = |reference: &GitRef| match reference {
-    GitRef::Head => {
-      remote_refs.iter().any(|(name, _)| name == "HEAD")
-    }
-    GitRef::Named(name) => {
-      let head = format!("refs/heads/{name}");
-      let tag = format!("refs/tags/{name}");
-      remote_refs
-        .iter()
-        .any(|(name, _)| *name == head || *name == tag)
-    }
-  };
-  // The provider level ref is the default for future claims, so
-  // it must exist even when no current claim uses it.
-  let provider_reference = GitRef::of(provider_ref);
-  if !has_ref(&provider_reference) {
-    return Err(
-      anyhow!(
-        "The remote has no branch or tag named \
-        '{provider_reference}'"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  for claim in claims {
-    let reference =
-      GitRef::of(claim.git_ref.as_deref().or(provider_ref));
-    if !has_ref(&reference) {
-      return Err(
-        anyhow!(
-          "The remote has no branch or tag named '{reference}' \
-          (needed by the claim on filesystem '{}')",
-          claim.filesystem.0
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-  }
-  Ok(())
-}
-
 /// Cleartext http would send the token as plaintext basic auth;
 /// https and local paths (`file://`, mainly for tests) are fine.
 fn ensure_endpoint_not_http(
@@ -195,8 +89,8 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
     let endpoint = trimmed(Some(self.endpoint))
       .context("Filesystem provider requires 'endpoint'")
       .status_code(StatusCode::BAD_REQUEST)?;
+    let endpoint = endpoint.trim_end_matches('/').to_string();
     ensure_endpoint_not_http(&endpoint)?;
-    let git_ref = trimmed(self.git_ref);
     let credential = self.credential.filter(|c| !c.is_empty());
     let token_path = trimmed(self.token_path);
     if credential.is_some() && token_path.is_some() {
@@ -213,40 +107,21 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    let claims = fix_claims(self.filesystems).await?;
     let poll_interval_secs = self
       .poll_interval_secs
       .unwrap_or(DEFAULT_POLL_INTERVAL_SECS);
 
-    // Prove the endpoint / credentials (and each claim's ref)
-    // against the remote before the provider is created. The id
-    // is generated up front so the inline credential can be
-    // encrypted (with the id as associated data) and inserted
-    // atomically, and so the probe uses the final cache location.
+    // The provider names no repository, so there is nothing to
+    // probe yet: the endpoint / credential are verified when a
+    // filesystem sources a repository (or via
+    // TestFilesystemProvider). The id is generated up front so
+    // the inline credential can be encrypted (with the id as
+    // associated data) and inserted atomically.
     let id = new_id();
-    let provider_id = FilesystemProviderId::from_u128(id.as_u128());
-    let probe_token = match (&credential, &token_path) {
-      (Some(credential), _) => Some(credential.clone()),
-      (None, Some(token_path)) => Some(
-        crate::clients::ProviderCredential::File(token_path.clone())
-          .value()
-          .await
-          .map_err(mogh_error::Error::from)?,
-      ),
-      (None, None) => None,
-    };
-    let git = crate::clients::git::Git::new(
-      &endpoint,
-      probe_token,
-      cache_dir(&provider_id.0),
-    );
-    let remote_refs = git
-      .ls_remote()
-      .await
-      .context("Filesystem provider verification failed")
-      .status_code(StatusCode::BAD_REQUEST)?;
-    ensure_refs_exist(&remote_refs, git_ref.as_deref(), &claims)?;
-
+    let provider_id =
+      cicada_client::entities::filesystem_provider::FilesystemProviderId::from_u128(
+        id.as_u128(),
+      );
     let (encryption_key, credential) = match credential {
       Some(credential) => {
         let encryption_key =
@@ -263,43 +138,19 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
       None => (None, None),
     };
 
-    let provider =
-      match query::filesystem_provider::create_filesystem_provider(
-        CreateFilesystemProviderQuery {
-          id,
-          name: self.name,
-          kind,
-          endpoint,
-          git_ref,
-          poll_interval_secs: poll_interval_secs as i64,
-          token_path,
-          encryption_key,
-          credential,
-          filesystems: claims,
-        },
-      )
-      .await
-      {
-        Ok(provider) => provider,
-        Err(e) => {
-          // The probe already initialized this provider's cache;
-          // don't leave it orphaned (eg. on a duplicate name).
-          remove_cache(&provider_id.0).await;
-          return Err(e);
-        }
-      };
-
-    // Populate the claimed filesystems right away. Failures land
-    // in the provider / claim statuses of the returned record
-    // rather than failing the (already verified) create.
-    if !provider.filesystems.is_empty() {
-      let _ = sync_provider(&provider.id).await;
-      return query::filesystem_provider::get_filesystem_provider(
-        &provider.id.0,
-      )
-      .await;
-    }
-    Ok(provider)
+    query::filesystem_provider::create_filesystem_provider(
+      CreateFilesystemProviderQuery {
+        id,
+        name: self.name,
+        kind,
+        endpoint,
+        poll_interval_secs: poll_interval_secs as i64,
+        token_path,
+        encryption_key,
+        credential,
+      },
+    )
+    .await
   }
 }
 
@@ -315,7 +166,8 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
     let credential = self.credential.take().filter(|c| !c.is_empty());
-    self.endpoint = trimmed(self.endpoint);
+    self.endpoint = trimmed(self.endpoint)
+      .map(|endpoint| endpoint.trim_end_matches('/').to_string());
     self.token_path = trimmed(self.token_path);
     let clear_credential =
       self.clear_credential.take().unwrap_or_default();
@@ -364,49 +216,30 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       None if self.token_path.is_some() => UpdateCredential::File,
       None => UpdateCredential::Keep,
     };
-    let filesystems = match self.filesystems {
-      Some(claims) => Some(fix_claims(claims).await?),
-      None => None,
-    };
     if let Some(endpoint) = &self.endpoint {
       ensure_endpoint_not_http(endpoint)?;
     }
-    // `git_ref: Some("")` clears the ref (back to the remote
-    // HEAD).
-    let git_ref = self.git_ref.map(|git_ref| trimmed(Some(git_ref)));
-    // Anything that changes what a sync would produce (or how the
-    // repo is reached) warrants an immediate sync afterwards.
+    // Anything that changes how the repositories are reached
+    // warrants an immediate sync of the sourced filesystems.
     let resync = self.endpoint.is_some()
-      || git_ref.is_some()
-      || filesystems.is_some()
       || !matches!(credential, UpdateCredential::Keep);
-    // The claim replacement happens under the provider's sync
-    // lock, so an in-flight sync never writes to just-released
-    // filesystems (a queued sync re-reads the record and sees the
-    // new claims).
-    let lock = sync_lock(&provider.id.0);
-    let guard = lock.lock().await;
     let updated =
       query::filesystem_provider::update_filesystem_provider(
         UpdateFilesystemProviderQuery {
           id: self.id,
           name: self.name,
           endpoint: self.endpoint,
-          git_ref,
           poll_interval_secs: self
             .poll_interval_secs
             .map(|secs| secs as i64),
           token_path: self.token_path,
-          filesystems,
         },
         credential,
       )
       .await?;
-    drop(guard);
     if resync && updated.archived.is_none() {
-      // Best effort, like the create's initial sync: failures land
-      // in the fetch / claim statuses instead of failing the
-      // update.
+      // Best effort: failures land in the source statuses instead
+      // of failing the update.
       let _ = sync_provider(&updated.id).await;
       return query::filesystem_provider::get_filesystem_provider(
         &updated.id.0,
@@ -536,15 +369,15 @@ impl Resolve<WriteArgs> for TestFilesystemProvider {
     let provider =
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
-    let token = resolve_token(&provider).await?;
-    let refs = git_client(&provider, token)
-      .ls_remote()
-      .await
-      .map_err(|e| {
-        mogh_error::Error::from(e.context(format!(
-          "Filesystem provider '{}' verification failed",
+    let repo =
+      crate::filesystem_providers::validate_repo(&self.repo)?;
+    let refs =
+      probe_repo(&provider, &repo).await.map_err(|e| {
+        e.error.context(format!(
+          "Filesystem provider '{}' verification failed for \
+          repository '{repo}'",
           provider.name
-        )))
+        ))
       })?;
     Ok(TestFilesystemProviderResponse {
       refs: refs.into_iter().map(|(name, _)| name).collect(),
@@ -564,13 +397,13 @@ impl Resolve<WriteArgs> for DeleteFilesystemProvider {
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
     if provider.archived.is_none() {
-      // First delete archives; claims (and the cache) are kept.
+      // First delete archives; sources (and the cache) are kept.
       return query::filesystem_provider::delete_filesystem_provider(
         self.id.0,
       )
       .await;
     }
-    // Purge: release the claims under the sync lock (an in-flight
+    // Purge: release the sources under the sync lock (an in-flight
     // sync must not write to the released filesystems), then drop
     // the repository cache.
     let lock = sync_lock(&provider.id.0);
@@ -595,7 +428,7 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystemProviders {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     // Already-archived ids get purged: take their sync locks (so
-    // in-flight syncs finish before the claims release) and drop
+    // in-flight syncs finish before the sources release) and drop
     // their repository caches afterwards.
     let mut purging = Vec::new();
     for id in &self.ids {

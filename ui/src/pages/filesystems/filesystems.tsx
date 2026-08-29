@@ -14,9 +14,11 @@ import { useMemo, useState } from "react";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
-import { Group, List, Text } from "@mantine/core";
+import { Anchor, Group, List, Text } from "@mantine/core";
+import { Types } from "cicada_client";
+import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
 
-const FilesystemsPage = () => {
+export default function FilesystemsPage() {
   useSetTitle("Filesystems");
 
   const inv = useInvalidate();
@@ -69,6 +71,14 @@ const FilesystemsPage = () => {
                 resource={row.original}
               />
             ),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Source" />
+            ),
+            id: "source",
+            accessorFn: (row) => row.repo ?? "",
+            cell: ({ row }) => <SourceCell filesystem={row.original} />,
           },
           {
             header: ({ column }) => (
@@ -141,6 +151,39 @@ const FilesystemsPage = () => {
       {Table}
     </>
   );
-};
+}
 
-export default FilesystemsPage;
+/** Where the filesystem's files come from: "Local" (hand-managed
+ * through the API), or the git repository it syncs from — linked
+ * out to the repository for https providers, with the source's
+ * sync status alongside. */
+function SourceCell({ filesystem }: { filesystem: Types.FilesystemRecord }) {
+  if (!filesystem.provider) {
+    return <Text size="sm">Local</Text>;
+  }
+  const label = filesystem.git_ref
+    ? `${filesystem.repo} @ ${filesystem.git_ref}`
+    : filesystem.repo;
+  // file:// (and other non-https) endpoints aren't browsable.
+  const url = /^https:\/\//i.test(filesystem.link ?? "")
+    ? filesystem.link!
+    : undefined;
+  return (
+    <Group gap="xs" wrap="nowrap">
+      {url ? (
+        <Anchor
+          href={url}
+          target="_blank"
+          rel="noreferrer"
+          size="sm"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {label}
+        </Anchor>
+      ) : (
+        <Text size="sm">{label}</Text>
+      )}
+      <FilesystemSourceSyncStatus source={filesystem} />
+    </Group>
+  );
+}

@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -33,8 +34,15 @@ type filesystemModel struct {
 	Checkpointing types.String `tfsdk:"checkpointing"`
 	Interpolation types.String `tfsdk:"interpolation"`
 	EncryptionKey types.String `tfsdk:"encryption_key"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	// The source mapping only: the sync status (synced commit /
+	// time / error) changes outside Terraform's control, so it is
+	// not part of the model.
+	SourceProvider types.String `tfsdk:"source_provider"`
+	Repo           types.String `tfsdk:"repo"`
+	GitRef         types.String `tfsdk:"git_ref"`
+	Subpath        types.String `tfsdk:"subpath"`
+	CreatedAt      types.String `tfsdk:"created_at"`
+	UpdatedAt      types.String `tfsdk:"updated_at"`
 }
 
 func (m *filesystemModel) fromApi(fs *client.Filesystem) {
@@ -43,6 +51,10 @@ func (m *filesystemModel) fromApi(fs *client.Filesystem) {
 	m.Checkpointing = types.StringValue(fs.Checkpointing)
 	m.Interpolation = types.StringValue(fs.Interpolation)
 	m.EncryptionKey = stringPtrValue(fs.EncryptionKey)
+	m.SourceProvider = stringPtrValue(fs.Provider)
+	m.Repo = stringPtrValue(fs.Repo)
+	m.GitRef = stringPtrValue(fs.GitRef)
+	m.Subpath = types.StringValue(fs.Subpath)
 	m.CreatedAt = types.StringValue(fs.CreatedAt)
 	m.UpdatedAt = types.StringValue(fs.UpdatedAt)
 }
@@ -54,7 +66,8 @@ func (r *filesystemResource) Metadata(_ context.Context, req resource.MetadataRe
 func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada filesystem. Files and folders (`cicada_node`) live inside a filesystem, " +
-			"and policies grant groups access to it.\n\n~> Destroying a filesystem deletes every node on it.",
+			"and policies grant groups access to it. Set `source_provider` + `repo` to populate the filesystem " +
+			"from a git repository instead of managing nodes by hand.\n\n~> Destroying a filesystem deletes every node on it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The filesystem id (`fs_...`).",
@@ -87,6 +100,49 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
+			"source_provider": schema.StringAttribute{
+				MarkdownDescription: "The filesystem provider (git host) this filesystem sources its content " +
+					"from; requires `repo`. While set, git is the source of truth: the files change " +
+					"through commits, not the API, and node-tree writes are rejected (filesystem-level " +
+					"settings stay editable). Setting or changing the source verifies the repository and " +
+					"ref against the remote and syncs immediately, so the repository must be reachable " +
+					"from Cicada Core at apply time. Removing it releases the filesystem back to an " +
+					"ordinary hand-managed one with its current content.",
+				Optional:   true,
+				Validators: []validator.String{stringvalidator.AlsoRequires(path.MatchRoot("repo"))},
+			},
+			"repo": schema.StringAttribute{
+				MarkdownDescription: "The source repository path on the provider, appended to its endpoint " +
+					"to form the clone URL, without leading / trailing slashes. Eg. `org/configs` " +
+					"on `https://github.com`. Requires `source_provider`.",
+				Optional: true,
+				Validators: []validator.String{
+					stringvalidator.LengthAtLeast(1),
+					noSurroundingSlashOrSpace,
+					stringvalidator.AlsoRequires(path.MatchRoot("source_provider")),
+				},
+			},
+			"git_ref": schema.StringAttribute{
+				MarkdownDescription: "The branch / tag synced from. Defaults to the remote HEAD " +
+					"(null it rather than setting an empty string).",
+				Optional: true,
+				Validators: []validator.String{
+					noSurroundingSpace,
+					stringvalidator.AlsoRequires(path.MatchRoot("source_provider")),
+				},
+			},
+			"subpath": schema.StringAttribute{
+				MarkdownDescription: "The repo subfolder this filesystem materializes, without leading / " +
+					"trailing slashes — or a single file — it becomes the only file at the filesystem " +
+					"root. Defaults to the repo root.",
+				Optional: true,
+				Computed: true,
+				Default:  stringdefault.StaticString(""),
+				Validators: []validator.String{
+					noSurroundingSlashOrSpace,
+					stringvalidator.AlsoRequires(path.MatchRoot("source_provider")),
+				},
+			},
 			"created_at": schema.StringAttribute{
 				MarkdownDescription: "Creation time (ISO 8601).",
 				Computed:            true,
@@ -116,6 +172,12 @@ func (r *filesystemResource) Create(ctx context.Context, req resource.CreateRequ
 		"checkpointing":  optString(plan.Checkpointing),
 		"interpolation":  optString(plan.Interpolation),
 		"encryption_key": optString(plan.EncryptionKey),
+	}
+	if !plan.SourceProvider.IsNull() {
+		body["provider"] = plan.SourceProvider.ValueString()
+		body["repo"] = plan.Repo.ValueString()
+		body["git_ref"] = optString(plan.GitRef)
+		body["subpath"] = plan.Subpath.ValueString()
 	}
 	var fs client.Filesystem
 	if err := r.client.Write(ctx, "CreateFilesystem", body, &fs); err != nil {
@@ -160,6 +222,28 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 		"checkpointing":  optString(plan.Checkpointing),
 		"interpolation":  optString(plan.Interpolation),
 		"encryption_key": optString(plan.EncryptionKey),
+	}
+	// Only send source fields that changed: the server merges them
+	// onto the current source, and (re)setting one verifies the
+	// repository against the remote and requires admin, which an
+	// unrelated update should not.
+	if plan.SourceProvider.IsNull() && !state.SourceProvider.IsNull() {
+		body["clear_source"] = true
+	} else if !plan.SourceProvider.IsNull() {
+		if !plan.SourceProvider.Equal(state.SourceProvider) {
+			body["provider"] = plan.SourceProvider.ValueString()
+		}
+		if !plan.Repo.Equal(state.Repo) {
+			body["repo"] = plan.Repo.ValueString()
+		}
+		if !plan.GitRef.Equal(state.GitRef) {
+			// A removed git_ref resets to the remote HEAD, which the
+			// API spells as an empty string.
+			body["git_ref"] = plan.GitRef.ValueString()
+		}
+		if !plan.Subpath.Equal(state.Subpath) {
+			body["subpath"] = plan.Subpath.ValueString()
+		}
 	}
 	var fs client.Filesystem
 	if err := r.client.Write(ctx, "UpdateFilesystem", body, &fs); err != nil {

@@ -1,5 +1,5 @@
 import { InfoRow } from "@/encryption-key";
-import FilesystemClaimsEditor from "@/components/filesystem-claims-editor";
+import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
 import {
   useInvalidate,
   useRead,
@@ -8,7 +8,15 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Button, Group, Stack, Text } from "@mantine/core";
+import {
+  Badge,
+  Button,
+  Group,
+  Popover,
+  Stack,
+  Text,
+  TextInput,
+} from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { EntityHeader, EntityPage, PageGuard, Section } from "mogh_ui";
@@ -16,6 +24,7 @@ import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceLink from "@/components/resource-link";
 
 export default function FilesystemProviderPage() {
   const { filesystemProvider: _filesystemProvider } = useParams() as {
@@ -75,27 +84,10 @@ export default function FilesystemProviderPage() {
   const { mutate: refresh, isPending: refreshPending } = useWrite(
     "RefreshFilesystemProvider",
     {
-      onSuccess: (provider) => {
+      onSuccess: () => {
         invalidate();
-        const failed = provider.filesystems.filter(
-          (claim) => claim.last_error,
-        ).length;
         notifications.show({
-          message: failed
-            ? `Synced, but ${failed} claim${failed === 1 ? "" : "s"} failed. See the claim statuses.`
-            : "Synced the claimed filesystems from the repository.",
-          color: failed ? "orange" : "green",
-        });
-      },
-    },
-  );
-
-  const { mutate: test, isPending: testPending } = useWrite(
-    "TestFilesystemProvider",
-    {
-      onSuccess: ({ refs }) => {
-        notifications.show({
-          message: `Repository is reachable with ${refs.length} ref${refs.length === 1 ? "" : "s"}.`,
+          message: "Synced the sourced filesystems from their repositories.",
           color: "green",
         });
       },
@@ -160,8 +152,8 @@ export default function FilesystemProviderPage() {
                   action={archived ? "Permanently Delete" : undefined}
                   note={
                     archived
-                      ? "The claimed filesystems are released and become editable through the API again. Their files remain."
-                      : "The provider moves to the Archive, where it can be restored or permanently deleted. Syncing stops, but the claimed filesystems stay locked until the provider is permanently deleted."
+                      ? "The sourced filesystems are released and become editable through the API again. Their files remain."
+                      : "The provider moves to the Archive, where it can be restored or permanently deleted. Syncing stops, but the sourced filesystems stay locked until the provider is permanently deleted."
                   }
                   onConfirm={async () => deleteProvider({ id: provider.id })}
                   loading={deletePending}
@@ -174,7 +166,7 @@ export default function FilesystemProviderPage() {
           <Section
             title="Details"
             icon={<ICONS.Info size="1.3rem" />}
-            description="Claimed filesystems are synced from the git repository: their files change through commits, not the API."
+            description="The git host filesystems source their repositories from: the base URL and the access token. Each filesystem names its repository on its own page."
             actions={
               isAdmin &&
               (archived ? (
@@ -188,14 +180,7 @@ export default function FilesystemProviderPage() {
                 </Button>
               ) : (
                 <>
-                  <Button
-                    leftSection={<ICONS.Search size="1rem" />}
-                    onClick={() => test({ id: provider.id })}
-                    loading={testPending}
-                    variant="light"
-                  >
-                    Test Provider
-                  </Button>
+                  <TestRepository provider={provider} />
                   <Button
                     leftSection={<ICONS.Restore size="1rem" />}
                     onClick={() => refresh({ id: provider.id })}
@@ -214,29 +199,13 @@ export default function FilesystemProviderPage() {
                   <Badge color="orange" variant="light">
                     Archived
                   </Badge>
-                ) : provider.last_error ? (
-                  <Badge color="red" variant="light">
-                    Fetch Error
-                  </Badge>
                 ) : (
                   <Badge color="green.8" variant="light">
                     Active
                   </Badge>
                 )}
               </InfoRow>
-              {provider.last_error && (
-                <InfoRow label="Last Error">
-                  <Text c="red">{provider.last_error}</Text>
-                </InfoRow>
-              )}
-              <InfoRow label="Repository">{provider.endpoint}</InfoRow>
-              <InfoRow label="Branch / Tag">
-                {provider.git_ref ?? (
-                  <Text c="dimmed" span>
-                    Remote HEAD
-                  </Text>
-                )}
-              </InfoRow>
+              <InfoRow label="Endpoint">{provider.endpoint}</InfoRow>
               <InfoRow label="Poll Interval">
                 {provider.poll_interval_secs === 0
                   ? "Manual Refresh only"
@@ -251,7 +220,7 @@ export default function FilesystemProviderPage() {
               ) : (
                 <InfoRow label="Credential">
                   <Text c="dimmed" span>
-                    None (public repository)
+                    None (public repositories)
                   </Text>
                 </InfoRow>
               )}
@@ -276,9 +245,9 @@ export default function FilesystemProviderPage() {
                   )}
                 </InfoRow>
               )}
-              {provider.last_fetch && (
-                <InfoRow label="Last Fetch">
-                  {new Date(provider.last_fetch).toLocaleString()}
+              {provider.last_sync && (
+                <InfoRow label="Last Sync">
+                  {new Date(provider.last_sync).toLocaleString()}
                 </InfoRow>
               )}
               {provider.archived && (
@@ -292,102 +261,128 @@ export default function FilesystemProviderPage() {
             </Stack>
           </Section>
 
-          <Claims
-            provider={provider}
-            editable={isAdmin && !archived}
-            onSave={async (filesystems) =>
-              await updateProvider({ id: provider.id, filesystems })
-            }
-          />
+          <SourcedFilesystems provider={provider} />
         </EntityPage>
       )}
     </PageGuard>
   );
 }
 
-/** The filesystems the provider populates, editable for admins.
- * Each claim materializes one repo subfolder into its filesystem
- * on sync. */
-function Claims({
+/** Test the provider against a repository: lists the remote's
+ * refs, verifying the endpoint, credential and repository. */
+function TestRepository({
   provider,
-  editable,
-  onSave,
 }: {
   provider: Types.FilesystemProviderRecord;
-  editable: boolean;
-  onSave: (filesystems: Types.FilesystemClaim[]) => Promise<unknown>;
 }) {
-  const [claims, setClaims] = useState<Types.FilesystemClaim[] | null>(null);
-  const [saving, setSaving] = useState(false);
-  // Normalized (missing ref -> null, row order ignored) so a
-  // cleared input or a reordered row never reads as a change:
-  // saving a no-op would trigger a full server resync.
-  const normalize = (claims: Types.FilesystemClaim[]) =>
-    JSON.stringify(
-      claims
-        .map(({ filesystem, subpath, git_ref }) => ({
-          filesystem,
-          subpath: subpath ?? "",
-          git_ref: git_ref ?? null,
-        }))
-        .sort(
-          (a, b) =>
-            a.filesystem.localeCompare(b.filesystem) ||
-            a.subpath.localeCompare(b.subpath),
-        ),
-    );
-  const dirty =
-    claims !== null && normalize(claims) !== normalize(provider.filesystems);
-  const incomplete =
-    claims !== null && claims.some((claim) => !claim.filesystem);
+  const [repo, setRepo] = useState("");
+  const [refs, setRefs] = useState<string[] | null>(null);
+  const { mutate: test, isPending: testPending } = useWrite(
+    "TestFilesystemProvider",
+    {
+      onSuccess: ({ refs }) => {
+        setRefs(refs);
+        notifications.show({
+          message: `Repository is reachable with ${refs.length} ref${refs.length === 1 ? "" : "s"}.`,
+          color: "green",
+        });
+      },
+    },
+  );
+  const runTest = () =>
+    repo.trim() && test({ id: provider.id, repo: repo.trim() });
+  return (
+    <Popover width={340} position="bottom-end" shadow="md">
+      <Popover.Target>
+        <Button
+          leftSection={<ICONS.Search size="1rem" />}
+          variant="light"
+        >
+          Test Repository
+        </Button>
+      </Popover.Target>
+      <Popover.Dropdown>
+        <Stack gap="xs">
+          <Text size="sm" c="dimmed">
+            Lists the remote's refs for a repository on this provider,
+            verifying the endpoint, credential and repository.
+          </Text>
+          <Group gap="xs" wrap="nowrap">
+            <TextInput
+              value={repo}
+              onChange={(e) => {
+                setRepo(e.currentTarget.value);
+                setRefs(null);
+              }}
+              onKeyDown={(e) => e.key === "Enter" && runTest()}
+              placeholder="org/configs"
+              style={{ flex: 1 }}
+            />
+            <Button
+              onClick={runTest}
+              loading={testPending}
+              disabled={!repo.trim()}
+            >
+              Test
+            </Button>
+          </Group>
+          {refs && (
+            <Stack gap={4} mah={200} style={{ overflowY: "auto" }}>
+              {refs.map((ref) => (
+                <Text key={ref} size="sm">
+                  {ref}
+                </Text>
+              ))}
+              {refs.length === 0 && <Text c="dimmed">No refs.</Text>}
+            </Stack>
+          )}
+        </Stack>
+      </Popover.Dropdown>
+    </Popover>
+  );
+}
 
+/** The filesystems sourcing a repository from the provider.
+ * Read-only here: each filesystem configures its source on its
+ * own page. */
+function SourcedFilesystems({
+  provider,
+}: {
+  provider: Types.FilesystemProviderRecord;
+}) {
+  // Server-side filter: only the filesystems sourced from this
+  // provider come over the wire.
+  const { data: filesystems } = useRead("ListFilesystems", {
+    limit: 0,
+    provider: provider.id,
+  });
+  const sourced = filesystems ?? [];
   return (
     <Section
       title="Filesystems"
       icon={<ICONS.Filesystem size="1.3rem" />}
-      description="Each claimed filesystem materializes one repo subfolder. A filesystem can only be claimed by one provider; while claimed, its files change through the repository, not the API."
-      actions={
-        editable && (
-          <Button
-            leftSection={<ICONS.Save size="1rem" />}
-            disabled={!dirty || incomplete}
-            loading={saving}
-            onClick={async () => {
-              if (!claims) return;
-              setSaving(true);
-              try {
-                await onSave(claims);
-                setClaims(null);
-              } finally {
-                setSaving(false);
-              }
-            }}
-          >
-            Save
-          </Button>
-        )
-      }
+      description="The filesystems populated from this provider's repositories. Each filesystem configures its source on its own page; while sourced, its files change through commits, not the API."
     >
-      {editable ? (
-        <FilesystemClaimsEditor
-          value={claims ?? provider.filesystems}
-          onChange={setClaims}
-          showStatus={claims === null}
-        />
-      ) : (
-        <Group gap="xs">
-          {provider.filesystems.length ? (
-            <FilesystemClaimsEditor
-              value={provider.filesystems}
-              onChange={() => {}}
-              disabled
-              showStatus
+      <Stack gap="xs">
+        {sourced.length === 0 && (
+          <Text c="dimmed">No filesystems source from this provider.</Text>
+        )}
+        {sourced.map((filesystem) => (
+          <Group key={filesystem.id} gap="md" wrap="wrap" align="center">
+            <ResourceLink
+              type="Filesystem"
+              id={filesystem.id}
+              resource={filesystem}
             />
-          ) : (
-            <Text c="dimmed">No filesystems claimed.</Text>
-          )}
-        </Group>
-      )}
+            <Text size="sm" c="dimmed">
+              {filesystem.repo}
+              {filesystem.git_ref ? ` @ ${filesystem.git_ref}` : ""}
+              {filesystem.subpath ? ` — /${filesystem.subpath}` : ""}
+            </Text>
+            <FilesystemSourceSyncStatus source={filesystem} />
+          </Group>
+        ))}
+      </Stack>
     </Section>
   );
 }

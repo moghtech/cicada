@@ -72,13 +72,17 @@ func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a filesystem by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":             lookupString("The filesystem id (`fs_...`)."),
-			"name":           lookupString("The filesystem name."),
-			"checkpointing":  computedString("Default checkpointing mode."),
-			"interpolation":  computedString("Default interpolation mode."),
-			"encryption_key": computedString("Default encryption key id."),
-			"created_at":     computedString("Creation time (ISO 8601)."),
-			"updated_at":     computedString("Last update time (ISO 8601)."),
+			"id":              lookupString("The filesystem id (`fs_...`)."),
+			"name":            lookupString("The filesystem name."),
+			"checkpointing":   computedString("Default checkpointing mode."),
+			"interpolation":   computedString("Default interpolation mode."),
+			"encryption_key":  computedString("Default encryption key id."),
+			"source_provider": computedString("The filesystem provider (git host) this filesystem sources its content from, or null for a hand-managed one."),
+			"repo":            computedString("The source repository path on the provider, appended to its endpoint to form the clone URL, or null."),
+			"git_ref":         computedString("The branch / tag synced from, or null (the remote HEAD)."),
+			"subpath":         computedString("The repo subfolder — or single file — the filesystem materializes (empty: the repo root)."),
+			"created_at":      computedString("Creation time (ISO 8601)."),
+			"updated_at":      computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -604,12 +608,11 @@ type filesystemProviderDataSourceModel struct {
 	Name             types.String `tfsdk:"name"`
 	Kind             types.String `tfsdk:"kind"`
 	Endpoint         types.String `tfsdk:"endpoint"`
-	GitRef           types.String `tfsdk:"git_ref"`
 	PollIntervalSecs types.Int64  `tfsdk:"poll_interval_secs"`
 	CredentialSet    types.Bool   `tfsdk:"credential_set"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
 	TokenPath        types.String `tfsdk:"token_path"`
-	Filesystems      types.Set    `tfsdk:"filesystems"`
+	LastSync         types.String `tfsdk:"last_sync"`
 	CreatedAt        types.String `tfsdk:"created_at"`
 	UpdatedAt        types.String `tfsdk:"updated_at"`
 }
@@ -625,25 +628,14 @@ func (d *filesystemProviderDataSource) Schema(_ context.Context, _ datasource.Sc
 			"id":                 lookupString("The filesystem provider id (`fsprov_...`)."),
 			"name":               lookupString("The filesystem provider name."),
 			"kind":               computedString("The provider kind (`Git`)."),
-			"endpoint":           computedString("The https clone URL of the git repository."),
-			"git_ref":            computedString("The default branch / tag claims sync from, or null (the remote HEAD)."),
+			"endpoint":           computedString("The base https URL repository paths are appended to, eg. `https://github.com`."),
 			"poll_interval_secs": computedInt64("Seconds between automatic syncs; `0` syncs only on a manual Refresh."),
 			"credential_set":     computedBool("Whether an inline https token is stored (encrypted) on the Cicada database. The token itself is never returned."),
 			"encryption_key":     computedString("The encryption key the inline token is encrypted under, when one is stored."),
 			"token_path":         computedString("Path to the token file on the Cicada Core host, when no inline token is stored."),
-			"filesystems": schema.SetNestedAttribute{
-				MarkdownDescription: "The filesystems this provider populates, each from its own repo subfolder.",
-				Computed:            true,
-				NestedObject: schema.NestedAttributeObject{
-					Attributes: map[string]schema.Attribute{
-						"filesystem": computedString("The claimed filesystem id (`fs_...`)."),
-						"subpath":    computedString("The repo subfolder this filesystem materializes (empty: the repo root)."),
-						"git_ref":    computedString("Branch / tag override for this claim, or null (the provider's `git_ref`)."),
-					},
-				},
-			},
-			"created_at": computedString("Creation time (ISO 8601)."),
-			"updated_at": computedString("Last update time (ISO 8601)."),
+			"last_sync":          computedString("When the provider's sourced filesystems last synced (ISO 8601), or null."),
+			"created_at":         computedString("Creation time (ISO 8601)."),
+			"updated_at":         computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -688,12 +680,11 @@ func (d *filesystemProviderDataSource) Read(ctx context.Context, req datasource.
 	m.Name = types.StringValue(provider.Name)
 	m.Kind = types.StringValue(provider.Kind)
 	m.Endpoint = types.StringValue(provider.Endpoint)
-	m.GitRef = types.StringPointerValue(provider.GitRef)
 	m.PollIntervalSecs = types.Int64Value(provider.PollIntervalSecs)
 	m.CredentialSet = types.BoolValue(provider.CredentialSet)
 	m.EncryptionKey = types.StringPointerValue(provider.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(provider.TokenPath)
-	m.Filesystems = claimsSetValue(provider.Filesystems, &res.Diagnostics)
+	m.LastSync = types.StringPointerValue(provider.LastSync)
 	m.CreatedAt = types.StringValue(provider.CreatedAt)
 	m.UpdatedAt = types.StringValue(provider.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)

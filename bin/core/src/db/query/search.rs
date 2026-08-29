@@ -100,11 +100,14 @@ pub async fn search(
     .bind(keyword.clone())
     .fetch_all(pool()),
     query_dyn(format!(
-      "SELECT * FROM filesystems
+      "SELECT *, {} FROM filesystems
          WHERE archived IS NULL
            AND ($3::uuid[] IS NULL OR id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
-         {RANKING}"
+         {RANKING}",
+      crate::db::query::filesystem::provider_endpoint_col(
+        "filesystems",
+      )
     ))
     .bind(pattern.clone())
     .bind(keyword.clone())
@@ -151,12 +154,9 @@ pub async fn search(
       .iter()
       .map(secret_list_item)
       .collect::<mogh_error::Result<Vec<_>>>()?,
-    // Search results skip claim hydration.
     filesystem_providers: filesystem_providers
       .iter()
-      .map(|row| {
-        crate::db::row::filesystem_provider_record(row, Vec::new())
-      })
+      .map(crate::db::row::filesystem_provider_record)
       .collect::<mogh_error::Result<Vec<_>>>()?,
     secret_providers: secret_providers
       .iter()

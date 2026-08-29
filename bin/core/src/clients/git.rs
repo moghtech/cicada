@@ -1,11 +1,11 @@
 //! Git client for `Git` kind filesystem providers, built on gix
-//! (no `git` binary on the Core host). Each provider keeps a bare
-//! repository under the configured cache directory — purely a
-//! cache: it can be cleared (or live on a tmpfs) and is refetched
-//! on the next sync. Transport is https (or local paths, mainly
-//! for tests), authenticated with an optional token sent as the
-//! basic-auth password (GitHub / GitLab / Gitea all accept
-//! token-as-password).
+//! (no `git` binary on the Core host). Each repository sourced
+//! from a provider keeps a bare copy under the provider's cache
+//! directory — purely a cache: it can be cleared (or live on a
+//! tmpfs) and is refetched on the next sync. Transport is https
+//! (or local paths, mainly for tests), authenticated with an
+//! optional token sent as the basic-auth password (GitHub /
+//! GitLab / Gitea all accept token-as-password).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use mogh_error::anyhow::{Context as _, anyhow};
 
-/// A file in the synced tree: its path relative to the claim
+/// A file in the synced tree: its path relative to the source
 /// subpath (`/` joined), blob id, and executable bit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitFile {
@@ -25,7 +25,7 @@ pub struct GitFile {
 }
 
 /// The requested ref of a fetch: a branch / tag name, or the
-/// remote HEAD when the provider / claim leaves the ref unset.
+/// remote HEAD when the source leaves the ref unset.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GitRef {
   Head,
@@ -37,6 +37,22 @@ impl GitRef {
     match name.map(str::trim).filter(|name| !name.is_empty()) {
       Some(name) => GitRef::Named(name.to_string()),
       None => GitRef::Head,
+    }
+  }
+
+  /// Whether an advertised remote ref (full name: `HEAD`,
+  /// `refs/heads/...`, `refs/tags/...`) satisfies this ref. The
+  /// single source of truth for callers validating a ref against
+  /// an `ls_remote` listing; [fetch_blocking] encodes the same
+  /// rule (with branch-over-tag preference) when building
+  /// refspecs and resolving commits.
+  pub fn matches_remote(&self, advertised: &str) -> bool {
+    match self {
+      GitRef::Head => advertised == "HEAD",
+      GitRef::Named(name) => {
+        advertised.strip_prefix("refs/heads/") == Some(name)
+          || advertised.strip_prefix("refs/tags/") == Some(name)
+      }
     }
   }
 }
@@ -61,8 +77,8 @@ const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 /// leaving the provider retryable on the next poll / Refresh.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Ceiling on `ls_remote`, which backs the interactive Create
-/// probe and TestFilesystemProvider.
+/// Ceiling on `ls_remote`, which backs the interactive source
+/// verification and TestFilesystemProvider.
 const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Git {
@@ -72,7 +88,7 @@ pub struct Git {
   /// caller from the provider's credential source. None for
   /// public repositories.
   token: Option<String>,
-  /// The provider's bare repository cache directory.
+  /// The repository's bare cache directory.
   cache_dir: PathBuf,
 }
 
@@ -113,8 +129,8 @@ impl Git {
   /// Fetch the refs into the bare cache repository (created on
   /// first use) and resolve each to its commit id. Refs the
   /// remote no longer has are absent from the result (the caller
-  /// fails just the claims using them), so one deleted branch
-  /// does not stop a provider's other claims from syncing.
+  /// fails just the sources using them), so one deleted branch
+  /// does not stop the repo's other sources from syncing.
   pub async fn fetch(
     &self,
     refs: Vec<GitRef>,
@@ -145,8 +161,10 @@ impl Git {
   }
 
   /// The files under `subpath` of the tree at `commit`, from the
-  /// local cache (fetch first). Symlinks, submodules and
-  /// non-UTF-8 file names are skipped with a warning.
+  /// local cache (fetch first). A subpath naming a single file
+  /// yields just that file, placed at the root. Symlinks,
+  /// submodules and non-UTF-8 file names are skipped with a
+  /// warning.
   pub async fn tree(
     &self,
     commit: String,
@@ -277,7 +295,7 @@ fn fetch_blocking(
   let repo = open_cache(cache_dir)?;
   // Filter the requested refs against the remote's advertisement
   // first: gix rejects a fetch in which no refspec matches, and a
-  // ref deleted upstream must fail only the claims that use it —
+  // ref deleted upstream must fail only the sources that use it —
   // absent from the result, never an error for the whole fetch.
   let advertised: std::collections::HashSet<String> =
     ls_remote_blocking(endpoint, token.clone(), cache_dir)?
@@ -356,7 +374,7 @@ fn fetch_blocking(
         resolved.insert(reference, commit.clone());
       }
       // Absent from the result: the caller errors just the
-      // claims that need this ref.
+      // sources that need this ref.
       None => {
         warn!("The remote has no branch or tag named '{reference}'")
       }
@@ -389,13 +407,42 @@ fn tree_blocking(
       .with_context(|| {
         format!("The repository has no '{subpath}' at the synced ref")
       })?;
-    tree = entry
-      .object()
-      .context("Failed to read the subpath object")?
-      .try_into_tree()
-      .map_err(|_| {
-        anyhow!("The subpath '{subpath}' is a file, not a folder")
-      })?;
+    use gix::object::tree::EntryKind;
+    match entry.mode().kind() {
+      // A subpath naming a single file materializes just that
+      // file, as the only file at the filesystem root.
+      EntryKind::Blob | EntryKind::BlobExecutable => {
+        let name =
+          subpath.rsplit('/').next().unwrap_or(subpath).to_string();
+        return Ok(vec![GitFile {
+          path: name,
+          oid: entry.oid().to_string(),
+          executable: matches!(
+            entry.mode().kind(),
+            EntryKind::BlobExecutable
+          ),
+        }]);
+      }
+      EntryKind::Link => {
+        return Err(anyhow!(
+          "The subpath '{subpath}' is a symlink (not supported)"
+        ));
+      }
+      EntryKind::Commit => {
+        return Err(anyhow!(
+          "The subpath '{subpath}' is a submodule (not supported)"
+        ));
+      }
+      EntryKind::Tree => {
+        tree = entry
+          .object()
+          .context("Failed to read the subpath object")?
+          .try_into_tree()
+          .map_err(|_| {
+            anyhow!("The subpath '{subpath}' is not a folder")
+          })?;
+      }
+    }
   }
   let mut files = Vec::new();
   walk_tree(&repo, &tree, String::new(), &mut files)?;
@@ -560,7 +607,7 @@ mod tests {
     assert_ne!(head, v1);
 
     // A missing ref is simply absent from the result (the sync
-    // layer errors the claims that need it), and an empty request
+    // layer errors the sources that need it), and an empty request
     // is a no-op.
     let missing =
       git.fetch(vec![GitRef::Named("nope".into())]).await.unwrap();
@@ -599,7 +646,27 @@ mod tests {
     // Root subpath + missing subpath.
     let root = git.tree(head.clone(), "".into()).await.unwrap();
     assert!(root.iter().any(|f| f.path == "root.txt"));
-    assert!(git.tree(head, "missing".into()).await.is_err());
+    assert!(git.tree(head.clone(), "missing".into()).await.is_err());
+
+    // A subpath naming a single file yields just that file at the
+    // root (basename only), keeping its exec bit.
+    let single = git
+      .tree(head.clone(), "configs/app.env".into())
+      .await
+      .unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].path, "app.env");
+    assert!(!single[0].executable);
+    assert_eq!(
+      git.blob(single[0].oid.clone()).await.unwrap().as_deref(),
+      Some("A=2\n")
+    );
+    let script = git
+      .tree(head, "configs/run.sh".into())
+      .await
+      .unwrap();
+    assert_eq!(script[0].path, "run.sh");
+    assert!(script[0].executable);
 
     // A new commit is picked up by a second fetch into the same
     // cache (incremental).

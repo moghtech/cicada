@@ -8,7 +8,7 @@ use crate::{
     U64,
     encryption_key::EncryptionKeyId,
     filesystem_provider::{
-      FilesystemClaim, FilesystemProviderId, FilesystemProviderKind,
+      FilesystemProviderId, FilesystemProviderKind,
       FilesystemProviderRecord,
     },
   },
@@ -29,9 +29,11 @@ use crate::{
 )]
 pub fn create_filesystem_provider() {}
 
-/// Create a filesystem provider. The repository (and each claim's
-/// ref) is verified against the remote before the provider is
-/// created, and the claimed filesystems sync immediately after.
+/// Create a filesystem provider: a git host (endpoint +
+/// credential) filesystems source their repositories from.
+/// Point filesystems at its repositories afterwards with
+/// [crate::api::write::CreateFilesystem] /
+/// [crate::api::write::UpdateFilesystem] `source`.
 /// Admin only. Response: [CreateFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -44,19 +46,18 @@ pub struct CreateFilesystemProvider {
   pub name: String,
   /// The kind of filesystem provider. Default: `Git`.
   pub kind: Option<FilesystemProviderKind>,
-  /// The https clone URL,
-  /// eg. `https://github.com/org/configs.git`.
+  /// The base https URL repository paths are appended to,
+  /// eg. `https://github.com`.
   pub endpoint: String,
-  /// The default branch / tag claims sync from.
-  /// Default: the remote HEAD.
-  pub git_ref: Option<String>,
-  /// Seconds between automatic syncs; `0` syncs only on
-  /// [RefreshFilesystemProvider]. Default: `300`.
+  /// Seconds between automatic syncs of the filesystems sourced
+  /// from this provider; `0` syncs only on
+  /// [RefreshFilesystemProvider] /
+  /// [crate::api::write::RefreshFilesystem]. Default: `300`.
   pub poll_interval_secs: Option<U64>,
   /// The https token, stored on the database encrypted under
   /// `encryption_key`. Write-only: never returned by reads. At
-  /// most one of `credential` / `token_path`; omit both for a
-  /// public repository.
+  /// most one of `credential` / `token_path`; omit both for
+  /// public repositories.
   pub credential: Option<String>,
   /// The encryption key for `credential`. Defaults to the most
   /// recently created key. Only valid with `credential`.
@@ -65,12 +66,6 @@ pub struct CreateFilesystemProvider {
   /// read on use (so the file can be rotated externally). At most
   /// one of `credential` / `token_path`.
   pub token_path: Option<String>,
-  /// The filesystems this provider populates, each from its own
-  /// repo subfolder. A filesystem can be claimed by at most one
-  /// provider; claiming rejects all node-tree writes on it. The
-  /// claims' status fields are ignored.
-  #[serde(default)]
-  pub filesystems: Vec<FilesystemClaim>,
 }
 
 /// Response for [CreateFilesystemProvider].
@@ -93,8 +88,9 @@ pub type CreateFilesystemProviderResponse = FilesystemProviderRecord;
 pub fn update_filesystem_provider() {}
 
 /// Update a filesystem provider. Fields left null are unchanged.
-/// Changes affecting what a sync produces (endpoint, refs, claims,
-/// credential) trigger an immediate sync. Admin only.
+/// Changes affecting how the repositories are reached (endpoint,
+/// credential) trigger an immediate sync of the sourced
+/// filesystems. Admin only.
 /// Response: [UpdateFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -108,13 +104,9 @@ pub struct UpdateFilesystemProvider {
   /// The name of the filesystem provider
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Update the clone URL.
+  /// Update the base URL.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
-  /// Update the default branch / tag. An empty string clears it
-  /// (back to the remote HEAD).
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub git_ref: Option<String>,
   /// Update the automatic sync interval, in seconds
   /// (`0` = manual Refresh only).
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,16 +128,10 @@ pub struct UpdateFilesystemProvider {
   /// credential. Cannot be combined with `credential`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
-  /// Clear the credential entirely (public repository): drops any
-  /// stored inline credential and `token_path`.
+  /// Clear the credential entirely (public repositories): drops
+  /// any stored inline credential and `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_credential: Option<bool>,
-  /// Replace the claimed filesystems. A claim kept with an
-  /// unchanged subpath / ref keeps its sync status; a changed or
-  /// released one resets. The claims' status fields in the
-  /// request are ignored.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub filesystems: Option<Vec<FilesystemClaim>>,
 }
 
 /// Response for [UpdateFilesystemProvider].
@@ -240,9 +226,10 @@ pub type RotateFilesystemProviderEnvelopeKeyResponse =
 )]
 pub fn refresh_filesystem_provider() {}
 
-/// Fetch the repository and sync every claim now, instead of
-/// waiting for the next poll. Per-claim failures land in the
-/// claims' status; a fetch-level failure errors. Admin only.
+/// Fetch the provider's repositories and sync every filesystem
+/// sourced from it now, instead of waiting for the next poll.
+/// Per-filesystem failures land in the sources' status and
+/// summarize into the returned error. Admin only.
 /// Response: [RefreshFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -274,9 +261,9 @@ pub type RefreshFilesystemProviderResponse = FilesystemProviderRecord;
 )]
 pub fn test_filesystem_provider() {}
 
-/// Test a filesystem provider against its repository: lists the
-/// remote's branches and tags, verifying the endpoint and
-/// credentials. Admin only.
+/// Test a filesystem provider against one of its repositories:
+/// lists the remote's branches and tags, verifying the endpoint,
+/// credentials and repository. Admin only.
 /// Response: [TestFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -287,6 +274,9 @@ pub fn test_filesystem_provider() {}
 pub struct TestFilesystemProvider {
   /// The filesystem provider ID
   pub id: FilesystemProviderId,
+  /// The repository path to test, appended to the provider's
+  /// endpoint. Eg. `org/configs`.
+  pub repo: String,
 }
 
 /// Response for [TestFilesystemProvider].
@@ -319,13 +309,13 @@ pub fn delete_filesystem_provider() {}
 /// Response: [DeleteFilesystemProviderResponse].
 ///
 /// An active provider is moved to the archive, where syncing
-/// stops but its filesystem claims are kept (the filesystems
-/// stay read-only with their last synced content), and from
-/// which it can be restored ([RestoreFilesystemProvider]) or
-/// deleted again. Deleting an already archived provider removes
-/// it permanently, releasing its claims (the filesystems become
-/// ordinary writable filesystems with their current content).
-/// Admin only.
+/// stops but the filesystem sources pointing at it are kept (the
+/// filesystems stay read-only with their last synced content),
+/// and from which it can be restored
+/// ([RestoreFilesystemProvider]) or deleted again. Deleting an
+/// already archived provider removes it permanently, releasing
+/// the sources (the filesystems become ordinary writable
+/// filesystems with their current content). Admin only.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -393,9 +383,9 @@ pub type BatchDeleteFilesystemProvidersResponse =
 pub fn restore_filesystem_provider() {}
 
 /// Restore an archived filesystem provider, resuming its syncs
-/// (the claims were kept through the archive). If an active
-/// provider took the name, the restored provider is renamed with
-/// a ` (restored)` suffix. Admin only.
+/// (the filesystem sources were kept through the archive). If an
+/// active provider took the name, the restored provider is
+/// renamed with a ` (restored)` suffix. Admin only.
 /// Response: [RestoreFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

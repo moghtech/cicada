@@ -67,7 +67,7 @@ export function EnvironmentMultiSelector(props: EnvironmentMultiSelectorProps) {
           scrollbarWidth: "none",
         },
         pill: { flexShrink: 0 },
-        inputField: { width: 200 },
+        inputField: { width: 120 },
       }}
       searchValue={search}
       onSearchChange={(search) => setSearch(search)}

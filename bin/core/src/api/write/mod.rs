@@ -83,6 +83,7 @@ pub enum WriteRequest {
   DeleteFilesystem(DeleteFilesystem),
   BatchDeleteFilesystems(BatchDeleteFilesystems),
   RestoreFilesystem(RestoreFilesystem),
+  RefreshFilesystem(RefreshFilesystem),
 
   // ==== NODE ====
   CreateNode(CreateNode),
@@ -205,6 +206,7 @@ impl WriteRequest {
         return AuditTarget::ids(Filesystem, &r.ids);
       }
       RestoreFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
+      RefreshFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
 
       // ==== NODE ====
       CreateNode(r) => {

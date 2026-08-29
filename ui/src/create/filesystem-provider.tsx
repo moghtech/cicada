@@ -19,7 +19,6 @@ import {
 import { useForm } from "@mantine/form";
 import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { Types } from "cicada_client";
 import { Plus, X } from "lucide-react";
 import { useState } from "react";
 
@@ -34,25 +33,21 @@ const FS_CREDENTIAL_SOURCE_DESCRIPTIONS: Record<FsCredentialSource, string> = {
 type CreateFilesystemProviderValues = {
   name: string;
   endpoint: string;
-  git_ref: string;
   poll_interval_secs: string | number;
   credential_source: FsCredentialSource;
   credential: string;
   encryption_key: string;
   token_path: string;
-  filesystems: Types.FilesystemClaim[];
 };
 
 const EMPTY_DRAFT: CreateFilesystemProviderValues = {
   name: "",
   endpoint: "",
-  git_ref: "",
   poll_interval_secs: "300",
   credential_source: "None",
   credential: "",
   encryption_key: "",
   token_path: "",
-  filesystems: [],
 };
 
 export default function CreateFilesystemProvider() {
@@ -62,7 +57,7 @@ export default function CreateFilesystemProvider() {
   // lives here (persisted) and is restored when reopened. The
   // credential itself is never persisted.
   const [draft, setDraft] = useLocalStorage<CreateFilesystemProviderValues>({
-    key: "create-filesystem-provider-draft-v1",
+    key: "create-filesystem-provider-draft-v2",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -109,12 +104,7 @@ function CreateFilesystemProviderForm({
           message: "Created filesystem provider.",
           color: "green",
         });
-        inv(
-          ["ListFilesystemProviders"],
-          ["ListFilesystems"],
-          ["GetFilesystem"],
-          ["ListNodes"],
-        );
+        inv(["ListFilesystemProviders"]);
         setDraft(EMPTY_DRAFT);
         close();
       },
@@ -129,7 +119,7 @@ function CreateFilesystemProviderForm({
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
       endpoint: (endpoint) =>
-        endpoint.trim().length ? null : "Repository URL cannot be empty",
+        endpoint.trim().length ? null : "Endpoint cannot be empty",
       credential: (credential, values) =>
         values.credential_source === "Database" && !credential
           ? "Credential is required"
@@ -138,10 +128,6 @@ function CreateFilesystemProviderForm({
         values.credential_source === "File" && !token_path?.trim()
           ? "Credential file path is required"
           : null,
-      filesystems: (filesystems) =>
-        filesystems.every((claim) => claim.filesystem)
-          ? null
-          : "Every claim needs a filesystem",
     },
     // The plaintext credential never reaches localStorage.
     onValuesChange: (values) => setDraft({ ...values, credential: "" }),
@@ -167,7 +153,6 @@ function CreateFilesystemProviderForm({
             createFilesystemProvider({
               name: values.name,
               endpoint: values.endpoint.trim(),
-              git_ref: values.git_ref.trim() || undefined,
               // `0` (manual Refresh only) is meaningful: only an
               // empty input falls back to the server default.
               poll_interval_secs:
@@ -186,7 +171,6 @@ function CreateFilesystemProviderForm({
                 values.credential_source === "File"
                   ? values.token_path
                   : undefined,
-              filesystems: values.filesystems,
             }),
           )}
         />
@@ -216,22 +200,15 @@ function CreateFilesystemProviderForm({
       <TextInput
         {...form.getInputProps("endpoint")}
         withAsterisk
-        label="Repository URL"
-        description="The https clone URL of the git repository."
-        placeholder="https://github.com/org/configs.git"
+        label="Endpoint"
+        description="The base https URL of the git host. Filesystems name their repository (appended to this URL) on their own page."
+        placeholder="https://github.com"
         key={form.key("endpoint")}
-      />
-      <TextInput
-        {...form.getInputProps("git_ref")}
-        label="Branch / Tag"
-        description="The default branch or tag claims sync from. Empty: the remote HEAD."
-        placeholder="Remote HEAD"
-        key={form.key("git_ref")}
       />
       <NumberInput
         {...form.getInputProps("poll_interval_secs")}
         label="Poll Interval (seconds)"
-        description="How often the repository is checked for changes. 0 syncs only on manual Refresh."
+        description="How often the sourced filesystems sync from their repositories. 0 syncs only on manual Refresh."
         min={0}
         key={form.key("poll_interval_secs")}
       />
