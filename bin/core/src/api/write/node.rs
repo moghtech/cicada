@@ -5,11 +5,12 @@ use cicada_client::{
     write::{
       BatchDeleteNodes, CopyNode, CreateNode, DeleteNode, MoveNode,
       RestoreNode, RotateNodeEnvelopeKey, UpdateNode, UpdateNodeData,
-      UpdateNodeDataBytes, UpdateNodeEncryptionKey,
+      UpdateNodeDataBytes,
     },
   },
   entities::{
     checkpoint::CheckpointTarget,
+    encryption_key::EncryptionKeyId,
     filesystem::FilesystemRecord,
     node::{NodeKind, NodeRecord},
   },
@@ -34,14 +35,30 @@ use crate::{
   },
   encryption::{
     Interpolation, decrypt_data, decrypt_node, decrypt_nodes,
-    encrypt_data, rotate_checkpoint_encryption_keys,
-    rotate_encryption_key, rotate_envelope_key,
+    encrypt_data, rotate_envelope_key,
   },
   filesystem_providers::ensure_filesystem_not_managed,
   permission::{
     client_interpolation, ensure_client_filesystem_permission,
   },
 };
+
+/// The key a file write encrypts under when the node does not
+/// already have one: the filesystem-wide key. Filesystems created
+/// before any encryption key existed are keyless; they adopt the
+/// current default on the first file write, pinning the whole
+/// filesystem to it.
+async fn filesystem_write_key(
+  filesystem: &FilesystemRecord,
+) -> mogh_error::Result<EncryptionKeyId> {
+  if let Some(id) = filesystem.encryption_key.clone() {
+    return Ok(id);
+  }
+  let id =
+    query::encryption_key::default_encryption_key().await?.id;
+  query::filesystem::pin_encryption_key(&filesystem.id, &id).await?;
+  Ok(id)
+}
 
 impl Resolve<WriteArgs> for CreateNode {
   async fn resolve(
@@ -61,14 +78,7 @@ impl Resolve<WriteArgs> for CreateNode {
       let filesystem =
         query::filesystem::get_filesystem(self.filesystem.0.clone())
           .await?;
-      let encryption_key = if let Some(id) =
-        self.encryption_key.or(filesystem.encryption_key.clone())
-      {
-        id
-      } else {
-        // Defaults to the default key (explicit, or latest created).
-        query::encryption_key::default_encryption_key().await?.id
-      };
+      let encryption_key = filesystem_write_key(&filesystem).await?;
       // Load the key before inserting, so an unusable key
       // (uninitialized Memory key, unreachable KMS) cannot leave
       // behind a file without data.
@@ -200,15 +210,12 @@ impl Resolve<WriteArgs> for UpdateNodeData {
       query::filesystem::get_filesystem(node.filesystem.0.clone())
         .await?;
 
-    let encryption_key = if let Some(id) = self
-      .encryption_key
-      .or(node.encryption_key)
-      .or(filesystem.encryption_key)
-    {
-      id
-    } else {
-      // Defaults to the default key (explicit, or latest created).
-      query::encryption_key::default_encryption_key().await?.id
+    // A node key differing from the filesystem's marks an
+    // unfinished filesystem key rotation: the write keeps the
+    // node's current key (rotation is the single converger).
+    let encryption_key = match node.encryption_key {
+      Some(id) => id,
+      None => filesystem_write_key(&filesystem).await?,
     };
 
     let data = encrypt_data(
@@ -289,15 +296,12 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
       query::filesystem::get_filesystem(node.filesystem.0.clone())
         .await?;
 
-    let encryption_key = if let Some(id) = self
-      .encryption_key
-      .or(node.encryption_key.clone())
-      .or(filesystem.encryption_key)
-    {
-      id
-    } else {
-      // Defaults to the default key (explicit, or latest created).
-      query::encryption_key::default_encryption_key().await?.id
+    // A node key differing from the filesystem's marks an
+    // unfinished filesystem key rotation: the write keeps the
+    // node's current key (rotation is the single converger).
+    let encryption_key = match node.encryption_key.clone() {
+      Some(id) => id,
+      None => filesystem_write_key(&filesystem).await?,
     };
 
     let checkpointing = node.checkpointing;
@@ -368,66 +372,6 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
         }
       },
     )?;
-
-    let interpolation = client_interpolation(
-      client,
-      self.interpolated,
-      self.environments,
-    )
-    .await?;
-    decrypt_node(node, &interpolation).await
-  }
-}
-
-//
-
-impl Resolve<WriteArgs> for UpdateNodeEncryptionKey {
-  async fn resolve(
-    self,
-    WriteArgs { client }: &WriteArgs,
-  ) -> Result<Self::Response, Self::Error> {
-    let node = query::node::get_node(&self.id.0).await?;
-
-    ensure_client_filesystem_permission(
-      client,
-      node.filesystem.clone(),
-      true,
-    )
-    .await?;
-
-    // No-op if node has no data.
-    let Some(data) = node.data else {
-      return Ok(node.into_entity(None));
-    };
-
-    let encryption_key = node
-      .encryption_key
-      .context("Node has data but no encryption key")?;
-
-    // Re encrypt the envelope keys with new master key
-    let data = rotate_encryption_key(
-      &encryption_key.0,
-      data,
-      &node.id.0,
-      &self.encryption_key.0,
-    )
-    .await?;
-
-    // Also rotate the node's checkpoints, so the old key
-    // is not pinned by (and required to restore) them.
-    rotate_checkpoint_encryption_keys(
-      CheckpointTarget::Node(node.id.clone()),
-      &node.id.0,
-      &self.encryption_key,
-    )
-    .await?;
-
-    let node = query::node::update_node_data(
-      self.id,
-      self.encryption_key,
-      data,
-    )
-    .await?;
 
     let interpolation = client_interpolation(
       client,

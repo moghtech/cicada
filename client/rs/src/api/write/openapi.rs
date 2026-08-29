@@ -32,7 +32,6 @@ use crate::api::write;
     write::update_node,
     write::update_node_data,
     write::update_node_data_bytes,
-    write::update_node_encryption_key,
     write::rotate_node_envelope_key,
     write::move_node,
     write::copy_node,

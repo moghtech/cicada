@@ -2,7 +2,7 @@
 
 All secret values and file contents are stored in the database **encrypted at rest**, using envelope encryption with XChaCha20-Poly1305. Every secret, file, and checkpoint gets its own data key, and that data key is wrapped by a named **encryption key** — the master key — identified on the resource.
 
-Encryption keys are managed by admins in the UI or over the API. You can run everything under a single key, or point different filesystems, files, and secrets at different keys — for example, a separate key for the `prod` secret environment that only production operators ever initialize.
+Encryption keys are managed by admins in the UI or over the API. You can run everything under a single key, or point different filesystems and secrets at different keys — for example, a separate key for the `prod` secret environment that only production operators ever initialize. For files the key is **filesystem-wide**: every file encrypts under its filesystem's key, managed on the filesystem (see [Filesystems](./filesystems.md#encryption-key)).
 
 When something is encrypted without an explicit key choice, Cicada uses the **default key**: the key marked *Default* (at most one key can hold the flag — a key's page has a *Make Default* action, and setting it takes the flag off the previous holder), or the most recently created active key when none is marked. Archiving a key clears its default flag.
 
@@ -110,7 +110,9 @@ A bootstrap key counts as in-use by the keys it wraps: it cannot be archived whi
 
 Rotating a resource to a different encryption key re-encrypts only the wrapped data keys, not the data itself, so rotation is cheap. A resource's checkpoints are rotated along with it, so history is never stranded on an old key. Both the old and new key must be initialized to rotate.
 
-An encryption key's page shows everything encrypted with it — filesystems using it as their default key, files, secrets, checkpoints, secret provider credentials, and the KMS credentials of encryption keys it bootstraps, including archived items still holding ciphertext. From there admins can **bulk move** everything between keys (in either direction) in one operation, via the `RotateEncryptionKey` API. A bulk move that fails part way leaves already-moved items on the new key; re-running it moves the remainder.
+Files rotate per filesystem: changing a filesystem's encryption key rotates every file on it (archived included, checkpoints too) onto the new key. A rotation that fails part way leaves the remaining files on their previous keys — the filesystem is flagged unhealthy with the count of unrotated files — and saving the filesystem's key again rotates the remainder (see [Filesystems](./filesystems.md#encryption-key)).
+
+An encryption key's page shows everything encrypted with it — filesystems using it as their key, files, secrets, checkpoints, secret provider credentials, and the KMS credentials of encryption keys it bootstraps, including archived items still holding ciphertext. From there admins can **bulk move** everything between keys (in either direction) in one operation, via the `RotateEncryptionKey` API. A bulk move that fails part way leaves already-moved items on the new key; re-running it moves the remainder.
 
 ## Deleting is archiving
 

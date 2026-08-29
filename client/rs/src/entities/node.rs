@@ -39,7 +39,12 @@ pub struct NodeListItem {
   pub checkpointing: CheckpointingMode,
   /// The interpolation mode
   pub interpolation: InterpolationMode,
-  /// The encryption key used with data
+  /// The encryption key the node's data is currently under.
+  /// Read-only: the in-use key is filesystem-wide (managed on the
+  /// filesystem); it is kept per node only to track — and finish —
+  /// partial filesystem key rotations. A key differing from the
+  /// filesystem's marks the filesystem unhealthy (see
+  /// [crate::entities::filesystem::FilesystemRecord::unrotated_nodes]).
   pub encryption_key: Option<EncryptionKeyId>,
   /// The git blob this node's data was synced from, when the
   /// filesystem is populated by a filesystem provider. Null on
@@ -92,6 +97,9 @@ pub struct NodeEntity {
   /// The master encryption key for the data.
   /// If this is not null while data is, it means
   /// the encryption key is not initialized.
+  /// Read-only: the in-use key is filesystem-wide (managed on the
+  /// filesystem), kept per node only to track — and finish —
+  /// partial filesystem key rotations.
   pub encryption_key: Option<EncryptionKeyId>,
   /// The git blob this node's data was synced from, when the
   /// filesystem is populated by a filesystem provider. Null on

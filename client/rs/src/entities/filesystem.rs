@@ -31,8 +31,20 @@ pub struct FilesystemRecord {
   pub checkpointing: CheckpointingMode,
   /// The default interpolation mode for the filesystem
   pub interpolation: InterpolationMode,
-  /// The filesystem default encryption key.
+  /// The filesystem-wide encryption key: every file on the
+  /// filesystem encrypts under this key. Resolved to the global
+  /// default at creation when not chosen. Changing it (via
+  /// UpdateFilesystem) rotates every node on the filesystem onto
+  /// the new key; `unrotated_nodes` tracks stragglers.
   pub encryption_key: Option<EncryptionKeyId>,
+  /// The number of nodes (archived included) whose data is still
+  /// encrypted under a key other than `encryption_key`. Nonzero
+  /// marks an unhealthy filesystem: an unfinished / failed key
+  /// rotation, resolved by saving the filesystem's encryption key
+  /// again. Derived, read-only; queries that skip the computation
+  /// yield 0.
+  #[serde(default)]
+  pub unrotated_nodes: U64,
   /// The filesystem provider this filesystem sources its content
   /// from — the provider carries the endpoint and credential.
   /// Null = a hand-managed (local) filesystem; set together with

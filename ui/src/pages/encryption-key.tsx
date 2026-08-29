@@ -421,11 +421,11 @@ function EncryptionKeyUsage({
         description={
           total === 0
             ? "Nothing uses this key yet. Assign it to a filesystem, file, or secret, or bulk move another key's items onto it."
-            : "Everything holding ciphertext under this key, including archived items, plus filesystems using it as their default."
+            : "Everything holding ciphertext under this key, including archived items, plus filesystems using it as their filesystem-wide key."
         }
       >
         <UsageTable
-          title="Filesystems (default key)"
+          title="Filesystems (filesystem key)"
           tableKey="enckey-usage-filesystems-v1"
           data={usage.filesystems}
           link={(filesystem) => ({

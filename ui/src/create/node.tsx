@@ -1,5 +1,4 @@
-import EncryptionKeySelector from "@/components/encryption-key-selector";
-import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import { useInvalidate, useWrite } from "@/lib/hooks";
 import { Button, Popover, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
@@ -75,12 +74,10 @@ function CreateNodeForm({
       close();
     },
   });
-  const filesystem = useRead("GetFilesystem", { id: _filesystem }).data;
   const form = useForm({
     mode: "uncontrolled",
     initialValues: {
       name: "",
-      encryption_key: undefined as string | undefined,
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
@@ -111,16 +108,6 @@ function CreateNodeForm({
         placeholder="Enter name"
         key={form.key("name")}
       />
-      {kind === Types.NodeKind.File && (
-        <EncryptionKeySelector
-          label="Encryption Key"
-          defaultKey={filesystem?.encryption_key}
-          selected={form.getValues().encryption_key}
-          onSelect={(id) => form.setFieldValue("encryption_key", id)}
-          withinPortal={false}
-          autoSelectDefault
-        />
-      )}
       <Button
         leftSection={<CreateNodeIcon kind={kind} />}
         type="submit"

@@ -17,7 +17,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Flex, Group, List, Select, Text } from "@mantine/core";
+import { Alert, Badge, Button, Flex, Group, List, Select, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -65,7 +65,13 @@ const FolderPage = ({
     });
   const { mutateAsync: updateFilesystem } = useWrite("UpdateFilesystem", {
     onSuccess: (updated) => {
-      inv(["ListFilesystems"], ["GetFilesystem", { id: updated.id }]);
+      // A key change rotates every node, so node reads refresh too.
+      inv(
+        ["ListFilesystems"],
+        ["GetFilesystem", { id: updated.id }],
+        ["ListNodes"],
+        ["FindNode"],
+      );
       notifications.show({
         message: `Updated filesystem '${updated.name}'.`,
         color: "green",
@@ -141,6 +147,10 @@ const FolderPage = ({
   // A filesystem sourced from a filesystem provider changes
   // through the repository: the node write controls are disabled.
   const managed = !!filesystem?.provider;
+  // Files still encrypted under a key other than the filesystem's:
+  // an unfinished / failed filesystem key rotation, an unhealthy
+  // state finished by saving the filesystem's key again.
+  const unrotated = Number(filesystem?.unrotated_nodes ?? 0);
   // Whether the source config rows show: the draft provider (an
   // explicit null in the update marks a pending "back to Local").
   const showGitSource =
@@ -162,7 +172,7 @@ const FolderPage = ({
         state={node ? "Folder" : "Filesystem"}
         status={<FilesystemSourceLink filesystem={filesystem} />}
         icon={node ? ICONS.Folder : ICONS.Filesystem}
-        intent="Good"
+        intent={unrotated > 0 ? "Warning" : "Good"}
         onRename={
           node && managed
             ? undefined
@@ -188,6 +198,34 @@ const FolderPage = ({
           />
         }
       />
+      {filesystem && unrotated > 0 && (
+        <Alert color="yellow" title="Encryption key rotation unfinished">
+          <Group justify="space-between">
+            <Text size="sm">
+              {unrotated} file{unrotated === 1 ? " is" : "s are"} still
+              encrypted under a different key than the filesystem's
+              {filesystem.encryption_key
+                ? ". Finish the rotation to bring them onto the filesystem key."
+                : ". Set the filesystem's encryption key below to rotate them onto it."}
+            </Text>
+            {filesystem.encryption_key && (
+              <Button
+                size="xs"
+                color="yellow"
+                variant="light"
+                onClick={() =>
+                  updateFilesystem({
+                    id: filesystem.id,
+                    encryption_key: filesystem.encryption_key!,
+                  })
+                }
+              >
+                Finish Rotation
+              </Button>
+            )}
+          </Group>
+        </Alert>
+      )}
       <Group>
         {filesystem &&
           !managed &&
@@ -292,10 +330,19 @@ const FolderPage = ({
               row.original.kind === Types.NodeKind.Folder ? (
                 ""
               ) : row.original.encryption_key ? (
-                <ResourceLink
-                  type="EncryptionKey"
-                  id={row.original.encryption_key}
-                />
+                <Group gap="xs" wrap="nowrap">
+                  <ResourceLink
+                    type="EncryptionKey"
+                    id={row.original.encryption_key}
+                  />
+                  {filesystem &&
+                    row.original.encryption_key !==
+                      filesystem.encryption_key && (
+                      <Badge color="yellow" variant="light">
+                        Unrotated
+                      </Badge>
+                    )}
+                </Group>
               ) : (
                 ""
               ),
@@ -457,7 +504,7 @@ const FolderPage = ({
                   encryption_key: (encryption_key, set) => (
                     <ConfigItem
                       label="Encryption Key"
-                      description="The default encryption key for new files created in this filesystem."
+                      description="The filesystem-wide encryption key. Every file encrypts under this key; saving a change rotates all files (and their checkpoints) onto it."
                     >
                       <EncryptionKeySelector
                         selected={encryption_key || undefined}

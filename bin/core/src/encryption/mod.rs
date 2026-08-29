@@ -616,6 +616,96 @@ pub fn base64url_to_array<const LENGTH: usize>(
 /// with the new master key, so rotating an entity off an encryption
 /// key does not leave its checkpoints pinning (and unrestorable
 /// without) the old key.
+/// Rotate every node of the filesystem (archived included) onto
+/// `new_key`, the filesystem-wide encryption key: each node's
+/// checkpoints move first, then the node's data envelope, so an
+/// interruption leaves the node still marked (by its differing
+/// key) for the next run. Nodes that fail keep their previous key
+/// (the successfully rotated ones stay rotated) and the error
+/// reports the remainder — surfaced by the filesystem record's
+/// `unrotated_nodes` count, and finished by saving the key again.
+/// Returns the number of nodes rotated.
+pub async fn rotate_filesystem_encryption_key(
+  filesystem: &cicada_client::entities::filesystem::FilesystemId,
+  new_key: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) -> mogh_error::Result<u32> {
+  // The target key must be usable before touching any rows.
+  encryption_keys()
+    .get_or_insert(&new_key.0)
+    .await
+    .map_err(|e| e.error.context("Encryption key is not usable"))?;
+  let nodes =
+    crate::db::query::node::list_unrotated_nodes(filesystem, new_key)
+      .await?;
+  let total = nodes.len() as u32;
+  let mut rotated = 0u32;
+  let mut first_error: Option<mogh_error::Error> = None;
+  for node in nodes {
+    let name = node.name.clone();
+    match rotate_node_onto_key(node, new_key).await {
+      Ok(()) => rotated += 1,
+      Err(e) => {
+        warn!(
+          "Failed to rotate node '{name}' onto key '{}' | {:#}",
+          new_key.0, e.error
+        );
+        if first_error.is_none() {
+          first_error = Some(
+            e.error
+              .context(format!("Failed to rotate node '{name}'"))
+              .into(),
+          );
+        }
+      }
+    }
+  }
+  if let Some(e) = first_error {
+    return Err(
+      e.error
+        .context(format!(
+          "Rotated {rotated} of {total} nodes; the rest keep their \
+          previous key. Fix the cause and save the filesystem's \
+          encryption key again to rotate the remainder"
+        ))
+        .into(),
+    );
+  }
+  Ok(rotated)
+}
+
+/// One node of a filesystem-wide key rotation: checkpoints first,
+/// the node row last, so the node's differing key keeps it in the
+/// rotation set until everything under it has moved.
+async fn rotate_node_onto_key(
+  node: cicada_client::entities::node::NodeRecord,
+  new_key: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) -> mogh_error::Result<()> {
+  let Some(data) = node.data else {
+    return Ok(());
+  };
+  let old_key = node
+    .encryption_key
+    .context("Node has data but no encryption key")?;
+  rotate_checkpoint_encryption_keys(
+    cicada_client::entities::checkpoint::CheckpointTarget::Node(
+      node.id.clone(),
+    ),
+    &node.id.0,
+    new_key,
+  )
+  .await?;
+  let data =
+    rotate_encryption_key(&old_key.0, data, &node.id.0, &new_key.0)
+      .await?;
+  crate::db::query::node::update_node_data(
+    node.id,
+    new_key.clone(),
+    data,
+  )
+  .await?;
+  Ok(())
+}
+
 pub async fn rotate_checkpoint_encryption_keys(
   target: cicada_client::entities::checkpoint::CheckpointTarget,
   associated_data: &str,

@@ -247,6 +247,15 @@ pub fn filesystem_record(
     }
     _ => None,
   };
+  // Selected by queries that include
+  // query::filesystem::unrotated_nodes_col; rows without it
+  // (plain RETURNING * write read-backs) yield 0.
+  let unrotated_nodes =
+    match r.try_get::<i64, _>("unrotated_nodes") {
+      Ok(count) => count as u64,
+      Err(sqlx::Error::ColumnNotFound(_)) => 0,
+      Err(e) => return Err(e.into()),
+    };
   Ok(FilesystemRecord {
     id: get_id::<FilesystemId>(r, "id")?,
     name: r.try_get("name")?,
@@ -266,6 +275,7 @@ pub fn filesystem_record(
       r,
       "encryption_key",
     )?,
+    unrotated_nodes,
     provider: get_opt_id::<FilesystemProviderId>(r, "provider")?,
     repo,
     link,

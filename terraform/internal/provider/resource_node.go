@@ -151,9 +151,9 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Optional: true,
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "Encryption key id (`enckey_...`) used for the node data. " +
-					"Defaults to the filesystem default, then the global default.",
-				Optional:      true,
+				MarkdownDescription: "Encryption key id (`enckey_...`) the node data is encrypted under. " +
+					"Read-only: the in-use key is filesystem-wide, managed on the `cicada_filesystem` " +
+					"(changing it there rotates every file).",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
@@ -212,15 +212,14 @@ func (r *nodeResource) Create(ctx context.Context, req resource.CreateRequest, r
 	}
 
 	body := map[string]any{
-		"filesystem":     plan.Filesystem.ValueString(),
-		"parent":         plan.Parent.ValueInt64(),
-		"name":           plan.Name.ValueString(),
-		"kind":           plan.Kind.ValueString(),
-		"perm":           permToInt(plan.Perm),
-		"checkpointing":  optString(plan.Checkpointing),
-		"interpolation":  optString(plan.Interpolation),
-		"data":           optString(plan.Data),
-		"encryption_key": optString(plan.EncryptionKey),
+		"filesystem":    plan.Filesystem.ValueString(),
+		"parent":        plan.Parent.ValueInt64(),
+		"name":          plan.Name.ValueString(),
+		"kind":          plan.Kind.ValueString(),
+		"perm":          permToInt(plan.Perm),
+		"checkpointing": optString(plan.Checkpointing),
+		"interpolation": optString(plan.Interpolation),
+		"data":          optString(plan.Data),
 	}
 	var node client.Node
 	if err := r.client.Write(ctx, "CreateNode", body, &node); err != nil {
@@ -285,28 +284,17 @@ func (r *nodeResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 
-	// Data is a separate write, done with the new encryption key if it also changed.
+	// Data is a separate write. It encrypts under the node's
+	// current key (the filesystem-wide key on healthy filesystems).
 	dataChanged := plan.Kind.ValueString() == "File" && !plan.Data.IsNull() &&
 		!plan.Data.Equal(state.Data)
-	keyChanged := !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.IsNull() &&
-		!plan.EncryptionKey.Equal(state.EncryptionKey)
 	if dataChanged {
 		body := map[string]any{
-			"id":             id,
-			"data":           plan.Data.ValueString(),
-			"encryption_key": optString(plan.EncryptionKey),
+			"id":   id,
+			"data": plan.Data.ValueString(),
 		}
 		if err := r.client.Write(ctx, "UpdateNodeData", body, &node); err != nil {
 			res.Diagnostics.AddError("Failed to update node data", err.Error())
-			return
-		}
-	} else if keyChanged {
-		body := map[string]any{
-			"id":             id,
-			"encryption_key": plan.EncryptionKey.ValueString(),
-		}
-		if err := r.client.Write(ctx, "UpdateNodeEncryptionKey", body, &node); err != nil {
-			res.Diagnostics.AddError("Failed to update node encryption key", err.Error())
 			return
 		}
 	}

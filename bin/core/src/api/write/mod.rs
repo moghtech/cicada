@@ -89,7 +89,6 @@ pub enum WriteRequest {
   UpdateNode(UpdateNode),
   UpdateNodeData(UpdateNodeData),
   UpdateNodeDataBytes(UpdateNodeDataBytes),
-  UpdateNodeEncryptionKey(UpdateNodeEncryptionKey),
   RotateNodeEnvelopeKey(RotateNodeEnvelopeKey),
   MoveNode(MoveNode),
   CopyNode(CopyNode),
@@ -221,7 +220,6 @@ impl WriteRequest {
       UpdateNodeDataBytes(r) => {
         AuditTarget::id(Filesystem, &r.filesystem)
       }
-      UpdateNodeEncryptionKey(r) => AuditTarget::id(Node, &r.id),
       RotateNodeEnvelopeKey(r) => AuditTarget::id(Node, &r.id),
       // Enrichment fills the node's owning filesystem after the
       // move, so cross filesystem moves record the destination.
@@ -439,7 +437,6 @@ impl WriteRequest {
       | UpdateNode
       | UpdateNodeData
       | UpdateNodeDataBytes
-      | UpdateNodeEncryptionKey
       | RotateNodeEnvelopeKey
       | MoveNode
       | RestoreNode

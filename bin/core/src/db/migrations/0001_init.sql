@@ -271,6 +271,13 @@ CREATE INDEX filesystem_providers_encryption_key
 CREATE TABLE filesystems (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
+  -- The filesystem-wide encryption key: every file on the
+  -- filesystem encrypts under it. Resolved to the default key at
+  -- creation; NULL only when no encryption key existed yet, in
+  -- which case the first file write pins the then-default.
+  -- Changing it rotates every node onto the new key (nodes whose
+  -- own key still differs are an unfinished rotation, surfaced as
+  -- the derived unrotated_nodes count).
   encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   checkpointing   TEXT NOT NULL DEFAULT 'Enabled'
     CHECK (checkpointing IN ('Enabled', 'Disabled')),
@@ -334,6 +341,11 @@ CREATE TABLE nodes (
     CHECK (checkpointing IN ('Inherit', 'Enabled', 'Disabled')),
   interpolation   TEXT NOT NULL DEFAULT 'Inherit'
     CHECK (interpolation IN ('Inherit', 'Brackets', 'CurlyBrackets', 'EnvVar', 'Disabled')),
+  -- The key the node's data is currently wrapped under — the
+  -- filesystem's key, except mid key-rotation: it exists per node
+  -- only so a partial rotation can be finished (each straggler
+  -- still names the key that decrypts it). Not directly settable
+  -- over the API.
   encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   -- Encrypted data envelope: wrapped DEK + ciphertext. All or none.
   data_key         TEXT,

@@ -28,7 +28,7 @@ import {
 } from "mogh_ui";
 import { useMemo } from "react";
 import InterpolationModeSelector from "@/components/interpolation-mode-selector";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceLink from "@/components/resource-link";
 import { ICONS } from "@/lib/icons";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import CheckpointTable from "@/components/checkpoint-table";
@@ -44,7 +44,6 @@ interface FileConfig {
   perm: string;
   checkpointing: Types.CheckpointingMode;
   interpolation: Types.InterpolationMode;
-  encryption_key: string;
 }
 
 export default function FilePage({
@@ -83,7 +82,6 @@ export default function FilePage({
       perm: node?.perm ? `0o${node.perm.toString(8)}` : "",
       checkpointing: node?.checkpointing ?? Types.CheckpointingMode.Inherit,
       interpolation: node?.interpolation ?? Types.InterpolationMode.Inherit,
-      encryption_key: node?.encryption_key ?? "",
     }),
     [node],
   );
@@ -119,19 +117,6 @@ export default function FilePage({
     },
   });
 
-  const {
-    mutateAsync: updateNodeEncryptionKey,
-    isPending: updateEncryptionKeyPending,
-  } = useWrite("UpdateNodeEncryptionKey", {
-    onSuccess: () => {
-      inv(["FindNode"]);
-      notifications.show({
-        message: "Saved changes to node encryption key.",
-        color: "green",
-      });
-    },
-  });
-
   const { mutateAsync: deleteNode, isPending: deleteNodePending } = useWrite(
     "DeleteNode",
     {
@@ -153,6 +138,13 @@ export default function FilePage({
   // permission are read only here.
   const managed = !!filesystem?.provider;
 
+  // The in-use encryption key is filesystem-wide; a node still on
+  // another key marks an unfinished filesystem key rotation.
+  const pendingRotation =
+    !!node?.encryption_key &&
+    !!filesystem &&
+    node.encryption_key !== filesystem.encryption_key;
+
   return (
     <EntityPage
       backTo={
@@ -166,7 +158,13 @@ export default function FilePage({
         state="File"
         status={<FilesystemSourceLink filesystem={filesystem} />}
         icon={ICONS.File}
-        intent={node?.data === null ? "Critical" : "Good"}
+        intent={
+          node?.data === null
+            ? "Critical"
+            : pendingRotation
+              ? "Warning"
+              : "Good"
+        }
         onRename={
           managed
             ? undefined
@@ -332,16 +330,13 @@ export default function FilePage({
           update={update}
           setUpdate={setUpdate}
           onSave={async () => {
-            const { perm, encryption_key, ...rest } = update;
+            const { perm, ...rest } = update;
             if (perm || Object.keys(rest).length > 0) {
               await updateNode({
                 id: node.id,
                 ...rest,
                 perm: perm ? Number(perm) : undefined,
               });
-            }
-            if (encryption_key !== undefined) {
-              await updateNodeEncryptionKey({ id: node.id, encryption_key });
             }
           }}
           disabled={false}
@@ -407,19 +402,26 @@ export default function FilePage({
                 label: "Encryption Key",
                 labelHidden: true,
                 fields: {
-                  encryption_key: (encryption_key, set) => (
+                  ["encryption_key" as any]: () => (
                     <ConfigItem
                       label="Encryption Key"
-                      description="The key used to encrypt the file contents. Contents are re-encrypted under the new key on save."
+                      description="The key the file contents are encrypted under. The in-use key is filesystem-wide: change it on the filesystem, which rotates every file."
                     >
-                      <EncryptionKeySelector
-                        selected={encryption_key || undefined}
-                        onSelect={(encryption_key) => set({ encryption_key })}
-                        targetProps={{
-                          w: { base: "100%", sm: "400" },
-                          loading: updateEncryptionKeyPending,
-                        }}
-                      />
+                      <Group gap="sm">
+                        {node.encryption_key ? (
+                          <ResourceLink
+                            type="EncryptionKey"
+                            id={node.encryption_key}
+                          />
+                        ) : (
+                          <Text c="dimmed">None</Text>
+                        )}
+                        {pendingRotation && (
+                          <Badge color="yellow" variant="light">
+                            Pending rotation to the filesystem key
+                          </Badge>
+                        )}
+                      </Group>
                     </ConfigItem>
                   ),
                 },

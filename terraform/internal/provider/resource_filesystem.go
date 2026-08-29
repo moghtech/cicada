@@ -94,8 +94,10 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Validators:    []validator.String{stringvalidator.OneOf("Brackets", "CurlyBrackets", "EnvVar", "Disabled")},
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "Default encryption key id (`enckey_...`) for files on the filesystem. " +
-					"Defaults to the global default encryption key.",
+				MarkdownDescription: "The filesystem-wide encryption key id (`enckey_...`): every file on the " +
+					"filesystem encrypts under it. Defaults to the global default encryption key, resolved at " +
+					"creation. Changing it rotates every file (and its checkpoints) on the filesystem onto the " +
+					"new key.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
@@ -217,11 +219,16 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 
 	body := map[string]any{
-		"id":             state.Id.ValueString(),
-		"name":           plan.Name.ValueString(),
-		"checkpointing":  optString(plan.Checkpointing),
-		"interpolation":  optString(plan.Interpolation),
-		"encryption_key": optString(plan.EncryptionKey),
+		"id":            state.Id.ValueString(),
+		"name":          plan.Name.ValueString(),
+		"checkpointing": optString(plan.Checkpointing),
+		"interpolation": optString(plan.Interpolation),
+	}
+	// Only send the encryption key when it changed: sending it
+	// (even unchanged) rotates the filesystem's nodes onto it,
+	// which an unrelated update should not trigger.
+	if !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.Equal(state.EncryptionKey) {
+		body["encryption_key"] = optString(plan.EncryptionKey)
 	}
 	// Only send source fields that changed: the server merges them
 	// onto the current source, and (re)setting one verifies the

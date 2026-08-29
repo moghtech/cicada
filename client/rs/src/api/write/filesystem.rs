@@ -47,8 +47,9 @@ pub struct CreateFilesystem {
   /// - `"EnvVar"` (`${SECRET}`)
   /// - `"Disabled"`
   pub interpolation: Option<InterpolationMode>,
-  /// Choose a specific encryption key.
-  /// Otherwise uses the current global default.
+  /// The filesystem-wide encryption key for file data.
+  /// Default: the current global default key, resolved and stored
+  /// at creation.
   pub encryption_key: Option<EncryptionKeyId>,
   /// Populate the filesystem from a repository on this filesystem
   /// provider (requires `repo` too). The repository and ref are
@@ -110,7 +111,12 @@ pub struct UpdateFilesystem {
   /// - `"Disabled"`
   #[serde(skip_serializing_if = "Option::is_none")]
   pub interpolation: Option<InterpolationMode>,
-  /// The default encryption key
+  /// Set the filesystem-wide encryption key. Every node on the
+  /// filesystem (archived included, checkpoints too) is rotated
+  /// onto the key. A failure part way leaves the remaining nodes
+  /// on their previous keys — surfaced by the record's
+  /// `unrotated_nodes` count — and sending the key again (even
+  /// unchanged) rotates the remainder.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
   /// Move the source onto this filesystem provider (or, together

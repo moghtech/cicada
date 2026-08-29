@@ -560,9 +560,9 @@ async fn sync_source(
     .map_err(mogh_error::Error::from)?;
   let nodes =
     query::node::list_filesystem_nodes(filesystem_id).await?;
-  // A deliberate per-node key rotation (which stays allowed on
-  // sourced filesystems) survives content updates: each updated
-  // file re-encrypts under its own current key.
+  // A partially rotated filesystem key survives content updates:
+  // each updated file re-encrypts under its own current key, and
+  // the filesystem-wide rotation converges the stragglers.
   let key_by_node: HashMap<String, EncryptionKeyId> = nodes
     .iter()
     .filter_map(|node| {

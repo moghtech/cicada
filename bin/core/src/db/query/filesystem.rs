@@ -40,6 +40,21 @@ pub(crate) fn provider_endpoint_col(table: &str) -> String {
   )
 }
 
+/// Selects the count of nodes (archived included) still holding
+/// data under a key other than the filesystem's alongside `*` (as
+/// `unrotated_nodes`), so records carry the derived rotation
+/// health (see row::filesystem_record). `table` names / aliases
+/// the filesystems table in the surrounding query. Queries that
+/// skip it yield `unrotated_nodes: 0`.
+pub(crate) fn unrotated_nodes_col(table: &str) -> String {
+  format!(
+    "(SELECT COUNT(*) FROM nodes n \
+    WHERE n.filesystem = {table}.id AND n.data_data IS NOT NULL \
+    AND n.encryption_key IS DISTINCT FROM {table}.encryption_key) \
+    AS unrotated_nodes"
+  )
+}
+
 pub async fn list_all_filesystems(
   terms: &[String],
   page: Page,
@@ -48,9 +63,10 @@ pub async fn list_all_filesystems(
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("name", 4, terms);
   let endpoint = provider_endpoint_col("filesystems");
+  let unrotated = unrotated_nodes_col("filesystems");
   bind_terms(
     query_dyn(format!(
-      "SELECT *, {endpoint} FROM filesystems
+      "SELECT *, {endpoint}, {unrotated} FROM filesystems
        WHERE archived IS NULL
          AND ($3::uuid IS NULL OR provider = $3){terms_sql}
        ORDER BY LOWER(name), name
@@ -82,9 +98,10 @@ pub async fn list_archived_filesystems(
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("f.name", 4, terms);
   let endpoint = provider_endpoint_col("f");
+  let unrotated = unrotated_nodes_col("f");
   bind_terms(
     query_dyn(format!(
-      "SELECT f.*, {endpoint},
+      "SELECT f.*, {endpoint}, {unrotated},
        COALESCE(c.folders, 0) AS folders,
        COALESCE(c.files, 0) AS files
      FROM filesystems f
@@ -136,9 +153,10 @@ pub async fn get_filesystem(
   id_or_name: String,
 ) -> mogh_error::Result<FilesystemRecord> {
   query_dyn(format!(
-    "SELECT *, {} FROM filesystems
+    "SELECT *, {}, {} FROM filesystems
      WHERE (id = $1 OR name = $2) AND archived IS NULL",
     provider_endpoint_col("filesystems"),
+    unrotated_nodes_col("filesystems"),
   ))
   .bind(maybe_id::<FilesystemId>(&id_or_name))
   .bind(&id_or_name)
@@ -180,12 +198,13 @@ pub async fn create_filesystem(
 /// paths, which must not 404 a write that landed on an archived
 /// filesystem (unlike [get_filesystem], which serves reads of
 /// active filesystems only).
-async fn fetch_any(
+pub async fn fetch_any(
   id: &FilesystemId,
 ) -> mogh_error::Result<FilesystemRecord> {
   query_dyn(format!(
-    "SELECT *, {} FROM filesystems WHERE id = $1",
+    "SELECT *, {}, {} FROM filesystems WHERE id = $1",
     provider_endpoint_col("filesystems"),
+    unrotated_nodes_col("filesystems"),
   ))
   .bind(id_uuid(id)?)
   .fetch_optional(pool())
@@ -195,6 +214,26 @@ async fn fetch_any(
   .map(filesystem_record)
   .context("Failed to find filesystem with given parameters.")
   .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Adopt `key` as the filesystem's key only if it has none yet (a
+/// filesystem created before any encryption key existed): the
+/// first file write pins the filesystem-wide key, so every later
+/// file lands on the same one.
+pub async fn pin_encryption_key(
+  id: &FilesystemId,
+  key: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) -> mogh_error::Result<()> {
+  sqlx::query(
+    "UPDATE filesystems SET encryption_key = $2
+     WHERE id = $1 AND encryption_key IS NULL",
+  )
+  .bind(id_uuid(id)?)
+  .bind(id_uuid(key)?)
+  .execute(pool())
+  .await
+  .context("Failed to pin filesystem encryption key")?;
+  Ok(())
 }
 
 /// How an update changes the filesystem's source, resolved by the

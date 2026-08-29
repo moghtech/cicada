@@ -48,6 +48,7 @@ async fn full_db_suite(pool: PgPool) {
   filesystem_providers_suite().await;
   inode_allocation_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
+  filesystem_key_rotation_suite(&encryption_key).await;
   archive_suite().await;
   policies_suite(&filesystem).await;
   groups_suite().await;
@@ -2543,6 +2544,171 @@ async fn inode_allocation_suite() {
     .await
     .unwrap();
   query::filesystem::delete_filesystem(fs.id).await.unwrap();
+}
+
+/// The filesystem-wide key model: pinning a keyless filesystem,
+/// the derived `unrotated_nodes` count, and the rotation-remainder
+/// listing (archived nodes included).
+async fn filesystem_key_rotation_suite(
+  encryption_key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+) {
+  use cicada_client::api::write::CreateFilesystem;
+  use query::encryption_key as ek;
+
+  let other =
+    ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      id: crate::db::sql::new_id(),
+      credential_encryption_key: None,
+      credential: None,
+      name: String::from("rotation-other-key"),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
+      key: None,
+      path: Some(String::from("/var/lib/cicada/rotation-other-key")),
+      endpoint: None,
+      auth_endpoint: None,
+      kms_id: None,
+      key_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+      default: false,
+    })
+    .await
+    .unwrap();
+
+  // A keyless filesystem pins the first key offered, and only the
+  // first: pinning is create-if-absent, not an update.
+  let fs = query::filesystem::create_filesystem(CreateFilesystem {
+    name: String::from("rotation-fs"),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+    provider: None,
+    repo: None,
+    git_ref: None,
+    subpath: None,
+  })
+  .await
+  .unwrap();
+  assert!(fs.encryption_key.is_none());
+  query::filesystem::pin_encryption_key(&fs.id, &encryption_key.id)
+    .await
+    .unwrap();
+  query::filesystem::pin_encryption_key(&fs.id, &other.id)
+    .await
+    .unwrap();
+  let fs = query::filesystem::get_filesystem(fs.id.0.clone())
+    .await
+    .unwrap();
+  assert_eq!(
+    fs.encryption_key.as_ref().map(|key| key.0.as_str()),
+    Some(encryption_key.id.0.as_str())
+  );
+  assert_eq!(fs.unrotated_nodes, 0);
+
+  // Data under the filesystem key is healthy; data under another
+  // key counts as unrotated. Folders / empty files never count.
+  let on_key = query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("on-key.txt"),
+    kind: NodeKind::File,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  query::node::update_node_data(
+    on_key.id.clone(),
+    encryption_key.id.clone(),
+    encrypted_data("rotation-on-key"),
+  )
+  .await
+  .unwrap();
+  let stray = query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("stray.txt"),
+    kind: NodeKind::File,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  query::node::update_node_data(
+    stray.id.clone(),
+    other.id.clone(),
+    encrypted_data("rotation-stray"),
+  )
+  .await
+  .unwrap();
+  query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("empty-folder"),
+    kind: NodeKind::Folder,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+
+  let fs = query::filesystem::get_filesystem(fs.id.0.clone())
+    .await
+    .unwrap();
+  assert_eq!(fs.unrotated_nodes, 1);
+  let remainder =
+    query::node::list_unrotated_nodes(&fs.id, &encryption_key.id)
+      .await
+      .unwrap();
+  assert_eq!(remainder.len(), 1);
+  assert_eq!(remainder[0].id.0, stray.id.0);
+
+  // Archived nodes still count (and still list): nothing may keep
+  // pinning the old key invisibly.
+  query::node::delete_node(NodeId(stray.id.0.clone()), None)
+    .await
+    .unwrap();
+  let fs = query::filesystem::get_filesystem(fs.id.0.clone())
+    .await
+    .unwrap();
+  assert_eq!(fs.unrotated_nodes, 1);
+  let remainder =
+    query::node::list_unrotated_nodes(&fs.id, &encryption_key.id)
+      .await
+      .unwrap();
+  assert_eq!(remainder.len(), 1);
+
+  // Moving the straggler onto the filesystem key clears the flag.
+  query::node::update_node_data(
+    remainder[0].id.clone(),
+    encryption_key.id.clone(),
+    encrypted_data("rotation-stray-rotated"),
+  )
+  .await
+  .unwrap();
+  let fs = query::filesystem::get_filesystem(fs.id.0.clone())
+    .await
+    .unwrap();
+  assert_eq!(fs.unrotated_nodes, 0);
+  assert!(
+    query::node::list_unrotated_nodes(&fs.id, &encryption_key.id)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  // Leave the archive empty for the suites that follow.
+  query::node::restore_node(NodeId(stray.id.0.clone()))
+    .await
+    .unwrap();
 }
 
 async fn archive_suite() {

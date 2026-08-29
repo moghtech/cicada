@@ -6,7 +6,6 @@ use crate::{
   api::write::CicadaWriteRequest,
   entities::{
     CheckpointingMode, InterpolationMode, U64,
-    encryption_key::EncryptionKeyId,
     filesystem::FilesystemId,
     node::{NodeEntity, NodeId, NodeKind},
   },
@@ -71,12 +70,9 @@ pub struct CreateNode {
   /// - `"Disabled"` (Interpolation disabled for this file)
   pub interpolation: Option<InterpolationMode>,
   /// Data associated with the node.
-  /// For files, this contains the file contents.
+  /// For files, this contains the file contents. Contents encrypt
+  /// under the filesystem's encryption key.
   pub data: Option<String>,
-  /// Choose a specific encryption key.
-  /// Otherwise uses the current filesystem default,
-  /// followed by the current global default.
-  pub encryption_key: Option<EncryptionKeyId>,
   /// Whether to store the contents as a restorable checkpoint.
   /// This will always be done if checkpointing is enabled on the node.
   pub checkpoint: Option<bool>,
@@ -195,9 +191,6 @@ pub struct UpdateNodeData {
   pub id: NodeId,
   /// The node data
   pub data: String,
-  /// Optionally update the encryption key used as master in the envelope encryption.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub encryption_key: Option<EncryptionKeyId>,
   /// Whether to store the contents as a restorable checkpoint.
   /// This will always be done if checkpointing is enabled on the node.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -255,9 +248,6 @@ pub struct UpdateNodeDataBytes {
   pub data: Vec<u8>,
   /// The update offset
   pub offset: U64,
-  /// Optionally update the encryption key used as master in the envelope encryption.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub encryption_key: Option<EncryptionKeyId>,
   /// Whether to store the contents as a restorable checkpoint.
   /// This will always be done if checkpointing is enabled on the node.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -281,47 +271,6 @@ pub struct UpdateNodeDataBytes {
 /// Response for [UpdateNodeDataBytes].
 #[typeshare]
 pub type UpdateNodeDataBytesResponse = NodeEntity;
-
-//
-
-#[cfg(feature = "utoipa")]
-#[utoipa::path(
-  post,
-  path = "/write/UpdateNodeEncryptionKey",
-  description = "Update a node's data",
-  request_body(content = UpdateNode),
-  responses(
-    (status = 200, description = "The updated node", body = UpdateNodeEncryptionKeyResponse),
-    (status = 500, description = "Request failed", body = mogh_error::Serror)
-  ),
-)]
-pub fn update_node_encryption_key() {}
-
-/// Update a filesystem node's encryption key. Response: [UpdateNodeEncryptionKeyResponse].
-#[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[empty_traits(CicadaWriteRequest)]
-#[response(UpdateNodeEncryptionKeyResponse)]
-#[error(mogh_error::Error)]
-pub struct UpdateNodeEncryptionKey {
-  /// The node id
-  pub id: NodeId,
-  /// Update the encryption key used as master in the envelope encryption.
-  pub encryption_key: EncryptionKeyId,
-  /// Whether to interpolate secrets into returned file contents
-  #[serde(default)]
-  pub interpolated: bool,
-  /// The secret environments to interpolate, applied in order.
-  /// On name collisions, later environments win.
-  /// The client must be granted every environment by policy.
-  #[serde(default)]
-  pub environments: Vec<String>,
-}
-
-/// Response for [UpdateNodeEncryptionKey].
-#[typeshare]
-pub type UpdateNodeEncryptionKeyResponse = NodeEntity;
 
 //
 

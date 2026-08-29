@@ -436,8 +436,23 @@ export interface FilesystemRecord {
 	checkpointing: CheckpointingMode;
 	/** The default interpolation mode for the filesystem */
 	interpolation: InterpolationMode;
-	/** The filesystem default encryption key. */
+	/**
+	 * The filesystem-wide encryption key: every file on the
+	 * filesystem encrypts under this key. Resolved to the global
+	 * default at creation when not chosen. Changing it (via
+	 * UpdateFilesystem) rotates every node on the filesystem onto
+	 * the new key; `unrotated_nodes` tracks stragglers.
+	 */
 	encryption_key?: EncryptionKeyId;
+	/**
+	 * The number of nodes (archived included) whose data is still
+	 * encrypted under a key other than `encryption_key`. Nonzero
+	 * marks an unhealthy filesystem: an unfinished / failed key
+	 * rotation, resolved by saving the filesystem's encryption key
+	 * again. Derived, read-only; queries that skip the computation
+	 * yield 0.
+	 */
+	unrotated_nodes?: U64;
 	/**
 	 * The filesystem provider this filesystem sources its content
 	 * from — the provider carries the endpoint and credential.
@@ -543,6 +558,9 @@ export interface NodeEntity {
 	 * The master encryption key for the data.
 	 * If this is not null while data is, it means
 	 * the encryption key is not initialized.
+	 * Read-only: the in-use key is filesystem-wide (managed on the
+	 * filesystem), kept per node only to track — and finish —
+	 * partial filesystem key rotations.
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
@@ -1387,7 +1405,14 @@ export interface NodeListItem {
 	checkpointing: CheckpointingMode;
 	/** The interpolation mode */
 	interpolation: InterpolationMode;
-	/** The encryption key used with data */
+	/**
+	 * The encryption key the node's data is currently under.
+	 * Read-only: the in-use key is filesystem-wide (managed on the
+	 * filesystem); it is kept per node only to track — and finish —
+	 * partial filesystem key rotations. A key differing from the
+	 * filesystem's marks the filesystem unhealthy (see
+	 * [crate::entities::filesystem::FilesystemRecord::unrotated_nodes]).
+	 */
 	encryption_key?: EncryptionKeyId;
 	/**
 	 * The git blob this node's data was synced from, when the
@@ -1565,20 +1590,20 @@ export interface LogTarget {
  * and what (the request method and the resource it addressed).
  * Every write api request is recorded; read requests are recorded
  * when they can return sensitive content (decrypted secret
- * values, file / checkpoint contents) — metadata reads (lists,
+ * values, file / checkpoint contents). Metadata reads (lists,
  * info lookups, version, counts, search) and folder reads are
- * not. Node reads target the individual node, however the
+ * not recorded. Node reads target the individual node, however the
  * request referenced it (id, inode, parent + name, or path), and
  * carry the owning filesystem on the target. Requests addressing
  * several resources (batch deletes) produce one record per
  * resource, so filtering by a target surfaces every operation
- * that touched it. Repeated successful
- * reads of the same resource by the same client within a dedupe
- * window collapse into one record with an incremented `count`
- * (`created_at` is the first read, `updated_at` the latest).
+ * that touched it. Repeated successful reads of the same resource
+ * by the same client within a dedupe window collapse into one record
+ * with an incremented `count`. `created_at` is the first read in
+ * the window, `updated_at` the latest.
  * 
  * Records never store request payloads: secret values and file
- * contents must not leak into the audit trail.
+ * contents stay out of the audit logs.
  */
 export interface LogRecord {
 	/** The unique log id */
@@ -1736,9 +1761,6 @@ export type UpdateNodeDataBytesResponse = NodeEntity;
 
 /** Response for [UpdateNodeData]. */
 export type UpdateNodeDataResponse = NodeEntity;
-
-/** Response for [UpdateNodeEncryptionKey]. */
-export type UpdateNodeEncryptionKeyResponse = NodeEntity;
 
 /** Response for [UpdateNode]. */
 export type UpdateNodeResponse = NodeEntity;
@@ -2097,8 +2119,9 @@ export interface CreateFilesystem {
 	 */
 	interpolation?: InterpolationMode;
 	/**
-	 * Choose a specific encryption key.
-	 * Otherwise uses the current global default.
+	 * The filesystem-wide encryption key for file data.
+	 * Default: the current global default key, resolved and stored
+	 * at creation.
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
@@ -2213,15 +2236,10 @@ export interface CreateNode {
 	interpolation?: InterpolationMode;
 	/**
 	 * Data associated with the node.
-	 * For files, this contains the file contents.
+	 * For files, this contains the file contents. Contents encrypt
+	 * under the filesystem's encryption key.
 	 */
 	data?: string;
-	/**
-	 * Choose a specific encryption key.
-	 * Otherwise uses the current filesystem default,
-	 * followed by the current global default.
-	 */
-	encryption_key?: EncryptionKeyId;
 	/**
 	 * Whether to store the contents as a restorable checkpoint.
 	 * This will always be done if checkpointing is enabled on the node.
@@ -3879,7 +3897,14 @@ export interface UpdateFilesystem {
 	 * - `"Disabled"`
 	 */
 	interpolation?: InterpolationMode;
-	/** The default encryption key */
+	/**
+	 * Set the filesystem-wide encryption key. Every node on the
+	 * filesystem (archived included, checkpoints too) is rotated
+	 * onto the key. A failure part way leaves the remaining nodes
+	 * on their previous keys — surfaced by the record's
+	 * `unrotated_nodes` count — and sending the key again (even
+	 * unchanged) rotates the remainder.
+	 */
 	encryption_key?: EncryptionKeyId;
 	/**
 	 * Move the source onto this filesystem provider (or, together
@@ -4025,8 +4050,6 @@ export interface UpdateNodeData {
 	id: NodeId;
 	/** The node data */
 	data: string;
-	/** Optionally update the encryption key used as master in the envelope encryption. */
-	encryption_key?: EncryptionKeyId;
 	/**
 	 * Whether to store the contents as a restorable checkpoint.
 	 * This will always be done if checkpointing is enabled on the node.
@@ -4060,8 +4083,6 @@ export interface UpdateNodeDataBytes {
 	data: number[];
 	/** The update offset */
 	offset: U64;
-	/** Optionally update the encryption key used as master in the envelope encryption. */
-	encryption_key?: EncryptionKeyId;
 	/**
 	 * Whether to store the contents as a restorable checkpoint.
 	 * This will always be done if checkpointing is enabled on the node.
@@ -4071,22 +4092,6 @@ export interface UpdateNodeDataBytes {
 	checkpoint_name?: string;
 	/** Save the checkpoint with this description */
 	checkpoint_description?: string;
-	/** Whether to interpolate secrets into returned file contents */
-	interpolated?: boolean;
-	/**
-	 * The secret environments to interpolate, applied in order.
-	 * On name collisions, later environments win.
-	 * The client must be granted every environment by policy.
-	 */
-	environments?: string[];
-}
-
-/** Update a filesystem node's encryption key. Response: [UpdateNodeEncryptionKeyResponse]. */
-export interface UpdateNodeEncryptionKey {
-	/** The node id */
-	id: NodeId;
-	/** Update the encryption key used as master in the envelope encryption. */
-	encryption_key: EncryptionKeyId;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
 	/**
@@ -4401,7 +4406,6 @@ export type WriteRequest =
 	| { type: "UpdateNode", params: UpdateNode }
 	| { type: "UpdateNodeData", params: UpdateNodeData }
 	| { type: "UpdateNodeDataBytes", params: UpdateNodeDataBytes }
-	| { type: "UpdateNodeEncryptionKey", params: UpdateNodeEncryptionKey }
 	| { type: "RotateNodeEnvelopeKey", params: RotateNodeEnvelopeKey }
 	| { type: "MoveNode", params: MoveNode }
 	| { type: "CopyNode", params: CopyNode }

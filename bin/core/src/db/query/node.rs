@@ -288,6 +288,30 @@ pub async fn list_filesystem_nodes(
   .collect()
 }
 
+/// Every node of the filesystem (archived included) still holding
+/// data under a key other than `key`: the remainder of a
+/// filesystem-wide key rotation. Archived nodes are included so
+/// nothing keeps pinning the old key (and restores come back on
+/// the filesystem's key).
+pub async fn list_unrotated_nodes(
+  filesystem: &FilesystemId,
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<Vec<NodeRecord>> {
+  sqlx::query(
+    "SELECT * FROM nodes
+     WHERE filesystem = $1 AND data_data IS NOT NULL
+       AND encryption_key IS DISTINCT FROM $2",
+  )
+  .bind(id_uuid(filesystem)?)
+  .bind(id_uuid(key)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query nodes pending key rotation")?
+  .iter()
+  .map(node_record)
+  .collect()
+}
+
 /// A data write from the filesystem provider reconciler: the
 /// encrypted blob contents, the git blob id it came from, and the
 /// perm derived from the blob's executable bit.

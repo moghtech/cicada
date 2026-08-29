@@ -99,6 +99,17 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    // The in-use encryption key is filesystem-wide: resolve the
+    // default at creation so every filesystem carries a concrete
+    // key. A filesystem created before any key exists stays
+    // keyless and adopts the default on its first file write.
+    if self.encryption_key.is_none() {
+      self.encryption_key =
+        query::encryption_key::default_encryption_key()
+          .await
+          .ok()
+          .map(|key| key.id);
+    }
     // Normalize and verify the source fields: a source is the
     // provider + repo pair, optionally with a ref / subpath.
     let sourced = self.provider.is_some()
@@ -177,6 +188,17 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     )
     .await?;
 
+    // The filesystem-wide key must be usable before it is
+    // adopted: every node rotates onto it below.
+    if let Some(key) = &self.encryption_key {
+      crate::encryption::encryption_keys()
+        .get_or_insert(&key.0)
+        .await
+        .map_err(|e| {
+          e.error.context("Encryption key is not usable")
+        })?;
+    }
+
     // Resolve the requested source change: merge the given fields
     // with the current source, and skip both the remote probe and
     // the resync when the merge changes nothing (idempotent).
@@ -240,49 +262,63 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     } else {
       SourceChange::Keep
     };
-    if matches!(change, SourceChange::Keep) && !clear_source {
-      return query::filesystem::update_filesystem(
-        &self,
-        SourceChange::Keep,
-      )
-      .await;
-    }
-
-    // The current source's provider also serializes: its
-    // in-flight sync must not write through the source being
-    // replaced / released. Which provider that is can change
-    // while waiting for the locks, so re-read inside them and
-    // retry with the right lock set if it did.
-    let new_provider = match &change {
-      SourceChange::Set(source) => Some(source.provider.0.clone()),
-      _ => None,
-    };
-    let guards = loop {
-      let previous_provider =
-        query::filesystem_source::get_source(&self.id)
+    let updated = if matches!(change, SourceChange::Keep)
+      && !clear_source
+    {
+      query::filesystem::update_filesystem(&self, SourceChange::Keep)
+        .await?
+    } else {
+      // The current source's provider also serializes: its
+      // in-flight sync must not write through the source being
+      // replaced / released. Which provider that is can change
+      // while waiting for the locks, so re-read inside them and
+      // retry with the right lock set if it did.
+      let new_provider = match &change {
+        SourceChange::Set(source) => Some(source.provider.0.clone()),
+        _ => None,
+      };
+      let guards = loop {
+        let previous_provider =
+          query::filesystem_source::get_source(&self.id)
+            .await?
+            .map(|source| source.provider.0);
+        let guards = source_change_guards([
+          previous_provider.as_deref(),
+          new_provider.as_deref(),
+        ])
+        .await;
+        let now = query::filesystem_source::get_source(&self.id)
           .await?
           .map(|source| source.provider.0);
-      let guards = source_change_guards([
-        previous_provider.as_deref(),
-        new_provider.as_deref(),
-      ])
-      .await;
-      let now = query::filesystem_source::get_source(&self.id)
-        .await?
-        .map(|source| source.provider.0);
-      if now == previous_provider {
-        break guards;
+        if now == previous_provider {
+          break guards;
+        }
+      };
+      let resync = matches!(change, SourceChange::Set(_));
+      let updated =
+        query::filesystem::update_filesystem(&self, change).await?;
+      drop(guards);
+      if resync {
+        // Best effort, like the create's initial sync: failures
+        // land in the source status instead of failing the update.
+        let _ = sync_filesystem(&self.id).await;
+        query::filesystem::fetch_any(&self.id).await?
+      } else {
+        updated
       }
     };
-    let resync = matches!(change, SourceChange::Set(_));
-    let updated =
-      query::filesystem::update_filesystem(&self, change).await?;
-    drop(guards);
-    if resync {
-      // Best effort, like the create's initial sync: failures
-      // land in the source status instead of failing the update.
-      let _ = sync_filesystem(&self.id).await;
-      return query::filesystem::get_filesystem(self.id.0).await;
+    // Setting the filesystem-wide encryption key — even to its
+    // current value — rotates every node still on another key,
+    // which also finishes a previously failed partial rotation.
+    // The key column is already updated: a failure here leaves
+    // the remainder on their old keys, surfaced by the record's
+    // `unrotated_nodes` count.
+    if let Some(key) = &self.encryption_key {
+      crate::encryption::rotate_filesystem_encryption_key(
+        &self.id, key,
+      )
+      .await?;
+      return query::filesystem::fetch_any(&self.id).await;
     }
     Ok(updated)
   }

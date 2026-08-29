@@ -14,7 +14,7 @@ import { useMemo, useState } from "react";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
-import { Anchor, Group, List, Text } from "@mantine/core";
+import { Anchor, Badge, Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
 
@@ -85,15 +85,21 @@ export default function FilesystemsPage() {
               <SortableHeader column={column} title="Encryption Key" />
             ),
             accessorKey: "encryption_key",
-            cell: ({ row }) =>
-              row.original.encryption_key ? (
-                <ResourceLink
-                  type="EncryptionKey"
-                  id={row.original.encryption_key}
-                />
-              ) : (
-                ""
-              ),
+            cell: ({ row }) => (
+              <Group gap="xs" wrap="nowrap">
+                {row.original.encryption_key && (
+                  <ResourceLink
+                    type="EncryptionKey"
+                    id={row.original.encryption_key}
+                  />
+                )}
+                {Number(row.original.unrotated_nodes ?? 0) > 0 && (
+                  <Badge color="yellow" variant="light">
+                    {row.original.unrotated_nodes} unrotated
+                  </Badge>
+                )}
+              </Group>
+            ),
           },
           {
             header: ({ column }) => (

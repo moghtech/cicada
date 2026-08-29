@@ -13,11 +13,16 @@ Each node carries its own settings:
 - **Permission** — an octal mode (like `0644`) applied to the file when it is delivered to a device. If unset, defaults are used: `0755` for folders, `0644` for files. Combined with the mount-level `uid` / `gid` options, this controls exactly which local users can read each delivered file.
 - **Interpolation mode** — how secret references in the file are written, e.g. `[[SECRET_NAME]]`. See [Templates](./templates.md).
 - **Checkpointing mode** — whether edits to the file automatically record version history. See [Checkpoints](./checkpoints.md).
-- **Encryption key** — which [encryption key](./encryption.md) protects the contents at rest.
 
 ## Filesystem defaults and inheritance
 
-Interpolation mode, checkpointing mode, and encryption key are also configured on the filesystem itself, as defaults. Files default to `Inherit` for the interpolation and checkpointing modes, so in the common case you set these once per filesystem and never think about them per file. Any individual file can override the default — for example, disabling interpolation on a file that legitimately contains `[[...]]` text, or pointing an especially sensitive file at a different encryption key.
+Interpolation mode and checkpointing mode are also configured on the filesystem itself, as defaults. Files default to `Inherit` for both, so in the common case you set these once per filesystem and never think about them per file. Any individual file can override the default — for example, disabling interpolation on a file that legitimately contains `[[...]]` text.
+
+## Encryption key
+
+The [encryption key](./encryption.md) protecting file contents at rest is **filesystem-wide**: every file on a filesystem encrypts under the filesystem's key, chosen at creation (defaulting to the global default key) and changed on the filesystem's config page. Changing it rotates every file — and its checkpoints — onto the new key in one operation.
+
+Each file still displays the key its data is currently under, read-only: it only ever differs from the filesystem's key while a rotation is unfinished (for example, a file's previous key was unavailable part way through). A filesystem with such stragglers is flagged as unhealthy — in the filesystems list and on the filesystem page, with the affected files marked *Unrotated* — and saving the filesystem's encryption key again (even unchanged) rotates the remainder.
 
 ## Filesystem Providers
 
@@ -25,7 +30,7 @@ A **Filesystem Provider** syncs a filesystem's contents from a git repository in
 
 A provider is the git host: a base URL (like `https://github.com`) plus one access token shared by every repository on it. Each filesystem then names its own **source** — the repository path on the provider, a repo subfolder (or the repo root, or a single file: the file then becomes the only file at the filesystem root), and optionally a branch or tag to pin (unpinned sources follow the remote HEAD). A filesystem has at most one source, and any number of filesystems can source different repositories through the same provider and credential.
 
-Syncing materializes the repo contents as ordinary nodes: files are stored encrypted under the filesystem's default encryption key, interpolate secrets like any other file, and deliver through mounts unchanged. The executable bit maps to permission `0755` (everything else gets the defaults). The repository is the source of truth — while a filesystem has a source, its file tree is read-only in the UI and API, and edits happen through commits. Files removed from the repo are archived, not destroyed. Filesystem-level settings (name, defaults, encryption key) stay editable, and clearing the source releases the filesystem back to hand-managed with its current content.
+Syncing materializes the repo contents as ordinary nodes: files are stored encrypted under the filesystem's encryption key, interpolate secrets like any other file, and deliver through mounts unchanged. The executable bit maps to permission `0755` (everything else gets the defaults). The repository is the source of truth — while a filesystem has a source, its file tree is read-only in the UI and API, and edits happen through commits. Files removed from the repo are archived, not destroyed. Filesystem-level settings (name, defaults, encryption key) stay editable, and clearing the source releases the filesystem back to hand-managed with its current content.
 
 The repositories are polled for changes (default every 300 seconds per provider; `0` disables polling), and the **Refresh** action — on a filesystem or on the whole provider — syncs immediately. Only changed files are re-encrypted on sync. A private repository's https token is stored like a [secret provider credential](./secrets.md#secret-providers): encrypted on the database under an encryption key, or read from a file on the Core host; public repositories need no credential at all.
 
