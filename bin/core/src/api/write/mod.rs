@@ -395,6 +395,64 @@ impl WriteRequest {
     };
     target.into_iter().collect()
   }
+
+  /// The operation class recorded to the audit trail. Delete
+  /// records on archivable resources are refined to Archive at
+  /// record time when the request archived instead of removed
+  /// (see `api::audit`). Exhaustive on purpose: new request
+  /// variants must pick a class here.
+  fn audit_operation(&self) -> LogOperation {
+    use WriteRequestMethod::*;
+    match WriteRequestMethod::from(self) {
+      // Requests creating a resource (CopyNode creates the copy).
+      CreateUser | CreateDevice | CreateOnboardingKey
+      | CreateFilesystem | CreateNode | CopyNode | CreateSecret
+      | CreateFilesystemProvider | CreateSecretMapping
+      | CreateSecretProvider | CreateEncryptionKey
+      | CreatePolicy => LogOperation::Create,
+
+      // Requests removing (or, for archivable kinds, archiving) a
+      // resource.
+      DeleteUser | BatchDeleteUsers | DeleteDevice
+      | BatchDeleteDevices | DeleteOnboardingKey
+      | BatchDeleteOnboardingKeys | DeleteFilesystem
+      | BatchDeleteFilesystems | DeleteNode | BatchDeleteNodes
+      | DeleteCheckpoint | BatchDeleteCheckpoints | DeleteSecret
+      | BatchDeleteSecrets | DeleteFilesystemProvider
+      | BatchDeleteFilesystemProviders | DeleteSecretMapping
+      | BatchDeleteSecretMappings | DeleteSecretProvider
+      | BatchDeleteSecretProviders | DeleteEncryptionKey
+      | BatchDeleteEncryptionKeys | DeletePolicy
+      | BatchDeletePolicies | BatchDeleteApiKeys => {
+        LogOperation::Delete
+      }
+
+      // Everything else acts on an existing resource: updates,
+      // moves, restores, rotations, refreshes, inits, tests.
+      UpdateUser | UpdateDevice | UpdateOnboardingKey
+      | UpdateFilesystem | RestoreFilesystem | RefreshFilesystem
+      | UpdateNode | UpdateNodeData | UpdateNodeDataBytes
+      | UpdateNodeEncryptionKey | RotateNodeEnvelopeKey | MoveNode
+      | RestoreNode | UpdateCheckpoint
+      | UpdateCheckpointEncryptionKey | RotateCheckpointEnvelopeKey
+      | UpdateSecret | UpdateSecretData | UpdateSecretEncryptionKey
+      | RotateSecretEnvelopeKey | RestoreSecret
+      | UpdateFilesystemProvider
+      | UpdateFilesystemProviderEncryptionKey
+      | RotateFilesystemProviderEnvelopeKey
+      | RefreshFilesystemProvider | TestFilesystemProvider
+      | RestoreFilesystemProvider | UpdateSecretMapping
+      | TestSecretMapping | UpdateSecretProvider
+      | UpdateSecretProviderEncryptionKey
+      | RotateSecretProviderEnvelopeKey | TestSecretProvider
+      | RestoreSecretProvider | UpdateEncryptionKey
+      | UpdateEncryptionKeyCredentialKey | InitializeEncryptionKey
+      | UninitializeEncryptionKey | RotateEncryptionKey
+      | RestoreEncryptionKey | UpdatePolicy | UpdateApiKey => {
+        LogOperation::Update
+      }
+    }
+  }
 }
 
 pub fn router() -> Router {
@@ -441,6 +499,7 @@ async fn task(
   info!("WRITE REQUEST {req_id} | METHOD: {method} | {client}",);
 
   let targets = request.audit_targets();
+  let operation = request.audit_operation();
   let res = request
     .resolve(&WriteArgs {
       client: client.clone(),
@@ -455,7 +514,7 @@ async fn task(
   }
 
   audit::record(
-    LogOperation::Write,
+    operation,
     method,
     &client,
     targets,

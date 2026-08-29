@@ -580,6 +580,7 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
     },
     target,
     error: r.try_get("error")?,
+    count: r.try_get::<i64, _>("count")? as u64,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })

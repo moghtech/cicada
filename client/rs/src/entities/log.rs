@@ -3,7 +3,7 @@ use strum::{AsRefStr, Display, EnumString};
 use typeshare::typeshare;
 
 use crate::entities::{
-  ClientType, Iso8601Timestamp, typeid::ResourceId,
+  ClientType, Iso8601Timestamp, U64, typeid::ResourceId,
 };
 
 /// The audit trail: who (the authenticated user / device), when,
@@ -14,7 +14,10 @@ use crate::entities::{
 /// info lookups, version, counts, search) are not. Requests
 /// addressing several resources (batch deletes, node creates)
 /// produce one record per resource, so filtering by a target
-/// surfaces every operation that touched it.
+/// surfaces every operation that touched it. Repeated successful
+/// reads of the same resource by the same client within a dedupe
+/// window collapse into one record with an incremented `count`
+/// (`created_at` is the first read, `updated_at` the latest).
 ///
 /// Records never store request payloads: secret values and file
 /// contents must not leak into the audit trail.
@@ -24,7 +27,8 @@ use crate::entities::{
 pub struct LogRecord {
   /// The unique log id
   pub id: LogId,
-  /// Whether the request was a read or a write.
+  /// The operation class: Read, or the kind of write
+  /// (Create / Update / Archive / Delete).
   pub operation: LogOperation,
   /// The request method, eg. `CreateSecret`.
   pub method: String,
@@ -35,6 +39,12 @@ pub struct LogRecord {
   /// The error message when the request failed. Null for
   /// successful requests.
   pub error: Option<String>,
+  /// The number of identical requests this record covers.
+  /// Successful reads of the same resource by the same client
+  /// within the dedupe window increment the count on one record
+  /// instead of recording a row each; writes and failed requests
+  /// always record one row per request (count stays 1).
+  pub count: U64,
   // ===============
   // = TIMESTAMPS =
   // ===============
@@ -72,8 +82,17 @@ crate::resource_id!(LogId, "log");
 pub enum LogOperation {
   /// A `/read` api request.
   Read,
-  /// A `/write` api request.
-  Write,
+  /// A request creating a resource (Create*, CopyNode).
+  Create,
+  /// A request mutating an existing resource: updates, moves,
+  /// restores, rotations, refreshes, initializations, tests.
+  Update,
+  /// A delete request that archived an active resource — the
+  /// first stage of the two-stage delete for archivable kinds
+  /// (filesystems, nodes, secrets, providers, encryption keys).
+  Archive,
+  /// A request removing a resource permanently.
+  Delete,
 }
 
 /// The authenticated client which made an audited request. The

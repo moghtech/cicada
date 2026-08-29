@@ -3088,7 +3088,7 @@ async fn logs_suite() {
   .unwrap();
   // A create, targeting the created secret by name.
   query::log::create_log(CreateLogQuery {
-    operation: LogOperation::Write,
+    operation: LogOperation::Create,
     method: String::from("CreateSecret"),
     actor_type: ClientType::User,
     actor_id: alice,
@@ -3114,9 +3114,9 @@ async fn logs_suite() {
   })
   .await
   .unwrap();
-  // A failed write targeting a secret by id.
+  // A failed delete targeting a secret by id.
   query::log::create_log(CreateLogQuery {
-    operation: LogOperation::Write,
+    operation: LogOperation::Delete,
     method: String::from("DeleteSecret"),
     actor_type: ClientType::User,
     actor_id: alice,
@@ -3139,7 +3139,7 @@ async fn logs_suite() {
   assert!(all.windows(2).all(|w| w[0].created_at >= w[1].created_at));
   let delete = &all[0];
   assert_eq!(delete.method, "DeleteSecret");
-  assert_eq!(delete.operation, LogOperation::Write);
+  assert_eq!(delete.operation, LogOperation::Delete);
   assert_eq!(delete.actor.kind, ClientType::User);
   assert!(
     delete.actor.id.starts_with("user_"),
@@ -3235,10 +3235,10 @@ async fn logs_suite() {
   .await
   .unwrap();
   assert_eq!(on_secrets.len(), 2);
-  // Filters compose: alice's failed secret writes.
+  // Filters compose: alice's failed secret deletes.
   let combined = query::log::list_logs(
     LogFilters {
-      operations: vec![LogOperation::Write],
+      operations: vec![LogOperation::Delete],
       actors: vec![alice],
       targets: vec![secret],
       target_kinds: vec![LogTargetKind::Secret],
@@ -3294,6 +3294,117 @@ async fn logs_suite() {
     query::log::node_audit_info(new_id()).await.unwrap(),
     None
   );
+
+  // Repeated successful reads of the same resource by the same
+  // client within the dedupe window collapse into one row with an
+  // incremented count; updated_at tracks the latest read while
+  // created_at stays at the first.
+  let node = new_id();
+  let read_file = |actor_id, actor_name: &str, error: Option<&str>| {
+    query::log::create_log(CreateLogQuery {
+      operation: LogOperation::Read,
+      method: String::from("ReadFile"),
+      actor_type: ClientType::User,
+      actor_id,
+      actor_name: String::from(actor_name),
+      target_type: Some(LogTargetKind::Node),
+      target_id: Some(node),
+      target_name: Some(String::from("notes.txt")),
+      error: error.map(String::from),
+    })
+  };
+  let first = read_file(alice, "alice", None).await.unwrap();
+  assert_eq!(first.count, 1);
+  let second = read_file(alice, "alice", None).await.unwrap();
+  assert_eq!(second.id.0, first.id.0);
+  assert_eq!(second.count, 2);
+  assert_eq!(second.created_at, first.created_at);
+  assert!(second.updated_at >= first.updated_at);
+  // A different client reading the same file gets its own row.
+  let other = read_file(laptop, "laptop", None).await.unwrap();
+  assert_ne!(other.id.0, first.id.0);
+  assert_eq!(other.count, 1);
+  // Failed reads never dedupe: every failure gets its own row.
+  let failed = read_file(alice, "alice", Some("denied"))
+    .await
+    .unwrap();
+  let failed_again = read_file(alice, "alice", Some("denied"))
+    .await
+    .unwrap();
+  assert_ne!(failed_again.id.0, failed.id.0);
+  assert_eq!(failed_again.count, 1);
+  // Identical writes never dedupe either.
+  let write_file = || {
+    query::log::create_log(CreateLogQuery {
+      operation: LogOperation::Update,
+      method: String::from("UpdateNodeData"),
+      actor_type: ClientType::User,
+      actor_id: alice,
+      actor_name: String::from("alice"),
+      target_type: Some(LogTargetKind::Node),
+      target_id: Some(node),
+      target_name: Some(String::from("notes.txt")),
+      error: None,
+    })
+  };
+  let write = write_file().await.unwrap();
+  let write_again = write_file().await.unwrap();
+  assert_ne!(write_again.id.0, write.id.0);
+  assert_eq!(write_again.count, 1);
+
+  // target_archived drives the Delete → Archive refinement in
+  // api/audit: true only between the archiving delete and the
+  // permanent one.
+  {
+    use cicada_client::api::write::CreateFilesystem;
+    let fs = query::filesystem::create_filesystem(CreateFilesystem {
+      name: String::from("logs-archive-fs"),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    })
+    .await
+    .unwrap();
+    let fs_uuid =
+      uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
+    assert!(
+      !query::log::target_archived(
+        LogTargetKind::Filesystem,
+        fs_uuid
+      )
+      .await
+      .unwrap()
+    );
+    // First delete archives.
+    query::filesystem::delete_filesystem(fs.id.clone())
+      .await
+      .unwrap();
+    assert!(
+      query::log::target_archived(LogTargetKind::Filesystem, fs_uuid)
+        .await
+        .unwrap()
+    );
+    // Second delete removes for real; a gone row is not archived.
+    query::filesystem::delete_filesystem(fs.id).await.unwrap();
+    assert!(
+      !query::log::target_archived(
+        LogTargetKind::Filesystem,
+        fs_uuid
+      )
+      .await
+      .unwrap()
+    );
+    // Kinds without an archive stage are never archived.
+    assert!(
+      !query::log::target_archived(LogTargetKind::User, alice)
+        .await
+        .unwrap()
+    );
+  }
 
   // Purge so later suites see an unchanged db.
   sqlx::query("DELETE FROM logs")

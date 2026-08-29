@@ -1,9 +1,12 @@
 //! Records the audit trail (the `logs` table): who made the
 //! request, the method, and the resource(s) it addressed. Every
 //! write request is recorded; reads only when they can return
-//! sensitive content (see `ReadRequest::audit_targets`). Recording
-//! runs on a spawned task and never fails the request: a failure
-//! to record is logged and dropped.
+//! sensitive content (see `ReadRequest::audit_targets`). Repeated
+//! successful reads of the same resource by the same client within
+//! a window collapse into one record with an incremented count
+//! (see `db::query::log::create_log`). Recording runs on a spawned
+//! task and never fails the request: a failure to record is logged
+//! and dropped.
 
 use cicada_client::entities::{
   ClientType,
@@ -15,7 +18,8 @@ use uuid::Uuid;
 use crate::{
   auth::middleware::Client,
   db::query::log::{
-    CreateLogQuery, create_log, node_audit_info, target_name,
+    CreateLogQuery, create_log, node_audit_info, target_archived,
+    target_name,
   },
 };
 
@@ -25,6 +29,9 @@ pub struct AuditTarget {
   kind: LogTargetKind,
   id: Option<Uuid>,
   name: Option<String>,
+  /// Overrides the request's operation class on this target's
+  /// record: set to Archive when a delete turned out to archive.
+  operation: Option<LogOperation>,
 }
 
 impl AuditTarget {
@@ -38,6 +45,7 @@ impl AuditTarget {
       kind,
       id: Some(Uuid::from_u128(id.to_u128().ok()?)),
       name: None,
+      operation: None,
     })
   }
 
@@ -58,6 +66,7 @@ impl AuditTarget {
       kind,
       id: None,
       name: Some(name.into()),
+      operation: None,
     })
   }
 
@@ -100,18 +109,49 @@ pub fn record(
   let error = error.map(|e| format!("{:#}", e.error));
 
   tokio::spawn(async move {
+    // Deletes of archivable kinds archive on the first pass and
+    // only remove permanently when already archived, so which one
+    // happened is only known now: a target still present in
+    // archived state was archived by this request. Refined before
+    // enrichment, so satellite targets it appends (a deleted
+    // node's owning filesystem) keep the request's own class.
+    let mut targets = targets;
+    if operation == LogOperation::Delete && error.is_none() {
+      for target in &mut targets {
+        let Some(id) = target.id else {
+          continue;
+        };
+        match target_archived(target.kind, id).await {
+          Ok(true) => {
+            target.operation = Some(LogOperation::Archive)
+          }
+          Ok(false) => {}
+          Err(e) => error!(
+            "Failed to refine audit delete operation: {:#}",
+            e.error
+          ),
+        }
+      }
+    }
     let targets = enrich(targets).await;
     // A request addressing no particular resource still gets one
     // (target-less) record.
     let targets = if targets.is_empty() {
-      vec![(None, None, None)]
+      vec![(operation, None, None, None)]
     } else {
       targets
         .into_iter()
-        .map(|target| (Some(target.kind), target.id, target.name))
+        .map(|target| {
+          (
+            target.operation.unwrap_or(operation),
+            Some(target.kind),
+            target.id,
+            target.name,
+          )
+        })
         .collect()
     };
-    for (target_type, target_id, target_name) in targets {
+    for (operation, target_type, target_id, target_name) in targets {
       let create = CreateLogQuery {
         operation,
         method: method.clone(),
@@ -183,6 +223,7 @@ async fn enrich(mut targets: Vec<AuditTarget>) -> Vec<AuditTarget> {
         kind: LogTargetKind::Filesystem,
         id: Some(filesystem),
         name: None,
+        operation: None,
       });
     }
   }

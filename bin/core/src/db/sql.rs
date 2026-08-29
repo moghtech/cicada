@@ -118,6 +118,7 @@ pub struct InsertBuilder {
   table: &'static str,
   columns: Vec<&'static str>,
   binds: Vec<BindFn>,
+  on_conflict: Option<&'static str>,
 }
 
 impl InsertBuilder {
@@ -133,6 +134,7 @@ impl InsertBuilder {
       table,
       columns: Vec::new(),
       binds: Vec::new(),
+      on_conflict: None,
     };
     let now = chrono::Utc::now();
     builder
@@ -153,6 +155,14 @@ impl InsertBuilder {
     self.binds.push(Box::new(move |qb| {
       qb.push_bind(val);
     }));
+    self
+  }
+
+  /// An `ON CONFLICT ...` clause appended between VALUES and
+  /// RETURNING, turning the insert into an upsert (the audit log
+  /// read dedupe).
+  pub fn on_conflict(&mut self, clause: &'static str) -> &mut Self {
+    self.on_conflict = Some(clause);
     self
   }
 
@@ -180,7 +190,11 @@ impl InsertBuilder {
       }
       bind(&mut qb);
     }
-    qb.push(") RETURNING *");
+    qb.push(")");
+    if let Some(clause) = self.on_conflict {
+      qb.push(" ").push(clause);
+    }
+    qb.push(" RETURNING *");
     qb.build().fetch_one(executor).await
   }
 }
@@ -458,14 +472,14 @@ mod tests {
     // Omitted limit = the default page size, explicit 0 = all.
     let default = Page::api(None, None);
     assert_eq!(default.limit, Page::DEFAULT_LIMIT);
-    assert_eq!(default.binds(), (50, 0));
+    assert_eq!(default.binds(), (Page::DEFAULT_LIMIT as i64, 0));
     assert_eq!(Page::api(Some(0), Some(3)).binds(), (0, 0));
     assert_eq!(Page::api(Some(20), Some(3)).binds(), (20, 60));
     let items = (0..120).collect::<Vec<_>>();
     assert_eq!(Page::ALL.slice(items.clone()).len(), 120);
     assert_eq!(
       default.slice(items.clone()),
-      (0..50).collect::<Vec<_>>()
+      (0..Page::DEFAULT_LIMIT as i32).collect::<Vec<_>>()
     );
     assert_eq!(
       Page { limit: 50, page: 2 }.slice(items),

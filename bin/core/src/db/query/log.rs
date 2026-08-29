@@ -80,11 +80,41 @@ pub struct CreateLogQuery {
   pub error: Option<String>,
 }
 
+/// Successful reads of the same resource by the same client whose
+/// request times fall in the same window collapse into one log row
+/// with an incremented count, via the `logs_read_dedupe` upsert
+/// (migration 0020).
+const READ_DEDUPE_WINDOW: chrono::TimeDelta =
+  chrono::TimeDelta::hours(1);
+
 pub async fn create_log(
   body: CreateLogQuery,
 ) -> mogh_error::Result<LogRecord> {
+  // Successful reads carry the dedupe window start; writes and
+  // failed requests always insert a fresh row (read_window NULL,
+  // so the partial unique index never matches them).
+  let read_window = if body.operation == LogOperation::Read
+    && body.error.is_none()
+  {
+    use chrono::DurationRound as _;
+    Some(
+      chrono::Utc::now()
+        .duration_trunc(READ_DEDUPE_WINDOW)
+        .context("Failed to compute read dedupe window")?,
+    )
+  } else {
+    None
+  };
   let mut insert = InsertBuilder::new("logs");
+  if read_window.is_some() {
+    insert.on_conflict(
+      "ON CONFLICT (actor_id, method, target_type, target_id, \
+      target_name, read_window) WHERE read_window IS NOT NULL \
+      DO UPDATE SET count = logs.count + 1",
+    );
+  }
   insert
+    .set("read_window", read_window)
     .set("operation", body.operation.as_ref().to_string())
     .set("method", body.method)
     .set("actor_type", body.actor_type.as_ref().to_string())
@@ -138,6 +168,37 @@ pub async fn target_name(
     .fetch_optional(pool())
     .await
     .context("Failed to query audit target name")?,
+  )
+}
+
+/// Whether an archivable audit target still exists in archived
+/// state. Refines Delete audit records after the request resolves:
+/// deleting an active resource archives it (the row survives with
+/// archived set), deleting an archived one removes it permanently
+/// (the row is gone). Kinds without an archive stage are never
+/// archived.
+pub async fn target_archived(
+  kind: LogTargetKind,
+  id: Uuid,
+) -> mogh_error::Result<bool> {
+  let table = match kind {
+    LogTargetKind::Filesystem => "filesystems",
+    LogTargetKind::Node => "nodes",
+    LogTargetKind::Secret => "secrets",
+    LogTargetKind::FilesystemProvider => "filesystem_providers",
+    LogTargetKind::SecretProvider => "secret_providers",
+    LogTargetKind::EncryptionKey => "encryption_keys",
+    _ => return Ok(false),
+  };
+  Ok(
+    sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(format!(
+      "SELECT archived IS NOT NULL FROM {table} WHERE id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query audit target archived state")?
+    .unwrap_or(false),
   )
 }
 

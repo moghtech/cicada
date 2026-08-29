@@ -31,8 +31,8 @@ pub fn list_logs() {}
 #[response(ListLogsResponse)]
 #[error(mogh_error::Error)]
 pub struct ListLogs {
-  /// Only list logs for these operations (Read / Write).
-  /// Empty: all operations.
+  /// Only list logs for these operations (Read / Create /
+  /// Update / Archive / Delete). Empty: all operations.
   #[serde(default)]
   pub operations: Vec<LogOperation>,
   /// Only list logs from these actors, as user / device /

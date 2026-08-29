@@ -1,5 +1,11 @@
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
+import {
+  ColorIntention,
+  DataTable,
+  SearchInput,
+  SortableHeader,
+  StatusBadge,
+} from "mogh_ui";
 import {
   Badge,
   Group,
@@ -17,6 +23,14 @@ import UserMultiSelector from "@/components/user-multi-selector";
 import { TablePagination } from "@/components/pagination";
 import { useListParams, useRead, useSetTitle } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+
+const OPERATION_COLORS: Record<Types.LogOperation, ColorIntention> = {
+  Read: "Neutral",
+  Create: "Good",
+  Update: "Unknown",
+  Archive: "Warning",
+  Delete: "Critical",
+};
 
 const ACTOR_ICONS: Record<Types.ClientType, typeof ICONS.User> = {
   User: ICONS.User,
@@ -107,25 +121,44 @@ export default function LogsPage() {
               <SortableHeader column={column} title="Time" />
             ),
             accessorKey: "created_at",
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
+            cell: ({ row }) => (
+              <Group gap="xs" wrap="nowrap">
+                <Text fz="sm">
+                  {new Date(row.original.created_at).toLocaleString()}
+                </Text>
+                {row.original.count > 1 && (
+                  <Tooltip
+                    label={`${row.original.count} requests, latest at ${new Date(
+                      row.original.updated_at,
+                    ).toLocaleString()}`}
+                    openDelay={200}
+                  >
+                    <Badge variant="light" color="gray">
+                      ×{row.original.count}
+                    </Badge>
+                  </Tooltip>
+                )}
+              </Group>
+            ),
           },
           {
             header: "Operation",
             accessorKey: "operation",
             cell: ({ row }) => (
-              <Badge
+              <StatusBadge
                 variant="light"
                 color={
                   row.original.error
                     ? "red"
-                    : row.original.operation === Types.LogOperation.Write
-                      ? "orange"
-                      : "blue"
+                    : OPERATION_COLORS[row.original.operation]
                 }
-              >
-                {row.original.operation}
-              </Badge>
+                intent={
+                  row.original.error
+                    ? "Critical"
+                    : OPERATION_COLORS[row.original.operation]
+                }
+                text={row.original.operation}
+              />
             ),
           },
           {
@@ -138,22 +171,6 @@ export default function LogsPage() {
                 {row.original.method}
               </Text>
             ),
-          },
-          {
-            id: "actor",
-            header: "Actor",
-            accessorFn: (log) => log.actor.name,
-            cell: ({ row }) => {
-              const Icon = ACTOR_ICONS[row.original.actor.kind];
-              return (
-                <Tooltip label={row.original.actor.id} openDelay={500}>
-                  <Group gap="xs" wrap="nowrap" w="fit-content">
-                    <Icon size="1rem" />
-                    <Text>{row.original.actor.name}</Text>
-                  </Group>
-                </Tooltip>
-              );
-            },
           },
           {
             id: "target",
@@ -188,6 +205,22 @@ export default function LogsPage() {
             },
           },
           {
+            id: "actor",
+            header: "Actor",
+            accessorFn: (log) => log.actor.name,
+            cell: ({ row }) => {
+              const Icon = ACTOR_ICONS[row.original.actor.kind];
+              return (
+                <Tooltip label={row.original.actor.id} openDelay={500}>
+                  <Group gap="xs" wrap="nowrap" w="fit-content">
+                    <Icon size="1rem" />
+                    <Text>{row.original.actor.name}</Text>
+                  </Group>
+                </Tooltip>
+              );
+            },
+          },
+          {
             id: "status",
             header: "Status",
             accessorFn: (log) => log.error ?? "",
@@ -199,14 +232,12 @@ export default function LogsPage() {
                   multiline
                   openDelay={200}
                 >
-                  <Badge variant="light" color="red">
-                    Error
-                  </Badge>
+                  <StatusBadge text="Error" intent="Critical" />
                 </Tooltip>
               ) : (
-                <Badge variant="light" color="green">
+                <StatusBadge text="OK" intent="Good">
                   OK
-                </Badge>
+                </StatusBadge>
               ),
           },
         ]}
