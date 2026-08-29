@@ -16,7 +16,9 @@ pub fn clear(mountpoint: &Path) {
   match super::is_on_tmpfs(mountpoint) {
     Ok(true) => {}
     Ok(false) => {
-      debug!("[TMPFS] {mountpoint:?} is not on a tmpfs, nothing to clear");
+      debug!(
+        "[TMPFS] {mountpoint:?} is not on a tmpfs, nothing to clear"
+      );
       return;
     }
     Err(e) => {
@@ -36,7 +38,9 @@ pub fn clear(mountpoint: &Path) {
     && let Err(e) = std::fs::remove_file(&base)
     && e.kind() != std::io::ErrorKind::NotFound
   {
-    error!("[TMPFS] Failed to remove sync state {base:?}, not clearing | {e}");
+    error!(
+      "[TMPFS] Failed to remove sync state {base:?}, not clearing | {e}"
+    );
     return;
   }
 
@@ -73,9 +77,9 @@ pub fn truncate_files(dir: &Path) -> anyhow::Result<()> {
     let entry = entry
       .with_context(|| format!("Failed to read entry in {dir:?}"))?;
     let path = entry.path();
-    let metadata = entry
-      .metadata()
-      .with_context(|| format!("Failed to read metadata of {path:?}"))?;
+    let metadata = entry.metadata().with_context(|| {
+      format!("Failed to read metadata of {path:?}")
+    })?;
     if metadata.is_dir() {
       truncate_files(&path)?;
     } else if metadata.is_file() {

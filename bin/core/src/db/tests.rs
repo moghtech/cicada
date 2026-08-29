@@ -39,6 +39,7 @@ async fn full_db_suite(pool: PgPool) {
   default_encryption_key_suite(&encryption_key).await;
   let filesystem = nodes_suite().await;
   checkpoints_suite(&encryption_key).await;
+  checkpoint_versions_suite(&encryption_key).await;
   pagination_suite().await;
   search_suite().await;
   secret_providers_suite().await;
@@ -3308,21 +3309,22 @@ async fn logs_suite() {
   // incremented count; updated_at tracks the latest read while
   // created_at stays at the first.
   let node = new_id();
-  let read_file = |actor_id, actor_name: &str, error: Option<&str>| {
-    query::log::create_log(CreateLogQuery {
-      operation: LogOperation::Read,
-      method: String::from("ReadFile"),
-      actor_type: ClientType::User,
-      actor_id,
-      actor_name: String::from(actor_name),
-      target_type: Some(LogTargetKind::Node),
-      target_id: Some(node),
-      target_name: Some(String::from("notes.txt")),
-      target_filesystem: Some(filesystem),
-      read_dedupe_disabled: false,
-      error: error.map(String::from),
-    })
-  };
+  let read_file =
+    |actor_id, actor_name: &str, error: Option<&str>| {
+      query::log::create_log(CreateLogQuery {
+        operation: LogOperation::Read,
+        method: String::from("ReadFile"),
+        actor_type: ClientType::User,
+        actor_id,
+        actor_name: String::from(actor_name),
+        target_type: Some(LogTargetKind::Node),
+        target_id: Some(node),
+        target_name: Some(String::from("notes.txt")),
+        target_filesystem: Some(filesystem),
+        read_dedupe_disabled: false,
+        error: error.map(String::from),
+      })
+    };
   let first = read_file(alice, "alice", None).await.unwrap();
   assert_eq!(first.count, 1);
   let second = read_file(alice, "alice", None).await.unwrap();
@@ -3335,12 +3337,10 @@ async fn logs_suite() {
   assert_ne!(other.id.0, first.id.0);
   assert_eq!(other.count, 1);
   // Failed reads never dedupe: every failure gets its own row.
-  let failed = read_file(alice, "alice", Some("denied"))
-    .await
-    .unwrap();
-  let failed_again = read_file(alice, "alice", Some("denied"))
-    .await
-    .unwrap();
+  let failed =
+    read_file(alice, "alice", Some("denied")).await.unwrap();
+  let failed_again =
+    read_file(alice, "alice", Some("denied")).await.unwrap();
   assert_ne!(failed_again.id.0, failed.id.0);
   assert_eq!(failed_again.count, 1);
   // With the dedupe disabled (the audit_read_dedupe_disabled core
@@ -3402,19 +3402,16 @@ async fn logs_suite() {
   .await
   .unwrap();
   assert!(
-    on_filesystem.iter().any(|log| log.method == "GetFilesystem")
+    on_filesystem
+      .iter()
+      .any(|log| log.method == "GetFilesystem")
   );
   let read = on_filesystem
     .iter()
     .find(|log| log.method == "ReadFile")
     .expect("node read should match the filesystem filter");
-  let fs_ref = read
-    .target
-    .as_ref()
-    .unwrap()
-    .filesystem
-    .as_ref()
-    .unwrap();
+  let fs_ref =
+    read.target.as_ref().unwrap().filesystem.as_ref().unwrap();
   assert!(fs_ref.0.starts_with("fs_"), "{}", fs_ref.0);
   assert_eq!(decode_any(&fs_ref.0).unwrap(), filesystem.as_u128());
 
@@ -3538,6 +3535,83 @@ async fn logs_suite() {
   // Purge so later suites see an unchanged db.
   sqlx::query("DELETE FROM logs")
     .execute(crate::db::pool())
+    .await
+    .unwrap();
+}
+
+/// Checkpoint version numbers: allocated monotonically per target
+/// by the insert trigger, and stable — destroying a checkpoint
+/// never renumbers the rest of the chain.
+async fn checkpoint_versions_suite(
+  encryption_key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+) {
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("versioned"),
+      environment: String::from("base"),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  let secret_uuid = crate::db::sql::id_uuid(&secret.id).unwrap();
+
+  for tag in ["one", "two", "three"] {
+    query::checkpoint::create_checkpoint(
+      query::checkpoint::CreateCheckpointQuery {
+        target: CheckpointTarget::Secret(secret.id.clone()),
+        name: Some(tag.to_string()),
+        description: None,
+        encryption_key: encryption_key.id.clone(),
+        data: encrypted_data(tag),
+      },
+    )
+    .await
+    .unwrap();
+  }
+
+  let versions = |secret_uuid: uuid::Uuid| async move {
+    sqlx::query_scalar::<_, i32>(
+      "SELECT version FROM checkpoints
+       WHERE secret_id = $1 ORDER BY version",
+    )
+    .bind(secret_uuid)
+    .fetch_all(crate::db::pool())
+    .await
+    .unwrap()
+  };
+  assert_eq!(versions(secret_uuid).await, vec![1, 2, 3]);
+
+  // Destroying a middle version leaves a gap...
+  sqlx::query(
+    "DELETE FROM checkpoints WHERE secret_id = $1 AND version = 2",
+  )
+  .bind(secret_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(versions(secret_uuid).await, vec![1, 3]);
+
+  // ...and the next checkpoint keeps counting up from the MAX,
+  // never reusing the gap.
+  query::checkpoint::create_checkpoint(
+    query::checkpoint::CreateCheckpointQuery {
+      target: CheckpointTarget::Secret(secret.id.clone()),
+      name: Some(String::from("four")),
+      description: None,
+      encryption_key: encryption_key.id.clone(),
+      data: encrypted_data("four"),
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(versions(secret_uuid).await, vec![1, 3, 4]);
+
+  // Purge so later suites see an unchanged db (cascades the
+  // checkpoints). Archive first: two stage delete.
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  query::secret::delete_secret(secret.id.0.clone())
     .await
     .unwrap();
 }

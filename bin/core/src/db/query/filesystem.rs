@@ -188,13 +188,13 @@ async fn fetch_any(
     provider_endpoint_col("filesystems"),
   ))
   .bind(id_uuid(id)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query database for filesystem")?
-    .as_ref()
-    .map(filesystem_record)
-    .context("Failed to find filesystem with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for filesystem")?
+  .as_ref()
+  .map(filesystem_record)
+  .context("Failed to find filesystem with given parameters.")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 /// How an update changes the filesystem's source, resolved by the

@@ -661,10 +661,8 @@ mod tests {
       git.blob(single[0].oid.clone()).await.unwrap().as_deref(),
       Some("A=2\n")
     );
-    let script = git
-      .tree(head, "configs/run.sh".into())
-      .await
-      .unwrap();
+    let script =
+      git.tree(head, "configs/run.sh".into()).await.unwrap();
     assert_eq!(script[0].path, "run.sh");
     assert!(script[0].executable);
 

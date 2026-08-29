@@ -84,13 +84,10 @@ fn validate_mapping_config(
 async fn active_provider(
   id: &cicada_client::entities::secret_provider::SecretProviderId,
 ) -> mogh_error::Result<SecretProviderRecord> {
-  let provider =
-    query::secret_provider::get_secret_provider(&id.0)
-      .await
-      .map_err(|e| {
-        e.error.context("Secret provider not found")
-      })
-      .status_code(StatusCode::BAD_REQUEST)?;
+  let provider = query::secret_provider::get_secret_provider(&id.0)
+    .await
+    .map_err(|e| e.error.context("Secret provider not found"))
+    .status_code(StatusCode::BAD_REQUEST)?;
   if provider.archived.is_some() {
     return Err(
       anyhow!(
@@ -232,8 +229,7 @@ impl Resolve<WriteArgs> for DeleteSecretMapping {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let deleted =
-      query::secret_mapping::delete_secret_mapping(self.id.0)
-        .await?;
+      query::secret_mapping::delete_secret_mapping(self.id.0).await?;
     provider_cache().invalidate(&deleted.id.0);
     Ok(deleted)
   }

@@ -1,0 +1,386 @@
+//! Vault / OpenBao compatible API, served under `/vault/v1`.
+//!
+//! Exposes cicada secrets as a single KV v2 secrets engine mounted
+//! at `secret`, so Vault clients (the CLI, the official SDKs,
+//! External Secrets Operator, Vault Agent templates — and another
+//! cicada's Vault secret provider) can read and write them with
+//! `VAULT_ADDR` pointed at `<core>/vault`.
+//!
+//! Path mapping: the first path segment is the environment, the
+//! rest is the secret name (which may itself contain `/`).
+//! `secret/data/<environment>` (no name) is the read only Map mode
+//! view: every secret in the environment as one name -> value map.
+//! Versions are the secret's checkpoint chain (see
+//! `checkpoints.version` in the schema), delete / undelete map
+//! onto archive / restore, and destroy deletes checkpoints.
+//!
+//! Auth: `X-Vault-Token` carries a cicada api key as
+//! `<key>:<secret>` (a bare `K_.._KS_.._S` concatenation is also
+//! accepted). Verified tokens are cached briefly so polling Vault
+//! clients do not pay the bcrypt verification per request.
+
+use std::{
+  collections::HashMap,
+  sync::{LazyLock, Mutex},
+  time::{Duration, Instant},
+};
+
+use axum::{
+  Extension, Json, Router,
+  extract::{Path, Request},
+  http::{HeaderMap, StatusCode},
+  middleware::Next,
+  response::{IntoResponse, Response},
+  routing::get,
+};
+use mogh_auth_server::RequestAuthentication;
+use mogh_error::anyhow::{Context as _, anyhow};
+use serde_json::json;
+use sha2::Digest as _;
+use ulid::Ulid;
+
+use crate::{
+  auth::middleware::{Client, get_client_from_auth},
+  db::query::user::get_user_entity,
+};
+
+mod kv;
+
+/// The name of the (single, virtual) KV v2 mount.
+pub const MOUNT: &str = "secret";
+
+pub fn router() -> Router {
+  // sys/health and sys/seal-status are unauthenticated, like on
+  // Vault itself (load balancer health checks, `vault status`).
+  Router::new()
+    .route("/sys/health", get(sys_health))
+    .route("/sys/seal-status", get(sys_seal_status))
+    .route("/sys/leader", get(sys_leader))
+    .merge(
+      Router::new()
+        .route("/sys/internal/ui/mounts/{*path}", get(sys_mount))
+        .route("/auth/token/lookup-self", get(lookup_self))
+        .route("/secret/data/{*path}", axum::routing::any(kv::data))
+        .route(
+          "/secret/metadata",
+          axum::routing::any(kv::metadata_root),
+        )
+        .route(
+          "/secret/metadata/",
+          axum::routing::any(kv::metadata_root),
+        )
+        .route(
+          "/secret/metadata/{*path}",
+          axum::routing::any(kv::metadata),
+        )
+        // The Vault CLI sends these as PUT, the docs say POST —
+        // accept both.
+        .route(
+          "/secret/delete/{*path}",
+          axum::routing::post(kv::delete_versions)
+            .put(kv::delete_versions),
+        )
+        .route(
+          "/secret/undelete/{*path}",
+          axum::routing::post(kv::undelete).put(kv::undelete),
+        )
+        .route(
+          "/secret/destroy/{*path}",
+          axum::routing::any(kv::destroy),
+        )
+        .layer(axum::middleware::from_fn(authenticate)),
+    )
+    .fallback(|| async {
+      VaultError::new(StatusCode::NOT_FOUND, "unsupported path")
+    })
+}
+
+// ============
+// = RESPONSE =
+// ============
+
+/// Wraps response data in the Vault response envelope.
+pub(crate) fn respond(data: serde_json::Value) -> Response {
+  respond_with_warnings(data, Vec::new())
+}
+
+pub(crate) fn respond_with_warnings(
+  data: serde_json::Value,
+  warnings: Vec<String>,
+) -> Response {
+  Json(json!({
+    "request_id": Ulid::generate().to_string().to_lowercase(),
+    "lease_id": "",
+    "renewable": false,
+    "lease_duration": 0,
+    "data": data,
+    "wrap_info": null,
+    "warnings": if warnings.is_empty() { serde_json::Value::Null } else { json!(warnings) },
+    "auth": null,
+    "mount_type": "kv",
+  }))
+  .into_response()
+}
+
+/// A Vault dialect error: `{"errors": [...]}` with the status.
+pub(crate) struct VaultError {
+  status: StatusCode,
+  errors: Vec<String>,
+}
+
+impl VaultError {
+  pub(crate) fn new(
+    status: StatusCode,
+    message: impl Into<String>,
+  ) -> VaultError {
+    VaultError {
+      status,
+      errors: vec![message.into()],
+    }
+  }
+
+  /// KV 404s carry an empty errors array.
+  pub(crate) fn not_found() -> VaultError {
+    VaultError {
+      status: StatusCode::NOT_FOUND,
+      errors: Vec::new(),
+    }
+  }
+
+  pub(crate) fn bad_request(
+    message: impl Into<String>,
+  ) -> VaultError {
+    VaultError::new(StatusCode::BAD_REQUEST, message)
+  }
+}
+
+impl From<mogh_error::Error> for VaultError {
+  fn from(e: mogh_error::Error) -> VaultError {
+    VaultError {
+      status: e.status,
+      errors: vec![format!("{:#}", e.error)],
+    }
+  }
+}
+
+impl IntoResponse for VaultError {
+  fn into_response(self) -> Response {
+    (self.status, Json(json!({ "errors": self.errors })))
+      .into_response()
+  }
+}
+
+/// Vault reports missing KV paths as 404 with empty errors; every
+/// other failure keeps its message.
+pub(crate) fn kv_err(e: mogh_error::Error) -> VaultError {
+  if e.status == StatusCode::NOT_FOUND {
+    VaultError::not_found()
+  } else {
+    e.into()
+  }
+}
+
+// ========
+// = AUTH =
+// ========
+
+/// How long a verified token skips re-verification. Key/user
+/// revocation takes up to this long to apply to the Vault API (the
+/// user row itself is still re-checked on every request).
+const TOKEN_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// sha256(token) -> (user id, verified at). Never holds token
+/// plaintext.
+type TokenCache = HashMap<[u8; 32], (String, Instant)>;
+
+static TOKEN_CACHE: LazyLock<Mutex<TokenCache>> =
+  LazyLock::new(Default::default);
+
+async fn authenticate(mut req: Request, next: Next) -> Response {
+  match client_for_request(req.headers()).await {
+    Ok(client) => {
+      req.extensions_mut().insert(client);
+      next.run(req).await
+    }
+    // Vault reports any auth failure as 403 permission denied.
+    Err(e) => {
+      debug!("VAULT AUTH FAILED | {:#}", e.error);
+      VaultError::new(StatusCode::FORBIDDEN, "permission denied")
+        .into_response()
+    }
+  }
+}
+
+async fn client_for_request(
+  headers: &HeaderMap,
+) -> mogh_error::Result<Client> {
+  let token = headers
+    .get("x-vault-token")
+    .context("Missing X-Vault-Token")?
+    .to_str()
+    .context("X-Vault-Token is not valid UTF-8")?
+    .trim();
+
+  let hash: [u8; 32] = sha2::Sha256::digest(token).into();
+  let cached = {
+    let cache = TOKEN_CACHE.lock().unwrap();
+    cache.get(&hash).and_then(|(user_id, verified)| {
+      (verified.elapsed() < TOKEN_CACHE_TTL).then(|| user_id.clone())
+    })
+  };
+  if let Some(user_id) = cached {
+    let user = get_user_entity(user_id).await?;
+    if !user.enabled {
+      return Err(anyhow!("User is disabled").into());
+    }
+    return Ok(Client::User(user));
+  }
+
+  let (key, secret) = split_token(token)?;
+  let client = get_client_from_auth(
+    RequestAuthentication::KeyAndSecret { key, secret },
+    true,
+    headers,
+  )
+  .await?;
+
+  if let Client::User(user) = &client {
+    let mut cache = TOKEN_CACHE.lock().unwrap();
+    // The cache stays tiny in practice (one entry per distinct
+    // token); drop stale entries opportunistically.
+    cache.retain(|_, (_, verified)| {
+      verified.elapsed() < TOKEN_CACHE_TTL
+    });
+    cache.insert(hash, (user.id.0.clone(), Instant::now()));
+  }
+  Ok(client)
+}
+
+/// A Vault token is a cicada api key as `<key>:<secret>`, or the
+/// bare `K_.._KS_.._S` concatenation (key and secret are
+/// alphanumeric between their `K_`/`_K` and `S_`/`_S` delimiters,
+/// so both splits are unambiguous).
+fn split_token(token: &str) -> mogh_error::Result<(String, String)> {
+  if let Some((key, secret)) = token.split_once(':') {
+    return Ok((key.to_string(), secret.to_string()));
+  }
+  if let Some(split) = token.find("_KS_") {
+    let (key, secret) = token.split_at(split + 2);
+    return Ok((key.to_string(), secret.to_string()));
+  }
+  Err(
+    anyhow!(
+      "X-Vault-Token must be a cicada api key as '<key>:<secret>'"
+    )
+    .into(),
+  )
+}
+
+// =======
+// = SYS =
+// =======
+
+async fn sys_health() -> Response {
+  Json(json!({
+    "initialized": true,
+    "sealed": false,
+    "standby": false,
+    "performance_standby": false,
+    "replication_performance_mode": "disabled",
+    "replication_dr_mode": "disabled",
+    "server_time_utc": chrono::Utc::now().timestamp(),
+    "version": format!("cicada/{}", env!("CARGO_PKG_VERSION")),
+    "cluster_name": "cicada",
+    "cluster_id": "",
+  }))
+  .into_response()
+}
+
+async fn sys_seal_status() -> Response {
+  Json(json!({
+    "type": "shamir",
+    "initialized": true,
+    "sealed": false,
+    "t": 0,
+    "n": 0,
+    "progress": 0,
+    "nonce": "",
+    "version": format!("cicada/{}", env!("CARGO_PKG_VERSION")),
+    "build_date": "",
+    "migration": false,
+    "recovery_seal": false,
+    "storage_type": "postgres",
+  }))
+  .into_response()
+}
+
+/// `vault status` / HA aware clients probe this after seal-status.
+async fn sys_leader() -> Response {
+  // No `active_time`: Go clients parse it as RFC3339 when present.
+  Json(json!({
+    "ha_enabled": false,
+    "is_self": false,
+    "leader_address": "",
+    "leader_cluster_address": "",
+    "performance_standby": false,
+    "performance_standby_last_remote_wal": 0,
+  }))
+  .into_response()
+}
+
+/// Mount discovery: `vault kv` subcommands call this to learn the
+/// mount is KV v2 before building `data/` / `metadata/` paths.
+async fn sys_mount(
+  Path(path): Path<String>,
+) -> Result<Response, VaultError> {
+  let path = path.trim_matches('/');
+  if path != MOUNT && !path.starts_with(&format!("{MOUNT}/")) {
+    return Err(VaultError::new(
+      StatusCode::FORBIDDEN,
+      format!(
+        "preflight capability check returned 403, please ensure \
+         client's policies grant access to path \"{path}/\"",
+      ),
+    ));
+  }
+  Ok(respond(json!({
+    "accessor": "kv_cicada",
+    "path": format!("{MOUNT}/"),
+    "type": "kv",
+    "options": { "version": "2" },
+    "local": false,
+    "seal_wrap": false,
+    "external_entropy_access": false,
+  })))
+}
+
+// ==============
+// = AUTH TOKEN =
+// ==============
+
+/// Token self lookup, used by clients to validate credentials on
+/// startup (including cicada's own Vault secret provider probe).
+async fn lookup_self(
+  Extension(client): Extension<Client>,
+) -> Result<Response, VaultError> {
+  let user = client.as_user().map_err(VaultError::from)?;
+  Ok(respond(json!({
+    "accessor": "",
+    "creation_time": 0,
+    "creation_ttl": 0,
+    "display_name": format!("cicada-api-key ({})", user.username),
+    "entity_id": user.id.0,
+    "expire_time": null,
+    "explicit_max_ttl": 0,
+    "id": "",
+    "issue_time": "",
+    "meta": { "username": user.username },
+    "num_uses": 0,
+    "orphan": true,
+    "path": "auth/token/create",
+    "policies": ["default"],
+    "renewable": false,
+    "ttl": 0,
+    "type": "service",
+  })))
+}

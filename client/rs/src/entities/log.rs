@@ -19,7 +19,7 @@ use crate::entities::{
 /// resource, so filtering by a target surfaces every operation
 /// that touched it. Repeated successful reads of the same resource
 /// by the same client within a dedupe window collapse into one record
-/// with an incremented `count`. `created_at` is the first read in 
+/// with an incremented `count`. `created_at` is the first read in
 /// the window, `updated_at` the latest.
 ///
 /// Records never store request payloads: secret values and file
@@ -177,10 +177,9 @@ impl LogTargetKind {
     use crate::entities::{
       api_key::ApiKeyId, checkpoint::CheckpointId, device::DeviceId,
       encryption_key::EncryptionKeyId, filesystem::FilesystemId,
-      node::NodeId, onboarding_key::OnboardingKeyId,
-      policy::PolicyId, secret::SecretId,
-      filesystem_provider::FilesystemProviderId,
-      secret_mapping::SecretMappingId,
+      filesystem_provider::FilesystemProviderId, node::NodeId,
+      onboarding_key::OnboardingKeyId, policy::PolicyId,
+      secret::SecretId, secret_mapping::SecretMappingId,
       secret_provider::SecretProviderId, user::UserId,
     };
     match self {

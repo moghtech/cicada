@@ -288,10 +288,8 @@ pub async fn create_secret_mapping(
   tx.commit()
     .await
     .context("Failed to commit secret mapping create")?;
-  get_secret_mapping(
-    &SecretMappingId::from_u128(body.id.as_u128()).0,
-  )
-  .await
+  get_secret_mapping(&SecretMappingId::from_u128(body.id.as_u128()).0)
+    .await
 }
 
 /// Update the mapping; `environments` (already normalized by the

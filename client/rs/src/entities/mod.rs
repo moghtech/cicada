@@ -18,6 +18,9 @@ pub mod encryption_key;
 pub mod external_login;
 /// Represents virtual filesystems which can be mounted to clients.
 pub mod filesystem;
+/// External secret managers (Vault / OpenBao, Barbican)
+/// resolved during file interpolation.
+pub mod filesystem_provider;
 /// Assign groups to users and devices for access
 pub mod group;
 /// The audit trail of read / write api requests.
@@ -32,9 +35,6 @@ pub mod policy;
 /// Store encrypted secret information
 /// which can be interpolated into files.
 pub mod secret;
-/// External secret managers (Vault / OpenBao, Barbican)
-/// resolved during file interpolation.
-pub mod filesystem_provider;
 pub mod secret_mapping;
 pub mod secret_provider;
 /// Call the Cicada API using API keys.

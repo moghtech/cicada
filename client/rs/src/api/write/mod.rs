@@ -5,12 +5,12 @@ mod checkpoint;
 mod device;
 mod encryption_key;
 mod filesystem;
+mod filesystem_provider;
 mod node;
 mod onboarding_key;
 mod policy;
 mod secret;
 mod secret_mapping;
-mod filesystem_provider;
 mod secret_provider;
 mod user;
 
@@ -19,12 +19,12 @@ pub use checkpoint::*;
 pub use device::*;
 pub use encryption_key::*;
 pub use filesystem::*;
+pub use filesystem_provider::*;
 pub use node::*;
 pub use onboarding_key::*;
 pub use policy::*;
 pub use secret::*;
 pub use secret_mapping::*;
-pub use filesystem_provider::*;
 pub use secret_provider::*;
 pub use user::*;
 

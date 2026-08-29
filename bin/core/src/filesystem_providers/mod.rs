@@ -412,7 +412,10 @@ async fn fetch_and_sync(
 
   let mut by_repo: BTreeMap<&str, Vec<&Source>> = BTreeMap::new();
   for source in sources {
-    by_repo.entry(source.repo.as_str()).or_default().push(source);
+    by_repo
+      .entry(source.repo.as_str())
+      .or_default()
+      .push(source);
   }
 
   // Distinct repos fetch concurrently (each keeps its own bare
@@ -515,11 +518,8 @@ async fn fail_source(
     | {message}",
     provider.name, source.filesystem.0
   );
-  query::filesystem_source::update_source_status(
-    source,
-    Err(message),
-  )
-  .await
+  query::filesystem_source::update_source_status(source, Err(message))
+    .await
 }
 
 /// Reconcile one sourced filesystem against the git tree at

@@ -91,9 +91,8 @@ fn decode_suffix(suffix: &str) -> Option<u128> {
   }
   let mut value: u128 = 0;
   for (i, c) in suffix.bytes().enumerate() {
-    let digit = ALPHABET
-      .iter()
-      .position(|&a| a == c.to_ascii_lowercase())?;
+    let digit =
+      ALPHABET.iter().position(|&a| a == c.to_ascii_lowercase())?;
     // The first character encodes only 3 bits: anything above
     // '7' would overflow 128 bits.
     if i == 0 && digit > 7 {

@@ -411,8 +411,7 @@ pub async fn batch_delete_filesystem_providers(
     .await
     .context("Failed to start transaction")?;
   crate::db::query::filesystem_source::release_provider_sources(
-    &mut tx,
-    &uuids,
+    &mut tx, &uuids,
   )
   .await?;
   let mut deleted = sqlx::query(

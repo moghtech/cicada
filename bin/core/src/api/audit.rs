@@ -145,11 +145,9 @@ pub fn record(
     Client::User(user) => {
       (ClientType::User, user.id.to_u128(), user.username.clone())
     }
-    Client::Device(device) => (
-      ClientType::Device,
-      device.id.to_u128(),
-      device.name.clone(),
-    ),
+    Client::Device(device) => {
+      (ClientType::Device, device.id.to_u128(), device.name.clone())
+    }
     Client::OnboardingKey(key) => (
       ClientType::OnboardingKey,
       key.id.to_u128(),
@@ -161,7 +159,9 @@ pub fn record(
     Ok(id) => Uuid::from_u128(id),
     // Authenticated clients always carry well formed ids.
     Err(e) => {
-      error!("Invalid actor id recording audit log for {method}: {e}");
+      error!(
+        "Invalid actor id recording audit log for {method}: {e}"
+      );
       return;
     }
   };
@@ -179,9 +179,7 @@ pub fn record(
           continue;
         };
         match target_archived(target.kind, id).await {
-          Ok(true) => {
-            target.operation = Some(LogOperation::Archive)
-          }
+          Ok(true) => target.operation = Some(LogOperation::Archive),
           Ok(false) => {}
           Err(e) => error!(
             "Failed to refine audit delete operation: {:#}",
@@ -264,13 +262,10 @@ async fn enrich(
       continue;
     };
     let (fallback_name, filesystem) = match &locator {
-      NodeLocator::Find(r) => {
-        (r.name.clone(), r.filesystem.clone())
+      NodeLocator::Find(r) => (r.name.clone(), r.filesystem.clone()),
+      NodeLocator::Path(r) => {
+        (Some(r.path.display().to_string()), r.filesystem.clone())
       }
-      NodeLocator::Path(r) => (
-        Some(r.path.display().to_string()),
-        r.filesystem.clone(),
-      ),
     };
     let found = match locator {
       NodeLocator::Find(r) => node_query::find_node(r).await,

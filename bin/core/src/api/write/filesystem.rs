@@ -49,8 +49,9 @@ async fn verify_source(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  let remote_refs =
-    probe_repo(&provider, repo).await.map_err(|e| {
+  let remote_refs = probe_repo(&provider, repo)
+    .await
+    .map_err(|e| {
       e.error.context(format!(
         "Failed to reach repository '{repo}' on filesystem \
         provider '{}'",
@@ -211,9 +212,7 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
         // HEAD); absent keeps the current one.
         git_ref: match self.git_ref.take() {
           Some(git_ref) => trimmed(Some(git_ref)),
-          None => {
-            current.as_ref().and_then(|c| c.git_ref.clone())
-          }
+          None => current.as_ref().and_then(|c| c.git_ref.clone()),
         },
         subpath: match self.subpath.take() {
           Some(subpath) => validate_subpath(&subpath)?,

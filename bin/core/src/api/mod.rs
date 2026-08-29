@@ -14,6 +14,7 @@ use crate::{
 mod audit;
 mod openapi;
 mod read;
+mod vault;
 mod write;
 
 #[derive(serde::Deserialize)]
@@ -34,6 +35,8 @@ pub fn app() -> Router {
     .nest("/user", user_router())
     .nest("/read", read::router())
     .nest("/write", write::router())
+    // Vault / OpenBao compatible KV v2 facade over secrets.
+    .nest("/vault/v1", vault::router())
     // .nest("/listener", listener::router())
     // .nest("/client", ts_client::router())
     .layer(memory_session_layer(config))

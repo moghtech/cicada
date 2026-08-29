@@ -371,14 +371,13 @@ impl Resolve<WriteArgs> for TestFilesystemProvider {
         .await?;
     let repo =
       crate::filesystem_providers::validate_repo(&self.repo)?;
-    let refs =
-      probe_repo(&provider, &repo).await.map_err(|e| {
-        e.error.context(format!(
-          "Filesystem provider '{}' verification failed for \
+    let refs = probe_repo(&provider, &repo).await.map_err(|e| {
+      e.error.context(format!(
+        "Filesystem provider '{}' verification failed for \
           repository '{repo}'",
-          provider.name
-        ))
-      })?;
+        provider.name
+      ))
+    })?;
     Ok(TestFilesystemProviderResponse {
       refs: refs.into_iter().map(|(name, _)| name).collect(),
     })

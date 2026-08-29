@@ -6,7 +6,9 @@ pub fn with_retries(mountpoint: &Path) {
     match unmount(mountpoint, false, false) {
       Ok(status) if status.success() => return,
       Ok(status) => {
-        error!("[FUSE] fusermount3 exited with {status} for {mountpoint:?}");
+        error!(
+          "[FUSE] fusermount3 exited with {status} for {mountpoint:?}"
+        );
       }
       Err(e) => {
         error!("[FUSE] Failed to unmount {mountpoint:?} | {e:#}");

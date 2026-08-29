@@ -514,3 +514,120 @@ pub async fn restore_secret(
 
   Ok(restored)
 }
+
+// The by-(environment, name) lookups below serve the Vault
+// compatible API (`api/vault`), which addresses secrets by path
+// and distinguishes active from archived rows.
+
+/// The active secret at (environment, name), if any.
+pub async fn find_active_secret(
+  environment: &str,
+  name: &str,
+) -> mogh_error::Result<Option<SecretRecord>> {
+  sqlx::query(
+    "SELECT * FROM secrets
+     WHERE environment = $1 AND name = $2 AND archived IS NULL",
+  )
+  .bind(environment)
+  .bind(name)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for secret")?
+  .as_ref()
+  .map(secret_record)
+  .transpose()
+}
+
+/// The secret at (environment, name): the active row when one
+/// exists, otherwise the most recently archived one (Vault soft
+/// deleted paths still serve their old versions).
+pub async fn find_secret_any(
+  environment: &str,
+  name: &str,
+) -> mogh_error::Result<Option<SecretRecord>> {
+  sqlx::query(
+    "SELECT * FROM secrets
+     WHERE environment = $1 AND name = $2
+     ORDER BY archived IS NOT NULL, archived DESC
+     LIMIT 1",
+  )
+  .bind(environment)
+  .bind(name)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for secret")?
+  .as_ref()
+  .map(secret_record)
+  .transpose()
+}
+
+/// The most recently archived secret at (environment, name), for
+/// Vault undelete. Ignores any active row holding the name.
+pub async fn find_archived_secret(
+  environment: &str,
+  name: &str,
+) -> mogh_error::Result<Option<SecretRecord>> {
+  sqlx::query(
+    "SELECT * FROM secrets
+     WHERE environment = $1 AND name = $2 AND archived IS NOT NULL
+     ORDER BY archived DESC
+     LIMIT 1",
+  )
+  .bind(environment)
+  .bind(name)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for secret")?
+  .as_ref()
+  .map(secret_record)
+  .transpose()
+}
+
+/// All active secrets in the environment, with data envelopes (the
+/// Vault Map mode environment read decrypts every one).
+pub async fn list_environment_secrets(
+  environment: &str,
+) -> mogh_error::Result<Vec<SecretRecord>> {
+  sqlx::query(
+    "SELECT * FROM secrets
+     WHERE environment = $1 AND archived IS NULL
+     ORDER BY LOWER(name), name",
+  )
+  .bind(environment)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for secrets")?
+  .iter()
+  .map(secret_record)
+  .collect()
+}
+
+/// Environments with active secrets, for the Vault mount root LIST.
+pub async fn list_environment_names()
+-> mogh_error::Result<Vec<String>> {
+  sqlx::query_scalar(
+    "SELECT DISTINCT environment FROM secrets
+     WHERE archived IS NULL
+     ORDER BY environment",
+  )
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for environments")
+  .map_err(Into::into)
+}
+
+/// Active secret names in the environment, for Vault LIST.
+pub async fn list_secret_names(
+  environment: &str,
+) -> mogh_error::Result<Vec<String>> {
+  sqlx::query_scalar(
+    "SELECT name FROM secrets
+     WHERE environment = $1 AND archived IS NULL
+     ORDER BY name",
+  )
+  .bind(environment)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for secret names")
+  .map_err(Into::into)
+}

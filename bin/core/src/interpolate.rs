@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 
 use cicada_client::entities::{
-  InterpolationMode,
-  secret::SecretEntity,
+  InterpolationMode, secret::SecretEntity,
   secret_mapping::SecretMappingRecord,
   secret_provider::SecretProviderRecord,
 };
@@ -44,7 +43,10 @@ pub fn resolve_secret_values(
   names: &[String],
   environments: &[String],
   local: &HashMap<(String, String), String>,
-  claims: &HashMap<String, (SecretMappingRecord, SecretProviderRecord)>,
+  claims: &HashMap<
+    String,
+    (SecretMappingRecord, SecretProviderRecord),
+  >,
   mapping_values: &HashMap<String, HashMap<String, String>>,
 ) -> HashMap<String, String> {
   let mut values = HashMap::new();

@@ -395,6 +395,13 @@ CREATE TABLE checkpoints (
   secret_id       UUID REFERENCES secrets(id) ON DELETE CASCADE,
   name            TEXT NOT NULL DEFAULT '',
   description     TEXT NOT NULL DEFAULT '',
+  -- Monotonic version number within the target's chain, allocated
+  -- by the assign_checkpoint_version trigger below. A target's
+  -- checkpoint chain is its complete value history (a checkpoint
+  -- is written with the new value on every create / data update),
+  -- so the numbering gives each secret KV v2 style versions,
+  -- served by the Vault compatible API (`/vault/v1`).
+  version         INTEGER NOT NULL,
   encryption_key  UUID NOT NULL REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT NOT NULL,
   data_key_nonce   TEXT NOT NULL,
@@ -415,6 +422,41 @@ CREATE INDEX checkpoints_secret
 
 CREATE INDEX checkpoints_name_trgm
   ON checkpoints USING GIN (name gin_trgm_ops);
+
+-- Versions are unique within a target's chain, and stable:
+-- deleting a checkpoint must never renumber the ones after it
+-- (Vault clients cache version numbers), so the trigger below only
+-- ever counts up from the current MAX.
+CREATE UNIQUE INDEX checkpoints_secret_version
+  ON checkpoints(secret_id, version) WHERE secret_id IS NOT NULL;
+CREATE UNIQUE INDEX checkpoints_node_version
+  ON checkpoints(node_id, version) WHERE node_id IS NOT NULL;
+
+-- Allocates the next version on insert (unless the insert set one).
+-- The target's parent row is locked first, serializing checkpoint
+-- inserts per target so MAX(version) + 1 cannot race a concurrent
+-- insert for the same target.
+CREATE FUNCTION assign_checkpoint_version() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.version IS NOT NULL THEN
+    RETURN NEW;
+  END IF;
+  IF NEW.secret_id IS NOT NULL THEN
+    PERFORM 1 FROM secrets WHERE id = NEW.secret_id FOR UPDATE;
+    SELECT COALESCE(MAX(version), 0) + 1 INTO NEW.version
+    FROM checkpoints WHERE secret_id = NEW.secret_id;
+  ELSE
+    PERFORM 1 FROM nodes WHERE id = NEW.node_id FOR UPDATE;
+    SELECT COALESCE(MAX(version), 0) + 1 INTO NEW.version
+    FROM checkpoints WHERE node_id = NEW.node_id;
+  END IF;
+  RETURN NEW;
+END $$;
+
+CREATE TRIGGER checkpoints_assign_version
+  BEFORE INSERT ON checkpoints
+  FOR EACH ROW EXECUTE FUNCTION assign_checkpoint_version();
 
 CREATE TABLE policies (
   id                UUID PRIMARY KEY,

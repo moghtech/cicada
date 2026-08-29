@@ -34,7 +34,7 @@ pub mod secret_provider;
 pub mod user;
 
 pub struct WriteArgs {
-  client: Client,
+  pub(crate) client: Client,
 }
 
 /// Trim an optional request string, mapping whitespace-only to
@@ -217,9 +217,7 @@ impl WriteRequest {
       RefreshFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
 
       // ==== NODE ====
-      CreateNode(r) => {
-        AuditTarget::node_name(&r.name, &r.filesystem)
-      }
+      CreateNode(r) => AuditTarget::node_name(&r.name, &r.filesystem),
       UpdateNode(r) => AuditTarget::id(Node, &r.id),
       UpdateNodeData(r) => AuditTarget::id(Node, &r.id),
       UpdateNodeDataBytes(r) => {
@@ -391,52 +389,91 @@ impl WriteRequest {
     use WriteRequestMethod::*;
     match WriteRequestMethod::from(self) {
       // Requests creating a resource (CopyNode creates the copy).
-      CreateUser | CreateDevice | CreateOnboardingKey
-      | CreateFilesystem | CreateNode | CopyNode | CreateSecret
-      | CreateFilesystemProvider | CreateSecretMapping
-      | CreateSecretProvider | CreateEncryptionKey
+      CreateUser
+      | CreateDevice
+      | CreateOnboardingKey
+      | CreateFilesystem
+      | CreateNode
+      | CopyNode
+      | CreateSecret
+      | CreateFilesystemProvider
+      | CreateSecretMapping
+      | CreateSecretProvider
+      | CreateEncryptionKey
       | CreatePolicy => LogOperation::Create,
 
       // Requests removing (or, for archivable kinds, archiving) a
       // resource.
-      DeleteUser | BatchDeleteUsers | DeleteDevice
-      | BatchDeleteDevices | DeleteOnboardingKey
-      | BatchDeleteOnboardingKeys | DeleteFilesystem
-      | BatchDeleteFilesystems | DeleteNode | BatchDeleteNodes
-      | DeleteCheckpoint | BatchDeleteCheckpoints | DeleteSecret
-      | BatchDeleteSecrets | DeleteFilesystemProvider
-      | BatchDeleteFilesystemProviders | DeleteSecretMapping
-      | BatchDeleteSecretMappings | DeleteSecretProvider
-      | BatchDeleteSecretProviders | DeleteEncryptionKey
-      | BatchDeleteEncryptionKeys | DeletePolicy
-      | BatchDeletePolicies | BatchDeleteApiKeys => {
-        LogOperation::Delete
-      }
+      DeleteUser
+      | BatchDeleteUsers
+      | DeleteDevice
+      | BatchDeleteDevices
+      | DeleteOnboardingKey
+      | BatchDeleteOnboardingKeys
+      | DeleteFilesystem
+      | BatchDeleteFilesystems
+      | DeleteNode
+      | BatchDeleteNodes
+      | DeleteCheckpoint
+      | BatchDeleteCheckpoints
+      | DeleteSecret
+      | BatchDeleteSecrets
+      | DeleteFilesystemProvider
+      | BatchDeleteFilesystemProviders
+      | DeleteSecretMapping
+      | BatchDeleteSecretMappings
+      | DeleteSecretProvider
+      | BatchDeleteSecretProviders
+      | DeleteEncryptionKey
+      | BatchDeleteEncryptionKeys
+      | DeletePolicy
+      | BatchDeletePolicies
+      | BatchDeleteApiKeys => LogOperation::Delete,
 
       // Everything else acts on an existing resource: updates,
       // moves, restores, rotations, refreshes, inits, tests.
-      UpdateUser | UpdateDevice | UpdateOnboardingKey
-      | UpdateFilesystem | RestoreFilesystem | RefreshFilesystem
-      | UpdateNode | UpdateNodeData | UpdateNodeDataBytes
-      | UpdateNodeEncryptionKey | RotateNodeEnvelopeKey | MoveNode
-      | RestoreNode | UpdateCheckpoint
-      | UpdateCheckpointEncryptionKey | RotateCheckpointEnvelopeKey
-      | UpdateSecret | UpdateSecretData | UpdateSecretEncryptionKey
-      | RotateSecretEnvelopeKey | RestoreSecret
+      UpdateUser
+      | UpdateDevice
+      | UpdateOnboardingKey
+      | UpdateFilesystem
+      | RestoreFilesystem
+      | RefreshFilesystem
+      | UpdateNode
+      | UpdateNodeData
+      | UpdateNodeDataBytes
+      | UpdateNodeEncryptionKey
+      | RotateNodeEnvelopeKey
+      | MoveNode
+      | RestoreNode
+      | UpdateCheckpoint
+      | UpdateCheckpointEncryptionKey
+      | RotateCheckpointEnvelopeKey
+      | UpdateSecret
+      | UpdateSecretData
+      | UpdateSecretEncryptionKey
+      | RotateSecretEnvelopeKey
+      | RestoreSecret
       | UpdateFilesystemProvider
       | UpdateFilesystemProviderEncryptionKey
       | RotateFilesystemProviderEnvelopeKey
-      | RefreshFilesystemProvider | TestFilesystemProvider
-      | RestoreFilesystemProvider | UpdateSecretMapping
-      | TestSecretMapping | UpdateSecretProvider
+      | RefreshFilesystemProvider
+      | TestFilesystemProvider
+      | RestoreFilesystemProvider
+      | UpdateSecretMapping
+      | TestSecretMapping
+      | UpdateSecretProvider
       | UpdateSecretProviderEncryptionKey
-      | RotateSecretProviderEnvelopeKey | TestSecretProvider
-      | RestoreSecretProvider | UpdateEncryptionKey
-      | UpdateEncryptionKeyCredentialKey | InitializeEncryptionKey
-      | UninitializeEncryptionKey | RotateEncryptionKey
-      | RestoreEncryptionKey | UpdatePolicy | UpdateApiKey => {
-        LogOperation::Update
-      }
+      | RotateSecretProviderEnvelopeKey
+      | TestSecretProvider
+      | RestoreSecretProvider
+      | UpdateEncryptionKey
+      | UpdateEncryptionKeyCredentialKey
+      | InitializeEncryptionKey
+      | UninitializeEncryptionKey
+      | RotateEncryptionKey
+      | RestoreEncryptionKey
+      | UpdatePolicy
+      | UpdateApiKey => LogOperation::Update,
     }
   }
 }

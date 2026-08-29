@@ -109,7 +109,10 @@ fn ensure_mount_root(
 const MOUNTS_MANIFEST: &str = ".cicada-mounts";
 
 /// The top level entry under `root` that `path` lives in, if any.
-fn root_entry(root: &Path, path: &Path) -> Option<std::ffi::OsString> {
+fn root_entry(
+  root: &Path,
+  path: &Path,
+) -> Option<std::ffi::OsString> {
   path
     .strip_prefix(root)
     .ok()?
@@ -122,7 +125,10 @@ fn root_entry(root: &Path, path: &Path) -> Option<std::ffi::OsString> {
 /// an earlier configuration and which no configured filesystem uses
 /// any more, then records the current set. Failures are logged and
 /// retried on the next start, they never block mounting.
-fn prune_stale_mounts(root: &Path, all_options: &[FilesystemMountOptions]) {
+fn prune_stale_mounts(
+  root: &Path,
+  all_options: &[FilesystemMountOptions],
+) {
   let manifest = root.join(MOUNTS_MANIFEST);
   let previous = match std::fs::read_to_string(&manifest) {
     Ok(contents) => contents
@@ -134,7 +140,9 @@ fn prune_stale_mounts(root: &Path, all_options: &[FilesystemMountOptions]) {
       Default::default()
     }
     Err(e) => {
-      warn!("Failed to read {manifest:?}, not cleaning up stale mounts | {e}");
+      warn!(
+        "Failed to read {manifest:?}, not cleaning up stale mounts | {e}"
+      );
       return;
     }
   };
@@ -144,15 +152,20 @@ fn prune_stale_mounts(root: &Path, all_options: &[FilesystemMountOptions]) {
     .filter_map(|options| root_entry(root, &options.local_mountpoint))
     .collect::<std::collections::BTreeSet<_>>();
 
-  let stale = previous.difference(&current).cloned().collect::<Vec<_>>();
+  let stale =
+    previous.difference(&current).cloned().collect::<Vec<_>>();
   for entry in stale {
     let path = root.join(&entry);
     if !path.exists() {
       continue;
     }
-    info!("Removing stale mount {path:?} left by an earlier configuration");
+    info!(
+      "Removing stale mount {path:?} left by an earlier configuration"
+    );
     if let Err(e) = remove_stale_mount(root, &path) {
-      warn!("Failed to remove stale mount {path:?}, will retry next start | {e:#}");
+      warn!(
+        "Failed to remove stale mount {path:?}, will retry next start | {e:#}"
+      );
       // Keep it recorded so it is retried.
       current.insert(entry);
     }
@@ -167,7 +180,10 @@ fn prune_stale_mounts(root: &Path, all_options: &[FilesystemMountOptions]) {
   }
 }
 
-fn remove_stale_mount(root: &Path, path: &Path) -> anyhow::Result<()> {
+fn remove_stale_mount(
+  root: &Path,
+  path: &Path,
+) -> anyhow::Result<()> {
   use std::os::unix::fs::MetadataExt as _;
 
   // A leftover mount (FUSE, or a tmpfs mounted by an earlier run)
@@ -181,18 +197,22 @@ fn remove_stale_mount(root: &Path, path: &Path) -> anyhow::Result<()> {
   };
   if is_mount {
     let target = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-    if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) } != 0 {
+    if unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) }
+      != 0
+    {
       // Not privileged for umount2: FUSE mounts can go via fusermount.
-      match crate::filesystem::fuse::unmount::unmount(path, true, true) {
+      match crate::filesystem::fuse::unmount::unmount(
+        path, true, true,
+      ) {
         Ok(status) if status.success() => {}
         _ => anyhow::bail!("Failed to detach mount at {path:?}"),
       }
     }
   }
 
-  let metadata = path
-    .symlink_metadata()
-    .with_context(|| format!("Failed to read metadata of {path:?}"))?;
+  let metadata = path.symlink_metadata().with_context(|| {
+    format!("Failed to read metadata of {path:?}")
+  })?;
   if metadata.is_dir() {
     std::fs::remove_dir_all(path)
   } else {

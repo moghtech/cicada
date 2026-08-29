@@ -43,10 +43,9 @@ pub async fn list_filesystems_for_client(
 
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("name", 5, terms);
-  let endpoint =
-    crate::db::query::filesystem::provider_endpoint_col(
-      "filesystems",
-    );
+  let endpoint = crate::db::query::filesystem::provider_endpoint_col(
+    "filesystems",
+  );
   bind_terms(
     query_dyn(format!(
       "SELECT *, {endpoint} FROM filesystems

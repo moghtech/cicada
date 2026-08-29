@@ -76,8 +76,7 @@ impl ProviderCache {
   /// update / delete — and for every mapping of a provider on
   /// provider-level writes — so config changes apply immediately.
   pub fn invalidate(&self, mapping_id: &str) {
-    *self.generations.entry(mapping_id.to_string()).or_insert(0) +=
-      1;
+    *self.generations.entry(mapping_id.to_string()).or_insert(0) += 1;
     self.maps.remove(mapping_id);
     self.values.retain(|(id, _), _| id != mapping_id);
   }
@@ -236,10 +235,7 @@ pub async fn fetch_map(
         .fetch_secret_by_name(&mapping.path)
         .await?
         .with_context(|| {
-          format!(
-            "Barbican holds no secret named '{}'",
-            mapping.path
-          )
+          format!("Barbican holds no secret named '{}'", mapping.path)
         })?;
       parse_map(&payload)
     }

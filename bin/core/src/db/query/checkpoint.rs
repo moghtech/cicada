@@ -1,12 +1,13 @@
 use cicada_client::{
   api::write::UpdateCheckpoint,
   entities::{
-    EncryptedData,
+    EncryptedData, Iso8601Timestamp,
     checkpoint::{
       CheckpointId, CheckpointListItem, CheckpointRecord,
       CheckpointTarget,
     },
     encryption_key::EncryptionKeyId,
+    typeid::ResourceId as _,
   },
 };
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
@@ -205,4 +206,113 @@ pub async fn batch_delete_checkpoints(
   .iter()
   .map(checkpoint_record)
   .collect()
+}
+
+// A target's checkpoint chain carries monotonic version numbers
+// (allocated by the assign_checkpoint_version trigger, see the
+// checkpoints table). The version queries below serve the Vault
+// compatible API (`api/vault`), which presents a secret's chain as
+// its KV v2 versions.
+
+fn target_bind(
+  target: &CheckpointTarget,
+) -> mogh_error::Result<(&'static str, uuid::Uuid)> {
+  Ok(match target {
+    CheckpointTarget::Node(id) => ("node_id", id_uuid(id)?),
+    CheckpointTarget::Secret(id) => ("secret_id", id_uuid(id)?),
+  })
+}
+
+/// The target's current (highest) version and when it was written.
+/// (0, None) when the chain is empty (every checkpoint destroyed).
+pub async fn current_version(
+  target: &CheckpointTarget,
+) -> mogh_error::Result<(i32, Option<Iso8601Timestamp>)> {
+  let (target_column, id) = target_bind(target)?;
+  let sql = format!(
+    "SELECT version, created_at FROM checkpoints
+     WHERE {target_column} = $1
+     ORDER BY version DESC
+     LIMIT 1"
+  );
+  let latest = sqlx::query_as::<_, (i32, Iso8601Timestamp)>(
+    sqlx::AssertSqlSafe(sql),
+  )
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for checkpoint versions")?;
+  Ok(match latest {
+    Some((version, created_at)) => (version, Some(created_at)),
+    None => (0, None),
+  })
+}
+
+/// The target's checkpoint chain as (version, created_at), oldest
+/// first.
+pub async fn list_versions(
+  target: &CheckpointTarget,
+) -> mogh_error::Result<Vec<(i32, Iso8601Timestamp)>> {
+  let (target_column, id) = target_bind(target)?;
+  let sql = format!(
+    "SELECT version, created_at FROM checkpoints
+     WHERE {target_column} = $1
+     ORDER BY version"
+  );
+  sqlx::query_as::<_, (i32, Iso8601Timestamp)>(sqlx::AssertSqlSafe(
+    sql,
+  ))
+  .bind(id)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for checkpoint versions")
+  .map_err(Into::into)
+}
+
+/// The checkpoint holding the target's given version, if it exists
+/// (it may have been destroyed).
+pub async fn checkpoint_at_version(
+  target: &CheckpointTarget,
+  version: i32,
+) -> mogh_error::Result<Option<CheckpointRecord>> {
+  let (target_column, id) = target_bind(target)?;
+  let sql = format!(
+    "SELECT * FROM checkpoints
+     WHERE {target_column} = $1 AND version = $2"
+  );
+  query_dyn(sql)
+    .bind(id)
+    .bind(version)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query database for checkpoint")?
+    .as_ref()
+    .map(checkpoint_record)
+    .transpose()
+}
+
+/// Permanently removes the given versions of the target's chain
+/// (Vault destroy). Returns the deleted checkpoint ids for the
+/// audit trail.
+pub async fn destroy_versions(
+  target: &CheckpointTarget,
+  versions: &[i32],
+) -> mogh_error::Result<Vec<CheckpointId>> {
+  let (target_column, id) = target_bind(target)?;
+  let sql = format!(
+    "DELETE FROM checkpoints
+     WHERE {target_column} = $1 AND version = ANY($2)
+     RETURNING id"
+  );
+  Ok(
+    sqlx::query_scalar::<_, uuid::Uuid>(sqlx::AssertSqlSafe(sql))
+      .bind(id)
+      .bind(versions)
+      .fetch_all(pool())
+      .await
+      .context("Failed to delete checkpoints")?
+      .into_iter()
+      .map(|id| CheckpointId::from_u128(id.as_u128()))
+      .collect(),
+  )
 }

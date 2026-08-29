@@ -39,7 +39,7 @@ pub mod secret_provider;
 pub mod user;
 
 pub struct ReadArgs {
-  client: Client,
+  pub(crate) client: Client,
 }
 
 #[typeshare]
@@ -209,9 +209,7 @@ impl ReadRequest {
       // reads (only file reads return contents). The owning
       // filesystem target is appended by enrichment.
       GetNode(r) => AuditTarget::id(Node, &r.id),
-      FindNode(r) => {
-        AuditTarget::node(NodeLocator::Find(r.clone()))
-      }
+      FindNode(r) => AuditTarget::node(NodeLocator::Find(r.clone())),
       FindNodeWithPath(r) => {
         AuditTarget::node(NodeLocator::Path(r.clone()))
       }
