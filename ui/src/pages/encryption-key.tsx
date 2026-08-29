@@ -335,6 +335,7 @@ function StatusBadge({
 function usageTotal(usage: Types.GetEncryptionKeyUsageResponse) {
   return (
     usage.filesystems.length +
+    usage.environments.length +
     usage.nodes.length +
     usage.secrets.length +
     usage.checkpoints.length +
@@ -421,7 +422,7 @@ function EncryptionKeyUsage({
         description={
           total === 0
             ? "Nothing uses this key yet. Assign it to a filesystem, file, or secret, or bulk move another key's items onto it."
-            : "Everything holding ciphertext under this key, including archived items, plus filesystems using it as their filesystem-wide key."
+            : "Everything holding ciphertext under this key, including archived items, plus filesystems and environments using it as their entity-wide key."
         }
       >
         <UsageTable
@@ -431,6 +432,16 @@ function EncryptionKeyUsage({
           link={(filesystem) => ({
             to: `/filesystems/${filesystem.id}`,
             icon: <ICONS.Filesystem size="1rem" />,
+          })}
+        />
+
+        <UsageTable
+          title="Environments (environment key)"
+          tableKey="enckey-usage-environments-v1"
+          data={usage.environments}
+          link={(environment) => ({
+            to: `/environments/${environment.id}`,
+            icon: <ICONS.Environment size="1rem" />,
           })}
         />
 
@@ -473,7 +484,7 @@ function EncryptionKeyUsage({
               header: ({ column }) => (
                 <SortableHeader column={column} title="Environment" />
               ),
-              accessorKey: "environment",
+              accessorKey: "environment_name",
             },
           ]}
         />
@@ -565,7 +576,7 @@ function BulkMove({
     onSuccess: (moved) => {
       notifications.show({
         message:
-          `Moved ${moved.filesystems} filesystems, ${moved.nodes} files, ` +
+          `Moved ${moved.filesystems} filesystems and environments, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
           `${moved.secret_providers + moved.filesystem_providers} provider credentials ` +
           `and ${moved.encryption_keys} key credentials.`,

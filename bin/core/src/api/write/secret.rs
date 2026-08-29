@@ -2,9 +2,12 @@ use cicada_client::{
   api::write::{
     BatchDeleteSecrets, CreateSecret, DeleteSecret, RestoreSecret,
     RotateSecretEnvelopeKey, UpdateSecret, UpdateSecretData,
-    UpdateSecretEncryptionKey,
   },
-  entities::checkpoint::CheckpointTarget,
+  entities::{
+    checkpoint::CheckpointTarget,
+    encryption_key::EncryptionKeyId,
+    environment::{EnvironmentId, EnvironmentRecord},
+  },
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode,
@@ -20,13 +23,27 @@ use crate::{
   },
   encryption::{
     decrypt_secret, decrypt_secrets, encrypt_data, encryption_keys,
-    rotate_checkpoint_encryption_keys, rotate_encryption_key,
     rotate_envelope_key,
   },
   permission::{
     ensure_client_secret_permission, ensure_client_secret_permissions,
   },
 };
+
+/// The key a secret write in the environment encrypts under: the
+/// environment-wide key, pinned to the current default when the
+/// environment predates every encryption key.
+async fn environment_write_key(
+  environment: &EnvironmentRecord,
+) -> mogh_error::Result<EncryptionKeyId> {
+  if let Some(id) = environment.encryption_key.clone() {
+    return Ok(id);
+  }
+  let id = query::encryption_key::default_encryption_key().await?.id;
+  query::environment::pin_encryption_key(&environment.id, &id)
+    .await?;
+  Ok(id)
+}
 
 impl Resolve<WriteArgs> for CreateSecret {
   async fn resolve(
@@ -39,25 +56,19 @@ impl Resolve<WriteArgs> for CreateSecret {
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    if self.environment.trim().is_empty() {
-      return Err(
-        anyhow!("Secret environment cannot be empty")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
 
     ensure_client_secret_permission(client, &self.environment, true)
       .await?;
 
-    // Resolve and load the encryption key before inserting, so a
-    // missing or unusable key (uninitialized Memory key,
-    // unreachable KMS) cannot leave behind a secret without data.
-    let encryption_key = if let Some(id) = self.encryption_key {
-      id
-    } else {
-      // Defaults to the default key (explicit, or latest created).
-      query::encryption_key::default_encryption_key().await?.id
-    };
+    // The environment must exist and be active — and it carries
+    // the environment-wide encryption key. Resolve and load the
+    // key before inserting, so a missing or unusable key
+    // (uninitialized Memory key, unreachable KMS) cannot leave
+    // behind a secret without data.
+    let environment =
+      query::environment::get_environment(&self.environment.0)
+        .await?;
+    let encryption_key = environment_write_key(&environment).await?;
     encryption_keys()
       .get_or_insert(&encryption_key.0)
       .await
@@ -116,24 +127,16 @@ impl Resolve<WriteArgs> for UpdateSecret {
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    if self
-      .environment
-      .as_deref()
-      .is_some_and(|environment| environment.trim().is_empty())
-    {
-      return Err(
-        anyhow!("Secret environment cannot be empty")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
     // Needs access to the current environment, and the new one
     // when moving the secret between environments.
     let current = query::secret::get_secret(&self.id.0).await?;
-    let mut environments = vec![current.environment.as_str()];
+    let mut environments = vec![current.environment.clone()];
     if let Some(environment) = &self.environment
       && *environment != current.environment
     {
-      environments.push(environment);
+      // The destination must exist and be active.
+      query::environment::get_environment(&environment.0).await?;
+      environments.push(environment.clone());
     }
     ensure_client_secret_permissions(client, &environments, true)
       .await?;
@@ -157,13 +160,16 @@ impl Resolve<WriteArgs> for UpdateSecretData {
     )
     .await?;
 
-    let encryption_key = if let Some(id) = self.encryption_key {
-      id
-    } else if let Some(id) = current.encryption_key {
-      id
-    } else {
-      // Defaults to the default key (explicit, or latest created).
-      query::encryption_key::default_encryption_key().await?.id
+    // The secret's current key (only differing from the
+    // environment's mid rotation), or the environment-wide key
+    // for a secret without data yet.
+    let encryption_key = match current.encryption_key {
+      Some(id) => id,
+      None => {
+        let environment =
+          query::environment::fetch_any(&current.environment).await?;
+        environment_write_key(&environment).await?
+      }
     };
 
     let data = encrypt_data(
@@ -187,58 +193,6 @@ impl Resolve<WriteArgs> for UpdateSecretData {
         data,
       })
     )?;
-
-    decrypt_secret(secret).await
-  }
-}
-
-//
-
-impl Resolve<WriteArgs> for UpdateSecretEncryptionKey {
-  async fn resolve(
-    self,
-    WriteArgs { client }: &WriteArgs,
-  ) -> Result<Self::Response, Self::Error> {
-    let mut secret = query::secret::get_secret(&self.id.0).await?;
-    ensure_client_secret_permission(
-      client,
-      &secret.environment,
-      true,
-    )
-    .await?;
-
-    let Some(data) = secret.data.take() else {
-      return Ok(secret.into_entity(None));
-    };
-
-    let encryption_key = secret
-      .encryption_key
-      .context("Secret has data but no encryption key")?;
-
-    // Re encrypt the envelope keys with new master key
-    let data = rotate_encryption_key(
-      &encryption_key.0,
-      data,
-      &secret.id.0,
-      &self.encryption_key.0,
-    )
-    .await?;
-
-    // Also rotate the secret's checkpoints, so the old key
-    // is not pinned by (and required to restore) them.
-    rotate_checkpoint_encryption_keys(
-      CheckpointTarget::Secret(secret.id.clone()),
-      &secret.id.0,
-      &self.encryption_key,
-    )
-    .await?;
-
-    let secret = query::secret::update_secret_data(
-      self.id,
-      self.encryption_key,
-      data,
-    )
-    .await?;
 
     decrypt_secret(secret).await
   }
@@ -313,8 +267,8 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
       query::secret::list_secrets_by_ids(&self.ids).await?;
     let environments = secrets
       .iter()
-      .map(|s| s.environment.as_str())
-      .collect::<std::collections::HashSet<_>>()
+      .map(|s| s.environment.clone())
+      .collect::<std::collections::HashSet<EnvironmentId>>()
       .into_iter()
       .collect::<Vec<_>>();
     ensure_client_secret_permissions(client, &environments, true)

@@ -5,7 +5,7 @@ use typeshare::typeshare;
 use crate::{
   api::write::CicadaWriteRequest,
   entities::{
-    encryption_key::EncryptionKeyId,
+    environment::EnvironmentId,
     secret::{SecretEntity, SecretId},
   },
 };
@@ -37,15 +37,12 @@ pub struct CreateSecret {
   pub name: String,
   /// The environment the secret belongs to.
   /// A secret name must be unique within an environment.
-  pub environment: String,
+  pub environment: EnvironmentId,
   /// An optional description for the secret
   #[serde(default)]
   pub description: String,
   /// The secret data.
   pub data: Option<String>,
-  /// Choose a specific encryption key.
-  /// Otherwise chooses the current global default.
-  pub encryption_key: Option<EncryptionKeyId>,
   /// Save the checkpoint with this name.
   pub checkpoint_name: Option<String>,
   /// Save the checkpoint with this description
@@ -84,9 +81,9 @@ pub struct UpdateSecret {
   /// The name of the secret
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// The environment the secret belongs to.
+  /// Move the secret into this environment.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub environment: Option<String>,
+  pub environment: Option<EnvironmentId>,
   /// A description for the secret
   #[serde(skip_serializing_if = "Option::is_none")]
   pub description: Option<String>,
@@ -123,9 +120,6 @@ pub struct UpdateSecretData {
   pub id: SecretId,
   /// The secret data
   pub data: String,
-  /// Optionally update the encryption key used as master in the envelope encryption.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub encryption_key: Option<EncryptionKeyId>,
   /// Save the checkpoint with this name.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint_name: Option<String>,
@@ -137,39 +131,6 @@ pub struct UpdateSecretData {
 /// Response for [UpdateSecretData].
 #[typeshare]
 pub type UpdateSecretDataResponse = SecretEntity;
-
-//
-
-#[cfg(feature = "utoipa")]
-#[utoipa::path(
-  post,
-  path = "/write/UpdateSecretEncryptionKey",
-  description = "Update a secret's data",
-  request_body(content = UpdateSecret),
-  responses(
-    (status = 200, description = "The updated secret", body = UpdateSecretEncryptionKeyResponse),
-    (status = 500, description = "Request failed", body = mogh_error::Serror)
-  ),
-)]
-pub fn update_secret_encryption_key() {}
-
-/// Update a secret's encryption key. Response: [UpdateSecretEncryptionKeyResponse].
-#[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[empty_traits(CicadaWriteRequest)]
-#[response(UpdateSecretEncryptionKeyResponse)]
-#[error(mogh_error::Error)]
-pub struct UpdateSecretEncryptionKey {
-  /// The secret id
-  pub id: SecretId,
-  /// Update the encryption key used as master in the envelope encryption.
-  pub encryption_key: EncryptionKeyId,
-}
-
-/// Response for [UpdateSecretEncryptionKey].
-#[typeshare]
-pub type UpdateSecretEncryptionKeyResponse = SecretEntity;
 
 //
 

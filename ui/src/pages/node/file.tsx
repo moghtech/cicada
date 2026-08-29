@@ -33,7 +33,7 @@ import { ICONS } from "@/lib/icons";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmFileSave from "@/components/confirm-file-save";
-import { EnvironmentMultiSelector } from "@/components/environment-selector";
+import { EnvironmentNameMultiSelector } from "@/components/environment-selector";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
 
 /**
@@ -198,7 +198,7 @@ export default function FilePage({
           </>
         )}
         <Group gap="xs">
-          <EnvironmentMultiSelector
+          <EnvironmentNameMultiSelector
             value={environments}
             onChange={setEnvironments}
             placeholder="Secret Envs"

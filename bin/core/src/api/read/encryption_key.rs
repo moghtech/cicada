@@ -104,6 +104,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
     query::encryption_key::get_encryption_key(&self.id.0).await?;
     let (
       filesystems,
+      environments,
       nodes,
       secrets,
       checkpoints,
@@ -112,6 +113,9 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       encryption_keys,
     ) = tokio::try_join!(
       query::encryption_key::list_filesystems_by_encryption_key(
+        &self.id
+      ),
+      query::environment::list_environments_by_encryption_key(
         &self.id
       ),
       query::encryption_key::list_nodes_by_encryption_key(&self.id),
@@ -131,6 +135,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
     )?;
     Ok(GetEncryptionKeyUsageResponse {
       filesystems,
+      environments,
       nodes,
       secrets,
       checkpoints,

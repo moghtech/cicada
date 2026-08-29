@@ -1,6 +1,6 @@
 import ConfirmDelete from "@/components/confirm-delete";
 import GroupMultiSelector from "@/components/group-multi-selector";
-import ResourceLink from "@/components/resource-link";
+import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Badge, Group, Text } from "@mantine/core";
@@ -155,15 +155,10 @@ export default function DevicePage() {
                         {policy.environments.length ? (
                           <Group gap={4}>
                             {policy.environments.map((environment) => (
-                              <Badge
+                              <EnvironmentLink
                                 key={environment}
-                                variant="light"
-                                size="sm"
-                                fz="sm"
-                                tt="none"
-                              >
-                                {environment}
-                              </Badge>
+                                id={environment}
+                              />
                             ))}
                           </Group>
                         ) : (

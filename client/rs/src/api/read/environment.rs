@@ -1,0 +1,124 @@
+use mogh_resolver::Resolve;
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::{
+  api::read::CicadaReadRequest,
+  entities::environment::{
+    ArchivedEnvironmentListItem, EnvironmentRecord,
+  },
+};
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/ListEnvironments",
+  description = "List available secret environments.",
+  request_body(content = ListEnvironments),
+  responses(
+    (status = 200, description = "List of environments", body = ListEnvironmentsResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_environments() {}
+
+/// List secret environments, each with the calling client's read /
+/// write access to it. Response: [ListEnvironmentsResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListEnvironmentsResponse)]
+#[error(mogh_error::Error)]
+pub struct ListEnvironments {
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
+}
+
+/// Response for [ListEnvironments].
+#[typeshare]
+pub type ListEnvironmentsResponse = Vec<EnvironmentRecord>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/GetEnvironment",
+  description = "Get a secret environment by id or name",
+  request_body(content = GetEnvironment),
+  responses(
+    (status = 200, description = "The environment", body = GetEnvironmentResponse),
+    (status = 404, description = "Failed to find environment with given parameters", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn get_environment() {}
+
+/// Get a secret environment by id or name, including the calling
+/// client's read / write access to it.
+/// Response: [GetEnvironmentResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetEnvironmentResponse)]
+#[error(mogh_error::Error)]
+pub struct GetEnvironment {
+  /// Environment id or name
+  pub environment: String,
+}
+
+/// Response for [GetEnvironment].
+#[typeshare]
+pub type GetEnvironmentResponse = EnvironmentRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/ListArchivedEnvironments",
+  description = "List archived secret environments",
+  request_body(content = ListArchivedEnvironments),
+  responses(
+    (status = 200, description = "List of archived environments", body = ListArchivedEnvironmentsResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn list_archived_environments() {}
+
+/// List environments in the archive (deleted once, not yet
+/// restored or fully deleted).
+/// Response: [ListArchivedEnvironmentsResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(ListArchivedEnvironmentsResponse)]
+#[error(mogh_error::Error)]
+pub struct ListArchivedEnvironments {
+  /// Only list entries whose name contains every term as a
+  /// case insensitive substring. Empty: no name filter.
+  #[serde(default)]
+  pub terms: Vec<String>,
+  /// Paginate, with `limit` items per page. Default: `50`.
+  /// An explicit `0` disables pagination, returning all items.
+  pub limit: Option<u32>,
+  /// The zero-indexed page to fetch. Default: `0` (the first page).
+  pub page: Option<u32>,
+}
+
+/// Response for [ListArchivedEnvironments].
+#[typeshare]
+pub type ListArchivedEnvironmentsResponse =
+  Vec<ArchivedEnvironmentListItem>;

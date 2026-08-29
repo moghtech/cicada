@@ -24,6 +24,7 @@ use cicada_client::{
   entities::{
     Iso8601Timestamp,
     checkpoint::CheckpointTarget,
+    environment::{EnvironmentId, EnvironmentRecord},
     log::{LogOperation, LogTargetKind},
     secret::{SecretId, SecretRecord},
   },
@@ -85,6 +86,18 @@ fn parse_path(
 
 fn ts(t: &Iso8601Timestamp) -> String {
   t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+}
+
+/// The active environment at the path's first segment. The Vault
+/// surface never creates environments implicitly: unknown names
+/// 404 (create the environment over the native api first).
+async fn resolve_environment(
+  environment: &str,
+) -> mogh_error::Result<EnvironmentRecord> {
+  query::environment::find_environment_by_name(environment)
+    .await?
+    .with_context(|| format!("No environment named '{environment}'"))
+    .status_code(StatusCode::NOT_FOUND)
 }
 
 /// The `metadata` object of data reads and the data of write
@@ -233,10 +246,12 @@ async fn read_version(
   name: &str,
   version: i64,
 ) -> mogh_error::Result<(String, i32, String)> {
-  ensure_client_secret_permission(client, environment, false).await?;
+  let environment = resolve_environment(environment).await?;
+  ensure_client_secret_permission(client, &environment.id, false)
+    .await?;
   // Old versions of an archived (soft deleted) secret stay
   // readable, like on Vault.
-  let secret = query::secret::find_secret_any(environment, name)
+  let secret = query::secret::find_secret_any(&environment.id, name)
     .await?
     .context("Failed to find Secret with given parameters.")
     .status_code(StatusCode::NOT_FOUND)?;
@@ -291,12 +306,14 @@ async fn read_environment_map(
   serde_json::Map<String, Value>,
   Iso8601Timestamp,
 )> {
-  ensure_client_secret_permission(client, environment, false).await?;
+  let environment = resolve_environment(environment).await?;
+  ensure_client_secret_permission(client, &environment.id, false)
+    .await?;
   let secrets =
-    query::secret::list_environment_secrets(environment).await?;
+    query::secret::list_environment_secrets(&environment.id).await?;
   if secrets.is_empty() {
     return Err(
-      anyhow!("No secrets in environment {environment}")
+      anyhow!("No secrets in environment {}", environment.name)
         .status_code(StatusCode::NOT_FOUND),
     );
   }
@@ -366,11 +383,21 @@ async fn write_secret(
     value => value.to_string(),
   };
 
-  ensure_client_secret_permission(&client, &environment, true)
-    .await
-    .map_err(VaultError::from)?;
+  // Writes never create environments implicitly: the environment
+  // is config (it carries the encryption key), created over the
+  // native api first.
+  let environment_record =
+    resolve_environment(&environment).await.map_err(kv_err)?;
+  ensure_client_secret_permission(
+    &client,
+    &environment_record.id,
+    true,
+  )
+  .await
+  .map_err(VaultError::from)?;
   let current =
-    query::secret::find_active_secret(&environment, &name).await?;
+    query::secret::find_active_secret(&environment_record.id, &name)
+      .await?;
 
   if let Some(cas) = body.options.and_then(|options| options.cas) {
     let current_version = match &current {
@@ -392,10 +419,9 @@ async fn write_secret(
     None => {
       let res = CreateSecret {
         name: name.clone(),
-        environment: environment.clone(),
+        environment: environment_record.id.clone(),
         description: String::new(),
         data: Some(value),
-        encryption_key: None,
         checkpoint_name: None,
         checkpoint_description: None,
       }
@@ -416,7 +442,6 @@ async fn write_secret(
       let res = UpdateSecretData {
         id: secret.id,
         data: value,
-        encryption_key: None,
         checkpoint_name: None,
         checkpoint_description: None,
       }
@@ -467,7 +492,8 @@ async fn archive_secret(
   active_only: bool,
   method: &'static str,
 ) -> Result<Response, VaultError> {
-  let secret = find_any(&environment, &name, active_only).await?;
+  let (_, secret) =
+    find_any(&environment, &name, active_only).await?;
   let res = DeleteSecret {
     id: secret.id.clone(),
   }
@@ -496,13 +522,17 @@ async fn find_any(
   environment: &str,
   name: &str,
   active_only: bool,
-) -> Result<SecretRecord, VaultError> {
+) -> Result<(EnvironmentId, SecretRecord), VaultError> {
+  let environment =
+    resolve_environment(environment).await.map_err(kv_err)?;
   let secret = if active_only {
-    query::secret::find_active_secret(environment, name).await?
+    query::secret::find_active_secret(&environment.id, name).await?
   } else {
-    query::secret::find_secret_any(environment, name).await?
+    query::secret::find_secret_any(&environment.id, name).await?
   };
-  secret.ok_or_else(VaultError::not_found)
+  secret
+    .map(|secret| (environment.id, secret))
+    .ok_or_else(VaultError::not_found)
 }
 
 #[derive(Deserialize)]
@@ -555,7 +585,7 @@ pub async fn delete_versions(
       "no version number provided",
     ));
   }
-  let secret = find_any(&environment, &name, true).await?;
+  let (_, secret) = find_any(&environment, &name, true).await?;
   let (current, _) =
     query::checkpoint::current_version(&target(&secret.id)).await?;
   if !body
@@ -586,8 +616,10 @@ pub async fn undelete(
       "undelete targets undelete/<environment>/<name>",
     ));
   };
+  let environment =
+    resolve_environment(&environment).await.map_err(kv_err)?;
   let secret =
-    query::secret::find_archived_secret(&environment, &name)
+    query::secret::find_archived_secret(&environment.id, &name)
       .await?
       .ok_or_else(VaultError::not_found)?;
   let res = RestoreSecret {
@@ -652,10 +684,14 @@ pub async fn destroy(
       "no version number provided",
     ));
   }
-  ensure_client_secret_permission(&client, &environment, true)
+  let environment =
+    resolve_environment(&environment).await.map_err(kv_err)?;
+  ensure_client_secret_permission(&client, &environment.id, true)
     .await
     .map_err(VaultError::from)?;
-  let secret = find_any(&environment, &name, false).await?;
+  let secret = query::secret::find_secret_any(&environment.id, &name)
+    .await?
+    .ok_or_else(VaultError::not_found)?;
   let (current, _) =
     query::checkpoint::current_version(&target(&secret.id)).await?;
   if body
@@ -742,10 +778,14 @@ async fn read_metadata(
   environment: String,
   name: String,
 ) -> Result<Response, VaultError> {
-  ensure_client_secret_permission(&client, &environment, false)
+  let environment =
+    resolve_environment(&environment).await.map_err(kv_err)?;
+  ensure_client_secret_permission(&client, &environment.id, false)
     .await
     .map_err(VaultError::from)?;
-  let secret = find_any(&environment, &name, false).await?;
+  let secret = query::secret::find_secret_any(&environment.id, &name)
+    .await?
+    .ok_or_else(VaultError::not_found)?;
   let versions =
     query::checkpoint::list_versions(&target(&secret.id)).await?;
   let current =
@@ -792,13 +832,15 @@ async fn list_names(
   environment: String,
   prefix: Option<String>,
 ) -> Result<Response, VaultError> {
-  ensure_client_secret_permission(&client, &environment, false)
+  let environment =
+    resolve_environment(&environment).await.map_err(kv_err)?;
+  ensure_client_secret_permission(&client, &environment.id, false)
     .await
     .map_err(VaultError::from)?;
   let prefix = prefix
     .map(|prefix| format!("{prefix}/"))
     .unwrap_or_default();
-  let keys = query::secret::list_secret_names(&environment)
+  let keys = query::secret::list_secret_names(&environment.id)
     .await?
     .into_iter()
     .filter_map(|name| {
@@ -831,11 +873,11 @@ pub async fn metadata_root(
   let access = client_secret_access(&client)
     .await
     .map_err(VaultError::from)?;
-  let keys = query::secret::list_environment_names()
+  let keys = query::environment::list_environment_names()
     .await?
     .into_iter()
-    .filter(|environment| access.can_read(environment))
-    .map(|environment| format!("{environment}/"))
+    .filter(|(id, _)| access.can_read(id))
+    .map(|(_, name)| format!("{name}/"))
     .collect::<Vec<_>>();
   if keys.is_empty() {
     return Err(VaultError::not_found());

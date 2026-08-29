@@ -36,7 +36,7 @@ const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   Filesystem: ICONS.Filesystem,
   Node: ICONS.File,
   Secret: ICONS.Secret,
-  Environment: ICONS.Interpolation,
+  Environment: ICONS.Environment,
   SecretProvider: ICONS.SecretProvider,
   SecretMapping: ICONS.SecretMapping,
   FilesystemProvider: ICONS.FilesystemProvider,
@@ -68,9 +68,12 @@ function targetLink(target: Types.LogTarget): string | undefined {
     case Types.LogTargetKind.Secret:
       return id ? `/secrets/${id}` : undefined;
     case Types.LogTargetKind.Environment:
-      return name
-        ? `/secrets?environments=${encodeURIComponent(name)}`
-        : undefined;
+      // GetEnvironment resolves by id or name, so either routes.
+      return id
+        ? `/environments/${id}`
+        : name
+          ? `/environments/${encodeURIComponent(name)}`
+          : undefined;
     case Types.LogTargetKind.SecretProvider:
       return id ? `/secret-providers/${id}` : undefined;
     case Types.LogTargetKind.SecretMapping:

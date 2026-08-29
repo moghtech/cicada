@@ -155,8 +155,7 @@ pub async fn target_name(
     LogTargetKind::Filesystem => ("filesystems", "name"),
     LogTargetKind::Node => ("nodes", "name"),
     LogTargetKind::Secret => ("secrets", "name"),
-    // Environments are names already.
-    LogTargetKind::Environment => return Ok(None),
+    LogTargetKind::Environment => ("environments", "name"),
     LogTargetKind::SecretProvider => ("secret_providers", "name"),
     LogTargetKind::SecretMapping => ("secret_mappings", "name"),
     LogTargetKind::FilesystemProvider => {
@@ -194,6 +193,7 @@ pub async fn target_archived(
   let table = match kind {
     LogTargetKind::Filesystem => "filesystems",
     LogTargetKind::Node => "nodes",
+    LogTargetKind::Environment => "environments",
     LogTargetKind::Secret => "secrets",
     LogTargetKind::FilesystemProvider => "filesystem_providers",
     LogTargetKind::SecretProvider => "secret_providers",

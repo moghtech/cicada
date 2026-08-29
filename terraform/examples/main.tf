@@ -39,18 +39,25 @@ resource "cicada_node" "env" {
   data       = "DB_PASSWORD={{DB_PASSWORD}}\n"
 }
 
-resource "cicada_secret" "db_password" {
-  name        = "DB_PASSWORD"
-  environment = "prod"
+# The environment holds the environment-wide encryption key: every
+# secret in it encrypts under that key.
+resource "cicada_environment" "prod" {
+  name           = "tf-prod"
   description    = "managed by tofu"
   encryption_key = cicada_encryption_key.dev.id
+}
+
+resource "cicada_secret" "db_password" {
+  name        = "DB_PASSWORD"
+  environment = cicada_environment.prod.id
+  description = "managed by tofu"
   data        = "hunter2"
 }
 
 # Resolve names from an external secret manager during interpolation.
 # The provider is the connection (endpoint + credential); each
 # cicada_secret_mapping picks a remote location (mode + path) and the
-# secret environments it serves. Commented out because creating either
+# environment it serves. Commented out because creating either
 # verifies against the remote store, which must be reachable from
 # Cicada Core.
 # resource "cicada_secret_provider" "vault" {
@@ -64,11 +71,11 @@ resource "cicada_secret" "db_password" {
 # }
 #
 # resource "cicada_secret_mapping" "vault_prod" {
-#   name         = "tf-vault-prod"
-#   provider_id  = cicada_secret_provider.vault.id
-#   mode         = "Map" # the KV secret at `path` holds every name
-#   path         = "secret/cicada"
-#   environments = ["prod"]
+#   name        = "tf-vault-prod"
+#   environment = cicada_environment.prod.id
+#   provider_id = cicada_secret_provider.vault.id
+#   mode        = "Map" # the KV secret at `path` holds every name
+#   path        = "secret/cicada"
 # }
 
 # Sync filesystems from git. The provider is the git host (base
@@ -130,13 +137,13 @@ data "cicada_node" "env_interpolated" {
   filesystem   = cicada_filesystem.app.id
   path         = "/config/app.env"
   interpolated = true
-  environments = ["prod"]
+  environments = [cicada_environment.prod.name]
   depends_on   = [cicada_node.env, cicada_secret.db_password]
 }
 
 data "cicada_secret" "by_name" {
   name        = "DB_PASSWORD"
-  environment = "prod"
+  environment = cicada_environment.prod.id # id or name both work
   depends_on  = [cicada_secret.db_password]
 }
 
@@ -157,7 +164,7 @@ data "cicada_encryption_key" "by_name" {
 
 data "cicada_device" "manual" { id = cicada_device.manual.id }
 data "cicada_onboarding_key" "app" { id = cicada_onboarding_key.app.id }
-data "cicada_environments" "all" { depends_on = [cicada_secret.db_password, cicada_policy.app_readers] }
+data "cicada_environments" "all" { depends_on = [cicada_environment.prod] }
 
 output "interpolated_env" {
   value     = data.cicada_node.env_interpolated.data

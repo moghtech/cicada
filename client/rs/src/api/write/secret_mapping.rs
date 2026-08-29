@@ -5,6 +5,8 @@ use typeshare::typeshare;
 use crate::{
   api::write::CicadaWriteRequest,
   entities::{
+    U64,
+    environment::EnvironmentId,
     secret_mapping::{
       SecretMappingId, SecretMappingMode, SecretMappingRecord,
     },
@@ -28,9 +30,9 @@ use crate::{
 pub fn create_secret_mapping() {}
 
 /// Create a secret mapping: one resolution rule on a secret
-/// provider — which remote location (mode + path) serves which
-/// secret environments. The mapping is verified against the
-/// remote store before it is created. Admin only.
+/// provider — which remote location (mode + path) serves the
+/// environment. The mapping is verified against the remote store
+/// before it is created. Admin only.
 /// Response: [CreateSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -39,10 +41,17 @@ pub fn create_secret_mapping() {}
 #[response(CreateSecretMappingResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateSecretMapping {
-  /// The name of the secret mapping
+  /// The name of the secret mapping.
+  /// Must be unique within its environment.
   pub name: String,
+  /// The environment this mapping serves.
+  pub environment: EnvironmentId,
   /// The secret provider the mapping resolves through.
   pub provider: SecretProviderId,
+  /// The mapping's place in the environment's fallback chain:
+  /// local secrets first, then mappings by ascending position
+  /// (creation order breaks ties), first match wins. Default: `0`.
+  pub position: Option<U64>,
   /// How variable names map onto the remote store.
   /// Default: `Map`.
   pub mode: Option<SecretMappingMode>,
@@ -56,10 +65,6 @@ pub struct CreateSecretMapping {
   /// Path mode, Vault providers only (optional). The key within
   /// each fetched KV secret holding the value. Default: `value`.
   pub field: Option<String>,
-  /// The secret environments this mapping serves. An environment
-  /// can be claimed by at most one mapping.
-  #[serde(default)]
-  pub environments: Vec<String>,
 }
 
 /// Response for [CreateSecretMapping].
@@ -96,9 +101,16 @@ pub struct UpdateSecretMapping {
   /// The name of the secret mapping
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
+  /// Move the mapping into another environment.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub environment: Option<EnvironmentId>,
   /// Move the mapping onto another secret provider.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<SecretProviderId>,
+  /// Update the mapping's place in the environment's fallback
+  /// chain.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub position: Option<U64>,
   /// Update how variable names map onto the remote store.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub mode: Option<SecretMappingMode>,
@@ -110,9 +122,6 @@ pub struct UpdateSecretMapping {
   /// it (back to the `value` default).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub field: Option<String>,
-  /// Replace the secret environments this mapping serves.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub environments: Option<Vec<String>>,
 }
 
 /// Response for [UpdateSecretMapping].
@@ -175,9 +184,9 @@ pub struct TestSecretMappingResponse {
 )]
 pub fn delete_secret_mapping() {}
 
-/// Delete a secret mapping, freeing its environments (they
-/// resolve local-only again). Mappings are configuration and
-/// delete directly, without an archive stop. Admin only.
+/// Delete a secret mapping (its environment falls back to the
+/// remaining chain). Mappings are configuration and delete
+/// directly, without an archive stop. Admin only.
 /// Response: [DeleteSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

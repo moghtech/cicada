@@ -28,17 +28,28 @@ import EnvironmentSelector, {
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 
-export default function SecretsPage() {
-  useSetTitle("Secrets");
+export default function SecretsPage({
+  environment,
+}: {
+  /** Restrict the table to one environment (the environment
+   * page's local secrets list): the filter is fixed, and creates
+   * are locked to it. */
+  environment?: string;
+}) {
+  useSetTitle(environment ? undefined : "Secrets");
 
   const inv = useInvalidate();
 
-  // Environment filter, synced to the url query
-  // (`/secrets?environments=a,b`). Empty shows all.
+  // Environment filter (by id), synced to the url query
+  // (`/secrets?environments=a,b`) — except on an environment page,
+  // where the filter is the page's environment. Empty shows all.
   const [searchParams, setSearchParams] = useSearchParams();
   const environments = useMemo(
-    () => searchParams.get("environments")?.split(",").filter(Boolean) ?? [],
-    [searchParams],
+    () =>
+      environment
+        ? [environment]
+        : (searchParams.get("environments")?.split(",").filter(Boolean) ?? []),
+    [searchParams, environment],
   );
   const setEnvironments = (environments: string[]) =>
     setSearchParams(
@@ -63,7 +74,7 @@ export default function SecretsPage() {
   // Per environment read / write access of the current user.
   const { data: environmentAccess } = useRead("ListEnvironments", { limit: 0 });
   const canWrite = (environment: string) =>
-    environmentAccess?.find((e) => e.name === environment)?.write ?? false;
+    environmentAccess?.find((e) => e.id === environment)?.write ?? false;
   const byId = useMemo(
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
@@ -98,7 +109,9 @@ export default function SecretsPage() {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="secrets-table-v1"
+        tableKey={
+          environment ? "environment-secrets-table-v1" : "secrets-table-v1"
+        }
         data={data ?? []}
         selectOptions={{
           selectKey: (row) => row.id,
@@ -124,50 +137,41 @@ export default function SecretsPage() {
               </Group>
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Environment" />
-            ),
-            accessorKey: "environment",
-            cell: ({ row }) =>
-              !canWrite(row.original.environment) ? (
-                <Text>{row.original.environment}</Text>
-              ) : (
-                <EnvironmentSelector
-                  // Uncontrolled: typing edits locally, the change is
-                  // committed on select / Enter / blur. The key resets
-                  // the field when the secret's environment updates.
-                  key={row.original.environment}
-                  defaultValue={row.original.environment}
-                  onOptionSubmit={(environment) =>
-                    environment !== row.original.environment &&
-                    updateSecret({ id: row.original.id, environment })
-                  }
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      const environment = e.currentTarget.value.trim();
-                      if (
-                        environment &&
-                        environment !== row.original.environment
-                      ) {
-                        updateSecret({ id: row.original.id, environment });
-                      }
-                    }
-                  }}
-                  onBlur={(e) => {
-                    const environment = e.currentTarget.value.trim();
-                    if (
-                      environment &&
-                      environment !== row.original.environment
-                    ) {
-                      updateSecret({ id: row.original.id, environment });
-                    }
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                  styles={{ input: { width: 150 } }}
-                />
-              ),
-          },
+          // On an environment page the environment is given by
+          // context; the standalone tab shows (and can move) it.
+          ...(environment
+            ? []
+            : [
+                {
+                  header: ({ column }: any) => (
+                    <SortableHeader column={column} title="Environment" />
+                  ),
+                  accessorKey: "environment_name",
+                  cell: ({ row }: any) =>
+                    !canWrite(row.original.environment) ? (
+                      <Text>{row.original.environment_name}</Text>
+                    ) : (
+                      <EnvironmentSelector
+                        // Uncontrolled: the change commits on select.
+                        // The key resets the field when the secret's
+                        // environment updates.
+                        key={row.original.environment}
+                        defaultValue={row.original.environment}
+                        allowDeselect={false}
+                        onChange={(environment) => {
+                          if (
+                            environment &&
+                            environment !== row.original.environment
+                          ) {
+                            updateSecret({ id: row.original.id, environment });
+                          }
+                        }}
+                        onClick={(e: React.MouseEvent) => e.stopPropagation()}
+                        styles={{ input: { width: 150 } }}
+                      />
+                    ),
+                },
+              ]),
           {
             header: "Data",
             accessorKey: "id",
@@ -175,7 +179,7 @@ export default function SecretsPage() {
               <EditSecretModal
                 id={row.original.id}
                 name={row.original.name}
-                environment={row.original.environment}
+                environment={row.original.environment_name ?? ""}
                 write={canWrite(row.original.environment)}
               />
             ),
@@ -265,7 +269,7 @@ export default function SecretsPage() {
   return (
     <>
       <Group>
-        <CreateSecret />
+        <CreateSecret environment={environment} />
         <ConfirmDelete
           name=""
           entityType="Secrets"
@@ -289,12 +293,14 @@ export default function SecretsPage() {
             </>
           }
         />
-        <EnvironmentMultiSelector
-          value={environments}
-          onChange={setEnvironments}
-          placeholder="All environments"
-          w={{ base: "100%", sm: 300 }}
-        />
+        {!environment && (
+          <EnvironmentMultiSelector
+            value={environments}
+            onChange={setEnvironments}
+            placeholder="All environments"
+            w={{ base: "100%", sm: 300 }}
+          />
+        )}
         <SearchInput value={search} onSearch={setSearch} />
 
         <TablePagination page={page} setPage={setPage} count={data?.length} />

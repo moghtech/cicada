@@ -24,6 +24,7 @@ type ArchivedType =
   | "Filesystem"
   | "Folder"
   | "File"
+  | "Environment"
   | "Secret"
   | "Secret Provider"
   | "Filesystem Provider"
@@ -51,10 +52,17 @@ type ArchivedRow = {
    * the nodes on the filesystem. */
   folders?: number;
   files?: number;
+  /** Secrets in an archived environment (restored / deleted with it). */
+  secrets?: number;
 };
 
 /** What an archived item carries along, e.g. `2 folders, 3 files`. */
 const containsLabel = (row: ArchivedRow) => {
+  if (row.type === "Environment") {
+    return row.secrets
+      ? `${row.secrets} secret${row.secrets === 1 ? "" : "s"}`
+      : "Empty";
+  }
   if (row.type !== "Folder" && row.type !== "Filesystem") {
     return undefined;
   }
@@ -73,6 +81,7 @@ const TYPE_ICONS: Record<ArchivedType, (props: { size: string }) => ReactNode> =
     Filesystem: ICONS.Filesystem,
     Folder: ICONS.Folder,
     File: ICONS.File,
+    Environment: ICONS.Environment,
     Secret: ICONS.Secret,
     "Secret Provider": ICONS.SecretProvider,
     "Filesystem Provider": ICONS.FilesystemProvider,
@@ -123,6 +132,7 @@ export default function ArchivePage() {
 
   const { data: archivedFilesystems } = useRead("ListArchivedFilesystems", { limit: 0 });
   const { data: archivedNodes } = useRead("ListArchivedNodes", { limit: 0 });
+  const { data: archivedEnvironments } = useRead("ListArchivedEnvironments", { limit: 0 });
   const { data: archivedSecrets } = useRead("ListArchivedSecrets", { limit: 0 });
   const isAdmin = useUser().data?.admin ?? false;
   const { data: archivedEncryptionKeys } = useRead(
@@ -169,11 +179,19 @@ export default function ArchivePage() {
         folders,
         files,
       })) ?? []),
+      ...(archivedEnvironments?.map(({ environment, secrets }) => ({
+        type: "Environment" as const,
+        id: environment.id,
+        name: environment.name,
+        location: "",
+        archived: environment.archived,
+        secrets: Number(secrets),
+      })) ?? []),
       ...(archivedSecrets?.map((secret) => ({
         type: "Secret" as const,
         id: secret.id,
         name: secret.name,
-        location: secret.environment,
+        location: secret.environment_name ?? "",
         archived: secret.archived,
       })) ?? []),
       ...(archivedSecretProviders?.map((provider) => ({
@@ -205,6 +223,7 @@ export default function ArchivePage() {
   }, [
     archivedFilesystems,
     archivedNodes,
+    archivedEnvironments,
     archivedSecrets,
     archivedSecretProviders,
     archivedFilesystemProviders,
@@ -216,6 +235,7 @@ export default function ArchivePage() {
     inv(
       ["ListArchivedFilesystems"],
       ["ListArchivedNodes"],
+      ["ListArchivedEnvironments"],
       ["ListArchivedSecrets"],
       ["ListArchivedEncryptionKeys"],
       ["ListArchivedSecretProviders"],
@@ -253,6 +273,16 @@ export default function ArchivePage() {
       },
     },
   );
+  const { mutate: restoreEnvironment, isPending: restoreEnvironmentPending } =
+    useWrite("RestoreEnvironment", {
+      onSuccess: (environment) => {
+        notifications.show({
+          message: `Restored environment ${environment.name}.`,
+          color: "green",
+        });
+        invalidateArchive();
+      },
+    });
   const { mutate: restoreSecret, isPending: restoreSecretPending } = useWrite(
     "RestoreSecret",
     {
@@ -323,6 +353,10 @@ export default function ArchivePage() {
         purged(`${deleted.length} node${deleted.length === 1 ? "" : "s"}`),
     },
   );
+  const { mutateAsync: purgeEnvironment, isPending: purgeEnvironmentPending } =
+    useWrite("DeleteEnvironment", {
+      onSuccess: (environment) => purged(`environment ${environment.name}`),
+    });
   const { mutateAsync: purgeSecret, isPending: purgeSecretPending } = useWrite(
     "DeleteSecret",
     {
@@ -350,6 +384,7 @@ export default function ArchivePage() {
   const purgePending =
     purgeFilesystemPending ||
     purgeNodePending ||
+    purgeEnvironmentPending ||
     purgeSecretPending ||
     purgeSecretProviderPending ||
     purgeFilesystemProviderPending ||
@@ -362,6 +397,8 @@ export default function ArchivePage() {
     switch (row.type) {
       case "Filesystem":
         return restoreFilesystem({ id: row.id });
+      case "Environment":
+        return restoreEnvironment({ id: row.id });
       case "Secret":
         return restoreSecret({ id: row.id });
       case "Secret Provider":
@@ -377,6 +414,7 @@ export default function ArchivePage() {
   const restorePending =
     restoreFilesystemPending ||
     restoreNodePending ||
+    restoreEnvironmentPending ||
     restoreSecretPending ||
     restoreSecretProviderPending ||
     restoreFilesystemProviderPending ||
@@ -386,6 +424,8 @@ export default function ArchivePage() {
     switch (row.type) {
       case "Filesystem":
         return await purgeFilesystem({ id: row.id });
+      case "Environment":
+        return await purgeEnvironment({ id: row.id });
       case "Secret":
         return await purgeSecret({ id: row.id });
       case "Secret Provider":
@@ -419,11 +459,22 @@ export default function ArchivePage() {
           </Text>
         ) : undefined;
       }
+      case "Environment": {
+        return row.secrets ? (
+          <Text>
+            The {row.secrets} secret{row.secrets === 1 ? "" : "s"} in the
+            environment (and its mappings) will be permanently deleted with
+            it.
+          </Text>
+        ) : (
+          <Text>The environment's mappings are deleted with it.</Text>
+        );
+      }
       case "Secret Provider":
         return (
           <Text>
-            The provider's mappings are deleted with it, freeing their
-            environments.
+            The provider's mappings are deleted with it; their environments
+            fall back to the remaining chain.
           </Text>
         );
       case "Filesystem Provider":

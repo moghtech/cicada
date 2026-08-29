@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use cicada_client::{
   api::read::SearchResponse,
   entities::{
@@ -14,13 +12,11 @@ use crate::db::{
   pool,
   row::{
     NODE_LIST_COLS, SECRET_LIST_COLS, encryption_key_record,
-    filesystem_record, node_list_item, policy_record,
+    environment_record, filesystem_record, node_list_item,
     secret_list_item, secret_provider_record,
   },
   sql::{ids_uuid, like_pattern, query_dyn},
 };
-use cicada_client::entities::typeid::ResourceId as _;
-use uuid::Uuid;
 
 /// Top name matches for the keyword per category, matched and
 /// ranked in SQL via pg_trgm (the `*_trgm` indexes): a name matches
@@ -42,6 +38,7 @@ pub async fn search(
   if keyword.is_empty() {
     return Ok(SearchResponse {
       encryption_keys: Vec::new(),
+      environments: Vec::new(),
       secrets: Vec::new(),
       secret_providers: Vec::new(),
       filesystem_providers: Vec::new(),
@@ -57,6 +54,7 @@ pub async fn search(
 
   let (
     encryption_keys,
+    environments,
     secret_providers,
     filesystem_providers,
     secret_mappings,
@@ -67,6 +65,15 @@ pub async fn search(
   ) = tokio::try_join!(
     query_dyn(format!(
       "SELECT * FROM encryption_keys
+         WHERE archived IS NULL
+           AND (name ILIKE $1 OR name % $2)
+         {RANKING}"
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .fetch_all(pool()),
+    query_dyn(format!(
+      "SELECT * FROM environments
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
@@ -96,7 +103,7 @@ pub async fn search(
       "SELECT *, {} FROM secret_mappings
          WHERE (name ILIKE $1 OR name % $2)
          {RANKING}",
-      crate::db::query::secret_mapping::environments_col(
+      crate::db::query::secret_mapping::environment_name_col(
         "secret_mappings",
       )
     ))
@@ -104,10 +111,11 @@ pub async fn search(
     .bind(keyword.clone())
     .fetch_all(pool()),
     query_dyn(format!(
-      "SELECT {SECRET_LIST_COLS} FROM secrets
+      "SELECT {SECRET_LIST_COLS}, {} FROM secrets
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
-         {RANKING}"
+         {RANKING}",
+      crate::db::query::secret::environment_name_col("secrets")
     ))
     .bind(pattern.clone())
     .bind(keyword.clone())
@@ -163,6 +171,10 @@ pub async fn search(
       .into_iter()
       .map(encryption_key_entity)
       .collect(),
+    environments: environments
+      .iter()
+      .map(environment_record)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
     secrets: secrets
       .iter()
       .map(secret_list_item)
@@ -231,45 +243,16 @@ fn encryption_key_entity(
   }
 }
 
-/// Assemble [PolicyRecord]s from matched rows, with filesystem id
-/// vecs hydrated from the policy join table.
+/// Assemble [PolicyRecord]s from matched rows, with filesystem /
+/// environment id vecs hydrated from the policy join tables.
 async fn hydrate_policies(
   rows: Vec<PgRow>,
 ) -> mogh_error::Result<
   Vec<cicada_client::entities::policy::PolicyRecord>,
 > {
-  use sqlx::Row as _;
-  if rows.is_empty() {
-    return Ok(Vec::new());
-  }
-  let ids = rows
-    .iter()
-    .map(|row| row.try_get::<Uuid, _>("id"))
-    .collect::<sqlx::Result<Vec<_>>>()
-    .context("Failed to read policy ids from search rows")?;
-
-  let mut filesystems: HashMap<Uuid, Vec<FilesystemId>> =
-    HashMap::new();
-  for (policy_id, filesystem_id) in
-    sqlx::query_as::<_, (Uuid, Uuid)>(
-      "SELECT policy_id, filesystem_id FROM policy_filesystems WHERE policy_id = ANY($1)",
-    )
-    .bind(&ids)
-    .fetch_all(pool())
+  let mut conn = pool()
+    .acquire()
     .await
-    .context("Failed to query policy filesystems for search")?
-  {
-    filesystems
-      .entry(policy_id)
-      .or_default()
-      .push(FilesystemId::from_u128(filesystem_id.as_u128()));
-  }
-
-  rows
-    .iter()
-    .zip(ids)
-    .map(|(row, id)| {
-      policy_record(row, filesystems.remove(&id).unwrap_or_default())
-    })
-    .collect()
+    .context("Failed to acquire database connection")?;
+  crate::db::query::policy::hydrate_policies(&mut conn, rows).await
 }

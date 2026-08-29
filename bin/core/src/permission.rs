@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::http::StatusCode;
 use cicada_client::entities::{
   checkpoint::CheckpointTarget,
+  environment::EnvironmentId,
   filesystem::{FilesystemId, FilesystemRecord},
   filesystem_provider::FilesystemProviderId,
 };
@@ -100,11 +101,15 @@ pub async fn ensure_client_filesystem_permission(
   )
 }
 
-/// Resolves the interpolation settings on a request into
-/// the [Interpolation] to decrypt nodes with, checking the client
-/// is granted every requested environment by policy.
+/// Resolves the interpolation settings on a request into the
+/// [Interpolation] to decrypt nodes with: the requested
+/// environment names resolve to active environment ids (request
+/// order kept), and the client must be granted every requested
+/// environment by policy.
 ///
-/// The environment check only applies when interpolating.
+/// The check only applies when interpolating. For admins, names
+/// with no active environment simply resolve to nothing; for other
+/// clients they are denied (no policy can grant them).
 pub async fn client_interpolation(
   client: &Client,
   interpolated: bool,
@@ -113,49 +118,52 @@ pub async fn client_interpolation(
   if !interpolated {
     return Ok(Interpolation::Disabled);
   }
-  ensure_client_environments_permission(client, &environments)
-    .await?;
-  Ok(Interpolation::Enabled { environments })
-}
-
-/// Every requested environment must be granted by some enabled
-/// policy applying to the client. Admins bypass this.
-pub async fn ensure_client_environments_permission(
-  client: &Client,
-  environments: &[String],
-) -> mogh_error::Result<()> {
   if environments.is_empty() {
-    return Ok(());
+    return Ok(Interpolation::Enabled {
+      environments: Vec::new(),
+    });
   }
-  if let Client::User(user) = client
-    && user.admin
-  {
-    return Ok(());
-  }
-
-  let allowed = list_policies_for_client(client)
+  let by_name: HashMap<String, EnvironmentId> =
+    crate::db::query::environment::resolve_environment_names(
+      &environments,
+    )
     .await?
     .into_iter()
-    .flat_map(|p| p.environments)
-    .collect::<HashSet<_>>();
+    .map(|environment| (environment.name, environment.id))
+    .collect();
 
-  let denied = environments
-    .iter()
-    .filter(|environment| !allowed.contains(*environment))
-    .cloned()
-    .collect::<Vec<_>>();
-
-  if denied.is_empty() {
-    return Ok(());
+  let admin = matches!(client, Client::User(user) if user.admin);
+  if !admin {
+    let allowed = list_policies_for_client(client)
+      .await?
+      .into_iter()
+      .flat_map(|p| p.environments)
+      .map(|id| id.0)
+      .collect::<HashSet<_>>();
+    let denied = environments
+      .iter()
+      .filter(|name| {
+        !by_name.get(*name).is_some_and(|id| allowed.contains(&id.0))
+      })
+      .cloned()
+      .collect::<Vec<_>>();
+    if !denied.is_empty() {
+      return Err(
+        mogh_error::anyhow::anyhow!(
+          "Permission denied for environments: {}",
+          denied.join(", ")
+        )
+        .status_code(StatusCode::FORBIDDEN),
+      );
+    }
   }
 
-  Err(
-    mogh_error::anyhow::anyhow!(
-      "Permission denied for environments: {}",
-      denied.join(", ")
-    )
-    .status_code(StatusCode::FORBIDDEN),
-  )
+  Ok(Interpolation::Enabled {
+    environments: environments
+      .iter()
+      .filter_map(|name| by_name.get(name).cloned())
+      .collect(),
+  })
 }
 
 /// The environments a client can read / write secrets in.
@@ -166,17 +174,17 @@ pub struct SecretAccess {
 }
 
 impl SecretAccess {
-  pub fn can_read(&self, environment: &str) -> bool {
+  pub fn can_read(&self, environment: &EnvironmentId) -> bool {
     self
       .read
       .as_ref()
-      .is_none_or(|read| read.contains(environment))
+      .is_none_or(|read| read.contains(&environment.0))
   }
-  pub fn can_write(&self, environment: &str) -> bool {
+  pub fn can_write(&self, environment: &EnvironmentId) -> bool {
     self
       .write
       .as_ref()
-      .is_none_or(|write| write.contains(environment))
+      .is_none_or(|write| write.contains(&environment.0))
   }
 }
 
@@ -198,12 +206,14 @@ pub async fn client_secret_access(
   let policies = list_policies_for_client(client).await?;
   let read = policies
     .iter()
-    .flat_map(|p| p.environments.iter().cloned())
+    .flat_map(|p| p.environments.iter())
+    .map(|id| id.0.clone())
     .collect::<HashSet<_>>();
   let write = policies
     .into_iter()
     .filter(|p| p.secret_write)
     .flat_map(|p| p.environments)
+    .map(|id| id.0)
     .collect::<HashSet<_>>();
   Ok(SecretAccess {
     read: Some(read),
@@ -215,18 +225,22 @@ pub async fn client_secret_access(
 /// secrets in the environment. See [client_secret_access].
 pub async fn ensure_client_secret_permission(
   client: &Client,
-  environment: &str,
+  environment: &EnvironmentId,
   write: bool,
 ) -> mogh_error::Result<()> {
-  ensure_client_secret_permissions(client, &[environment], write)
-    .await
+  ensure_client_secret_permissions(
+    client,
+    std::slice::from_ref(environment),
+    write,
+  )
+  .await
 }
 
 /// [ensure_client_secret_permission] for many environments at once,
 /// eg. when moving a secret between environments.
 pub async fn ensure_client_secret_permissions(
   client: &Client,
-  environments: &[&str],
+  environments: &[EnvironmentId],
   write: bool,
 ) -> mogh_error::Result<()> {
   let access = client_secret_access(client).await?;
@@ -238,8 +252,8 @@ pub async fn ensure_client_secret_permissions(
 
   let denied = environments
     .iter()
-    .filter(|environment| !allowed.contains(**environment))
-    .map(|environment| environment.to_string())
+    .filter(|environment| !allowed.contains(&environment.0))
+    .map(|environment| environment.0.clone())
     .collect::<Vec<_>>();
 
   if denied.is_empty() {

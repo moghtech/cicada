@@ -267,7 +267,7 @@ pub fn read_kv_secret() {}
   post,
   path = "/secret/data/{path}",
   tag = TAG,
-  description = "Create or update the secret at `<environment>/<name>` (PUT and PATCH are also accepted). Every write appends a checkpoint, becoming the next version. The environment map path is read only.",
+  description = "Create or update the secret at `<environment>/<name>` (PUT and PATCH are also accepted). The environment must already exist (it carries the encryption key; create it over the native api first). Every write appends a checkpoint, becoming the next version. The environment map path is read only.",
   request_body(content = KvWriteBody),
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),

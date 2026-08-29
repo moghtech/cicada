@@ -6,11 +6,12 @@ import {
   validateMappingPath,
 } from "@/secret-provider";
 import SecretProviderSelector from "@/components/secret-provider-selector";
-import { EnvironmentMultiSelector } from "@/components/environment-selector";
+import EnvironmentSelector from "@/components/environment-selector";
 import {
   ActionIcon,
   Button,
   Group,
+  NumberInput,
   Popover,
   Select,
   Stack,
@@ -27,29 +28,37 @@ import { useState } from "react";
 
 type CreateSecretMappingValues = {
   name: string;
+  environment: string;
   provider: string;
+  position: number;
   mode: Types.SecretMappingMode;
   path: string;
   field: string;
-  environments: string[];
 };
 
 const EMPTY_DRAFT: CreateSecretMappingValues = {
   name: "",
+  environment: "",
   provider: "",
+  position: 0,
   mode: Types.SecretMappingMode.Map,
   path: "",
   field: "",
-  environments: [],
 };
 
-export default function CreateSecretMapping() {
+export default function CreateSecretMapping({
+  environment,
+}: {
+  /** Lock the mapping to this environment (the environment page's
+   * mappings list): the selector is fixed and disabled. */
+  environment?: string;
+}) {
   const [opened, { open, close, toggle }] = useDisclosure(false);
   useShiftKeyListener("N", () => open());
   // The dropdown unmounts on close, so the in-progress mapping
   // lives here (persisted) and is restored when reopened.
   const [draft, setDraft] = useLocalStorage<CreateSecretMappingValues>({
-    key: "create-secret-mapping-draft-v1",
+    key: "create-secret-mapping-draft-v2",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -76,6 +85,7 @@ export default function CreateSecretMapping() {
           close={close}
           draft={draft}
           setDraft={setDraft}
+          lockedEnvironment={environment}
         />
       </Popover.Dropdown>
     </Popover>
@@ -86,10 +96,12 @@ function CreateSecretMappingForm({
   close,
   draft,
   setDraft,
+  lockedEnvironment,
 }: {
   close: () => void;
   draft: CreateSecretMappingValues;
   setDraft: (draft: CreateSecretMappingValues) => void;
+  lockedEnvironment?: string;
 }) {
   const inv = useInvalidate();
   const { mutate: createSecretMapping, isPending } = useWrite(
@@ -100,7 +112,7 @@ function CreateSecretMappingForm({
           message: "Created secret mapping.",
           color: "green",
         });
-        inv(["ListSecretMappings"], ["ListEnvironments"]);
+        inv(["ListSecretMappings"]);
         setDraft(EMPTY_DRAFT);
         close();
       },
@@ -117,9 +129,15 @@ function CreateSecretMappingForm({
   ).data?.kind;
   const form = useForm<CreateSecretMappingValues>({
     mode: "uncontrolled",
-    initialValues: { ...EMPTY_DRAFT, ...draft },
+    initialValues: {
+      ...EMPTY_DRAFT,
+      ...draft,
+      ...(lockedEnvironment ? { environment: lockedEnvironment } : {}),
+    },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
+      environment: (environment) =>
+        environment ? null : "Environment is required",
       provider: (provider) => (provider ? null : "Provider is required"),
       path: (path, values) => validateMappingPath(path, kind, values.mode),
     },
@@ -150,11 +168,12 @@ function CreateSecretMappingForm({
           onSubmit={form.onSubmit((values) =>
             createSecretMapping({
               name: values.name,
+              environment: values.environment,
               provider: values.provider,
+              position: values.position,
               mode: values.mode,
               path: values.path.trim() || undefined,
               field: values.field.trim() || undefined,
-              environments: values.environments,
             }),
           )}
         />
@@ -175,7 +194,7 @@ function CreateSecretMappingForm({
       </Group>
       <Text size="sm" c="dimmed">
         One resolution rule on a secret provider: which remote location
-        serves which secret environments.
+        serves the environment.
       </Text>
       <TextInput
         {...form.getInputProps("name")}
@@ -184,6 +203,21 @@ function CreateSecretMappingForm({
         label="Name"
         placeholder="Enter name"
         key={form.key("name")}
+      />
+      <EnvironmentSelector
+        {...form.getInputProps("environment")}
+        label="Environment"
+        description="The environment the mapping serves. Names no local secret resolves fall through the environment's mappings in position order."
+        disabled={!!lockedEnvironment}
+        comboboxProps={{ withinPortal: false }}
+        key={form.key("environment")}
+      />
+      <NumberInput
+        {...form.getInputProps("position")}
+        label="Position"
+        description="The mapping's place in the environment's fallback chain: lower positions resolve first."
+        min={0}
+        key={form.key("position")}
       />
       <SecretProviderSelector
         label="Provider"
@@ -234,13 +268,6 @@ function CreateSecretMappingForm({
           key={form.key("field")}
         />
       )}
-      <EnvironmentMultiSelector
-        {...form.getInputProps("environments")}
-        label="Environments"
-        description="The secret environments the mapping serves. An environment can only be claimed by one mapping."
-        key={form.key("environments")}
-        comboboxProps={{ withinPortal: false }}
-      />
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"

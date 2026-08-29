@@ -135,7 +135,7 @@ const SecretProvidersPage = () => {
                 </List>
               </>
             }
-            note="The providers move to the Archive, where they can be restored or permanently deleted. Their mappings stop resolving but keep their environment claims until the provider is permanently deleted."
+            note="The providers move to the Archive, where they can be restored or permanently deleted. Their mappings stop resolving but stay configured until the provider is permanently deleted."
           />
         )}
         <SearchInput value={search} onSearch={setSearch} />

@@ -14,9 +14,13 @@ resource "cicada_filesystem" "app" {
   interpolation = "CurlyBrackets"
 }
 
+resource "cicada_environment" "prod" {
+  name = "prod"
+}
+
 resource "cicada_secret" "db_password" {
   name        = "DB_PASSWORD"
-  environment = "prod"
+  environment = cicada_environment.prod.id
   data        = var.db_password
 }
 
@@ -32,7 +36,7 @@ resource "cicada_policy" "app_servers" {
   name         = "app-servers"
   groups       = ["app-servers"]
   filesystems  = [cicada_filesystem.app.id]
-  environments = ["prod"]
+  environments = [cicada_environment.prod.id]
 }
 
 resource "cicada_onboarding_key" "app_servers" {

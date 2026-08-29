@@ -4,7 +4,7 @@ import {
   mappingPathInput,
   validateMappingPath,
 } from "@/secret-provider";
-import { EnvironmentMultiSelector } from "@/components/environment-selector";
+import EnvironmentSelector from "@/components/environment-selector";
 import SecretProviderSelector from "@/components/secret-provider-selector";
 import {
   useInvalidate,
@@ -15,9 +15,9 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
-  Badge,
   Button,
   Group,
+  NumberInput,
   Select,
   Stack,
   Text,
@@ -35,7 +35,7 @@ import {
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
-import ResourceLink from "@/components/resource-link";
+import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 
 export default function SecretMappingPage() {
   const { secretMapping: _secretMapping } = useParams() as {
@@ -54,11 +54,7 @@ export default function SecretMappingPage() {
   useSetTitle(mapping?.name + " | Mappings");
 
   const invalidate = () =>
-    inv(
-      ["ListSecretMappings"],
-      ["GetSecretMapping"],
-      ["ListEnvironments"],
-    );
+    inv(["ListSecretMappings"], ["GetSecretMapping"]);
 
   const { mutateAsync: updateMapping } = useWrite("UpdateSecretMapping", {
     onSuccess: () => {
@@ -94,7 +90,7 @@ export default function SecretMappingPage() {
           message: "Deleted secret mapping.",
           color: "green",
         });
-        nav("/secrets?tab=mappings");
+        nav("/secrets?tab=environments");
       },
     },
   );
@@ -105,7 +101,10 @@ export default function SecretMappingPage() {
       error={!mapping ? "Secret Mapping could not be found." : undefined}
     >
       {mapping && (
-        <EntityPage title={mapping.name} backTo="/secrets?tab=mappings">
+        <EntityPage
+          title={mapping.name}
+          backTo={`/environments/${mapping.environment}`}
+        >
           <EntityHeader
             name={mapping.name}
             state="Secret Mapping"
@@ -122,7 +121,7 @@ export default function SecretMappingPage() {
                 <ConfirmDelete
                   entityType="Secret Mapping"
                   name={mapping.name}
-                  note="The mapping is deleted immediately and its claimed environments are freed. This cannot be undone."
+                  note="The mapping is deleted immediately; its environment falls back to the remaining chain. This cannot be undone."
                   onConfirm={async () => deleteMapping({ id: mapping.id })}
                   loading={deletePending}
                   iconOnly
@@ -149,17 +148,19 @@ export default function SecretMappingPage() {
 /** The fields UpdateSecretMapping can change: only edited ones are
  * sent, so an untouched field stays as-is on the server. */
 type ConfigUpdate = {
+  environment?: string;
   provider?: string;
+  position?: number;
   mode?: Types.SecretMappingMode;
   path?: string;
   /** Empty string clears back to the server's `value` default. */
   field?: string;
-  environments?: string[];
 };
 
 /** The mapping's resolution rule, editable for admins: the
- * provider it resolves through, the remote location (mode + path
- * + field), and the environments it claims. */
+ * environment it serves (and its place in that environment's
+ * fallback chain), the provider it resolves through, and the
+ * remote location (mode + path + field). */
 function Config({
   mapping,
   editable,
@@ -179,11 +180,12 @@ function Config({
   const [edit, setEdit] = useState<ConfigUpdate>({});
   const [saving, setSaving] = useState(false);
 
+  const environment = edit.environment ?? mapping.environment;
   const provider = edit.provider ?? mapping.provider;
+  const position = edit.position ?? Number(mapping.position);
   const mode = edit.mode ?? mapping.mode;
   const path = edit.path ?? mapping.path;
   const field = edit.field ?? mapping.field ?? "";
-  const environments = edit.environments ?? mapping.environments;
 
   // The provider record's kind drives the path / field labels.
   const kind = useRead("GetSecretProvider", { id: provider }).data?.kind;
@@ -196,14 +198,20 @@ function Config({
   const dirty = (Object.keys(edit) as (keyof ConfigUpdate)[]).some(
     (key) =>
       JSON.stringify(edit[key]) !==
-      JSON.stringify(key === "field" ? (mapping.field ?? "") : mapping[key]),
+      JSON.stringify(
+        key === "field"
+          ? (mapping.field ?? "")
+          : key === "position"
+            ? Number(mapping.position)
+            : mapping[key],
+      ),
   );
 
   return (
     <Section
       title="Configuration"
       icon={<ICONS.Config size="1.3rem" />}
-      description="Which remote location on the provider serves which secret environments. Names interpolated with a claimed environment resolve through the mapping, unless a local secret in the environment matches first."
+      description="Which remote location on the provider serves the environment. Names interpolated with the environment resolve through its mapping chain in position order, unless a local secret matches first."
       actions={
         editable && (
           <>
@@ -240,6 +248,23 @@ function Config({
       <Stack gap="md" maw={{ base: "100%", sm: 600 }}>
         {editable ? (
           <>
+            <EnvironmentSelector
+              label="Environment"
+              value={environment}
+              allowDeselect={false}
+              onChange={(environment) =>
+                environment && setEdit({ ...edit, environment })
+              }
+            />
+            <NumberInput
+              label="Position"
+              description="The mapping's place in the environment's fallback chain: lower positions resolve first."
+              min={0}
+              value={position}
+              onChange={(value) =>
+                setEdit({ ...edit, position: Number(value) || 0 })
+              }
+            />
             <SecretProviderSelector
               label="Provider"
               selected={provider}
@@ -282,15 +307,18 @@ function Config({
                 description="The key within each fetched KV secret holding the value. Empty: the `value` default."
               />
             )}
-            <EnvironmentMultiSelector
-              value={environments}
-              onChange={(environments) => setEdit({ ...edit, environments })}
-              label="Environments"
-              description="The secret environments the mapping serves. An environment can only be claimed by one mapping."
-            />
           </>
         ) : (
           <Stack gap="xs">
+            <InfoRow label="Environment">
+              <EnvironmentLink
+                id={mapping.environment}
+                name={mapping.environment_name}
+              />
+            </InfoRow>
+            <InfoRow label="Position">
+              {String(mapping.position)}
+            </InfoRow>
             <InfoRow label="Provider">
               <ResourceLink type="SecretProvider" id={mapping.provider} />
             </InfoRow>
@@ -307,19 +335,6 @@ function Config({
               mapping.mode === Types.SecretMappingMode.Path && (
                 <InfoRow label="Field">{mapping.field || "value"}</InfoRow>
               )}
-            <InfoRow label="Environments">
-              <Group gap="xs">
-                {mapping.environments.length ? (
-                  mapping.environments.map((environment) => (
-                    <Badge key={environment} variant="light">
-                      {environment}
-                    </Badge>
-                  ))
-                ) : (
-                  <Text c="dimmed">No environments claimed.</Text>
-                )}
-              </Group>
-            </InfoRow>
           </Stack>
         )}
         <Stack gap="xs">

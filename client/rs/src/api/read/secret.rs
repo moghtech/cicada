@@ -4,8 +4,9 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::secret::{
-    EnvironmentEntity, SecretEntity, SecretId, SecretListItem,
+  entities::{
+    environment::EnvironmentId,
+    secret::{SecretEntity, SecretId, SecretListItem},
   },
 };
 
@@ -32,10 +33,10 @@ pub fn list_secrets() {}
 #[response(ListSecretsResponse)]
 #[error(mogh_error::Error)]
 pub struct ListSecrets {
-  /// Only list secrets in these environments.
+  /// Only list secrets in these environments (by id).
   /// If empty, returns all available secrets.
   #[serde(default)]
-  pub environments: Vec<String>,
+  pub environments: Vec<EnvironmentId>,
   /// Only list entries whose name contains every term as a
   /// case insensitive substring. Empty: no name filter.
   #[serde(default)]
@@ -144,7 +145,7 @@ pub fn find_secret() {}
 pub struct FindSecret {
   /// secret name
   pub name: String,
-  /// secret environment
+  /// The secret's environment, by id or name
   pub environment: String,
 }
 
@@ -163,80 +164,6 @@ impl FindSecret {
 /// Response for [FindSecret].
 #[typeshare]
 pub type FindSecretResponse = SecretEntity;
-
-//
-
-#[cfg(feature = "utoipa")]
-#[utoipa::path(
-  post,
-  path = "/read/ListEnvironments",
-  description = "List the secret environments in use.",
-  request_body(content = ListEnvironments),
-  responses(
-    (status = 200, description = "List of environments", body = ListEnvironmentsResponse),
-    (status = 500, description = "Request failed", body = mogh_error::Serror)
-  ),
-)]
-pub fn list_environments() {}
-
-/// List the secret environments in use, across secrets and policies.
-/// Response: [ListEnvironmentsResponse].
-#[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[empty_traits(CicadaReadRequest)]
-#[response(ListEnvironmentsResponse)]
-#[error(mogh_error::Error)]
-pub struct ListEnvironments {
-  /// Only list entries whose name contains every term as a
-  /// case insensitive substring. Empty: no name filter.
-  #[serde(default)]
-  pub terms: Vec<String>,
-  /// Paginate, with `limit` items per page. Default: `50`.
-  /// An explicit `0` disables pagination, returning all items.
-  pub limit: Option<u32>,
-  /// The zero-indexed page to fetch. Default: `0` (the first page).
-  pub page: Option<u32>,
-}
-
-/// Response for [ListEnvironments].
-#[typeshare]
-pub type ListEnvironmentsResponse = Vec<EnvironmentEntity>;
-
-//
-
-#[cfg(feature = "utoipa")]
-#[utoipa::path(
-  post,
-  path = "/read/GetEnvironment",
-  description = "Get a secret environment by name",
-  request_body(content = GetEnvironment),
-  responses(
-    (status = 200, description = "The environment", body = GetEnvironmentResponse),
-    (status = 404, description = "No environment with given name in use", body = mogh_error::Serror),
-    (status = 500, description = "Request failed", body = mogh_error::Serror),
-  ),
-)]
-pub fn get_environment() {}
-
-/// Get a single secret environment by name, including the calling
-/// client's read / write access to it; cheaper than
-/// [ListEnvironments] when only one environment matters.
-/// Response: [GetEnvironmentResponse].
-#[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[empty_traits(CicadaReadRequest)]
-#[response(GetEnvironmentResponse)]
-#[error(mogh_error::Error)]
-pub struct GetEnvironment {
-  /// The environment name
-  pub name: String,
-}
-
-/// Response for [GetEnvironment].
-#[typeshare]
-pub type GetEnvironmentResponse = EnvironmentEntity;
 
 //
 

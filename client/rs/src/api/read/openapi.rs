@@ -34,13 +34,15 @@ use crate::api::read;
     read::list_checkpoints,
     read::get_checkpoint,
     read::get_checkpoint_info,
+    // ENVIRONMENT
+    read::list_environments,
+    read::get_environment,
+    read::list_archived_environments,
     // SECRET
     read::list_secrets,
     read::get_secret,
     read::get_secret_info,
     read::find_secret,
-    read::list_environments,
-    read::get_environment,
     read::list_archived_secrets,
     // SECRET PROVIDER
     read::list_secret_mappings,

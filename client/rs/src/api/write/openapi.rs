@@ -44,11 +44,16 @@ use crate::api::write;
     write::rotate_checkpoint_envelope_key,
     write::delete_checkpoint,
     write::batch_delete_checkpoints,
+    // ENVIRONMENT
+    write::create_environment,
+    write::update_environment,
+    write::delete_environment,
+    write::batch_delete_environments,
+    write::restore_environment,
     // SECRET
     write::create_secret,
     write::update_secret,
     write::update_secret_data,
-    write::update_secret_encryption_key,
     write::rotate_secret_envelope_key,
     write::delete_secret,
     write::batch_delete_secrets,

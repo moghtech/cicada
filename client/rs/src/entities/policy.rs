@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::entities::{Iso8601Timestamp, filesystem::FilesystemId};
+use crate::entities::{
+  Iso8601Timestamp, environment::EnvironmentId,
+  filesystem::FilesystemId,
+};
 
 /// Give groups access to filesystems and nodes
 #[typeshare]
@@ -19,7 +22,7 @@ pub struct PolicyRecord {
   /// Filesystems the groups can access.
   pub filesystems: Vec<FilesystemId>,
   /// Secret environments the groups can interpolate into files.
-  pub environments: Vec<String>,
+  pub environments: Vec<EnvironmentId>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
   pub filesystem_write: bool,

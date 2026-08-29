@@ -3,6 +3,7 @@ pub mod api_token;
 pub mod checkpoint;
 pub mod device;
 pub mod encryption_key;
+pub mod environment;
 pub mod filesystem;
 pub mod filesystem_provider;
 pub mod filesystem_source;

@@ -14,6 +14,9 @@ use cicada_client::entities::{
   },
   device::{DeviceId, DeviceRecord},
   encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
+  environment::{
+    ArchivedEnvironmentListItem, EnvironmentId, EnvironmentRecord,
+  },
   external_login::{ExternalLoginId, ExternalLoginRecord},
   filesystem::{
     ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
@@ -250,12 +253,11 @@ pub fn filesystem_record(
   // Selected by queries that include
   // query::filesystem::unrotated_nodes_col; rows without it
   // (plain RETURNING * write read-backs) yield 0.
-  let unrotated_nodes =
-    match r.try_get::<i64, _>("unrotated_nodes") {
-      Ok(count) => count as u64,
-      Err(sqlx::Error::ColumnNotFound(_)) => 0,
-      Err(e) => return Err(e.into()),
-    };
+  let unrotated_nodes = match r.try_get::<i64, _>("unrotated_nodes") {
+    Ok(count) => count as u64,
+    Err(sqlx::Error::ColumnNotFound(_)) => 0,
+    Err(e) => return Err(e.into()),
+  };
   Ok(FilesystemRecord {
     id: get_id::<FilesystemId>(r, "id")?,
     name: r.try_get("name")?,
@@ -378,6 +380,59 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
   })
 }
 
+/// The derived per-environment `unrotated_secrets` /
+/// `environment_name` columns are selected by queries that include
+/// query::environment::unrotated_secrets_col /
+/// query::secret::environment_name_col; rows without them (plain
+/// RETURNING * write read-backs) yield the default.
+fn opt_derived<'r, T: sqlx::Decode<'r, sqlx::Postgres>>(
+  r: &'r PgRow,
+  col: &str,
+) -> mogh_error::Result<Option<T>>
+where
+  T: sqlx::Type<sqlx::Postgres>,
+{
+  match r.try_get::<T, _>(col) {
+    Ok(value) => Ok(Some(value)),
+    Err(sqlx::Error::ColumnNotFound(_)) => Ok(None),
+    Err(e) => Err(e.into()),
+  }
+}
+
+pub fn environment_record(
+  r: &PgRow,
+) -> mogh_error::Result<EnvironmentRecord> {
+  let unrotated_secrets =
+    opt_derived::<i64>(r, "unrotated_secrets")?.unwrap_or(0);
+  Ok(EnvironmentRecord {
+    id: get_id::<EnvironmentId>(r, "id")?,
+    name: r.try_get("name")?,
+    description: r.try_get("description")?,
+    encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "encryption_key",
+    )?,
+    unrotated_secrets: unrotated_secrets as u64,
+    // Filled in per client by the api layer.
+    read: false,
+    write: false,
+    archived: get_opt_ts(r, "archived")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+/// An [environment_record] with the secret count computed by the
+/// archived environments query (`secrets` column).
+pub fn archived_environment_list_item(
+  r: &PgRow,
+) -> mogh_error::Result<ArchivedEnvironmentListItem> {
+  Ok(ArchivedEnvironmentListItem {
+    environment: environment_record(r)?,
+    secrets: r.try_get::<i64, _>("secrets")? as u64,
+  })
+}
+
 /// Columns for [secret_list_item] selects, excluding the
 /// data envelope (the old `OMIT data`).
 pub const SECRET_LIST_COLS: &str = "id, name, environment, description, \
@@ -389,7 +444,9 @@ pub fn secret_list_item(
   Ok(SecretListItem {
     id: get_id::<SecretId>(r, "id")?,
     name: r.try_get("name")?,
-    environment: r.try_get("environment")?,
+    environment: get_id::<EnvironmentId>(r, "environment")?,
+    environment_name: opt_derived::<String>(r, "environment_name")?
+      .unwrap_or_default(),
     description: r.try_get("description")?,
     encryption_key: get_opt_id::<EncryptionKeyId>(
       r,
@@ -407,6 +464,7 @@ pub fn secret_record(r: &PgRow) -> mogh_error::Result<SecretRecord> {
     id: item.id,
     name: item.name,
     environment: item.environment,
+    environment_name: item.environment_name,
     description: item.description,
     encryption_key: item.encryption_key,
     data: opt_encrypted_data(r)?,
@@ -478,24 +536,23 @@ pub fn secret_provider_record(
   })
 }
 
-/// A secret mapping row. Selects must include the aggregated
-/// `environments` column (see
-/// query::secret_mapping::environments_col) — the claims junction
-/// is the sole source of truth for a mapping's environments.
 pub fn secret_mapping_record(
   r: &PgRow,
 ) -> mogh_error::Result<SecretMappingRecord> {
   Ok(SecretMappingRecord {
     id: get_id::<SecretMappingId>(r, "id")?,
     name: r.try_get("name")?,
+    environment: get_id::<EnvironmentId>(r, "environment_id")?,
+    environment_name: opt_derived::<String>(r, "environment_name")?
+      .unwrap_or_default(),
     provider: get_id::<SecretProviderId>(r, "provider_id")?,
+    position: r.try_get::<i64, _>("position")? as u64,
     mode: r
       .try_get::<String, _>("mode")?
       .parse()
       .context("Invalid SecretMappingMode in database")?,
     path: r.try_get("path")?,
     field: r.try_get("field")?,
-    environments: r.try_get("environments")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -600,11 +657,12 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
   })
 }
 
-/// The policy filesystem id vec lives in a join table and is
-/// hydrated separately by the policy query module.
+/// The policy filesystem / environment id vecs live in join tables
+/// and are hydrated separately by the policy query module.
 pub fn policy_record(
   r: &PgRow,
   filesystems: Vec<FilesystemId>,
+  environments: Vec<EnvironmentId>,
 ) -> mogh_error::Result<PolicyRecord> {
   Ok(PolicyRecord {
     id: get_id::<PolicyId>(r, "id")?,
@@ -612,7 +670,7 @@ pub fn policy_record(
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
     filesystems,
-    environments: r.try_get("environments")?,
+    environments,
     filesystem_write: r.try_get("filesystem_write")?,
     secret_write: r.try_get("secret_write")?,
     created_at: get_ts(r, "created_at")?,

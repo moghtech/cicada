@@ -4,6 +4,7 @@ use cicada_client::entities::{
   EncryptedData, InterpolationMode,
   checkpoint::{CheckpointEntity, CheckpointRecord},
   encryption_key::{EncryptionKeyKind, EncryptionKeyRecord},
+  environment::EnvironmentId,
   node::{NodeEntity, NodeRecord},
   secret::{SecretEntity, SecretRecord},
 };
@@ -443,14 +444,15 @@ pub async fn rotate_envelope_key<A: AssociatedData>(
 /// Whether (and with which secret environments) to interpolate
 /// secrets into decrypted file contents.
 /// Construct via [crate::permission::client_interpolation]
-/// so the environments are permission checked.
+/// so the requested environment names are permission checked and
+/// resolved to active environment ids.
 #[derive(Debug, Clone, Default)]
 pub enum Interpolation {
   #[default]
   Disabled,
   Enabled {
     /// Applied in order, later environments win on name collisions.
-    environments: Vec<String>,
+    environments: Vec<EnvironmentId>,
   },
 }
 
@@ -612,10 +614,6 @@ pub fn base64url_to_array<const LENGTH: usize>(
   })
 }
 
-/// Re-encrypts the envelope keys of every checkpoint of `target`
-/// with the new master key, so rotating an entity off an encryption
-/// key does not leave its checkpoints pinning (and unrestorable
-/// without) the old key.
 /// Rotate every node of the filesystem (archived included) onto
 /// `new_key`, the filesystem-wide encryption key: each node's
 /// checkpoints move first, then the node's data envelope, so an
@@ -706,6 +704,102 @@ async fn rotate_node_onto_key(
   Ok(())
 }
 
+/// Rotate every secret of the environment (archived included) onto
+/// `new_key`, the environment-wide encryption key: each secret's
+/// checkpoints move first, then the secret's data envelope, so an
+/// interruption leaves the secret still marked (by its differing
+/// key) for the next run. Secrets that fail keep their previous
+/// key (the successfully rotated ones stay rotated) and the error
+/// reports the remainder — surfaced by the environment record's
+/// `unrotated_secrets` count, and finished by saving the key
+/// again. Returns the number of secrets rotated.
+pub async fn rotate_environment_encryption_key(
+  environment: &EnvironmentId,
+  new_key: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) -> mogh_error::Result<u32> {
+  // The target key must be usable before touching any rows.
+  encryption_keys()
+    .get_or_insert(&new_key.0)
+    .await
+    .map_err(|e| e.error.context("Encryption key is not usable"))?;
+  let secrets = crate::db::query::secret::list_unrotated_secrets(
+    environment,
+    new_key,
+  )
+  .await?;
+  let total = secrets.len() as u32;
+  let mut rotated = 0u32;
+  let mut first_error: Option<mogh_error::Error> = None;
+  for secret in secrets {
+    let name = secret.name.clone();
+    match rotate_secret_onto_key(secret, new_key).await {
+      Ok(()) => rotated += 1,
+      Err(e) => {
+        warn!(
+          "Failed to rotate secret '{name}' onto key '{}' | {:#}",
+          new_key.0, e.error
+        );
+        if first_error.is_none() {
+          first_error = Some(
+            e.error
+              .context(format!("Failed to rotate secret '{name}'"))
+              .into(),
+          );
+        }
+      }
+    }
+  }
+  if let Some(e) = first_error {
+    return Err(
+      e.error
+        .context(format!(
+          "Rotated {rotated} of {total} secrets; the rest keep \
+          their previous key. Fix the cause and save the \
+          environment's encryption key again to rotate the remainder"
+        ))
+        .into(),
+    );
+  }
+  Ok(rotated)
+}
+
+/// One secret of an environment-wide key rotation: checkpoints
+/// first, the secret row last, so the secret's differing key keeps
+/// it in the rotation set until everything under it has moved.
+async fn rotate_secret_onto_key(
+  secret: SecretRecord,
+  new_key: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) -> mogh_error::Result<()> {
+  let Some(data) = secret.data else {
+    return Ok(());
+  };
+  let old_key = secret
+    .encryption_key
+    .context("Secret has data but no encryption key")?;
+  rotate_checkpoint_encryption_keys(
+    cicada_client::entities::checkpoint::CheckpointTarget::Secret(
+      secret.id.clone(),
+    ),
+    &secret.id.0,
+    new_key,
+  )
+  .await?;
+  let data =
+    rotate_encryption_key(&old_key.0, data, &secret.id.0, &new_key.0)
+      .await?;
+  crate::db::query::secret::update_secret_data(
+    secret.id,
+    new_key.clone(),
+    data,
+  )
+  .await?;
+  Ok(())
+}
+
+/// Re-encrypts the envelope keys of every checkpoint of `target`
+/// with the new master key, so rotating an entity off an
+/// encryption key does not leave its checkpoints pinning (and
+/// unrestorable without) the old key.
 pub async fn rotate_checkpoint_encryption_keys(
   target: cicada_client::entities::checkpoint::CheckpointTarget,
   associated_data: &str,

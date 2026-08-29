@@ -24,6 +24,7 @@ pub mod api_key;
 pub mod checkpoint;
 pub mod device;
 pub mod encryption_key;
+pub mod environment;
 pub mod filesystem;
 pub mod filesystem_provider;
 pub mod node;
@@ -106,11 +107,17 @@ pub enum WriteRequest {
   DeleteCheckpoint(DeleteCheckpoint),
   BatchDeleteCheckpoints(BatchDeleteCheckpoints),
 
+  // ==== ENVIRONMENT ====
+  CreateEnvironment(CreateEnvironment),
+  UpdateEnvironment(UpdateEnvironment),
+  DeleteEnvironment(DeleteEnvironment),
+  BatchDeleteEnvironments(BatchDeleteEnvironments),
+  RestoreEnvironment(RestoreEnvironment),
+
   // ==== SECRET ====
   CreateSecret(CreateSecret),
   UpdateSecret(UpdateSecret),
   UpdateSecretData(UpdateSecretData),
-  UpdateSecretEncryptionKey(UpdateSecretEncryptionKey),
   RotateSecretEnvelopeKey(RotateSecretEnvelopeKey),
   DeleteSecret(DeleteSecret),
   BatchDeleteSecrets(BatchDeleteSecrets),
@@ -247,11 +254,20 @@ impl WriteRequest {
         return AuditTarget::ids(Checkpoint, &r.ids);
       }
 
+      // ==== ENVIRONMENT ====
+      CreateEnvironment(r) => AuditTarget::name(Environment, &r.name),
+      UpdateEnvironment(r) => AuditTarget::id(Environment, &r.id),
+      DeleteEnvironment(r) => AuditTarget::id(Environment, &r.id),
+      BatchDeleteEnvironments(r) => {
+        return AuditTarget::ids(Environment, &r.ids);
+      }
+      RestoreEnvironment(r) => AuditTarget::id(Environment, &r.id),
+
       // ==== SECRET ====
       CreateSecret(r) => {
         return [
           AuditTarget::name(Secret, &r.name),
-          AuditTarget::name(Environment, &r.environment),
+          AuditTarget::id(Environment, &r.environment),
         ]
         .into_iter()
         .flatten()
@@ -259,7 +275,6 @@ impl WriteRequest {
       }
       UpdateSecret(r) => AuditTarget::id(Secret, &r.id),
       UpdateSecretData(r) => AuditTarget::id(Secret, &r.id),
-      UpdateSecretEncryptionKey(r) => AuditTarget::id(Secret, &r.id),
       RotateSecretEnvelopeKey(r) => AuditTarget::id(Secret, &r.id),
       DeleteSecret(r) => AuditTarget::id(Secret, &r.id),
       BatchDeleteSecrets(r) => {
@@ -394,6 +409,7 @@ impl WriteRequest {
       | CreateFilesystem
       | CreateNode
       | CopyNode
+      | CreateEnvironment
       | CreateSecret
       | CreateFilesystemProvider
       | CreateSecretMapping
@@ -415,6 +431,8 @@ impl WriteRequest {
       | BatchDeleteNodes
       | DeleteCheckpoint
       | BatchDeleteCheckpoints
+      | DeleteEnvironment
+      | BatchDeleteEnvironments
       | DeleteSecret
       | BatchDeleteSecrets
       | DeleteFilesystemProvider
@@ -446,9 +464,10 @@ impl WriteRequest {
       | UpdateCheckpoint
       | UpdateCheckpointEncryptionKey
       | RotateCheckpointEnvelopeKey
+      | UpdateEnvironment
+      | RestoreEnvironment
       | UpdateSecret
       | UpdateSecretData
-      | UpdateSecretEncryptionKey
       | RotateSecretEnvelopeKey
       | RestoreSecret
       | UpdateFilesystemProvider
@@ -624,10 +643,9 @@ mod tests {
     );
     let (res, created) = lift_created_id(res).await;
     assert_eq!(created, Some(uuid::Uuid::from_u128(42)));
-    let bytes =
-      axum::body::to_bytes(res.0.into_body(), usize::MAX)
-        .await
-        .unwrap();
+    let bytes = axum::body::to_bytes(res.0.into_body(), usize::MAX)
+      .await
+      .unwrap();
     let body: serde_json::Value =
       serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body.get("name").unwrap(), "db-password");
@@ -645,8 +663,9 @@ mod tests {
     assert_eq!(created, Some(uuid::Uuid::from_u128(7)));
 
     // No id anywhere: nothing lifted.
-    let res =
-      Response(Json(serde_json::json!({ "ok": true })).into_response());
+    let res = Response(
+      Json(serde_json::json!({ "ok": true })).into_response(),
+    );
     let (_, created) = lift_created_id(res).await;
     assert_eq!(created, None);
   }

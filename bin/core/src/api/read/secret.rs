@@ -1,12 +1,13 @@
 use cicada_client::api::read::{
-  FindSecret, GetEnvironment, GetSecret, GetSecretInfo,
-  ListArchivedSecrets, ListEnvironments, ListSecrets,
+  FindSecret, GetSecret, GetSecretInfo, ListArchivedSecrets,
+  ListSecrets,
 };
+use cicada_client::entities::environment::EnvironmentId;
 use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page},
+  db::{query, sql::Page, sql::parse_id},
   encryption::decrypt_secret,
   permission::{
     client_secret_access, ensure_client_secret_permission,
@@ -27,25 +28,6 @@ impl Resolve<ReadArgs> for ListSecrets {
   }
 }
 
-impl Resolve<ReadArgs> for ListEnvironments {
-  async fn resolve(
-    self,
-    ReadArgs { client }: &ReadArgs,
-  ) -> Result<Self::Response, Self::Error> {
-    let access = client_secret_access(client).await?;
-    let mut environments = query::secret::list_environments(
-      &self.terms,
-      Page::api(self.limit, self.page),
-    )
-    .await?;
-    for environment in &mut environments {
-      environment.read = access.can_read(&environment.name);
-      environment.write = access.can_write(&environment.name);
-    }
-    Ok(environments)
-  }
-}
-
 impl Resolve<ReadArgs> for GetSecretInfo {
   async fn resolve(
     self,
@@ -54,20 +36,6 @@ impl Resolve<ReadArgs> for GetSecretInfo {
     // Secret metadata (no data envelope) is visible to any
     // authenticated client, matching ListSecrets.
     query::secret::get_secret_list_item(&self.id.0).await
-  }
-}
-
-impl Resolve<ReadArgs> for GetEnvironment {
-  async fn resolve(
-    self,
-    ReadArgs { client }: &ReadArgs,
-  ) -> Result<Self::Response, Self::Error> {
-    let access = client_secret_access(client).await?;
-    let mut environment =
-      query::secret::get_environment(&self.name).await?;
-    environment.read = access.can_read(&environment.name);
-    environment.write = access.can_write(&environment.name);
-    Ok(environment)
   }
 }
 
@@ -92,9 +60,13 @@ impl Resolve<ReadArgs> for FindSecret {
     self,
     ReadArgs { client }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    ensure_client_secret_permission(client, &self.environment, false)
+    // Resolve the environment first so the permission check runs
+    // before the secret lookup can disclose existence.
+    let environment =
+      query::environment::get_environment(&self.environment).await?;
+    ensure_client_secret_permission(client, &environment.id, false)
       .await?;
-    let secret = query::secret::find_secret(self).await?;
+    let secret = query::secret::find_secret(&self).await?;
     decrypt_secret(secret).await
   }
 }
@@ -107,8 +79,15 @@ impl Resolve<ReadArgs> for ListArchivedSecrets {
     // Non admin clients only see archived secrets in environments
     // their policies grant them.
     let access = client_secret_access(client).await?;
-    let environments =
-      access.read.map(|envs| envs.into_iter().collect());
+    let environments = access
+      .read
+      .map(|environments| {
+        environments
+          .iter()
+          .map(|id| parse_id::<EnvironmentId>(id))
+          .collect::<mogh_error::Result<Vec<_>>>()
+      })
+      .transpose()?;
     query::secret::list_archived_secrets(
       environments,
       &self.terms,

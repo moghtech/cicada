@@ -5,6 +5,7 @@ use typeshare::typeshare;
 use crate::{
   api::write::CicadaWriteRequest,
   entities::{
+    environment::EnvironmentId,
     filesystem::FilesystemId,
     policy::{PolicyId, PolicyRecord},
   },
@@ -43,7 +44,7 @@ pub struct CreatePolicy {
   /// Filesystems the groups can access.
   pub filesystems: Option<Vec<FilesystemId>>,
   /// Secret environments the groups can interpolate into files.
-  pub environments: Option<Vec<String>>,
+  pub environments: Option<Vec<EnvironmentId>>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
   #[serde(default)]
@@ -101,7 +102,7 @@ pub struct UpdatePolicy {
   pub filesystems: Option<Vec<FilesystemId>>,
   /// Secret environments the groups can interpolate into files.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub environments: Option<Vec<String>>,
+  pub environments: Option<Vec<EnvironmentId>>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
   #[serde(skip_serializing_if = "Option::is_none")]

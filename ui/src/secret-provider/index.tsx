@@ -14,7 +14,7 @@ import { mergeKindValidators } from "@/lib/kind-modules";
 /** All create form values are strings, except the selected kind
  * and credential source. Kind specific fields are listed
  * explicitly. The provider is just the connection: mode / path /
- * field / environments live on its secret mappings. */
+ * field / environment live on its secret mappings. */
 export type CreateSecretProviderValues = {
   name: string;
   kind: Types.SecretProviderKind;

@@ -1,15 +1,15 @@
 import { TabbedPage } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import SecretsPage from "./secrets";
-import SecretMappingsPage from "./mappings";
+import EnvironmentsPage from "./environments";
 import SecretProvidersPage from "./providers";
 
-type Tab = "Secrets" | "Mappings" | "Providers";
+type Tab = "Secrets" | "Environments" | "Providers";
 
 export default function SecretsTabs() {
   return (
     <TabbedPage<Tab>
-      storageKey="secrets-tab-v1"
+      storageKey="secrets-tab-v2"
       tabs={[
         {
           tab: "Secrets",
@@ -17,9 +17,9 @@ export default function SecretsTabs() {
           content: SecretsPage,
         },
         {
-          tab: "Mappings",
-          icon: ICONS.SecretMapping,
-          content: SecretMappingsPage,
+          tab: "Environments",
+          icon: ICONS.Environment,
+          content: EnvironmentsPage,
         },
         {
           tab: "Providers",

@@ -38,6 +38,8 @@ pub struct GetCounts {}
 pub struct GetCountsResponse {
   /// Active filesystems the client can access.
   pub filesystems: u32,
+  /// Active secret environments.
+  pub environments: u32,
   /// Active secrets.
   pub secrets: u32,
   /// Active secret providers.

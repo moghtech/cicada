@@ -15,6 +15,7 @@ impl Resolve<ReadArgs> for ListSecretMappings {
       &self.terms,
       Page::api(self.limit, self.page),
       self.provider.as_ref(),
+      self.environment.as_ref(),
     )
     .await
   }

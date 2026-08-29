@@ -1,25 +1,20 @@
-use std::collections::BTreeMap;
-
 use cicada_client::{
   api::{read::FindSecret, write::UpdateSecret},
   entities::{
     EncryptedData,
     encryption_key::EncryptionKeyId,
-    policy::PolicyId,
-    secret::{
-      EnvironmentEntity, SecretId, SecretListItem, SecretRecord,
-    },
-    typeid::ResourceId as _,
+    environment::EnvironmentId,
+    secret::{SecretId, SecretListItem, SecretRecord},
   },
 };
 use mogh_error::{
-  AddStatusCode, AddStatusCodeError as _, StatusCode,
+  AddStatusCode, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use uuid::Uuid;
 
 use crate::db::sql::{
-  id_uuid, ids_uuid, parse_id, restored_name_candidates,
+  id_uuid, ids_uuid, maybe_id, parse_id, restored_name_candidates,
   restored_names_exhausted,
 };
 use crate::db::{
@@ -28,27 +23,44 @@ use crate::db::{
   sql::{
     InsertBuilder, Page, UpdateBuilder, bind_terms,
     encrypted_data_update, query_dyn, set_fields, set_opt_fields,
-    terms_clause, terms_match,
+    terms_clause,
   },
 };
 
-/// Secrets in the given environments, or all when empty.
+/// Selects the secret's environment name alongside `*` (as
+/// `environment_name`), so records carry it without a second
+/// query (see row::secret_list_item). `table` names / aliases the
+/// secrets table in the surrounding query. Works in RETURNING
+/// clauses too; queries that skip it yield an empty string.
+pub(crate) fn environment_name_col(table: &str) -> String {
+  format!(
+    "(SELECT name FROM environments e \
+    WHERE e.id = {table}.environment) AS environment_name"
+  )
+}
+
+/// Secrets in the given environments, or all (in active
+/// environments) when empty.
 pub async fn list_secrets(
-  environments: &[String],
+  environments: &[EnvironmentId],
   terms: &[String],
   page: Page,
 ) -> mogh_error::Result<Vec<SecretListItem>> {
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("name", 4, terms);
+  let environment_name = environment_name_col("secrets");
   bind_terms(
     query_dyn(format!(
-      "SELECT {SECRET_LIST_COLS} FROM secrets
-       WHERE (cardinality($1::text[]) = 0 OR environment = ANY($1))
-         AND archived IS NULL{terms_sql}
+      "SELECT {SECRET_LIST_COLS}, {environment_name} FROM secrets
+       WHERE (cardinality($1::uuid[]) = 0 OR environment = ANY($1))
+         AND archived IS NULL
+         AND EXISTS(SELECT 1 FROM environments e
+           WHERE e.id = environment AND e.archived IS NULL)
+         {terms_sql}
        ORDER BY LOWER(name), name, environment
        LIMIT NULLIF($2, 0) OFFSET $3"
     ))
-    .bind(environments)
+    .bind(ids_uuid(environments)?)
     .bind(limit)
     .bind(offset),
     terms,
@@ -66,7 +78,8 @@ pub async fn get_secret_list_item(
   secret_id: &str,
 ) -> mogh_error::Result<SecretListItem> {
   query_dyn(format!(
-    "SELECT {SECRET_LIST_COLS} FROM secrets WHERE id = $1"
+    "SELECT {SECRET_LIST_COLS}, {} FROM secrets WHERE id = $1",
+    environment_name_col("secrets"),
   ))
   .bind(parse_id::<SecretId>(secret_id)?)
   .fetch_optional(pool())
@@ -78,11 +91,14 @@ pub async fn get_secret_list_item(
   .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// Active secret count.
+/// Active secret count (in active environments).
 pub async fn count_secrets() -> mogh_error::Result<i64> {
   Ok(
     sqlx::query_scalar::<_, i64>(
-      "SELECT COUNT(*) FROM secrets WHERE archived IS NULL",
+      "SELECT COUNT(*) FROM secrets
+       WHERE archived IS NULL
+         AND EXISTS(SELECT 1 FROM environments e
+           WHERE e.id = environment AND e.archived IS NULL)",
     )
     .fetch_one(pool())
     .await
@@ -91,10 +107,11 @@ pub async fn count_secrets() -> mogh_error::Result<i64> {
 }
 
 /// Secrets with any of the given names, in any of the given
-/// environments. Layering by environment order is done by the caller.
+/// environments. Layering by environment order is done by the
+/// caller.
 pub async fn list_secrets_matching(
   names: &[String],
-  environments: &[String],
+  environments: &[EnvironmentId],
 ) -> mogh_error::Result<Vec<SecretRecord>> {
   if names.is_empty() || environments.is_empty() {
     return Ok(Vec::new());
@@ -106,7 +123,7 @@ pub async fn list_secrets_matching(
      ORDER BY LOWER(name), name, environment",
   )
   .bind(names)
-  .bind(environments)
+  .bind(ids_uuid(environments)?)
   .fetch_all(pool())
   .await
   .context("Failed to query database for secrets")?
@@ -115,168 +132,37 @@ pub async fn list_secrets_matching(
   .collect()
 }
 
-/// The distinct environments in use, with the secrets in each and
-/// the policies granting access to each.
-pub async fn list_environments(
-  terms: &[String],
-  page: Page,
-) -> mogh_error::Result<Vec<EnvironmentEntity>> {
-  let secrets = sqlx::query_as::<_, (Uuid, String)>(
-    "SELECT id, environment FROM secrets WHERE archived IS NULL",
-  )
-  .fetch_all(pool())
-  .await
-  .context("Failed to query secrets for environments")?;
-  let policies = sqlx::query_as::<_, (Uuid, Vec<String>)>(
-    "SELECT id, environments FROM policies
-     WHERE cardinality(environments) > 0",
-  )
-  .fetch_all(pool())
-  .await
-  .context("Failed to query policies for environments")?;
-  let claims =
-    crate::db::query::secret_mapping::list_environment_claims()
-      .await?;
-
-  // BTreeMap for deterministic ordering by environment name.
-  let mut environments: BTreeMap<String, EnvironmentEntity> =
-    BTreeMap::new();
-  for (id, name) in secrets {
-    environment_entry(&mut environments, name)
-      .secrets
-      .push(SecretId::from_u128(id.as_u128()));
-  }
-  for (id, names) in policies {
-    for name in names {
-      environment_entry(&mut environments, name)
-        .policies
-        .push(PolicyId::from_u128(id.as_u128()));
-    }
-  }
-  // An environment claimed by a mapping exists even with no
-  // local secrets or policies referencing it.
-  for (name, mapping, provider) in claims {
-    let entry = environment_entry(&mut environments, name);
-    entry.mapping = Some(mapping);
-    entry.provider = Some(provider);
-  }
-  Ok(
-    page.slice(
-      environments
-        .into_values()
-        .filter(|environment| terms_match(&environment.name, terms))
-        .collect(),
-    ),
-  )
-}
-
-/// A single environment by name: the active secrets in it and the
-/// policies granting it. 404 when nothing references the
-/// environment. `read` / `write` are filled in per client by the
-/// api layer.
-pub async fn get_environment(
-  name: &str,
-) -> mogh_error::Result<EnvironmentEntity> {
-  let secrets = sqlx::query_scalar::<_, Uuid>(
-    "SELECT id FROM secrets
-     WHERE environment = $1 AND archived IS NULL
-     ORDER BY id",
-  )
-  .bind(name)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query secrets for environment")?;
-  let policies = sqlx::query_scalar::<_, Uuid>(
-    "SELECT id FROM policies WHERE $1 = ANY(environments)
-     ORDER BY id",
-  )
-  .bind(name)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query policies for environment")?;
-  let claim = sqlx::query_as::<_, (Uuid, Uuid)>(
-    "SELECT e.mapping_id, m.provider_id
-     FROM secret_mapping_environments e
-     JOIN secret_mappings m ON m.id = e.mapping_id
-     WHERE e.environment = $1",
-  )
-  .bind(name)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to query mapping claim for environment")?;
-  if secrets.is_empty() && policies.is_empty() && claim.is_none() {
-    return Err(
-      anyhow!("No environment named {name} is in use")
-        .status_code(StatusCode::NOT_FOUND),
-    );
-  }
-  Ok(EnvironmentEntity {
-    name: name.to_string(),
-    secrets: secrets
-      .into_iter()
-      .map(|id| SecretId::from_u128(id.as_u128()))
-      .collect(),
-    policies: policies
-      .into_iter()
-      .map(|id| PolicyId::from_u128(id.as_u128()))
-      .collect(),
-    mapping: claim.map(|(id, _)| {
-      cicada_client::entities::secret_mapping::SecretMappingId::from_u128(
-        id.as_u128(),
-      )
-    }),
-    provider: claim.map(|(_, id)| {
-      cicada_client::entities::secret_provider::SecretProviderId::from_u128(
-        id.as_u128(),
-      )
-    }),
-    // Filled in per client by the api layer
-    read: false,
-    write: false,
-  })
-}
-
-fn environment_entry(
-  environments: &mut BTreeMap<String, EnvironmentEntity>,
-  name: String,
-) -> &mut EnvironmentEntity {
-  environments.entry(name).or_insert_with_key(|name| {
-    EnvironmentEntity {
-      name: name.clone(),
-      secrets: Vec::new(),
-      policies: Vec::new(),
-      mapping: None,
-      provider: None,
-      // Filled in per client by the api layer
-      read: false,
-      write: false,
-    }
-  })
-}
-
 pub async fn get_secret(
   secret_id: &str,
 ) -> mogh_error::Result<SecretRecord> {
-  sqlx::query("SELECT * FROM secrets WHERE id = $1")
-    .bind(parse_id::<SecretId>(secret_id)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query database for secret")?
-    .as_ref()
-    .map(secret_record)
-    .context("No secret found with given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+  query_dyn(format!(
+    "SELECT *, {} FROM secrets WHERE id = $1",
+    environment_name_col("secrets"),
+  ))
+  .bind(parse_id::<SecretId>(secret_id)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for secret")?
+  .as_ref()
+  .map(secret_record)
+  .context("No secret found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// Find an active secret by name and environment (the environment
+/// referenced by id or name, active only).
 pub async fn find_secret(
-  body: FindSecret,
+  body: &FindSecret,
 ) -> mogh_error::Result<SecretRecord> {
   sqlx::query(
-    "SELECT * FROM secrets
-     WHERE name = $1 AND environment = $2 AND archived IS NULL",
+    "SELECT s.*, e.name AS environment_name FROM secrets s
+     JOIN environments e ON e.id = s.environment
+     WHERE s.name = $1 AND (e.id = $2 OR e.name = $3)
+       AND s.archived IS NULL AND e.archived IS NULL",
   )
-  .bind(body.name)
-  .bind(body.environment)
+  .bind(&body.name)
+  .bind(maybe_id::<EnvironmentId>(&body.environment))
+  .bind(&body.environment)
   .fetch_optional(pool())
   .await
   .context("Failed to query database")?
@@ -288,7 +174,7 @@ pub async fn find_secret(
 
 pub struct CreateSecretQuery {
   pub name: String,
-  pub environment: String,
+  pub environment: EnvironmentId,
   pub description: String,
 }
 
@@ -296,7 +182,11 @@ pub async fn create_secret(
   body: CreateSecretQuery,
 ) -> mogh_error::Result<SecretRecord> {
   let mut insert = InsertBuilder::new("secrets");
-  set_fields!(insert, body: { name, environment, description });
+  set_fields!(insert, body: {
+    name,
+    environment => id_uuid(&body.environment)?,
+    description,
+  });
   insert
     .fetch_created(pool())
     .await
@@ -308,15 +198,19 @@ pub async fn update_secret(
   body: UpdateSecret,
 ) -> mogh_error::Result<SecretRecord> {
   let mut update = UpdateBuilder::new("secrets");
-  set_opt_fields!(update, body: { name, environment, description });
+  set_opt_fields!(update, body: {
+    name => body.name.clone(),
+    environment =>
+      body.environment.as_ref().map(id_uuid).transpose()?,
+    description => body.description.clone(),
+  });
   update
     .fetch_updated(id_uuid(&body.id)?, pool())
     .await
     .context("Failed to update secret")?
-    .as_ref()
-    .map(secret_record)
     .context("Failed to find secret with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)?;
+  get_secret(&body.id.0).await
 }
 
 pub async fn update_secret_data(
@@ -332,6 +226,30 @@ pub async fn update_secret_data(
     .map(secret_record)
     .context("Failed to update Secret on database: No update result")
     .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Every secret of the environment (archived included) still
+/// holding data under a key other than `key`: the remainder of an
+/// environment-wide key rotation. Archived secrets are included so
+/// nothing keeps pinning the old key (and restores come back on
+/// the environment's key).
+pub async fn list_unrotated_secrets(
+  environment: &EnvironmentId,
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<Vec<SecretRecord>> {
+  sqlx::query(
+    "SELECT * FROM secrets
+     WHERE environment = $1 AND data_data IS NOT NULL
+       AND encryption_key IS DISTINCT FROM $2",
+  )
+  .bind(id_uuid(environment)?)
+  .bind(id_uuid(key)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query secrets pending key rotation")?
+  .iter()
+  .map(secret_record)
+  .collect()
 }
 
 /// Archive-before-delete: an already archived secret is deleted
@@ -421,17 +339,18 @@ pub async fn batch_delete_secrets(
 /// Archived secrets, optionally only the given environments
 /// (permission narrowing for non admin clients).
 pub async fn list_archived_secrets(
-  environments: Option<Vec<String>>,
+  environments: Option<Vec<Uuid>>,
   terms: &[String],
   page: Page,
 ) -> mogh_error::Result<Vec<SecretListItem>> {
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("name", 4, terms);
+  let environment_name = environment_name_col("secrets");
   bind_terms(
     query_dyn(format!(
-      "SELECT {SECRET_LIST_COLS} FROM secrets
+      "SELECT {SECRET_LIST_COLS}, {environment_name} FROM secrets
        WHERE archived IS NOT NULL
-         AND ($1::text[] IS NULL OR environment = ANY($1))
+         AND ($1::uuid[] IS NULL OR environment = ANY($1))
          {terms_sql}
        ORDER BY archived DESC, LOWER(name), name, environment
        LIMIT NULLIF($2, 0) OFFSET $3"
@@ -485,7 +404,7 @@ pub async fn restore_secret(
        WHERE name = $1 AND environment = $2 AND archived IS NULL)",
     )
     .bind(&name)
-    .bind(&secret.environment)
+    .bind(id_uuid(&secret.environment)?)
     .fetch_one(&mut *tx)
     .await
     .context("Failed to check secret name availability")?;
@@ -516,19 +435,20 @@ pub async fn restore_secret(
 }
 
 // The by-(environment, name) lookups below serve the Vault
-// compatible API (`api/vault`), which addresses secrets by path
-// and distinguishes active from archived rows.
+// compatible API (`api/vault`), which resolves the path's
+// environment segment to the environment row first and
+// distinguishes active from archived secrets.
 
 /// The active secret at (environment, name), if any.
 pub async fn find_active_secret(
-  environment: &str,
+  environment: &EnvironmentId,
   name: &str,
 ) -> mogh_error::Result<Option<SecretRecord>> {
   sqlx::query(
     "SELECT * FROM secrets
      WHERE environment = $1 AND name = $2 AND archived IS NULL",
   )
-  .bind(environment)
+  .bind(id_uuid(environment)?)
   .bind(name)
   .fetch_optional(pool())
   .await
@@ -542,7 +462,7 @@ pub async fn find_active_secret(
 /// exists, otherwise the most recently archived one (Vault soft
 /// deleted paths still serve their old versions).
 pub async fn find_secret_any(
-  environment: &str,
+  environment: &EnvironmentId,
   name: &str,
 ) -> mogh_error::Result<Option<SecretRecord>> {
   sqlx::query(
@@ -551,7 +471,7 @@ pub async fn find_secret_any(
      ORDER BY archived IS NOT NULL, archived DESC
      LIMIT 1",
   )
-  .bind(environment)
+  .bind(id_uuid(environment)?)
   .bind(name)
   .fetch_optional(pool())
   .await
@@ -564,7 +484,7 @@ pub async fn find_secret_any(
 /// The most recently archived secret at (environment, name), for
 /// Vault undelete. Ignores any active row holding the name.
 pub async fn find_archived_secret(
-  environment: &str,
+  environment: &EnvironmentId,
   name: &str,
 ) -> mogh_error::Result<Option<SecretRecord>> {
   sqlx::query(
@@ -573,7 +493,7 @@ pub async fn find_archived_secret(
      ORDER BY archived DESC
      LIMIT 1",
   )
-  .bind(environment)
+  .bind(id_uuid(environment)?)
   .bind(name)
   .fetch_optional(pool())
   .await
@@ -586,14 +506,14 @@ pub async fn find_archived_secret(
 /// All active secrets in the environment, with data envelopes (the
 /// Vault Map mode environment read decrypts every one).
 pub async fn list_environment_secrets(
-  environment: &str,
+  environment: &EnvironmentId,
 ) -> mogh_error::Result<Vec<SecretRecord>> {
   sqlx::query(
     "SELECT * FROM secrets
      WHERE environment = $1 AND archived IS NULL
      ORDER BY LOWER(name), name",
   )
-  .bind(environment)
+  .bind(id_uuid(environment)?)
   .fetch_all(pool())
   .await
   .context("Failed to query database for secrets")?
@@ -602,30 +522,16 @@ pub async fn list_environment_secrets(
   .collect()
 }
 
-/// Environments with active secrets, for the Vault mount root LIST.
-pub async fn list_environment_names()
--> mogh_error::Result<Vec<String>> {
-  sqlx::query_scalar(
-    "SELECT DISTINCT environment FROM secrets
-     WHERE archived IS NULL
-     ORDER BY environment",
-  )
-  .fetch_all(pool())
-  .await
-  .context("Failed to query database for environments")
-  .map_err(Into::into)
-}
-
 /// Active secret names in the environment, for Vault LIST.
 pub async fn list_secret_names(
-  environment: &str,
+  environment: &EnvironmentId,
 ) -> mogh_error::Result<Vec<String>> {
   sqlx::query_scalar(
     "SELECT name FROM secrets
      WHERE environment = $1 AND archived IS NULL
      ORDER BY name",
   )
-  .bind(environment)
+  .bind(id_uuid(environment)?)
   .fetch_all(pool())
   .await
   .context("Failed to query database for secret names")

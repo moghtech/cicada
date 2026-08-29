@@ -8,8 +8,8 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -31,25 +31,27 @@ type secretMappingResource struct {
 }
 
 type secretMappingModel struct {
-	Id           types.String `tfsdk:"id"`
-	Name         types.String `tfsdk:"name"`
-	ProviderId   types.String `tfsdk:"provider_id"`
-	Mode         types.String `tfsdk:"mode"`
-	Path         types.String `tfsdk:"path"`
-	Field        types.String `tfsdk:"field"`
-	Environments types.Set    `tfsdk:"environments"`
-	CreatedAt    types.String `tfsdk:"created_at"`
-	UpdatedAt    types.String `tfsdk:"updated_at"`
+	Id          types.String `tfsdk:"id"`
+	Name        types.String `tfsdk:"name"`
+	Environment types.String `tfsdk:"environment"`
+	ProviderId  types.String `tfsdk:"provider_id"`
+	Position    types.Int64  `tfsdk:"position"`
+	Mode        types.String `tfsdk:"mode"`
+	Path        types.String `tfsdk:"path"`
+	Field       types.String `tfsdk:"field"`
+	CreatedAt   types.String `tfsdk:"created_at"`
+	UpdatedAt   types.String `tfsdk:"updated_at"`
 }
 
-func (m *secretMappingModel) fromApi(ctx context.Context, sm *client.SecretMapping, diags *diag.Diagnostics) {
+func (m *secretMappingModel) fromApi(_ context.Context, sm *client.SecretMapping, _ *diag.Diagnostics) {
 	m.Id = types.StringValue(sm.Id)
 	m.Name = types.StringValue(sm.Name)
+	m.Environment = types.StringValue(sm.Environment)
 	m.ProviderId = types.StringValue(sm.Provider)
+	m.Position = types.Int64Value(sm.Position)
 	m.Mode = types.StringValue(sm.Mode)
 	m.Path = types.StringValue(sm.Path)
 	m.Field = types.StringPointerValue(sm.Field)
-	m.Environments = stringSetValue(ctx, sm.Environments, diags)
 	m.CreatedAt = types.StringValue(sm.CreatedAt)
 	m.UpdatedAt = types.StringValue(sm.UpdatedAt)
 }
@@ -61,15 +63,14 @@ func (r *secretMappingResource) Metadata(_ context.Context, req resource.Metadat
 func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada secret mapping: one resolution rule on a secret provider — which " +
-			"remote location (`mode` + `path`) serves which secret `environments`. The provider carries " +
+			"remote location (`mode` + `path`) serves the `environment`. The provider carries " +
 			"the connection (endpoint + credential); mappings carry the instance-level config, so one " +
 			"credential serves any number of paths on the same store.\n\n" +
-			"A name interpolated with a claimed environment resolves through the mapping whenever no " +
-			"local secret in the environment matches first. An environment can be claimed by at most one " +
-			"mapping.\n\n" +
+			"A name interpolated with the environment resolves through its mapping chain in ascending " +
+			"`position` order whenever no local secret in the environment matches first.\n\n" +
 			"Creating the mapping verifies it against the remote store, so the store must be reachable " +
 			"from Cicada Core at apply time. Everything updates in place. A destroy deletes the mapping " +
-			"permanently, freeing its environments.",
+			"permanently; the environment falls back to the remaining chain.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The secret mapping id (`secmap_...`).",
@@ -77,8 +78,21 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the secret mapping. Must be unique.",
+				MarkdownDescription: "The name of the secret mapping. Must be unique within its environment.",
 				Required:            true,
+			},
+			"environment": schema.StringAttribute{
+				MarkdownDescription: "The environment (`env_...`) the mapping serves. Changing it moves " +
+					"the mapping into another environment in place.",
+				Required: true,
+			},
+			"position": schema.Int64Attribute{
+				MarkdownDescription: "The mapping's place in the environment's fallback chain: local " +
+					"secrets resolve first, then mappings by ascending position (creation order breaks " +
+					"ties), first match wins. Defaults to `0`.",
+				Optional: true,
+				Computed: true,
+				Default:  int64default.StaticInt64(0),
 			},
 			"provider_id": schema.StringAttribute{
 				MarkdownDescription: "The secret provider (`secprov_...`) the mapping resolves through — " +
@@ -110,15 +124,6 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 					"fetched KV secret holding the value. Defaults to `value`.",
 				Optional: true,
 			},
-			"environments": schema.SetAttribute{
-				MarkdownDescription: "The secret environments the mapping serves. An environment can only " +
-					"be claimed by one mapping. Within a claimed environment, a local secret takes " +
-					"precedence over the mapping.",
-				ElementType: types.StringType,
-				Optional:    true,
-				Computed:    true,
-				Default:     setdefault.StaticValue(emptyStringSet()),
-			},
 			"created_at": schema.StringAttribute{
 				MarkdownDescription: "Creation time (ISO 8601).",
 				Computed:            true,
@@ -142,20 +147,14 @@ func (r *secretMappingResource) Create(ctx context.Context, req resource.CreateR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	environments := stringSetToSlice(ctx, plan.Environments, &res.Diagnostics)
-	if environments == nil {
-		environments = []string{}
-	}
-	if res.Diagnostics.HasError() {
-		return
-	}
 	body := map[string]any{
-		"name":         plan.Name.ValueString(),
-		"provider":     plan.ProviderId.ValueString(),
-		"mode":         optString(plan.Mode),
-		"path":         optString(plan.Path),
-		"field":        optString(plan.Field),
-		"environments": environments,
+		"name":        plan.Name.ValueString(),
+		"environment": plan.Environment.ValueString(),
+		"provider":    plan.ProviderId.ValueString(),
+		"position":    plan.Position.ValueInt64(),
+		"mode":        optString(plan.Mode),
+		"path":        optString(plan.Path),
+		"field":       optString(plan.Field),
 	}
 	var mapping client.SecretMapping
 	if err := r.client.Write(ctx, "CreateSecretMapping", body, &mapping); err != nil {
@@ -198,8 +197,14 @@ func (r *secretMappingResource) Update(ctx context.Context, req resource.UpdateR
 	if !plan.Name.Equal(state.Name) {
 		body["name"] = plan.Name.ValueString()
 	}
+	if !plan.Environment.Equal(state.Environment) {
+		body["environment"] = plan.Environment.ValueString()
+	}
 	if !plan.ProviderId.Equal(state.ProviderId) {
 		body["provider"] = plan.ProviderId.ValueString()
+	}
+	if !plan.Position.Equal(state.Position) {
+		body["position"] = plan.Position.ValueInt64()
 	}
 	if !plan.Mode.Equal(state.Mode) {
 		body["mode"] = plan.Mode.ValueString()
@@ -211,17 +216,6 @@ func (r *secretMappingResource) Update(ctx context.Context, req resource.UpdateR
 		// An empty string clears the field (back to the `value`
 		// default), matching a config that unsets it.
 		body["field"] = plan.Field.ValueString()
-	}
-	if !plan.Environments.Equal(state.Environments) {
-		// `environments` replaces the claimed set wholesale.
-		environments := stringSetToSlice(ctx, plan.Environments, &res.Diagnostics)
-		if environments == nil {
-			environments = []string{}
-		}
-		if res.Diagnostics.HasError() {
-			return
-		}
-		body["environments"] = environments
 	}
 	var mapping client.SecretMapping
 	if err := r.client.Write(ctx, "UpdateSecretMapping", body, &mapping); err != nil {

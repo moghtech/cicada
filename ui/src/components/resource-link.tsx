@@ -73,6 +73,40 @@ function link(type: ResourceType, id: string) {
   }
 }
 
+/**
+ * A link to a secret environment's page. Environments are read
+ * with GetEnvironment (which takes `environment`, not `id`), so
+ * they get their own link component instead of a ResourceType.
+ */
+export function EnvironmentLink({
+  id,
+  name: provided,
+}: {
+  id: string;
+  /** The already known name; fetched by id when absent. */
+  name?: string;
+}) {
+  const fetched = useRead(
+    "GetEnvironment",
+    { environment: id },
+    { enabled: !provided },
+  ).data;
+  const Icon = ICONS.Environment;
+  return (
+    <Group
+      renderRoot={(props) => <Link to={`/environments/${id}`} {...props} />}
+      gap="xs"
+      wrap="nowrap"
+      w="fit-content"
+      className="hover-underline"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <Icon size="1rem" color={hexColorByIntention("Good")} />
+      {provided ?? fetched?.name ?? "Unknown"}
+    </Group>
+  );
+}
+
 export default function ResourceLink({
   type,
   id,

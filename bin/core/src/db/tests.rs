@@ -8,10 +8,14 @@
 //! sequentially inside a single test.
 
 use cicada_client::{
-  api::write::{CreatePolicy, CreateUser, UpdatePolicy, UpdateUser},
+  api::write::{
+    CreateEnvironment, CreatePolicy, CreateUser, UpdatePolicy,
+    UpdateUser,
+  },
   entities::{
     EncryptedData,
     checkpoint::CheckpointTarget,
+    environment::EnvironmentId,
     external_login::ExternalLoginKind,
     node::{NodeId, NodeKind},
     user::UserId,
@@ -27,6 +31,27 @@ fn encrypted_data(tag: &str) -> EncryptedData {
     key_nonce: format!("{tag}-key-nonce"),
     data: format!("{tag}-data"),
     data_nonce: format!("{tag}-data-nonce"),
+  }
+}
+
+/// The active environment with the name, created on first use —
+/// secrets and mappings reference environments by id.
+async fn environment(name: &str) -> EnvironmentId {
+  match query::environment::find_environment_by_name(name)
+    .await
+    .unwrap()
+  {
+    Some(environment) => environment.id,
+    None => {
+      query::environment::create_environment(CreateEnvironment {
+        name: String::from(name),
+        description: String::new(),
+        encryption_key: None,
+      })
+      .await
+      .unwrap()
+      .id
+    }
   }
 }
 
@@ -49,6 +74,7 @@ async fn full_db_suite(pool: PgPool) {
   inode_allocation_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
   filesystem_key_rotation_suite(&encryption_key).await;
+  environments_suite(&encryption_key).await;
   archive_suite().await;
   policies_suite(&filesystem).await;
   groups_suite().await;
@@ -495,7 +521,7 @@ async fn encryption_key_usage_suite(
   let secret =
     query::secret::create_secret(query::secret::CreateSecretQuery {
       name: String::from("usage-secret"),
-      environment: String::from("base"),
+      environment: environment("base").await,
       description: String::new(),
     })
     .await
@@ -855,10 +881,12 @@ async fn nodes_suite()
 async fn checkpoints_suite(
   encryption_key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
 ) {
+  let base_env = environment("base").await;
+  let prod_env = environment("prod").await;
   let secret =
     query::secret::create_secret(query::secret::CreateSecretQuery {
       name: String::from("db-password"),
-      environment: String::from("base"),
+      environment: base_env.clone(),
       description: String::new(),
     })
     .await
@@ -868,7 +896,7 @@ async fn checkpoints_suite(
   let prod =
     query::secret::create_secret(query::secret::CreateSecretQuery {
       name: String::from("db-password"),
-      environment: String::from("prod"),
+      environment: prod_env.clone(),
       description: String::new(),
     })
     .await
@@ -876,7 +904,7 @@ async fn checkpoints_suite(
   // ...but not twice in the same environment
   query::secret::create_secret(query::secret::CreateSecretQuery {
     name: String::from("db-password"),
-    environment: String::from("prod"),
+    environment: prod_env.clone(),
     description: String::new(),
   })
   .await
@@ -884,33 +912,32 @@ async fn checkpoints_suite(
 
   let matching = query::secret::list_secrets_matching(
     &[String::from("db-password")],
-    &[String::from("base"), String::from("prod")],
+    &[base_env.clone(), prod_env.clone()],
   )
   .await
   .unwrap();
   assert_eq!(matching.len(), 2);
   let only_prod = query::secret::list_secrets_matching(
     &[String::from("db-password")],
-    &[String::from("prod")],
+    std::slice::from_ref(&prod_env),
   )
   .await
   .unwrap();
   assert_eq!(only_prod.len(), 1);
   assert_eq!(only_prod[0].id.0, prod.id.0);
 
-  let environments = query::secret::list_environments(&[], Page::ALL)
-    .await
-    .unwrap();
-  assert_eq!(
-    environments
-      .iter()
-      .map(|e| e.name.as_str())
-      .collect::<Vec<_>>(),
-    vec!["base", "prod"],
-  );
+  let environments =
+    query::environment::list_all_environments(&[], Page::ALL)
+      .await
+      .unwrap();
+  let names = environments
+    .iter()
+    .map(|e| e.name.as_str())
+    .collect::<Vec<_>>();
+  assert!(names.contains(&"base") && names.contains(&"prod"));
   assert_eq!(
     query::secret::list_secrets(
-      &[String::from("prod")],
+      std::slice::from_ref(&prod_env),
       &[],
       Page::ALL
     )
@@ -988,16 +1015,19 @@ async fn checkpoints_suite(
     .await
     .unwrap();
   assert_eq!(secret_info.name, "db-password");
-  assert_eq!(secret_info.environment, "base");
-  let environment =
-    query::secret::get_environment("base").await.unwrap();
-  assert_eq!(
-    environment.secrets.iter().map(|s| &s.0).collect::<Vec<_>>(),
-    vec![&secret.id.0],
-  );
-  query::secret::get_environment("not-an-environment")
+  assert_eq!(secret_info.environment.0, base_env.0);
+  assert_eq!(secret_info.environment_name, "base");
+  // Environments resolve by id or name.
+  let by_name =
+    query::environment::get_environment("base").await.unwrap();
+  assert_eq!(by_name.id.0, base_env.0);
+  let by_id = query::environment::get_environment(&base_env.0)
     .await
-    .expect_err("unused environment should 404");
+    .unwrap();
+  assert_eq!(by_id.name, "base");
+  query::environment::get_environment("not-an-environment")
+    .await
+    .expect_err("unknown environment should 404");
 
   // Archiving the secret (first delete) keeps its checkpoints
   let archived_secret =
@@ -1030,24 +1060,24 @@ async fn checkpoints_suite(
     .unwrap();
 }
 
-/// Pagination and term search through both paths: SQL
-/// LIMIT/OFFSET and ILIKE (secrets), and the in-memory
-/// [Page::slice] and [crate::db::sql::terms_match] of aggregated
-/// lists (environments).
+/// Pagination and term search through SQL LIMIT/OFFSET and ILIKE,
+/// for secrets and environments.
 async fn pagination_suite() {
+  let page_env_a = environment("page-env-a").await;
+  let page_env_b = environment("page-env-b").await;
   let mut created = Vec::new();
   for (name, environment) in [
-    ("pa", "page-env-a"),
-    ("pb", "page-env-a"),
-    ("pc", "page-env-a"),
-    ("pd", "page-env-b"),
-    ("50%_off", "page-env-b"),
+    ("pa", &page_env_a),
+    ("pb", &page_env_a),
+    ("pc", &page_env_a),
+    ("pd", &page_env_b),
+    ("50%_off", &page_env_b),
   ] {
     created.push(
       query::secret::create_secret(
         query::secret::CreateSecretQuery {
           name: String::from(name),
-          environment: String::from(environment),
+          environment: environment.clone(),
           description: String::new(),
         },
       )
@@ -1056,7 +1086,7 @@ async fn pagination_suite() {
     );
   }
 
-  let env_a = [String::from("page-env-a")];
+  let env_a = [page_env_a.clone()];
   let names = |secrets: Vec<
     cicada_client::entities::secret::SecretListItem,
   >| {
@@ -1097,10 +1127,12 @@ async fn pagination_suite() {
   .unwrap();
   assert_eq!(all.len(), 3);
 
-  let envs =
-    query::secret::list_environments(&[], Page { limit: 1, page: 1 })
-      .await
-      .unwrap();
+  let envs = query::environment::list_all_environments(
+    &[String::from("page-env")],
+    Page { limit: 1, page: 1 },
+  )
+  .await
+  .unwrap();
   assert_eq!(
     envs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
     vec!["page-env-b"],
@@ -1118,7 +1150,7 @@ async fn pagination_suite() {
   // ILIKE wildcards in terms are escaped: "5%o" matches nothing
   // (would match "50%_off" if % passed through as a wildcard),
   // while a literal "%_of" substring matches.
-  let env_b = [String::from("page-env-b")];
+  let env_b = [page_env_b.clone()];
   let wildcard = query::secret::list_secrets(
     &env_b,
     &[String::from("5%o")],
@@ -1136,8 +1168,8 @@ async fn pagination_suite() {
   .unwrap();
   assert_eq!(names(literal), vec!["50%_off"]);
 
-  // The in-memory term filter (environments) matches the same way.
-  let searched_envs = query::secret::list_environments(
+  // The environment term filter matches the same way.
+  let searched_envs = query::environment::list_all_environments(
     &[String::from("ENV-B")],
     Page::ALL,
   )
@@ -1237,7 +1269,7 @@ async fn search_suite() {
   let secret =
     query::secret::create_secret(query::secret::CreateSecretQuery {
       name: String::from("alpha-config"),
-      environment: String::from("srch-env"),
+      environment: environment("srch-env").await,
       description: String::new(),
     })
     .await
@@ -1343,23 +1375,27 @@ async fn secret_providers_suite() {
   fn mapping_query(
     id: uuid::Uuid,
     name: &str,
+    environment: &EnvironmentId,
     provider: uuid::Uuid,
+    position: i64,
     path: &str,
-    environments: &[&str],
   ) -> sm::CreateSecretMappingQuery {
     sm::CreateSecretMappingQuery {
       id,
       name: String::from(name),
+      environment: crate::db::sql::id_uuid(environment).unwrap(),
       provider,
+      position,
       mode: SecretMappingMode::Map,
       path: String::from(path),
       field: None,
-      environments: environments
-        .iter()
-        .map(ToString::to_string)
-        .collect(),
     }
   }
+
+  let sp_prod = environment("sp-prod").await;
+  let sp_dev = environment("sp-dev").await;
+  let sp_staging = environment("sp-staging").await;
+  let sp_unclaimed = environment("sp-unclaimed").await;
 
   // The provider is just the connection: endpoint + credential.
   let vault_id = new_id();
@@ -1401,129 +1437,182 @@ async fn secret_providers_suite() {
   let prod = sm::create_secret_mapping(mapping_query(
     new_id(),
     "vault-prod",
+    &sp_prod,
     vault_id,
+    0,
     "kv/prod",
-    &["sp-prod", "sp-base"],
   ))
   .await
   .unwrap();
-  assert_eq!(prod.environments, vec!["sp-base", "sp-prod"]);
+  assert_eq!(prod.environment.0, sp_prod.0);
+  assert_eq!(prod.environment_name, "sp-prod");
   let dev = sm::create_secret_mapping(mapping_query(
     new_id(),
     "vault-dev",
+    &sp_dev,
     vault_id,
+    0,
     "kv/dev",
-    &["sp-dev"],
   ))
   .await
   .unwrap();
   assert_eq!(sm::count_secret_mappings().await.unwrap(), 2);
 
-  // No two mappings can claim the same environment; the create
-  // rolls back entirely on the friendly error.
-  let err = sm::create_secret_mapping(mapping_query(
+  // Mapping names are scoped to their environment: a duplicate in
+  // the same environment fails, the same name elsewhere is fine.
+  sm::create_secret_mapping(mapping_query(
     new_id(),
-    "thief",
+    "vault-prod",
+    &sp_prod,
     vault_id,
-    "kv/thief",
-    &["sp-prod"],
+    1,
+    "kv/other",
   ))
   .await
-  .unwrap_err();
-  assert!(
-    err.error.to_string().contains(
-      "Environment 'sp-prod' is already claimed by secret mapping 'vault-prod'"
-    ),
-    "{err:?}"
-  );
+  .expect_err("duplicate (environment, name) should fail");
+  let namesake = sm::create_secret_mapping(mapping_query(
+    new_id(),
+    "vault-prod",
+    &sp_staging,
+    vault_id,
+    0,
+    "kv/staging",
+  ))
+  .await
+  .unwrap();
+  sm::delete_secret_mapping(namesake.id.0.clone())
+    .await
+    .unwrap();
   assert_eq!(sm::count_secret_mappings().await.unwrap(), 2);
 
-  // Listing, provider filter, and the claims triple.
+  // Listing, provider / environment filters.
   assert_eq!(
-    sm::list_all_secret_mappings(&[], Page::ALL, None)
+    sm::list_all_secret_mappings(&[], Page::ALL, None, None)
       .await
       .unwrap()
       .len(),
     2
   );
   assert_eq!(
-    sm::list_all_secret_mappings(&[], Page::ALL, Some(&barbican.id))
+    sm::list_all_secret_mappings(
+      &[],
+      Page::ALL,
+      Some(&barbican.id),
+      None
+    )
+    .await
+    .unwrap()
+    .len(),
+    0
+  );
+  assert_eq!(
+    sm::list_all_secret_mappings(&[], Page::ALL, None, Some(&sp_dev))
       .await
       .unwrap()
       .len(),
-    0
+    1
   );
-  let claims = sm::list_environment_claims().await.unwrap();
-  assert_eq!(claims.len(), 3);
-  assert!(claims.iter().any(|(env, mapping, provider)| {
-    env == "sp-dev"
-      && mapping.0 == dev.id.0
-      && provider.0 == vault.id.0
-  }));
 
-  // Resolution: mapping + provider per environment.
+  // An environment can hold several mappings: they resolve as a
+  // fallback chain in position order (created_at breaks ties).
+  let fallback = sm::create_secret_mapping(mapping_query(
+    new_id(),
+    "vault-prod-fallback",
+    &sp_prod,
+    vault_id,
+    1,
+    "kv/prod-fallback",
+  ))
+  .await
+  .unwrap();
   let resolved = sm::mappings_for_environments(&[
-    String::from("sp-base"),
-    String::from("sp-dev"),
-    String::from("sp-unclaimed"),
+    sp_prod.clone(),
+    sp_dev.clone(),
+    sp_unclaimed.clone(),
   ])
   .await
   .unwrap();
   assert_eq!(resolved.len(), 2);
-  assert_eq!(resolved["sp-base"].0.id.0, prod.id.0);
-  assert_eq!(resolved["sp-base"].1.id.0, vault.id.0);
-  assert_eq!(resolved["sp-dev"].0.path, "kv/dev");
+  let prod_chain = &resolved[&sp_prod.0];
+  assert_eq!(
+    prod_chain
+      .iter()
+      .map(|(mapping, _)| mapping.id.0.as_str())
+      .collect::<Vec<_>>(),
+    vec![prod.id.0.as_str(), fallback.id.0.as_str()],
+  );
+  assert_eq!(prod_chain[0].1.id.0, vault.id.0);
+  assert_eq!(resolved[&sp_dev.0][0].0.path, "kv/dev");
 
-  // Updates replace the environments transactionally: a conflict
-  // rolls the whole update back.
+  // Repositioning reorders the chain.
+  sm::update_secret_mapping(&UpdateSecretMapping {
+    id: prod.id.clone(),
+    name: None,
+    environment: None,
+    provider: None,
+    position: Some(5),
+    mode: None,
+    path: None,
+    field: None,
+  })
+  .await
+  .unwrap();
+  let resolved =
+    sm::mappings_for_environments(std::slice::from_ref(&sp_prod))
+      .await
+      .unwrap();
+  assert_eq!(
+    resolved[&sp_prod.0]
+      .iter()
+      .map(|(mapping, _)| mapping.id.0.as_str())
+      .collect::<Vec<_>>(),
+    vec![fallback.id.0.as_str(), prod.id.0.as_str()],
+  );
+
+  // Updating config, and moving between environments.
   let updated = sm::update_secret_mapping(&UpdateSecretMapping {
     id: dev.id.clone(),
     name: None,
+    environment: Some(sp_staging.clone()),
     provider: None,
+    position: None,
     mode: None,
     path: Some(String::from("kv/dev2")),
     field: None,
-    environments: Some(vec![
-      String::from("sp-dev"),
-      String::from("sp-staging"),
-    ]),
   })
   .await
   .unwrap();
   assert_eq!(updated.path, "kv/dev2");
-  assert_eq!(updated.environments, vec!["sp-dev", "sp-staging"]);
-  let err = sm::update_secret_mapping(&UpdateSecretMapping {
+  assert_eq!(updated.environment.0, sp_staging.0);
+  assert!(
+    sm::mappings_for_environments(std::slice::from_ref(&sp_dev))
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  sm::update_secret_mapping(&UpdateSecretMapping {
     id: dev.id.clone(),
     name: None,
+    environment: Some(sp_dev.clone()),
     provider: None,
+    position: None,
     mode: None,
     path: None,
     field: None,
-    environments: Some(vec![String::from("sp-prod")]),
   })
   .await
-  .unwrap_err();
-  assert!(
-    err.error.to_string().contains("already claimed"),
-    "{err:?}"
-  );
-  assert_eq!(
-    sm::get_secret_mapping(&dev.id.0)
-      .await
-      .unwrap()
-      .environments,
-    vec!["sp-dev", "sp-staging"]
-  );
+  .unwrap();
 
   // Moving a mapping onto another provider.
   let moved = sm::update_secret_mapping(&UpdateSecretMapping {
     id: dev.id.clone(),
     name: None,
+    environment: None,
     provider: Some(barbican.id.clone()),
+    position: None,
     mode: None,
     path: None,
     field: None,
-    environments: None,
   })
   .await
   .unwrap();
@@ -1538,11 +1627,12 @@ async fn secret_providers_suite() {
   sm::update_secret_mapping(&UpdateSecretMapping {
     id: dev.id.clone(),
     name: None,
+    environment: None,
     provider: Some(vault.id.clone()),
+    position: None,
     mode: None,
     path: None,
     field: None,
-    environments: None,
   })
   .await
   .unwrap();
@@ -1634,34 +1724,20 @@ async fn secret_providers_suite() {
   );
 
   // Archiving the provider suspends resolution but KEEPS the
-  // mappings and their claims.
+  // mappings.
   let archived = sp::delete_secret_provider(vault.id.0.clone())
     .await
     .unwrap();
   assert!(archived.archived.is_some());
   assert_eq!(
     sm::mapping_ids_for_provider(&vault.id).await.unwrap().len(),
-    2
+    3
   );
   assert!(
-    sm::mappings_for_environments(&[String::from("sp-prod")])
+    sm::mappings_for_environments(std::slice::from_ref(&sp_prod))
       .await
       .unwrap()
       .is_empty()
-  );
-  // The claims persist, so a rival mapping still conflicts.
-  let err = sm::create_secret_mapping(mapping_query(
-    new_id(),
-    "thief",
-    id_uuid_of(&barbican.id),
-    "map-secret",
-    &["sp-prod"],
-  ))
-  .await
-  .unwrap_err();
-  assert!(
-    err.error.to_string().contains("already claimed"),
-    "{err:?}"
   );
 
   // Restore: the mappings resolve again.
@@ -1669,34 +1745,24 @@ async fn secret_providers_suite() {
     sp::restore_secret_provider(vault.id.clone()).await.unwrap();
   assert!(restored.archived.is_none());
   assert_eq!(
-    sm::mappings_for_environments(&[String::from("sp-prod")])
+    sm::mappings_for_environments(std::slice::from_ref(&sp_prod))
       .await
-      .unwrap()
+      .unwrap()[&sp_prod.0]
+      .len(),
+    2
+  );
+
+  // Deleting a mapping shortens the chain immediately.
+  sm::delete_secret_mapping(prod.id.0.clone()).await.unwrap();
+  assert_eq!(
+    sm::mappings_for_environments(std::slice::from_ref(&sp_prod))
+      .await
+      .unwrap()[&sp_prod.0]
       .len(),
     1
   );
 
-  // Deleting a mapping frees its environments immediately.
-  sm::delete_secret_mapping(prod.id.0.clone()).await.unwrap();
-  assert!(
-    sm::mappings_for_environments(&[String::from("sp-prod")])
-      .await
-      .unwrap()
-      .is_empty()
-  );
-  let retaken = sm::create_secret_mapping(mapping_query(
-    new_id(),
-    "vault-prod-2",
-    vault_id,
-    "kv/prod",
-    &["sp-prod"],
-  ))
-  .await
-  .unwrap();
-  assert_eq!(retaken.environments, vec!["sp-prod"]);
-
-  // Purging the provider cascades its mappings, freeing the
-  // environments.
+  // Purging the provider cascades its mappings.
   sp::delete_secret_provider(vault.id.0.clone())
     .await
     .unwrap();
@@ -1704,21 +1770,23 @@ async fn secret_providers_suite() {
     .await
     .unwrap();
   assert!(sp::get_secret_provider(&vault.id.0).await.is_err());
-  assert!(sm::get_secret_mapping(&retaken.id.0).await.is_err());
+  assert!(sm::get_secret_mapping(&fallback.id.0).await.is_err());
   assert!(
-    sm::mappings_for_environments(&[String::from("sp-prod")])
+    sm::mappings_for_environments(std::slice::from_ref(&sp_prod))
       .await
       .unwrap()
       .is_empty()
   );
 
   // Batch delete of mappings, then provider cleanup.
+  let sp_batch = environment("sp-batch").await;
   let extra = sm::create_secret_mapping(mapping_query(
     new_id(),
     "barbican-map",
+    &sp_batch,
     id_uuid_of(&barbican.id),
+    0,
     "map-secret",
-    &["sp-batch"],
   ))
   .await
   .unwrap();
@@ -2612,17 +2680,18 @@ async fn filesystem_key_rotation_suite(
 
   // Data under the filesystem key is healthy; data under another
   // key counts as unrotated. Folders / empty files never count.
-  let on_key = query::node::create_node(query::node::CreateNodeQuery {
-    filesystem: fs.id.clone(),
-    parent: 1,
-    name: String::from("on-key.txt"),
-    kind: NodeKind::File,
-    perm: None,
-    checkpointing: None,
-    interpolation: None,
-  })
-  .await
-  .unwrap();
+  let on_key =
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from("on-key.txt"),
+      kind: NodeKind::File,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap();
   query::node::update_node_data(
     on_key.id.clone(),
     encryption_key.id.clone(),
@@ -2630,17 +2699,18 @@ async fn filesystem_key_rotation_suite(
   )
   .await
   .unwrap();
-  let stray = query::node::create_node(query::node::CreateNodeQuery {
-    filesystem: fs.id.clone(),
-    parent: 1,
-    name: String::from("stray.txt"),
-    kind: NodeKind::File,
-    perm: None,
-    checkpointing: None,
-    interpolation: None,
-  })
-  .await
-  .unwrap();
+  let stray =
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from("stray.txt"),
+      kind: NodeKind::File,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap();
   query::node::update_node_data(
     stray.id.clone(),
     other.id.clone(),
@@ -2893,10 +2963,12 @@ async fn archive_suite() {
 
   // ==== SECRETS ====
 
+  let archive_env = environment("archive-env").await;
+  let unrelated_env = environment("unrelated-env").await;
   let secret =
     query::secret::create_secret(query::secret::CreateSecretQuery {
       name: String::from("api-key"),
-      environment: String::from("archive-env"),
+      environment: archive_env.clone(),
       description: String::new(),
     })
     .await
@@ -2908,7 +2980,7 @@ async fn archive_suite() {
   assert!(archived_secret.archived.is_some());
   assert!(
     query::secret::list_secrets(
-      &[String::from("archive-env")],
+      std::slice::from_ref(&archive_env),
       &[],
       Page::ALL
     )
@@ -2916,7 +2988,7 @@ async fn archive_suite() {
     .unwrap()
     .is_empty()
   );
-  query::secret::find_secret(cicada_client::api::read::FindSecret {
+  query::secret::find_secret(&cicada_client::api::read::FindSecret {
     name: String::from("api-key"),
     environment: String::from("archive-env"),
   })
@@ -2931,7 +3003,7 @@ async fn archive_suite() {
   );
   assert!(
     query::secret::list_archived_secrets(
-      Some(vec![String::from("unrelated-env")]),
+      Some(vec![crate::db::sql::id_uuid(&unrelated_env).unwrap()]),
       &[],
       Page::ALL,
     )
@@ -2943,7 +3015,7 @@ async fn archive_suite() {
   // The (name, environment) is free again, so restore renames
   query::secret::create_secret(query::secret::CreateSecretQuery {
     name: String::from("api-key"),
-    environment: String::from("archive-env"),
+    environment: archive_env.clone(),
     description: String::new(),
   })
   .await
@@ -3162,15 +3234,164 @@ async fn archive_suite() {
     .unwrap();
 }
 
+/// Environments: name uniqueness among the living, the
+/// archive-before-delete cycle (archived rows stop resolving by
+/// name and hide their secrets), restore renaming, the purge
+/// cascade onto secrets, and the derived unrotated_secrets count.
+async fn environments_suite(
+  encryption_key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+) {
+  use cicada_client::api::write::UpdateEnvironment;
+
+  let env =
+    query::environment::create_environment(CreateEnvironment {
+      name: String::from("env-suite"),
+      description: String::from("environment suite"),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  query::environment::create_environment(CreateEnvironment {
+    name: String::from("env-suite"),
+    description: String::new(),
+    encryption_key: None,
+  })
+  .await
+  .expect_err("duplicate active environment name should fail");
+
+  // A secret holding data under a key the environment does not
+  // carry counts as unrotated.
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("env-suite-secret"),
+      environment: env.id.clone(),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  query::secret::update_secret_data(
+    secret.id.clone(),
+    encryption_key.id.clone(),
+    encrypted_data("env-suite"),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    query::environment::get_environment(&env.id.0)
+      .await
+      .unwrap()
+      .unrotated_secrets,
+    1
+  );
+  assert_eq!(
+    query::secret::list_unrotated_secrets(
+      &env.id,
+      &encryption_key.id
+    )
+    .await
+    .unwrap()
+    .len(),
+    0,
+    "secrets already on the target key are not in the rotation set",
+  );
+  // Adopting the key clears the count.
+  query::environment::update_environment(&UpdateEnvironment {
+    id: env.id.clone(),
+    name: None,
+    description: None,
+    encryption_key: Some(encryption_key.id.clone()),
+  })
+  .await
+  .unwrap();
+  assert_eq!(
+    query::environment::get_environment(&env.id.0)
+      .await
+      .unwrap()
+      .unrotated_secrets,
+    0
+  );
+
+  // Archiving stops name resolution and hides the secrets from
+  // the active listings; the rows stay for restore.
+  let archived =
+    query::environment::delete_environment(env.id.clone())
+      .await
+      .unwrap();
+  assert!(archived.archived.is_some());
+  assert!(
+    query::environment::find_environment_by_name("env-suite")
+      .await
+      .unwrap()
+      .is_none()
+  );
+  assert!(
+    query::secret::list_secrets(&[], &[], Page::ALL)
+      .await
+      .unwrap()
+      .iter()
+      .all(|s| s.id.0 != secret.id.0)
+  );
+  let archive = query::environment::list_archived_environments(
+    None,
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert_eq!(archive.len(), 1);
+  assert_eq!(archive[0].secrets, 1);
+
+  // An archived name never blocks a new environment; restore then
+  // renames.
+  let usurper =
+    query::environment::create_environment(CreateEnvironment {
+      name: String::from("env-suite"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  let restored =
+    query::environment::restore_environment(env.id.clone())
+      .await
+      .unwrap();
+  assert_eq!(restored.name, "env-suite (restored)");
+  assert!(
+    query::secret::list_secrets(&[], &[], Page::ALL)
+      .await
+      .unwrap()
+      .iter()
+      .any(|s| s.id.0 == secret.id.0),
+    "restoring the environment brings its secrets back",
+  );
+
+  // Purging cascades the environment's secrets.
+  query::environment::delete_environment(env.id.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(env.id.clone())
+    .await
+    .unwrap();
+  assert!(query::secret::get_secret(&secret.id.0).await.is_err());
+  query::environment::delete_environment(usurper.id.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(usurper.id.clone())
+    .await
+    .unwrap();
+}
+
 async fn policies_suite(
   filesystem: &cicada_client::entities::filesystem::FilesystemRecord,
 ) {
+  let base_env = environment("base").await;
+  let prod_env = environment("prod").await;
   let policy = query::policy::create_policy(CreatePolicy {
     name: String::from("dev-access"),
     enabled: true,
     groups: Some(vec![String::from("devs")]),
     filesystems: Some(vec![filesystem.id.clone()]),
-    environments: Some(vec![String::from("base")]),
+    environments: Some(vec![base_env.clone()]),
     filesystem_write: true,
     secret_write: true,
   })
@@ -3178,7 +3399,10 @@ async fn policies_suite(
   .unwrap();
   assert_eq!(policy.groups.len(), 1);
   assert_eq!(policy.filesystems.len(), 1);
-  assert_eq!(policy.environments, vec![String::from("base")]);
+  assert_eq!(
+    policy.environments.iter().map(|e| &e.0).collect::<Vec<_>>(),
+    vec![&base_env.0]
+  );
 
   let fetched = query::policy::get_policy(String::from("dev-access"))
     .await
@@ -3192,10 +3416,7 @@ async fn policies_suite(
     enabled: None,
     groups: None,
     filesystems: None,
-    environments: Some(vec![
-      String::from("base"),
-      String::from("prod"),
-    ]),
+    environments: Some(vec![base_env.clone(), prod_env.clone()]),
     filesystem_write: Some(false),
     secret_write: None,
   })
@@ -3715,7 +3936,7 @@ async fn checkpoint_versions_suite(
   let secret =
     query::secret::create_secret(query::secret::CreateSecretQuery {
       name: String::from("versioned"),
-      environment: String::from("base"),
+      environment: environment("base").await,
       description: String::new(),
     })
     .await

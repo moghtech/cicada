@@ -1,0 +1,208 @@
+use mogh_resolver::Resolve;
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::{
+  api::write::CicadaWriteRequest,
+  entities::{
+    encryption_key::EncryptionKeyId,
+    environment::{EnvironmentId, EnvironmentRecord},
+  },
+};
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/CreateEnvironment",
+  description = "Create a new secret environment",
+  request_body(content = CreateEnvironment),
+  responses(
+    (status = 200, description = "The created environment", body = CreateEnvironmentResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn create_environment() {}
+
+/// Create a secret environment. Admin only.
+/// Response: [CreateEnvironmentResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(CreateEnvironmentResponse)]
+#[error(mogh_error::Error)]
+pub struct CreateEnvironment {
+  /// The name of the environment
+  pub name: String,
+  /// An optional description for the environment
+  #[serde(default)]
+  pub description: String,
+  /// The environment-wide encryption key for secret data.
+  /// Default: the current global default key, resolved and stored
+  /// at creation.
+  pub encryption_key: Option<EncryptionKeyId>,
+}
+
+/// Response for [CreateEnvironment].
+#[typeshare]
+pub type CreateEnvironmentResponse = EnvironmentRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/UpdateEnvironment",
+  description = "Update a secret environment",
+  request_body(content = UpdateEnvironment),
+  responses(
+    (status = 200, description = "The updated environment", body = UpdateEnvironmentResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn update_environment() {}
+
+/// Update a secret environment. Admin only.
+/// Response: [UpdateEnvironmentResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(UpdateEnvironmentResponse)]
+#[error(mogh_error::Error)]
+pub struct UpdateEnvironment {
+  /// The environment ID
+  pub id: EnvironmentId,
+  /// The name of the environment. Interpolation requests and the
+  /// Vault compatible API address environments by name, so
+  /// renaming changes those paths.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub name: Option<String>,
+  /// A description for the environment
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub description: Option<String>,
+  /// Set the environment-wide encryption key. Every secret in the
+  /// environment (archived included, checkpoints too) is rotated
+  /// onto the key. A failure part way leaves the remaining secrets
+  /// on their previous keys — surfaced by the record's
+  /// `unrotated_secrets` count — and sending the key again (even
+  /// unchanged) rotates the remainder.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub encryption_key: Option<EncryptionKeyId>,
+}
+
+/// Response for [UpdateEnvironment].
+#[typeshare]
+pub type UpdateEnvironmentResponse = EnvironmentRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/DeleteEnvironment",
+  description = "Delete a secret environment",
+  request_body(content = DeleteEnvironment),
+  responses(
+    (status = 200, description = "The deleted environment", body = DeleteEnvironmentResponse),
+    (status = 404, description = "Environment not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn delete_environment() {}
+
+/// Delete a secret environment. Admin only.
+/// Response: [DeleteEnvironmentResponse].
+///
+/// An active environment is moved to the archive, from which it
+/// can be restored ([RestoreEnvironment]) or deleted again. While
+/// archived it stops resolving (interpolation and the Vault API
+/// skip it); its secrets stay put. Deleting an already archived
+/// environment removes it permanently.
+///
+/// WARNING. Permanent deletion also deletes all secrets in the
+/// environment (archived ones included) and its secret mappings.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(DeleteEnvironmentResponse)]
+#[error(mogh_error::Error)]
+pub struct DeleteEnvironment {
+  /// The environment ID
+  pub id: EnvironmentId,
+}
+
+/// Response for [DeleteEnvironment].
+#[typeshare]
+pub type DeleteEnvironmentResponse = EnvironmentRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/BatchDeleteEnvironments",
+  description = "Batch delete many secret environments.",
+  request_body(content = BatchDeleteEnvironments),
+  responses(
+    (status = 200, description = "The deleted environments", body = BatchDeleteEnvironmentsResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn batch_delete_environments() {}
+
+/// Batch delete environments. Admin only.
+/// Response: [BatchDeleteEnvironmentsResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(BatchDeleteEnvironmentsResponse)]
+#[error(mogh_error::Error)]
+pub struct BatchDeleteEnvironments {
+  /// The environment IDs
+  pub ids: Vec<EnvironmentId>,
+}
+
+/// Response for [BatchDeleteEnvironments].
+#[typeshare]
+pub type BatchDeleteEnvironmentsResponse = Vec<EnvironmentRecord>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RestoreEnvironment",
+  description = "Restore an archived secret environment",
+  request_body(content = RestoreEnvironment),
+  responses(
+    (status = 200, description = "The restored environment", body = RestoreEnvironmentResponse),
+    (status = 404, description = "Environment not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn restore_environment() {}
+
+/// Restore an archived environment. Admin only.
+/// Response: [RestoreEnvironmentResponse].
+///
+/// If an active environment took the name in the meantime, the
+/// restored environment is renamed with a ` (restored)` suffix.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RestoreEnvironmentResponse)]
+#[error(mogh_error::Error)]
+pub struct RestoreEnvironment {
+  /// The environment ID
+  pub id: EnvironmentId,
+}
+
+/// Response for [RestoreEnvironment].
+#[typeshare]
+pub type RestoreEnvironmentResponse = EnvironmentRecord;

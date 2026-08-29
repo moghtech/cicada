@@ -26,6 +26,7 @@ const NodeRedirect = lazy(() => import("@/pages/node/redirect"));
 const Checkpoint = lazy(() => import("@/pages/checkpoint"));
 const Secrets = lazy(() => import("@/pages/secrets"));
 const Secret = lazy(() => import("@/pages/secret"));
+const Environment = lazy(() => import("@/pages/environment"));
 const FilesystemProvider = lazy(() => import("@/pages/filesystem-provider"));
 const SecretProvider = lazy(() => import("@/pages/secret-provider"));
 const SecretMapping = lazy(() => import("@/pages/secret-mapping"));
@@ -67,6 +68,10 @@ export const Router = () => {
             />
             <Route path="secrets" element={<Secrets />} />
             <Route path="secrets/:secret" element={<Secret />} />
+            <Route
+              path="environments/:environment"
+              element={<Environment />}
+            />
             <Route
               path="secret-providers/:secretProvider"
               element={<SecretProvider />}

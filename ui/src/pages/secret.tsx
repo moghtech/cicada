@@ -16,8 +16,8 @@ import {
   PageGuard,
 } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
 import EnvironmentSelector from "@/components/environment-selector";
+import ResourceLink from "@/components/resource-link";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmSecretSave from "@/components/confirm-secret-save";
 
@@ -40,12 +40,12 @@ export default function SecretPage() {
   useSetTitle(secret?.name + " | Secret");
 
   // Without write access on the environment, the page is view only.
-  const write =
-    useRead(
-      "GetEnvironment",
-      { name: secret?.environment! },
-      { enabled: !!secret?.environment },
-    ).data?.write ?? false;
+  const environment = useRead(
+    "GetEnvironment",
+    { environment: secret?.environment! },
+    { enabled: !!secret?.environment },
+  ).data;
+  const write = environment?.write ?? false;
 
   const [{ data }, setEdit] = useLocalStorage<{ data: string | undefined }>({
     key: `secret-${secret?.id}-edit-v1`,
@@ -69,18 +69,6 @@ export default function SecretPage() {
     },
   });
 
-  const {
-    mutate: updateSecretEncryptionKey,
-    isPending: updateEncryptionKeyPending,
-  } = useWrite("UpdateSecretEncryptionKey", {
-    onSuccess: () => {
-      inv(["ListSecrets"], ["GetSecret", { id: _secret }]);
-      notifications.show({
-        message: "Saved changes to secret encryption key.",
-        color: "green",
-      });
-    },
-  });
   const { mutateAsync: deleteSecret, isPending: deleteSecretPending } =
     useWrite("DeleteSecret", {
       onSuccess: () => {
@@ -102,8 +90,8 @@ export default function SecretPage() {
             <PageBreadcrumbs
               items={[
                 {
-                  label: secret.environment,
-                  to: `/secrets?environments=${encodeURIComponent(secret.environment)}`,
+                  label: environment?.name ?? secret.environment_name,
+                  to: `/environments/${secret.environment}`,
                 },
                 {
                   label: secret.name,
@@ -154,12 +142,8 @@ export default function SecretPage() {
               <EnvironmentSelector
                 key={secret.environment}
                 defaultValue={secret.environment}
-                onOptionSubmit={(environment) =>
-                  environment !== secret.environment &&
-                  updateSecret({ id: secret.id, environment })
-                }
-                onBlur={(e) => {
-                  const environment = e.currentTarget.value.trim();
+                allowDeselect={false}
+                onChange={(environment) => {
                   if (environment && environment !== secret.environment) {
                     updateSecret({ id: secret.id, environment });
                   }
@@ -170,21 +154,19 @@ export default function SecretPage() {
                   </Text>
                 }
               />
-              <EncryptionKeySelector
-                selected={secret.encryption_key}
-                onSelect={(encryption_key) =>
-                  updateSecretEncryptionKey({ id: secret.id, encryption_key })
-                }
-                targetProps={{
-                  w: { base: "100%", xs: 260 },
-                  loading: updateEncryptionKeyPending,
-                }}
-              />
+              {secret.encryption_key && (
+                <ResourceLink
+                  type="EncryptionKey"
+                  id={secret.encryption_key}
+                />
+              )}
             </Group>
           ) : (
             <Group gap="xs">
               <Text c="dimmed">Environment:</Text>
-              <Text fw="bold">{secret.environment}</Text>
+              <Text fw="bold">
+                {environment?.name ?? secret.environment_name}
+              </Text>
               <Text c="dimmed" ml="md">
                 View only
               </Text>

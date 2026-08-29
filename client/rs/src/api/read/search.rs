@@ -6,7 +6,7 @@ use crate::{
   api::read::CicadaReadRequest,
   entities::{
     encryption_key::EncryptionKeyEntity,
-    filesystem::FilesystemRecord,
+    environment::EnvironmentRecord, filesystem::FilesystemRecord,
     filesystem_provider::FilesystemProviderRecord,
     node::NodeListItem, policy::PolicyRecord, secret::SecretListItem,
     secret_mapping::SecretMappingRecord,
@@ -47,6 +47,9 @@ pub struct Search {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SearchResponse {
   pub encryption_keys: Vec<EncryptionKeyEntity>,
+  /// Secret environments whose name matches. Access flags are not
+  /// stamped in search results.
+  pub environments: Vec<EnvironmentRecord>,
   pub secrets: Vec<SecretListItem>,
   pub secret_providers: Vec<SecretProviderRecord>,
   /// Filesystem providers whose name matches. Claims are not

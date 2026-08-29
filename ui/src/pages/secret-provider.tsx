@@ -24,7 +24,7 @@ import {
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
-import ResourceLink from "@/components/resource-link";
+import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 
 export default function SecretProviderPage() {
   const { secretProvider: _secretProvider } = useParams() as {
@@ -145,8 +145,8 @@ export default function SecretProviderPage() {
                   action={archived ? "Permanently Delete" : undefined}
                   note={
                     archived
-                      ? "The provider's mappings are deleted with it, freeing their environments."
-                      : "The provider moves to the Archive, where it can be restored or permanently deleted. Its mappings stop resolving but keep their environment claims until the provider is permanently deleted."
+                      ? "The provider's mappings are deleted with it; their environments fall back to the remaining chain."
+                      : "The provider moves to the Archive, where it can be restored or permanently deleted. Its mappings stop resolving but stay configured until the provider is permanently deleted."
                   }
                   onConfirm={async () => deleteProvider({ id: provider.id })}
                   loading={deletePending}
@@ -239,7 +239,7 @@ export default function SecretProviderPage() {
 }
 
 /** The mappings resolving through the provider. Read-only here:
- * each mapping configures its remote location and environments on
+ * each mapping configures its remote location and environment on
  * its own page. */
 function Mappings({ provider }: { provider: Types.SecretProviderRecord }) {
   // Server-side filter: only this provider's mappings come over
@@ -255,8 +255,8 @@ function Mappings({ provider }: { provider: Types.SecretProviderRecord }) {
       icon={<ICONS.SecretMapping size="1.3rem" />}
       description={
         provider.archived
-          ? "The provider is archived: its mappings stop resolving but keep their environment claims until it is restored or permanently deleted."
-          : "The resolution rules on this provider: which remote location serves which environments. Each mapping is configured on its own page."
+          ? "The provider is archived: its mappings stop resolving until it is restored (a permanent delete removes them)."
+          : "The resolution rules on this provider: which remote location serves which environment. Each mapping is configured on its own page."
       }
     >
       <Stack gap="xs">
@@ -274,13 +274,10 @@ function Mappings({ provider }: { provider: Types.SecretProviderRecord }) {
               {fmtUpperCamelcase(mapping.mode)}
               {mapping.path ? ` — ${mapping.path}` : ""}
             </Text>
-            <Group gap="xs">
-              {mapping.environments.map((environment) => (
-                <Badge key={environment} variant="light">
-                  {environment}
-                </Badge>
-              ))}
-            </Group>
+            <EnvironmentLink
+              id={mapping.environment}
+              name={mapping.environment_name}
+            />
           </Group>
         ))}
       </Stack>

@@ -390,14 +390,55 @@ CREATE TABLE inode_counters (
   last_inode  BIGINT NOT NULL
 );
 
+-- Secret environments: the container secrets live in — to secrets
+-- what filesystems are to nodes. The environment holds the
+-- environment-wide encryption key and, through the mappings below,
+-- the external sources its unresolved names fall back to. A read
+-- layers the requested environments (later ones win) into the
+-- secret map; within one environment, local secrets resolve first,
+-- then its mappings in position order (first match wins).
+CREATE TABLE environments (
+  id              UUID PRIMARY KEY,
+  name            TEXT NOT NULL,
+  description     TEXT NOT NULL DEFAULT '',
+  -- The environment-wide encryption key: every secret in the
+  -- environment encrypts under it. Resolved to the default key at
+  -- creation; NULL only when no encryption key existed yet, in
+  -- which case the first secret write pins the then-default.
+  -- Changing it rotates every secret onto the new key (secrets
+  -- whose own key still differs are an unfinished rotation,
+  -- surfaced as the derived unrotated_secrets count).
+  encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  -- Archive-before-delete, see filesystems.archived. An archived
+  -- environment stops resolving (interpolation and the Vault API
+  -- skip it); its secrets stay put for restore.
+  archived        TIMESTAMPTZ,
+  created_at      TIMESTAMPTZ NOT NULL,
+  updated_at      TIMESTAMPTZ NOT NULL
+);
+
+CREATE UNIQUE INDEX environments_name_active
+  ON environments(name) WHERE archived IS NULL;
+CREATE INDEX environments_name_trgm
+  ON environments USING GIN (name gin_trgm_ops);
+CREATE INDEX environments_encryption_key
+  ON environments(encryption_key)
+  WHERE encryption_key IS NOT NULL;
+
 CREATE TABLE secrets (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
   -- The environment this secret belongs to. The same name can
   -- exist in multiple environments; a read layers the requested
   -- environments (later ones win) into the secret map.
-  environment     TEXT NOT NULL,
+  environment     UUID NOT NULL
+    REFERENCES environments(id) ON DELETE CASCADE,
   description     TEXT NOT NULL DEFAULT '',
+  -- The key the secret's data is currently wrapped under — the
+  -- environment's key, except mid key-rotation: it exists per
+  -- secret only so a partial rotation can be finished (each
+  -- straggler still names the key that decrypts it). Not directly
+  -- settable over the API.
   encryption_key  UUID REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT,
   data_key_nonce   TEXT,
@@ -497,10 +538,9 @@ CREATE TABLE policies (
   name              TEXT NOT NULL UNIQUE,
   enabled           BOOLEAN NOT NULL DEFAULT TRUE,
   groups            TEXT[] NOT NULL DEFAULT '{}',
-  -- Secret environments the groups may interpolate into files.
-  environments      TEXT[] NOT NULL DEFAULT '{}',
   filesystem_write  BOOLEAN NOT NULL DEFAULT FALSE,
-  -- Let the groups create / update / delete secrets in the environments.
+  -- Let the groups create / update / delete secrets in the
+  -- environments granted through policy_environments below.
   secret_write      BOOLEAN NOT NULL DEFAULT FALSE,
   created_at        TIMESTAMPTZ NOT NULL,
   updated_at        TIMESTAMPTZ NOT NULL
@@ -515,15 +555,24 @@ CREATE TABLE policy_filesystems (
   PRIMARY KEY (policy_id, filesystem_id)
 );
 
+-- Secret environments the groups may interpolate into files (and,
+-- with secret_write, manage secrets in). Referencing by id, a
+-- renamed environment keeps every policy granting it.
+CREATE TABLE policy_environments (
+  policy_id       UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
+  environment_id  UUID NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+  PRIMARY KEY (policy_id, environment_id)
+);
+
 -- Secret providers: external secret managers (Vault / OpenBao,
 -- OpenStack Barbican) resolved during file interpolation. A
 -- provider is the connection — store endpoint + one credential —
 -- shared by any number of secret mappings (below); each mapping
--- names the remote location and the secret environments it
--- serves. A captured variable resolves per requested environment
--- in the usual order (later environments win), with local secrets
--- in an environment taking precedence over the mapping claiming
--- it.
+-- names the remote location and the environment it serves. A
+-- captured variable resolves per requested environment in the
+-- usual order (later environments win); within an environment,
+-- local secrets resolve first, then its mappings in position
+-- order (first match wins).
 CREATE TABLE secret_providers (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
@@ -580,48 +629,48 @@ CREATE INDEX secret_providers_encryption_key
   WHERE encryption_key IS NOT NULL;
 
 -- Secret mappings: the resolution config on top of a provider —
--- the remote location (mode + path + field) and, through the
--- claims junction below, the secret environments it serves.
--- Mappings are configuration and delete directly (no archive,
--- like policies); purging their provider deletes them (cascade).
+-- the remote location (mode + path + field) — serving one
+-- environment. An environment can hold several mappings: names a
+-- local secret does not resolve fall through them in position
+-- order, first match wins. Mappings are configuration and delete
+-- directly (no archive, like policies); purging their provider or
+-- environment deletes them (cascade).
 CREATE TABLE secret_mappings (
-  id           UUID PRIMARY KEY,
-  name         TEXT NOT NULL UNIQUE,
-  provider_id  UUID NOT NULL
+  id              UUID PRIMARY KEY,
+  name            TEXT NOT NULL,
+  -- The environment this mapping serves.
+  environment_id  UUID NOT NULL
+    REFERENCES environments(id) ON DELETE CASCADE,
+  provider_id     UUID NOT NULL
     REFERENCES secret_providers(id) ON DELETE CASCADE,
+  -- The mapping's place in the environment's fallback chain:
+  -- local secrets first, then mappings by ascending position
+  -- (created_at breaks ties), first match wins.
+  position        BIGINT NOT NULL DEFAULT 0,
   -- How variable names map onto the remote store: one remote
   -- secret holding all names as a map, or a remote secret per
   -- name under 'path'.
-  mode         TEXT NOT NULL DEFAULT 'Map'
+  mode            TEXT NOT NULL DEFAULT 'Map'
     CHECK (mode IN ('Map', 'Path')),
   -- Vault: KV v2 location 'mount/sub/path'. Barbican: the map
   -- secret name (Map mode) or the per-name prefix (Path mode).
-  path         TEXT NOT NULL DEFAULT '',
+  path            TEXT NOT NULL DEFAULT '',
   -- Path mode, Vault only: the key within each fetched KV secret
   -- holding the value.
-  field        TEXT,
-  created_at   TIMESTAMPTZ NOT NULL,
-  updated_at   TIMESTAMPTZ NOT NULL
+  field           TEXT,
+  created_at      TIMESTAMPTZ NOT NULL,
+  updated_at      TIMESTAMPTZ NOT NULL
 );
 
+-- Mapping names are scoped to their environment, like secrets.
+CREATE UNIQUE INDEX secret_mappings_environment_name
+  ON secret_mappings(environment_id, name);
+CREATE INDEX secret_mappings_environment
+  ON secret_mappings(environment_id);
 CREATE INDEX secret_mappings_provider
   ON secret_mappings(provider_id);
 CREATE INDEX secret_mappings_name_trgm
   ON secret_mappings USING GIN (name gin_trgm_ops);
-
--- The environment claims — the sole source of truth for a
--- mapping's environments. The primary key on environment makes
--- "no two mappings share an environment" a database constraint:
--- with a single mapping per environment, the resolution order
--- during interpolation is always unambiguous.
-CREATE TABLE secret_mapping_environments (
-  environment  TEXT PRIMARY KEY,
-  mapping_id   UUID NOT NULL
-    REFERENCES secret_mappings(id) ON DELETE CASCADE
-);
-
-CREATE INDEX secret_mapping_environments_mapping
-  ON secret_mapping_environments(mapping_id);
 
 -- The audit trail: one row per api request that writes, or whose
 -- read reveals protected content, recording who (actor), when,
@@ -744,6 +793,9 @@ CREATE TRIGGER filesystems_updated_at
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER nodes_updated_at
   BEFORE UPDATE ON nodes
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER environments_updated_at
+  BEFORE UPDATE ON environments
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER secrets_updated_at
   BEFORE UPDATE ON secrets

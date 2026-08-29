@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use cicada_client::entities::{
-  InterpolationMode, secret::SecretEntity,
-  secret_mapping::SecretMappingRecord,
+  InterpolationMode, environment::EnvironmentId,
+  secret::SecretEntity, secret_mapping::SecretMappingRecord,
   secret_provider::SecretProviderRecord,
 };
 use futures_util::{TryStreamExt, stream::FuturesUnordered};
@@ -14,20 +14,26 @@ use crate::{
   encryption::decrypt_secret,
 };
 
-/// Flattens decrypted secrets into a (name, environment) -> value
-/// map for per-environment resolution. Secrets in environments not
-/// listed are dropped. A secret whose encryption key is
-/// unavailable resolves to an empty string (data is None).
+/// The per-environment mapping fallback chains, keyed by
+/// environment id, each in resolution order (see
+/// [mappings_for_environments]).
+type MappingChains =
+  HashMap<String, Vec<(SecretMappingRecord, SecretProviderRecord)>>;
+
+/// Flattens decrypted secrets into a (name, environment id) ->
+/// value map for per-environment resolution. Secrets in
+/// environments not listed are dropped. A secret whose encryption
+/// key is unavailable resolves to an empty string (data is None).
 pub fn secrets_by_name_environment(
   secrets: Vec<SecretEntity>,
-  environments: &[String],
+  environments: &[EnvironmentId],
 ) -> HashMap<(String, String), String> {
   secrets
     .into_iter()
     .filter(|secret| environments.contains(&secret.environment))
     .map(|secret| {
       (
-        (secret.name, secret.environment),
+        (secret.name, secret.environment.0),
         secret.data.unwrap_or_default(),
       )
     })
@@ -35,30 +41,29 @@ pub fn secrets_by_name_environment(
 }
 
 /// Resolves each name against the environments in order: later
-/// environments win, and within an environment a local secret
-/// takes precedence over the mapping claiming it. Names no
-/// environment resolves are absent from the result (the missing
-/// behaviors apply).
+/// environments win. Within an environment a local secret takes
+/// precedence, then its mapping chain is tried in order (first
+/// mapping holding the name wins). Names no environment resolves
+/// are absent from the result (the missing behaviors apply).
 pub fn resolve_secret_values(
   names: &[String],
-  environments: &[String],
+  environments: &[EnvironmentId],
   local: &HashMap<(String, String), String>,
-  claims: &HashMap<
-    String,
-    (SecretMappingRecord, SecretProviderRecord),
-  >,
+  chains: &MappingChains,
   mapping_values: &HashMap<String, HashMap<String, String>>,
 ) -> HashMap<String, String> {
   let mut values = HashMap::new();
   for name in names {
     for environment in environments.iter().rev() {
       let value = local
-        .get(&(name.clone(), environment.clone()))
+        .get(&(name.clone(), environment.0.clone()))
         .or_else(|| {
-          claims.get(environment).and_then(|(mapping, _)| {
-            mapping_values
-              .get(&mapping.id.0)
-              .and_then(|values| values.get(name))
+          chains.get(&environment.0).and_then(|chain| {
+            chain.iter().find_map(|(mapping, _)| {
+              mapping_values
+                .get(&mapping.id.0)
+                .and_then(|values| values.get(name))
+            })
           })
         });
       if let Some(value) = value {
@@ -70,17 +75,6 @@ pub fn resolve_secret_values(
   values
 }
 
-/// Interpolate secrets into contents using the given interpolation mode.
-///
-/// Secrets are taken from the given environments in order:
-/// when the same name exists in multiple, the later environment wins.
-/// An environment resolves from local secrets first, then from the
-/// secret mapping claiming it (if any).
-///
-/// 🚨 Make sure to replace any files 'Inherit' mode from the filesystem before passing mode.
-///
-/// 🚨 This does not check the client is permitted the environments,
-/// see [crate::permission::client_interpolation].
 /// The replacement for a captured name that resolved to no value,
 /// per its `:` missing-behavior suffix: `-default` substitutes the
 /// default, `?message` and no suffix record an interpolation error
@@ -121,10 +115,22 @@ fn missing_value(
   Default::default()
 }
 
+/// Interpolate secrets into contents using the given interpolation mode.
+///
+/// Secrets are taken from the given environments in order:
+/// when the same name exists in multiple, the later environment wins.
+/// An environment resolves from local secrets first, then from its
+/// secret mapping chain in position order (if any).
+///
+/// 🚨 Make sure to replace any files 'Inherit' mode from the filesystem before passing mode.
+///
+/// 🚨 This does not check the client is permitted the environments,
+/// see [crate::permission::client_interpolation] (which also
+/// resolves the requested names to the ids passed here).
 pub async fn interpolate_secrets(
   data: String,
   mode: InterpolationMode,
-  environments: &[String],
+  environments: &[EnvironmentId],
 ) -> mogh_error::Result<String> {
   // All regexes use group 1 as the optional escape indicator
   // and group 2 as the variable content.
@@ -179,7 +185,11 @@ pub async fn interpolate_secrets(
   trace!(
     "Captured secret names: {} | environments: {}",
     secret_names.join(", "),
-    environments.join(", ")
+    environments
+      .iter()
+      .map(|environment| environment.0.as_str())
+      .collect::<Vec<_>>()
+      .join(", ")
   );
 
   // This will already early return when secret_names is empty
@@ -192,10 +202,10 @@ pub async fn interpolate_secrets(
     .await?;
   let local = secrets_by_name_environment(secrets, environments);
 
-  // The mappings claiming any of the environments, resolved once
-  // per mapping (one may claim several environments).
-  let claims = if secret_names.is_empty() {
-    HashMap::new()
+  // The mapping chains of the environments, resolved once per
+  // mapping.
+  let chains = if secret_names.is_empty() {
+    MappingChains::new()
   } else {
     mappings_for_environments(environments).await?
   };
@@ -203,7 +213,7 @@ pub async fn interpolate_secrets(
     &str,
     (&SecretMappingRecord, &SecretProviderRecord),
   > = HashMap::new();
-  for (mapping, provider) in claims.values() {
+  for (mapping, provider) in chains.values().flatten() {
     mappings.insert(&mapping.id.0, (mapping, provider));
   }
   let secret_names_ref = &secret_names;
@@ -237,7 +247,7 @@ pub async fn interpolate_secrets(
     &secret_names,
     environments,
     &local,
-    &claims,
+    &chains,
     &mapping_values,
   );
 
@@ -309,7 +319,8 @@ mod tests {
         "{name}-{environment}"
       )),
       name: name.into(),
-      environment: environment.into(),
+      environment: EnvironmentId(environment.into()),
+      environment_name: environment.into(),
       description: String::new(),
       encryption_key: None,
       data: Some(format!("{name}@{environment}")),
@@ -321,20 +332,20 @@ mod tests {
 
   fn claim(
     id: &str,
-    environments: &[&str],
+    environment: &str,
+    position: u64,
   ) -> (SecretMappingRecord, SecretProviderRecord) {
     (
       SecretMappingRecord {
         id: SecretMappingId(id.into()),
         name: id.into(),
+        environment: EnvironmentId(environment.into()),
+        environment_name: environment.into(),
         provider: SecretProviderId(format!("{id}-provider")),
+        position,
         mode: SecretMappingMode::Map,
         path: String::new(),
         field: None,
-        environments: environments
-          .iter()
-          .map(ToString::to_string)
-          .collect(),
         created_at: Default::default(),
         updated_at: Default::default(),
       },
@@ -356,8 +367,11 @@ mod tests {
     )
   }
 
-  fn envs(envs: &[&str]) -> Vec<String> {
-    envs.iter().map(ToString::to_string).collect()
+  fn envs(envs: &[&str]) -> Vec<EnvironmentId> {
+    envs
+      .iter()
+      .map(|env| EnvironmentId(env.to_string()))
+      .collect()
   }
 
   fn names(names: &[&str]) -> Vec<String> {
@@ -379,7 +393,7 @@ mod tests {
       &names(&["A", "B", "C"]),
       &environments,
       &local,
-      &HashMap::new(),
+      &MappingChains::new(),
       &HashMap::new(),
     );
     assert_eq!(values["A"], "A@prod");
@@ -393,7 +407,7 @@ mod tests {
       &names(&["A"]),
       &environments,
       &local,
-      &HashMap::new(),
+      &MappingChains::new(),
       &HashMap::new(),
     );
     assert_eq!(values["A"], "A@base");
@@ -413,9 +427,10 @@ mod tests {
       vec![secret("A", "base"), secret("B", "prod")],
       &environments,
     );
-    // Mapping claims prod, holding A and B.
-    let mapping = claim("p1", &["prod"]);
-    let claims = HashMap::from([("prod".to_string(), mapping)]);
+    // Mapping serves prod, holding A and B.
+    let mapping = claim("p1", "prod", 0);
+    let chains =
+      MappingChains::from([("prod".to_string(), vec![mapping])]);
     let mapping_values = HashMap::from([(
       "p1".to_string(),
       HashMap::from([
@@ -428,7 +443,7 @@ mod tests {
       &names(&["A", "B", "C", "D"]),
       &environments,
       &local,
-      &claims,
+      &chains,
       &mapping_values,
     );
     // Mapping in the later environment beats local in an earlier one.
@@ -442,11 +457,47 @@ mod tests {
   }
 
   #[test]
+  fn mapping_chains_resolve_first_match_first() {
+    let environments = envs(&["prod"]);
+    // Two mappings on prod: the first in chain order wins on
+    // shared names, the second still serves its own.
+    let first = claim("p1", "prod", 0);
+    let second = claim("p2", "prod", 1);
+    let chains = MappingChains::from([(
+      "prod".to_string(),
+      vec![first, second],
+    )]);
+    let mapping_values = HashMap::from([
+      (
+        "p1".to_string(),
+        HashMap::from([("A".to_string(), "A@p1".to_string())]),
+      ),
+      (
+        "p2".to_string(),
+        HashMap::from([
+          ("A".to_string(), "A@p2".to_string()),
+          ("B".to_string(), "B@p2".to_string()),
+        ]),
+      ),
+    ]);
+    let values = resolve_secret_values(
+      &names(&["A", "B"]),
+      &environments,
+      &HashMap::new(),
+      &chains,
+      &mapping_values,
+    );
+    assert_eq!(values["A"], "A@p1");
+    assert_eq!(values["B"], "B@p2");
+  }
+
+  #[test]
   fn unclaimed_environments_skip_providers() {
     let environments = envs(&["base"]);
-    // Mapping claims prod, which is not requested.
-    let mapping = claim("p1", &["prod"]);
-    let claims = HashMap::from([("prod".to_string(), mapping)]);
+    // Mapping serves prod, which is not requested.
+    let mapping = claim("p1", "prod", 0);
+    let chains =
+      MappingChains::from([("prod".to_string(), vec![mapping])]);
     let mapping_values = HashMap::from([(
       "p1".to_string(),
       HashMap::from([("A".to_string(), "A@p1".to_string())]),
@@ -455,7 +506,7 @@ mod tests {
       &names(&["A"]),
       &environments,
       &HashMap::new(),
-      &claims,
+      &chains,
       &mapping_values,
     );
     assert!(values.is_empty());

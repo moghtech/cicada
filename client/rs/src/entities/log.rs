@@ -156,8 +156,6 @@ pub enum LogTargetKind {
   Filesystem,
   Node,
   Secret,
-  /// Secret environments are named, not id'd; environment
-  /// targets only carry a name.
   Environment,
   SecretProvider,
   SecretMapping,
@@ -172,12 +170,12 @@ pub enum LogTargetKind {
 }
 
 impl LogTargetKind {
-  /// The [ResourceId::PREFIX] for ids of this kind, or None for
-  /// kinds without ids (environments).
+  /// The [ResourceId::PREFIX] for ids of this kind.
   pub fn id_prefix(self) -> Option<&'static str> {
     use crate::entities::{
       api_key::ApiKeyId, checkpoint::CheckpointId, device::DeviceId,
-      encryption_key::EncryptionKeyId, filesystem::FilesystemId,
+      encryption_key::EncryptionKeyId, environment::EnvironmentId,
+      filesystem::FilesystemId,
       filesystem_provider::FilesystemProviderId, node::NodeId,
       onboarding_key::OnboardingKeyId, policy::PolicyId,
       secret::SecretId, secret_mapping::SecretMappingId,
@@ -187,7 +185,7 @@ impl LogTargetKind {
       LogTargetKind::Filesystem => Some(FilesystemId::PREFIX),
       LogTargetKind::Node => Some(NodeId::PREFIX),
       LogTargetKind::Secret => Some(SecretId::PREFIX),
-      LogTargetKind::Environment => None,
+      LogTargetKind::Environment => Some(EnvironmentId::PREFIX),
       LogTargetKind::SecretProvider => Some(SecretProviderId::PREFIX),
       LogTargetKind::SecretMapping => Some(SecretMappingId::PREFIX),
       LogTargetKind::FilesystemProvider => {

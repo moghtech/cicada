@@ -43,13 +43,16 @@ export type ReadResponses = {
   GetCheckpoint: Types.GetCheckpointResponse;
   GetCheckpointInfo: Types.GetCheckpointInfoResponse;
 
+  // ==== ENVIRONMENT ====
+  ListEnvironments: Types.ListEnvironmentsResponse;
+  GetEnvironment: Types.GetEnvironmentResponse;
+  ListArchivedEnvironments: Types.ListArchivedEnvironmentsResponse;
+
   // ==== SECRET ====
   ListSecrets: Types.ListSecretsResponse;
   GetSecret: Types.GetSecretResponse;
   GetSecretInfo: Types.GetSecretInfoResponse;
   FindSecret: Types.FindSecretResponse;
-  ListEnvironments: Types.ListEnvironmentsResponse;
-  GetEnvironment: Types.GetEnvironmentResponse;
   ListArchivedSecrets: Types.ListArchivedSecretsResponse;
 
   // ==== SECRET PROVIDER ====
@@ -126,10 +129,15 @@ export type WriteResponses = {
   BatchDeleteCheckpoints: Types.BatchDeleteCheckpointsResponse;
 
   // ==== SECRET ====
+  CreateEnvironment: Types.CreateEnvironmentResponse;
+  UpdateEnvironment: Types.UpdateEnvironmentResponse;
+  DeleteEnvironment: Types.DeleteEnvironmentResponse;
+  BatchDeleteEnvironments: Types.BatchDeleteEnvironmentsResponse;
+  RestoreEnvironment: Types.RestoreEnvironmentResponse;
+
   CreateSecret: Types.CreateSecretResponse;
   UpdateSecret: Types.UpdateSecretResponse;
   UpdateSecretData: Types.UpdateSecretDataResponse;
-  UpdateSecretEncryptionKey: Types.UpdateSecretEncryptionKeyResponse;
   RotateSecretEnvelopeKey: Types.RotateSecretEnvelopeKeyResponse;
   DeleteSecret: Types.DeleteSecretResponse;
   BatchDeleteSecrets: Types.BatchDeleteSecretsResponse;

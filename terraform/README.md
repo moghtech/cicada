@@ -27,9 +27,13 @@ resource "cicada_filesystem" "app" {
   interpolation = "CurlyBrackets"
 }
 
+resource "cicada_environment" "prod" {
+  name = "prod"
+}
+
 resource "cicada_secret" "db_password" {
   name        = "DB_PASSWORD"
-  environment = "prod"
+  environment = cicada_environment.prod.id
   data        = var.db_password
 }
 
@@ -45,7 +49,7 @@ resource "cicada_policy" "app_servers" {
   name         = "app-servers"
   groups       = ["app-servers"]
   filesystems  = [cicada_filesystem.app.id]
-  environments = ["prod"]
+  environments = [cicada_environment.prod.id]
 }
 
 resource "cicada_onboarding_key" "app_servers" {
@@ -82,9 +86,10 @@ Most resources require an **admin** user. The credentials are verified at plan t
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
 | `cicada_filesystem`      | Destroying deletes every node on it.                                                                                    |
 | `cicada_node`            | A file or folder. `parent` is an inode number (`1` = root, or `cicada_node.dir.inode`). Destroying a folder is recursive. Changing `filesystem` or `kind` replaces the node. |
-| `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment`.                                                      |
+| `cicada_environment`     | A secret environment: the container secrets live in, holding the environment-wide `encryption_key`. Destroying archives it; destroying again deletes it with its secrets and mappings. |
+| `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment` and encrypt under the environment's key.              |
 | `cicada_secret_provider` | The connection to an external secret manager (`Vault` / OpenBao or `Barbican`): endpoint + credential. The credential is supplied as `credential` (stored encrypted on the Cicada database, write-only) or `token_path` (file on the Core host), exactly one of the two. Creating verifies the credential against the remote store. Only `kind` forces a replacement. |
-| `cicada_secret_mapping`  | One resolution rule on a secret provider (`provider_id`): which remote location (`mode` + `path`) serves which secret `environments`. Creating verifies against the remote store. Destroying deletes it permanently, freeing its environments. |
+| `cicada_secret_mapping`  | One resolution rule on a secret provider (`provider_id`): which remote location (`mode` + `path`) serves the `environment`, at `position` in its fallback chain. Creating verifies against the remote store. Destroying deletes it permanently. |
 | `cicada_policy`          | `groups` / `filesystems` / `environments` are sets.                                                                     |
 | `cicada_device`          | Register a device with a known public key. Devices are normally onboarded via an onboarding key instead.                |
 | `cicada_encryption_key`  | `Memory` or `Disk`. Only `name` updates in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |

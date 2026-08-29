@@ -6,27 +6,35 @@ import {
   useInvalidate,
   useListParams,
   useRead,
-  useSetTitle,
   useUser,
   useWrite,
 } from "@/lib/hooks";
-import { Badge, Group, List, Text } from "@mantine/core";
-import ResourceLink from "@/components/resource-link";
+import { Group, List, Text } from "@mantine/core";
+import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
 import { notifications } from "@mantine/notifications";
 import ConfirmDelete from "@/components/confirm-delete";
 
-const SecretMappingsPage = () => {
-  useSetTitle("Mappings");
-
+/** The secret mappings table: all mappings, or one environment's
+ * fallback chain (the environment page passes `environment` and
+ * creates are locked to it). */
+const SecretMappingsTable = ({
+  environment,
+}: {
+  environment?: string;
+}) => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
   const { search, setSearch, page, setPage, params } = useListParams();
-  const { data } = useRead("ListSecretMappings", params, {
-    placeholderData: keepPreviousData,
-  });
+  const { data } = useRead(
+    "ListSecretMappings",
+    { ...params, environment },
+    {
+      placeholderData: keepPreviousData,
+    },
+  );
   const byId = useMemo(
     () => data && Object.fromEntries(data.map((m) => [m.id, m.name])),
     [data],
@@ -41,7 +49,7 @@ const SecretMappingsPage = () => {
         message: `Deleted ${deleted.length} secret mapping${deleted.length === 1 ? "" : "s"}.`,
         color: "green",
       });
-      inv(["ListSecretMappings"], ["ListEnvironments"]);
+      inv(["ListSecretMappings"]);
       setSelected({});
     },
   });
@@ -52,7 +60,11 @@ const SecretMappingsPage = () => {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="secret-mappings-table-v1"
+        tableKey={
+          environment
+            ? "environment-mappings-table-v1"
+            : "secret-mappings-table-v2"
+        }
         data={data ?? []}
         selectOptions={{
           selectKey: (row) => row.id,
@@ -70,6 +82,30 @@ const SecretMappingsPage = () => {
                 id={row.original.id}
                 resource={row.original}
               />
+            ),
+          },
+          // The environment page gives the environment by context.
+          ...(environment
+            ? []
+            : [
+                {
+                  header: "Environment",
+                  accessorKey: "environment_name",
+                  cell: ({ row }: any) => (
+                    <EnvironmentLink
+                      id={row.original.environment}
+                      name={row.original.environment_name}
+                    />
+                  ),
+                },
+              ]),
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Position" />
+            ),
+            accessorKey: "position",
+            cell: ({ row }) => (
+              <Text size="sm">{String(row.original.position)}</Text>
             ),
           },
           {
@@ -101,19 +137,6 @@ const SecretMappingsPage = () => {
             ),
           },
           {
-            header: "Environments",
-            accessorKey: "environments",
-            cell: ({ row }) => (
-              <Group gap="xs">
-                {row.original.environments.map((environment) => (
-                  <Badge key={environment} variant="light">
-                    {environment}
-                  </Badge>
-                ))}
-              </Group>
-            ),
-          },
-          {
             header: ({ column }) => (
               <SortableHeader column={column} title="Updated At" />
             ),
@@ -124,13 +147,14 @@ const SecretMappingsPage = () => {
         ]}
       />
     ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [data, selected],
   );
 
   return (
     <>
       <Group>
-        {isAdmin && <CreateSecretMapping />}
+        {isAdmin && <CreateSecretMapping environment={environment} />}
         {isAdmin && (
           <ConfirmDelete
             name=""
@@ -155,7 +179,7 @@ const SecretMappingsPage = () => {
                 </List>
               </>
             }
-            note="The mappings are deleted immediately and their claimed environments are freed. This cannot be undone."
+            note="The mappings are deleted immediately; their environments fall back to the remaining chain. This cannot be undone."
           />
         )}
         <SearchInput value={search} onSearch={setSearch} />
@@ -167,4 +191,4 @@ const SecretMappingsPage = () => {
   );
 };
 
-export default SecretMappingsPage;
+export default SecretMappingsTable;

@@ -54,8 +54,7 @@ async fn filesystem_write_key(
   if let Some(id) = filesystem.encryption_key.clone() {
     return Ok(id);
   }
-  let id =
-    query::encryption_key::default_encryption_key().await?.id;
+  let id = query::encryption_key::default_encryption_key().await?.id;
   query::filesystem::pin_encryption_key(&filesystem.id, &id).await?;
   Ok(id)
 }

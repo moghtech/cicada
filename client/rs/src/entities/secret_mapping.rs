@@ -3,36 +3,47 @@ use strum::{AsRefStr, Display, EnumString};
 use typeshare::typeshare;
 
 use crate::entities::{
-  Iso8601Timestamp, secret_provider::SecretProviderId,
+  Iso8601Timestamp, U64, environment::EnvironmentId,
+  secret_provider::SecretProviderId,
 };
 
 /// One resolution rule on a secret provider: which remote
-/// location (mode + path) serves which secret environments.
+/// location (mode + path) serves an environment.
 ///
 /// The provider carries the connection (endpoint + credential);
 /// mappings carry the instance-level config, so one credential
 /// serves any number of paths on the same store. A captured
 /// variable resolves per requested environment in the usual order
-/// (later environments win), with local secrets in an environment
-/// taking precedence over the mapping claiming it. An environment
-/// can be claimed by at most one mapping, so the resolution order
-/// is always unambiguous.
+/// (later environments win); within an environment, local secrets
+/// resolve first, then its mappings in ascending `position` order
+/// — the first mapping holding the name wins.
 ///
-/// Mappings delete directly (no archive); deleting one frees its
-/// environments. Archiving the provider suspends resolution for
-/// its mappings without releasing their claims; purging the
-/// provider deletes them.
+/// Mappings delete directly (no archive). Archiving the provider
+/// suspends resolution for its mappings; purging the provider or
+/// the environment deletes them.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SecretMappingRecord {
   /// The unique secret mapping id
   pub id: SecretMappingId,
-  /// The name of the secret mapping. Must be unique.
+  /// The name of the secret mapping.
+  /// Must be unique within its environment.
   pub name: String,
+  /// The environment this mapping serves.
+  pub environment: EnvironmentId,
+  /// The environment's name. Derived, read-only; queries that
+  /// skip the lookup yield an empty string.
+  #[serde(default)]
+  pub environment_name: String,
   /// The secret provider the mapping resolves through — it
   /// carries the store endpoint and credential.
   pub provider: SecretProviderId,
+  /// The mapping's place in the environment's fallback chain:
+  /// local secrets first, then mappings by ascending position
+  /// (creation order breaks ties), first match wins.
+  #[serde(default)]
+  pub position: U64,
   /// How variable names map onto the remote store.
   /// - Map: one remote secret holds all the names as a key ->
   ///   value map.
@@ -50,9 +61,6 @@ pub struct SecretMappingRecord {
   /// The key within each fetched KV secret holding the value.
   /// Default: `value`.
   pub field: Option<String>,
-  /// The secret environments this mapping serves. An environment
-  /// can be claimed by at most one mapping.
-  pub environments: Vec<String>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

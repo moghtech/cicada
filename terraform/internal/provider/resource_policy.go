@@ -93,7 +93,7 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:             setdefault.StaticValue(emptyStringSet()),
 			},
 			"environments": schema.SetAttribute{
-				MarkdownDescription: "Secret environments the groups can interpolate into files.",
+				MarkdownDescription: "Secret environment ids (`env_...`) the groups can interpolate into files.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,

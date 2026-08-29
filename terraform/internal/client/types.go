@@ -113,15 +113,17 @@ type SecretProvider struct {
 }
 
 type SecretMapping struct {
-	Id           string   `json:"id"`
-	Name         string   `json:"name"`
-	Provider     string   `json:"provider"`
-	Mode         string   `json:"mode"`
-	Path         string   `json:"path"`
-	Field        *string  `json:"field"`
-	Environments []string `json:"environments"`
-	CreatedAt    string   `json:"created_at"`
-	UpdatedAt    string   `json:"updated_at"`
+	Id              string  `json:"id"`
+	Name            string  `json:"name"`
+	Environment     string  `json:"environment"`
+	EnvironmentName string  `json:"environment_name"`
+	Provider        string  `json:"provider"`
+	Position        int64   `json:"position"`
+	Mode            string  `json:"mode"`
+	Path            string  `json:"path"`
+	Field           *string `json:"field"`
+	CreatedAt       string  `json:"created_at"`
+	UpdatedAt       string  `json:"updated_at"`
 }
 
 type FilesystemProvider struct {
@@ -169,13 +171,14 @@ type User struct {
 }
 
 type Environment struct {
-	Name     string   `json:"name"`
-	Secrets  []string `json:"secrets"`
-	Policies []string `json:"policies"`
-	Mapping  *string  `json:"mapping"`
-	Provider *string  `json:"provider"`
-	Read     bool     `json:"read"`
-	Write    bool     `json:"write"`
+	Id            string  `json:"id"`
+	Name          string  `json:"name"`
+	Description   string  `json:"description"`
+	EncryptionKey *string `json:"encryption_key"`
+	Read          bool    `json:"read"`
+	Write         bool    `json:"write"`
+	CreatedAt     string  `json:"created_at"`
+	UpdatedAt     string  `json:"updated_at"`
 }
 
 type Version struct {

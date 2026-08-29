@@ -3,8 +3,7 @@ use typeshare::typeshare;
 
 use crate::entities::{
   EncryptedData, Iso8601Timestamp, encryption_key::EncryptionKeyId,
-  policy::PolicyId, secret_mapping::SecretMappingId,
-  secret_provider::SecretProviderId,
+  environment::EnvironmentId,
 };
 
 #[typeshare]
@@ -17,10 +16,16 @@ pub struct SecretListItem {
   pub name: String,
   /// The environment the secret belongs to.
   /// A secret name must be unique within an environment.
-  pub environment: String,
+  pub environment: EnvironmentId,
+  /// The environment's name. Derived, read-only; queries that
+  /// skip the lookup yield an empty string.
+  #[serde(default)]
+  pub environment_name: String,
   /// An optional description for the secret
   pub description: String,
-  /// The master encryption key for this secret.
+  /// The key the secret's data is currently wrapped under — the
+  /// environment's key, except mid key-rotation. Not directly
+  /// settable; set the environment's key instead.
   pub encryption_key: Option<EncryptionKeyId>,
   /// When the secret was archived (moved to the archive by a
   /// delete), as ISO8601 timestamp. Null for active secrets.
@@ -45,12 +50,16 @@ pub struct SecretEntity {
   pub name: String,
   /// The environment the secret belongs to.
   /// A secret name must be unique within an environment.
-  pub environment: String,
+  pub environment: EnvironmentId,
+  /// The environment's name. Derived, read-only; queries that
+  /// skip the lookup yield an empty string.
+  #[serde(default)]
+  pub environment_name: String,
   /// An optional description for the secret
   pub description: String,
-  /// The master encryption key for the data.
-  /// If data is null, it means
-  /// the encryption key is not initialized.
+  /// The key the secret's data is currently wrapped under — the
+  /// environment's key, except mid key-rotation. If data is null,
+  /// it means the encryption key is not initialized.
   pub encryption_key: Option<EncryptionKeyId>,
   /// Data associated with the secret.
   pub data: Option<String>,
@@ -77,10 +86,15 @@ pub struct SecretRecord {
   pub name: String,
   /// The environment the secret belongs to.
   /// A secret name must be unique within an environment.
-  pub environment: String,
+  pub environment: EnvironmentId,
+  /// The environment's name. Derived, read-only; queries that
+  /// skip the lookup yield an empty string.
+  #[serde(default)]
+  pub environment_name: String,
   /// Optional description for the secret.
   pub description: String,
-  /// The master encryption key for the data.
+  /// The key the secret's data is currently wrapped under — the
+  /// environment's key, except mid key-rotation.
   pub encryption_key: Option<EncryptionKeyId>,
   /// Data associated with the secret.
   pub data: Option<EncryptedData>,
@@ -102,6 +116,7 @@ impl SecretRecord {
       id: self.id,
       name: self.name,
       environment: self.environment,
+      environment_name: self.environment_name,
       description: self.description,
       encryption_key: self.encryption_key,
       archived: self.archived,
@@ -118,29 +133,3 @@ impl SecretRecord {
 pub struct SecretId(pub String);
 
 crate::resource_id!(SecretId, "secret");
-
-/// A secret environment, with the secrets and policies referencing it.
-#[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct EnvironmentEntity {
-  /// The name of the environment
-  pub name: String,
-  /// The secrets in the environment
-  pub secrets: Vec<SecretId>,
-  /// The policies granting access to the environment
-  pub policies: Vec<PolicyId>,
-  /// The secret mapping claiming the environment, if any.
-  /// Names not matched by a local secret in the environment
-  /// resolve through it during interpolation.
-  pub mapping: Option<SecretMappingId>,
-  /// The secret provider the claiming mapping resolves through,
-  /// if any (derived from `mapping`).
-  pub provider: Option<SecretProviderId>,
-  /// Whether the requesting client can read secrets in the environment
-  /// (granted the environment by policy, or admin).
-  pub read: bool,
-  /// Whether the requesting client can create / update / delete
-  /// secrets in the environment (`secret_write` policy, or admin).
-  pub write: bool,
-}

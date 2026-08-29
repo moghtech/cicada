@@ -271,6 +271,74 @@ export interface EncryptionKeyEntity {
 /** Response for [BatchDeleteEncryptionKeys]. */
 export type BatchDeleteEncryptionKeysResponse = EncryptionKeyEntity[];
 
+export type EnvironmentId = string;
+
+export type U64 = number;
+
+/**
+ * A secret environment: the container secrets live in — to
+ * secrets what filesystems are to nodes. The environment holds
+ * the environment-wide encryption key and the secret mappings its
+ * unresolved names fall back to.
+ * 
+ * A read layers the requested environments (later ones win) into
+ * the secret map; within one environment, local secrets resolve
+ * first, then its mappings in position order (first match wins).
+ */
+export interface EnvironmentRecord {
+	/** The unique environment id */
+	id: EnvironmentId;
+	/**
+	 * The name of the environment. Must be unique. Interpolation
+	 * requests and the Vault compatible API address environments by
+	 * name, so renaming changes those paths.
+	 */
+	name: string;
+	/** An optional description for the environment */
+	description: string;
+	/**
+	 * The environment-wide encryption key: every secret in the
+	 * environment encrypts under this key. Resolved to the global
+	 * default at creation when not chosen. Changing it (via
+	 * UpdateEnvironment) rotates every secret in the environment
+	 * onto the new key; `unrotated_secrets` tracks stragglers.
+	 */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * The number of secrets (archived included) whose data is still
+	 * encrypted under a key other than `encryption_key`. Nonzero
+	 * marks an unhealthy environment: an unfinished / failed key
+	 * rotation, resolved by saving the environment's encryption key
+	 * again. Derived, read-only; queries that skip the computation
+	 * yield 0.
+	 */
+	unrotated_secrets?: U64;
+	/**
+	 * Whether the requesting client can read secrets in the
+	 * environment (granted the environment by policy, or admin).
+	 * Derived per client, read-only.
+	 */
+	read?: boolean;
+	/**
+	 * Whether the requesting client can create / update / delete
+	 * secrets in the environment (`secret_write` policy, or admin).
+	 * Derived per client, read-only.
+	 */
+	write?: boolean;
+	/**
+	 * When the environment was archived (moved to the archive by a
+	 * delete), as ISO8601 timestamp. Null for active environments.
+	 */
+	archived?: Iso8601Timestamp;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [BatchDeleteEnvironments]. */
+export type BatchDeleteEnvironmentsResponse = EnvironmentRecord[];
+
 export type FilesystemProviderId = string;
 
 /** The available kinds of external filesystem providers. */
@@ -281,8 +349,6 @@ export enum FilesystemProviderKind {
 	 */
 	Git = "Git",
 }
-
-export type U64 = number;
 
 /**
  * A git host (endpoint + credential) filesystems sync from.
@@ -636,7 +702,7 @@ export interface PolicyRecord {
 	/** Filesystems the groups can access. */
 	filesystems: FilesystemId[];
 	/** Secret environments the groups can interpolate into files. */
-	environments: string[];
+	environments: EnvironmentId[];
 	/**
 	 * Give the groups write access to configured filesystems.
 	 * Otherwise access is read only.
@@ -683,32 +749,46 @@ export enum SecretMappingMode {
 
 /**
  * One resolution rule on a secret provider: which remote
- * location (mode + path) serves which secret environments.
+ * location (mode + path) serves an environment.
  * 
  * The provider carries the connection (endpoint + credential);
  * mappings carry the instance-level config, so one credential
  * serves any number of paths on the same store. A captured
  * variable resolves per requested environment in the usual order
- * (later environments win), with local secrets in an environment
- * taking precedence over the mapping claiming it. An environment
- * can be claimed by at most one mapping, so the resolution order
- * is always unambiguous.
+ * (later environments win); within an environment, local secrets
+ * resolve first, then its mappings in ascending `position` order
+ * — the first mapping holding the name wins.
  * 
- * Mappings delete directly (no archive); deleting one frees its
- * environments. Archiving the provider suspends resolution for
- * its mappings without releasing their claims; purging the
- * provider deletes them.
+ * Mappings delete directly (no archive). Archiving the provider
+ * suspends resolution for its mappings; purging the provider or
+ * the environment deletes them.
  */
 export interface SecretMappingRecord {
 	/** The unique secret mapping id */
 	id: SecretMappingId;
-	/** The name of the secret mapping. Must be unique. */
+	/**
+	 * The name of the secret mapping.
+	 * Must be unique within its environment.
+	 */
 	name: string;
+	/** The environment this mapping serves. */
+	environment: EnvironmentId;
+	/**
+	 * The environment's name. Derived, read-only; queries that
+	 * skip the lookup yield an empty string.
+	 */
+	environment_name?: string;
 	/**
 	 * The secret provider the mapping resolves through — it
 	 * carries the store endpoint and credential.
 	 */
 	provider: SecretProviderId;
+	/**
+	 * The mapping's place in the environment's fallback chain:
+	 * local secrets first, then mappings by ascending position
+	 * (creation order breaks ties), first match wins.
+	 */
+	position?: U64;
 	/**
 	 * How variable names map onto the remote store.
 	 * - Map: one remote secret holds all the names as a key ->
@@ -732,11 +812,6 @@ export interface SecretMappingRecord {
 	 * Default: `value`.
 	 */
 	field?: string;
-	/**
-	 * The secret environments this mapping serves. An environment
-	 * can be claimed by at most one mapping.
-	 */
-	environments: string[];
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -867,13 +942,18 @@ export interface SecretEntity {
 	 * The environment the secret belongs to.
 	 * A secret name must be unique within an environment.
 	 */
-	environment: string;
+	environment: EnvironmentId;
+	/**
+	 * The environment's name. Derived, read-only; queries that
+	 * skip the lookup yield an empty string.
+	 */
+	environment_name?: string;
 	/** An optional description for the secret */
 	description: string;
 	/**
-	 * The master encryption key for the data.
-	 * If data is null, it means
-	 * the encryption key is not initialized.
+	 * The key the secret's data is currently wrapped under — the
+	 * environment's key, except mid key-rotation. If data is null,
+	 * it means the encryption key is not initialized.
 	 */
 	encryption_key?: EncryptionKeyId;
 	/** Data associated with the secret. */
@@ -1079,6 +1159,9 @@ export interface EncryptionKeyRecord {
 /** Response for [CreateEncryptionKey]. */
 export type CreateEncryptionKeyResponse = EncryptionKeyRecord;
 
+/** Response for [CreateEnvironment]. */
+export type CreateEnvironmentResponse = EnvironmentRecord;
+
 /** Response for [CreateFilesystemProvider]. */
 export type CreateFilesystemProviderResponse = FilesystemProviderRecord;
 
@@ -1111,6 +1194,9 @@ export type DeleteDeviceResponse = DeviceRecord;
 
 /** Response for [DeleteEncryptionKey]. */
 export type DeleteEncryptionKeyResponse = EncryptionKeyEntity;
+
+/** Response for [DeleteEnvironment]. */
+export type DeleteEnvironmentResponse = EnvironmentRecord;
 
 /** Response for [DeleteFilesystemProvider]. */
 export type DeleteFilesystemProviderResponse = FilesystemProviderRecord;
@@ -1180,39 +1266,8 @@ export type GetDeviceResponse = DeviceRecord;
 /** Response for [GetEncryptionKey]. */
 export type GetEncryptionKeyResponse = EncryptionKeyEntity;
 
-/** A secret environment, with the secrets and policies referencing it. */
-export interface EnvironmentEntity {
-	/** The name of the environment */
-	name: string;
-	/** The secrets in the environment */
-	secrets: SecretId[];
-	/** The policies granting access to the environment */
-	policies: PolicyId[];
-	/**
-	 * The secret mapping claiming the environment, if any.
-	 * Names not matched by a local secret in the environment
-	 * resolve through it during interpolation.
-	 */
-	mapping?: SecretMappingId;
-	/**
-	 * The secret provider the claiming mapping resolves through,
-	 * if any (derived from `mapping`).
-	 */
-	provider?: SecretProviderId;
-	/**
-	 * Whether the requesting client can read secrets in the environment
-	 * (granted the environment by policy, or admin).
-	 */
-	read: boolean;
-	/**
-	 * Whether the requesting client can create / update / delete
-	 * secrets in the environment (`secret_write` policy, or admin).
-	 */
-	write: boolean;
-}
-
 /** Response for [GetEnvironment]. */
-export type GetEnvironmentResponse = EnvironmentEntity;
+export type GetEnvironmentResponse = EnvironmentRecord;
 
 /** Response for [GetFilesystemProvider]. */
 export type GetFilesystemProviderResponse = FilesystemProviderRecord;
@@ -1238,10 +1293,19 @@ export interface SecretListItem {
 	 * The environment the secret belongs to.
 	 * A secret name must be unique within an environment.
 	 */
-	environment: string;
+	environment: EnvironmentId;
+	/**
+	 * The environment's name. Derived, read-only; queries that
+	 * skip the lookup yield an empty string.
+	 */
+	environment_name?: string;
 	/** An optional description for the secret */
 	description: string;
-	/** The master encryption key for this secret. */
+	/**
+	 * The key the secret's data is currently wrapped under — the
+	 * environment's key, except mid key-rotation. Not directly
+	 * settable; set the environment's key instead.
+	 */
 	encryption_key?: EncryptionKeyId;
 	/**
 	 * When the secret was archived (moved to the archive by a
@@ -1349,6 +1413,22 @@ export type ListApiKeysResponse = ApiKeyRecord[];
 
 /** Response for [ListArchivedEncryptionKeys]. */
 export type ListArchivedEncryptionKeysResponse = EncryptionKeyEntity[];
+
+/**
+ * An archived environment in the archive listing, with counts of
+ * the secrets in it. The counts cover all secrets in the
+ * environment (archived or not): all of them come back on restore,
+ * and all of them are deleted on a permanent delete.
+ */
+export interface ArchivedEnvironmentListItem {
+	/** The archived environment. */
+	environment: EnvironmentRecord;
+	/** Secrets in the environment. */
+	secrets: U64;
+}
+
+/** Response for [ListArchivedEnvironments]. */
+export type ListArchivedEnvironmentsResponse = ArchivedEnvironmentListItem[];
 
 /** Response for [ListArchivedFilesystemProviders]. */
 export type ListArchivedFilesystemProvidersResponse = FilesystemProviderRecord[];
@@ -1468,7 +1548,7 @@ export type ListDevicesResponse = DeviceRecord[];
 export type ListEncryptionKeysResponse = EncryptionKeyEntity[];
 
 /** Response for [ListEnvironments]. */
-export type ListEnvironmentsResponse = EnvironmentEntity[];
+export type ListEnvironmentsResponse = EnvironmentRecord[];
 
 /** Response for [ListFilesystemProviders]. */
 export type ListFilesystemProvidersResponse = FilesystemProviderRecord[];
@@ -1548,10 +1628,6 @@ export enum LogTargetKind {
 	Filesystem = "Filesystem",
 	Node = "Node",
 	Secret = "Secret",
-	/**
-	 * Secret environments are named, not id'd; environment
-	 * targets only carry a name.
-	 */
 	Environment = "Environment",
 	SecretProvider = "SecretProvider",
 	SecretMapping = "SecretMapping",
@@ -1700,6 +1776,9 @@ export type RefreshFilesystemResponse = FilesystemRecord;
 /** Response for [RestoreEncryptionKey]. */
 export type RestoreEncryptionKeyResponse = EncryptionKeyEntity;
 
+/** Response for [RestoreEnvironment]. */
+export type RestoreEnvironmentResponse = EnvironmentRecord;
+
 /** Response for [RestoreFilesystemProvider]. */
 export type RestoreFilesystemProviderResponse = FilesystemProviderRecord;
 
@@ -1748,6 +1827,9 @@ export type UpdateEncryptionKeyCredentialKeyResponse = EncryptionKeyRecord;
 /** Response for [UpdateEncryptionKey]. */
 export type UpdateEncryptionKeyResponse = EncryptionKeyRecord;
 
+/** Response for [UpdateEnvironment]. */
+export type UpdateEnvironmentResponse = EnvironmentRecord;
+
 /** Response for [UpdateFilesystemProviderEncryptionKey]. */
 export type UpdateFilesystemProviderEncryptionKeyResponse = FilesystemProviderRecord;
 
@@ -1774,9 +1856,6 @@ export type UpdatePolicyResponse = PolicyRecord;
 
 /** Response for [UpdateSecretData]. */
 export type UpdateSecretDataResponse = SecretEntity;
-
-/** Response for [UpdateSecretEncryptionKey]. */
-export type UpdateSecretEncryptionKeyResponse = SecretEntity;
 
 /** Response for [UpdateSecretMapping]. */
 export type UpdateSecretMappingResponse = SecretMappingRecord;
@@ -1819,6 +1898,15 @@ export interface BatchDeleteDevices {
 export interface BatchDeleteEncryptionKeys {
 	/** The encryption key IDs */
 	ids: EncryptionKeyId[];
+}
+
+/**
+ * Batch delete environments. Admin only.
+ * Response: [BatchDeleteEnvironmentsResponse].
+ */
+export interface BatchDeleteEnvironments {
+	/** The environment IDs */
+	ids: EnvironmentId[];
 }
 
 /**
@@ -2101,6 +2189,23 @@ export interface CreateEncryptionKey {
 	default?: boolean;
 }
 
+/**
+ * Create a secret environment. Admin only.
+ * Response: [CreateEnvironmentResponse].
+ */
+export interface CreateEnvironment {
+	/** The name of the environment */
+	name: string;
+	/** An optional description for the environment */
+	description?: string;
+	/**
+	 * The environment-wide encryption key for secret data.
+	 * Default: the current global default key, resolved and stored
+	 * at creation.
+	 */
+	encryption_key?: EncryptionKeyId;
+}
+
 /** Create a filesystem. Response: [CreateFilesystemResponse]. */
 export interface CreateFilesystem {
 	/** The name of the filesystem */
@@ -2306,7 +2411,7 @@ export interface CreatePolicy {
 	/** Filesystems the groups can access. */
 	filesystems?: FilesystemId[];
 	/** Secret environments the groups can interpolate into files. */
-	environments?: string[];
+	environments?: EnvironmentId[];
 	/**
 	 * Give the groups write access to configured filesystems.
 	 * Otherwise access is read only.
@@ -2327,16 +2432,11 @@ export interface CreateSecret {
 	 * The environment the secret belongs to.
 	 * A secret name must be unique within an environment.
 	 */
-	environment: string;
+	environment: EnvironmentId;
 	/** An optional description for the secret */
 	description?: string;
 	/** The secret data. */
 	data?: string;
-	/**
-	 * Choose a specific encryption key.
-	 * Otherwise chooses the current global default.
-	 */
-	encryption_key?: EncryptionKeyId;
 	/** Save the checkpoint with this name. */
 	checkpoint_name?: string;
 	/** Save the checkpoint with this description */
@@ -2345,16 +2445,27 @@ export interface CreateSecret {
 
 /**
  * Create a secret mapping: one resolution rule on a secret
- * provider — which remote location (mode + path) serves which
- * secret environments. The mapping is verified against the
- * remote store before it is created. Admin only.
+ * provider — which remote location (mode + path) serves the
+ * environment. The mapping is verified against the remote store
+ * before it is created. Admin only.
  * Response: [CreateSecretMappingResponse].
  */
 export interface CreateSecretMapping {
-	/** The name of the secret mapping */
+	/**
+	 * The name of the secret mapping.
+	 * Must be unique within its environment.
+	 */
 	name: string;
+	/** The environment this mapping serves. */
+	environment: EnvironmentId;
 	/** The secret provider the mapping resolves through. */
 	provider: SecretProviderId;
+	/**
+	 * The mapping's place in the environment's fallback chain:
+	 * local secrets first, then mappings by ascending position
+	 * (creation order breaks ties), first match wins. Default: `0`.
+	 */
+	position?: U64;
 	/**
 	 * How variable names map onto the remote store.
 	 * Default: `Map`.
@@ -2374,11 +2485,6 @@ export interface CreateSecretMapping {
 	 * each fetched KV secret holding the value. Default: `value`.
 	 */
 	field?: string;
-	/**
-	 * The secret environments this mapping serves. An environment
-	 * can be claimed by at most one mapping.
-	 */
-	environments?: string[];
 }
 
 /**
@@ -2489,6 +2595,24 @@ export interface DeleteEncryptionKey {
 }
 
 /**
+ * Delete a secret environment. Admin only.
+ * Response: [DeleteEnvironmentResponse].
+ * 
+ * An active environment is moved to the archive, from which it
+ * can be restored ([RestoreEnvironment]) or deleted again. While
+ * archived it stops resolving (interpolation and the Vault API
+ * skip it); its secrets stay put. Deleting an already archived
+ * environment removes it permanently.
+ * 
+ * WARNING. Permanent deletion also deletes all secrets in the
+ * environment (archived ones included) and its secret mappings.
+ */
+export interface DeleteEnvironment {
+	/** The environment ID */
+	id: EnvironmentId;
+}
+
+/**
  * Delete a filesystem. Response: [DeleteFilesystemResponse].
  * 
  * An active filesystem is moved to the archive, from which it can
@@ -2576,9 +2700,9 @@ export interface DeleteSecret {
 }
 
 /**
- * Delete a secret mapping, freeing its environments (they
- * resolve local-only again). Mappings are configuration and
- * delete directly, without an archive stop. Admin only.
+ * Delete a secret mapping (its environment falls back to the
+ * remaining chain). Mappings are configuration and delete
+ * directly, without an archive stop. Admin only.
  * Response: [DeleteSecretMappingResponse].
  */
 export interface DeleteSecretMapping {
@@ -2656,7 +2780,7 @@ export interface FindNodeWithPath {
 export interface FindSecret {
 	/** secret name */
 	name: string;
-	/** secret environment */
+	/** The secret's environment, by id or name */
 	environment: string;
 }
 
@@ -2704,6 +2828,8 @@ export interface GetCounts {
 export interface GetCountsResponse {
 	/** Active filesystems the client can access. */
 	filesystems: number;
+	/** Active secret environments. */
+	environments: number;
 	/** Active secrets. */
 	secrets: number;
 	/** Active secret providers. */
@@ -2744,6 +2870,11 @@ export interface GetEncryptionKeyUsageResponse {
 	filesystems: FilesystemRecord[];
 	/** Nodes whose data is encrypted with this key. */
 	nodes: NodeListItem[];
+	/**
+	 * Environments using this key as their environment-wide
+	 * encryption key.
+	 */
+	environments: EnvironmentRecord[];
 	/** Secrets whose data is encrypted with this key. */
 	secrets: SecretListItem[];
 	/** Checkpoints whose data is encrypted with this key. */
@@ -2766,14 +2897,13 @@ export interface GetEncryptionKeyUsageResponse {
 }
 
 /**
- * Get a single secret environment by name, including the calling
- * client's read / write access to it; cheaper than
- * [ListEnvironments] when only one environment matters.
+ * Get a secret environment by id or name, including the calling
+ * client's read / write access to it.
  * Response: [GetEnvironmentResponse].
  */
 export interface GetEnvironment {
-	/** The environment name */
-	name: string;
+	/** Environment id or name */
+	environment: string;
 }
 
 /** Get a specific filesystem by id or name. Response: [GetFilesystemResponse]. */
@@ -2922,6 +3052,26 @@ export interface ListApiKeys {
  * Response: [ListArchivedEncryptionKeysResponse].
  */
 export interface ListArchivedEncryptionKeys {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+}
+
+/**
+ * List environments in the archive (deleted once, not yet
+ * restored or fully deleted).
+ * Response: [ListArchivedEnvironmentsResponse].
+ */
+export interface ListArchivedEnvironments {
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
@@ -3090,8 +3240,8 @@ export interface ListEncryptionKeys {
 }
 
 /**
- * List the secret environments in use, across secrets and policies.
- * Response: [ListEnvironmentsResponse].
+ * List secret environments, each with the calling client's read /
+ * write access to it. Response: [ListEnvironmentsResponse].
  */
 export interface ListEnvironments {
 	/**
@@ -3280,6 +3430,11 @@ export interface ListSecretMappings {
 	 * Default: no provider filter.
 	 */
 	provider?: SecretProviderId;
+	/**
+	 * Only list mappings serving this environment, in fallback
+	 * chain order. Default: no environment filter.
+	 */
+	environment?: EnvironmentId;
 }
 
 /** List secret providers. Response: [ListSecretProvidersResponse]. */
@@ -3301,10 +3456,10 @@ export interface ListSecretProviders {
 /** List secrets. Response: [ListSecretsResponse]. */
 export interface ListSecrets {
 	/**
-	 * Only list secrets in these environments.
+	 * Only list secrets in these environments (by id).
 	 * If empty, returns all available secrets.
 	 */
-	environments?: string[];
+	environments?: EnvironmentId[];
 	/**
 	 * Only list entries whose name contains every term as a
 	 * case insensitive substring. Empty: no name filter.
@@ -3451,6 +3606,18 @@ export interface RefreshFilesystemProvider {
 export interface RestoreEncryptionKey {
 	/** The encryption key id */
 	id: EncryptionKeyId;
+}
+
+/**
+ * Restore an archived environment. Admin only.
+ * Response: [RestoreEnvironmentResponse].
+ * 
+ * If an active environment took the name in the meantime, the
+ * restored environment is renamed with a ` (restored)` suffix.
+ */
+export interface RestoreEnvironment {
+	/** The environment ID */
+	id: EnvironmentId;
 }
 
 /**
@@ -3626,6 +3793,11 @@ export interface Search {
 /** Response for [Search]. */
 export interface SearchResponse {
 	encryption_keys: EncryptionKeyEntity[];
+	/**
+	 * Secret environments whose name matches. Access flags are not
+	 * stamped in search results.
+	 */
+	environments: EnvironmentRecord[];
 	secrets: SecretListItem[];
 	secret_providers: SecretProviderRecord[];
 	/**
@@ -3650,10 +3822,18 @@ export interface SecretRecord {
 	 * The environment the secret belongs to.
 	 * A secret name must be unique within an environment.
 	 */
-	environment: string;
+	environment: EnvironmentId;
+	/**
+	 * The environment's name. Derived, read-only; queries that
+	 * skip the lookup yield an empty string.
+	 */
+	environment_name?: string;
 	/** Optional description for the secret. */
 	description: string;
-	/** The master encryption key for the data. */
+	/**
+	 * The key the secret's data is currently wrapped under — the
+	 * environment's key, except mid key-rotation.
+	 */
 	encryption_key?: EncryptionKeyId;
 	/** Data associated with the secret. */
 	data?: EncryptedData;
@@ -3876,6 +4056,32 @@ export interface UpdateEncryptionKeyCredentialKey {
 	id: EncryptionKeyId;
 	/** The new bootstrap key ID (Disk or Memory kind) */
 	credential_encryption_key: EncryptionKeyId;
+}
+
+/**
+ * Update a secret environment. Admin only.
+ * Response: [UpdateEnvironmentResponse].
+ */
+export interface UpdateEnvironment {
+	/** The environment ID */
+	id: EnvironmentId;
+	/**
+	 * The name of the environment. Interpolation requests and the
+	 * Vault compatible API address environments by name, so
+	 * renaming changes those paths.
+	 */
+	name?: string;
+	/** A description for the environment */
+	description?: string;
+	/**
+	 * Set the environment-wide encryption key. Every secret in the
+	 * environment (archived included, checkpoints too) is rotated
+	 * onto the key. A failure part way leaves the remaining secrets
+	 * on their previous keys — surfaced by the record's
+	 * `unrotated_secrets` count — and sending the key again (even
+	 * unchanged) rotates the remainder.
+	 */
+	encryption_key?: EncryptionKeyId;
 }
 
 /** Update a filesystem. Response: [UpdateFilesystemResponse]. */
@@ -4133,7 +4339,7 @@ export interface UpdatePolicy {
 	/** Filesystems the groups can access. */
 	filesystems?: FilesystemId[];
 	/** Secret environments the groups can interpolate into files. */
-	environments?: string[];
+	environments?: EnvironmentId[];
 	/**
 	 * Give the groups write access to configured filesystems.
 	 * Otherwise access is read only.
@@ -4152,8 +4358,8 @@ export interface UpdateSecret {
 	id: SecretId;
 	/** The name of the secret */
 	name?: string;
-	/** The environment the secret belongs to. */
-	environment?: string;
+	/** Move the secret into this environment. */
+	environment?: EnvironmentId;
 	/** A description for the secret */
 	description?: string;
 }
@@ -4164,20 +4370,10 @@ export interface UpdateSecretData {
 	id: SecretId;
 	/** The secret data */
 	data: string;
-	/** Optionally update the encryption key used as master in the envelope encryption. */
-	encryption_key?: EncryptionKeyId;
 	/** Save the checkpoint with this name. */
 	checkpoint_name?: string;
 	/** Save the checkpoint with this description */
 	checkpoint_description?: string;
-}
-
-/** Update a secret's encryption key. Response: [UpdateSecretEncryptionKeyResponse]. */
-export interface UpdateSecretEncryptionKey {
-	/** The secret id */
-	id: SecretId;
-	/** Update the encryption key used as master in the envelope encryption. */
-	encryption_key: EncryptionKeyId;
 }
 
 /**
@@ -4190,8 +4386,15 @@ export interface UpdateSecretMapping {
 	id: SecretMappingId;
 	/** The name of the secret mapping */
 	name?: string;
+	/** Move the mapping into another environment. */
+	environment?: EnvironmentId;
 	/** Move the mapping onto another secret provider. */
 	provider?: SecretProviderId;
+	/**
+	 * Update the mapping's place in the environment's fallback
+	 * chain.
+	 */
+	position?: U64;
 	/** Update how variable names map onto the remote store. */
 	mode?: SecretMappingMode;
 	/** Update the remote location names resolve under. */
@@ -4202,8 +4405,6 @@ export interface UpdateSecretMapping {
 	 * it (back to the `value` default).
 	 */
 	field?: string;
-	/** Replace the secret environments this mapping serves. */
-	environments?: string[];
 }
 
 /**
@@ -4307,12 +4508,13 @@ export type ReadRequest =
 	| { type: "ListCheckpoints", params: ListCheckpoints }
 	| { type: "GetCheckpoint", params: GetCheckpoint }
 	| { type: "GetCheckpointInfo", params: GetCheckpointInfo }
+	| { type: "ListEnvironments", params: ListEnvironments }
+	| { type: "GetEnvironment", params: GetEnvironment }
+	| { type: "ListArchivedEnvironments", params: ListArchivedEnvironments }
 	| { type: "ListSecrets", params: ListSecrets }
 	| { type: "GetSecret", params: GetSecret }
 	| { type: "GetSecretInfo", params: GetSecretInfo }
 	| { type: "FindSecret", params: FindSecret }
-	| { type: "ListEnvironments", params: ListEnvironments }
-	| { type: "GetEnvironment", params: GetEnvironment }
 	| { type: "ListArchivedSecrets", params: ListArchivedSecrets }
 	| { type: "ListSecretMappings", params: ListSecretMappings }
 	| { type: "GetSecretMapping", params: GetSecretMapping }
@@ -4418,10 +4620,14 @@ export type WriteRequest =
 	| { type: "RotateCheckpointEnvelopeKey", params: RotateCheckpointEnvelopeKey }
 	| { type: "DeleteCheckpoint", params: DeleteCheckpoint }
 	| { type: "BatchDeleteCheckpoints", params: BatchDeleteCheckpoints }
+	| { type: "CreateEnvironment", params: CreateEnvironment }
+	| { type: "UpdateEnvironment", params: UpdateEnvironment }
+	| { type: "DeleteEnvironment", params: DeleteEnvironment }
+	| { type: "BatchDeleteEnvironments", params: BatchDeleteEnvironments }
+	| { type: "RestoreEnvironment", params: RestoreEnvironment }
 	| { type: "CreateSecret", params: CreateSecret }
 	| { type: "UpdateSecret", params: UpdateSecret }
 	| { type: "UpdateSecretData", params: UpdateSecretData }
-	| { type: "UpdateSecretEncryptionKey", params: UpdateSecretEncryptionKey }
 	| { type: "RotateSecretEnvelopeKey", params: RotateSecretEnvelopeKey }
 	| { type: "DeleteSecret", params: DeleteSecret }
 	| { type: "BatchDeleteSecrets", params: BatchDeleteSecrets }

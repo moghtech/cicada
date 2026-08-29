@@ -7,6 +7,7 @@ use crate::{
   entities::{
     checkpoint::CheckpointListItem,
     encryption_key::{EncryptionKeyEntity, EncryptionKeyId},
+    environment::EnvironmentRecord,
     filesystem::FilesystemRecord,
     filesystem_provider::FilesystemProviderRecord,
     node::NodeListItem,
@@ -165,6 +166,9 @@ pub struct GetEncryptionKeyUsageResponse {
   pub filesystems: Vec<FilesystemRecord>,
   /// Nodes whose data is encrypted with this key.
   pub nodes: Vec<NodeListItem>,
+  /// Environments using this key as their environment-wide
+  /// encryption key.
+  pub environments: Vec<EnvironmentRecord>,
   /// Secrets whose data is encrypted with this key.
   pub secrets: Vec<SecretListItem>,
   /// Checkpoints whose data is encrypted with this key.

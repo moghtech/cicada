@@ -23,6 +23,7 @@ pub mod checkpoint;
 pub mod counts;
 pub mod device;
 pub mod encryption_key;
+pub mod environment;
 pub mod filesystem;
 pub mod filesystem_provider;
 pub mod group;
@@ -92,13 +93,16 @@ enum ReadRequest {
   GetCheckpoint(GetCheckpoint),
   GetCheckpointInfo(GetCheckpointInfo),
 
+  // ==== ENVIRONMENT ====
+  ListEnvironments(ListEnvironments),
+  GetEnvironment(GetEnvironment),
+  ListArchivedEnvironments(ListArchivedEnvironments),
+
   // ==== SECRET ====
   ListSecrets(ListSecrets),
   GetSecret(GetSecret),
   GetSecretInfo(GetSecretInfo),
   FindSecret(FindSecret),
-  ListEnvironments(ListEnvironments),
-  GetEnvironment(GetEnvironment),
   ListArchivedSecrets(ListArchivedSecrets),
 
   // ==== SECRET MAPPING ====
@@ -171,6 +175,7 @@ impl ReadRequest {
       | GetSecretInfo(_)
       | ListEnvironments(_)
       | GetEnvironment(_)
+      | ListArchivedEnvironments(_)
       | ListArchivedSecrets(_)
       | ListSecretMappings(_)
       | GetSecretMapping(_)

@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use cicada_client::{
   api::write::{CreatePolicy, UpdatePolicy},
   entities::{
+    environment::EnvironmentId,
     filesystem::FilesystemId,
     policy::{PolicyId, PolicyRecord},
   },
@@ -28,9 +29,10 @@ use crate::{
 use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
-/// The filesystem id vec on [PolicyRecord] lives in a join table.
-/// Fetches it for the given policy rows and assembles the records.
-async fn hydrate_policies(
+/// The filesystem / environment id vecs on [PolicyRecord] live in
+/// join tables. Fetches them for the given policy rows and
+/// assembles the records.
+pub(crate) async fn hydrate_policies(
   conn: &mut PgConnection,
   rows: Vec<PgRow>,
 ) -> mogh_error::Result<Vec<PolicyRecord>> {
@@ -61,11 +63,33 @@ async fn hydrate_policies(
       .push(FilesystemId::from_u128(filesystem_id.as_u128()));
   }
 
+  let mut environments: HashMap<Uuid, Vec<EnvironmentId>> =
+    HashMap::new();
+  for (policy_id, environment_id) in
+    sqlx::query_as::<_, (Uuid, Uuid)>(
+      "SELECT policy_id, environment_id FROM policy_environments
+       WHERE policy_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("Failed to query policy environments")?
+  {
+    environments
+      .entry(policy_id)
+      .or_default()
+      .push(EnvironmentId::from_u128(environment_id.as_u128()));
+  }
+
   rows
     .iter()
     .zip(ids)
     .map(|(row, id)| {
-      policy_record(row, filesystems.remove(&id).unwrap_or_default())
+      policy_record(
+        row,
+        filesystems.remove(&id).unwrap_or_default(),
+        environments.remove(&id).unwrap_or_default(),
+      )
     })
     .collect()
 }
@@ -94,6 +118,33 @@ async fn replace_filesystems(
   .execute(&mut **tx)
   .await
   .context("Failed to insert policy_filesystems")?;
+  Ok(())
+}
+
+/// Replace a policy's rows in the environment join table.
+async fn replace_environments(
+  tx: &mut Transaction<'_, Postgres>,
+  policy_id: Uuid,
+  environment_ids: &[EnvironmentId],
+) -> mogh_error::Result<()> {
+  let environment_ids = ids_uuid(environment_ids)?;
+  sqlx::query("DELETE FROM policy_environments WHERE policy_id = $1")
+    .bind(policy_id)
+    .execute(&mut **tx)
+    .await
+    .context("Failed to clear policy_environments")?;
+  if environment_ids.is_empty() {
+    return Ok(());
+  }
+  sqlx::query(
+    "INSERT INTO policy_environments (policy_id, environment_id)
+     SELECT $1, unnest($2::uuid[])",
+  )
+  .bind(policy_id)
+  .bind(environment_ids)
+  .execute(&mut **tx)
+  .await
+  .context("Failed to insert policy_environments")?;
   Ok(())
 }
 
@@ -188,7 +239,6 @@ pub async fn create_policy(
     name,
     enabled,
     groups => body.groups.unwrap_or_default(),
-    environments => body.environments.unwrap_or_default(),
     filesystem_write,
     secret_write,
   });
@@ -201,12 +251,14 @@ pub async fn create_policy(
 
   let filesystems = body.filesystems.unwrap_or_default();
   replace_filesystems(&mut tx, id, &filesystems).await?;
+  let environments = body.environments.unwrap_or_default();
+  replace_environments(&mut tx, id, &environments).await?;
 
   tx.commit()
     .await
     .context("Failed to commit policy creation")?;
 
-  policy_record(&row, filesystems)
+  policy_record(&row, filesystems, environments)
 }
 
 pub async fn update_policy(
@@ -222,7 +274,6 @@ pub async fn update_policy(
     name,
     enabled,
     groups,
-    environments,
     filesystem_write,
     secret_write,
   });
@@ -233,10 +284,15 @@ pub async fn update_policy(
     .context("Failed to find policy with given parameters.")
     .status_code(StatusCode::NOT_FOUND)?;
 
-  // A `None` filesystem list leaves the join table untouched,
-  // matching the partial update semantics of the other fields.
+  // A `None` filesystem / environment list leaves the join table
+  // untouched, matching the partial update semantics of the other
+  // fields.
   if let Some(filesystems) = body.filesystems {
     replace_filesystems(&mut tx, id_uuid(&body.id)?, &filesystems)
+      .await?;
+  }
+  if let Some(environments) = body.environments {
+    replace_environments(&mut tx, id_uuid(&body.id)?, &environments)
       .await?;
   }
 

@@ -96,16 +96,18 @@ pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
   )
 }
 
-/// Whether anything references the key: filesystems using it as
-/// their default key, nodes / secrets / checkpoints (including
-/// archived ones) pointing at it, secret providers holding an
-/// inline credential encrypted with it, or remote encryption keys
-/// using it as their credential bootstrap key.
+/// Whether anything references the key: filesystems /
+/// environments using it as their default key, nodes / secrets /
+/// checkpoints (including archived ones) pointing at it, secret
+/// providers holding an inline credential encrypted with it, or
+/// remote encryption keys using it as their credential bootstrap
+/// key.
 pub async fn encryption_key_in_use(
   id: &EncryptionKeyId,
 ) -> mogh_error::Result<bool> {
   sqlx::query_scalar(
     "SELECT EXISTS(SELECT 1 FROM filesystems WHERE encryption_key = $1)
+      OR EXISTS(SELECT 1 FROM environments WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM nodes WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM secrets WHERE encryption_key = $1)
       OR EXISTS(SELECT 1 FROM checkpoints WHERE encryption_key = $1)
@@ -536,8 +538,10 @@ pub async fn list_secrets_by_encryption_key(
   id: &EncryptionKeyId,
 ) -> mogh_error::Result<Vec<SecretListItem>> {
   query_dyn(format!(
-    "SELECT {SECRET_LIST_COLS} FROM secrets \
-    WHERE encryption_key = $1 ORDER BY environment, name ASC"
+    "SELECT {SECRET_LIST_COLS}, {} FROM secrets \
+    WHERE encryption_key = $1 \
+    ORDER BY environment_name, name ASC",
+    crate::db::query::secret::environment_name_col("secrets"),
   ))
   .bind(id_uuid(id)?)
   .fetch_all(pool())
@@ -635,9 +639,10 @@ pub async fn list_checkpoint_records_by_encryption_key(
 }
 
 /// Re-points rows that reference the key without holding encrypted
-/// data: all filesystems (default key pointer), plus nodes / secrets
-/// with no data envelope. Returns (filesystems, nodes, secrets,
-/// secret_providers) counts.
+/// data: all filesystems / environments (default key pointers),
+/// plus nodes / secrets with no data envelope. Returns
+/// (filesystems, nodes, secrets, secret_providers,
+/// filesystem_providers) counts.
 pub async fn repoint_encryption_key(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,
@@ -653,6 +658,14 @@ pub async fn repoint_encryption_key(
   .await
   .context("Failed to re-point filesystem encryption keys")?
   .rows_affected();
+  sqlx::query(
+    "UPDATE environments SET encryption_key = $2 WHERE encryption_key = $1",
+  )
+  .bind(from)
+  .bind(to)
+  .execute(pool())
+  .await
+  .context("Failed to re-point environment encryption keys")?;
   let nodes = sqlx::query(
     "UPDATE nodes SET encryption_key = $2 \
     WHERE encryption_key = $1 AND data_key IS NULL",

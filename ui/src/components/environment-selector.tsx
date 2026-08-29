@@ -1,62 +1,108 @@
 import { useRead, useSelectorSearch } from "@/lib/hooks";
 import {
-  Autocomplete,
-  AutocompleteProps,
+  MultiSelect,
+  MultiSelectProps,
+  Select,
+  SelectProps,
   TagsInput,
   TagsInputProps,
 } from "@mantine/core";
 import { useState } from "react";
 
 export interface EnvironmentSelectorProps extends Omit<
-  AutocompleteProps,
+  SelectProps,
   "data"
 > {}
 
-/// Select (or type a new) single secret environment.
+/// Select a single secret environment (by id).
 /// Options are searched server side as the user types.
-export default function EnvironmentSelector({
-  onChange,
-  ...props
-}: EnvironmentSelectorProps) {
+export default function EnvironmentSelector(
+  props: EnvironmentSelectorProps,
+) {
   const [search, setSearch] = useState("");
   const { data } = useRead("ListEnvironments", useSelectorSearch(search));
-  const environments = data?.map((e) => e.name) ?? [];
+  // The selected environment may not match the current search: keep
+  // it in the option list so the Select can render its label.
+  const { data: all } = useRead("ListEnvironments", { limit: 0 });
+  const options = new Map(
+    [...(all ?? []), ...(data ?? [])].map((e) => [e.id, e.name]),
+  );
   return (
-    <Autocomplete
-      placeholder="Select or create environment"
-      data={environments}
+    <Select
+      placeholder="Select environment"
+      data={[...options].map(([value, label]) => ({ value, label }))}
       // Options are already narrowed by the server; filtering them
       // again against the un-debounced input would flash empty.
       filter={({ options }) => options}
-      onChange={(value) => {
-        setSearch(value);
-        onChange?.(value);
-      }}
+      searchable
+      searchValue={search}
+      onSearchChange={setSearch}
       {...props}
     />
   );
 }
 
 export interface EnvironmentMultiSelectorProps extends Omit<
+  MultiSelectProps,
+  "data"
+> {}
+
+/// Select multiple secret environments (by id), eg. the secrets
+/// list filter and policy grants.
+/// Options are searched server side as the user types.
+export function EnvironmentMultiSelector(
+  props: EnvironmentMultiSelectorProps,
+) {
+  const [search, setSearch] = useState("");
+  const { data } = useRead("ListEnvironments", useSelectorSearch(search));
+  const { data: all } = useRead("ListEnvironments", { limit: 0 });
+  const options = new Map(
+    [...(all ?? []), ...(data ?? [])].map((e) => [e.id, e.name]),
+  );
+  return (
+    <MultiSelect
+      placeholder="Select environments"
+      data={[...options].map(([value, label]) => ({ value, label }))}
+      // Options are already narrowed by the server; filtering them
+      // again against the un-debounced input would flash empty.
+      filter={({ options }) => options}
+      styles={{
+        pillsList: {
+          flexWrap: "nowrap",
+          overflowX: "auto",
+          scrollbarWidth: "none",
+        },
+        pill: { flexShrink: 0 },
+        inputField: { width: 120 },
+      }}
+      searchable
+      searchValue={search}
+      onSearchChange={setSearch}
+      clearable
+      {...props}
+    />
+  );
+}
+
+export interface EnvironmentNameMultiSelectorProps extends Omit<
   TagsInputProps,
   "data"
 > {}
 
-/// Select multiple secret environments. Order is preserved,
-/// which matters for interpolation (later environments win).
+/// Select multiple secret environments by NAME. Order is preserved,
+/// which matters for interpolation (later environments win) —
+/// interpolation requests and mounts address environments by name.
 /// Options are searched server side as the user types.
-export function EnvironmentMultiSelector(props: EnvironmentMultiSelectorProps) {
+export function EnvironmentNameMultiSelector(
+  props: EnvironmentNameMultiSelectorProps,
+) {
   const [search, setSearch] = useState("");
   const { data } = useRead("ListEnvironments", useSelectorSearch(search));
   const environments = data?.map((e) => e.name) ?? [];
   return (
     <TagsInput
-      placeholder="Select or create environments"
-      data={
-        search
-          ? [search, ...environments.filter((name) => name !== search)]
-          : environments
-      }
+      placeholder="Select environments"
+      data={environments}
       // Options are already narrowed by the server; filtering them
       // again against the un-debounced input would flash empty.
       filter={({ options }) => options}

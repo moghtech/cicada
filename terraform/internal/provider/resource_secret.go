@@ -76,8 +76,9 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Required:            true,
 			},
 			"environment": schema.StringAttribute{
-				MarkdownDescription: "The environment the secret belongs to, eg. `base`, `prod`.",
-				Required:            true,
+				MarkdownDescription: "The environment (`env_...`) the secret belongs to. Reference a " +
+					"`cicada_environment` resource or data source.",
+				Required: true,
 			},
 			"description": schema.StringAttribute{
 				MarkdownDescription: "An optional description.",
@@ -93,9 +94,8 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Sensitive: true,
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "Encryption key id (`enckey_...`) used for the secret data. " +
-					"Defaults to the global default encryption key.",
-				Optional:      true,
+				MarkdownDescription: "Encryption key id (`enckey_...`) the secret data is wrapped under. " +
+					"Read-only: the key is environment-wide and set on the environment.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
@@ -124,11 +124,10 @@ func (r *secretResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 
 	body := map[string]any{
-		"name":           plan.Name.ValueString(),
-		"environment":    plan.Environment.ValueString(),
-		"description":    plan.Description.ValueString(),
-		"data":           optString(plan.Data),
-		"encryption_key": optString(plan.EncryptionKey),
+		"name":        plan.Name.ValueString(),
+		"environment": plan.Environment.ValueString(),
+		"description": plan.Description.ValueString(),
+		"data":        optString(plan.Data),
 	}
 	var secret client.Secret
 	if err := r.client.Write(ctx, "CreateSecret", body, &secret); err != nil {
@@ -187,25 +186,13 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 	}
 
 	dataChanged := !plan.Data.IsNull() && !plan.Data.Equal(state.Data)
-	keyChanged := !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.IsNull() &&
-		!plan.EncryptionKey.Equal(state.EncryptionKey)
 	if dataChanged {
 		body := map[string]any{
-			"id":             id,
-			"data":           plan.Data.ValueString(),
-			"encryption_key": optString(plan.EncryptionKey),
+			"id":   id,
+			"data": plan.Data.ValueString(),
 		}
 		if err := r.client.Write(ctx, "UpdateSecretData", body, &secret); err != nil {
 			res.Diagnostics.AddError("Failed to update secret data", err.Error())
-			return
-		}
-	} else if keyChanged {
-		body := map[string]any{
-			"id":             id,
-			"encryption_key": plan.EncryptionKey.ValueString(),
-		}
-		if err := r.client.Write(ctx, "UpdateSecretEncryptionKey", body, &secret); err != nil {
-			res.Diagnostics.AddError("Failed to update secret encryption key", err.Error())
 			return
 		}
 	}

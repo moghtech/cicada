@@ -5,6 +5,7 @@ use typeshare::typeshare;
 use crate::{
   api::read::CicadaReadRequest,
   entities::{
+    environment::EnvironmentId,
     secret_mapping::{SecretMappingId, SecretMappingRecord},
     secret_provider::SecretProviderId,
   },
@@ -47,6 +48,10 @@ pub struct ListSecretMappings {
   /// Default: no provider filter.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<SecretProviderId>,
+  /// Only list mappings serving this environment, in fallback
+  /// chain order. Default: no environment filter.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub environment: Option<EnvironmentId>,
 }
 
 /// Response for [ListSecretMappings].

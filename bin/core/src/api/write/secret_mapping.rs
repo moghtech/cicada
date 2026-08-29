@@ -20,22 +20,6 @@ use crate::{
   providers::{provider_cache, test_mapping},
 };
 
-/// Trims the environment names, dropping empties and duplicates
-/// (a duplicate would conflict with the mapping's own claim).
-fn fix_environments(environments: Vec<String>) -> Vec<String> {
-  let mut fixed = Vec::<String>::new();
-  for environment in environments {
-    let environment = environment.trim();
-    if environment.is_empty()
-      || fixed.iter().any(|e| e == environment)
-    {
-      continue;
-    }
-    fixed.push(environment.to_string());
-  }
-  fixed
-}
-
 /// Kind / mode specific requirements on the final (merged)
 /// values, applied at both create and update time, so an update
 /// cannot flip `mode` or blank `path` into a broken config.
@@ -107,6 +91,12 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
     WriteArgs { client }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    // The environment must exist and be active.
+    let environment =
+      query::environment::get_environment(&self.environment.0)
+        .await
+        .map_err(|e| e.error.context("Environment not found"))
+        .status_code(StatusCode::BAD_REQUEST)?;
     let provider = active_provider(&self.provider).await?;
     let mode = self.mode.unwrap_or_default();
     let path = trimmed(self.path).unwrap_or_default();
@@ -117,7 +107,6 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
       &path,
       field.as_deref(),
     )?;
-    let environments = fix_environments(self.environments);
 
     // Prove the mapping against the remote store before it is
     // created (Map mode reads the map; Path mode verifies auth).
@@ -128,11 +117,13 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
           id.as_u128(),
         ),
       name: self.name.clone(),
+      environment: environment.id.clone(),
+      environment_name: environment.name.clone(),
       provider: provider.id.clone(),
+      position: self.position.unwrap_or_default(),
       mode,
       path: path.clone(),
       field: field.clone(),
-      environments: environments.clone(),
       created_at: Default::default(),
       updated_at: Default::default(),
     };
@@ -147,11 +138,12 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
       CreateSecretMappingQuery {
         id,
         name: self.name,
+        environment: id_uuid(&environment.id)?,
         provider: id_uuid(&provider.id)?,
+        position: self.position.unwrap_or_default() as i64,
         mode,
         path,
         field,
-        environments,
       },
     )
     .await
@@ -168,6 +160,15 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     client.admin_only()?;
     let mapping =
       query::secret_mapping::get_secret_mapping(&self.id.0).await?;
+    // A destination environment must exist and be active.
+    if let Some(environment) = &self.environment
+      && *environment != mapping.environment
+    {
+      query::environment::get_environment(&environment.0)
+        .await
+        .map_err(|e| e.error.context("Environment not found"))
+        .status_code(StatusCode::BAD_REQUEST)?;
+    }
     let provider = active_provider(
       self.provider.as_ref().unwrap_or(&mapping.provider),
     )
@@ -186,7 +187,6 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
         None => mapping.field.as_deref(),
       },
     )?;
-    self.environments = self.environments.map(fix_environments);
     let updated =
       query::secret_mapping::update_secret_mapping(&self).await?;
     // Drop cached values so config changes apply immediately.

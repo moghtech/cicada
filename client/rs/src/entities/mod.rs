@@ -14,6 +14,9 @@ pub mod config;
 pub mod device;
 /// Master encryption keys.
 pub mod encryption_key;
+/// Secret environments: the containers secrets live in, holding
+/// the environment-wide encryption key and secret mappings.
+pub mod environment;
 /// Login methods for users.
 pub mod external_login;
 /// Represents virtual filesystems which can be mounted to clients.
