@@ -164,6 +164,9 @@ pub struct Env {
   /// Override `session_allow_cross_site`
   pub cicada_session_allow_cross_site: Option<bool>,
 
+  /// Override `audit_read_dedupe_disabled`
+  pub cicada_audit_read_dedupe_disabled: Option<bool>,
+
   /// Override `logging.level`
   pub cicada_logging_level: Option<LogLevel>,
   /// Override `logging.stdio`
@@ -339,6 +342,17 @@ pub struct CoreConfig {
   #[serde(default)]
   pub session_allow_cross_site: bool,
 
+  // =========
+  // = Audit =
+  // =========
+  /// Disable audit log read windowing. Repeated successful reads
+  /// of the same resource by the same client within a one hour
+  /// window normally collapse into one audit record with an
+  /// incremented count; disabling records every read as its own
+  /// row.
+  #[serde(default)]
+  pub audit_read_dedupe_disabled: bool,
+
   // ===========
   // = Logging =
   // ===========
@@ -469,6 +483,7 @@ impl Default for CoreConfig {
       cors_allowed_origins: Default::default(),
       cors_allow_credentials: Default::default(),
       session_allow_cross_site: Default::default(),
+      audit_read_dedupe_disabled: Default::default(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       unsafe_unsanitized_startup_config: Default::default(),
@@ -520,6 +535,7 @@ impl CoreConfig {
       cors_allowed_origins: config.cors_allowed_origins,
       cors_allow_credentials: config.cors_allow_credentials,
       session_allow_cross_site: config.session_allow_cross_site,
+      audit_read_dedupe_disabled: config.audit_read_dedupe_disabled,
       ssl_enabled: config.ssl_enabled,
       ssl_key_file: config.ssl_key_file,
       ssl_cert_file: config.ssl_cert_file,

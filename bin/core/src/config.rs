@@ -183,6 +183,9 @@ pub fn core_config() -> &'static CoreConfig {
       session_allow_cross_site: env
         .cicada_session_allow_cross_site
         .unwrap_or(config.session_allow_cross_site),
+      audit_read_dedupe_disabled: env
+        .cicada_audit_read_dedupe_disabled
+        .unwrap_or(config.audit_read_dedupe_disabled),
       logging: LogConfig {
         level: env
           .cicada_logging_level

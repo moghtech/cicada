@@ -22,6 +22,7 @@ const Device = lazy(() => import("@/pages/device"));
 const OnboardingKey = lazy(() => import("@/pages/onboarding-key"));
 const Filesystems = lazy(() => import("@/pages/filesystems"));
 const Node = lazy(() => import("@/pages/node"));
+const NodeRedirect = lazy(() => import("@/pages/node/redirect"));
 const Checkpoint = lazy(() => import("@/pages/checkpoint"));
 const Secrets = lazy(() => import("@/pages/secrets"));
 const Secret = lazy(() => import("@/pages/secret"));
@@ -59,6 +60,7 @@ export const Router = () => {
             <Route path="filesystems" element={<Filesystems />} />
             <Route path="filesystems/:filesystem" element={<Node />} />
             <Route path="filesystems/:filesystem/:inode" element={<Node />} />
+            <Route path="nodes/:node" element={<NodeRedirect />} />
             <Route
               path="filesystem-providers/:filesystemProvider"
               element={<FilesystemProvider />}

@@ -83,6 +83,10 @@ pub struct CreateLogQuery {
   /// operations on its nodes.
   pub target_filesystem: Option<Uuid>,
   pub error: Option<String>,
+  /// Skips the read dedupe window (the `audit_read_dedupe_disabled`
+  /// core config, passed in by the api layer): every read gets its
+  /// own row.
+  pub read_dedupe_disabled: bool,
 }
 
 /// Successful reads of the same resource by the same client whose
@@ -100,6 +104,7 @@ pub async fn create_log(
   // so the partial unique index never matches them).
   let read_window = if body.operation == LogOperation::Read
     && body.error.is_none()
+    && !body.read_dedupe_disabled
   {
     use chrono::DurationRound as _;
     Some(

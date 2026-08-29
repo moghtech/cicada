@@ -16,7 +16,7 @@ import {
 } from "@mantine/core";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import DeviceMultiSelector from "@/components/device-multi-selector";
 import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
 import UserMultiSelector from "@/components/user-multi-selector";
@@ -54,6 +54,53 @@ const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   OnboardingKey: ICONS.OnboardingKey,
   ApiKey: ICONS.Access,
 };
+
+/** Where a target links: the resource's own page. Targets without
+ * an id (creates recorded by name, failed finds) can't be routed —
+ * node targets fall back to their owning filesystem, the rest
+ * don't link. The resource may be deleted since; its page then
+ * 404s. */
+function targetLink(target: Types.LogTarget): string | undefined {
+  const { id, name, filesystem } = target;
+  switch (target.kind) {
+    case Types.LogTargetKind.Filesystem:
+      return id ? `/filesystems/${id}` : undefined;
+    case Types.LogTargetKind.Node:
+      return id
+        ? `/nodes/${id}`
+        : filesystem
+          ? `/filesystems/${filesystem}`
+          : undefined;
+    case Types.LogTargetKind.Secret:
+      return id ? `/secrets/${id}` : undefined;
+    case Types.LogTargetKind.Environment:
+      return name
+        ? `/secrets?environments=${encodeURIComponent(name)}`
+        : undefined;
+    case Types.LogTargetKind.SecretProvider:
+      return id ? `/secret-providers/${id}` : undefined;
+    case Types.LogTargetKind.SecretMapping:
+      return id ? `/secret-mappings/${id}` : undefined;
+    case Types.LogTargetKind.FilesystemProvider:
+      return id ? `/filesystem-providers/${id}` : undefined;
+    case Types.LogTargetKind.EncryptionKey:
+      return id ? `/encryption-keys/${id}` : undefined;
+    case Types.LogTargetKind.Checkpoint:
+      return id ? `/checkpoints/${id}` : undefined;
+    // Policies and users have no per-resource page; link the tab.
+    case Types.LogTargetKind.Policy:
+      return "/access?tab=policies";
+    case Types.LogTargetKind.User:
+      return "/access?tab=users";
+    case Types.LogTargetKind.Device:
+      return id ? `/devices/${id}` : undefined;
+    case Types.LogTargetKind.OnboardingKey:
+      return id ? `/onboarding-keys/${id}` : undefined;
+    // Api keys only appear on their owner's profile.
+    case Types.LogTargetKind.ApiKey:
+      return undefined;
+  }
+}
 
 /** A multi-value filter synced to the url query (`?key=a,b`).
  * Empty means no filter. */
@@ -186,12 +233,23 @@ export default function LogsPage() {
                 );
               }
               const Icon = TARGET_ICONS[target.kind];
+              const link = targetLink(target);
               return (
                 <Tooltip
                   label={`${target.kind}${target.id ? ` (${target.id})` : ""}`}
                   openDelay={500}
                 >
-                  <Group gap="xs" wrap="nowrap" w="fit-content">
+                  <Group
+                    gap="xs"
+                    wrap="nowrap"
+                    w="fit-content"
+                    className={link ? "hover-underline" : undefined}
+                    renderRoot={
+                      link
+                        ? (props) => <Link to={link} {...props} />
+                        : undefined
+                    }
+                  >
                     <Icon size="1rem" />
                     <Text
                       className="text-ellipsis"

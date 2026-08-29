@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::{
   auth::middleware::Client,
+  config::core_config,
   db::query::{
     log::{
       CreateLogQuery, create_log, node_audit_info, target_archived,
@@ -230,6 +231,8 @@ pub fn record(
         target_name,
         target_filesystem,
         error: error.clone(),
+        read_dedupe_disabled: core_config()
+          .audit_read_dedupe_disabled,
       };
       if let Err(e) = create_log(create).await {
         error!(

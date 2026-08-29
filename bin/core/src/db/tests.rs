@@ -3083,6 +3083,7 @@ async fn logs_suite() {
     target_id: None,
     target_name: None,
     target_filesystem: None,
+    read_dedupe_disabled: false,
     error: None,
   })
   .await
@@ -3098,6 +3099,7 @@ async fn logs_suite() {
     target_id: None,
     target_name: Some(String::from("db-password")),
     target_filesystem: None,
+    read_dedupe_disabled: false,
     error: None,
   })
   .await
@@ -3113,6 +3115,7 @@ async fn logs_suite() {
     target_id: Some(filesystem),
     target_name: None,
     target_filesystem: None,
+    read_dedupe_disabled: false,
     error: None,
   })
   .await
@@ -3128,6 +3131,7 @@ async fn logs_suite() {
     target_id: Some(secret),
     target_name: None,
     target_filesystem: None,
+    read_dedupe_disabled: false,
     error: Some(String::from("secret is in use")),
   })
   .await
@@ -3315,6 +3319,7 @@ async fn logs_suite() {
       target_id: Some(node),
       target_name: Some(String::from("notes.txt")),
       target_filesystem: Some(filesystem),
+      read_dedupe_disabled: false,
       error: error.map(String::from),
     })
   };
@@ -3338,6 +3343,29 @@ async fn logs_suite() {
     .unwrap();
   assert_ne!(failed_again.id.0, failed.id.0);
   assert_eq!(failed_again.count, 1);
+  // With the dedupe disabled (the audit_read_dedupe_disabled core
+  // config), identical successful reads insert their own rows —
+  // and never merge into an existing windowed row either.
+  let no_dedupe = || {
+    query::log::create_log(CreateLogQuery {
+      operation: LogOperation::Read,
+      method: String::from("ReadFile"),
+      actor_type: ClientType::User,
+      actor_id: alice,
+      actor_name: String::from("alice"),
+      target_type: Some(LogTargetKind::Node),
+      target_id: Some(node),
+      target_name: Some(String::from("notes.txt")),
+      target_filesystem: Some(filesystem),
+      read_dedupe_disabled: true,
+      error: None,
+    })
+  };
+  let raw = no_dedupe().await.unwrap();
+  let raw_again = no_dedupe().await.unwrap();
+  assert_ne!(raw.id.0, first.id.0);
+  assert_ne!(raw_again.id.0, raw.id.0);
+  assert_eq!(raw_again.count, 1);
   // Identical writes never dedupe either.
   let write_file = || {
     query::log::create_log(CreateLogQuery {
@@ -3350,6 +3378,7 @@ async fn logs_suite() {
       target_id: Some(node),
       target_name: Some(String::from("notes.txt")),
       target_filesystem: Some(filesystem),
+      read_dedupe_disabled: false,
       error: None,
     })
   };

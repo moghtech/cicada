@@ -236,6 +236,17 @@ cors_allow_credentials = false
 ## hosted UIs to use the login flows.
 session_allow_cross_site = false
 
+#########
+# Audit #
+#########
+
+## Repeated successful reads of the same resource by the same client
+## within a one hour window collapse into one audit log record with
+## an incremented count. Disable to record every read as its own row.
+## Env: CICADA_AUDIT_READ_DEDUPE_DISABLED
+## Default: false
+audit_read_dedupe_disabled = false
+
 ############
 # Security #
 ############
