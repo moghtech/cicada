@@ -74,13 +74,19 @@ export function useOmniSearch(): {
             id: "File Providers",
             label: "File Providers",
             leftSection: <ICONS.FilesystemProvider size="1.3rem" />,
-            onClick: () => nav("/filesystems?tab=file-providers"),
+            onClick: () => nav("/filesystems?tab=providers"),
           },
           {
             id: "Providers",
             label: "Secret Providers",
             leftSection: <ICONS.SecretProvider size="1.3rem" />,
-            onClick: () => nav("/secrets?tab=secret-providers"),
+            onClick: () => nav("/secrets?tab=providers"),
+          },
+          {
+            id: "Mappings",
+            label: "Secret Mappings",
+            leftSection: <ICONS.SecretMapping size="1.3rem" />,
+            onClick: () => nav("/secrets?tab=mappings"),
           },
           {
             id: "Encryption",
@@ -157,6 +163,17 @@ export function useOmniSearch(): {
             label: provider.name,
             onClick: () => nav(`/secret-providers/${provider.id}`),
             leftSection: <ICONS.SecretProvider size="1.3rem" />,
+          })) ?? [],
+      },
+
+      {
+        group: "Mappings",
+        actions:
+          data?.secret_mappings?.map((mapping) => ({
+            id: mapping.id,
+            label: mapping.name,
+            onClick: () => nav(`/secret-mappings/${mapping.id}`),
+            leftSection: <ICONS.SecretMapping size="1.3rem" />,
           })) ?? [],
       },
 

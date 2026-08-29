@@ -42,13 +42,16 @@ pub struct Vault {
 }
 
 impl Vault {
+  /// `path` is the mapping's KV v2 location (empty for pure
+  /// auth probes, which read no secret).
   pub fn from_provider(
     record: &SecretProviderRecord,
+    path: &str,
     credential: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Vault> {
     Vault::new(
       &record.endpoint,
-      &record.path,
+      path,
       credential,
       record.credential_id.clone(),
     )
@@ -92,12 +95,10 @@ impl Vault {
     credential: ProviderCredential,
     role_id: Option<String>,
   ) -> mogh_error::anyhow::Result<Vault> {
+    // An empty path is allowed for auth-only probes, which read
+    // no secret (mapping validation keeps KV accesses off such
+    // clients).
     let path = kv_path.trim_matches('/');
-    if path.is_empty() {
-      return Err(anyhow!(
-        "Vault config missing 'path' (KV v2 location, `mount/sub/path`)"
-      ));
-    }
     let (mount, location) = match path.split_once('/') {
       Some((mount, location)) => (mount, location),
       None => (path, ""),

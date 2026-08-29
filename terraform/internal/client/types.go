@@ -96,24 +96,32 @@ type EncryptionKey struct {
 }
 
 type SecretProvider struct {
-	Id           string   `json:"id"`
-	Name         string   `json:"name"`
-	Kind         string   `json:"kind"`
-	Mode         string   `json:"mode"`
-	Environments []string `json:"environments"`
-	Endpoint     string   `json:"endpoint"`
-	AuthEndpoint *string  `json:"auth_endpoint"`
-	CredentialId *string  `json:"credential_id"`
+	Id           string  `json:"id"`
+	Name         string  `json:"name"`
+	Kind         string  `json:"kind"`
+	Endpoint     string  `json:"endpoint"`
+	AuthEndpoint *string `json:"auth_endpoint"`
+	CredentialId *string `json:"credential_id"`
 	// The inline credential is write-only: the API only reports
 	// whether one is stored, and the key it is encrypted under.
 	CredentialSet bool    `json:"credential_set"`
 	EncryptionKey *string `json:"encryption_key"`
 	TokenPath     *string `json:"token_path"`
-	Path          string  `json:"path"`
-	Field         *string `json:"field"`
 	CacheTtlSecs  int64   `json:"cache_ttl_secs"`
 	CreatedAt     string  `json:"created_at"`
 	UpdatedAt     string  `json:"updated_at"`
+}
+
+type SecretMapping struct {
+	Id           string   `json:"id"`
+	Name         string   `json:"name"`
+	Provider     string   `json:"provider"`
+	Mode         string   `json:"mode"`
+	Path         string   `json:"path"`
+	Field        *string  `json:"field"`
+	Environments []string `json:"environments"`
+	CreatedAt    string   `json:"created_at"`
+	UpdatedAt    string   `json:"updated_at"`
 }
 
 type FilesystemProvider struct {
@@ -164,6 +172,7 @@ type Environment struct {
 	Name     string   `json:"name"`
 	Secrets  []string `json:"secrets"`
 	Policies []string `json:"policies"`
+	Mapping  *string  `json:"mapping"`
 	Provider *string  `json:"provider"`
 	Read     bool     `json:"read"`
 	Write    bool     `json:"write"`

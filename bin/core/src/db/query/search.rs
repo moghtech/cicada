@@ -45,6 +45,7 @@ pub async fn search(
       secrets: Vec::new(),
       secret_providers: Vec::new(),
       filesystem_providers: Vec::new(),
+      secret_mappings: Vec::new(),
       filesystems: Vec::new(),
       nodes: Vec::new(),
       policies: Vec::new(),
@@ -58,6 +59,7 @@ pub async fn search(
     encryption_keys,
     secret_providers,
     filesystem_providers,
+    secret_mappings,
     secrets,
     filesystem_rows,
     nodes,
@@ -86,6 +88,17 @@ pub async fn search(
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .fetch_all(pool()),
+    query_dyn(format!(
+      "SELECT *, {} FROM secret_mappings
+         WHERE (name ILIKE $1 OR name % $2)
+         {RANKING}",
+      crate::db::query::secret_mapping::environments_col(
+        "secret_mappings",
+      )
     ))
     .bind(pattern.clone())
     .bind(keyword.clone())
@@ -157,6 +170,10 @@ pub async fn search(
     filesystem_providers: filesystem_providers
       .iter()
       .map(crate::db::row::filesystem_provider_record)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
+    secret_mappings: secret_mappings
+      .iter()
+      .map(crate::db::row::secret_mapping_record)
       .collect::<mogh_error::Result<Vec<_>>>()?,
     secret_providers: secret_providers
       .iter()

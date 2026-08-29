@@ -29,6 +29,7 @@ pub mod node;
 pub mod onboarding_key;
 pub mod policy;
 pub mod secret;
+pub mod secret_mapping;
 pub mod secret_provider;
 pub mod user;
 
@@ -129,6 +130,13 @@ pub enum WriteRequest {
   DeleteFilesystemProvider(DeleteFilesystemProvider),
   BatchDeleteFilesystemProviders(BatchDeleteFilesystemProviders),
   RestoreFilesystemProvider(RestoreFilesystemProvider),
+
+  // ==== SECRET MAPPING ====
+  CreateSecretMapping(CreateSecretMapping),
+  UpdateSecretMapping(UpdateSecretMapping),
+  TestSecretMapping(TestSecretMapping),
+  DeleteSecretMapping(DeleteSecretMapping),
+  BatchDeleteSecretMappings(BatchDeleteSecretMappings),
 
   // ==== SECRET PROVIDER ====
   CreateSecretProvider(CreateSecretProvider),
@@ -303,6 +311,17 @@ impl WriteRequest {
       }
       RestoreFilesystemProvider(r) => {
         AuditTarget::id(FilesystemProvider, &r.id)
+      }
+
+      // ==== SECRET MAPPING ====
+      CreateSecretMapping(r) => {
+        AuditTarget::name(SecretMapping, &r.name)
+      }
+      UpdateSecretMapping(r) => AuditTarget::id(SecretMapping, &r.id),
+      TestSecretMapping(r) => AuditTarget::id(SecretMapping, &r.id),
+      DeleteSecretMapping(r) => AuditTarget::id(SecretMapping, &r.id),
+      BatchDeleteSecretMappings(r) => {
+        return AuditTarget::ids(SecretMapping, &r.ids);
       }
 
       // ==== SECRET PROVIDER ====

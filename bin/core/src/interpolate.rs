@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use cicada_client::entities::{
-  InterpolationMode, secret::SecretEntity,
+  InterpolationMode,
+  secret::SecretEntity,
+  secret_mapping::SecretMappingRecord,
   secret_provider::SecretProviderRecord,
 };
 use futures_util::{TryStreamExt, stream::FuturesUnordered};
@@ -9,7 +11,7 @@ use mogh_error::anyhow::{self, anyhow};
 
 use crate::{
   db::query::secret::list_secrets_matching,
-  db::query::secret_provider::providers_for_environments,
+  db::query::secret_mapping::mappings_for_environments,
   encryption::decrypt_secret,
 };
 
@@ -35,15 +37,15 @@ pub fn secrets_by_name_environment(
 
 /// Resolves each name against the environments in order: later
 /// environments win, and within an environment a local secret
-/// takes precedence over the provider claiming it. Names no
+/// takes precedence over the mapping claiming it. Names no
 /// environment resolves are absent from the result (the missing
 /// behaviors apply).
 pub fn resolve_secret_values(
   names: &[String],
   environments: &[String],
   local: &HashMap<(String, String), String>,
-  claims: &HashMap<String, SecretProviderRecord>,
-  provider_values: &HashMap<String, HashMap<String, String>>,
+  claims: &HashMap<String, (SecretMappingRecord, SecretProviderRecord)>,
+  mapping_values: &HashMap<String, HashMap<String, String>>,
 ) -> HashMap<String, String> {
   let mut values = HashMap::new();
   for name in names {
@@ -51,9 +53,9 @@ pub fn resolve_secret_values(
       let value = local
         .get(&(name.clone(), environment.clone()))
         .or_else(|| {
-          claims.get(environment).and_then(|provider| {
-            provider_values
-              .get(&provider.id.0)
+          claims.get(environment).and_then(|(mapping, _)| {
+            mapping_values
+              .get(&mapping.id.0)
               .and_then(|values| values.get(name))
           })
         });
@@ -71,7 +73,7 @@ pub fn resolve_secret_values(
 /// Secrets are taken from the given environments in order:
 /// when the same name exists in multiple, the later environment wins.
 /// An environment resolves from local secrets first, then from the
-/// secret provider claiming it (if any).
+/// secret mapping claiming it (if any).
 ///
 /// 🚨 Make sure to replace any files 'Inherit' mode from the filesystem before passing mode.
 ///
@@ -188,39 +190,42 @@ pub async fn interpolate_secrets(
     .await?;
   let local = secrets_by_name_environment(secrets, environments);
 
-  // The providers claiming any of the environments, resolved once
-  // per provider (one may claim several environments).
+  // The mappings claiming any of the environments, resolved once
+  // per mapping (one may claim several environments).
   let claims = if secret_names.is_empty() {
     HashMap::new()
   } else {
-    providers_for_environments(environments).await?
+    mappings_for_environments(environments).await?
   };
-  let mut providers: HashMap<&str, &SecretProviderRecord> =
-    HashMap::new();
-  for provider in claims.values() {
-    providers.insert(&provider.id.0, provider);
+  let mut mappings: HashMap<
+    &str,
+    (&SecretMappingRecord, &SecretProviderRecord),
+  > = HashMap::new();
+  for (mapping, provider) in claims.values() {
+    mappings.insert(&mapping.id.0, (mapping, provider));
   }
   let secret_names_ref = &secret_names;
-  let provider_values = providers
+  let mapping_values = mappings
     .into_values()
-    .map(|provider| async move {
+    .map(|(mapping, provider)| async move {
       trace!(
-        id = provider.id.0,
-        name = provider.name,
-        "Resolving names against secret provider"
+        id = mapping.id.0,
+        name = mapping.name,
+        "Resolving names against secret mapping"
       );
-      let values = crate::providers::resolve_provider_names(
+      let values = crate::providers::resolve_mapping_names(
+        mapping,
         provider,
         secret_names_ref,
       )
       .await
       .map_err(|e| {
         e.error.context(format!(
-          "Secret provider '{}' failed to resolve",
-          provider.name
+          "Secret mapping '{}' failed to resolve",
+          mapping.name
         ))
       })?;
-      Ok::<_, mogh_error::Error>((provider.id.0.clone(), values))
+      Ok::<_, mogh_error::Error>((mapping.id.0.clone(), values))
     })
     .collect::<FuturesUnordered<_>>()
     .try_collect::<HashMap<_, _>>()
@@ -231,7 +236,7 @@ pub async fn interpolate_secrets(
     environments,
     &local,
     &claims,
-    &provider_values,
+    &mapping_values,
   );
 
   let mut errors = Vec::new();
@@ -289,8 +294,9 @@ pub async fn interpolate_secrets(
 
 #[cfg(test)]
 mod tests {
-  use cicada_client::entities::secret_provider::{
-    SecretProviderId, SecretProviderKind, SecretProviderMode,
+  use cicada_client::entities::{
+    secret_mapping::{SecretMappingId, SecretMappingMode},
+    secret_provider::{SecretProviderId, SecretProviderKind},
   };
 
   use super::*;
@@ -311,32 +317,41 @@ mod tests {
     }
   }
 
-  fn provider(
+  fn claim(
     id: &str,
     environments: &[&str],
-  ) -> SecretProviderRecord {
-    SecretProviderRecord {
-      id: SecretProviderId(id.into()),
-      name: id.into(),
-      kind: SecretProviderKind::Vault,
-      mode: SecretProviderMode::Map,
-      environments: environments
-        .iter()
-        .map(ToString::to_string)
-        .collect(),
-      endpoint: String::new(),
-      auth_endpoint: None,
-      credential_id: None,
-      credential_set: false,
-      encryption_key: None,
-      token_path: Some(String::new()),
-      path: String::new(),
-      field: None,
-      cache_ttl_secs: 120,
-      archived: None,
-      created_at: Default::default(),
-      updated_at: Default::default(),
-    }
+  ) -> (SecretMappingRecord, SecretProviderRecord) {
+    (
+      SecretMappingRecord {
+        id: SecretMappingId(id.into()),
+        name: id.into(),
+        provider: SecretProviderId(format!("{id}-provider")),
+        mode: SecretMappingMode::Map,
+        path: String::new(),
+        field: None,
+        environments: environments
+          .iter()
+          .map(ToString::to_string)
+          .collect(),
+        created_at: Default::default(),
+        updated_at: Default::default(),
+      },
+      SecretProviderRecord {
+        id: SecretProviderId(format!("{id}-provider")),
+        name: format!("{id}-provider"),
+        kind: SecretProviderKind::Vault,
+        endpoint: String::new(),
+        auth_endpoint: None,
+        credential_id: None,
+        credential_set: false,
+        encryption_key: None,
+        token_path: Some(String::new()),
+        cache_ttl_secs: 120,
+        archived: None,
+        created_at: Default::default(),
+        updated_at: Default::default(),
+      },
+    )
   }
 
   fn envs(envs: &[&str]) -> Vec<String> {
@@ -396,10 +411,10 @@ mod tests {
       vec![secret("A", "base"), secret("B", "prod")],
       &environments,
     );
-    // Provider claims prod, holding A and B.
-    let provider = provider("p1", &["prod"]);
-    let claims = HashMap::from([("prod".to_string(), provider)]);
-    let provider_values = HashMap::from([(
+    // Mapping claims prod, holding A and B.
+    let mapping = claim("p1", &["prod"]);
+    let claims = HashMap::from([("prod".to_string(), mapping)]);
+    let mapping_values = HashMap::from([(
       "p1".to_string(),
       HashMap::from([
         ("A".to_string(), "A@p1".to_string()),
@@ -412,13 +427,13 @@ mod tests {
       &environments,
       &local,
       &claims,
-      &provider_values,
+      &mapping_values,
     );
-    // Provider in the later environment beats local in an earlier one.
+    // Mapping in the later environment beats local in an earlier one.
     assert_eq!(values["A"], "A@p1");
-    // Local beats the provider within the same environment.
+    // Local beats the mapping within the same environment.
     assert_eq!(values["B"], "B@prod");
-    // Provider-only name resolves.
+    // Mapping-only name resolves.
     assert_eq!(values["C"], "C@p1");
     // Missing everywhere: absent (missing behaviors apply).
     assert!(!values.contains_key("D"));
@@ -427,10 +442,10 @@ mod tests {
   #[test]
   fn unclaimed_environments_skip_providers() {
     let environments = envs(&["base"]);
-    // Provider claims prod, which is not requested.
-    let provider = provider("p1", &["prod"]);
-    let claims = HashMap::from([("prod".to_string(), provider)]);
-    let provider_values = HashMap::from([(
+    // Mapping claims prod, which is not requested.
+    let mapping = claim("p1", &["prod"]);
+    let claims = HashMap::from([("prod".to_string(), mapping)]);
+    let mapping_values = HashMap::from([(
       "p1".to_string(),
       HashMap::from([("A".to_string(), "A@p1".to_string())]),
     )]);
@@ -439,7 +454,7 @@ mod tests {
       &environments,
       &HashMap::new(),
       &claims,
-      &provider_values,
+      &mapping_values,
     );
     assert!(values.is_empty());
   }

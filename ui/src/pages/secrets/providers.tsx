@@ -10,7 +10,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
-import { Badge, Group, List, Text } from "@mantine/core";
+import { Group, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -41,7 +41,11 @@ const SecretProvidersPage = () => {
         message: `Deleted ${deleted.length} secret provider${deleted.length === 1 ? "" : "s"}.`,
         color: "green",
       });
-      inv(["ListSecretProviders"], ["ListEnvironments"]);
+      inv(
+        ["ListSecretProviders"],
+        ["ListSecretMappings"],
+        ["ListEnvironments"],
+      );
       setSelected({});
     },
   });
@@ -80,21 +84,13 @@ const SecretProvidersPage = () => {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Mode" />
+              <SortableHeader column={column} title="Endpoint" />
             ),
-            accessorKey: "mode",
-          },
-          {
-            header: "Environments",
-            accessorKey: "environments",
+            accessorKey: "endpoint",
             cell: ({ row }) => (
-              <Group gap="xs">
-                {row.original.environments.map((environment) => (
-                  <Badge key={environment} variant="light">
-                    {environment}
-                  </Badge>
-                ))}
-              </Group>
+              <Text size="sm" className="text-ellipsis" maw={340}>
+                {row.original.endpoint}
+              </Text>
             ),
           },
           {
@@ -139,7 +135,7 @@ const SecretProvidersPage = () => {
                 </List>
               </>
             }
-            note="The providers move to the Archive, releasing their environments, where they can be restored or permanently deleted."
+            note="The providers move to the Archive, where they can be restored or permanently deleted. Their mappings stop resolving but keep their environment claims until the provider is permanently deleted."
           />
         )}
         <SearchInput value={search} onSearch={setSearch} />

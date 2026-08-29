@@ -26,6 +26,7 @@ use cicada_client::entities::{
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
   policy::{PolicyId, PolicyRecord},
   secret::{SecretId, SecretListItem, SecretRecord},
+  secret_mapping::{SecretMappingId, SecretMappingRecord},
   secret_provider::{SecretProviderId, SecretProviderRecord},
   user::{UserId, UserListItem, UserRecord},
 };
@@ -446,11 +447,6 @@ pub fn secret_provider_record(
       .try_get::<String, _>("kind")?
       .parse()
       .context("Invalid SecretProviderKind in database")?,
-    mode: r
-      .try_get::<String, _>("mode")?
-      .parse()
-      .context("Invalid SecretProviderMode in database")?,
-    environments: r.try_get("environments")?,
     endpoint: r.try_get("endpoint")?,
     auth_endpoint: r.try_get("auth_endpoint")?,
     credential_id: r.try_get("credential_id")?,
@@ -465,10 +461,31 @@ pub fn secret_provider_record(
       "encryption_key",
     )?,
     token_path: r.try_get("token_path")?,
-    path: r.try_get("path")?,
-    field: r.try_get("field")?,
     cache_ttl_secs: r.try_get::<i64, _>("cache_ttl_secs")? as u64,
     archived: get_opt_ts(r, "archived")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+/// A secret mapping row. Selects must include the aggregated
+/// `environments` column (see
+/// query::secret_mapping::environments_col) — the claims junction
+/// is the sole source of truth for a mapping's environments.
+pub fn secret_mapping_record(
+  r: &PgRow,
+) -> mogh_error::Result<SecretMappingRecord> {
+  Ok(SecretMappingRecord {
+    id: get_id::<SecretMappingId>(r, "id")?,
+    name: r.try_get("name")?,
+    provider: get_id::<SecretProviderId>(r, "provider_id")?,
+    mode: r
+      .try_get::<String, _>("mode")?
+      .parse()
+      .context("Invalid SecretMappingMode in database")?,
+    path: r.try_get("path")?,
+    field: r.try_get("field")?,
+    environments: r.try_get("environments")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })

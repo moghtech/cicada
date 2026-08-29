@@ -27,6 +27,7 @@ const Secrets = lazy(() => import("@/pages/secrets"));
 const Secret = lazy(() => import("@/pages/secret"));
 const FilesystemProvider = lazy(() => import("@/pages/filesystem-provider"));
 const SecretProvider = lazy(() => import("@/pages/secret-provider"));
+const SecretMapping = lazy(() => import("@/pages/secret-mapping"));
 const EncryptionKeys = lazy(() => import("@/pages/encryption-keys"));
 const EncryptionKey = lazy(() => import("@/pages/encryption-key"));
 const UserDisabled = lazy(() => import("@/pages/user-disabled"));
@@ -67,6 +68,10 @@ export const Router = () => {
             <Route
               path="secret-providers/:secretProvider"
               element={<SecretProvider />}
+            />
+            <Route
+              path="secret-mappings/:secretMapping"
+              element={<SecretMapping />}
             />
             <Route path="checkpoints/:checkpoint" element={<Checkpoint />} />
             <Route path="profile" element={<Profile />} />

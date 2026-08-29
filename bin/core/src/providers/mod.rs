@@ -1,12 +1,16 @@
-//! External secret providers (Vault / OpenBao, Barbican) resolved
-//! during file interpolation, with a TTL memory cache per provider.
+//! External secret resolution (Vault / OpenBao, Barbican) during
+//! file interpolation. The resolution unit is a secret mapping —
+//! the remote location (mode + path) — resolved through its
+//! provider's connection (endpoint + credential), with a TTL
+//! memory cache per mapping.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use cicada_client::entities::secret_provider::{
-  SecretProviderKind, SecretProviderMode, SecretProviderRecord,
+use cicada_client::entities::{
+  secret_mapping::{SecretMappingMode, SecretMappingRecord},
+  secret_provider::{SecretProviderKind, SecretProviderRecord},
 };
 use dashmap::DashMap;
 use futures_util::{TryStreamExt as _, stream::FuturesUnordered};
@@ -52,10 +56,10 @@ async fn resolve_credential(
   }
 }
 
-/// TTL cache of provider fetches: whole maps for Map mode
-/// providers, per-name values for Path mode ones. Path mode also
+/// TTL cache of mapping fetches: whole maps for Map mode
+/// mappings, per-name values for Path mode ones. Path mode also
 /// caches misses (None), so a file referencing a missing name
-/// does not hit the provider on every read.
+/// does not hit the store on every read.
 #[derive(Default)]
 pub struct ProviderCache {
   maps: DashMap<String, (HashMap<String, String>, Instant)>,
@@ -68,19 +72,20 @@ pub struct ProviderCache {
 }
 
 impl ProviderCache {
-  /// Drop everything cached for the provider. Call on provider
-  /// update / delete / restore so config changes apply immediately.
-  pub fn invalidate(&self, provider_id: &str) {
-    *self.generations.entry(provider_id.to_string()).or_insert(0) +=
+  /// Drop everything cached for the mapping. Call on mapping
+  /// update / delete — and for every mapping of a provider on
+  /// provider-level writes — so config changes apply immediately.
+  pub fn invalidate(&self, mapping_id: &str) {
+    *self.generations.entry(mapping_id.to_string()).or_insert(0) +=
       1;
-    self.maps.remove(provider_id);
-    self.values.retain(|(id, _), _| id != provider_id);
+    self.maps.remove(mapping_id);
+    self.values.retain(|(id, _), _| id != mapping_id);
   }
 
-  fn generation(&self, provider_id: &str) -> u64 {
+  fn generation(&self, mapping_id: &str) -> u64 {
     self
       .generations
-      .get(provider_id)
+      .get(mapping_id)
       .map(|generation| *generation)
       .unwrap_or(0)
   }
@@ -91,18 +96,41 @@ pub fn provider_cache() -> &'static ProviderCache {
   PROVIDER_CACHE.get_or_init(Default::default)
 }
 
-/// Resolve the captured names against the provider, returning the
+/// Drop the cached values of every mapping on the provider
+/// (provider-level config / credential changes, archive, purge).
+pub async fn invalidate_provider_mappings(
+  provider: &cicada_client::entities::secret_provider::SecretProviderId,
+) {
+  match crate::db::query::secret_mapping::mapping_ids_for_provider(
+    provider,
+  )
+  .await
+  {
+    Ok(ids) => {
+      for id in ids {
+        provider_cache().invalidate(&id.0);
+      }
+    }
+    Err(e) => warn!(
+      "Failed to list mappings for provider cache invalidation | {:#}",
+      e.error
+    ),
+  }
+}
+
+/// Resolve the captured names against the mapping, returning the
 /// subset of names it holds. A missing name is simply absent from
 /// the result (the interpolation missing behaviors apply); a
 /// transport / auth failure is an error.
-pub async fn resolve_provider_names(
+pub async fn resolve_mapping_names(
+  mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
   names: &[String],
 ) -> mogh_error::Result<HashMap<String, String>> {
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
-  match provider.mode {
-    SecretProviderMode::Map => {
-      let map = cached_map(provider, ttl).await?;
+  match mapping.mode {
+    SecretMappingMode::Map => {
+      let map = cached_map(mapping, provider, ttl).await?;
       Ok(
         names
           .iter()
@@ -112,12 +140,12 @@ pub async fn resolve_provider_names(
           .collect(),
       )
     }
-    SecretProviderMode::Path => {
+    SecretMappingMode::Path => {
       let cache = provider_cache();
       let mut resolved = HashMap::new();
       let mut missing = Vec::new();
       for name in names {
-        let key = (provider.id.0.clone(), name.clone());
+        let key = (mapping.id.0.clone(), name.clone());
         match cache.values.get(&key) {
           Some(entry) if entry.value().1.elapsed() < ttl => {
             if let Some(value) = &entry.value().0 {
@@ -131,20 +159,21 @@ pub async fn resolve_provider_names(
         // Names that stopped being referenced would otherwise
         // linger forever (only live keys are overwritten).
         cache.values.retain(|(id, _), (_, at)| {
-          *id != provider.id.0 || at.elapsed() < ttl
+          *id != mapping.id.0 || at.elapsed() < ttl
         });
-        let generation = cache.generation(&provider.id.0);
+        let generation = cache.generation(&mapping.id.0);
         let credential = resolve_credential(provider).await?;
         let values =
-          fetch_values(provider, &missing, credential).await?;
+          fetch_values(mapping, provider, &missing, credential)
+            .await?;
         // A concurrent invalidate means this fetch ran under the
         // old config: serve the values but do not cache them.
         let cache_results =
-          generation == cache.generation(&provider.id.0);
+          generation == cache.generation(&mapping.id.0);
         for (name, value) in values {
           if cache_results {
             cache.values.insert(
-              (provider.id.0.clone(), name.clone()),
+              (mapping.id.0.clone(), name.clone()),
               (value.clone(), Instant::now()),
             );
           }
@@ -158,26 +187,27 @@ pub async fn resolve_provider_names(
   }
 }
 
-/// The provider's Map mode map, from cache or fetched fresh.
+/// The mapping's Map mode map, from cache or fetched fresh.
 async fn cached_map(
+  mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
   ttl: Duration,
 ) -> mogh_error::Result<HashMap<String, String>> {
   let cache = provider_cache();
-  if let Some(entry) = cache.maps.get(&provider.id.0)
+  if let Some(entry) = cache.maps.get(&mapping.id.0)
     && entry.value().1.elapsed() < ttl
   {
     return Ok(entry.value().0.clone());
   }
-  let generation = cache.generation(&provider.id.0);
+  let generation = cache.generation(&mapping.id.0);
   let credential = resolve_credential(provider).await?;
-  let map = fetch_map(provider, credential).await?;
+  let map = fetch_map(mapping, provider, credential).await?;
   // A concurrent invalidate means this fetch ran under the old
   // config: serve the map but do not cache it.
-  if generation == cache.generation(&provider.id.0) {
+  if generation == cache.generation(&mapping.id.0) {
     cache
       .maps
-      .insert(provider.id.0.clone(), (map.clone(), Instant::now()));
+      .insert(mapping.id.0.clone(), (map.clone(), Instant::now()));
   }
   Ok(map)
 }
@@ -185,25 +215,30 @@ async fn cached_map(
 /// Fetch the Map mode map from the remote store, bypassing the
 /// cache.
 pub async fn fetch_map(
+  mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
   credential: ProviderCredential,
 ) -> mogh_error::Result<HashMap<String, String>> {
   match provider.kind {
     SecretProviderKind::Vault => Ok(
-      vault::Vault::from_provider(provider, credential)?
-        .fetch_map()
-        .await?,
+      vault::Vault::from_provider(
+        provider,
+        &mapping.path,
+        credential,
+      )?
+      .fetch_map()
+      .await?,
     ),
     SecretProviderKind::Barbican => {
       let barbican = Barbican::from_provider(provider, credential)?;
       let session = barbican.session().await?;
       let payload = session
-        .fetch_secret_by_name(&provider.path)
+        .fetch_secret_by_name(&mapping.path)
         .await?
         .with_context(|| {
           format!(
             "Barbican holds no secret named '{}'",
-            provider.path
+            mapping.path
           )
         })?;
       parse_map(&payload)
@@ -214,15 +249,20 @@ pub async fn fetch_map(
 /// Fetch Path mode values for the names, sharing one session /
 /// client across the batch. Missing names come back as None.
 async fn fetch_values(
+  mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
   names: &[String],
   credential: ProviderCredential,
 ) -> mogh_error::Result<Vec<(String, Option<String>)>> {
   match provider.kind {
     SecretProviderKind::Vault => {
-      let vault = vault::Vault::from_provider(provider, credential)?;
+      let vault = vault::Vault::from_provider(
+        provider,
+        &mapping.path,
+        credential,
+      )?;
       let field =
-        provider.field.as_deref().unwrap_or(DEFAULT_VAULT_FIELD);
+        mapping.field.as_deref().unwrap_or(DEFAULT_VAULT_FIELD);
       names
         .iter()
         .map(|name| {
@@ -243,7 +283,7 @@ async fn fetch_values(
         .iter()
         .map(|name| {
           let session = &session;
-          let secret_name = format!("{}{name}", provider.path);
+          let secret_name = format!("{}{name}", mapping.path);
           async move {
             let value =
               session.fetch_secret_by_name(&secret_name).await?;
@@ -257,44 +297,57 @@ async fn fetch_values(
   }
 }
 
-/// Verify the provider against its remote store, bypassing the
-/// cache: Map mode fetches the map and returns its names, Path
-/// mode verifies authentication. Used at provider create and by
-/// TestSecretProvider. `credential_override` carries the plaintext
-/// credential of a candidate provider not yet stored; None
-/// resolves the provider's stored credential source.
-pub async fn test_provider(
+/// Verify the provider's connection: the endpoint and credential
+/// authenticate against the remote store (no secret is read).
+/// Used at provider create and by TestSecretProvider.
+/// `credential_override` carries the plaintext credential of a
+/// candidate provider not yet stored; None resolves the
+/// provider's stored credential source.
+pub async fn probe_provider(
   provider: &SecretProviderRecord,
   credential_override: Option<String>,
-) -> mogh_error::Result<Vec<String>> {
+) -> mogh_error::Result<()> {
   let credential = match credential_override {
     Some(value) => ProviderCredential::Inline(value),
     None => resolve_credential(provider).await?,
   };
-  match provider.mode {
-    SecretProviderMode::Map => {
-      let mut names = fetch_map(provider, credential)
+  match provider.kind {
+    SecretProviderKind::Vault => {
+      vault::Vault::from_provider(provider, "", credential)?
+        .probe()
+        .await?
+    }
+    SecretProviderKind::Barbican => {
+      Barbican::from_provider(provider, credential)?
+        .session()
+        .await?
+        .probe()
+        .await?
+    }
+  }
+  Ok(())
+}
+
+/// Verify the mapping against its provider's remote store,
+/// bypassing the cache: Map mode fetches the map and returns its
+/// names, Path mode verifies authentication. Used at mapping
+/// create and by TestSecretMapping.
+pub async fn test_mapping(
+  mapping: &SecretMappingRecord,
+  provider: &SecretProviderRecord,
+) -> mogh_error::Result<Vec<String>> {
+  match mapping.mode {
+    SecretMappingMode::Map => {
+      let credential = resolve_credential(provider).await?;
+      let mut names = fetch_map(mapping, provider, credential)
         .await?
         .into_keys()
         .collect::<Vec<_>>();
       names.sort();
       Ok(names)
     }
-    SecretProviderMode::Path => {
-      match provider.kind {
-        SecretProviderKind::Vault => {
-          vault::Vault::from_provider(provider, credential)?
-            .probe()
-            .await?
-        }
-        SecretProviderKind::Barbican => {
-          Barbican::from_provider(provider, credential)?
-            .session()
-            .await?
-            .probe()
-            .await?
-        }
-      }
+    SecretMappingMode::Path => {
+      probe_provider(provider, None).await?;
       Ok(Vec::new())
     }
   }

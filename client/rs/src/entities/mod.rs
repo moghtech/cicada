@@ -35,6 +35,7 @@ pub mod secret;
 /// External secret managers (Vault / OpenBao, Barbican)
 /// resolved during file interpolation.
 pub mod filesystem_provider;
+pub mod secret_mapping;
 pub mod secret_provider;
 /// Call the Cicada API using API keys.
 pub mod typeid;

@@ -33,12 +33,14 @@ impl Resolve<ReadArgs> for GetCounts {
       secrets,
       secret_providers,
       filesystem_providers,
+      secret_mappings,
       encryption_keys,
     ) = tokio::try_join!(
       query::filesystem::count_filesystems(filesystems),
       query::secret::count_secrets(),
       query::secret_provider::count_secret_providers(),
       query::filesystem_provider::count_filesystem_providers(),
+      query::secret_mapping::count_secret_mappings(),
       query::encryption_key::count_encryption_keys(),
     )?;
     Ok(GetCountsResponse {
@@ -46,6 +48,7 @@ impl Resolve<ReadArgs> for GetCounts {
       secrets: secrets as u32,
       secret_providers: secret_providers as u32,
       filesystem_providers: filesystem_providers as u32,
+      secret_mappings: secret_mappings as u32,
       encryption_keys: encryption_keys as u32,
     })
   }

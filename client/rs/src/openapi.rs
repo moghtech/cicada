@@ -56,6 +56,8 @@ mod write {
     read::get_environment,
     read::list_archived_secrets,
     // SECRET PROVIDER
+    read::list_secret_mappings,
+    read::get_secret_mapping,
     read::list_secret_providers,
     read::list_archived_secret_providers,
     read::get_secret_provider,
@@ -139,6 +141,11 @@ mod write {
     write::batch_delete_filesystem_providers,
     write::restore_filesystem_provider,
     // SECRET PROVIDER
+    write::create_secret_mapping,
+    write::update_secret_mapping,
+    write::test_secret_mapping,
+    write::delete_secret_mapping,
+    write::batch_delete_secret_mappings,
     write::create_secret_provider,
     write::update_secret_provider,
     write::update_secret_provider_encryption_key,

@@ -1,0 +1,258 @@
+use axum::http::StatusCode;
+use cicada_client::{
+  api::write::*,
+  entities::{
+    secret_mapping::{SecretMappingMode, SecretMappingRecord},
+    secret_provider::{SecretProviderKind, SecretProviderRecord},
+    typeid::ResourceId as _,
+  },
+};
+use mogh_error::anyhow::anyhow;
+use mogh_error::{AddStatusCode, AddStatusCodeError};
+use mogh_resolver::Resolve;
+
+use crate::{
+  api::write::{WriteArgs, trimmed},
+  db::{
+    query::{self, secret_mapping::CreateSecretMappingQuery},
+    sql::{id_uuid, new_id},
+  },
+  providers::{provider_cache, test_mapping},
+};
+
+/// Trims the environment names, dropping empties and duplicates
+/// (a duplicate would conflict with the mapping's own claim).
+fn fix_environments(environments: Vec<String>) -> Vec<String> {
+  let mut fixed = Vec::<String>::new();
+  for environment in environments {
+    let environment = environment.trim();
+    if environment.is_empty()
+      || fixed.iter().any(|e| e == environment)
+    {
+      continue;
+    }
+    fixed.push(environment.to_string());
+  }
+  fixed
+}
+
+/// Kind / mode specific requirements on the final (merged)
+/// values, applied at both create and update time, so an update
+/// cannot flip `mode` or blank `path` into a broken config.
+fn validate_mapping_config(
+  kind: SecretProviderKind,
+  mode: SecretMappingMode,
+  path: &str,
+  field: Option<&str>,
+) -> mogh_error::Result<()> {
+  match kind {
+    SecretProviderKind::Vault => {
+      if path.trim_matches('/').is_empty() {
+        return Err(
+          anyhow!(
+            "Vault providers require 'path' (KV v2 location, `mount/sub/path`)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
+    SecretProviderKind::Barbican => {
+      if field.is_some() {
+        return Err(
+          anyhow!(
+            "'field' only applies to mappings on 'Vault' kind providers"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      if matches!(mode, SecretMappingMode::Map) && path.is_empty() {
+        return Err(
+          anyhow!(
+            "Barbican Map mode requires 'path' (the name of the secret holding the map)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
+  }
+  Ok(())
+}
+
+/// The mapping's provider, required active for config changes
+/// (an archived provider does not resolve, so a mapping pointed
+/// at one could not be verified).
+async fn active_provider(
+  id: &cicada_client::entities::secret_provider::SecretProviderId,
+) -> mogh_error::Result<SecretProviderRecord> {
+  let provider =
+    query::secret_provider::get_secret_provider(&id.0)
+      .await
+      .map_err(|e| {
+        e.error.context("Secret provider not found")
+      })
+      .status_code(StatusCode::BAD_REQUEST)?;
+  if provider.archived.is_some() {
+    return Err(
+      anyhow!(
+        "Secret provider '{}' is archived. Restore it before \
+        pointing mappings at it.",
+        provider.name
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(provider)
+}
+
+impl Resolve<WriteArgs> for CreateSecretMapping {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let provider = active_provider(&self.provider).await?;
+    let mode = self.mode.unwrap_or_default();
+    let path = trimmed(self.path).unwrap_or_default();
+    let field = trimmed(self.field);
+    validate_mapping_config(
+      provider.kind,
+      mode,
+      &path,
+      field.as_deref(),
+    )?;
+    let environments = fix_environments(self.environments);
+
+    // Prove the mapping against the remote store before it is
+    // created (Map mode reads the map; Path mode verifies auth).
+    let id = new_id();
+    let candidate = SecretMappingRecord {
+      id:
+        cicada_client::entities::secret_mapping::SecretMappingId::from_u128(
+          id.as_u128(),
+        ),
+      name: self.name.clone(),
+      provider: provider.id.clone(),
+      mode,
+      path: path.clone(),
+      field: field.clone(),
+      environments: environments.clone(),
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    };
+    test_mapping(&candidate, &provider)
+      .await
+      .map_err(|e| {
+        e.error.context("Secret mapping verification failed")
+      })
+      .status_code(StatusCode::BAD_REQUEST)?;
+
+    query::secret_mapping::create_secret_mapping(
+      CreateSecretMappingQuery {
+        id,
+        name: self.name,
+        provider: id_uuid(&provider.id)?,
+        mode,
+        path,
+        field,
+        environments,
+      },
+    )
+    .await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for UpdateSecretMapping {
+  async fn resolve(
+    mut self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let mapping =
+      query::secret_mapping::get_secret_mapping(&self.id.0).await?;
+    let provider = active_provider(
+      self.provider.as_ref().unwrap_or(&mapping.provider),
+    )
+    .await?;
+    self.path = self.path.map(|p| p.trim().to_string());
+    self.field = self.field.map(|f| f.trim().to_string());
+    // Validate the merged config, so the update cannot flip mode
+    // or blank fields into a combination create would reject.
+    validate_mapping_config(
+      provider.kind,
+      self.mode.unwrap_or(mapping.mode),
+      self.path.as_deref().unwrap_or(&mapping.path),
+      // An empty string clears the field.
+      match &self.field {
+        Some(field) => Some(field.as_str()).filter(|f| !f.is_empty()),
+        None => mapping.field.as_deref(),
+      },
+    )?;
+    self.environments = self.environments.map(fix_environments);
+    let updated =
+      query::secret_mapping::update_secret_mapping(&self).await?;
+    // Drop cached values so config changes apply immediately.
+    provider_cache().invalidate(&updated.id.0);
+    Ok(updated)
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for TestSecretMapping {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let mapping =
+      query::secret_mapping::get_secret_mapping(&self.id.0).await?;
+    let provider = query::secret_provider::get_secret_provider(
+      &mapping.provider.0,
+    )
+    .await?;
+    let names =
+      test_mapping(&mapping, &provider).await.map_err(|e| {
+        e.error.context(format!(
+          "Secret mapping '{}' verification failed",
+          mapping.name
+        ))
+      })?;
+    Ok(TestSecretMappingResponse { names })
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for DeleteSecretMapping {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let deleted =
+      query::secret_mapping::delete_secret_mapping(self.id.0)
+        .await?;
+    provider_cache().invalidate(&deleted.id.0);
+    Ok(deleted)
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for BatchDeleteSecretMappings {
+  async fn resolve(
+    self,
+    WriteArgs { client }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let deleted =
+      query::secret_mapping::batch_delete_secret_mappings(self.ids)
+        .await?;
+    for mapping in &deleted {
+      provider_cache().invalidate(&mapping.id.0);
+    }
+    Ok(deleted)
+  }
+}

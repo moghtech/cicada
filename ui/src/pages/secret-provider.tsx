@@ -1,10 +1,8 @@
 import {
   InfoRow,
-  MODE_DESCRIPTIONS,
   SecretProviderKindInfo,
   kindDescription,
 } from "@/secret-provider";
-import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import {
   useInvalidate,
   useRead,
@@ -23,10 +21,10 @@ import {
   PageGuard,
   Section,
 } from "mogh_ui";
-import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceLink from "@/components/resource-link";
 
 export default function SecretProviderPage() {
   const { secretProvider: _secretProvider } = useParams() as {
@@ -50,6 +48,8 @@ export default function SecretProviderPage() {
     inv(
       ["ListSecretProviders"],
       ["GetSecretProvider"],
+      ["ListSecretMappings"],
+      ["GetSecretMapping"],
       ["ListEnvironments"],
     );
 
@@ -80,12 +80,9 @@ export default function SecretProviderPage() {
   const { mutate: test, isPending: testPending } = useWrite(
     "TestSecretProvider",
     {
-      onSuccess: ({ names }) => {
+      onSuccess: () => {
         notifications.show({
-          message:
-            provider?.mode === Types.SecretProviderMode.Map
-              ? `Provider is reachable, the map holds ${names.length} name${names.length === 1 ? "" : "s"}.`
-              : "Provider is reachable and authenticated.",
+          message: "Provider is reachable, credentials verified.",
           color: "green",
         });
       },
@@ -116,7 +113,7 @@ export default function SecretProviderPage() {
             : "Moved secret provider to the Archive.",
           color: "green",
         });
-        nav("/secrets?tab=secret-providers");
+        nav("/secrets?tab=providers");
       },
     },
   );
@@ -127,7 +124,7 @@ export default function SecretProviderPage() {
       error={!provider ? "Secret Provider could not be found." : undefined}
     >
       {provider && (
-        <EntityPage title={provider.name} backTo="/secrets?tab=secret-providers">
+        <EntityPage title={provider.name} backTo="/secrets?tab=providers">
           <EntityHeader
             name={provider.name}
             state="Secret Provider"
@@ -148,8 +145,8 @@ export default function SecretProviderPage() {
                   action={archived ? "Permanently Delete" : undefined}
                   note={
                     archived
-                      ? undefined
-                      : "The provider moves to the Archive, releasing its environments, where it can be restored or permanently deleted."
+                      ? "The provider's mappings are deleted with it, freeing their environments."
+                      : "The provider moves to the Archive, where it can be restored or permanently deleted. Its mappings stop resolving but keep their environment claims until the provider is permanently deleted."
                   }
                   onConfirm={async () => deleteProvider({ id: provider.id })}
                   loading={deletePending}
@@ -198,14 +195,6 @@ export default function SecretProviderPage() {
                   </Badge>
                 )}
               </InfoRow>
-              <InfoRow label="Mode">
-                <Group gap="md" wrap="nowrap" align="baseline">
-                  <Text>{fmtUpperCamelcase(provider.mode)}</Text>
-                  <Text c="dimmed" size="sm">
-                    {MODE_DESCRIPTIONS[provider.mode]}
-                  </Text>
-                </Group>
-              </InfoRow>
               <SecretProviderKindInfo provider={provider} />
               {provider.credential_set && (
                 <InfoRow label="Credential Encryption Key">
@@ -242,83 +231,59 @@ export default function SecretProviderPage() {
             </Stack>
           </Section>
 
-          <Environments
-            provider={provider}
-            editable={isAdmin && !archived}
-            onSave={async (environments) =>
-              await updateProvider({ id: provider.id, environments })
-            }
-          />
+          <Mappings provider={provider} />
         </EntityPage>
       )}
     </PageGuard>
   );
 }
 
-/** The environments the provider serves, editable for admins.
- * Interpolation resolves names in a claimed environment through
- * the provider whenever no local secret in it matches. */
-function Environments({
-  provider,
-  editable,
-  onSave,
-}: {
-  provider: Types.SecretProviderRecord;
-  editable: boolean;
-  onSave: (environments: string[]) => Promise<unknown>;
-}) {
-  const [environments, setEnvironments] = useState<string[] | null>(null);
-  const [saving, setSaving] = useState(false);
-  const dirty =
-    environments !== null &&
-    JSON.stringify(environments) !== JSON.stringify(provider.environments);
-
+/** The mappings resolving through the provider. Read-only here:
+ * each mapping configures its remote location and environments on
+ * its own page. */
+function Mappings({ provider }: { provider: Types.SecretProviderRecord }) {
+  // Server-side filter: only this provider's mappings come over
+  // the wire.
+  const { data } = useRead("ListSecretMappings", {
+    limit: 0,
+    provider: provider.id,
+  });
+  const mappings = data ?? [];
   return (
     <Section
-      title="Environments"
-      icon={<ICONS.Interpolation size="1.3rem" />}
-      description="Names interpolated with a claimed environment resolve through this provider, unless a local secret in the environment matches first. An environment can only be served by one provider."
-      actions={
-        editable && (
-          <Button
-            leftSection={<ICONS.Save size="1rem" />}
-            disabled={!dirty}
-            loading={saving}
-            onClick={async () => {
-              if (!environments) return;
-              setSaving(true);
-              try {
-                await onSave(environments);
-                setEnvironments(null);
-              } finally {
-                setSaving(false);
-              }
-            }}
-          >
-            Save
-          </Button>
-        )
+      title="Mappings"
+      icon={<ICONS.SecretMapping size="1.3rem" />}
+      description={
+        provider.archived
+          ? "The provider is archived: its mappings stop resolving but keep their environment claims until it is restored or permanently deleted."
+          : "The resolution rules on this provider: which remote location serves which environments. Each mapping is configured on its own page."
       }
     >
-      {editable ? (
-        <EnvironmentMultiSelector
-          value={environments ?? provider.environments}
-          onChange={setEnvironments}
-          w={{ base: "100%", xs: 500 }}
-        />
-      ) : (
-        <Group gap="xs">
-          {provider.environments.length ? (
-            provider.environments.map((environment) => (
-              <Badge key={environment} variant="light">
-                {environment}
-              </Badge>
-            ))
-          ) : (
-            <Text c="dimmed">No environments claimed.</Text>
-          )}
-        </Group>
-      )}
+      <Stack gap="xs">
+        {mappings.length === 0 && (
+          <Text c="dimmed">No mappings on this provider.</Text>
+        )}
+        {mappings.map((mapping) => (
+          <Group key={mapping.id} gap="md" wrap="wrap" align="center">
+            <ResourceLink
+              type="SecretMapping"
+              id={mapping.id}
+              resource={mapping}
+            />
+            <Text size="sm" c="dimmed">
+              {fmtUpperCamelcase(mapping.mode)}
+              {mapping.path ? ` — ${mapping.path}` : ""}
+            </Text>
+            <Group gap="xs">
+              {mapping.environments.map((environment) => (
+                <Badge key={environment} variant="light">
+                  {environment}
+                </Badge>
+              ))}
+            </Group>
+          </Group>
+        ))}
+      </Stack>
     </Section>
   );
 }

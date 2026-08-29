@@ -1309,330 +1309,252 @@ async fn search_suite() {
 /// reuse.
 async fn secret_providers_suite() {
   use cicada_client::{
-    api::write::UpdateSecretProvider,
+    api::write::{UpdateSecretMapping, UpdateSecretProvider},
     entities::{
-      EncryptedData,
-      secret_provider::{
-        SecretProviderId, SecretProviderKind, SecretProviderMode,
-      },
+      secret_mapping::{SecretMappingId, SecretMappingMode},
+      secret_provider::SecretProviderKind,
     },
   };
 
-  use crate::db::{
-    query::secret_provider::UpdateCredential, sql::new_id,
-  };
+  use crate::db::query::secret_mapping as sm;
+  use crate::db::query::secret_provider as sp;
+  use crate::db::sql::new_id;
 
   fn vault_query(
+    id: uuid::Uuid,
     name: &str,
-    environments: &[&str],
-  ) -> query::secret_provider::CreateSecretProviderQuery {
-    query::secret_provider::CreateSecretProviderQuery {
-      id: new_id(),
-      name: name.to_string(),
+  ) -> sp::CreateSecretProviderQuery {
+    sp::CreateSecretProviderQuery {
+      id,
+      name: String::from(name),
       kind: SecretProviderKind::Vault,
-      mode: SecretProviderMode::Map,
+      endpoint: String::from("https://vault.example.com:8200"),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: Some(String::from("/run/secrets/vault-token")),
+      encryption_key: None,
+      credential: None,
+      cache_ttl_secs: 120,
+    }
+  }
+  fn mapping_query(
+    id: uuid::Uuid,
+    name: &str,
+    provider: uuid::Uuid,
+    path: &str,
+    environments: &[&str],
+  ) -> sm::CreateSecretMappingQuery {
+    sm::CreateSecretMappingQuery {
+      id,
+      name: String::from(name),
+      provider,
+      mode: SecretMappingMode::Map,
+      path: String::from(path),
+      field: None,
       environments: environments
         .iter()
         .map(ToString::to_string)
         .collect(),
-      endpoint: String::from("http://127.0.0.1:8200"),
-      auth_endpoint: None,
-      credential_id: None,
-      token_path: Some(String::from("/var/lib/cicada/vault-token")),
-      encryption_key: None,
-      credential: None,
-      path: String::from("secret/cicada"),
-      field: None,
-      cache_ttl_secs: 120,
     }
   }
 
-  fn update_environments(
-    id: &SecretProviderId,
-    environments: &[&str],
-  ) -> UpdateSecretProvider {
-    UpdateSecretProvider {
-      id: id.clone(),
-      name: None,
-      mode: None,
-      environments: Some(
-        environments.iter().map(ToString::to_string).collect(),
-      ),
-      endpoint: None,
-      auth_endpoint: None,
-      credential_id: None,
-      credential: None,
-      encryption_key: None,
-      token_path: None,
-      path: None,
-      field: None,
-      cache_ttl_secs: None,
-    }
-  }
-
-  fn envelope(tag: &str) -> EncryptedData {
-    EncryptedData {
-      key: format!("{tag}-key"),
-      key_nonce: format!("{tag}-key-nonce"),
-      data: format!("{tag}-data"),
-      data_nonce: format!("{tag}-data-nonce"),
-    }
-  }
-
-  let vault = query::secret_provider::create_secret_provider(
-    vault_query("vault", &["sp-base", "sp-prod"]),
-  )
-  .await
-  .unwrap();
-  assert_eq!(vault.environments, ["sp-base", "sp-prod"]);
-  assert_eq!(
-    query::secret_provider::count_secret_providers()
+  // The provider is just the connection: endpoint + credential.
+  let vault_id = new_id();
+  let vault =
+    sp::create_secret_provider(vault_query(vault_id, "vault"))
       .await
-      .unwrap(),
-    1
-  );
+      .unwrap();
+  assert_eq!(sp::count_secret_providers().await.unwrap(), 1);
 
   // Barbican providers store the Keystone connection config.
-  let barbican = query::secret_provider::create_secret_provider(
-    query::secret_provider::CreateSecretProviderQuery {
+  let barbican =
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
       id: new_id(),
       name: String::from("barbican"),
       kind: SecretProviderKind::Barbican,
-      mode: SecretProviderMode::Path,
-      environments: vec![String::from("sp-staging")],
       endpoint: String::from("https://keymanager.example.com:9311"),
       auth_endpoint: Some(String::from(
         "https://keystone.example.com:5000",
       )),
-      credential_id: Some(String::from("app-cred-uuid")),
-      token_path: Some(String::from(
-        "/var/lib/cicada/barbican-secret",
-      )),
+      credential_id: Some(String::from("app-cred-id")),
+      token_path: Some(String::from("/run/secrets/keystone")),
       encryption_key: None,
       credential: None,
-      path: String::from("cicada/"),
-      field: None,
       cache_ttl_secs: 60,
-    },
-  )
-  .await
-  .unwrap();
-  let barbican =
-    query::secret_provider::get_secret_provider(&barbican.id.0)
-      .await
-      .unwrap();
+    })
+    .await
+    .unwrap();
   assert_eq!(
-    barbican.auth_endpoint.as_deref(),
+    sp::get_secret_provider(&barbican.id.0)
+      .await
+      .unwrap()
+      .auth_endpoint
+      .as_deref(),
     Some("https://keystone.example.com:5000")
   );
-  assert_eq!(
-    barbican.credential_id.as_deref(),
-    Some("app-cred-uuid")
-  );
-  assert_eq!(barbican.mode, SecretProviderMode::Path);
-  assert_eq!(barbican.cache_ttl_secs, 60);
 
-  // No two providers can claim the same environment; the create
-  // rolls back entirely.
-  let err = query::secret_provider::create_secret_provider(
-    vault_query("thief", &["sp-fresh", "sp-prod"]),
-  )
+  // Two mappings on the same provider: different paths, one
+  // credential — the whole point of the split.
+  let prod = sm::create_secret_mapping(mapping_query(
+    new_id(),
+    "vault-prod",
+    vault_id,
+    "kv/prod",
+    &["sp-prod", "sp-base"],
+  ))
+  .await
+  .unwrap();
+  assert_eq!(prod.environments, vec!["sp-base", "sp-prod"]);
+  let dev = sm::create_secret_mapping(mapping_query(
+    new_id(),
+    "vault-dev",
+    vault_id,
+    "kv/dev",
+    &["sp-dev"],
+  ))
+  .await
+  .unwrap();
+  assert_eq!(sm::count_secret_mappings().await.unwrap(), 2);
+
+  // No two mappings can claim the same environment; the create
+  // rolls back entirely on the friendly error.
+  let err = sm::create_secret_mapping(mapping_query(
+    new_id(),
+    "thief",
+    vault_id,
+    "kv/thief",
+    &["sp-prod"],
+  ))
   .await
   .unwrap_err();
   assert!(
     err.error.to_string().contains(
-      "Environment 'sp-prod' is already claimed by secret provider 'vault'"
+      "Environment 'sp-prod' is already claimed by secret mapping 'vault-prod'"
     ),
     "{err:?}"
   );
+  assert_eq!(sm::count_secret_mappings().await.unwrap(), 2);
+
+  // Listing, provider filter, and the claims triple.
   assert_eq!(
-    query::secret_provider::list_all_secret_providers(&[], Page::ALL)
+    sm::list_all_secret_mappings(&[], Page::ALL, None)
       .await
       .unwrap()
       .len(),
     2
   );
+  assert_eq!(
+    sm::list_all_secret_mappings(&[], Page::ALL, Some(&barbican.id))
+      .await
+      .unwrap()
+      .len(),
+    0
+  );
+  let claims = sm::list_environment_claims().await.unwrap();
+  assert_eq!(claims.len(), 3);
+  assert!(claims.iter().any(|(env, mapping, provider)| {
+    env == "sp-dev"
+      && mapping.0 == dev.id.0
+      && provider.0 == vault.id.0
+  }));
 
-  // Claims resolve by environment.
-  let claims = query::secret_provider::providers_for_environments(&[
+  // Resolution: mapping + provider per environment.
+  let resolved = sm::mappings_for_environments(&[
     String::from("sp-base"),
-    String::from("sp-staging"),
+    String::from("sp-dev"),
     String::from("sp-unclaimed"),
   ])
   .await
   .unwrap();
-  assert_eq!(claims.len(), 2);
-  assert_eq!(claims["sp-base"].id.0, vault.id.0);
-  assert_eq!(claims["sp-staging"].id.0, barbican.id.0);
-  assert!(!claims.contains_key("sp-unclaimed"));
+  assert_eq!(resolved.len(), 2);
+  assert_eq!(resolved["sp-base"].0.id.0, prod.id.0);
+  assert_eq!(resolved["sp-base"].1.id.0, vault.id.0);
+  assert_eq!(resolved["sp-dev"].0.path, "kv/dev");
 
-  // Updating environments re-claims, and cannot steal another
-  // provider's environment (the whole update rolls back).
-  let updated = query::secret_provider::update_secret_provider(
-    update_environments(&barbican.id, &["sp-staging", "sp-dev"]),
-    UpdateCredential::Keep,
-  )
+  // Updates replace the environments transactionally: a conflict
+  // rolls the whole update back.
+  let updated = sm::update_secret_mapping(&UpdateSecretMapping {
+    id: dev.id.clone(),
+    name: None,
+    provider: None,
+    mode: None,
+    path: Some(String::from("kv/dev2")),
+    field: None,
+    environments: Some(vec![
+      String::from("sp-dev"),
+      String::from("sp-staging"),
+    ]),
+  })
   .await
   .unwrap();
-  assert_eq!(updated.environments, ["sp-staging", "sp-dev"]);
-  let err = query::secret_provider::update_secret_provider(
-    update_environments(&barbican.id, &["sp-base"]),
-    UpdateCredential::Keep,
-  )
+  assert_eq!(updated.path, "kv/dev2");
+  assert_eq!(updated.environments, vec!["sp-dev", "sp-staging"]);
+  let err = sm::update_secret_mapping(&UpdateSecretMapping {
+    id: dev.id.clone(),
+    name: None,
+    provider: None,
+    mode: None,
+    path: None,
+    field: None,
+    environments: Some(vec![String::from("sp-prod")]),
+  })
   .await
   .unwrap_err();
   assert!(
     err.error.to_string().contains("already claimed"),
     "{err:?}"
   );
-  let claims = query::secret_provider::providers_for_environments(&[
-    String::from("sp-dev"),
-  ])
-  .await
-  .unwrap();
-  assert_eq!(claims["sp-dev"].id.0, barbican.id.0);
-
-  // Archiving releases the claims, so another provider can take
-  // the environments over.
-  let archived = query::secret_provider::delete_secret_provider(
-    vault.id.0.clone(),
-  )
-  .await
-  .unwrap();
-  assert!(archived.archived.is_some());
-  assert!(
-    query::secret_provider::providers_for_environments(&[
-      String::from("sp-base")
-    ])
-    .await
-    .unwrap()
-    .is_empty()
-  );
   assert_eq!(
-    query::secret_provider::list_archived_secret_providers(
-      &[],
-      Page::ALL
-    )
-    .await
-    .unwrap()
-    .len(),
-    1
-  );
-  query::secret_provider::update_secret_provider(
-    update_environments(&barbican.id, &["sp-base"]),
-    UpdateCredential::Keep,
-  )
-  .await
-  .unwrap();
-
-  // Restore fails while another provider claims sp-base, and
-  // succeeds once it is released.
-  let err =
-    query::secret_provider::restore_secret_provider(vault.id.clone())
-      .await
-      .unwrap_err();
-  assert!(
-    err.error.to_string().contains("already claimed"),
-    "{err:?}"
-  );
-  query::secret_provider::update_secret_provider(
-    update_environments(&barbican.id, &["sp-staging"]),
-    UpdateCredential::Keep,
-  )
-  .await
-  .unwrap();
-  let restored =
-    query::secret_provider::restore_secret_provider(vault.id.clone())
-      .await
-      .unwrap();
-  assert!(restored.archived.is_none());
-  assert_eq!(restored.environments, ["sp-base", "sp-prod"]);
-
-  // Restoring under a taken name renames with the suffix.
-  query::secret_provider::delete_secret_provider(vault.id.0.clone())
-    .await
-    .unwrap();
-  query::secret_provider::create_secret_provider(vault_query(
-    "vault",
-    &[],
-  ))
-  .await
-  .unwrap();
-  let restored =
-    query::secret_provider::restore_secret_provider(vault.id.clone())
-      .await
-      .unwrap();
-  assert_eq!(restored.name, "vault (restored)");
-
-  // A second delete purges for real, cascading the claims.
-  query::secret_provider::delete_secret_provider(
-    restored.id.0.clone(),
-  )
-  .await
-  .unwrap();
-  let purged = query::secret_provider::delete_secret_provider(
-    restored.id.0.clone(),
-  )
-  .await
-  .unwrap();
-  assert_eq!(purged.id.0, restored.id.0);
-  assert!(
-    query::secret_provider::get_secret_provider(&restored.id.0)
-      .await
-      .is_err()
-  );
-
-  // Batch delete archives active and purges archived providers.
-  query::secret_provider::delete_secret_provider(
-    barbican.id.0.clone(),
-  )
-  .await
-  .unwrap();
-  let vault2 =
-    query::secret_provider::list_all_secret_providers(&[], Page::ALL)
+    sm::get_secret_mapping(&dev.id.0)
       .await
       .unwrap()
-      .pop()
-      .unwrap();
-  let deleted =
-    query::secret_provider::batch_delete_secret_providers(vec![
-      barbican.id.clone(),
-      vault2.id.clone(),
-    ])
-    .await
-    .unwrap();
-  assert_eq!(deleted.len(), 2);
-  assert!(
-    query::secret_provider::get_secret_provider(&barbican.id.0)
-      .await
-      .is_err()
-  );
-  let archived =
-    query::secret_provider::get_secret_provider(&vault2.id.0)
-      .await
-      .unwrap();
-  assert!(archived.archived.is_some());
-  query::secret_provider::delete_secret_provider(vault2.id.0)
-    .await
-    .unwrap();
-  assert_eq!(
-    query::secret_provider::count_secret_providers()
-      .await
-      .unwrap(),
-    0
+      .environments,
+    vec!["sp-dev", "sp-staging"]
   );
 
-  // Inline credentials: created atomically with the row, read
-  // back as the envelope, and switched to / from token_path.
-  let encryption_key = query::encryption_key::create_encryption_key(
+  // Moving a mapping onto another provider.
+  let moved = sm::update_secret_mapping(&UpdateSecretMapping {
+    id: dev.id.clone(),
+    name: None,
+    provider: Some(barbican.id.clone()),
+    mode: None,
+    path: None,
+    field: None,
+    environments: None,
+  })
+  .await
+  .unwrap();
+  assert_eq!(moved.provider.0, barbican.id.0);
+  assert_eq!(
+    sm::mapping_ids_for_provider(&barbican.id)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+  sm::update_secret_mapping(&UpdateSecretMapping {
+    id: dev.id.clone(),
+    name: None,
+    provider: Some(vault.id.clone()),
+    mode: None,
+    path: None,
+    field: None,
+    environments: None,
+  })
+  .await
+  .unwrap();
+
+  // Inline credential storage on the provider.
+  let key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
-      id: crate::db::sql::new_id(),
+      id: new_id(),
       credential_encryption_key: None,
       credential: None,
-      name: String::from("sp-credential-key"),
+      name: String::from("sp-cred-key"),
+      default: false,
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Database,
-      key: Some(String::from("base64url-master-key")),
+      key: Some(String::from("k")),
       path: None,
       endpoint: None,
       auth_endpoint: None,
@@ -1641,170 +1563,198 @@ async fn secret_providers_suite() {
       token_path: None,
       certificate_path: None,
       certificate_key_path: None,
-      verification: String::from("verification"),
-      verification_encrypted: String::from("verification-encrypted"),
-      verification_nonce: String::from("verification-nonce"),
-      default: false,
+      verification: String::from("v"),
+      verification_encrypted: String::from("ve"),
+      verification_nonce: String::from("vn"),
     },
   )
   .await
   .unwrap();
-  let mut create = vault_query("inline", &["sp-inline"]);
-  create.token_path = None;
-  create.encryption_key =
-    Some(crate::db::sql::id_uuid(&encryption_key.id).unwrap());
-  create.credential = Some(envelope("created"));
-  let inline = query::secret_provider::create_secret_provider(create)
-    .await
-    .unwrap();
-  assert!(inline.credential_set);
-  assert!(inline.token_path.is_none());
-  assert_eq!(
-    inline.encryption_key.as_ref().unwrap().0,
-    encryption_key.id.0
-  );
-  let stored =
-    query::secret_provider::get_secret_provider_credential(
-      &inline.id,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-  assert_eq!(stored.key, "created-key");
-  assert_eq!(stored.data, "created-data");
-  // The credential key blocks deleting the encryption key.
-  assert!(
-    query::encryption_key::encryption_key_in_use(&encryption_key.id)
-      .await
-      .unwrap()
-  );
-
-  // Replacing the stored credential keeps the provider inline.
-  query::secret_provider::update_secret_provider_credential(
-    &inline.id,
-    &encryption_key.id,
-    envelope("replaced"),
+  let stored = sp::update_secret_provider(
+    UpdateSecretProvider {
+      id: vault.id.clone(),
+      name: None,
+      endpoint: None,
+      auth_endpoint: None,
+      credential_id: None,
+      credential: None,
+      encryption_key: None,
+      token_path: None,
+      cache_ttl_secs: Some(300),
+    },
+    sp::UpdateCredential::Inline(
+      key.id.clone(),
+      encrypted_data("sp"),
+    ),
   )
   .await
   .unwrap();
-  let stored =
-    query::secret_provider::get_secret_provider_credential(
-      &inline.id,
-    )
-    .await
-    .unwrap()
-    .unwrap();
-  assert_eq!(stored.data, "replaced-data");
-
-  // Switching to token_path clears the stored credential...
-  let mut to_file = update_environments(&inline.id, &["sp-inline"]);
-  to_file.token_path = Some(String::from("/var/lib/cicada/token"));
-  let filed = query::secret_provider::update_secret_provider(
-    to_file,
-    query::secret_provider::UpdateCredential::File,
+  assert!(stored.credential_set);
+  assert!(stored.token_path.is_none());
+  assert_eq!(stored.cache_ttl_secs, 300);
+  assert_eq!(
+    sp::get_secret_provider_credential(&vault.id)
+      .await
+      .unwrap()
+      .unwrap()
+      .data,
+    "sp-data"
+  );
+  assert!(
+    query::encryption_key::encryption_key_in_use(&key.id)
+      .await
+      .unwrap()
+  );
+  // Switching back to a token file clears the stored credential.
+  let filed = sp::update_secret_provider(
+    UpdateSecretProvider {
+      id: vault.id.clone(),
+      name: None,
+      endpoint: None,
+      auth_endpoint: None,
+      credential_id: None,
+      credential: None,
+      encryption_key: None,
+      token_path: Some(String::from("/run/secrets/vault-token")),
+      cache_ttl_secs: None,
+    },
+    sp::UpdateCredential::File,
   )
   .await
   .unwrap();
   assert!(!filed.credential_set);
-  assert!(filed.encryption_key.is_none());
-  assert_eq!(
-    filed.token_path.as_deref(),
-    Some("/var/lib/cicada/token")
-  );
   assert!(
-    query::secret_provider::get_secret_provider_credential(
-      &inline.id,
-    )
-    .await
-    .unwrap()
-    .is_none()
-  );
-  assert!(
-    !query::encryption_key::encryption_key_in_use(&encryption_key.id)
+    sp::get_secret_provider_credential(&vault.id)
       .await
       .unwrap()
+      .is_none()
   );
 
-  // ...and switching back clears token_path.
-  let backed = query::secret_provider::update_secret_provider(
-    update_environments(&inline.id, &["sp-inline"]),
-    query::secret_provider::UpdateCredential::Inline(
-      encryption_key.id.clone(),
-      envelope("switched"),
-    ),
-  )
-  .await
-  .unwrap();
-  assert!(backed.credential_set);
-  assert!(backed.token_path.is_none());
-  assert_eq!(
-    query::encryption_key::list_secret_providers_by_encryption_key(
-      &encryption_key.id
-    )
+  // Archiving the provider suspends resolution but KEEPS the
+  // mappings and their claims.
+  let archived = sp::delete_secret_provider(vault.id.0.clone())
     .await
-    .unwrap()
-    .len(),
+    .unwrap();
+  assert!(archived.archived.is_some());
+  assert_eq!(
+    sm::mapping_ids_for_provider(&vault.id).await.unwrap().len(),
+    2
+  );
+  assert!(
+    sm::mappings_for_environments(&[String::from("sp-prod")])
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  // The claims persist, so a rival mapping still conflicts.
+  let err = sm::create_secret_mapping(mapping_query(
+    new_id(),
+    "thief",
+    id_uuid_of(&barbican.id),
+    "map-secret",
+    &["sp-prod"],
+  ))
+  .await
+  .unwrap_err();
+  assert!(
+    err.error.to_string().contains("already claimed"),
+    "{err:?}"
+  );
+
+  // Restore: the mappings resolve again.
+  let restored =
+    sp::restore_secret_provider(vault.id.clone()).await.unwrap();
+  assert!(restored.archived.is_none());
+  assert_eq!(
+    sm::mappings_for_environments(&[String::from("sp-prod")])
+      .await
+      .unwrap()
+      .len(),
     1
   );
 
-  // Environments and the credential change together in one
-  // transactional update.
-  let combined = query::secret_provider::update_secret_provider(
-    update_environments(&inline.id, &["sp-inline-2"]),
-    query::secret_provider::UpdateCredential::Inline(
-      encryption_key.id.clone(),
-      envelope("combined"),
-    ),
-  )
-  .await
-  .unwrap();
-  assert_eq!(combined.environments, ["sp-inline-2"]);
-  assert!(combined.credential_set);
-  assert_eq!(
-    query::secret_provider::get_secret_provider_credential(
-      &inline.id
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .data,
-    "combined-data"
-  );
-
-  // Purging the credential's key is database-restricted (FK)
-  // while the provider still references it.
-  query::encryption_key::delete_encryption_key(
-    encryption_key.id.0.clone(),
-  )
-  .await
-  .unwrap();
+  // Deleting a mapping frees its environments immediately.
+  sm::delete_secret_mapping(prod.id.0.clone()).await.unwrap();
   assert!(
-    query::encryption_key::delete_encryption_key(
-      encryption_key.id.0.clone(),
-    )
-    .await
-    .is_err()
+    sm::mappings_for_environments(&[String::from("sp-prod")])
+      .await
+      .unwrap()
+      .is_empty()
   );
-  query::encryption_key::restore_encryption_key(
-    encryption_key.id.clone(),
-  )
+  let retaken = sm::create_secret_mapping(mapping_query(
+    new_id(),
+    "vault-prod-2",
+    vault_id,
+    "kv/prod",
+    &["sp-prod"],
+  ))
   .await
   .unwrap();
+  assert_eq!(retaken.environments, vec!["sp-prod"]);
 
-  query::secret_provider::delete_secret_provider(inline.id.0.clone())
+  // Purging the provider cascades its mappings, freeing the
+  // environments.
+  sp::delete_secret_provider(vault.id.0.clone())
     .await
     .unwrap();
-  query::secret_provider::delete_secret_provider(inline.id.0)
+  sp::delete_secret_provider(vault.id.0.clone())
     .await
     .unwrap();
-  query::encryption_key::delete_encryption_key(
-    encryption_key.id.0.clone(),
-  )
+  assert!(sp::get_secret_provider(&vault.id.0).await.is_err());
+  assert!(sm::get_secret_mapping(&retaken.id.0).await.is_err());
+  assert!(
+    sm::mappings_for_environments(&[String::from("sp-prod")])
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  // Batch delete of mappings, then provider cleanup.
+  let extra = sm::create_secret_mapping(mapping_query(
+    new_id(),
+    "barbican-map",
+    id_uuid_of(&barbican.id),
+    "map-secret",
+    &["sp-batch"],
+  ))
   .await
   .unwrap();
-  query::encryption_key::delete_encryption_key(encryption_key.id.0)
+  let deleted = sm::batch_delete_secret_mappings(vec![
+    extra.id.clone(),
+    // Already gone (cascaded with the vault purge): absent from
+    // the result, like any unknown id.
+    dev.id.clone(),
+    SecretMappingId(cicada_client::entities::typeid::encode(
+      "secmap",
+      new_id().as_u128(),
+    )),
+  ])
+  .await
+  .unwrap();
+  assert_eq!(deleted.len(), 1);
+  assert_eq!(deleted[0].id.0, extra.id.0);
+  assert_eq!(sm::count_secret_mappings().await.unwrap(), 0);
+
+  sp::delete_secret_provider(barbican.id.0.clone())
     .await
     .unwrap();
+  sp::delete_secret_provider(barbican.id.0.clone())
+    .await
+    .unwrap();
+  query::encryption_key::delete_encryption_key(key.id.0.clone())
+    .await
+    .unwrap();
+  query::encryption_key::delete_encryption_key(key.id.0)
+    .await
+    .unwrap();
+}
+
+/// Helper: the raw uuid of a typed provider id (mapping create
+/// queries take uuids).
+fn id_uuid_of(
+  id: &cicada_client::entities::secret_provider::SecretProviderId,
+) -> uuid::Uuid {
+  crate::db::sql::id_uuid(id).unwrap()
 }
 
 /// Inline KMS credentials on remote encryption keys: stored

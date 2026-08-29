@@ -1,15 +1,15 @@
 import { TextInput } from "@mantine/core";
-import { Types } from "cicada_client";
 import { CopyText } from "mogh_ui";
 import { InfoRow } from "@/encryption-key";
 import { CredentialInfo, type SecretProviderKindModule } from ".";
 
 /** Everything OpenStack Key Manager (Barbican) specific in the
  * frontend: create form fields + validation, and the provider page
- * config summary. */
+ * config summary. The remote secret names / prefixes live on the
+ * provider's mappings. */
 export const Barbican: SecretProviderKindModule = {
   description:
-    "Resolves names from secrets in an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential.",
+    "The connection to an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential. Mappings configure which remote secrets serve which environments.",
   credential: {
     inline: "Application Credential Secret",
     inlinePlaceholder: "The Keystone application credential secret",
@@ -28,12 +28,8 @@ export const Barbican: SecretProviderKindModule = {
       credential_id?.trim()
         ? null
         : "Application credential ID is required for Barbican providers",
-    path: (path, values) =>
-      values.mode === Types.SecretProviderMode.Map && !path?.trim()
-        ? "Map mode needs the name of the secret holding the map"
-        : null,
   },
-  Fields: ({ form, mode }) => (
+  Fields: ({ form }) => (
     <>
       <TextInput
         {...form.getInputProps("endpoint")}
@@ -56,21 +52,6 @@ export const Barbican: SecretProviderKindModule = {
         placeholder="The Keystone application credential id (UUID)"
         key={form.key("credential_id")}
       />
-      <TextInput
-        {...form.getInputProps("path")}
-        withAsterisk={mode === Types.SecretProviderMode.Map}
-        label={
-          mode === Types.SecretProviderMode.Map
-            ? "Map Secret Name"
-            : "Name Prefix (Optional)"
-        }
-        placeholder={
-          mode === Types.SecretProviderMode.Map
-            ? "The secret holding the name -> value map"
-            : "Prefix prepended to each name, eg. cicada/"
-        }
-        key={form.key("path")}
-      />
     </>
   ),
   Info: ({ provider }) => (
@@ -87,17 +68,6 @@ export const Barbican: SecretProviderKindModule = {
         </InfoRow>
       )}
       <CredentialInfo provider={provider} fileLabel="Credential Secret File" />
-      {(provider.path || provider.mode === Types.SecretProviderMode.Map) && (
-        <InfoRow
-          label={
-            provider.mode === Types.SecretProviderMode.Map
-              ? "Map Secret Name"
-              : "Name Prefix"
-          }
-        >
-          {provider.path}
-        </InfoRow>
-      )}
     </>
   ),
 };

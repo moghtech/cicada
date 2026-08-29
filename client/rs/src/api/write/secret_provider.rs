@@ -8,8 +8,7 @@ use crate::{
     U64,
     encryption_key::EncryptionKeyId,
     secret_provider::{
-      SecretProviderId, SecretProviderKind, SecretProviderMode,
-      SecretProviderRecord,
+      SecretProviderId, SecretProviderKind, SecretProviderRecord,
     },
   },
 };
@@ -29,9 +28,12 @@ use crate::{
 )]
 pub fn create_secret_provider() {}
 
-/// Create a secret provider. The provider config / credentials
+/// Create a secret provider: the connection (endpoint +
+/// credential) secret mappings resolve through. The credentials
 /// are verified against the remote store before the provider is
-/// created. Admin only. Response: [CreateSecretProviderResponse].
+/// created; add mappings afterwards with
+/// [crate::api::write::CreateSecretMapping].
+/// Admin only. Response: [CreateSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -43,13 +45,6 @@ pub struct CreateSecretProvider {
   pub name: String,
   /// The kind of secret provider
   pub kind: SecretProviderKind,
-  /// How variable names map onto the remote store.
-  /// Default: `Map`.
-  pub mode: Option<SecretProviderMode>,
-  /// The secret environments this provider serves. An environment
-  /// can be claimed by at most one active provider.
-  #[serde(default)]
-  pub environments: Vec<String>,
   /// For Vault kind (required), the server address,
   /// eg. `https://vault.example.com:8200`.
   /// For Barbican kind (required), the Key Manager endpoint,
@@ -78,16 +73,6 @@ pub struct CreateSecretProvider {
   /// be rotated externally). Exactly one of `credential` /
   /// `token_path` is required.
   pub token_path: Option<String>,
-  /// For Vault kind, the KV v2 location: `mount/sub/path`
-  /// (Map mode requires the full location of the map secret,
-  /// Path mode may pass just the mount).
-  /// For Barbican kind, the name of the secret holding the map
-  /// (Map mode, required), or the prefix prepended to each name
-  /// (Path mode, may be empty).
-  pub path: Option<String>,
-  /// Path mode, Vault kind only (optional). The key within each
-  /// fetched KV secret holding the value. Default: `value`.
-  pub field: Option<String>,
   /// How long fetched values are served from the Core memory
   /// cache before being fetched again, in seconds.
   /// Default: `120`.
@@ -114,7 +99,8 @@ pub type CreateSecretProviderResponse = SecretProviderRecord;
 pub fn update_secret_provider() {}
 
 /// Update a secret provider. Fields left null are unchanged.
-/// Updating drops the provider's cached values. Admin only.
+/// Updating drops the cached values of the provider's mappings.
+/// Admin only.
 /// Response: [UpdateSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -128,12 +114,6 @@ pub struct UpdateSecretProvider {
   /// The name of the secret provider
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Update how variable names map onto the remote store.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub mode: Option<SecretProviderMode>,
-  /// Replace the secret environments this provider serves.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub environments: Option<Vec<String>>,
   /// Update the remote store endpoint.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
@@ -160,13 +140,6 @@ pub struct UpdateSecretProvider {
   /// credential. Cannot be combined with `credential`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
-  /// Update the remote location names resolve under.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub path: Option<String>,
-  /// Path mode, Vault kind only. Update the key within each
-  /// fetched KV secret holding the value.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub field: Option<String>,
   /// Update how long fetched values are served from the Core
   /// memory cache, in seconds.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,9 +237,10 @@ pub type RotateSecretProviderEnvelopeKeyResponse =
 )]
 pub fn test_secret_provider() {}
 
-/// Test a secret provider against its remote store, bypassing the
-/// cache. Map mode fetches the map and returns the names it holds;
-/// Path mode verifies authentication. Admin only.
+/// Test a secret provider against its remote store: verifies the
+/// endpoint and credential authenticate. Use
+/// [crate::api::write::TestSecretMapping] to test a mapping's
+/// remote location. Admin only.
 /// Response: [TestSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -279,15 +253,12 @@ pub struct TestSecretProvider {
   pub id: SecretProviderId,
 }
 
-/// Response for [TestSecretProvider].
+/// Response for [TestSecretProvider]: the probe succeeded if the
+/// request did.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct TestSecretProviderResponse {
-  /// Map mode: the names held by the remote map.
-  /// Path mode: empty (only authentication is verified).
-  pub names: Vec<String>,
-}
+pub struct TestSecretProviderResponse {}
 
 //
 
@@ -307,10 +278,12 @@ pub fn delete_secret_provider() {}
 
 /// Delete a secret provider. Response: [DeleteSecretProviderResponse].
 ///
-/// An active secret provider is moved to the archive, releasing
-/// its environment claims, from which it can be restored
-/// ([RestoreSecretProvider]) or deleted again. Deleting an already
-/// archived provider removes it permanently. Admin only.
+/// An active secret provider is moved to the archive, from which
+/// it can be restored ([RestoreSecretProvider]) or deleted again.
+/// While archived, its mappings stop resolving but keep their
+/// environment claims. Deleting an already archived provider
+/// removes it permanently, deleting its mappings (and freeing
+/// their environments). Admin only.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -377,11 +350,10 @@ pub type BatchDeleteSecretProvidersResponse =
 )]
 pub fn restore_secret_provider() {}
 
-/// Restore an archived secret provider, re-claiming its
-/// environments. The restore fails if another provider claimed
-/// any of them in the meantime; edit that provider's
-/// environments first. If an active provider took the name, the
-/// restored provider is renamed with a ` (restored)` suffix.
+/// Restore an archived secret provider: its mappings resolve
+/// again (they kept their environment claims through the
+/// archive). If an active provider took the name, the restored
+/// provider is renamed with a ` (restored)` suffix.
 /// Admin only. Response: [RestoreSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

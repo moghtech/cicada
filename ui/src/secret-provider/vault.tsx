@@ -1,14 +1,13 @@
 import { TextInput } from "@mantine/core";
-import { Types } from "cicada_client";
 import { InfoRow } from "@/encryption-key";
 import { CredentialInfo, type SecretProviderKindModule } from ".";
 
 /** Everything HashiCorp Vault / OpenBao specific in the frontend:
  * create form fields + validation, and the provider page config
- * summary. */
+ * summary. The KV locations live on the provider's mappings. */
 export const Vault: SecretProviderKindModule = {
   description:
-    "Resolves names from a HashiCorp Vault or OpenBao KV v2 secrets engine, authenticated with a token.",
+    "The connection to a HashiCorp Vault or OpenBao KV v2 secrets engine, authenticated with a token. Mappings configure which KV paths serve which environments.",
   credential: {
     inline: "Token / Secret ID",
     inlinePlaceholder: "Vault token (or AppRole secret id)",
@@ -19,19 +18,8 @@ export const Vault: SecretProviderKindModule = {
   validate: {
     endpoint: (endpoint) =>
       endpoint?.trim() ? null : "Endpoint is required for Vault providers",
-    path: (path, values) => {
-      const trimmed = path?.trim().replace(/^\/+|\/+$/g, "") ?? "";
-      if (!trimmed) return "KV path is required for Vault providers";
-      if (
-        values.mode === Types.SecretProviderMode.Map &&
-        !trimmed.includes("/")
-      ) {
-        return "Map mode needs the full location of the map secret (mount/sub/path)";
-      }
-      return null;
-    },
   },
-  Fields: ({ form, mode }) => (
+  Fields: ({ form }) => (
     <>
       <TextInput
         {...form.getInputProps("endpoint")}
@@ -46,31 +34,6 @@ export const Vault: SecretProviderKindModule = {
         placeholder="Log in via AppRole instead of a static token"
         key={form.key("credential_id")}
       />
-      <TextInput
-        {...form.getInputProps("path")}
-        withAsterisk
-        label="KV Path"
-        placeholder={
-          mode === Types.SecretProviderMode.Map
-            ? "mount/path/to/map-secret"
-            : "mount/path/to/folder"
-        }
-        description={
-          mode === Types.SecretProviderMode.Map
-            ? "The KV v2 secret holding the name -> value map"
-            : "Each name is read at this location: path/{name}"
-        }
-        key={form.key("path")}
-      />
-      {mode === Types.SecretProviderMode.Path && (
-        <TextInput
-          {...form.getInputProps("field")}
-          label="Field (Optional)"
-          placeholder="value"
-          description="The key within each fetched KV secret holding the value"
-          key={form.key("field")}
-        />
-      )}
     </>
   ),
   Info: ({ provider }) => (
@@ -85,10 +48,6 @@ export const Vault: SecretProviderKindModule = {
           provider.credential_id ? "Secret ID File" : "Token File"
         }
       />
-      <InfoRow label="KV Path">{provider.path}</InfoRow>
-      {provider.mode === Types.SecretProviderMode.Path && (
-        <InfoRow label="Field">{provider.field || "value"}</InfoRow>
-      )}
     </>
   ),
 };

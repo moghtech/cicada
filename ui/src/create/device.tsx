@@ -24,7 +24,11 @@ export default function CreateDevice() {
           Create Device
         </Button>
       </Popover.Target>
-      <Popover.Dropdown p="1rem">
+      <Popover.Dropdown
+        p="1rem"
+        mah="calc(100vh - 300px)"
+        style={{ overflowY: "auto" }}
+      >
         <CreateDeviceForm close={close} />
       </Popover.Dropdown>
     </Popover>
@@ -64,9 +68,6 @@ function CreateDeviceForm({ close }: { close: () => void }) {
     <Stack
       gap="md"
       onClick={(e) => e.stopPropagation()}
-      mah="calc(100vh - 300px)"
-      pr="8px"
-      style={{ overflowY: "auto" }}
       renderRoot={(props) => (
         <form
           {...props}

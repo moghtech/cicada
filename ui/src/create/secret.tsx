@@ -31,7 +31,11 @@ export default function CreateSecret() {
           Create Secret
         </Button>
       </Popover.Target>
-      <Popover.Dropdown p="lg">
+      <Popover.Dropdown
+        p="1rem"
+        mah="calc(100vh - 300px)"
+        style={{ overflowY: "auto" }}
+      >
         <CreateSecretForm close={close} />
       </Popover.Dropdown>
     </Popover>
@@ -65,14 +69,8 @@ function CreateSecretForm({ close }: { close: () => void }) {
     <Stack
       gap="md"
       onClick={(e) => e.stopPropagation()}
-      mah="calc(100vh - 300px)"
-      pr="8px"
-      style={{ overflowY: "auto" }}
       renderRoot={(props) => (
-        <form
-          {...props}
-          onSubmit={form.onSubmit((form) => mutate(form))}
-        />
+        <form {...props} onSubmit={form.onSubmit((form) => mutate(form))} />
       )}
     >
       <TextInput

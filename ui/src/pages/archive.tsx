@@ -226,6 +226,7 @@ export default function ArchivePage() {
       ["ListEnvironments"],
       ["ListEncryptionKeys"],
       ["ListSecretProviders"],
+      ["ListSecretMappings"],
       ["ListFilesystemProviders"],
       ["GetFilesystem"],
     );
@@ -418,6 +419,13 @@ export default function ArchivePage() {
           </Text>
         ) : undefined;
       }
+      case "Secret Provider":
+        return (
+          <Text>
+            The provider's mappings are deleted with it, freeing their
+            environments.
+          </Text>
+        );
       case "Filesystem Provider":
         return (
           <Text>

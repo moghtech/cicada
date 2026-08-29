@@ -48,19 +48,27 @@ resource "cicada_secret" "db_password" {
 }
 
 # Resolve names from an external secret manager during interpolation.
-# Commented out because creating a secret provider verifies the config
-# against the remote store, which must be reachable from Cicada Core.
+# The provider is the connection (endpoint + credential); each
+# cicada_secret_mapping picks a remote location (mode + path) and the
+# secret environments it serves. Commented out because creating either
+# verifies against the remote store, which must be reachable from
+# Cicada Core.
 # resource "cicada_secret_provider" "vault" {
-#   name         = "tf-vault"
-#   kind         = "Vault" # or OpenBao, identical API
-#   mode         = "Map"   # the KV secret at `path` holds every name
-#   environments = ["prod"]
-#   endpoint     = "http://127.0.0.1:8200"
+#   name     = "tf-vault"
+#   kind     = "Vault" # or OpenBao, identical API
+#   endpoint = "http://127.0.0.1:8200"
 #   # Exactly one of `credential` (stored encrypted on the Cicada
 #   # database) / `token_path` (file on the Cicada Core host):
 #   credential = var.vault_token
 #   # token_path = "/var/lib/cicada/vault-token"
-#   path = "secret/cicada"
+# }
+#
+# resource "cicada_secret_mapping" "vault_prod" {
+#   name         = "tf-vault-prod"
+#   provider_id  = cicada_secret_provider.vault.id
+#   mode         = "Map" # the KV secret at `path` holds every name
+#   path         = "secret/cicada"
+#   environments = ["prod"]
 # }
 
 # Sync filesystems from git. The provider is the git host (base

@@ -4,14 +4,11 @@ import (
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
@@ -35,42 +32,28 @@ type secretProviderModel struct {
 	Id            types.String `tfsdk:"id"`
 	Name          types.String `tfsdk:"name"`
 	Kind          types.String `tfsdk:"kind"`
-	Mode          types.String `tfsdk:"mode"`
-	Environments  types.Set    `tfsdk:"environments"`
 	Endpoint      types.String `tfsdk:"endpoint"`
 	AuthEndpoint  types.String `tfsdk:"auth_endpoint"`
 	CredentialId  types.String `tfsdk:"credential_id"`
 	Credential    types.String `tfsdk:"credential"`
 	EncryptionKey types.String `tfsdk:"encryption_key"`
 	TokenPath     types.String `tfsdk:"token_path"`
-	Path          types.String `tfsdk:"path"`
-	Field         types.String `tfsdk:"field"`
 	CacheTtlSecs  types.Int64  `tfsdk:"cache_ttl_secs"`
 	CreatedAt     types.String `tfsdk:"created_at"`
 	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
 
-// fromApi maps the entity. `credential` is never returned by the API,
+// fromApi maps the record. `credential` is never returned by the API,
 // so it is kept from config / state.
-func (m *secretProviderModel) fromApi(ctx context.Context, p *client.SecretProvider, diags *diag.Diagnostics) {
+func (m *secretProviderModel) fromApi(p *client.SecretProvider) {
 	m.Id = types.StringValue(p.Id)
 	m.Name = types.StringValue(p.Name)
 	m.Kind = types.StringValue(p.Kind)
-	m.Mode = types.StringValue(p.Mode)
-	m.Environments = stringSetValue(ctx, p.Environments, diags)
 	m.Endpoint = types.StringValue(p.Endpoint)
 	m.AuthEndpoint = types.StringPointerValue(p.AuthEndpoint)
 	m.CredentialId = types.StringPointerValue(p.CredentialId)
 	m.EncryptionKey = types.StringPointerValue(p.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(p.TokenPath)
-	// The API stores `path` as an empty string when omitted
-	// (Barbican Path mode with no prefix); keep a null config null.
-	if p.Path == "" && m.Path.IsNull() {
-		m.Path = types.StringNull()
-	} else {
-		m.Path = types.StringValue(p.Path)
-	}
-	m.Field = types.StringPointerValue(p.Field)
 	m.CacheTtlSecs = types.Int64Value(p.CacheTtlSecs)
 	m.CreatedAt = types.StringValue(p.CreatedAt)
 	m.UpdatedAt = types.StringValue(p.UpdatedAt)
@@ -82,10 +65,10 @@ func (r *secretProviderResource) Metadata(_ context.Context, req resource.Metada
 
 func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "A Cicada secret provider: an external secret manager resolved during file " +
-			"interpolation. The provider claims secret `environments`; a name interpolated with a claimed " +
-			"environment resolves through the provider whenever no local secret in the environment matches " +
-			"first. An environment can only be claimed by one provider.\n\n" +
+		MarkdownDescription: "A Cicada secret provider: the connection to an external secret manager — the " +
+			"store endpoint and one credential. Which remote locations (mode + path) serve which secret " +
+			"environments is configured per `cicada_secret_mapping`, so one credential serves any number " +
+			"of paths on the same store.\n\n" +
 			"- `Vault` providers read a HashiCorp Vault or OpenBao KV v2 secrets engine, authenticated with " +
 			"a token, or via AppRole login when `credential_id` is set.\n" +
 			"- `Barbican` providers read secret payloads from an OpenStack Key Manager, authenticated " +
@@ -93,12 +76,11 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"The provider credential is supplied exactly one of two ways: `credential` stores it on the " +
 			"Cicada database, envelope encrypted under an encryption key; `token_path` reads it from a " +
 			"file on the Cicada Core host on use, so it can be rotated externally.\n\n" +
-			"`mode` picks how names map onto the remote store: `Map` reads one remote secret holding every " +
-			"name as a key -> value map; `Path` reads a remote secret per name under `path`.\n\n" +
-			"Creating the provider verifies the config against the remote store, so the store must be " +
+			"Creating the provider verifies the credential against the remote store, so the store must be " +
 			"reachable from Cicada Core at apply time. Only `kind` forces a replacement; everything else " +
-			"updates in place (updates drop the provider's cached values). A destroy archives the provider " +
-			"(releasing its environments); permanently delete it from the Archive page.",
+			"updates in place (updates drop cached values). A destroy archives the provider: resolution " +
+			"through its mappings is suspended, but the mappings keep their environment claims until the " +
+			"provider is permanently deleted from the Archive page (which deletes them).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The secret provider id (`secprov_...`).",
@@ -114,24 +96,6 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{stringvalidator.OneOf("Vault", "Barbican")},
-			},
-			"mode": schema.StringAttribute{
-				MarkdownDescription: "How names map onto the remote store: `Map` (one remote secret holds " +
-					"every name as a key -> value map; for Barbican the payload is a JSON object or " +
-					"`KEY=VALUE` lines) or `Path` (a remote secret per name under `path`). Defaults to `Map`.",
-				Optional:   true,
-				Computed:   true,
-				Default:    stringdefault.StaticString("Map"),
-				Validators: []validator.String{stringvalidator.OneOf("Map", "Path")},
-			},
-			"environments": schema.SetAttribute{
-				MarkdownDescription: "The secret environments the provider serves. An environment can only " +
-					"be claimed by one provider. Within a claimed environment, a local secret takes " +
-					"precedence over the provider.",
-				ElementType: types.StringType,
-				Optional:    true,
-				Computed:    true,
-				Default:     setdefault.StaticValue(emptyStringSet()),
 			},
 			"endpoint": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind: the server address, eg. `https://vault.example.com:8200`. " +
@@ -178,19 +142,6 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 					"path to a file on the Cicada Core host containing the application credential secret. " +
 					"The file is read on use, so it can be rotated externally. Exactly one of `credential` " +
 					"/ `token_path` must be set.",
-				Optional: true,
-			},
-			"path": schema.StringAttribute{
-				MarkdownDescription: "`Vault` kind (required): the KV v2 location `mount/sub/path`. In " +
-					"`Map` mode the secret at `sub/path` holds the map (so at least two segments); in `Path` " +
-					"mode each name is read at `sub/path/{name}` (just the mount is allowed). " +
-					"`Barbican` kind: the name of the secret holding the map (`Map` mode, required), or the " +
-					"prefix prepended to each name (`Path` mode, may be omitted).",
-				Optional: true,
-			},
-			"field": schema.StringAttribute{
-				MarkdownDescription: "`Vault` kind, `Path` mode only (optional): the key within each fetched " +
-					"KV secret holding the value. Defaults to `value`.",
 				Optional: true,
 			},
 			"cache_ttl_secs": schema.Int64Attribute{
@@ -257,10 +208,6 @@ func (credentialEncryptionKeyModifier) PlanModifyString(ctx context.Context, req
 // validateKind rejects config combinations the API would refuse
 // before the create request is sent.
 func validateKind(plan *secretProviderModel, res *resource.CreateResponse) bool {
-	mode := plan.Mode.ValueString()
-	if plan.Mode.IsNull() || plan.Mode.IsUnknown() {
-		mode = "Map"
-	}
 	switch plan.Kind.ValueString() {
 	case "Vault":
 		if !plan.AuthEndpoint.IsNull() {
@@ -268,25 +215,10 @@ func validateKind(plan *secretProviderModel, res *resource.CreateResponse) bool 
 				"`auth_endpoint` only applies to `Barbican` providers.")
 			return false
 		}
-		if plan.Path.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("path"), "Path is required for Vault secret providers",
-				"`Vault` providers read the KV v2 location at `path` (`mount/sub/path`).")
-			return false
-		}
 	case "Barbican":
 		if plan.AuthEndpoint.IsNull() || plan.CredentialId.IsNull() {
 			res.Diagnostics.AddAttributeError(path.Root("kind"), "Missing Barbican connection config",
 				"`Barbican` providers require `auth_endpoint` and `credential_id`.")
-			return false
-		}
-		if !plan.Field.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("field"), "Field is only valid for Vault secret providers",
-				"Barbican `Path` mode reads each secret's payload directly.")
-			return false
-		}
-		if mode == "Map" && plan.Path.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("path"), "Path is required for Barbican Map mode",
-				"`Map` mode reads the map from the secret named `path`.")
 			return false
 		}
 	}
@@ -302,23 +234,15 @@ func (r *secretProviderResource) Create(ctx context.Context, req resource.Create
 	if !validateKind(&plan, res) {
 		return
 	}
-	environments := stringSetToSlice(ctx, plan.Environments, &res.Diagnostics)
-	if environments == nil {
-		environments = []string{}
-	}
 	body := map[string]any{
 		"name":           plan.Name.ValueString(),
 		"kind":           plan.Kind.ValueString(),
-		"mode":           optString(plan.Mode),
-		"environments":   environments,
 		"endpoint":       plan.Endpoint.ValueString(),
 		"auth_endpoint":  optString(plan.AuthEndpoint),
 		"credential_id":  optString(plan.CredentialId),
 		"credential":     optString(plan.Credential),
 		"encryption_key": optString(plan.EncryptionKey),
 		"token_path":     optString(plan.TokenPath),
-		"path":           optString(plan.Path),
-		"field":          optString(plan.Field),
 		"cache_ttl_secs": optInt64(plan.CacheTtlSecs),
 	}
 	var provider client.SecretProvider
@@ -326,7 +250,7 @@ func (r *secretProviderResource) Create(ctx context.Context, req resource.Create
 		res.Diagnostics.AddError("Failed to create secret provider", err.Error())
 		return
 	}
-	plan.fromApi(ctx, &provider, &res.Diagnostics)
+	plan.fromApi(&provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
@@ -345,7 +269,7 @@ func (r *secretProviderResource) Read(ctx context.Context, req resource.ReadRequ
 		res.Diagnostics.AddError("Failed to read secret provider", err.Error())
 		return
 	}
-	state.fromApi(ctx, &provider, &res.Diagnostics)
+	state.fromApi(&provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -356,17 +280,10 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 	if res.Diagnostics.HasError() {
 		return
 	}
-	environments := stringSetToSlice(ctx, plan.Environments, &res.Diagnostics)
-	if environments == nil {
-		environments = []string{}
-	}
 	body := map[string]any{
 		"id":             state.Id.ValueString(),
 		"name":           plan.Name.ValueString(),
-		"mode":           optString(plan.Mode),
-		"environments":   environments,
 		"endpoint":       plan.Endpoint.ValueString(),
-		"path":           optString(plan.Path),
 		"cache_ttl_secs": optInt64(plan.CacheTtlSecs),
 	}
 	// Exactly one credential source is set (schema validated). The
@@ -386,15 +303,12 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 		body["auth_endpoint"] = optString(plan.AuthEndpoint)
 	}
 	body["credential_id"] = optString(plan.CredentialId)
-	if plan.Kind.ValueString() == "Vault" {
-		body["field"] = optString(plan.Field)
-	}
 	var provider client.SecretProvider
 	if err := r.client.Write(ctx, "UpdateSecretProvider", body, &provider); err != nil {
 		res.Diagnostics.AddError("Failed to update secret provider", err.Error())
 		return
 	}
-	plan.fromApi(ctx, &provider, &res.Diagnostics)
+	plan.fromApi(&provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 

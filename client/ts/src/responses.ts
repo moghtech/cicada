@@ -57,6 +57,10 @@ export type ReadResponses = {
   ListArchivedSecretProviders: Types.ListArchivedSecretProvidersResponse;
   GetSecretProvider: Types.GetSecretProviderResponse;
 
+  // ==== SECRET MAPPING ====
+  ListSecretMappings: Types.ListSecretMappingsResponse;
+  GetSecretMapping: Types.GetSecretMappingResponse;
+
   // ==== FILESYSTEM PROVIDER ====
   ListFilesystemProviders: Types.ListFilesystemProvidersResponse;
   ListArchivedFilesystemProviders: Types.ListArchivedFilesystemProvidersResponse;
@@ -131,6 +135,13 @@ export type WriteResponses = {
   DeleteSecret: Types.DeleteSecretResponse;
   BatchDeleteSecrets: Types.BatchDeleteSecretsResponse;
   RestoreSecret: Types.RestoreSecretResponse;
+
+  // ==== SECRET MAPPING ====
+  CreateSecretMapping: Types.CreateSecretMappingResponse;
+  UpdateSecretMapping: Types.UpdateSecretMappingResponse;
+  TestSecretMapping: Types.TestSecretMappingResponse;
+  DeleteSecretMapping: Types.DeleteSecretMappingResponse;
+  BatchDeleteSecretMappings: Types.BatchDeleteSecretMappingsResponse;
 
   // ==== SECRET PROVIDER ====
   CreateSecretProvider: Types.CreateSecretProviderResponse;

@@ -34,6 +34,7 @@ pub mod onboarding_key;
 pub mod policy;
 pub mod search;
 pub mod secret;
+pub mod secret_mapping;
 pub mod secret_provider;
 pub mod user;
 
@@ -102,6 +103,10 @@ enum ReadRequest {
   GetEnvironment(GetEnvironment),
   ListArchivedSecrets(ListArchivedSecrets),
 
+  // ==== SECRET MAPPING ====
+  ListSecretMappings(ListSecretMappings),
+  GetSecretMapping(GetSecretMapping),
+
   // ==== SECRET PROVIDER ====
   ListSecretProviders(ListSecretProviders),
   ListArchivedSecretProviders(ListArchivedSecretProviders),
@@ -167,6 +172,8 @@ impl ReadRequest {
       | ListEnvironments(_)
       | GetEnvironment(_)
       | ListArchivedSecrets(_)
+      | ListSecretMappings(_)
+      | GetSecretMapping(_)
       | ListSecretProviders(_)
       | ListArchivedSecretProviders(_)
       | GetSecretProvider(_)

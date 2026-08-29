@@ -303,11 +303,12 @@ export default function FilePage({
             )}
 
             <MonacoEditor
+              key={useInterpolatedNode ? "after" : "before"}
               language={languageFromPath(node.name)}
               value={
                 useInterpolatedNode
                   ? (interpolatedNode.data ?? "")
-                  : (node.data ?? "")
+                  : (data ?? node.data ?? "")
               }
               onValueChange={
                 useInterpolatedNode || managed
@@ -317,13 +318,14 @@ export default function FilePage({
               readOnly={useInterpolatedNode || managed}
             />
 
-            <CheckpointTable target={{ type: "Node", id: node.id }} />
+            <CheckpointTable target={{ type: "Node", id: node.id }} mt="md" />
           </>
         )
       )}
 
       {node && (
         <Config
+          mt="md"
           title="Config"
           icon={<ICONS.Config size="1.2rem" />}
           original={original}

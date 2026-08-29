@@ -37,7 +37,11 @@ export default function CreateNode(props: CreateNodeProps) {
           Create {props.kind}
         </Button>
       </Popover.Target>
-      <Popover.Dropdown p="1rem">
+      <Popover.Dropdown
+        p="1rem"
+        mah="calc(100vh - 300px)"
+        style={{ overflowY: "auto" }}
+      >
         <CreateNodeForm close={close} {...props} />
       </Popover.Dropdown>
     </Popover>
@@ -86,9 +90,6 @@ function CreateNodeForm({
     <Stack
       gap="md"
       onClick={(e) => e.stopPropagation()}
-      mah="calc(100vh - 300px)"
-      pr="8px"
-      style={{ overflowY: "auto" }}
       renderRoot={(props) => (
         <form
           {...props}

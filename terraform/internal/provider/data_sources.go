@@ -497,16 +497,12 @@ type secretProviderDataSourceModel struct {
 	Id            types.String `tfsdk:"id"`
 	Name          types.String `tfsdk:"name"`
 	Kind          types.String `tfsdk:"kind"`
-	Mode          types.String `tfsdk:"mode"`
-	Environments  types.Set    `tfsdk:"environments"`
 	Endpoint      types.String `tfsdk:"endpoint"`
 	AuthEndpoint  types.String `tfsdk:"auth_endpoint"`
 	CredentialId  types.String `tfsdk:"credential_id"`
 	CredentialSet types.Bool   `tfsdk:"credential_set"`
 	EncryptionKey types.String `tfsdk:"encryption_key"`
 	TokenPath     types.String `tfsdk:"token_path"`
-	Path          types.String `tfsdk:"path"`
-	Field         types.String `tfsdk:"field"`
 	CacheTtlSecs  types.Int64  `tfsdk:"cache_ttl_secs"`
 	CreatedAt     types.String `tfsdk:"created_at"`
 	UpdatedAt     types.String `tfsdk:"updated_at"`
@@ -520,20 +516,15 @@ func (d *secretProviderDataSource) Schema(_ context.Context, _ datasource.Schema
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a secret provider by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":   lookupString("The secret provider id (`secprov_...`)."),
-			"name": lookupString("The secret provider name."),
-			"kind": computedString("`Vault` (also OpenBao) or `Barbican`."),
-			"mode": computedString("`Map` (one remote secret holds the name -> value map) or " +
-				"`Path` (a remote secret per name)."),
-			"environments":   computedStringSet("The secret environments the provider serves."),
+			"id":             lookupString("The secret provider id (`secprov_...`)."),
+			"name":           lookupString("The secret provider name."),
+			"kind":           computedString("`Vault` (also OpenBao) or `Barbican`."),
 			"endpoint":       computedString("The remote store endpoint."),
 			"auth_endpoint":  computedString("`Barbican` kind only: the Keystone identity endpoint."),
 			"credential_id":  computedString("`Vault` kind: the AppRole role id (when AppRole auth is used). `Barbican` kind: the Keystone application credential id (UUID)."),
 			"credential_set": computedBool("Whether an inline credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
 			"encryption_key": computedString("The encryption key the inline credential is encrypted under, when one is stored."),
 			"token_path":     computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
-			"path":           computedString("The remote location names resolve under."),
-			"field":          computedString("`Vault` kind, `Path` mode only: the key within each fetched KV secret."),
 			"cache_ttl_secs": computedInt64("How long fetched values are served from the Cicada Core memory cache, in seconds."),
 			"created_at":     computedString("Creation time (ISO 8601)."),
 			"updated_at":     computedString("Last update time (ISO 8601)."),
@@ -580,19 +571,104 @@ func (d *secretProviderDataSource) Read(ctx context.Context, req datasource.Read
 	m.Id = types.StringValue(provider.Id)
 	m.Name = types.StringValue(provider.Name)
 	m.Kind = types.StringValue(provider.Kind)
-	m.Mode = types.StringValue(provider.Mode)
-	m.Environments = stringSetValue(ctx, provider.Environments, &res.Diagnostics)
 	m.Endpoint = types.StringValue(provider.Endpoint)
 	m.AuthEndpoint = types.StringPointerValue(provider.AuthEndpoint)
 	m.CredentialId = types.StringPointerValue(provider.CredentialId)
 	m.CredentialSet = types.BoolValue(provider.CredentialSet)
 	m.EncryptionKey = types.StringPointerValue(provider.EncryptionKey)
 	m.TokenPath = types.StringPointerValue(provider.TokenPath)
-	m.Path = types.StringValue(provider.Path)
-	m.Field = types.StringPointerValue(provider.Field)
 	m.CacheTtlSecs = types.Int64Value(provider.CacheTtlSecs)
 	m.CreatedAt = types.StringValue(provider.CreatedAt)
 	m.UpdatedAt = types.StringValue(provider.UpdatedAt)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_secret_mapping
+
+type secretMappingDataSource struct{ baseDataSource }
+
+func newSecretMappingDataSource() datasource.DataSource { return &secretMappingDataSource{} }
+
+type secretMappingDataSourceModel struct {
+	Id           types.String `tfsdk:"id"`
+	Name         types.String `tfsdk:"name"`
+	ProviderId   types.String `tfsdk:"provider_id"`
+	Mode         types.String `tfsdk:"mode"`
+	Path         types.String `tfsdk:"path"`
+	Field        types.String `tfsdk:"field"`
+	Environments types.Set    `tfsdk:"environments"`
+	CreatedAt    types.String `tfsdk:"created_at"`
+	UpdatedAt    types.String `tfsdk:"updated_at"`
+}
+
+func (d *secretMappingDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_secret_mapping"
+}
+
+func (d *secretMappingDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a secret mapping by `id` or `name`.",
+		Attributes: map[string]schema.Attribute{
+			"id":          lookupString("The secret mapping id (`secmap_...`)."),
+			"name":        lookupString("The secret mapping name."),
+			"provider_id": computedString("The secret provider (`secprov_...`) the mapping resolves through."),
+			"mode": computedString("`Map` (one remote secret holds the name -> value map) or " +
+				"`Path` (a remote secret per name)."),
+			"path":         computedString("The remote location names resolve under."),
+			"field":        computedString("`Vault` providers, `Path` mode only: the key within each fetched KV secret."),
+			"environments": computedStringSet("The secret environments the mapping serves."),
+			"created_at":   computedString("Creation time (ISO 8601)."),
+			"updated_at":   computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *secretMappingDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return exactlyOneOf("id", "name")
+}
+
+func (d *secretMappingDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m secretMappingDataSourceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var mapping client.SecretMapping
+	if !m.Id.IsNull() {
+		if err := d.client.Read(ctx, "GetSecretMapping", map[string]any{"id": m.Id.ValueString()}, &mapping); err != nil {
+			res.Diagnostics.AddError("Failed to read secret mapping", err.Error())
+			return
+		}
+	} else {
+		// GetSecretMapping takes an id only; resolve the name through the list.
+		// limit 0 disables pagination: the lookup must scan every mapping.
+		var mappings []client.SecretMapping
+		if err := d.client.Read(ctx, "ListSecretMappings", map[string]any{"limit": 0}, &mappings); err != nil {
+			res.Diagnostics.AddError("Failed to list secret mappings", err.Error())
+			return
+		}
+		found := false
+		for _, sm := range mappings {
+			if sm.Name == m.Name.ValueString() {
+				mapping, found = sm, true
+				break
+			}
+		}
+		if !found {
+			res.Diagnostics.AddError("Secret mapping not found", "No secret mapping named "+m.Name.ValueString())
+			return
+		}
+	}
+	m.Id = types.StringValue(mapping.Id)
+	m.Name = types.StringValue(mapping.Name)
+	m.ProviderId = types.StringValue(mapping.Provider)
+	m.Mode = types.StringValue(mapping.Mode)
+	m.Path = types.StringValue(mapping.Path)
+	m.Field = types.StringPointerValue(mapping.Field)
+	m.Environments = stringSetValue(ctx, mapping.Environments, &res.Diagnostics)
+	m.CreatedAt = types.StringValue(mapping.CreatedAt)
+	m.UpdatedAt = types.StringValue(mapping.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
 }
 
@@ -832,6 +908,7 @@ type environmentModel struct {
 	Name     types.String `tfsdk:"name"`
 	Secrets  types.List   `tfsdk:"secrets"`
 	Policies types.List   `tfsdk:"policies"`
+	Mapping  types.String `tfsdk:"mapping"`
 	Provider types.String `tfsdk:"provider"`
 	Read     types.Bool   `tfsdk:"read"`
 	Write    types.Bool   `tfsdk:"write"`
@@ -857,7 +934,8 @@ func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 						"name":     computedString("The environment name."),
 						"secrets":  computedStringList("Ids of secrets in the environment."),
 						"policies": computedStringList("Ids of policies granting the environment."),
-						"provider": computedString("Id of the secret provider claiming the environment, or null."),
+						"mapping":  computedString("Id of the secret mapping claiming the environment, or null."),
+						"provider": computedString("Id of the secret provider the claiming mapping resolves through, or null."),
 						"read":     computedBool("Whether the caller can read secrets in the environment."),
 						"write":    computedBool("Whether the caller can write secrets in the environment."),
 					},
@@ -880,6 +958,7 @@ func (d *environmentsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 			Name:     types.StringValue(e.Name),
 			Secrets:  stringListValue(ctx, e.Secrets, &res.Diagnostics),
 			Policies: stringListValue(ctx, e.Policies, &res.Diagnostics),
+			Mapping:  types.StringPointerValue(e.Mapping),
 			Provider: types.StringPointerValue(e.Provider),
 			Read:     types.BoolValue(e.Read),
 			Write:    types.BoolValue(e.Write),

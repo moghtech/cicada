@@ -1,21 +1,17 @@
-use std::collections::HashMap;
-
 use cicada_client::{
   api::write::UpdateSecretProvider,
   entities::{
     EncryptedData,
     encryption_key::EncryptionKeyId,
     secret_provider::{
-      SecretProviderId, SecretProviderKind, SecretProviderMode,
-      SecretProviderRecord,
+      SecretProviderId, SecretProviderKind, SecretProviderRecord,
     },
   },
 };
 use mogh_error::{
-  AddStatusCode, AddStatusCodeError, StatusCode,
+  AddStatusCode, StatusCode,
   anyhow::{Context as _, anyhow},
 };
-use sqlx::PgTransaction;
 use uuid::Uuid;
 
 use crate::db::sql::{
@@ -107,158 +103,44 @@ pub async fn get_secret_provider(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// The active providers claiming any of the environments, keyed by
-/// the claimed environment (one provider may serve several).
-pub async fn providers_for_environments(
-  environments: &[String],
-) -> mogh_error::Result<HashMap<String, SecretProviderRecord>> {
-  if environments.is_empty() {
-    return Ok(HashMap::new());
-  }
-  let rows = sqlx::query(
-    "SELECT e.environment AS claimed_environment, p.* \
-     FROM secret_provider_environments e \
-     JOIN secret_providers p ON p.id = e.provider_id \
-     WHERE e.environment = ANY($1) AND p.archived IS NULL",
-  )
-  .bind(environments)
-  .fetch_all(pool())
-  .await
-  .context("Failed to query secret providers for environments")?;
-  rows
-    .iter()
-    .map(|row| {
-      use sqlx::Row as _;
-      let environment =
-        row.try_get::<String, _>("claimed_environment").context(
-          "Failed to read claimed environment from provider row",
-        )?;
-      Ok((environment, secret_provider_record(row)?))
-    })
-    .collect()
-}
-
-/// The active environment claims, as environment -> provider id
-/// pairs, for annotating environment listings.
-pub async fn list_environment_claims()
--> mogh_error::Result<Vec<(String, SecretProviderId)>> {
-  use cicada_client::entities::typeid::ResourceId as _;
-  Ok(
-    sqlx::query_as::<_, (String, Uuid)>(
-      "SELECT environment, provider_id \
-       FROM secret_provider_environments",
-    )
-    .fetch_all(pool())
-    .await
-    .context("Failed to query secret provider environment claims")?
-    .into_iter()
-    .map(|(environment, id)| {
-      (environment, SecretProviderId::from_u128(id.as_u128()))
-    })
-    .collect(),
-  )
-}
-
-/// Claims the environments for the provider, turning the unique
-/// violation from a doubly-claimed environment into a friendly
-/// error naming the environment and the provider holding it.
-async fn claim_environments(
-  tx: &mut PgTransaction<'_>,
-  provider_id: Uuid,
-  environments: &[String],
-) -> mogh_error::Result<()> {
-  for environment in environments {
-    let inserted = sqlx::query(
-      "INSERT INTO secret_provider_environments \
-      (environment, provider_id) VALUES ($1, $2) \
-      ON CONFLICT DO NOTHING",
-    )
-    .bind(environment)
-    .bind(provider_id)
-    .execute(&mut **tx)
-    .await
-    .context("Failed to claim secret provider environment")?
-    .rows_affected();
-    if inserted == 0 {
-      let holder: Option<String> = sqlx::query_scalar(
-        "SELECT p.name FROM secret_provider_environments e \
-        JOIN secret_providers p ON p.id = e.provider_id \
-        WHERE e.environment = $1",
-      )
-      .bind(environment)
-      .fetch_optional(&mut **tx)
-      .await
-      .context("Failed to query environment claim holder")?;
-      return Err(
-        anyhow!(
-          "Environment '{environment}' is already claimed by secret provider '{}'. \
-          An environment can only be served by one provider.",
-          holder.as_deref().unwrap_or("unknown")
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-  }
-  Ok(())
-}
-
 pub struct CreateSecretProviderQuery {
   /// Caller generated, so the inline credential can be encrypted
   /// (with the id as associated data) before the insert.
   pub id: Uuid,
   pub name: String,
   pub kind: SecretProviderKind,
-  pub mode: SecretProviderMode,
-  pub environments: Vec<String>,
   pub endpoint: String,
   pub auth_endpoint: Option<String>,
   pub credential_id: Option<String>,
   pub token_path: Option<String>,
   pub encryption_key: Option<Uuid>,
   pub credential: Option<EncryptedData>,
-  pub path: String,
-  pub field: Option<String>,
   pub cache_ttl_secs: i64,
 }
 
 pub async fn create_secret_provider(
   body: CreateSecretProviderQuery,
 ) -> mogh_error::Result<SecretProviderRecord> {
-  let mut tx = pool()
-    .begin()
-    .await
-    .context("Failed to start transaction")?;
-  let environments = body.environments.clone();
   let mut insert =
     InsertBuilder::with_id("secret_providers", body.id);
   set_fields!(insert, body: {
     name,
     kind => body.kind.as_ref().to_string(),
-    mode => body.mode.as_ref().to_string(),
-    environments,
     endpoint,
     auth_endpoint,
     credential_id,
     token_path,
     encryption_key,
-    path,
-    field,
     cache_ttl_secs,
   });
   if let Some(credential) = body.credential {
     crate::db::sql::set_credential_envelope(&mut insert, credential);
   }
-  let provider = insert
-    .fetch_created(&mut *tx)
+  insert
+    .fetch_created(pool())
     .await
     .context("Failed to create SecretProvider on database")
-    .map(|row| secret_provider_record(&row))??;
-  claim_environments(&mut tx, id_uuid(&provider.id)?, &environments)
-    .await?;
-  tx.commit()
-    .await
-    .context("Failed to commit secret provider create")?;
-  Ok(provider)
+    .map(|row| secret_provider_record(&row))?
 }
 
 /// How an update changes the provider's credential source.
@@ -282,44 +164,13 @@ pub async fn update_secret_provider(
     .begin()
     .await
     .context("Failed to start transaction")?;
-  // Re-claim when the environments change, releasing the old
-  // claims first so unchanged entries don't conflict with
-  // themselves. Archived providers hold no claims to replace.
-  if let Some(environments) = &body.environments {
-    let archived: Option<bool> = sqlx::query_scalar(
-      "SELECT archived IS NOT NULL FROM secret_providers \
-      WHERE id = $1 FOR UPDATE",
-    )
-    .bind(id)
-    .fetch_optional(&mut *tx)
-    .await
-    .context("Failed to query secret provider for update")?;
-    let archived = archived
-      .context("No secret provider found with given ID")
-      .status_code(StatusCode::NOT_FOUND)?;
-    if !archived {
-      sqlx::query(
-        "DELETE FROM secret_provider_environments \
-        WHERE provider_id = $1",
-      )
-      .bind(id)
-      .execute(&mut *tx)
-      .await
-      .context("Failed to release secret provider environments")?;
-      claim_environments(&mut tx, id, environments).await?;
-    }
-  }
   let mut update = UpdateBuilder::new("secret_providers");
   set_opt_fields!(update, body: {
     name,
-    mode => body.mode.map(|mode| mode.as_ref().to_string()),
-    environments,
     endpoint,
     auth_endpoint,
     credential_id,
     token_path,
-    path,
-    field,
     cache_ttl_secs => body.cache_ttl_secs.map(|ttl| ttl as i64),
   });
   let mut provider = update
@@ -428,13 +279,14 @@ where
 }
 
 /// Archive-before-delete: an already archived secret provider is
-/// deleted for real, an active one is archived, releasing its
-/// environment claims.
+/// deleted for real (its mappings cascade, freeing their
+/// environments), an active one is archived — its mappings stop
+/// resolving but keep their claims.
 pub async fn delete_secret_provider(
   id: String,
 ) -> mogh_error::Result<SecretProviderRecord> {
   let id = parse_id::<SecretProviderId>(&id)?;
-  // The junction rows cascade on the real delete.
+  // The mappings (and their claims) cascade on the real delete.
   let purged = sqlx::query(
     "DELETE FROM secret_providers \
     WHERE id = $1 AND archived IS NOT NULL RETURNING *",
@@ -446,46 +298,23 @@ pub async fn delete_secret_provider(
   if let Some(row) = &purged {
     return secret_provider_record(row);
   }
-  let mut tx = pool()
-    .begin()
-    .await
-    .context("Failed to start transaction")?;
-  let archived = sqlx::query(
+  sqlx::query(
     "UPDATE secret_providers SET archived = now() \
     WHERE id = $1 RETURNING *",
   )
   .bind(id)
-  .fetch_optional(&mut *tx)
+  .fetch_optional(pool())
   .await
   .context("Failed to archive secret provider")?
   .as_ref()
   .map(secret_provider_record)
   .context("No SecretProvider matching given ID")
-  .status_code(StatusCode::NOT_FOUND)??;
-  release_environments(&mut tx, id).await?;
-  tx.commit()
-    .await
-    .context("Failed to commit secret provider archive")?;
-  Ok(archived)
-}
-
-async fn release_environments(
-  tx: &mut PgTransaction<'_>,
-  provider_id: Uuid,
-) -> mogh_error::Result<()> {
-  sqlx::query(
-    "DELETE FROM secret_provider_environments WHERE provider_id = $1",
-  )
-  .bind(provider_id)
-  .execute(&mut **tx)
-  .await
-  .context("Failed to release secret provider environments")?;
-  Ok(())
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 /// Batch [delete_secret_provider]: archived ids are deleted for
-/// real, active ids are archived (releasing their environment
-/// claims), in one transaction.
+/// real (their mappings cascade), active ids are archived, in one
+/// transaction.
 pub async fn batch_delete_secret_providers(
   ids: Vec<SecretProviderId>,
 ) -> mogh_error::Result<Vec<SecretProviderRecord>> {
@@ -516,14 +345,6 @@ pub async fn batch_delete_secret_providers(
   .iter()
   .map(secret_provider_record)
   .collect::<mogh_error::Result<Vec<_>>>()?;
-  sqlx::query(
-    "DELETE FROM secret_provider_environments \
-    WHERE provider_id = ANY($1)",
-  )
-  .bind(&ids)
-  .execute(&mut *tx)
-  .await
-  .context("Failed to release secret provider environments")?;
   deleted.extend(archived);
   tx.commit()
     .await
@@ -531,10 +352,10 @@ pub async fn batch_delete_secret_providers(
   Ok(deleted)
 }
 
-/// Restore an archived secret provider, re-claiming its
-/// environments (failing if another provider claimed any of them
-/// in the meantime) and renaming with a ` (restored)` suffix if
-/// an active provider took the name.
+/// Restore an archived secret provider — its mappings resolve
+/// again (they kept their claims through the archive) — renaming
+/// with a ` (restored)` suffix if an active provider took the
+/// name.
 pub async fn restore_secret_provider(
   id: SecretProviderId,
 ) -> mogh_error::Result<SecretProviderRecord> {
@@ -581,8 +402,6 @@ pub async fn restore_secret_provider(
   }
   let name =
     free.ok_or_else(|| restored_names_exhausted(&provider.name))?;
-
-  claim_environments(&mut tx, id, &provider.environments).await?;
 
   let restored = sqlx::query(
     "UPDATE secret_providers SET archived = NULL, name = $2 \

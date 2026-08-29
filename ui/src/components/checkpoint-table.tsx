@@ -1,4 +1,10 @@
-import { DataTable, SearchInput, Section, SortableHeader } from "mogh_ui";
+import {
+  DataTable,
+  SearchInput,
+  Section,
+  SectionProps,
+  SortableHeader,
+} from "mogh_ui";
 import { useListParams, useRead } from "@/lib/hooks";
 import { keepPreviousData } from "@tanstack/react-query";
 import CheckpointLink from "./checkpoint-link";
@@ -8,11 +14,14 @@ import { Group } from "@mantine/core";
 import { useMemo } from "react";
 import { ICONS } from "@/lib/icons";
 
-export interface CheckpointTableProps {
+export interface CheckpointTableProps extends SectionProps {
   target: Types.CheckpointTarget | undefined;
 }
 
-export default function CheckpointTable({ target }: CheckpointTableProps) {
+export default function CheckpointTable({
+  target,
+  ...props
+}: CheckpointTableProps) {
   const { search, setSearch, page, setPage, params } = useListParams([
     JSON.stringify(target),
   ]);
@@ -81,6 +90,7 @@ export default function CheckpointTable({ target }: CheckpointTableProps) {
           <TablePagination page={page} setPage={setPage} count={data?.length} />
         </Group>
       }
+      {...props}
     >
       {Table}
     </Section>

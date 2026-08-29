@@ -135,7 +135,7 @@ pub async fn list_environments(
   .await
   .context("Failed to query policies for environments")?;
   let claims =
-    crate::db::query::secret_provider::list_environment_claims()
+    crate::db::query::secret_mapping::list_environment_claims()
       .await?;
 
   // BTreeMap for deterministic ordering by environment name.
@@ -153,11 +153,12 @@ pub async fn list_environments(
         .push(PolicyId::from_u128(id.as_u128()));
     }
   }
-  // An environment claimed by a provider exists even with no
+  // An environment claimed by a mapping exists even with no
   // local secrets or policies referencing it.
-  for (name, provider) in claims {
-    environment_entry(&mut environments, name).provider =
-      Some(provider);
+  for (name, mapping, provider) in claims {
+    let entry = environment_entry(&mut environments, name);
+    entry.mapping = Some(mapping);
+    entry.provider = Some(provider);
   }
   Ok(
     page.slice(
@@ -193,15 +194,17 @@ pub async fn get_environment(
   .fetch_all(pool())
   .await
   .context("Failed to query policies for environment")?;
-  let provider = sqlx::query_scalar::<_, Uuid>(
-    "SELECT provider_id FROM secret_provider_environments
-     WHERE environment = $1",
+  let claim = sqlx::query_as::<_, (Uuid, Uuid)>(
+    "SELECT e.mapping_id, m.provider_id
+     FROM secret_mapping_environments e
+     JOIN secret_mappings m ON m.id = e.mapping_id
+     WHERE e.environment = $1",
   )
   .bind(name)
   .fetch_optional(pool())
   .await
-  .context("Failed to query provider claim for environment")?;
-  if secrets.is_empty() && policies.is_empty() && provider.is_none() {
+  .context("Failed to query mapping claim for environment")?;
+  if secrets.is_empty() && policies.is_empty() && claim.is_none() {
     return Err(
       anyhow!("No environment named {name} is in use")
         .status_code(StatusCode::NOT_FOUND),
@@ -217,7 +220,12 @@ pub async fn get_environment(
       .into_iter()
       .map(|id| PolicyId::from_u128(id.as_u128()))
       .collect(),
-    provider: provider.map(|id| {
+    mapping: claim.map(|(id, _)| {
+      cicada_client::entities::secret_mapping::SecretMappingId::from_u128(
+        id.as_u128(),
+      )
+    }),
+    provider: claim.map(|(_, id)| {
       cicada_client::entities::secret_provider::SecretProviderId::from_u128(
         id.as_u128(),
       )
@@ -237,6 +245,7 @@ fn environment_entry(
       name: name.clone(),
       secrets: Vec::new(),
       policies: Vec::new(),
+      mapping: None,
       provider: None,
       // Filled in per client by the api layer
       read: false,

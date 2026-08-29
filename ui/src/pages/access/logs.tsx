@@ -30,6 +30,7 @@ const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   Secret: ICONS.Secret,
   Environment: ICONS.Interpolation,
   SecretProvider: ICONS.SecretProvider,
+  SecretMapping: ICONS.SecretMapping,
   FilesystemProvider: ICONS.FilesystemProvider,
   EncryptionKey: ICONS.EncryptionKey,
   Checkpoint: ICONS.Checkpoint,

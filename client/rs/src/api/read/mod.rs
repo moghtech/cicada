@@ -16,6 +16,7 @@ mod policy;
 mod search;
 mod secret;
 mod filesystem_provider;
+mod secret_mapping;
 mod secret_provider;
 mod user;
 
@@ -33,6 +34,7 @@ pub use policy::*;
 pub use search::*;
 pub use secret::*;
 pub use filesystem_provider::*;
+pub use secret_mapping::*;
 pub use secret_provider::*;
 pub use user::*;
 

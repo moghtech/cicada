@@ -54,7 +54,11 @@ export default function CreatePolicy() {
           Create Policy
         </Button>
       </Popover.Target>
-      <Popover.Dropdown p="1rem">
+      <Popover.Dropdown
+        p="1rem"
+        mah="calc(100vh - 300px)"
+        style={{ overflowY: "auto" }}
+      >
         <CreatePolicyForm close={close} draft={draft} setDraft={setDraft} />
       </Popover.Dropdown>
     </Popover>
@@ -100,9 +104,6 @@ function CreatePolicyForm({
     <Stack
       gap="md"
       onClick={(e) => e.stopPropagation()}
-      mah="calc(100vh - 300px)"
-      pr="8px"
-      style={{ overflowY: "auto" }}
       renderRoot={(props) => (
         <form
           {...props}

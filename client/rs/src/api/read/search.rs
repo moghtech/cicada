@@ -9,6 +9,7 @@ use crate::{
     filesystem::FilesystemRecord, node::NodeListItem,
     policy::PolicyRecord, secret::SecretListItem,
     filesystem_provider::FilesystemProviderRecord,
+    secret_mapping::SecretMappingRecord,
     secret_provider::SecretProviderRecord,
   },
 };
@@ -51,6 +52,8 @@ pub struct SearchResponse {
   /// Filesystem providers whose name matches. Claims are not
   /// hydrated in search results.
   pub filesystem_providers: Vec<FilesystemProviderRecord>,
+  /// Secret mappings whose name matches.
+  pub secret_mappings: Vec<SecretMappingRecord>,
   pub filesystems: Vec<FilesystemRecord>,
   pub nodes: Vec<NodeListItem>,
   pub policies: Vec<PolicyRecord>,

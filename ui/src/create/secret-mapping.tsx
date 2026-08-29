@@ -1,0 +1,254 @@
+import { fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
+import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import {
+  MODE_DESCRIPTIONS,
+  mappingPathInput,
+  validateMappingPath,
+} from "@/secret-provider";
+import SecretProviderSelector from "@/components/secret-provider-selector";
+import { EnvironmentMultiSelector } from "@/components/environment-selector";
+import {
+  ActionIcon,
+  Button,
+  Group,
+  Popover,
+  Select,
+  Stack,
+  Text,
+  TextInput,
+  Tooltip,
+} from "@mantine/core";
+import { useForm } from "@mantine/form";
+import { useDisclosure, useLocalStorage } from "@mantine/hooks";
+import { notifications } from "@mantine/notifications";
+import { Types } from "cicada_client";
+import { Plus, X } from "lucide-react";
+import { useState } from "react";
+
+type CreateSecretMappingValues = {
+  name: string;
+  provider: string;
+  mode: Types.SecretMappingMode;
+  path: string;
+  field: string;
+  environments: string[];
+};
+
+const EMPTY_DRAFT: CreateSecretMappingValues = {
+  name: "",
+  provider: "",
+  mode: Types.SecretMappingMode.Map,
+  path: "",
+  field: "",
+  environments: [],
+};
+
+export default function CreateSecretMapping() {
+  const [opened, { open, close, toggle }] = useDisclosure(false);
+  useShiftKeyListener("N", () => open());
+  // The dropdown unmounts on close, so the in-progress mapping
+  // lives here (persisted) and is restored when reopened.
+  const [draft, setDraft] = useLocalStorage<CreateSecretMappingValues>({
+    key: "create-secret-mapping-draft-v1",
+    defaultValue: EMPTY_DRAFT,
+    getInitialValueInEffect: false,
+  });
+  return (
+    <Popover
+      opened={opened}
+      position="bottom-start"
+      offset={16}
+      width="640"
+      onChange={toggle}
+      trapFocus
+    >
+      <Popover.Target>
+        <Button onClick={toggle} rightSection={<Plus size="1rem" />}>
+          Create Mapping
+        </Button>
+      </Popover.Target>
+      <Popover.Dropdown
+        p="1rem"
+        mah="calc(100vh - 300px)"
+        style={{ overflowY: "auto" }}
+      >
+        <CreateSecretMappingForm
+          close={close}
+          draft={draft}
+          setDraft={setDraft}
+        />
+      </Popover.Dropdown>
+    </Popover>
+  );
+}
+
+function CreateSecretMappingForm({
+  close,
+  draft,
+  setDraft,
+}: {
+  close: () => void;
+  draft: CreateSecretMappingValues;
+  setDraft: (draft: CreateSecretMappingValues) => void;
+}) {
+  const inv = useInvalidate();
+  const { mutate: createSecretMapping, isPending } = useWrite(
+    "CreateSecretMapping",
+    {
+      onSuccess: () => {
+        notifications.show({
+          message: "Created secret mapping.",
+          color: "green",
+        });
+        inv(["ListSecretMappings"], ["ListEnvironments"]);
+        setDraft(EMPTY_DRAFT);
+        close();
+      },
+    },
+  );
+  const [provider, setProvider] = useState(draft.provider);
+  const [mode, setMode] = useState(draft.mode);
+  // The selected provider record: its kind drives the path / field
+  // labels (Vault KV paths vs Barbican secret names).
+  const kind = useRead(
+    "GetSecretProvider",
+    { id: provider },
+    { enabled: !!provider },
+  ).data?.kind;
+  const form = useForm<CreateSecretMappingValues>({
+    mode: "uncontrolled",
+    initialValues: { ...EMPTY_DRAFT, ...draft },
+    validate: {
+      name: (name) => (name.length ? null : "Name cannot be empty"),
+      provider: (provider) => (provider ? null : "Provider is required"),
+      path: (path, values) => validateMappingPath(path, kind, values.mode),
+    },
+    onValuesChange: setDraft,
+  });
+  const clear = () => {
+    form.setValues(EMPTY_DRAFT);
+    form.resetDirty(EMPTY_DRAFT);
+    setDraft(EMPTY_DRAFT);
+    setProvider(EMPTY_DRAFT.provider);
+    setMode(EMPTY_DRAFT.mode);
+  };
+
+  const pathInput = mappingPathInput(kind, mode);
+  // Field only applies to Vault Path mode. Without a selected
+  // provider the kind is unknown, so keep it visible with a note.
+  const showField =
+    mode === Types.SecretMappingMode.Path &&
+    (!kind || kind === Types.SecretProviderKind.Vault);
+
+  return (
+    <Stack
+      gap="md"
+      onClick={(e) => e.stopPropagation()}
+      renderRoot={(props) => (
+        <form
+          {...props}
+          onSubmit={form.onSubmit((values) =>
+            createSecretMapping({
+              name: values.name,
+              provider: values.provider,
+              mode: values.mode,
+              path: values.path.trim() || undefined,
+              field: values.field.trim() || undefined,
+              environments: values.environments,
+            }),
+          )}
+        />
+      )}
+    >
+      <Group justify="space-between">
+        <Text fw="bold">New Secret Mapping</Text>
+        <Tooltip label="Clear draft">
+          <ActionIcon
+            variant="subtle"
+            color="gray"
+            onClick={clear}
+            aria-label="Clear draft"
+          >
+            <X size="1rem" />
+          </ActionIcon>
+        </Tooltip>
+      </Group>
+      <Text size="sm" c="dimmed">
+        One resolution rule on a secret provider: which remote location
+        serves which secret environments.
+      </Text>
+      <TextInput
+        {...form.getInputProps("name")}
+        withAsterisk
+        autoFocus
+        label="Name"
+        placeholder="Enter name"
+        key={form.key("name")}
+      />
+      <SecretProviderSelector
+        label="Provider"
+        selected={provider || undefined}
+        onSelect={(id) => {
+          form.setFieldValue("provider", id);
+          setProvider(id);
+        }}
+        withinPortal={false}
+        targetProps={{ variant: "default", w: "100%" }}
+      />
+      <Select
+        {...form.getInputProps("mode")}
+        onChange={(value) => {
+          if (value) {
+            form.setFieldValue("mode", value as Types.SecretMappingMode);
+            setMode(value as Types.SecretMappingMode);
+          }
+        }}
+        label="Mode"
+        description={MODE_DESCRIPTIONS[mode]}
+        key={form.key("mode")}
+        data={Object.values(Types.SecretMappingMode).map((value) => ({
+          value,
+          label: fmtUpperCamelcase(value),
+        }))}
+        allowDeselect={false}
+        comboboxProps={{ withinPortal: false }}
+      />
+      <TextInput
+        {...form.getInputProps("path")}
+        withAsterisk={pathInput.required}
+        label={pathInput.label}
+        placeholder={pathInput.placeholder}
+        description={pathInput.description}
+        key={form.key("path")}
+      />
+      {showField && (
+        <TextInput
+          {...form.getInputProps("field")}
+          label="Field (Optional)"
+          placeholder="value"
+          description={
+            kind
+              ? "The key within each fetched KV secret holding the value"
+              : "Vault providers only: the key within each fetched KV secret holding the value"
+          }
+          key={form.key("field")}
+        />
+      )}
+      <EnvironmentMultiSelector
+        {...form.getInputProps("environments")}
+        label="Environments"
+        description="The secret environments the mapping serves. An environment can only be claimed by one mapping."
+        key={form.key("environments")}
+        comboboxProps={{ withinPortal: false }}
+      />
+      <Button
+        leftSection={<Plus size="1rem" />}
+        type="submit"
+        loading={isPending}
+        disabled={!form.isValid()}
+      >
+        Create Secret Mapping
+      </Button>
+    </Stack>
+  );
+}

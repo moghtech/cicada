@@ -30,6 +30,7 @@ import {
   Vault,
   ScrollText,
   FolderGit2,
+  Waypoints,
 } from "lucide-react";
 
 export const ICONS = {
@@ -47,6 +48,7 @@ export const ICONS = {
   EncryptionKey: KeySquare,
   Secret: SquareAsterisk,
   SecretProvider: Vault,
+  SecretMapping: Waypoints,
   FilesystemProvider: FolderGit2,
   Log: ScrollText,
   Interpolation: SquareAsterisk,

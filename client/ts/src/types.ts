@@ -639,7 +639,94 @@ export interface PolicyRecord {
 /** Response for [BatchDeletePolicies]. */
 export type BatchDeletePoliciesResponse = PolicyRecord[];
 
+export type SecretMappingId = string;
+
 export type SecretProviderId = string;
+
+/**
+ * How a secret mapping maps variable names onto the provider's
+ * store.
+ */
+export enum SecretMappingMode {
+	/**
+	 * One remote secret holds every name as a key -> value map
+	 * (Vault: the KV secret's data; Barbican: a JSON object or
+	 * `KEY=VALUE` lines payload). One fetch per TTL serves all
+	 * names, including misses.
+	 */
+	Map = "Map",
+	/**
+	 * Each name is its own remote secret under `path` (Vault: the
+	 * KV secret at `path/{name}`, reading `field`; Barbican: the
+	 * payload of the secret named `{path}{name}`).
+	 */
+	Path = "Path",
+}
+
+/**
+ * One resolution rule on a secret provider: which remote
+ * location (mode + path) serves which secret environments.
+ * 
+ * The provider carries the connection (endpoint + credential);
+ * mappings carry the instance-level config, so one credential
+ * serves any number of paths on the same store. A captured
+ * variable resolves per requested environment in the usual order
+ * (later environments win), with local secrets in an environment
+ * taking precedence over the mapping claiming it. An environment
+ * can be claimed by at most one mapping, so the resolution order
+ * is always unambiguous.
+ * 
+ * Mappings delete directly (no archive); deleting one frees its
+ * environments. Archiving the provider suspends resolution for
+ * its mappings without releasing their claims; purging the
+ * provider deletes them.
+ */
+export interface SecretMappingRecord {
+	/** The unique secret mapping id */
+	id: SecretMappingId;
+	/** The name of the secret mapping. Must be unique. */
+	name: string;
+	/**
+	 * The secret provider the mapping resolves through — it
+	 * carries the store endpoint and credential.
+	 */
+	provider: SecretProviderId;
+	/**
+	 * How variable names map onto the remote store.
+	 * - Map: one remote secret holds all the names as a key ->
+	 * value map.
+	 * - Path: each name is its own remote secret under `path`.
+	 */
+	mode: SecretMappingMode;
+	/**
+	 * For Vault providers, the KV v2 location: `mount/sub/path`.
+	 * In Map mode the secret at `sub/path` holds the map; in Path
+	 * mode each name is read at `sub/path/{name}` (`sub/path` may
+	 * be omitted to read names directly under the mount).
+	 * For Barbican providers, the name of the secret holding the
+	 * map (Map mode), or the prefix prepended to each name
+	 * (Path mode, may be empty).
+	 */
+	path: string;
+	/**
+	 * Path mode, Vault providers only:
+	 * The key within each fetched KV secret holding the value.
+	 * Default: `value`.
+	 */
+	field?: string;
+	/**
+	 * The secret environments this mapping serves. An environment
+	 * can be claimed by at most one mapping.
+	 */
+	environments: string[];
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [BatchDeleteSecretMappings]. */
+export type BatchDeleteSecretMappingsResponse = SecretMappingRecord[];
 
 /** The available kinds of external secret providers. */
 export enum SecretProviderKind {
@@ -658,32 +745,14 @@ export enum SecretProviderKind {
 	Barbican = "Barbican",
 }
 
-/** How a secret provider maps variable names onto its store. */
-export enum SecretProviderMode {
-	/**
-	 * One remote secret holds every name as a key -> value map
-	 * (Vault: the KV secret's data; Barbican: a JSON object or
-	 * `KEY=VALUE` lines payload). One fetch per TTL serves all
-	 * names, including misses.
-	 */
-	Map = "Map",
-	/**
-	 * Each name is its own remote secret under `path` (Vault: the
-	 * KV secret at `path/{name}`, reading `field`; Barbican: the
-	 * payload of the secret named `{path}{name}`).
-	 */
-	Path = "Path",
-}
-
 /**
  * An external secret manager resolved during file interpolation.
  * 
- * A provider claims one or more secret environments; a captured
- * variable resolves per requested environment in the usual order
- * (later environments win), with local secrets in an environment
- * taking precedence over the provider claiming it. An environment
- * can be claimed by at most one provider, so the resolution order
- * is always unambiguous.
+ * The provider is the connection: the store endpoint and one
+ * credential. Which remote locations serve which secret
+ * environments is configured per
+ * [crate::entities::secret_mapping::SecretMappingRecord], so one
+ * credential serves any number of paths on the same store.
  * 
  * The provider credential is either stored on the database,
  * envelope encrypted under an encryption key (the default), or
@@ -703,18 +772,6 @@ export interface SecretProviderRecord {
 	 * - Barbican
 	 */
 	kind: SecretProviderKind;
-	/**
-	 * How variable names map onto the remote store.
-	 * - Map: one remote secret holds all the names as a key ->
-	 * value map.
-	 * - Path: each name is its own remote secret under `path`.
-	 */
-	mode: SecretProviderMode;
-	/**
-	 * The secret environments this provider serves. An environment
-	 * can be claimed by at most one active provider.
-	 */
-	environments: string[];
 	/**
 	 * For Vault providers, the server address,
 	 * eg. `https://vault.example.com:8200`.
@@ -759,22 +816,6 @@ export interface SecretProviderRecord {
 	 */
 	token_path?: string;
 	/**
-	 * For Vault providers, the KV v2 location: `mount/sub/path`.
-	 * In Map mode the secret at `sub/path` holds the map; in Path
-	 * mode each name is read at `sub/path/{name}` (`sub/path` may
-	 * be omitted to read names directly under the mount).
-	 * For Barbican providers, the name of the secret holding the
-	 * map (Map mode), or the prefix prepended to each name
-	 * (Path mode, may be empty).
-	 */
-	path: string;
-	/**
-	 * Path mode, Vault providers only:
-	 * The key within each fetched KV secret holding the value.
-	 * Default: `value`.
-	 */
-	field?: string;
-	/**
 	 * How long fetched values are served from the Core memory
 	 * cache before being fetched again, in seconds.
 	 */
@@ -782,8 +823,9 @@ export interface SecretProviderRecord {
 	/**
 	 * When the secret provider was archived (moved to the archive
 	 * by a delete), as ISO8601 timestamp. Null for active
-	 * providers. Archived providers release their environment
-	 * claims and are not used for interpolation until restored.
+	 * providers. Archived providers are not used for
+	 * interpolation until restored; their mappings keep their
+	 * environment claims.
 	 */
 	archived?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
@@ -1031,6 +1073,9 @@ export type CreateNodeResponse = NodeEntity;
 /** Response for [CreatePolicy]. */
 export type CreatePolicyResponse = PolicyRecord;
 
+/** Response for [CreateSecretMapping]. */
+export type CreateSecretMappingResponse = SecretMappingRecord;
+
 /** Response for [CreateSecretProvider]. */
 export type CreateSecretProviderResponse = SecretProviderRecord;
 
@@ -1063,6 +1108,9 @@ export type DeleteOnboardingKeyResponse = OnboardingKeyRecord;
 
 /** Response for [DeletePolicy]. */
 export type DeletePolicyResponse = PolicyRecord;
+
+/** Response for [DeleteSecretMapping]. */
+export type DeleteSecretMappingResponse = SecretMappingRecord;
 
 /** Response for [DeleteSecretProvider]. */
 export type DeleteSecretProviderResponse = SecretProviderRecord;
@@ -1123,9 +1171,14 @@ export interface EnvironmentEntity {
 	/** The policies granting access to the environment */
 	policies: PolicyId[];
 	/**
-	 * The secret provider claiming the environment, if any.
+	 * The secret mapping claiming the environment, if any.
 	 * Names not matched by a local secret in the environment
 	 * resolve through it during interpolation.
+	 */
+	mapping?: SecretMappingId;
+	/**
+	 * The secret provider the claiming mapping resolves through,
+	 * if any (derived from `mapping`).
 	 */
 	provider?: SecretProviderId;
 	/**
@@ -1185,6 +1238,9 @@ export interface SecretListItem {
 
 /** Response for [GetSecretInfo]. */
 export type GetSecretInfoResponse = SecretListItem;
+
+/** Response for [GetSecretMapping]. */
+export type GetSecretMappingResponse = SecretMappingRecord;
 
 /** Response for [GetSecretProvider]. */
 export type GetSecretProviderResponse = SecretProviderRecord;
@@ -1460,6 +1516,7 @@ export enum LogTargetKind {
 	 */
 	Environment = "Environment",
 	SecretProvider = "SecretProvider",
+	SecretMapping = "SecretMapping",
 	FilesystemProvider = "FilesystemProvider",
 	EncryptionKey = "EncryptionKey",
 	Checkpoint = "Checkpoint",
@@ -1532,6 +1589,9 @@ export type ListOnboardingKeysResponse = OnboardingKeyRecord[];
 
 /** Response for [ListPolicies]. */
 export type ListPoliciesResponse = PolicyRecord[];
+
+/** Response for [ListSecretMappings]. */
+export type ListSecretMappingsResponse = SecretMappingRecord[];
 
 /** Response for [ListSecretProviders]. */
 export type ListSecretProvidersResponse = SecretProviderRecord[];
@@ -1660,6 +1720,9 @@ export type UpdateSecretDataResponse = SecretEntity;
 /** Response for [UpdateSecretEncryptionKey]. */
 export type UpdateSecretEncryptionKeyResponse = SecretEntity;
 
+/** Response for [UpdateSecretMapping]. */
+export type UpdateSecretMappingResponse = SecretMappingRecord;
+
 /** Response for [UpdateSecretProviderEncryptionKey]. */
 export type UpdateSecretProviderEncryptionKeyResponse = SecretProviderRecord;
 
@@ -1745,6 +1808,15 @@ export interface BatchDeleteOnboardingKeys {
 export interface BatchDeletePolicies {
 	/** The policy IDs */
 	ids: PolicyId[];
+}
+
+/**
+ * Batch delete secret mappings. Admin only.
+ * Response: [BatchDeleteSecretMappingsResponse].
+ */
+export interface BatchDeleteSecretMappings {
+	/** The secret mapping IDs */
+	ids: SecretMappingId[];
 }
 
 /**
@@ -2218,25 +2290,56 @@ export interface CreateSecret {
 }
 
 /**
- * Create a secret provider. The provider config / credentials
+ * Create a secret mapping: one resolution rule on a secret
+ * provider — which remote location (mode + path) serves which
+ * secret environments. The mapping is verified against the
+ * remote store before it is created. Admin only.
+ * Response: [CreateSecretMappingResponse].
+ */
+export interface CreateSecretMapping {
+	/** The name of the secret mapping */
+	name: string;
+	/** The secret provider the mapping resolves through. */
+	provider: SecretProviderId;
+	/**
+	 * How variable names map onto the remote store.
+	 * Default: `Map`.
+	 */
+	mode?: SecretMappingMode;
+	/**
+	 * For Vault providers (required), the KV v2 location:
+	 * `mount/sub/path` (Map mode requires the full location of
+	 * the map secret, Path mode may pass just the mount).
+	 * For Barbican providers, the name of the secret holding the
+	 * map (Map mode, required), or the prefix prepended to each
+	 * name (Path mode, may be empty).
+	 */
+	path?: string;
+	/**
+	 * Path mode, Vault providers only (optional). The key within
+	 * each fetched KV secret holding the value. Default: `value`.
+	 */
+	field?: string;
+	/**
+	 * The secret environments this mapping serves. An environment
+	 * can be claimed by at most one mapping.
+	 */
+	environments?: string[];
+}
+
+/**
+ * Create a secret provider: the connection (endpoint +
+ * credential) secret mappings resolve through. The credentials
  * are verified against the remote store before the provider is
- * created. Admin only. Response: [CreateSecretProviderResponse].
+ * created; add mappings afterwards with
+ * [crate::api::write::CreateSecretMapping].
+ * Admin only. Response: [CreateSecretProviderResponse].
  */
 export interface CreateSecretProvider {
 	/** The name of the secret provider */
 	name: string;
 	/** The kind of secret provider */
 	kind: SecretProviderKind;
-	/**
-	 * How variable names map onto the remote store.
-	 * Default: `Map`.
-	 */
-	mode?: SecretProviderMode;
-	/**
-	 * The secret environments this provider serves. An environment
-	 * can be claimed by at most one active provider.
-	 */
-	environments?: string[];
 	/**
 	 * For Vault kind (required), the server address,
 	 * eg. `https://vault.example.com:8200`.
@@ -2277,20 +2380,6 @@ export interface CreateSecretProvider {
 	 * `token_path` is required.
 	 */
 	token_path?: string;
-	/**
-	 * For Vault kind, the KV v2 location: `mount/sub/path`
-	 * (Map mode requires the full location of the map secret,
-	 * Path mode may pass just the mount).
-	 * For Barbican kind, the name of the secret holding the map
-	 * (Map mode, required), or the prefix prepended to each name
-	 * (Path mode, may be empty).
-	 */
-	path?: string;
-	/**
-	 * Path mode, Vault kind only (optional). The key within each
-	 * fetched KV secret holding the value. Default: `value`.
-	 */
-	field?: string;
 	/**
 	 * How long fetched values are served from the Core memory
 	 * cache before being fetched again, in seconds.
@@ -2433,12 +2522,25 @@ export interface DeleteSecret {
 }
 
 /**
+ * Delete a secret mapping, freeing its environments (they
+ * resolve local-only again). Mappings are configuration and
+ * delete directly, without an archive stop. Admin only.
+ * Response: [DeleteSecretMappingResponse].
+ */
+export interface DeleteSecretMapping {
+	/** The secret mapping id */
+	id: SecretMappingId;
+}
+
+/**
  * Delete a secret provider. Response: [DeleteSecretProviderResponse].
  * 
- * An active secret provider is moved to the archive, releasing
- * its environment claims, from which it can be restored
- * ([RestoreSecretProvider]) or deleted again. Deleting an already
- * archived provider removes it permanently. Admin only.
+ * An active secret provider is moved to the archive, from which
+ * it can be restored ([RestoreSecretProvider]) or deleted again.
+ * While archived, its mappings stop resolving but keep their
+ * environment claims. Deleting an already archived provider
+ * removes it permanently, deleting its mappings (and freeing
+ * their environments). Admin only.
  */
 export interface DeleteSecretProvider {
 	/** The secret provider id */
@@ -2552,6 +2654,8 @@ export interface GetCountsResponse {
 	secrets: number;
 	/** Active secret providers. */
 	secret_providers: number;
+	/** The number of secret mappings */
+	secret_mappings: number;
 	/** Active filesystem providers. */
 	filesystem_providers: number;
 	/** Active encryption keys. */
@@ -2674,6 +2778,15 @@ export interface GetSecret {
 export interface GetSecretInfo {
 	/** The secret id */
 	id: SecretId;
+}
+
+/**
+ * Get a secret mapping.
+ * Response: [GetSecretMappingResponse].
+ */
+export interface GetSecretMapping {
+	/** The secret mapping id */
+	id: SecretMappingId;
 }
 
 /** Get a secret provider. Response: [GetSecretProviderResponse]. */
@@ -3089,6 +3202,30 @@ export interface ListPolicies {
 	page?: number;
 }
 
+/**
+ * List secret mappings.
+ * Response: [ListSecretMappingsResponse].
+ */
+export interface ListSecretMappings {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `50`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+	/**
+	 * Only list mappings on this secret provider.
+	 * Default: no provider filter.
+	 */
+	provider?: SecretProviderId;
+}
+
 /** List secret providers. Response: [ListSecretProvidersResponse]. */
 export interface ListSecretProviders {
 	/**
@@ -3318,11 +3455,10 @@ export interface RestoreSecret {
 }
 
 /**
- * Restore an archived secret provider, re-claiming its
- * environments. The restore fails if another provider claimed
- * any of them in the meantime; edit that provider's
- * environments first. If an active provider took the name, the
- * restored provider is renamed with a ` (restored)` suffix.
+ * Restore an archived secret provider: its mappings resolve
+ * again (they kept their environment claims through the
+ * archive). If an active provider took the name, the restored
+ * provider is renamed with a ` (restored)` suffix.
  * Admin only. Response: [RestoreSecretProviderResponse].
  */
 export interface RestoreSecretProvider {
@@ -3441,6 +3577,8 @@ export interface SearchResponse {
 	 * hydrated in search results.
 	 */
 	filesystem_providers: FilesystemProviderRecord[];
+	/** Secret mappings whose name matches. */
+	secret_mappings: SecretMappingRecord[];
 	filesystems: FilesystemRecord[];
 	nodes: NodeListItem[];
 	policies: PolicyRecord[];
@@ -3500,9 +3638,30 @@ export interface TestFilesystemProviderResponse {
 }
 
 /**
- * Test a secret provider against its remote store, bypassing the
- * cache. Map mode fetches the map and returns the names it holds;
- * Path mode verifies authentication. Admin only.
+ * Test a secret mapping against its provider's remote store,
+ * bypassing the cache. Map mode fetches the map and returns the
+ * names it holds; Path mode verifies authentication. Admin only.
+ * Response: [TestSecretMappingResponse].
+ */
+export interface TestSecretMapping {
+	/** The secret mapping ID */
+	id: SecretMappingId;
+}
+
+/** Response for [TestSecretMapping]. */
+export interface TestSecretMappingResponse {
+	/**
+	 * Map mode: the names held by the remote map.
+	 * Path mode: empty (only authentication is verified).
+	 */
+	names: string[];
+}
+
+/**
+ * Test a secret provider against its remote store: verifies the
+ * endpoint and credential authenticate. Use
+ * [crate::api::write::TestSecretMapping] to test a mapping's
+ * remote location. Admin only.
  * Response: [TestSecretProviderResponse].
  */
 export interface TestSecretProvider {
@@ -3510,13 +3669,11 @@ export interface TestSecretProvider {
 	id: SecretProviderId;
 }
 
-/** Response for [TestSecretProvider]. */
+/**
+ * Response for [TestSecretProvider]: the probe succeeded if the
+ * request did.
+ */
 export interface TestSecretProviderResponse {
-	/**
-	 * Map mode: the names held by the remote map.
-	 * Path mode: empty (only authentication is verified).
-	 */
-	names: string[];
 }
 
 /**
@@ -3981,8 +4138,35 @@ export interface UpdateSecretEncryptionKey {
 }
 
 /**
+ * Update a secret mapping. Fields left null are unchanged.
+ * Updating drops the mapping's cached values. Admin only.
+ * Response: [UpdateSecretMappingResponse].
+ */
+export interface UpdateSecretMapping {
+	/** The secret mapping ID */
+	id: SecretMappingId;
+	/** The name of the secret mapping */
+	name?: string;
+	/** Move the mapping onto another secret provider. */
+	provider?: SecretProviderId;
+	/** Update how variable names map onto the remote store. */
+	mode?: SecretMappingMode;
+	/** Update the remote location names resolve under. */
+	path?: string;
+	/**
+	 * Path mode, Vault providers only. Update the key within each
+	 * fetched KV secret holding the value. An empty string clears
+	 * it (back to the `value` default).
+	 */
+	field?: string;
+	/** Replace the secret environments this mapping serves. */
+	environments?: string[];
+}
+
+/**
  * Update a secret provider. Fields left null are unchanged.
- * Updating drops the provider's cached values. Admin only.
+ * Updating drops the cached values of the provider's mappings.
+ * Admin only.
  * Response: [UpdateSecretProviderResponse].
  */
 export interface UpdateSecretProvider {
@@ -3990,10 +4174,6 @@ export interface UpdateSecretProvider {
 	id: SecretProviderId;
 	/** The name of the secret provider */
 	name?: string;
-	/** Update how variable names map onto the remote store. */
-	mode?: SecretProviderMode;
-	/** Replace the secret environments this provider serves. */
-	environments?: string[];
 	/** Update the remote store endpoint. */
 	endpoint?: string;
 	/** Barbican kind only. Update the Keystone identity endpoint. */
@@ -4022,13 +4202,6 @@ export interface UpdateSecretProvider {
 	 * credential. Cannot be combined with `credential`.
 	 */
 	token_path?: string;
-	/** Update the remote location names resolve under. */
-	path?: string;
-	/**
-	 * Path mode, Vault kind only. Update the key within each
-	 * fetched KV secret holding the value.
-	 */
-	field?: string;
 	/**
 	 * Update how long fetched values are served from the Core
 	 * memory cache, in seconds.
@@ -4098,6 +4271,8 @@ export type ReadRequest =
 	| { type: "ListEnvironments", params: ListEnvironments }
 	| { type: "GetEnvironment", params: GetEnvironment }
 	| { type: "ListArchivedSecrets", params: ListArchivedSecrets }
+	| { type: "ListSecretMappings", params: ListSecretMappings }
+	| { type: "GetSecretMapping", params: GetSecretMapping }
 	| { type: "ListSecretProviders", params: ListSecretProviders }
 	| { type: "ListArchivedSecretProviders", params: ListArchivedSecretProviders }
 	| { type: "GetSecretProvider", params: GetSecretProvider }
@@ -4218,6 +4393,11 @@ export type WriteRequest =
 	| { type: "DeleteFilesystemProvider", params: DeleteFilesystemProvider }
 	| { type: "BatchDeleteFilesystemProviders", params: BatchDeleteFilesystemProviders }
 	| { type: "RestoreFilesystemProvider", params: RestoreFilesystemProvider }
+	| { type: "CreateSecretMapping", params: CreateSecretMapping }
+	| { type: "UpdateSecretMapping", params: UpdateSecretMapping }
+	| { type: "TestSecretMapping", params: TestSecretMapping }
+	| { type: "DeleteSecretMapping", params: DeleteSecretMapping }
+	| { type: "BatchDeleteSecretMappings", params: BatchDeleteSecretMappings }
 	| { type: "CreateSecretProvider", params: CreateSecretProvider }
 	| { type: "UpdateSecretProvider", params: UpdateSecretProvider }
 	| { type: "UpdateSecretProviderEncryptionKey", params: UpdateSecretProviderEncryptionKey }

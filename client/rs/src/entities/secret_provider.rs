@@ -8,12 +8,11 @@ use crate::entities::{
 
 /// An external secret manager resolved during file interpolation.
 ///
-/// A provider claims one or more secret environments; a captured
-/// variable resolves per requested environment in the usual order
-/// (later environments win), with local secrets in an environment
-/// taking precedence over the provider claiming it. An environment
-/// can be claimed by at most one provider, so the resolution order
-/// is always unambiguous.
+/// The provider is the connection: the store endpoint and one
+/// credential. Which remote locations serve which secret
+/// environments is configured per
+/// [crate::entities::secret_mapping::SecretMappingRecord], so one
+/// credential serves any number of paths on the same store.
 ///
 /// The provider credential is either stored on the database,
 /// envelope encrypted under an encryption key (the default), or
@@ -33,14 +32,6 @@ pub struct SecretProviderRecord {
   /// - Vault (also OpenBao)
   /// - Barbican
   pub kind: SecretProviderKind,
-  /// How variable names map onto the remote store.
-  /// - Map: one remote secret holds all the names as a key ->
-  ///   value map.
-  /// - Path: each name is its own remote secret under `path`.
-  pub mode: SecretProviderMode,
-  /// The secret environments this provider serves. An environment
-  /// can be claimed by at most one active provider.
-  pub environments: Vec<String>,
   /// For Vault providers, the server address,
   /// eg. `https://vault.example.com:8200`.
   /// For Barbican providers, the Key Manager endpoint,
@@ -72,25 +63,14 @@ pub struct SecretProviderRecord {
   /// containing the application credential secret.
   /// Null when an inline credential is stored instead.
   pub token_path: Option<String>,
-  /// For Vault providers, the KV v2 location: `mount/sub/path`.
-  /// In Map mode the secret at `sub/path` holds the map; in Path
-  /// mode each name is read at `sub/path/{name}` (`sub/path` may
-  /// be omitted to read names directly under the mount).
-  /// For Barbican providers, the name of the secret holding the
-  /// map (Map mode), or the prefix prepended to each name
-  /// (Path mode, may be empty).
-  pub path: String,
-  /// Path mode, Vault providers only:
-  /// The key within each fetched KV secret holding the value.
-  /// Default: `value`.
-  pub field: Option<String>,
   /// How long fetched values are served from the Core memory
   /// cache before being fetched again, in seconds.
   pub cache_ttl_secs: U64,
   /// When the secret provider was archived (moved to the archive
   /// by a delete), as ISO8601 timestamp. Null for active
-  /// providers. Archived providers release their environment
-  /// claims and are not used for interpolation until restored.
+  /// providers. Archived providers are not used for
+  /// interpolation until restored; their mappings keep their
+  /// environment claims.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
@@ -134,34 +114,4 @@ pub enum SecretProviderKind {
   /// by name, authenticated against Keystone with an application
   /// credential.
   Barbican,
-}
-
-/// How a secret provider maps variable names onto its store.
-#[typeshare]
-#[derive(
-  Debug,
-  Clone,
-  Copy,
-  PartialEq,
-  Eq,
-  Hash,
-  Default,
-  Serialize,
-  Deserialize,
-  Display,
-  EnumString,
-  AsRefStr,
-)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub enum SecretProviderMode {
-  /// One remote secret holds every name as a key -> value map
-  /// (Vault: the KV secret's data; Barbican: a JSON object or
-  /// `KEY=VALUE` lines payload). One fetch per TTL serves all
-  /// names, including misses.
-  #[default]
-  Map,
-  /// Each name is its own remote secret under `path` (Vault: the
-  /// KV secret at `path/{name}`, reading `field`; Barbican: the
-  /// payload of the secret named `{path}{name}`).
-  Path,
 }

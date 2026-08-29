@@ -4,10 +4,8 @@ import {
   CreateSecretProviderValues,
   CredentialSource,
   KIND_MODULES,
-  MODE_DESCRIPTIONS,
   kindValidators,
 } from "@/secret-provider";
-import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {
   ActionIcon,
@@ -33,8 +31,6 @@ import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/encryption-key";
 const EMPTY_DRAFT: CreateSecretProviderValues = {
   name: "",
   kind: Types.SecretProviderKind.Vault,
-  mode: Types.SecretProviderMode.Map,
-  environments: [],
   cache_ttl_secs: "120",
   endpoint: "",
   auth_endpoint: "",
@@ -43,8 +39,6 @@ const EMPTY_DRAFT: CreateSecretProviderValues = {
   credential: "",
   encryption_key: "",
   token_path: "",
-  path: "",
-  field: "",
 };
 
 export default function CreateSecretProvider() {
@@ -54,7 +48,7 @@ export default function CreateSecretProvider() {
   // lives here (persisted) and is restored when reopened. The
   // credential itself is never persisted.
   const [draft, setDraft] = useLocalStorage<CreateSecretProviderValues>({
-    key: "create-secret-provider-draft-v2",
+    key: "create-secret-provider-draft-v3",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -72,7 +66,11 @@ export default function CreateSecretProvider() {
           Create Provider
         </Button>
       </Popover.Target>
-      <Popover.Dropdown p="1rem">
+      <Popover.Dropdown
+        p="1rem"
+        mah="calc(100vh - 300px)"
+        style={{ overflowY: "auto" }}
+      >
         <CreateSecretProviderForm
           close={close}
           draft={draft}
@@ -101,14 +99,13 @@ function CreateSecretProviderForm({
           message: "Created secret provider.",
           color: "green",
         });
-        inv(["ListSecretProviders"], ["ListEnvironments"]);
+        inv(["ListSecretProviders"]);
         setDraft(EMPTY_DRAFT);
         close();
       },
     },
   );
   const [kind, setKind] = useState(draft.kind);
-  const [mode, setMode] = useState(draft.mode);
   const [credentialSource, setCredentialSource] = useState<CredentialSource>(
     draft.credential_source ?? "Database",
   );
@@ -141,7 +138,6 @@ function CreateSecretProviderForm({
     form.resetDirty(EMPTY_DRAFT);
     setDraft(EMPTY_DRAFT);
     setKind(EMPTY_DRAFT.kind);
-    setMode(EMPTY_DRAFT.mode);
     setCredentialSource(EMPTY_DRAFT.credential_source);
   };
 
@@ -151,9 +147,6 @@ function CreateSecretProviderForm({
     <Stack
       gap="md"
       onClick={(e) => e.stopPropagation()}
-      mah="calc(100vh - 300px)"
-      pr="8px"
-      style={{ overflowY: "auto" }}
       renderRoot={(props) => (
         <form
           {...props}
@@ -161,8 +154,6 @@ function CreateSecretProviderForm({
             createSecretProvider({
               name: values.name,
               kind: values.kind,
-              mode: values.mode,
-              environments: values.environments,
               endpoint: values.endpoint,
               auth_endpoint: values.auth_endpoint || undefined,
               credential_id: values.credential_id || undefined,
@@ -178,8 +169,6 @@ function CreateSecretProviderForm({
                 values.credential_source === "File"
                   ? values.token_path
                   : undefined,
-              path: values.path || undefined,
-              field: values.field || undefined,
               // `0` (cache off) is meaningful: only an empty
               // input falls back to the server default.
               cache_ttl_secs:
@@ -204,6 +193,11 @@ function CreateSecretProviderForm({
           </ActionIcon>
         </Tooltip>
       </Group>
+      <Text size="sm" c="dimmed">
+        The provider is the connection: endpoint and credential. Which
+        remote locations serve which environments is configured per
+        Mapping, created after the provider.
+      </Text>
       <TextInput
         {...form.getInputProps("name")}
         withAsterisk
@@ -233,32 +227,7 @@ function CreateSecretProviderForm({
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />
-      <Select
-        {...form.getInputProps("mode")}
-        onChange={(value) => {
-          if (value) {
-            form.setFieldValue("mode", value as Types.SecretProviderMode);
-            setMode(value as Types.SecretProviderMode);
-          }
-        }}
-        label="Mode"
-        description={MODE_DESCRIPTIONS[mode]}
-        key={form.key("mode")}
-        data={Object.values(Types.SecretProviderMode).map((value) => ({
-          value,
-          label: fmtUpperCamelcase(value),
-        }))}
-        allowDeselect={false}
-        comboboxProps={{ withinPortal: false }}
-      />
-      <EnvironmentMultiSelector
-        {...form.getInputProps("environments")}
-        label="Environments"
-        description="The secret environments the provider serves. An environment can only be served by one provider."
-        key={form.key("environments")}
-        comboboxProps={{ withinPortal: false }}
-      />
-      {KindModule && <KindModule.Fields form={form} mode={mode} />}
+      {KindModule && <KindModule.Fields form={form} />}
       <Select
         {...form.getInputProps("credential_source")}
         onChange={(value) => {
@@ -306,7 +275,7 @@ function CreateSecretProviderForm({
       <NumberInput
         {...form.getInputProps("cache_ttl_secs")}
         label="Cache TTL (seconds)"
-        description="How long fetched values are served from the Core memory cache"
+        description="How long values fetched by the provider's mappings are served from the Core memory cache"
         min={0}
         key={form.key("cache_ttl_secs")}
       />

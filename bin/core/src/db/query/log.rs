@@ -118,6 +118,7 @@ pub async fn target_name(
     // Environments are names already.
     LogTargetKind::Environment => return Ok(None),
     LogTargetKind::SecretProvider => ("secret_providers", "name"),
+    LogTargetKind::SecretMapping => ("secret_mappings", "name"),
     LogTargetKind::FilesystemProvider => {
       ("filesystem_providers", "name")
     }
