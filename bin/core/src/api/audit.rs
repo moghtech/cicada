@@ -8,20 +8,38 @@
 //! task and never fails the request: a failure to record is logged
 //! and dropped.
 
-use cicada_client::entities::{
-  ClientType,
-  log::{LogOperation, LogTargetKind},
-  typeid::ResourceId,
+use cicada_client::{
+  api::read::{FindNode, FindNodeWithPath},
+  entities::{
+    ClientType,
+    log::{LogOperation, LogTargetKind},
+    node::NodeKind,
+    typeid::ResourceId,
+  },
 };
 use uuid::Uuid;
 
 use crate::{
   auth::middleware::Client,
-  db::query::log::{
-    CreateLogQuery, create_log, node_audit_info, target_archived,
-    target_name,
+  db::query::{
+    log::{
+      CreateLogQuery, create_log, node_audit_info, target_archived,
+      target_name,
+    },
+    node as node_query,
   },
 };
+
+/// A node referenced indirectly by a read request, carrying the
+/// request's own lookup parameters. Resolved to the node row in
+/// the audit task, so the record targets the individual node
+/// rather than just its filesystem.
+pub enum NodeLocator {
+  /// FindNode: filesystem + inode / parent + name.
+  Find(FindNode),
+  /// FindNodeWithPath: filesystem + path.
+  Path(FindNodeWithPath),
+}
 
 /// A resource a request addresses, extracted from the request
 /// before it resolves.
@@ -32,6 +50,13 @@ pub struct AuditTarget {
   /// Overrides the request's operation class on this target's
   /// record: set to Archive when a delete turned out to archive.
   operation: Option<LogOperation>,
+  /// Set for node targets referenced indirectly, see
+  /// [NodeLocator].
+  locator: Option<NodeLocator>,
+  /// The owning filesystem, recorded on node targeted rows so the
+  /// filesystem target filter surfaces them. Filled by enrichment
+  /// for id referenced nodes.
+  filesystem: Option<Uuid>,
 }
 
 impl AuditTarget {
@@ -46,6 +71,8 @@ impl AuditTarget {
       id: Some(Uuid::from_u128(id.to_u128().ok()?)),
       name: None,
       operation: None,
+      locator: None,
+      filesystem: None,
     })
   }
 
@@ -67,9 +94,40 @@ impl AuditTarget {
       id: None,
       name: Some(name.into()),
       operation: None,
+      locator: None,
+      filesystem: None,
     })
   }
 
+  /// A node target referenced by name (creates), carrying the
+  /// owning filesystem for the filesystem target filter.
+  pub fn node_name<T: ResourceId>(
+    name: impl Into<String>,
+    filesystem: &T,
+  ) -> Option<AuditTarget> {
+    Some(AuditTarget {
+      kind: LogTargetKind::Node,
+      id: None,
+      name: Some(name.into()),
+      operation: None,
+      locator: None,
+      filesystem: filesystem.to_u128().ok().map(Uuid::from_u128),
+    })
+  }
+
+  /// A node target referenced indirectly (FindNode /
+  /// FindNodeWithPath), resolved to the node row when the record
+  /// is written.
+  pub fn node(locator: NodeLocator) -> Option<AuditTarget> {
+    Some(AuditTarget {
+      kind: LogTargetKind::Node,
+      id: None,
+      name: None,
+      operation: None,
+      locator: Some(locator),
+      filesystem: None,
+    })
+  }
 }
 
 /// Records one audit log per target (one target-less log for
@@ -112,9 +170,7 @@ pub fn record(
     // Deletes of archivable kinds archive on the first pass and
     // only remove permanently when already archived, so which one
     // happened is only known now: a target still present in
-    // archived state was archived by this request. Refined before
-    // enrichment, so satellite targets it appends (a deleted
-    // node's owning filesystem) keep the request's own class.
+    // archived state was archived by this request.
     let mut targets = targets;
     if operation == LogOperation::Delete && error.is_none() {
       for target in &mut targets {
@@ -133,11 +189,14 @@ pub fn record(
         }
       }
     }
-    let targets = enrich(targets).await;
+    // Folder reads carry no file contents and are not recorded.
+    let Some(targets) = enrich(operation, targets).await else {
+      return;
+    };
     // A request addressing no particular resource still gets one
     // (target-less) record.
     let targets = if targets.is_empty() {
-      vec![(operation, None, None, None)]
+      vec![(operation, None, None, None, None)]
     } else {
       targets
         .into_iter()
@@ -147,11 +206,19 @@ pub fn record(
             Some(target.kind),
             target.id,
             target.name,
+            target.filesystem,
           )
         })
         .collect()
     };
-    for (operation, target_type, target_id, target_name) in targets {
+    for (
+      operation,
+      target_type,
+      target_id,
+      target_name,
+      target_filesystem,
+    ) in targets
+    {
       let create = CreateLogQuery {
         operation,
         method: method.clone(),
@@ -161,6 +228,7 @@ pub fn record(
         target_type,
         target_id,
         target_name,
+        target_filesystem,
         error: error.clone(),
       };
       if let Err(e) = create_log(create).await {
@@ -175,10 +243,74 @@ pub fn record(
 
 /// Targets referenced by id alone get a name snapshot, so records
 /// stay readable (and term searchable) after the resource is gone.
-/// Node targets also add a target for the owning filesystem, so
-/// filtering by a filesystem surfaces the operations on its nodes.
-async fn enrich(mut targets: Vec<AuditTarget>) -> Vec<AuditTarget> {
-  let mut filesystems = Vec::new();
+/// Node locators (FindNode / FindNodeWithPath) resolve to the node
+/// row the request addressed, so the record carries the individual
+/// node rather than just the filesystem. Node targets get their
+/// owning filesystem filled in (`target_filesystem`), which the
+/// ListLogs target filter matches — filtering by a filesystem
+/// surfaces the operations on its nodes without extra rows.
+///
+/// Returns None when the request read a folder: folder reads carry
+/// no file contents and are not recorded at all.
+async fn enrich(
+  operation: LogOperation,
+  mut targets: Vec<AuditTarget>,
+) -> Option<Vec<AuditTarget>> {
+  for target in &mut targets {
+    let Some(locator) = target.locator.take() else {
+      continue;
+    };
+    let (fallback_name, filesystem) = match &locator {
+      NodeLocator::Find(r) => {
+        (r.name.clone(), r.filesystem.clone())
+      }
+      NodeLocator::Path(r) => (
+        Some(r.path.display().to_string()),
+        r.filesystem.clone(),
+      ),
+    };
+    let found = match locator {
+      NodeLocator::Find(r) => node_query::find_node(r).await,
+      NodeLocator::Path(r) => {
+        node_query::find_node_with_path(r).await
+      }
+    };
+    match found {
+      Ok(node) => {
+        if node.kind == NodeKind::Folder
+          && operation == LogOperation::Read
+        {
+          return None;
+        }
+        target.id = node.id.to_u128().ok().map(Uuid::from_u128);
+        target.name = Some(node.name);
+        target.filesystem =
+          node.filesystem.to_u128().ok().map(Uuid::from_u128);
+      }
+      // Expected when the request itself failed: no node matches
+      // the parameters. Keep what the request carried — the name
+      // / path and the filesystem — so the attempt stays visible;
+      // with not even a name to fall back on, target the
+      // filesystem itself.
+      Err(_) => {
+        let filesystem =
+          filesystem.to_u128().ok().map(Uuid::from_u128);
+        match fallback_name {
+          Some(name) => {
+            target.name = Some(name);
+            target.filesystem = filesystem;
+          }
+          None => {
+            target.kind = LogTargetKind::Filesystem;
+            target.id = filesystem;
+          }
+        }
+      }
+    }
+  }
+  // A locator that resolved to nothing on a malformed filesystem
+  // id has nothing to record.
+  targets.retain(|t| t.id.is_some() || t.name.is_some());
   for target in &mut targets {
     if target.name.is_some() {
       continue;
@@ -188,9 +320,12 @@ async fn enrich(mut targets: Vec<AuditTarget>) -> Vec<AuditTarget> {
     };
     if target.kind == LogTargetKind::Node {
       match node_audit_info(id).await {
-        Ok(Some((name, filesystem))) => {
+        Ok(Some((name, filesystem, folder))) => {
+          if folder && operation == LogOperation::Read {
+            return None;
+          }
           target.name = Some(name);
-          filesystems.push(filesystem);
+          target.filesystem = Some(filesystem);
         }
         // The node may legitimately be gone already.
         Ok(None) => {}
@@ -213,19 +348,5 @@ async fn enrich(mut targets: Vec<AuditTarget>) -> Vec<AuditTarget> {
       }
     }
   }
-  for filesystem in filesystems {
-    let already = targets.iter().any(|target| {
-      target.kind == LogTargetKind::Filesystem
-        && target.id == Some(filesystem)
-    });
-    if !already {
-      targets.push(AuditTarget {
-        kind: LogTargetKind::Filesystem,
-        id: Some(filesystem),
-        name: None,
-        operation: None,
-      });
-    }
-  }
-  targets
+  Some(targets)
 }

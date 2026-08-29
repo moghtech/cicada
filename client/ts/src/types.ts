@@ -1544,7 +1544,10 @@ export enum LogTargetKind {
  * The resource an audited request addressed. At least one of
  * `id` / `name` is set: requests referencing a resource by id
  * carry the id, requests referencing one by name (creates,
- * id-or-name lookups that were names) carry the name.
+ * id-or-name lookups that were names) carry the name. Node
+ * targets also carry their owning filesystem, which the ListLogs
+ * `targets` filter matches — filtering by a filesystem surfaces
+ * all activity on its nodes.
  */
 export interface LogTarget {
 	/** The kind of resource. */
@@ -1553,6 +1556,8 @@ export interface LogTarget {
 	id?: string;
 	/** The resource name, when the request referenced it by name. */
 	name?: string;
+	/** The owning filesystem, for node targets. */
+	filesystem?: FilesystemId;
 }
 
 /**
@@ -1561,10 +1566,13 @@ export interface LogTarget {
  * Every write api request is recorded; read requests are recorded
  * when they can return sensitive content (decrypted secret
  * values, file / checkpoint contents) — metadata reads (lists,
- * info lookups, version, counts, search) are not. Requests
- * addressing several resources (batch deletes, node creates)
- * produce one record per resource, so filtering by a target
- * surfaces every operation that touched it. Repeated successful
+ * info lookups, version, counts, search) and folder reads are
+ * not. Node reads target the individual node, however the
+ * request referenced it (id, inode, parent + name, or path), and
+ * carry the owning filesystem on the target. Requests addressing
+ * several resources (batch deletes) produce one record per
+ * resource, so filtering by a target surfaces every operation
+ * that touched it. Repeated successful
  * reads of the same resource by the same client within a dedupe
  * window collapse into one record with an incremented `count`
  * (`created_at` is the first read, `updated_at` the latest).
@@ -3154,7 +3162,9 @@ export interface ListLogs {
 	actors?: string[];
 	/**
 	 * Only list logs targeting these resources, as ids of any
-	 * resource type. Empty: all targets.
+	 * resource type. A filesystem id also matches the records of
+	 * its nodes (via the target's owning filesystem).
+	 * Empty: all targets.
 	 */
 	targets?: string[];
 	/**

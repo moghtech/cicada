@@ -47,7 +47,8 @@ pub async fn list_logs(
       "SELECT * FROM logs \
       WHERE (cardinality($3) = 0 OR operation = ANY($3)) \
       AND (cardinality($4) = 0 OR actor_id = ANY($4)) \
-      AND (cardinality($5) = 0 OR target_id = ANY($5)) \
+      AND (cardinality($5) = 0 OR target_id = ANY($5) \
+        OR target_filesystem = ANY($5)) \
       AND (cardinality($6) = 0 OR target_type = ANY($6)){terms_sql} \
       ORDER BY created_at DESC \
       LIMIT NULLIF($1, 0) OFFSET $2"
@@ -77,6 +78,10 @@ pub struct CreateLogQuery {
   pub target_type: Option<LogTargetKind>,
   pub target_id: Option<Uuid>,
   pub target_name: Option<String>,
+  /// The owning filesystem for node targets: the `targets` filter
+  /// matches it, so filtering by a filesystem surfaces the
+  /// operations on its nodes.
+  pub target_filesystem: Option<Uuid>,
   pub error: Option<String>,
 }
 
@@ -126,6 +131,7 @@ pub async fn create_log(
     )
     .set("target_id", body.target_id)
     .set("target_name", body.target_name)
+    .set("target_filesystem", body.target_filesystem)
     .set("error", body.error);
   insert
     .fetch_created(pool())
@@ -202,15 +208,18 @@ pub async fn target_archived(
   )
 }
 
-/// The name and owning filesystem of a node. Enriches node
-/// targeted audit records so they carry the node name and show up
-/// under the filesystem's target filter.
+/// The name, owning filesystem and folder flag of a node.
+/// Enriches node targeted audit records so they carry the node
+/// name and show up under the filesystem's target filter; the
+/// folder flag drops folder reads from the trail (only file reads
+/// return contents).
 pub async fn node_audit_info(
   id: Uuid,
-) -> mogh_error::Result<Option<(String, Uuid)>> {
+) -> mogh_error::Result<Option<(String, Uuid, bool)>> {
   Ok(
-    sqlx::query_as::<_, (String, Uuid)>(
-      "SELECT name, filesystem FROM nodes WHERE id = $1",
+    sqlx::query_as::<_, (String, Uuid, bool)>(
+      "SELECT name, filesystem, kind = 'Folder' \
+       FROM nodes WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool())

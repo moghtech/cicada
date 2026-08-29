@@ -218,13 +218,7 @@ impl WriteRequest {
 
       // ==== NODE ====
       CreateNode(r) => {
-        return [
-          AuditTarget::name(Node, &r.name),
-          AuditTarget::id(Filesystem, &r.filesystem),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        AuditTarget::node_name(&r.name, &r.filesystem)
       }
       UpdateNode(r) => AuditTarget::id(Node, &r.id),
       UpdateNodeData(r) => AuditTarget::id(Node, &r.id),
@@ -233,17 +227,9 @@ impl WriteRequest {
       }
       UpdateNodeEncryptionKey(r) => AuditTarget::id(Node, &r.id),
       RotateNodeEnvelopeKey(r) => AuditTarget::id(Node, &r.id),
-      MoveNode(r) => {
-        return [
-          AuditTarget::id(Node, &r.id),
-          r.filesystem
-            .as_ref()
-            .and_then(|fs| AuditTarget::id(Filesystem, fs)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-      }
+      // Enrichment fills the node's owning filesystem after the
+      // move, so cross filesystem moves record the destination.
+      MoveNode(r) => AuditTarget::id(Node, &r.id),
       CopyNode(r) => AuditTarget::id(Node, &r.id),
       DeleteNode(r) => AuditTarget::id(Node, &r.id),
       BatchDeleteNodes(r) => {

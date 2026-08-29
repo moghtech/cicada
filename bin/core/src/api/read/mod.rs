@@ -15,7 +15,7 @@ use crate::auth::CicadaAuthImpl;
 use crate::config::{core_config, core_keys};
 use crate::{
   api::Variant,
-  api::audit::{self, AuditTarget},
+  api::audit::{self, AuditTarget, NodeLocator},
   auth::middleware::Client,
   db::query::user::get_user,
 };
@@ -138,8 +138,10 @@ impl ReadRequest {
   /// secret values, file contents, checkpoint contents — are
   /// recorded. Metadata reads (lists, info / config lookups,
   /// version, counts, search) fire on every page view and would
-  /// drown the trail in noise. Writes are all audited, see
-  /// [WriteRequest::audit_targets](super::write).
+  /// drown the trail in noise; node reads that turn out to
+  /// address a folder are dropped at record time for the same
+  /// reason (only file reads return contents). Writes are all
+  /// audited, see [WriteRequest::audit_targets](super::write).
   fn audit_targets(&self) -> Option<Vec<AuditTarget>> {
     use LogTargetKind::*;
     use ReadRequest::*;
@@ -201,18 +203,17 @@ impl ReadRequest {
           .collect(),
         );
       }
+      // Node reads always target the individual node: indirect
+      // references (inode / parent + name / path) are resolved to
+      // the node row in the audit task, which also drops folder
+      // reads (only file reads return contents). The owning
+      // filesystem target is appended by enrichment.
       GetNode(r) => AuditTarget::id(Node, &r.id),
-      FindNode(r) => AuditTarget::id(Filesystem, &r.filesystem),
+      FindNode(r) => {
+        AuditTarget::node(NodeLocator::Find(r.clone()))
+      }
       FindNodeWithPath(r) => {
-        return Some(
-          [
-            AuditTarget::id(Filesystem, &r.filesystem),
-            AuditTarget::name(Node, r.path.display().to_string()),
-          ]
-          .into_iter()
-          .flatten()
-          .collect(),
-        );
+        AuditTarget::node(NodeLocator::Path(r.clone()))
       }
       GetCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
     };

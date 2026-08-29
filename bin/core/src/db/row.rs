@@ -563,6 +563,10 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
         kind,
         id,
         name: r.try_get("target_name")?,
+        filesystem: get_opt_id::<FilesystemId>(
+          r,
+          "target_filesystem",
+        )?,
       })
     })
     .transpose()?;

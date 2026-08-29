@@ -3082,6 +3082,7 @@ async fn logs_suite() {
     target_type: None,
     target_id: None,
     target_name: None,
+    target_filesystem: None,
     error: None,
   })
   .await
@@ -3096,6 +3097,7 @@ async fn logs_suite() {
     target_type: Some(LogTargetKind::Secret),
     target_id: None,
     target_name: Some(String::from("db-password")),
+    target_filesystem: None,
     error: None,
   })
   .await
@@ -3110,6 +3112,7 @@ async fn logs_suite() {
     target_type: Some(LogTargetKind::Filesystem),
     target_id: Some(filesystem),
     target_name: None,
+    target_filesystem: None,
     error: None,
   })
   .await
@@ -3124,6 +3127,7 @@ async fn logs_suite() {
     target_type: Some(LogTargetKind::Secret),
     target_id: Some(secret),
     target_name: None,
+    target_filesystem: None,
     error: Some(String::from("secret is in use")),
   })
   .await
@@ -3310,6 +3314,7 @@ async fn logs_suite() {
       target_type: Some(LogTargetKind::Node),
       target_id: Some(node),
       target_name: Some(String::from("notes.txt")),
+      target_filesystem: Some(filesystem),
       error: error.map(String::from),
     })
   };
@@ -3344,6 +3349,7 @@ async fn logs_suite() {
       target_type: Some(LogTargetKind::Node),
       target_id: Some(node),
       target_name: Some(String::from("notes.txt")),
+      target_filesystem: Some(filesystem),
       error: None,
     })
   };
@@ -3351,6 +3357,37 @@ async fn logs_suite() {
   let write_again = write_file().await.unwrap();
   assert_ne!(write_again.id.0, write.id.0);
   assert_eq!(write_again.count, 1);
+
+  // Node rows carry their owning filesystem in target_filesystem:
+  // the targets filter matches it, so filtering by a filesystem
+  // surfaces node activity without satellite rows, and the target
+  // surfaces the encoded filesystem id.
+  let on_filesystem = query::log::list_logs(
+    LogFilters {
+      targets: vec![filesystem],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+  )
+  .await
+  .unwrap();
+  assert!(
+    on_filesystem.iter().any(|log| log.method == "GetFilesystem")
+  );
+  let read = on_filesystem
+    .iter()
+    .find(|log| log.method == "ReadFile")
+    .expect("node read should match the filesystem filter");
+  let fs_ref = read
+    .target
+    .as_ref()
+    .unwrap()
+    .filesystem
+    .as_ref()
+    .unwrap();
+  assert!(fs_ref.0.starts_with("fs_"), "{}", fs_ref.0);
+  assert_eq!(decode_any(&fs_ref.0).unwrap(), filesystem.as_u128());
 
   // target_archived drives the Delete → Archive refinement in
   // api/audit: true only between the archiving delete and the
@@ -3404,6 +3441,69 @@ async fn logs_suite() {
         .await
         .unwrap()
     );
+  }
+
+  // node_audit_info carries the name, owning filesystem and the
+  // folder flag that drops folder reads from the trail.
+  {
+    use cicada_client::api::write::CreateFilesystem;
+
+    use crate::db::query::node::CreateNodeQuery;
+
+    let fs = query::filesystem::create_filesystem(CreateFilesystem {
+      name: String::from("logs-node-fs"),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    })
+    .await
+    .unwrap();
+    let folder = query::node::create_node(CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from("docs"),
+      kind: NodeKind::Folder,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap();
+    let file = query::node::create_node(CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent: folder.inode,
+      name: String::from("readme.md"),
+      kind: NodeKind::File,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap();
+    let fs_uuid =
+      uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
+    let folder_uuid =
+      uuid::Uuid::from_u128(decode_any(&folder.id.0).unwrap());
+    let file_uuid =
+      uuid::Uuid::from_u128(decode_any(&file.id.0).unwrap());
+    assert_eq!(
+      query::log::node_audit_info(folder_uuid).await.unwrap(),
+      Some((String::from("docs"), fs_uuid, true))
+    );
+    assert_eq!(
+      query::log::node_audit_info(file_uuid).await.unwrap(),
+      Some((String::from("readme.md"), fs_uuid, false))
+    );
+    // Clean up: archive then purge (cascades the nodes), so later
+    // suites see an unchanged db.
+    query::filesystem::delete_filesystem(fs.id.clone())
+      .await
+      .unwrap();
+    query::filesystem::delete_filesystem(fs.id).await.unwrap();
   }
 
   // Purge so later suites see an unchanged db.

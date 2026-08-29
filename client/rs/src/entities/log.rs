@@ -10,17 +10,20 @@ use crate::entities::{
 /// and what (the request method and the resource it addressed).
 /// Every write api request is recorded; read requests are recorded
 /// when they can return sensitive content (decrypted secret
-/// values, file / checkpoint contents) — metadata reads (lists,
-/// info lookups, version, counts, search) are not. Requests
-/// addressing several resources (batch deletes, node creates)
-/// produce one record per resource, so filtering by a target
-/// surfaces every operation that touched it. Repeated successful
-/// reads of the same resource by the same client within a dedupe
-/// window collapse into one record with an incremented `count`
-/// (`created_at` is the first read, `updated_at` the latest).
+/// values, file / checkpoint contents). Metadata reads (lists,
+/// info lookups, version, counts, search) and folder reads are
+/// not recorded. Node reads target the individual node, however the
+/// request referenced it (id, inode, parent + name, or path), and
+/// carry the owning filesystem on the target. Requests addressing
+/// several resources (batch deletes) produce one record per
+/// resource, so filtering by a target surfaces every operation
+/// that touched it. Repeated successful reads of the same resource
+/// by the same client within a dedupe window collapse into one record
+/// with an incremented `count`. `created_at` is the first read in 
+/// the window, `updated_at` the latest.
 ///
 /// Records never store request payloads: secret values and file
-/// contents must not leak into the audit trail.
+/// contents stay out of the audit logs.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -114,7 +117,10 @@ pub struct LogActor {
 /// The resource an audited request addressed. At least one of
 /// `id` / `name` is set: requests referencing a resource by id
 /// carry the id, requests referencing one by name (creates,
-/// id-or-name lookups that were names) carry the name.
+/// id-or-name lookups that were names) carry the name. Node
+/// targets also carry their owning filesystem, which the ListLogs
+/// `targets` filter matches — filtering by a filesystem surfaces
+/// all activity on its nodes.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -125,6 +131,8 @@ pub struct LogTarget {
   pub id: Option<String>,
   /// The resource name, when the request referenced it by name.
   pub name: Option<String>,
+  /// The owning filesystem, for node targets.
+  pub filesystem: Option<crate::entities::filesystem::FilesystemId>,
 }
 
 /// The kinds of resources an audited request can address.
