@@ -153,42 +153,7 @@ pub async fn get_client_from_auth(
       }
     }
     RequestAuthentication::KeyAndSecret { key, secret } => {
-      let key = find_api_key(key).await?;
-
-      if !key.enabled {
-        return Err(
-          anyhow!("Invalid client credentials")
-            .status_code(StatusCode::UNAUTHORIZED),
-        );
-      }
-
-      if let Some(expires) = key.expires
-        && expires < chrono::Utc::now()
-      {
-        return Err(
-          anyhow!("Invalid client credentials")
-            .status_code(StatusCode::UNAUTHORIZED),
-        );
-      }
-
-      let Some(secret_hash) = key.secret else {
-        return Err(
-          anyhow!("Invalid client credentials")
-            .status_code(StatusCode::UNAUTHORIZED),
-        );
-      };
-
-      if !bcrypt::verify(secret, &secret_hash).map_err(|_| {
-        anyhow!("Invalid user credentials")
-          .status_code(StatusCode::UNAUTHORIZED)
-      })? {
-        // secret mismatch
-        return Err(
-          anyhow!("Invalid user credentials")
-            .status_code(StatusCode::UNAUTHORIZED),
-        );
-      }
-
+      let key = verify_api_key(key, secret).await?;
       let user = query::user::get_user_entity(key.user.0).await?;
       if !require_user_enabled || user.enabled {
         Ok(Client::User(user))
@@ -252,4 +217,107 @@ pub async fn get_client_from_auth(
       }
     }
   }
+}
+
+/// Api key credential verification shared by request
+/// authentication ([get_client_from_auth]), native token minting
+/// (`POST /token`) and the Vault compatible API's AppRole login:
+/// key existence, enabled, expiry, and the bcrypt secret match.
+pub async fn verify_api_key(
+  key: String,
+  secret: String,
+) -> mogh_error::Result<cicada_client::entities::api_key::ApiKeyRecord>
+{
+  let key = find_api_key(key).await?;
+
+  if !key.enabled {
+    return Err(
+      anyhow!("Invalid client credentials")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
+  }
+
+  if let Some(expires) = key.expires
+    && expires < chrono::Utc::now()
+  {
+    return Err(
+      anyhow!("Invalid client credentials")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
+  }
+
+  let Some(secret_hash) = &key.secret else {
+    return Err(
+      anyhow!("Invalid client credentials")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
+  };
+
+  if !bcrypt::verify(secret, secret_hash).map_err(|_| {
+    anyhow!("Invalid user credentials")
+      .status_code(StatusCode::UNAUTHORIZED)
+  })? {
+    // secret mismatch
+    return Err(
+      anyhow!("Invalid user credentials")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
+  }
+
+  Ok(key)
+}
+
+/// [mogh_auth_server::middleware::authenticate_request] extended
+/// with short lived api token support: a `T_..` token (in
+/// `X-API-TOKEN`, or as the Authorization bearer) authenticates
+/// from the token store; anything else takes the standard jwt /
+/// api key / signature path.
+pub async fn authenticate_request_with_tokens<
+  const REQUIRE_USER_ENABLED: bool,
+>(
+  ip: mogh_auth_server::request_ip::RequestIp,
+  uri: axum::extract::OriginalUri,
+  mut req: axum::extract::Request,
+  next: axum::middleware::Next,
+) -> mogh_error::Result<axum::response::Response> {
+  let Some(token) = api_token_from_headers(req.headers())? else {
+    return mogh_auth_server::middleware::authenticate_request::<
+      crate::auth::CicadaAuthImpl,
+      REQUIRE_USER_ENABLED,
+    >(ip, uri, req, next)
+    .await;
+  };
+  let (client, session) = crate::auth::token::resolve_api_token(
+    &token,
+    REQUIRE_USER_ENABLED,
+  )
+  .await?;
+  req.extensions_mut().insert(client);
+  req.extensions_mut().insert(session);
+  Ok(next.run(req).await)
+}
+
+/// The short lived api token on a request, if it carries one:
+/// `X-API-TOKEN`, or an Authorization bearer starting with the
+/// `T_` token prefix (which cannot be a jwt).
+pub fn api_token_from_headers(
+  headers: &HeaderMap,
+) -> mogh_error::Result<Option<String>> {
+  if let Some(token) = headers.get("x-api-token") {
+    let token = token
+      .to_str()
+      .context("X-API-TOKEN is not valid UTF-8")?
+      .trim();
+    return Ok(Some(token.to_string()));
+  }
+  if let Some(authorization) = headers.get("authorization")
+    && let Ok(bearer) = authorization.to_str()
+  {
+    let bearer =
+      bearer.strip_prefix("Bearer ").unwrap_or(bearer).trim();
+    if bearer.starts_with(crate::auth::token::TOKEN_PREFIX) {
+      return Ok(Some(bearer.to_string()));
+    }
+  }
+  Ok(None)
 }

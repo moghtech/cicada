@@ -40,6 +40,7 @@ use crate::{
 };
 
 pub mod middleware;
+pub mod token;
 
 static JWT_PROVIDER: LazyLock<JwtProvider> = LazyLock::new(|| {
   let config = core_config();

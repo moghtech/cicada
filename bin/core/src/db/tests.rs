@@ -40,6 +40,7 @@ async fn full_db_suite(pool: PgPool) {
   let filesystem = nodes_suite().await;
   checkpoints_suite(&encryption_key).await;
   checkpoint_versions_suite(&encryption_key).await;
+  api_tokens_suite().await;
   pagination_suite().await;
   search_suite().await;
   secret_providers_suite().await;
@@ -3614,4 +3615,136 @@ async fn checkpoint_versions_suite(
   query::secret::delete_secret(secret.id.0.clone())
     .await
     .unwrap();
+}
+
+/// Short lived api tokens: hash lookup carries the parent key
+/// status, renew updates expiry, revoke and the parent key cascade
+/// both cut the token off, and the mint-time purge drops expired
+/// rows.
+async fn api_tokens_suite() {
+  let user = query::user::create_user(CreateUser {
+    username: String::from("token-user"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(false),
+    super_admin: None,
+  })
+  .await
+  .unwrap();
+  let key = query::api_key::create_api_key(
+    query::api_key::CreateApiKeyQuery {
+      user: user.id.clone(),
+      name: String::from("token-key"),
+      key: String::from("K_test_token_key_K"),
+      secret: String::from("bcrypt-hash"),
+      enabled: true,
+      expires: None,
+    },
+  )
+  .await
+  .unwrap();
+
+  let now = chrono::Utc::now();
+  let expires = now + chrono::Duration::hours(1);
+  let max_expires = now + chrono::Duration::hours(24);
+  query::api_token::create_api_token(
+    query::api_token::CreateApiTokenQuery {
+      api_key: key.id.clone(),
+      user: user.id.clone(),
+      name: String::from("test"),
+      token_hash: String::from("hash-1"),
+      expires_at: expires,
+      max_expires_at: max_expires,
+    },
+  )
+  .await
+  .unwrap();
+
+  let found = query::api_token::find_api_token("hash-1")
+    .await
+    .unwrap()
+    .expect("token should be found by hash");
+  assert_eq!(found.user.0, user.id.0);
+  assert!(found.key_enabled);
+  // Postgres stores microseconds, Utc::now() nanoseconds.
+  use chrono::SubsecRound as _;
+  assert_eq!(found.expires_at, expires.trunc_subsecs(6));
+  assert!(
+    query::api_token::find_api_token("hash-other")
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  // Renew moves the expiry.
+  let renewed = now + chrono::Duration::hours(2);
+  query::api_token::renew_api_token(found.id, renewed)
+    .await
+    .unwrap();
+  let found = query::api_token::find_api_token("hash-1")
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(found.expires_at, renewed.trunc_subsecs(6));
+
+  // An expired row is dropped by the mint-time purge.
+  query::api_token::create_api_token(
+    query::api_token::CreateApiTokenQuery {
+      api_key: key.id.clone(),
+      user: user.id.clone(),
+      name: String::new(),
+      token_hash: String::from("hash-expired"),
+      expires_at: now - chrono::Duration::hours(1),
+      max_expires_at: max_expires,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    query::api_token::delete_expired_api_tokens().await.unwrap(),
+    1
+  );
+  assert!(
+    query::api_token::find_api_token("hash-expired")
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  // Revoke deletes the row.
+  query::api_token::delete_api_token(found.id).await.unwrap();
+  assert!(
+    query::api_token::find_api_token("hash-1")
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  // Deleting the parent key cascades its tokens away.
+  query::api_token::create_api_token(
+    query::api_token::CreateApiTokenQuery {
+      api_key: key.id.clone(),
+      user: user.id.clone(),
+      name: String::new(),
+      token_hash: String::from("hash-2"),
+      expires_at: expires,
+      max_expires_at: max_expires,
+    },
+  )
+  .await
+  .unwrap();
+  query::api_key::batch_delete_api_keys(vec![key.id])
+    .await
+    .unwrap();
+  assert!(
+    query::api_token::find_api_token("hash-2")
+      .await
+      .unwrap()
+      .is_none()
+  );
+
+  // Clean up so later suites see an unchanged db.
+  query::user::delete_user(user.id).await.unwrap();
 }

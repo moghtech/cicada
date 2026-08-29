@@ -1,5 +1,4 @@
 use axum::{Extension, Router, routing::get};
-use mogh_auth_server::middleware::authenticate_request;
 use mogh_error::Json;
 use mogh_server::{
   cors::cors_layer, session::memory_session_layer,
@@ -7,13 +6,17 @@ use mogh_server::{
 };
 
 use crate::{
-  auth::{CicadaAuthImpl, middleware::Client},
+  auth::{
+    CicadaAuthImpl,
+    middleware::{Client, authenticate_request_with_tokens},
+  },
   config::{core_config, core_keys},
 };
 
 mod audit;
 mod openapi;
 mod read;
+mod token;
 mod vault;
 mod write;
 
@@ -33,6 +36,8 @@ pub fn app() -> Router {
     )
     .nest("/auth", mogh_auth_server::api::router::<CicadaAuthImpl>())
     .nest("/user", user_router())
+    // Short lived api tokens minted from api keys.
+    .nest("/token", token::router())
     .nest("/read", read::router())
     .nest("/write", write::router())
     // Vault / OpenBao compatible KV v2 facade over secrets.
@@ -56,6 +61,6 @@ fn user_router() -> Router {
       }),
     )
     .layer(axum::middleware::from_fn(
-      authenticate_request::<CicadaAuthImpl, false>,
+      authenticate_request_with_tokens::<false>,
     ))
 }

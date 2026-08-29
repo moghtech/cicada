@@ -14,10 +14,15 @@
 //! `checkpoints.version` in the schema), delete / undelete map
 //! onto archive / restore, and destroy deletes checkpoints.
 //!
-//! Auth: `X-Vault-Token` carries a cicada api key as
-//! `<key>:<secret>` (a bare `K_.._KS_.._S` concatenation is also
-//! accepted). Verified tokens are cached briefly so polling Vault
-//! clients do not pay the bcrypt verification per request.
+//! Auth, in order of preference: AppRole login (`role_id` = api
+//! key, `secret_id` = its secret) returns a short lived `T_..`
+//! token — renewable via `token/renew-self`, revocable via
+//! `revoke-self`, exactly the lease model Vault clients expect —
+//! which then rides in `X-Vault-Token`. Alternatively the header
+//! can carry the api key statically as `<key>:<secret>` (or the
+//! bare `K_.._KS_.._S` concatenation); such static credentials are
+//! cached briefly so polling clients do not pay the bcrypt
+//! verification per request.
 
 use std::{
   collections::HashMap,
@@ -33,14 +38,25 @@ use axum::{
   response::{IntoResponse, Response},
   routing::get,
 };
-use mogh_auth_server::RequestAuthentication;
+use mogh_auth_server::{
+  AuthImpl as _, RequestAuthentication, request_ip::RequestIp,
+};
 use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_rate_limit::WithFailureRateLimit as _;
+use serde::Deserialize;
 use serde_json::json;
 use sha2::Digest as _;
 use ulid::Ulid;
 
 use crate::{
-  auth::middleware::{Client, get_client_from_auth},
+  auth::{
+    CicadaAuthImpl,
+    middleware::{Client, get_client_from_auth},
+    token::{
+      TOKEN_PREFIX, TokenSession, mint_api_token, renew_api_token,
+      resolve_api_token, revoke_api_token,
+    },
+  },
   db::query::user::get_user_entity,
 };
 
@@ -56,10 +72,24 @@ pub fn router() -> Router {
     .route("/sys/health", get(sys_health))
     .route("/sys/seal-status", get(sys_seal_status))
     .route("/sys/leader", get(sys_leader))
+    // AppRole login mints the short lived token, so it is the one
+    // credentialed endpoint outside the token middleware.
+    .route(
+      "/auth/approle/login",
+      axum::routing::post(approle_login).put(approle_login),
+    )
     .merge(
       Router::new()
         .route("/sys/internal/ui/mounts/{*path}", get(sys_mount))
         .route("/auth/token/lookup-self", get(lookup_self))
+        .route(
+          "/auth/token/renew-self",
+          axum::routing::post(renew_self).put(renew_self),
+        )
+        .route(
+          "/auth/token/revoke-self",
+          axum::routing::post(revoke_self).put(revoke_self),
+        )
         .route("/secret/data/{*path}", axum::routing::any(kv::data))
         .route(
           "/secret/metadata",
@@ -198,8 +228,11 @@ static TOKEN_CACHE: LazyLock<Mutex<TokenCache>> =
 
 async fn authenticate(mut req: Request, next: Next) -> Response {
   match client_for_request(req.headers()).await {
-    Ok(client) => {
+    Ok((client, session)) => {
       req.extensions_mut().insert(client);
+      if let Some(session) = session {
+        req.extensions_mut().insert(session);
+      }
       next.run(req).await
     }
     // Vault reports any auth failure as 403 permission denied.
@@ -213,13 +246,20 @@ async fn authenticate(mut req: Request, next: Next) -> Response {
 
 async fn client_for_request(
   headers: &HeaderMap,
-) -> mogh_error::Result<Client> {
+) -> mogh_error::Result<(Client, Option<TokenSession>)> {
   let token = headers
     .get("x-vault-token")
     .context("Missing X-Vault-Token")?
     .to_str()
     .context("X-Vault-Token is not valid UTF-8")?
     .trim();
+
+  // A short lived token from AppRole login (or the native
+  // `POST /token`): resolved from the token store, no bcrypt.
+  if token.starts_with(TOKEN_PREFIX) && !token.contains(':') {
+    let (client, session) = resolve_api_token(token, true).await?;
+    return Ok((client, Some(session)));
+  }
 
   let hash: [u8; 32] = sha2::Sha256::digest(token).into();
   let cached = {
@@ -233,7 +273,7 @@ async fn client_for_request(
     if !user.enabled {
       return Err(anyhow!("User is disabled").into());
     }
-    return Ok(Client::User(user));
+    return Ok((Client::User(user), None));
   }
 
   let (key, secret) = split_token(token)?;
@@ -253,7 +293,7 @@ async fn client_for_request(
     });
     cache.insert(hash, (user.id.0.clone(), Instant::now()));
   }
-  Ok(client)
+  Ok((client, None))
 }
 
 /// A Vault token is a cicada api key as `<key>:<secret>`, or the
@@ -358,29 +398,206 @@ async fn sys_mount(
 // = AUTH TOKEN =
 // ==============
 
+/// The token string the request presented, echoed back where
+/// Vault responses carry the token (lookup-self, renew-self).
+fn presented_token(headers: &HeaderMap) -> String {
+  headers
+    .get("x-vault-token")
+    .and_then(|token| token.to_str().ok())
+    .map(|token| token.trim().to_string())
+    .unwrap_or_default()
+}
+
+/// Login / renew responses carry the `auth` block instead of data.
+fn respond_auth(auth: serde_json::Value) -> Response {
+  Json(json!({
+    "request_id": Ulid::generate().to_string().to_lowercase(),
+    "lease_id": "",
+    "renewable": false,
+    "lease_duration": 0,
+    "data": null,
+    "wrap_info": null,
+    "warnings": null,
+    "auth": auth,
+  }))
+  .into_response()
+}
+
+#[derive(Deserialize)]
+struct ApproleLoginBody {
+  role_id: String,
+  secret_id: String,
+}
+
+/// AppRole login: `role_id` is a cicada api key, `secret_id` its
+/// secret. Mints a short lived token (see `auth::token`) — the
+/// lease model AppRole capable clients (Vault Agent, External
+/// Secrets Operator, another cicada) expect: the durable
+/// credential only travels here, everything else presents the
+/// expiring, revocable token.
+async fn approle_login(
+  RequestIp(ip): RequestIp,
+  // Bytes, not Json: Vault clients do not send a json content
+  // type header.
+  body: axum::body::Bytes,
+) -> Result<Response, VaultError> {
+  let body: ApproleLoginBody = serde_json::from_slice(&body)
+    .map_err(|_| {
+      VaultError::bad_request("unable to parse request body")
+    })?;
+  let minted = mint_api_token(
+    body.role_id,
+    body.secret_id,
+    String::from("approle login"),
+    None,
+  )
+  .with_failure_rate_limit_using_ip(
+    CicadaAuthImpl::new().general_rate_limiter(),
+    &ip,
+  )
+  .await
+  .map_err(|e| {
+    debug!("VAULT APPROLE LOGIN FAILED | {:#}", e.error);
+    VaultError::bad_request("invalid role or secret ID")
+  })?;
+  let lease =
+    (minted.expires - chrono::Utc::now()).num_seconds().max(0);
+  Ok(respond_auth(json!({
+    "client_token": minted.token,
+    "accessor": "",
+    "policies": ["default"],
+    "token_policies": ["default"],
+    "identity_policies": [],
+    "metadata": { "username": minted.user.username },
+    "lease_duration": lease,
+    "renewable": true,
+    "entity_id": minted.user.id.0,
+    "token_type": "service",
+    "orphan": true,
+    "num_uses": 0,
+  })))
+}
+
+#[derive(Default, Deserialize)]
+struct RenewSelfBody {
+  /// Integer seconds, or a Go style duration string ("90m").
+  increment: Option<serde_json::Value>,
+}
+
+fn increment_seconds(
+  increment: Option<serde_json::Value>,
+) -> Option<i64> {
+  match increment? {
+    serde_json::Value::Number(number) => number.as_i64(),
+    serde_json::Value::String(duration) => {
+      let duration = duration.trim();
+      if let Ok(seconds) = duration.parse::<i64>() {
+        return Some(seconds);
+      }
+      let (value, unit) =
+        duration.split_at(duration.len().checked_sub(1)?);
+      let value = value.parse::<i64>().ok()?;
+      match unit {
+        "s" => Some(value),
+        "m" => Some(value * 60),
+        "h" => Some(value * 3600),
+        _ => None,
+      }
+    }
+    _ => None,
+  }
+}
+
+/// Extends the presented token's lease (default ttl when no
+/// increment given), capped at its hard max — after which the
+/// client re-authenticates through AppRole login.
+async fn renew_self(
+  session: Option<Extension<TokenSession>>,
+  headers: HeaderMap,
+  body: axum::body::Bytes,
+) -> Result<Response, VaultError> {
+  let Some(Extension(session)) = session else {
+    return Err(VaultError::bad_request(
+      "lease is not renewable: static api key credentials have no \
+       lease (log in through auth/approle/login for a renewable \
+       token)",
+    ));
+  };
+  // Bytes, not Json: Vault clients do not send a json content
+  // type header, and `bao token renew` sends no body at all.
+  let body: RenewSelfBody =
+    serde_json::from_slice(&body).unwrap_or_default();
+  let expires =
+    renew_api_token(&session, increment_seconds(body.increment))
+      .await?;
+  let lease = (expires - chrono::Utc::now()).num_seconds().max(0);
+  Ok(respond_auth(json!({
+    "client_token": presented_token(&headers),
+    "accessor": "",
+    "policies": ["default"],
+    "token_policies": ["default"],
+    "metadata": null,
+    "lease_duration": lease,
+    "renewable": true,
+    "token_type": "service",
+    "orphan": true,
+    "num_uses": 0,
+  })))
+}
+
+/// Revokes the presented token immediately.
+async fn revoke_self(
+  session: Option<Extension<TokenSession>>,
+) -> Result<Response, VaultError> {
+  let Some(Extension(session)) = session else {
+    return Err(VaultError::bad_request(
+      "static api key credentials have no token to revoke",
+    ));
+  };
+  revoke_api_token(&session).await?;
+  Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 /// Token self lookup, used by clients to validate credentials on
 /// startup (including cicada's own Vault secret provider probe).
+/// Short lived tokens report their real ttl; static api key
+/// credentials report a non-expiring token.
 async fn lookup_self(
   Extension(client): Extension<Client>,
+  session: Option<Extension<TokenSession>>,
+  headers: HeaderMap,
 ) -> Result<Response, VaultError> {
   let user = client.as_user().map_err(VaultError::from)?;
+  let (id, ttl, expire_time, renewable) = match session {
+    Some(Extension(session)) => (
+      presented_token(&headers),
+      session.ttl_seconds(),
+      json!(
+        session
+          .expires
+          .to_rfc3339_opts(chrono::SecondsFormat::Micros, true,)
+      ),
+      true,
+    ),
+    None => (String::new(), 0, json!(null), false),
+  };
   Ok(respond(json!({
     "accessor": "",
     "creation_time": 0,
     "creation_ttl": 0,
     "display_name": format!("cicada-api-key ({})", user.username),
     "entity_id": user.id.0,
-    "expire_time": null,
+    "expire_time": expire_time,
     "explicit_max_ttl": 0,
-    "id": "",
+    "id": id,
     "issue_time": "",
     "meta": { "username": user.username },
     "num_uses": 0,
     "orphan": true,
     "path": "auth/token/create",
     "policies": ["default"],
-    "renewable": false,
-    "ttl": 0,
+    "renewable": renewable,
+    "ttl": ttl,
     "type": "service",
   })))
 }

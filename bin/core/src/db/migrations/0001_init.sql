@@ -157,6 +157,28 @@ CREATE TABLE api_keys (
 CREATE INDEX api_keys_name_trgm
   ON api_keys USING GIN (name gin_trgm_ops);
 
+-- Short lived tokens minted from api keys (native `POST /token`,
+-- and the Vault compatible API's AppRole login). A token carries
+-- the key holder's permissions until `expires_at`, is renewable up
+-- to `max_expires_at`, and is revoked by deleting the row (also
+-- covered by the parent key / user cascades). Only the sha256 hash
+-- of the token string is stored.
+CREATE TABLE api_tokens (
+  id              UUID PRIMARY KEY,
+  api_key_id      UUID NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+  user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name            TEXT NOT NULL DEFAULT '',
+  token_hash      TEXT NOT NULL UNIQUE,
+  expires_at      TIMESTAMPTZ NOT NULL,
+  max_expires_at  TIMESTAMPTZ NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL,
+  updated_at      TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX api_tokens_api_key ON api_tokens(api_key_id);
+-- Serves the lazy purge of expired rows on mint.
+CREATE INDEX api_tokens_expires ON api_tokens(expires_at);
+
 CREATE TABLE devices (
   id          UUID PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
@@ -692,6 +714,9 @@ CREATE TRIGGER external_logins_updated_at
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER api_keys_updated_at
   BEFORE UPDATE ON api_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER api_tokens_updated_at
+  BEFORE UPDATE ON api_tokens
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER devices_updated_at
   BEFORE UPDATE ON devices

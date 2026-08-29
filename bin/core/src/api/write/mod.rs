@@ -1,6 +1,5 @@
 use axum::{Extension, Router, extract::Path, routing::post};
 use cicada_client::api::write::*;
-use mogh_auth_server::middleware::authenticate_request;
 use mogh_error::anyhow::Context as _;
 use mogh_error::{Json, Response};
 use mogh_resolver::Resolve;
@@ -12,7 +11,6 @@ use ulid::Ulid;
 
 use cicada_client::entities::log::{LogOperation, LogTargetKind};
 
-use crate::auth::CicadaAuthImpl;
 use crate::{
   api::Variant,
   api::audit::{self, AuditTarget},
@@ -483,7 +481,9 @@ pub fn router() -> Router {
     .route("/", post(handler))
     .route("/{variant}", post(variant_handler))
     .layer(axum::middleware::from_fn(
-      authenticate_request::<CicadaAuthImpl, true>,
+      crate::auth::middleware::authenticate_request_with_tokens::<
+        true,
+      >,
     ))
 }
 

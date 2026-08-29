@@ -1,4 +1,5 @@
 pub mod api_key;
+pub mod api_token;
 pub mod checkpoint;
 pub mod device;
 pub mod encryption_key;
