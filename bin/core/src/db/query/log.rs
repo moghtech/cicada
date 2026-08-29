@@ -91,8 +91,7 @@ pub struct CreateLogQuery {
 
 /// Successful reads of the same resource by the same client whose
 /// request times fall in the same window collapse into one log row
-/// with an incremented count, via the `logs_read_dedupe` upsert
-/// (migration 0020).
+/// with an incremented count, via the `logs_read_dedupe` upsert.
 const READ_DEDUPE_WINDOW: chrono::TimeDelta =
   chrono::TimeDelta::hours(1);
 

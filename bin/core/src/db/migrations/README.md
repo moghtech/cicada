@@ -67,7 +67,7 @@ table, each file checksummed.
   one query each. Worth doing if tree depth / round trips ever show
   up in profiles.
 - ~~Fuzzy search scores names in Rust over full table scans.~~
-  Taken (0007): `pg_trgm` trigram GIN indexes on every searched
+  Taken: `pg_trgm` trigram GIN indexes on every searched
   name column serve both the `List*` `terms` filters (written as
   one `ILIKE` clause per term — `ILIKE ALL(array)` is not
   indexable) and the Search endpoint's substring + similarity

@@ -23,8 +23,8 @@ use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
 /// Top name matches for the keyword per category, matched and
-/// ranked in SQL via pg_trgm (migration 0007): a name matches when
-/// it contains the keyword as a (case insensitive) substring or is
+/// ranked in SQL via pg_trgm (the `*_trgm` indexes): a name matches
+/// when it contains the keyword as a (case insensitive) substring or is
 /// trigram-similar to it (typo tolerance); substring matches rank
 /// first, then by similarity. Archived rows never appear.
 ///

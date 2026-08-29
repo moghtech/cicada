@@ -3,18 +3,111 @@
 -- Resource ids are UUIDv7 (time ordered), exposed over the API in
 -- TypeID form (`fs_01m0grvwgbn2n1ewgh7scsdrec`), see
 -- cicada_client::entities::typeid.
+--
+-- Recurring shapes:
+--
+-- * Archive-before-delete: a first delete stamps 'archived' (hiding
+--   the row from normal queries), a second delete removes the row
+--   for real. Names are only unique among the living (partial
+--   unique indexes), so an archived row never blocks creating (or
+--   restoring) one with its name.
+-- * Encrypted data envelopes: wrapped DEK + ciphertext in four
+--   columns (`*_key`, `*_key_nonce`, `*_data`, `*_data_nonce`),
+--   all-or-none by CHECK where the envelope is optional.
+-- * Trigram indexes (`*_trgm`): name searches — the `terms` filter
+--   on every List* endpoint (`name ILIKE ALL(...)`) and the Search
+--   endpoint's substring + similarity matching — cannot use btree
+--   indexes (patterns are not left-anchored). Trigram GIN indexes
+--   serve both. pg_trgm is a trusted contrib extension, bundled in
+--   the standard postgres images and available on managed
+--   providers.
 
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
+-- Encryption keys: the master keys data envelopes are wrapped
+-- under. Kinds by where the key material lives: 'Memory' (entered
+-- on each startup, never stored), 'Disk' (a key file on the Core
+-- host, at 'path'), 'Database' (in the row itself, in 'key'), and
+-- the remote kinds — 'OvhKms' (wrapped by a KMS-held service key,
+-- the wrapped blob in 'key'), 'Barbican' / 'Vault' (stored in the
+-- remote manager, only its location in 'key').
+--
+-- Remote kind credentials are stored one of two ways: as files on
+-- the Core host referenced by path (token_path /
+-- certificate_path), or inline in the credential envelope,
+-- encrypted under a local bootstrap key (Disk or Memory kind). A
+-- host disk breach then yields no KMS credential and no master
+-- key material. The hierarchy is two levels by construction:
+-- bootstrap keys are self-loading local kinds and never carry a
+-- credential.
 CREATE TABLE encryption_keys (
   id                      UUID PRIMARY KEY,
-  name                    TEXT NOT NULL UNIQUE,
-  kind                    TEXT NOT NULL CHECK (kind IN ('Memory', 'Disk')),
+  name                    TEXT NOT NULL,
+  kind                    TEXT NOT NULL CHECK (kind IN
+    ('Memory', 'Disk', 'Database', 'OvhKms', 'Barbican', 'Vault')),
   key                     TEXT,
   verification            TEXT NOT NULL,
   verification_encrypted  TEXT NOT NULL,
   verification_nonce      TEXT NOT NULL,
+  -- Disk kind: path to the base64 encoded key file on the Core host.
+  path                    TEXT,
+  -- Remote kind connection config. The credential file paths point
+  -- at the Core host's disk, like Disk kind key files.
+  endpoint                TEXT,
+  -- Barbican: the Keystone identity endpoint.
+  auth_endpoint           TEXT,
+  kms_id                  TEXT,
+  key_id                  TEXT,
+  token_path              TEXT,
+  certificate_path        TEXT,
+  certificate_key_path    TEXT,
+  -- The local (bootstrap) key the inline credential is encrypted
+  -- under, plus the credential envelope. The plaintext is a JSON
+  -- object holding the parts the kind uses: {"token": ...} and/or
+  -- {"certificate": ...} (the OvhKms mTLS certificate PEM with its
+  -- private key appended).
+  credential_encryption_key  UUID
+    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  credential_key          TEXT,
+  credential_key_nonce    TEXT,
+  credential_data         TEXT,
+  credential_data_nonce   TEXT,
+  CONSTRAINT encryption_keys_credential_envelope CHECK (
+    (
+      credential_key IS NULL
+      AND credential_key_nonce IS NULL
+      AND credential_data IS NULL
+      AND credential_data_nonce IS NULL
+    ) OR (
+      credential_key IS NOT NULL
+      AND credential_key_nonce IS NOT NULL
+      AND credential_data IS NOT NULL
+      AND credential_data_nonce IS NOT NULL
+      AND credential_encryption_key IS NOT NULL
+    )
+  ),
+  -- The key used for newly encrypted data when none is picked
+  -- explicitly. At most one key holds the flag (partial unique
+  -- index below); when none does, default selection falls back to
+  -- the most recently created active key. Archiving clears it.
+  is_default              BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Archive-before-delete. A key can only be archived while
+  -- nothing references it, so an archived key guards no data and
+  -- is not loaded until restored.
+  archived                TIMESTAMPTZ,
   created_at              TIMESTAMPTZ NOT NULL,
   updated_at              TIMESTAMPTZ NOT NULL
 );
+
+CREATE UNIQUE INDEX encryption_keys_name_active
+  ON encryption_keys (name) WHERE archived IS NULL;
+CREATE UNIQUE INDEX encryption_keys_single_default
+  ON encryption_keys (is_default) WHERE is_default;
+CREATE INDEX encryption_keys_credential_encryption_key
+  ON encryption_keys(credential_encryption_key)
+  WHERE credential_encryption_key IS NOT NULL;
+CREATE INDEX encryption_keys_name_trgm
+  ON encryption_keys USING GIN (name gin_trgm_ops);
 
 CREATE TABLE users (
   id                 UUID PRIMARY KEY,
@@ -33,6 +126,9 @@ CREATE TABLE users (
   created_at         TIMESTAMPTZ NOT NULL,
   updated_at         TIMESTAMPTZ NOT NULL
 );
+
+CREATE INDEX users_username_trgm
+  ON users USING GIN (username gin_trgm_ops);
 
 CREATE TABLE external_logins (
   id           UUID PRIMARY KEY,
@@ -58,6 +154,9 @@ CREATE TABLE api_keys (
   UNIQUE (user_id, name)
 );
 
+CREATE INDEX api_keys_name_trgm
+  ON api_keys USING GIN (name gin_trgm_ops);
+
 CREATE TABLE devices (
   id          UUID PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
@@ -67,6 +166,9 @@ CREATE TABLE devices (
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );
+
+CREATE INDEX devices_name_trgm
+  ON devices USING GIN (name gin_trgm_ops);
 
 CREATE TABLE onboarding_keys (
   id          UUID PRIMARY KEY,
@@ -79,6 +181,71 @@ CREATE TABLE onboarding_keys (
   updated_at  TIMESTAMPTZ NOT NULL
 );
 
+CREATE INDEX onboarding_keys_name_trgm
+  ON onboarding_keys USING GIN (name gin_trgm_ops);
+
+-- Filesystem providers: git hosts — base endpoint + credential —
+-- that populate filesystems by materialized sync. Each sourced
+-- filesystem names its own repository (plus ref / subfolder) in
+-- its source columns, so one token serves any number of
+-- repositories on the host. Core reconciles the git tree into
+-- ordinary node rows — encrypted at rest, interpolation-eligible
+-- — so devices and every existing subsystem see plain nodes. Git
+-- is the source of truth: node-tree writes on sourced filesystems
+-- are rejected, deletions in git archive nodes, and no
+-- checkpoints are written (git already is the history).
+CREATE TABLE filesystem_providers (
+  id                  UUID PRIMARY KEY,
+  name                TEXT NOT NULL,
+  kind                TEXT NOT NULL CHECK (kind IN ('Git')),
+  -- The base https URL repositories are appended to (or a local
+  -- path prefix, for tests).
+  endpoint            TEXT NOT NULL,
+  -- Seconds between automatic syncs. 0 = manual Refresh only.
+  poll_interval_secs  BIGINT NOT NULL DEFAULT 300,
+  -- The credential (an https token) is optional — public
+  -- repositories need none — and stored one of two ways, see
+  -- secret_providers: a file on the Core host (token_path), or
+  -- inline, envelope encrypted under an encryption key.
+  token_path          TEXT,
+  encryption_key      UUID
+    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  credential_key         TEXT,
+  credential_key_nonce   TEXT,
+  credential_data        TEXT,
+  credential_data_nonce  TEXT,
+  CONSTRAINT filesystem_providers_credential_envelope CHECK (
+    (
+      credential_key IS NULL
+      AND credential_key_nonce IS NULL
+      AND credential_data IS NULL
+      AND credential_data_nonce IS NULL
+    ) OR (
+      credential_key IS NOT NULL
+      AND credential_key_nonce IS NOT NULL
+      AND credential_data IS NOT NULL
+      AND credential_data_nonce IS NOT NULL
+      AND encryption_key IS NOT NULL
+    )
+  ),
+  -- When the provider's automatic sync last ran (schedules the
+  -- next one). Per-repo outcomes land on the filesystems.
+  last_sync           TIMESTAMPTZ,
+  -- Archive-before-delete. Archiving stops syncing but KEEPS the
+  -- filesystems' source config.
+  archived            TIMESTAMPTZ,
+  created_at          TIMESTAMPTZ NOT NULL,
+  updated_at          TIMESTAMPTZ NOT NULL
+);
+
+CREATE UNIQUE INDEX filesystem_providers_name_active
+  ON filesystem_providers(name) WHERE archived IS NULL;
+CREATE INDEX filesystem_providers_name_trgm
+  ON filesystem_providers USING GIN (name gin_trgm_ops);
+CREATE INDEX filesystem_providers_encryption_key
+  ON filesystem_providers(encryption_key)
+  WHERE encryption_key IS NOT NULL;
+
 CREATE TABLE filesystems (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
@@ -87,8 +254,31 @@ CREATE TABLE filesystems (
     CHECK (checkpointing IN ('Enabled', 'Disabled')),
   interpolation   TEXT NOT NULL DEFAULT 'Brackets'
     CHECK (interpolation IN ('Brackets', 'CurlyBrackets', 'EnvVar', 'Disabled')),
-  -- Archive-before-delete: a first delete stamps this (hiding the row
-  -- from normal queries), a second delete removes the row for real.
+  -- The source, for filesystems populated from a filesystem
+  -- provider: `provider IS NOT NULL` means sourced; provider and
+  -- repo are set together (checked below); the sync status
+  -- columns are read-only through the API.
+  provider        UUID REFERENCES filesystem_providers(id),
+  -- The repository path on the provider, appended to its endpoint
+  -- to form the clone URL. Eg. 'org/configs' on
+  -- 'https://github.com'.
+  repo            TEXT,
+  -- The branch / tag synced from. NULL = the remote HEAD.
+  git_ref         TEXT,
+  -- The repo subfolder this filesystem materializes.
+  -- '' = the repo root.
+  subpath         TEXT NOT NULL DEFAULT '',
+  -- The commit of the last successful sync, for change detection.
+  synced_commit   TEXT,
+  last_sync       TIMESTAMPTZ,
+  last_error      TEXT,
+  CONSTRAINT filesystems_source_pair CHECK (
+    (provider IS NULL AND repo IS NULL)
+    OR (provider IS NOT NULL AND repo IS NOT NULL AND repo <> '')
+  ),
+  -- Archive-before-delete: a first delete stamps this (hiding the
+  -- row from normal queries), a second delete removes the row for
+  -- real.
   archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL
@@ -98,6 +288,14 @@ CREATE TABLE filesystems (
 -- filesystem never blocks creating (or restoring) one with its name.
 CREATE UNIQUE INDEX filesystems_name_active
   ON filesystems(name) WHERE archived IS NULL;
+
+CREATE INDEX filesystems_name_trgm
+  ON filesystems USING GIN (name gin_trgm_ops);
+
+-- Serves the provider's sourced-filesystems listing, the sync
+-- engine's source enumeration, and the purge release.
+CREATE INDEX filesystems_provider ON filesystems(provider)
+  WHERE provider IS NOT NULL;
 
 CREATE TABLE nodes (
   id              UUID PRIMARY KEY,
@@ -120,6 +318,11 @@ CREATE TABLE nodes (
   data_key_nonce   TEXT,
   data_data        TEXT,
   data_data_nonce  TEXT,
+  -- The git blob a synced node's data came from, written by the
+  -- filesystem provider reconciler: diffs compare blob ids
+  -- instead of decrypting file contents. NULL on hand-managed
+  -- nodes.
+  synced_oid      TEXT,
   -- Archive-before-delete, see filesystems.archived. Archiving a
   -- folder stamps its whole subtree.
   archived        TIMESTAMPTZ,
@@ -138,6 +341,20 @@ CREATE INDEX nodes_fs_parent ON nodes(filesystem, parent);
 -- across both, so restore never re-allocates them).
 CREATE UNIQUE INDEX nodes_fs_parent_name_active
   ON nodes(filesystem, parent, name) WHERE archived IS NULL;
+
+CREATE INDEX nodes_name_trgm
+  ON nodes USING GIN (name gin_trgm_ops);
+
+-- Inode allocation, one UPSERT per create with no MAX(inode) race:
+-- a counter row per filesystem allocates atomically and never
+-- reuses the inode of a purged node.
+CREATE TABLE inode_counters (
+  filesystem  UUID PRIMARY KEY
+    REFERENCES filesystems(id) ON DELETE CASCADE,
+  -- The most recently allocated inode. Allocation starts at 2 —
+  -- the root inode 1 has no row.
+  last_inode  BIGINT NOT NULL
+);
 
 CREATE TABLE secrets (
   id              UUID PRIMARY KEY,
@@ -168,6 +385,9 @@ CREATE INDEX secrets_environment ON secrets(environment);
 CREATE UNIQUE INDEX secrets_name_environment_active
   ON secrets(name, environment) WHERE archived IS NULL;
 
+CREATE INDEX secrets_name_trgm
+  ON secrets USING GIN (name gin_trgm_ops);
+
 CREATE TABLE checkpoints (
   id              UUID PRIMARY KEY,
   -- Polymorphic target: exactly one of node_id / secret_id is set.
@@ -185,8 +405,16 @@ CREATE TABLE checkpoints (
   CHECK ((node_id IS NULL) <> (secret_id IS NULL))
 );
 
-CREATE INDEX checkpoints_node ON checkpoints(node_id);
-CREATE INDEX checkpoints_secret ON checkpoints(secret_id);
+-- list_checkpoints orders by created_at DESC within a target (with
+-- LIMIT/OFFSET pagination), so the target indexes carry the sort:
+-- the checkpoint history of a node / secret reads in index order.
+CREATE INDEX checkpoints_node
+  ON checkpoints(node_id, created_at DESC);
+CREATE INDEX checkpoints_secret
+  ON checkpoints(secret_id, created_at DESC);
+
+CREATE INDEX checkpoints_name_trgm
+  ON checkpoints USING GIN (name gin_trgm_ops);
 
 CREATE TABLE policies (
   id                UUID PRIMARY KEY,
@@ -202,11 +430,202 @@ CREATE TABLE policies (
   updated_at        TIMESTAMPTZ NOT NULL
 );
 
+CREATE INDEX policies_name_trgm
+  ON policies USING GIN (name gin_trgm_ops);
+
 CREATE TABLE policy_filesystems (
   policy_id      UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
   filesystem_id  UUID NOT NULL REFERENCES filesystems(id) ON DELETE CASCADE,
   PRIMARY KEY (policy_id, filesystem_id)
 );
+
+-- Secret providers: external secret managers (Vault / OpenBao,
+-- OpenStack Barbican) resolved during file interpolation. A
+-- provider is the connection — store endpoint + one credential —
+-- shared by any number of secret mappings (below); each mapping
+-- names the remote location and the secret environments it
+-- serves. A captured variable resolves per requested environment
+-- in the usual order (later environments win), with local secrets
+-- in an environment taking precedence over the mapping claiming
+-- it.
+CREATE TABLE secret_providers (
+  id              UUID PRIMARY KEY,
+  name            TEXT NOT NULL,
+  kind            TEXT NOT NULL CHECK (kind IN ('Vault', 'Barbican')),
+  endpoint        TEXT NOT NULL,
+  -- Barbican: the Keystone identity endpoint.
+  auth_endpoint   TEXT,
+  -- Barbican: the Keystone application credential id (UUID).
+  credential_id   TEXT,
+  -- The credential (Vault token / AppRole secret id, Barbican
+  -- application credential secret) is stored one of two ways:
+  -- as a file on the Core host (token_path), or inline, envelope
+  -- encrypted under an encryption key. Exactly one of the two
+  -- sources is set per provider. Encryption keys themselves keep
+  -- their credentials on disk or under bootstrap keys: they are
+  -- the root of trust the inline credentials are encrypted under.
+  token_path      TEXT,
+  encryption_key  UUID
+    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  credential_key         TEXT,
+  credential_key_nonce   TEXT,
+  credential_data        TEXT,
+  credential_data_nonce  TEXT,
+  CONSTRAINT secret_providers_credential_envelope CHECK (
+    (
+      credential_key IS NULL
+      AND credential_key_nonce IS NULL
+      AND credential_data IS NULL
+      AND credential_data_nonce IS NULL
+    ) OR (
+      credential_key IS NOT NULL
+      AND credential_key_nonce IS NOT NULL
+      AND credential_data IS NOT NULL
+      AND credential_data_nonce IS NOT NULL
+      AND encryption_key IS NOT NULL
+    )
+  ),
+  -- How long fetched values are served from the Core memory cache
+  -- before being fetched again, in seconds.
+  cache_ttl_secs  BIGINT NOT NULL DEFAULT 120,
+  -- Archive-before-delete, see filesystems.archived. Archiving
+  -- suspends the mappings' resolution but keeps their claims.
+  archived        TIMESTAMPTZ,
+  created_at      TIMESTAMPTZ NOT NULL,
+  updated_at      TIMESTAMPTZ NOT NULL
+);
+
+CREATE UNIQUE INDEX secret_providers_name_active
+  ON secret_providers(name) WHERE archived IS NULL;
+CREATE INDEX secret_providers_name_trgm
+  ON secret_providers USING GIN (name gin_trgm_ops);
+CREATE INDEX secret_providers_encryption_key
+  ON secret_providers(encryption_key)
+  WHERE encryption_key IS NOT NULL;
+
+-- Secret mappings: the resolution config on top of a provider —
+-- the remote location (mode + path + field) and, through the
+-- claims junction below, the secret environments it serves.
+-- Mappings are configuration and delete directly (no archive,
+-- like policies); purging their provider deletes them (cascade).
+CREATE TABLE secret_mappings (
+  id           UUID PRIMARY KEY,
+  name         TEXT NOT NULL UNIQUE,
+  provider_id  UUID NOT NULL
+    REFERENCES secret_providers(id) ON DELETE CASCADE,
+  -- How variable names map onto the remote store: one remote
+  -- secret holding all names as a map, or a remote secret per
+  -- name under 'path'.
+  mode         TEXT NOT NULL DEFAULT 'Map'
+    CHECK (mode IN ('Map', 'Path')),
+  -- Vault: KV v2 location 'mount/sub/path'. Barbican: the map
+  -- secret name (Map mode) or the per-name prefix (Path mode).
+  path         TEXT NOT NULL DEFAULT '',
+  -- Path mode, Vault only: the key within each fetched KV secret
+  -- holding the value.
+  field        TEXT,
+  created_at   TIMESTAMPTZ NOT NULL,
+  updated_at   TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX secret_mappings_provider
+  ON secret_mappings(provider_id);
+CREATE INDEX secret_mappings_name_trgm
+  ON secret_mappings USING GIN (name gin_trgm_ops);
+
+-- The environment claims — the sole source of truth for a
+-- mapping's environments. The primary key on environment makes
+-- "no two mappings share an environment" a database constraint:
+-- with a single mapping per environment, the resolution order
+-- during interpolation is always unambiguous.
+CREATE TABLE secret_mapping_environments (
+  environment  TEXT PRIMARY KEY,
+  mapping_id   UUID NOT NULL
+    REFERENCES secret_mappings(id) ON DELETE CASCADE
+);
+
+CREATE INDEX secret_mapping_environments_mapping
+  ON secret_mapping_environments(mapping_id);
+
+-- The audit trail: one row per api request that writes, or whose
+-- read reveals protected content, recording who (actor), when,
+-- and what (method + the resource addressed). Requests addressing
+-- several resources (batch deletes) produce one row per resource,
+-- so filtering by target surfaces every operation that touched a
+-- resource.
+--
+-- Actor and target are snapshots, not foreign keys: audit rows
+-- must outlive the resources they mention, so deleting a user or
+-- filesystem never cascades here. Payloads are never stored —
+-- secret values and file contents must not leak into the trail.
+CREATE TABLE logs (
+  id           UUID PRIMARY KEY,
+  -- Deletes of archivable resources record 'Archive' when the
+  -- request archived the resource (the first stage of the
+  -- two-stage delete) and 'Delete' when it removed one
+  -- permanently, decided at record time in api/audit.rs.
+  operation    TEXT NOT NULL CHECK (operation IN
+    ('Read', 'Create', 'Update', 'Archive', 'Delete')),
+  -- The request method, eg. 'CreateSecret'.
+  method       TEXT NOT NULL,
+  actor_type   TEXT NOT NULL
+    CHECK (actor_type IN ('User', 'Device', 'OnboardingKey')),
+  actor_id     UUID NOT NULL,
+  -- The username / device name at request time.
+  actor_name   TEXT NOT NULL,
+  -- The resource the request addressed, if any: kind, plus id
+  -- and/or name depending on how the request referenced it.
+  target_type  TEXT,
+  target_id    UUID,
+  target_name  TEXT,
+  -- Node targeted rows carry their owning filesystem, so the
+  -- ListLogs target filter (target_id OR target_filesystem)
+  -- surfaces all node activity under the filesystem. A Filesystem
+  -- targeted row therefore always means the request addressed the
+  -- filesystem itself.
+  target_filesystem  UUID,
+  -- The error message when the request failed.
+  error        TEXT,
+  -- Windowed read dedupe: repeated successful reads of the same
+  -- resource by the same client collapse into one row whose count
+  -- increments (updated_at tracks the latest read) instead of one
+  -- row per request. Rows are keyed by read_window: the request
+  -- time truncated to the dedupe window in Rust (db/query/log.rs),
+  -- so a burst of reads produces at most one row per window.
+  -- Writes and failed reads keep one row per request (read_window
+  -- stays NULL): every failure is worth its own record.
+  count        BIGINT NOT NULL DEFAULT 1,
+  read_window  TIMESTAMPTZ,
+  -- What the terms filter matches.
+  search_text  TEXT NOT NULL GENERATED ALWAYS AS (
+    method || ' ' || actor_name || ' ' || coalesce(target_name, '')
+  ) STORED,
+  created_at   TIMESTAMPTZ NOT NULL,
+  updated_at   TIMESTAMPTZ NOT NULL
+);
+
+-- The list orders by created_at DESC; the actor / target filters
+-- narrow it, so those indexes carry the sort too.
+CREATE INDEX logs_created_at ON logs(created_at DESC);
+CREATE INDEX logs_actor ON logs(actor_id, created_at DESC);
+CREATE INDEX logs_target ON logs(target_id, created_at DESC)
+  WHERE target_id IS NOT NULL;
+CREATE INDEX logs_target_filesystem
+  ON logs(target_filesystem, created_at DESC)
+  WHERE target_filesystem IS NOT NULL;
+
+-- Serves the terms filter, see the trigram indexes note up top.
+CREATE INDEX logs_search_trgm
+  ON logs USING GIN (search_text gin_trgm_ops);
+
+-- The arbiter for create_log's INSERT .. ON CONFLICT upsert.
+-- NULLS NOT DISTINCT makes NULL target columns compare equal
+-- (target-less reads, id-only / name-only references), so those
+-- rows dedupe too instead of always inserting.
+CREATE UNIQUE INDEX logs_read_dedupe ON logs (
+  actor_id, method, target_type, target_id, target_name, read_window
+) NULLS NOT DISTINCT
+WHERE read_window IS NOT NULL;
 
 -- updated_at is enforced database-side on every UPDATE, so
 -- application queries cannot forget to bump it (it is user-visible:
@@ -238,6 +657,9 @@ CREATE TRIGGER devices_updated_at
 CREATE TRIGGER onboarding_keys_updated_at
   BEFORE UPDATE ON onboarding_keys
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER filesystem_providers_updated_at
+  BEFORE UPDATE ON filesystem_providers
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER filesystems_updated_at
   BEFORE UPDATE ON filesystems
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
@@ -252,4 +674,13 @@ CREATE TRIGGER checkpoints_updated_at
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER policies_updated_at
   BEFORE UPDATE ON policies
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER secret_providers_updated_at
+  BEFORE UPDATE ON secret_providers
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER secret_mappings_updated_at
+  BEFORE UPDATE ON secret_mappings
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER logs_updated_at
+  BEFORE UPDATE ON logs
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();

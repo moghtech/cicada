@@ -346,7 +346,7 @@ pub fn like_patterns(terms: &[String]) -> Vec<String> {
 /// match when the column contains every term as a (case
 /// insensitive) substring; no terms adds no clauses. Written as
 /// individual clauses rather than `ILIKE ALL(array)` because only
-/// these are served by the trigram indexes (migration 0007).
+/// these are served by the trigram indexes (0001_init.sql).
 pub fn terms_clause(
   column: &str,
   first: usize,

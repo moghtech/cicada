@@ -1,6 +1,6 @@
 //! Source-related queries on the filesystems table: which
 //! repository (on which filesystem provider) populates a
-//! filesystem. Flat columns on filesystems (migration 0017);
+//! filesystem. Flat columns on filesystems;
 //! `provider IS NOT NULL` means sourced, and the schema CHECK
 //! keeps provider and repo set together.
 
