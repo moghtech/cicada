@@ -54,7 +54,7 @@ export default function FilesystemMultiSelector({
           scrollbarWidth: "none",
         },
         pill: { flexShrink: 0 },
-        inputField: { width: 120 },
+        inputField: { width: 160 },
       }}
       searchable
       clearable

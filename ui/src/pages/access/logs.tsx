@@ -2,18 +2,12 @@ import { keepPreviousData } from "@tanstack/react-query";
 import {
   ColorIntention,
   DataTable,
+  fmtUpperCamelcase,
   SearchInput,
   SortableHeader,
   StatusBadge,
 } from "mogh_ui";
-import {
-  Badge,
-  Group,
-  MultiSelect,
-  Select,
-  Text,
-  Tooltip,
-} from "@mantine/core";
+import { Badge, Group, MultiSelect, Text, Tooltip } from "@mantine/core";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -307,39 +301,68 @@ export default function LogsPage() {
   return (
     <>
       <Group>
-        <Select
-          data={Object.values(Types.LogOperation)}
-          value={operations[0] ?? null}
-          onChange={(operation) => setOperations(operation ? [operation] : [])}
+        <MultiSelect
+          data={Object.values(Types.LogOperation)
+            .toSorted()
+            .map((value) => ({
+              value,
+              label: fmtUpperCamelcase(value),
+            }))}
+          value={operations}
+          onChange={setOperations}
           placeholder="All operations"
           clearable
-          w={{ base: "100%", sm: 150 }}
+          styles={{
+            pillsList: {
+              flexWrap: "nowrap",
+              overflowX: "auto",
+              scrollbarWidth: "none",
+            },
+            pill: { flexShrink: 0 },
+            inputField: { width: 160 },
+          }}
+          maw={{ base: "100%", xs: 300 }}
         />
         <UserMultiSelector
           value={users}
           onChange={setUsers}
           placeholder="All users"
-          w={{ base: "100%", sm: 180 }}
+          maw={{ base: "100%", xs: 300 }}
         />
         <DeviceMultiSelector
           value={devices}
           onChange={setDevices}
           placeholder="All devices"
-          w={{ base: "100%", sm: 180 }}
+          maw={{ base: "100%", xs: 300 }}
         />
         <FilesystemMultiSelector
           value={filesystems}
           onChange={setFilesystems}
           placeholder="All filesystems"
-          w={{ base: "100%", sm: 180 }}
+          maw={{ base: "100%", xs: 300 }}
         />
         <MultiSelect
-          data={Object.values(Types.LogTargetKind)}
+          data={Object.values(Types.LogTargetKind)
+            .toSorted()
+            .map((value) => ({
+              value,
+              label: fmtUpperCamelcase(value),
+            }))}
           value={kinds}
           onChange={setKinds}
           placeholder="All target kinds"
+          searchable
           clearable
-          w={{ base: "100%", sm: 180 }}
+          styles={{
+            pillsList: {
+              flexWrap: "nowrap",
+              overflowX: "auto",
+              scrollbarWidth: "none",
+            },
+            pill: { flexShrink: 0 },
+            inputField: { width: 160 },
+          }}
+          maw={{ base: "100%", xs: 300 }}
         />
         <SearchInput value={search} onSearch={setSearch} />
 
