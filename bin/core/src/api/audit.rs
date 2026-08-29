@@ -131,6 +131,22 @@ impl AuditTarget {
   }
 }
 
+/// Attaches a created resource's id — lifted out of the create
+/// response by the write dispatch — to the created target: the
+/// id-less target of an id-carrying kind. Skips Environment name
+/// targets (no ids) and targets that already carry an id (a
+/// CopyNode's source), so the record links the created resource.
+pub fn attach_created_id(targets: &mut [AuditTarget], id: Uuid) {
+  let created = targets.iter_mut().find(|target| {
+    target.id.is_none()
+      && target.locator.is_none()
+      && target.kind.id_prefix().is_some()
+  });
+  if let Some(target) = created {
+    target.id = Some(id);
+  }
+}
+
 /// Records one audit log per target (one target-less log for
 /// requests that address no particular resource), on a spawned
 /// task so the response is never delayed.

@@ -9,7 +9,10 @@ use strum::{Display, EnumDiscriminants};
 use typeshare::typeshare;
 use ulid::Ulid;
 
-use cicada_client::entities::log::{LogOperation, LogTargetKind};
+use cicada_client::entities::{
+  log::{LogOperation, LogTargetKind},
+  typeid::decode_any,
+};
 
 use crate::{
   api::Variant,
@@ -518,7 +521,7 @@ async fn task(
 
   info!("WRITE REQUEST {req_id} | METHOD: {method} | {client}",);
 
-  let targets = request.audit_targets();
+  let mut targets = request.audit_targets();
   let operation = request.audit_operation();
   let res = request
     .resolve(&WriteArgs {
@@ -533,6 +536,20 @@ async fn task(
     );
   }
 
+  // A create's audit target is extracted from the request, which
+  // only carries the name — the id exists only in the response.
+  // Lift it out so the record targets the created resource by id.
+  let res = match res {
+    Ok(res) if operation == LogOperation::Create => {
+      let (res, created) = lift_created_id(res).await;
+      if let Some(id) = created {
+        audit::attach_created_id(&mut targets, id);
+      }
+      Ok(res)
+    }
+    res => res,
+  };
+
   audit::record(
     operation,
     method,
@@ -542,4 +559,95 @@ async fn task(
   );
 
   res.map(|res| res.0)
+}
+
+/// Reads the created record's id out of a successful create
+/// response — the top level `id`, or `created.id` for responses
+/// nesting the record (CreateOnboardingKey) — and rebuilds the
+/// response from the buffered bytes. Response bodies are
+/// in-memory serialized json, so buffering is a copy, not a read.
+async fn lift_created_id(
+  res: Response,
+) -> (Response, Option<uuid::Uuid>) {
+  use axum::response::IntoResponse as _;
+  let (parts, body) = res.0.into_parts();
+  let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+    Ok(bytes) => bytes,
+    // Unreachable for in-memory bodies; the response cannot be
+    // rebuilt without the bytes, so fail the request loudly.
+    Err(e) => {
+      error!("Failed to buffer create response body: {e:?}");
+      return (
+        Response(
+          (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to buffer create response body",
+          )
+            .into_response(),
+        ),
+        None,
+      );
+    }
+  };
+  let id = serde_json::from_slice::<serde_json::Value>(&bytes)
+    .ok()
+    .and_then(|response| {
+      let id = response
+        .get("id")
+        .or_else(|| response.get("created")?.get("id"))?
+        .as_str()?;
+      Some(uuid::Uuid::from_u128(decode_any(id)?))
+    });
+  (
+    Response(axum::response::Response::from_parts(
+      parts,
+      axum::body::Body::from(bytes),
+    )),
+    id,
+  )
+}
+
+#[cfg(test)]
+mod tests {
+  use axum::response::IntoResponse as _;
+  use cicada_client::entities::typeid::encode;
+
+  use super::*;
+
+  #[tokio::test]
+  async fn lift_created_id_reads_flat_and_nested_ids() {
+    // Top level id, and the body survives the round trip.
+    let id = encode("sec", 42);
+    let res = Response(
+      Json(serde_json::json!({ "id": id, "name": "db-password" }))
+        .into_response(),
+    );
+    let (res, created) = lift_created_id(res).await;
+    assert_eq!(created, Some(uuid::Uuid::from_u128(42)));
+    let bytes =
+      axum::body::to_bytes(res.0.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value =
+      serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body.get("name").unwrap(), "db-password");
+
+    // Nested created.id (CreateOnboardingKey).
+    let id = encode("obk", 7);
+    let res = Response(
+      Json(serde_json::json!({
+        "private_key": "key",
+        "created": { "id": id },
+      }))
+      .into_response(),
+    );
+    let (_, created) = lift_created_id(res).await;
+    assert_eq!(created, Some(uuid::Uuid::from_u128(7)));
+
+    // No id anywhere: nothing lifted.
+    let res =
+      Response(Json(serde_json::json!({ "ok": true })).into_response());
+    let (_, created) = lift_created_id(res).await;
+    assert_eq!(created, None);
+  }
 }

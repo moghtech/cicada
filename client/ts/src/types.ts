@@ -1568,8 +1568,9 @@ export enum LogTargetKind {
 /**
  * The resource an audited request addressed. At least one of
  * `id` / `name` is set: requests referencing a resource by id
- * carry the id, requests referencing one by name (creates,
- * id-or-name lookups that were names) carry the name. Node
+ * carry the id, requests referencing one by name carry the name.
+ * Successful creates carry both — the created id is lifted from
+ * the response. Node
  * targets also carry their owning filesystem, which the ListLogs
  * `targets` filter matches — filtering by a filesystem surfaces
  * all activity on its nodes.
