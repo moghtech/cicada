@@ -36,6 +36,7 @@ pub fn convert_encryption_key(
     certificate_key_path: key.certificate_key_path,
     credential_set: key.credential_set,
     credential_encryption_key: key.credential_encryption_key,
+    default: key.default,
     archived: key.archived,
     created_at: key.created_at,
     updated_at: key.updated_at,

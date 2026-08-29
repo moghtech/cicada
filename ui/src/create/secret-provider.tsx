@@ -290,7 +290,7 @@ function CreateSecretProviderForm({
             label="Credential Encryption Key"
             selected={form.getValues().encryption_key || undefined}
             onSelect={(id) => form.setFieldValue("encryption_key", id)}
-            autoSelectFirst
+            autoSelectDefault
             withinPortal={false}
           />
         </>

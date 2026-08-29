@@ -68,18 +68,16 @@ export default function EncryptionKeyPage() {
     },
   });
 
-  const {
-    mutate: updateCredentialKey,
-    isPending: updateCredentialKeyPending,
-  } = useWrite("UpdateEncryptionKeyCredentialKey", {
-    onSuccess: () => {
-      inv(["GetEncryptionKey"], ["GetEncryptionKeyUsage"]);
-      notifications.show({
-        message: "Moved the KMS credential to the bootstrap key.",
-        color: "green",
-      });
-    },
-  });
+  const { mutate: updateCredentialKey, isPending: updateCredentialKeyPending } =
+    useWrite("UpdateEncryptionKeyCredentialKey", {
+      onSuccess: () => {
+        inv(["GetEncryptionKey"], ["GetEncryptionKeyUsage"]);
+        notifications.show({
+          message: "Moved the KMS credential to the bootstrap key.",
+          color: "green",
+        });
+      },
+    });
 
   const { mutate: uninit, isPending: uninitPending } = useWrite(
     "UninitializeEncryptionKey",
@@ -205,6 +203,54 @@ export default function EncryptionKeyPage() {
               <InfoRow label="Status">
                 <StatusBadge encryptionKey={encryptionKey} />
               </InfoRow>
+              {!archived && (
+                <InfoRow label="Default">
+                  <Group gap="md" wrap="nowrap" align="center">
+                    {encryptionKey.default ? (
+                      <>
+                        <Badge color="Good" variant="light">
+                          Default
+                        </Badge>
+                        <Text c="dimmed" size="sm">
+                          Used for newly encrypted data when no key is picked.
+                        </Text>
+                      </>
+                    ) : (
+                      <Text c="dimmed" size="sm">
+                        Not the default key.
+                      </Text>
+                    )}
+                    {isAdmin &&
+                      (encryptionKey.default ? (
+                        <Button
+                          size="compact-sm"
+                          variant="light"
+                          onClick={() =>
+                            updateEncryptionKey({
+                              id: encryptionKey.id,
+                              default: false,
+                            })
+                          }
+                        >
+                          Unset
+                        </Button>
+                      ) : (
+                        <Button
+                          size="compact-sm"
+                          variant="light"
+                          onClick={() =>
+                            updateEncryptionKey({
+                              id: encryptionKey.id,
+                              default: true,
+                            })
+                          }
+                        >
+                          Make Default
+                        </Button>
+                      ))}
+                  </Group>
+                </InfoRow>
+              )}
               {encryptionKey.kind === Types.EncryptionKeyKind.Disk &&
                 encryptionKey.path && (
                   <InfoRow label="Key File">{encryptionKey.path}</InfoRow>
@@ -217,8 +263,7 @@ export default function EncryptionKeyPage() {
                     {isAdmin && !archived ? (
                       <EncryptionKeySelector
                         selected={
-                          encryptionKey.credential_encryption_key ??
-                          undefined
+                          encryptionKey.credential_encryption_key ?? undefined
                         }
                         onSelect={(credential_encryption_key) =>
                           updateCredentialKey({
@@ -237,8 +282,7 @@ export default function EncryptionKeyPage() {
                       />
                     ) : (
                       <Text c="dimmed" size="sm">
-                        Bootstrap key:{" "}
-                        {encryptionKey.credential_encryption_key}
+                        Bootstrap key: {encryptionKey.credential_encryption_key}
                       </Text>
                     )}
                   </Group>
@@ -271,17 +315,17 @@ function StatusBadge({
 }) {
   if (encryptionKey.archived) {
     return (
-      <Badge color="orange" variant="light">
+      <Badge color="Warning" variant="light">
         Archived
       </Badge>
     );
   }
   return encryptionKey.initialized ? (
-    <Badge color="green.8" variant="light">
+    <Badge color="Good" variant="light">
       Ready
     </Badge>
   ) : (
-    <Badge color="red" variant="light">
+    <Badge color="Critical" variant="light">
       Uninitialized
     </Badge>
   );
@@ -311,9 +355,7 @@ type UsageColumn<T> = {
 /** The shared shape of the usage tables: a sortable name column
  * linking to the entity, optional extra columns, and the archive
  * status badge. Renders nothing when the data is empty. */
-function UsageTable<
-  T extends { name: string; archived?: string | null },
->({
+function UsageTable<T extends { name: string; archived?: string | null }>({
   title,
   tableKey,
   data,
@@ -340,9 +382,7 @@ function UsageTable<
             accessorKey: "name",
             cell: ({ row }) => {
               const { to, icon } = link(row.original);
-              return (
-                <UsageLink to={to} icon={icon} name={row.original.name} />
-              );
+              return <UsageLink to={to} icon={icon} name={row.original.name} />;
             },
           },
           // Erased: the structural UsageColumn shape matches the

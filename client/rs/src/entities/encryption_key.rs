@@ -78,6 +78,12 @@ pub struct EncryptionKeyEntity {
   /// Whether the key is currently loaded in Core memory.
   /// Remote KMS keys load themselves on first use.
   pub initialized: Option<bool>,
+  /// Whether this key is the explicit default for newly encrypted
+  /// data when no key is picked. At most one key can be the
+  /// default; when none is, the most recently created active key
+  /// is used.
+  #[serde(default)]
+  pub default: bool,
   /// When the encryption key was archived (moved to the archive
   /// by a delete), as ISO8601 timestamp. Null for active keys.
   /// Archived keys are hidden from listings and not loaded
@@ -179,6 +185,12 @@ pub struct EncryptionKeyRecord {
   /// The nonce to use to verify that 'verification_encrypted'
   /// decrypts to 'verification'.
   pub verification_nonce: String,
+  /// Whether this key is the explicit default for newly encrypted
+  /// data when no key is picked. At most one key can be the
+  /// default; when none is, the most recently created active key
+  /// is used.
+  #[serde(default)]
+  pub default: bool,
   /// When the encryption key was archived (moved to the archive
   /// by a delete), as ISO8601 timestamp. Null for active keys.
   /// Archived keys are hidden from listings and not loaded

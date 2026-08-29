@@ -117,6 +117,12 @@ pub struct CreateEncryptionKey {
   /// `credential` / `certificate`: the choice of bootstrap key is
   /// a security decision, so there is no default.
   pub credential_encryption_key: Option<EncryptionKeyId>,
+  /// Create the key as the explicit default for newly encrypted
+  /// data when no key is picked, taking the flag off any key
+  /// currently holding it. When no key is marked default, the most
+  /// recently created active key is used.
+  #[serde(default)]
+  pub default: bool,
 }
 
 /// Response for [CreateEncryptionKey].
@@ -200,6 +206,12 @@ pub struct UpdateEncryptionKey {
   /// move a stored credential to another bootstrap key.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_encryption_key: Option<EncryptionKeyId>,
+  /// `true` makes this key the explicit default for newly
+  /// encrypted data when no key is picked, taking the flag off any
+  /// key currently holding it. `false` unsets it, going back to
+  /// the most-recently-created fallback.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub default: Option<bool>,
 }
 
 /// Response for [UpdateEncryptionKey].

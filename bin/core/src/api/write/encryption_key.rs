@@ -528,6 +528,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           verification: BASE64URL.encode(&verification),
           verification_encrypted,
           verification_nonce,
+          default: self.default,
         },
       )
       .await?;
@@ -571,6 +572,13 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     client.admin_only()?;
     let encryption_key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
+    if self.default == Some(true) && encryption_key.archived.is_some()
+    {
+      return Err(
+        anyhow!("An archived key cannot be made the default")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
     let remote_field = self.endpoint.is_some()
       || self.auth_endpoint.is_some()
       || self.token_path.is_some();

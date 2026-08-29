@@ -249,6 +249,13 @@ export interface EncryptionKeyEntity {
 	 */
 	initialized?: boolean;
 	/**
+	 * Whether this key is the explicit default for newly encrypted
+	 * data when no key is picked. At most one key can be the
+	 * default; when none is, the most recently created active key
+	 * is used.
+	 */
+	default?: boolean;
+	/**
 	 * When the encryption key was archived (moved to the archive
 	 * by a delete), as ISO8601 timestamp. Null for active keys.
 	 * Archived keys are hidden from listings and not loaded
@@ -989,6 +996,13 @@ export interface EncryptionKeyRecord {
 	 * decrypts to 'verification'.
 	 */
 	verification_nonce: string;
+	/**
+	 * Whether this key is the explicit default for newly encrypted
+	 * data when no key is picked. At most one key can be the
+	 * default; when none is, the most recently created active key
+	 * is used.
+	 */
+	default?: boolean;
 	/**
 	 * When the encryption key was archived (moved to the archive
 	 * by a delete), as ISO8601 timestamp. Null for active keys.
@@ -1948,6 +1962,13 @@ export interface CreateEncryptionKey {
 	 * a security decision, so there is no default.
 	 */
 	credential_encryption_key?: EncryptionKeyId;
+	/**
+	 * Create the key as the explicit default for newly encrypted
+	 * data when no key is picked, taking the flag off any key
+	 * currently holding it. When no key is marked default, the most
+	 * recently created active key is used.
+	 */
+	default?: boolean;
 }
 
 /** Create a filesystem. Response: [CreateFilesystemResponse]. */
@@ -2028,8 +2049,8 @@ export interface CreateFilesystemProvider {
 	 */
 	credential?: string;
 	/**
-	 * The encryption key for `credential`. Defaults to the most
-	 * recently created key. Only valid with `credential`.
+	 * The encryption key for `credential`. Defaults to the instance
+	 * default key. Only valid with `credential`.
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
@@ -2245,8 +2266,8 @@ export interface CreateSecretProvider {
 	 */
 	credential?: string;
 	/**
-	 * The encryption key for `credential`. Defaults to the most
-	 * recently created key. Only valid with `credential`.
+	 * The encryption key for `credential`. Defaults to the instance
+	 * default key. Only valid with `credential`.
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
@@ -3621,6 +3642,13 @@ export interface UpdateEncryptionKey {
 	 * move a stored credential to another bootstrap key.
 	 */
 	credential_encryption_key?: EncryptionKeyId;
+	/**
+	 * `true` makes this key the explicit default for newly
+	 * encrypted data when no key is picked, taking the flag off any
+	 * key currently holding it. `false` unsets it, going back to
+	 * the most-recently-created fallback.
+	 */
+	default?: boolean;
 }
 
 /**
@@ -3717,7 +3745,7 @@ export interface UpdateFilesystemProvider {
 	/**
 	 * Store an inline https token on the database (encrypted under
 	 * `encryption_key` when given, else the provider's current
-	 * key, else the most recently created key), switching the
+	 * key, else the instance default key), switching the
 	 * provider off `token_path`. Cannot be combined with
 	 * `token_path`.
 	 */
@@ -3978,7 +4006,7 @@ export interface UpdateSecretProvider {
 	/**
 	 * Store an inline credential on the database (encrypted under
 	 * `encryption_key` when given, else the provider's current
-	 * key, else the most recently created key), switching the
+	 * key, else the instance default key), switching the
 	 * provider off `token_path`. Cannot be combined with `token_path`.
 	 */
 	credential?: string;

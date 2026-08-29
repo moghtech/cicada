@@ -220,6 +220,7 @@ pub fn encryption_key_record(
     verification: r.try_get("verification")?,
     verification_encrypted: r.try_get("verification_encrypted")?,
     verification_nonce: r.try_get("verification_nonce")?,
+    default: r.try_get("is_default")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,

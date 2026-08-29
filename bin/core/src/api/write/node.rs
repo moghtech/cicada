@@ -66,7 +66,7 @@ impl Resolve<WriteArgs> for CreateNode {
       {
         id
       } else {
-        // Defaults to the most recently created key.
+        // Defaults to the default key (explicit, or latest created).
         query::encryption_key::default_encryption_key().await?.id
       };
       // Load the key before inserting, so an unusable key
@@ -207,7 +207,7 @@ impl Resolve<WriteArgs> for UpdateNodeData {
     {
       id
     } else {
-      // Defaults to the most recently created key.
+      // Defaults to the default key (explicit, or latest created).
       query::encryption_key::default_encryption_key().await?.id
     };
 
@@ -296,7 +296,7 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
     {
       id
     } else {
-      // Defaults to the most recently created key.
+      // Defaults to the default key (explicit, or latest created).
       query::encryption_key::default_encryption_key().await?.id
     };
 

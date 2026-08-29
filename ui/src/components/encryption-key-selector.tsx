@@ -1,6 +1,7 @@
 import { useRead, useSelectorSearch } from "@/lib/hooks";
 import {
   ActionIcon,
+  Badge,
   Button,
   ButtonProps,
   Combobox,
@@ -20,7 +21,7 @@ export interface EncryptionKeySelectorProps extends ComboboxProps {
   defaultKey?: string;
   selected: string | undefined;
   onSelect?: (id: string) => void;
-  autoSelectFirst?: boolean;
+  autoSelectDefault?: boolean;
   disabled?: boolean;
   placeholder?: string;
   targetProps?: ButtonProps;
@@ -34,7 +35,7 @@ export default function EncryptionKeySelector({
   defaultKey,
   selected,
   onSelect,
-  autoSelectFirst,
+  autoSelectDefault = true,
   disabled,
   placeholder,
   position = "bottom-start",
@@ -47,10 +48,10 @@ export default function EncryptionKeySelector({
   const { search, setSearch, combobox } = useSearchCombobox();
   // Options are searched server side. The list orders by creation,
   // so sort the returned page by name for the dropdown.
-  const { data: encryptionKeys, isPending } = useRead(
-    "ListEncryptionKeys",
-    useSelectorSearch(search),
-  );
+  const { data: encryptionKeys, isPending } = useRead("ListEncryptionKeys", {
+    ...useSelectorSearch(search),
+    limit: 0,
+  });
   const kindMatches = (encryptionKeys ?? []).filter(
     (key) => !kinds || kinds.includes(key.kind),
   );
@@ -61,14 +62,15 @@ export default function EncryptionKeySelector({
   // Auto-select the top option the dropdown displays (name
   // sorted). Re-runs when `selected` empties (eg. a cleared
   // create-form draft), not only when the options change.
-  const firstEncryptionKey = defaultKey ?? filtered[0]?.id;
+  const defaultEncryptionKey =
+    defaultKey ?? filtered.find((ec) => ec.default)?.id ?? filtered[0]?.id;
   useEffect(() => {
-    autoSelectFirst &&
+    autoSelectDefault &&
       !clearable &&
-      firstEncryptionKey &&
+      defaultEncryptionKey &&
       !selected &&
-      onSelect?.(firstEncryptionKey);
-  }, [firstEncryptionKey, selected]);
+      onSelect?.(defaultEncryptionKey);
+  }, [defaultEncryptionKey, selected]);
 
   // Resolved by id, so the label holds while the search narrows
   // the options away from the selected key.
@@ -157,6 +159,11 @@ export default function EncryptionKeySelector({
                   )}
                 />
                 <Text>{encryptionKey.name}</Text>
+                {encryptionKey.default && (
+                  <Badge size="xs" variant="light">
+                    Default
+                  </Badge>
+                )}
               </Group>
             </Combobox.Option>
           ))}

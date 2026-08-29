@@ -4,6 +4,8 @@ All secret values and file contents are stored in the database **encrypted at re
 
 Encryption keys are managed by admins in the UI or over the API. You can run everything under a single key, or point different filesystems, files, and secrets at different keys — for example, a separate key for the `prod` secret environment that only production operators ever initialize.
 
+When something is encrypted without an explicit key choice, Cicada uses the **default key**: the key marked *Default* (at most one key can hold the flag — a key's page has a *Make Default* action, and setting it takes the flag off the previous holder), or the most recently created active key when none is marked. Archiving a key clears its default flag.
+
 ## Memory keys
 
 The 32-byte master key is **never persisted anywhere**: when you create a Memory key, Cicada generates it (or accepts one you supply) and returns it **once**, in the create response. Store it somewhere safe — a password manager, a KMS, a hardware token. It cannot be retrieved from Cicada again.

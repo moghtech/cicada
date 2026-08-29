@@ -103,7 +103,7 @@ fn validate_kind_config(
 
 /// The encryption key for an inline credential: the requested key
 /// (checked to exist and be active), the provider's current key,
-/// or the most recently created key.
+/// or the instance default key.
 async fn credential_encryption_key(
   requested: Option<EncryptionKeyId>,
   current: Option<EncryptionKeyId>,

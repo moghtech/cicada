@@ -55,7 +55,7 @@ impl Resolve<WriteArgs> for CreateSecret {
     let encryption_key = if let Some(id) = self.encryption_key {
       id
     } else {
-      // Defaults to the most recently created key.
+      // Defaults to the default key (explicit, or latest created).
       query::encryption_key::default_encryption_key().await?.id
     };
     encryption_keys()
@@ -162,7 +162,7 @@ impl Resolve<WriteArgs> for UpdateSecretData {
     } else if let Some(id) = current.encryption_key {
       id
     } else {
-      // Defaults to the most recently created key.
+      // Defaults to the default key (explicit, or latest created).
       query::encryption_key::default_encryption_key().await?.id
     };
 

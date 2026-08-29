@@ -181,7 +181,7 @@ function CreateFilesystemForm({
         selected={form.getValues().encryption_key || undefined}
         onSelect={(id) => form.setFieldValue("encryption_key", id)}
         withinPortal={false}
-        autoSelectFirst
+        autoSelectDefault
       />
       <Select
         {...form.getInputProps("source_mode")}

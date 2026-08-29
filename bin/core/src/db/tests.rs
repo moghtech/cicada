@@ -36,6 +36,7 @@ async fn full_db_suite(pool: PgPool) {
 
   users_suite().await;
   let encryption_key = encryption_keys_suite().await;
+  default_encryption_key_suite(&encryption_key).await;
   let filesystem = nodes_suite().await;
   checkpoints_suite(&encryption_key).await;
   pagination_suite().await;
@@ -196,6 +197,7 @@ async fn encryption_keys_suite()
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      default: false,
     },
   )
   .await
@@ -238,6 +240,7 @@ async fn encryption_keys_suite()
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      default: false,
     },
   )
   .await
@@ -276,10 +279,165 @@ async fn encryption_keys_suite()
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      default: false,
     },
   )
   .await
   .unwrap()
+}
+
+/// The default flag: only one key can hold it, creates / updates
+/// move it, archiving clears it, and selection falls back to the
+/// most recently created active key when no key holds it.
+async fn default_encryption_key_suite(
+  latest: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+) {
+  use cicada_client::{
+    api::write::UpdateEncryptionKey,
+    entities::encryption_key::{EncryptionKeyId, EncryptionKeyKind},
+  };
+  use query::encryption_key as ek;
+
+  fn key_query(
+    name: &str,
+    default: bool,
+  ) -> ek::CreateEncryptionKeyQuery {
+    ek::CreateEncryptionKeyQuery {
+      id: crate::db::sql::new_id(),
+      credential_encryption_key: None,
+      credential: None,
+      name: name.to_string(),
+      kind: EncryptionKeyKind::Disk,
+      key: None,
+      path: Some(format!("/var/lib/cicada/{name}.key")),
+      endpoint: None,
+      auth_endpoint: None,
+      kms_id: None,
+      key_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+      default,
+    }
+  }
+  fn set_default(
+    id: &EncryptionKeyId,
+    default: bool,
+  ) -> UpdateEncryptionKey {
+    UpdateEncryptionKey {
+      id: id.clone(),
+      name: None,
+      path: None,
+      endpoint: None,
+      auth_endpoint: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      credential: None,
+      certificate: None,
+      certificate_key: None,
+      credential_encryption_key: None,
+      default: Some(default),
+    }
+  }
+
+  // No explicit default: the most recently created active key.
+  assert_eq!(
+    ek::default_encryption_key().await.unwrap().id.0,
+    latest.id.0
+  );
+
+  // Creating a key as default makes it win over later creates.
+  let a = ek::create_encryption_key(key_query("default-a", true))
+    .await
+    .unwrap();
+  assert!(a.default);
+  let b = ek::create_encryption_key(key_query("default-b", false))
+    .await
+    .unwrap();
+  assert!(!b.default);
+  assert_eq!(
+    ek::default_encryption_key().await.unwrap().id.0,
+    a.id.0
+  );
+
+  // Making another key the default takes the flag off the holder.
+  let b = ek::update_encryption_key(
+    set_default(&b.id, true),
+    ek::UpdateKeyCredential::Keep,
+  )
+  .await
+  .unwrap();
+  assert!(b.default);
+  assert!(!ek::get_encryption_key(&a.id.0).await.unwrap().default);
+  assert_eq!(
+    ek::default_encryption_key().await.unwrap().id.0,
+    b.id.0
+  );
+
+  // So does creating a new key as default.
+  let c = ek::create_encryption_key(key_query("default-c", true))
+    .await
+    .unwrap();
+  assert!(c.default);
+  assert!(!ek::get_encryption_key(&b.id.0).await.unwrap().default);
+
+  // Archiving the default clears the flag, falling back to the
+  // most recently created active key (c was it; now b).
+  let archived =
+    ek::delete_encryption_key(c.id.0.clone()).await.unwrap();
+  assert!(archived.archived.is_some());
+  assert!(!archived.default);
+  assert_eq!(
+    ek::default_encryption_key().await.unwrap().id.0,
+    b.id.0
+  );
+
+  // A restored key comes back non-default — but as the most
+  // recently created active key it wins the fallback again.
+  let c = ek::restore_encryption_key(c.id.clone()).await.unwrap();
+  assert!(!c.default);
+  assert_eq!(
+    ek::default_encryption_key().await.unwrap().id.0,
+    c.id.0
+  );
+
+  // Unsetting the flag falls back to the most recently created.
+  let b = ek::update_encryption_key(
+    set_default(&b.id, true),
+    ek::UpdateKeyCredential::Keep,
+  )
+  .await
+  .unwrap();
+  assert!(b.default);
+  assert_eq!(
+    ek::default_encryption_key().await.unwrap().id.0,
+    b.id.0
+  );
+  let b = ek::update_encryption_key(
+    set_default(&b.id, false),
+    ek::UpdateKeyCredential::Keep,
+  )
+  .await
+  .unwrap();
+  assert!(!b.default);
+  assert_eq!(
+    ek::default_encryption_key().await.unwrap().id.0,
+    c.id.0
+  );
+
+  // Purge the suite's keys, restoring the pre-suite selection.
+  for id in [a.id, b.id, c.id] {
+    ek::delete_encryption_key(id.0.clone()).await.unwrap();
+    ek::delete_encryption_key(id.0).await.unwrap();
+  }
+  assert_eq!(
+    ek::default_encryption_key().await.unwrap().id.0,
+    latest.id.0
+  );
 }
 
 async fn encryption_key_usage_suite(
@@ -308,6 +466,7 @@ async fn encryption_key_usage_suite(
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      default: false,
     })
     .await
     .unwrap();
@@ -1040,9 +1199,9 @@ async fn search_suite() {
       interpolation: None,
       encryption_key: None,
       provider: None,
-    repo: None,
-    git_ref: None,
-    subpath: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
     })
     .await
     .unwrap()
@@ -1485,6 +1644,7 @@ async fn secret_providers_suite() {
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      default: false,
     },
   )
   .await
@@ -1679,6 +1839,7 @@ async fn encryption_key_credentials_suite() {
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      default: false,
     }
   }
 
@@ -1699,6 +1860,7 @@ async fn encryption_key_credentials_suite() {
       certificate: None,
       certificate_key: None,
       credential_encryption_key: None,
+      default: None,
     }
   }
 
@@ -1924,13 +2086,16 @@ async fn filesystem_providers_suite() {
 
   // Filesystems name their repository themselves: two sources on
   // the same provider, different repos.
-  let fs_a_record = set_source(source(&fs_a.id, &provider.id, "org/configs", "apps/a", None))
+  let fs_a_record = set_source(source(
+    &fs_a.id,
+    &provider.id,
+    "org/configs",
+    "apps/a",
+    None,
+  ))
   .await
   .unwrap();
-  assert_eq!(
-    fs_a_record.provider.as_ref().unwrap().0,
-    provider.id.0
-  );
+  assert_eq!(fs_a_record.provider.as_ref().unwrap().0, provider.id.0);
   assert_eq!(fs_a_record.repo.as_deref(), Some("org/configs"));
   // The derived link joins the provider endpoint with the repo.
   assert_eq!(
@@ -1938,7 +2103,13 @@ async fn filesystem_providers_suite() {
     Some("https://example.com/org/configs")
   );
   assert_eq!(fs_a_record.subpath, "apps/a");
-  set_source(source(&fs_b.id, &provider.id, "org/other", "", Some("dev")))
+  set_source(source(
+    &fs_b.id,
+    &provider.id,
+    "org/other",
+    "",
+    Some("dev"),
+  ))
   .await
   .unwrap();
 
@@ -1949,8 +2120,9 @@ async fn filesystem_providers_suite() {
   assert_eq!(holder.0, provider.id.0);
   assert_eq!(holder_name, "host");
   assert!(!holder_archived);
-  let sources =
-    fs_source::list_provider_sources(&provider.id).await.unwrap();
+  let sources = fs_source::list_provider_sources(&provider.id)
+    .await
+    .unwrap();
   assert_eq!(sources.len(), 2);
   assert_eq!(sources[0].repo, "org/configs");
   assert_eq!(sources[1].repo, "org/other");
@@ -1986,26 +2158,36 @@ async fn filesystem_providers_suite() {
       .last_sync
       .is_some()
   );
-  let a_record =
-    query::filesystem::get_filesystem(fs_a.id.0.clone())
-      .await
-      .unwrap();
+  let a_record = query::filesystem::get_filesystem(fs_a.id.0.clone())
+    .await
+    .unwrap();
   assert_eq!(a_record.synced_commit.as_deref(), Some("commit-1"));
   assert!(a_record.last_sync.is_some());
   assert!(a_record.last_error.is_none());
-  let b_record =
-    query::filesystem::get_filesystem(fs_b.id.0.clone())
-      .await
-      .unwrap();
+  let b_record = query::filesystem::get_filesystem(fs_b.id.0.clone())
+    .await
+    .unwrap();
   assert_eq!(b_record.last_error.as_deref(), Some("boom"));
 
   // An unchanged mapping keeps the sync status; a changed one
   // resets it (including a stale error).
-  let kept = set_source(source(&fs_a.id, &provider.id, "org/configs", "apps/a", None))
+  let kept = set_source(source(
+    &fs_a.id,
+    &provider.id,
+    "org/configs",
+    "apps/a",
+    None,
+  ))
   .await
   .unwrap();
   assert_eq!(kept.synced_commit.as_deref(), Some("commit-1"));
-  let changed = set_source(source(&fs_b.id, &provider.id, "org/other", "apps/b2", Some("dev")))
+  let changed = set_source(source(
+    &fs_b.id,
+    &provider.id,
+    "org/other",
+    "apps/b2",
+    Some("dev"),
+  ))
   .await
   .unwrap();
   assert_eq!(changed.subpath, "apps/b2");
@@ -2029,12 +2211,24 @@ async fn filesystem_providers_suite() {
   .await
   .unwrap();
   fs_source::update_source_status(
-    &source(&fs_b.id, &provider.id, "org/other", "apps/b2", Some("dev")),
+    &source(
+      &fs_b.id,
+      &provider.id,
+      "org/other",
+      "apps/b2",
+      Some("dev"),
+    ),
     Ok("commit-2"),
   )
   .await
   .unwrap();
-  let moved = set_source(source(&fs_b.id, &provider2.id, "org/other", "apps/b2", Some("dev")))
+  let moved = set_source(source(
+    &fs_b.id,
+    &provider2.id,
+    "org/other",
+    "apps/b2",
+    Some("dev"),
+  ))
   .await
   .unwrap();
   assert!(moved.synced_commit.is_none());
@@ -2046,7 +2240,13 @@ async fn filesystem_providers_suite() {
     1
   );
   // Move it back for the archive / purge flow below.
-  set_source(source(&fs_b.id, &provider.id, "org/other", "apps/b2", Some("dev")))
+  set_source(source(
+    &fs_b.id,
+    &provider.id,
+    "org/other",
+    "apps/b2",
+    Some("dev"),
+  ))
   .await
   .unwrap();
   fp::delete_filesystem_provider(provider2.id.0.clone())
@@ -2130,6 +2330,7 @@ async fn filesystem_providers_suite() {
         verification: String::from("v"),
         verification_encrypted: String::from("ve"),
         verification_nonce: String::from("vn"),
+        default: false,
       },
     )
     .await
@@ -2215,12 +2416,23 @@ async fn filesystem_providers_suite() {
   .await
   .unwrap();
   assert!(released.provider.is_none());
-  assert!(fs_source::source_provider(&fs_a.id).await.unwrap().is_none());
+  assert!(
+    fs_source::source_provider(&fs_a.id)
+      .await
+      .unwrap()
+      .is_none()
+  );
   let released = query::node::get_node(&node.id.0).await.unwrap();
   assert!(released.synced_oid.is_none());
 
   // Re-source and re-mark for the archive / purge flow below.
-  set_source(source(&fs_a.id, &provider.id, "org/configs", "apps/a", None))
+  set_source(source(
+    &fs_a.id,
+    &provider.id,
+    "org/configs",
+    "apps/a",
+    None,
+  ))
   .await
   .unwrap();
   query::node::update_node_from_sync(
@@ -2278,7 +2490,12 @@ async fn filesystem_providers_suite() {
   fp::delete_filesystem_provider(provider.id.0.clone())
     .await
     .unwrap();
-  assert!(fs_source::source_provider(&fs_a.id).await.unwrap().is_none());
+  assert!(
+    fs_source::source_provider(&fs_a.id)
+      .await
+      .unwrap()
+      .is_none()
+  );
   assert!(
     query::filesystem::get_filesystem(fs_a.id.0.clone())
       .await
@@ -2645,6 +2862,7 @@ async fn archive_suite() {
         verification: String::from("verification"),
         verification_encrypted: String::from("verification-encrypted"),
         verification_nonce: String::from("verification-nonce"),
+      default: false,
       },
     )
   };
@@ -2756,9 +2974,9 @@ async fn archive_suite() {
       interpolation: None,
       encryption_key: None,
       provider: None,
-    repo: None,
-    git_ref: None,
-    subpath: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
     })
     .await
     .unwrap();

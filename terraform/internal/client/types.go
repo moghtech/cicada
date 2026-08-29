@@ -90,6 +90,7 @@ type EncryptionKey struct {
 	CredentialSet           bool    `json:"credential_set"`
 	CredentialEncryptionKey *string `json:"credential_encryption_key"`
 	Initialized             *bool   `json:"initialized"`
+	Default                 bool    `json:"default"`
 	CreatedAt               string  `json:"created_at"`
 	UpdatedAt               string  `json:"updated_at"`
 }

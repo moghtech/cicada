@@ -121,12 +121,13 @@ pub async fn encryption_key_in_use(
 }
 
 /// The default key for newly encrypted data when none is picked
-/// explicitly: the most recently created active key.
+/// explicitly: the key marked default, or the most recently
+/// created active key when none is.
 pub async fn default_encryption_key()
 -> mogh_error::Result<EncryptionKeyRecord> {
   sqlx::query(
     "SELECT * FROM encryption_keys WHERE archived IS NULL \
-    ORDER BY created_at DESC LIMIT 1",
+    ORDER BY is_default DESC, created_at DESC LIMIT 1",
   )
   .fetch_optional(pool())
   .await
@@ -171,6 +172,7 @@ pub struct CreateEncryptionKeyQuery {
   pub verification: String,
   pub verification_encrypted: String,
   pub verification_nonce: String,
+  pub default: bool,
 }
 
 pub async fn create_encryption_key(
@@ -194,14 +196,45 @@ pub async fn create_encryption_key(
     verification_encrypted,
     verification_nonce,
   });
+  insert.set("is_default", body.default);
   if let Some(credential) = body.credential {
     crate::db::sql::set_credential_envelope(&mut insert, credential);
   }
-  insert
-    .fetch_created(pool())
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  // Only one key can be the default (partial unique index), so
+  // creating the new default takes the flag off the current one.
+  if body.default {
+    clear_default_encryption_key(&mut tx, None).await?;
+  }
+  let encryption_key = insert
+    .fetch_created(&mut *tx)
     .await
     .context("Failed to create EncryptionKey on database")
-    .map(|row| encryption_key_record(&row))?
+    .map(|row| encryption_key_record(&row))??;
+  tx.commit()
+    .await
+    .context("Failed to commit encryption key create")?;
+  Ok(encryption_key)
+}
+
+/// Take the default flag off whichever key holds it, ahead of
+/// setting it on `keep` (or of just unsetting it).
+async fn clear_default_encryption_key(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  keep: Option<uuid::Uuid>,
+) -> mogh_error::Result<()> {
+  sqlx::query(
+    "UPDATE encryption_keys SET is_default = FALSE \
+    WHERE is_default AND id IS DISTINCT FROM $1",
+  )
+  .bind(keep)
+  .execute(&mut **tx)
+  .await
+  .context("Failed to clear previous default encryption key")?;
+  Ok(())
 }
 
 /// How an update changes an encryption key's credential source.
@@ -225,7 +258,14 @@ pub async fn update_encryption_key(
     .begin()
     .await
     .context("Failed to start transaction")?;
+  // Only one key can be the default (partial unique index), so
+  // making this key the default takes the flag off the current one
+  // first.
+  if body.default == Some(true) {
+    clear_default_encryption_key(&mut tx, Some(id)).await?;
+  }
   let mut update = UpdateBuilder::new("encryption_keys");
+  update.set_opt("is_default", body.default);
   set_opt_fields!(update, body: {
     name,
     path,
@@ -375,8 +415,11 @@ pub async fn delete_encryption_key(
   if let Some(row) = &purged {
     return encryption_key_record(row);
   }
+  // Archived keys drop the default flag, so a restored key comes
+  // back non-default.
   sqlx::query(
-    "UPDATE encryption_keys SET archived = now() \
+    "UPDATE encryption_keys \
+    SET archived = now(), is_default = FALSE \
     WHERE id = $1 RETURNING *",
   )
   .bind(id)
@@ -681,7 +724,8 @@ pub async fn batch_delete_encryption_keys(
   .map(encryption_key_record)
   .collect::<mogh_error::Result<Vec<_>>>()?;
   let archived = sqlx::query(
-    "UPDATE encryption_keys SET archived = now() \
+    "UPDATE encryption_keys \
+    SET archived = now(), is_default = FALSE \
     WHERE id = ANY($1) AND archived IS NULL RETURNING *",
   )
   .bind(&ids)

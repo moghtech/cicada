@@ -59,8 +59,8 @@ pub struct CreateFilesystemProvider {
   /// most one of `credential` / `token_path`; omit both for
   /// public repositories.
   pub credential: Option<String>,
-  /// The encryption key for `credential`. Defaults to the most
-  /// recently created key. Only valid with `credential`.
+  /// The encryption key for `credential`. Defaults to the instance
+  /// default key. Only valid with `credential`.
   pub encryption_key: Option<EncryptionKeyId>,
   /// Path to a file on the Core host holding the https token,
   /// read on use (so the file can be rotated externally). At most
@@ -113,7 +113,7 @@ pub struct UpdateFilesystemProvider {
   pub poll_interval_secs: Option<U64>,
   /// Store an inline https token on the database (encrypted under
   /// `encryption_key` when given, else the provider's current
-  /// key, else the most recently created key), switching the
+  /// key, else the instance default key), switching the
   /// provider off `token_path`. Cannot be combined with
   /// `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]

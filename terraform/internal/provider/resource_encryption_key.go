@@ -7,6 +7,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -45,6 +46,7 @@ type encryptionKeyModel struct {
 	Certificate             types.String `tfsdk:"certificate"`
 	CertificateKey          types.String `tfsdk:"certificate_key"`
 	CredentialEncryptionKey types.String `tfsdk:"credential_encryption_key"`
+	Default                 types.Bool   `tfsdk:"default"`
 	Initialized             types.Bool   `tfsdk:"initialized"`
 	CreatedAt               types.String `tfsdk:"created_at"`
 	UpdatedAt               types.String `tfsdk:"updated_at"`
@@ -69,6 +71,7 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.CertificatePath = types.StringPointerValue(k.CertificatePath)
 	m.CertificateKeyPath = types.StringPointerValue(k.CertificateKeyPath)
 	m.CredentialEncryptionKey = types.StringPointerValue(k.CredentialEncryptionKey)
+	m.Default = types.BoolValue(k.Default)
 	m.Initialized = initializedValue(k)
 	m.CreatedAt = types.StringValue(k.CreatedAt)
 	m.UpdatedAt = types.StringValue(k.UpdatedAt)
@@ -245,6 +248,15 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"null when credential files are used.",
 				Optional: true,
 			},
+			"default": schema.BoolAttribute{
+				MarkdownDescription: "Make this key the explicit default for newly encrypted data when no key " +
+					"is picked. Only one key can be the default: setting it takes the flag off any key " +
+					"currently holding it. When no key is marked default, the most recently created " +
+					"active key is used.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+			},
 			"initialized": schema.BoolAttribute{
 				MarkdownDescription: "Whether the key is currently loaded in Core memory (`Memory` keys need " +
 					"initialization after restart; remote KMS kinds load themselves on first use).",
@@ -376,6 +388,7 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		"certificate":               optString(plan.Certificate),
 		"certificate_key":           optString(plan.CertificateKey),
 		"credential_encryption_key": optString(plan.CredentialEncryptionKey),
+		"default":                   plan.Default.ValueBool(),
 	}
 	// CreateEncryptionKey returns the full record, which includes the key material for
 	// Disk and Database keys; only the entity fields are kept.
@@ -420,8 +433,9 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 	body := map[string]any{
-		"id":   state.Id.ValueString(),
-		"name": plan.Name.ValueString(),
+		"id":      state.Id.ValueString(),
+		"name":    plan.Name.ValueString(),
+		"default": plan.Default.ValueBool(),
 	}
 	// `path` can only be sent for Disk kind keys.
 	if plan.Kind.ValueString() == "Disk" {

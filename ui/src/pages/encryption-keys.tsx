@@ -11,7 +11,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, List, Text } from "@mantine/core";
+import { Badge, Group, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -65,11 +65,16 @@ const EncryptionKeysPage = () => {
             ),
             accessorKey: "name",
             cell: ({ row }) => (
-              <ResourceLink
-                type="EncryptionKey"
-                id={row.original.id}
-                resource={row.original}
-              />
+              <Group gap="xs" wrap="nowrap">
+                <ResourceLink
+                  type="EncryptionKey"
+                  id={row.original.id}
+                  resource={row.original}
+                />
+                {row.original.default && (
+                  <Badge variant="light">Default</Badge>
+                )}
+              </Group>
             ),
           },
           {
