@@ -230,7 +230,7 @@ function CreateFilesystemForm({
           <TextInput
             {...form.getInputProps("subpath")}
             label="Subpath"
-            description="The repo subfolder — or a single file — to materialize. A file becomes the only file at the filesystem root. Empty: the repo root."
+            description="The repo subfolder or file to materialize. A file becomes the only file at the filesystem root. Empty: the repo root."
             placeholder="apps/config"
             key={form.key("subpath")}
           />

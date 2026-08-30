@@ -150,9 +150,8 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				},
 			},
 			"subpath": schema.StringAttribute{
-				MarkdownDescription: "The repo subfolder this filesystem materializes, without leading / " +
-					"trailing slashes — or a single file — it becomes the only file at the filesystem " +
-					"root. Defaults to the repo root.",
+				MarkdownDescription: "The repo subfolder or file this filesystem materializes, without leading / " +
+					"trailing slashes. Defaults to the repo root.",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
