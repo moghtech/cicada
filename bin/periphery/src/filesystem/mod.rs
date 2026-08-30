@@ -21,13 +21,16 @@ impl std::fmt::Display for Unrecoverable {
 
 /// Mounts the filesystem and blocks until it is
 /// unmounted (fuse) or shutdown (tmpfs).
-pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
+pub fn mount(
+  options: FilesystemMountOptions,
+  ready: &'static crate::ready::Token,
+) -> anyhow::Result<()> {
   match options.kind {
     MountKind::Fuse => {
       ensure_mountpoint_dir(&options.local_mountpoint)?;
-      fuse::FuseFs::mount(options)
+      fuse::FuseFs::mount(options, ready)
     }
-    MountKind::Tmpfs => tmpfs::mount(options),
+    MountKind::Tmpfs => tmpfs::mount(options, ready),
   }
 }
 

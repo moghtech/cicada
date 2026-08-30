@@ -46,14 +46,19 @@ impl Mount {
   }
 
   /// Mounts and blocks until unmounted (fuse) or shutdown
-  /// (tmpfs, environment files).
-  fn run(&self) -> anyhow::Result<()> {
+  /// (tmpfs, environment files). The token is marked ready on the
+  /// first successful sync (tmpfs, environment files) or once the
+  /// fuse session is being served.
+  fn run(
+    &self,
+    ready: &'static crate::ready::Token,
+  ) -> anyhow::Result<()> {
     match self {
       Mount::Filesystem(options) => {
-        crate::filesystem::mount((*options).clone())
+        crate::filesystem::mount((*options).clone(), ready)
       }
       Mount::Environment(options) => {
-        crate::environment::mount(options)
+        crate::environment::mount(options, ready)
       }
     }
   }
@@ -348,6 +353,15 @@ pub async fn mounts() -> anyhow::Result<()> {
     .await??;
   }
 
+  // Readiness counts the configured specs, not the parsed mounts:
+  // a spec that failed to parse (or is refused below) means files a
+  // consumer expects will never appear, so the ready marker must be
+  // withheld.
+  let config = periphery_config();
+  crate::ready::init(
+    config.filesystems.len() + config.environments.len(),
+  );
+
   for (i, mount) in mounts.iter().enumerate() {
     if let Some((_, other)) =
       mounts.iter().enumerate().find(|(other_i, other)| {
@@ -368,18 +382,20 @@ pub async fn mounts() -> anyhow::Result<()> {
     }
 
     let mount = *mount;
+    let ready = crate::ready::Token::new(mount.label());
     handles.push(tokio::task::spawn_blocking(move || {
       let label = mount.label();
       let mut backoff = INITIAL_BACKOFF;
       loop {
         let mounted_at = Instant::now();
 
-        if let Err(e) = mount.run() {
+        if let Err(e) = mount.run(ready) {
           if e
             .downcast_ref::<crate::filesystem::Unrecoverable>()
             .is_some()
           {
             error!("Giving up on {label} | {e:#}");
+            crate::ready::given_up();
             return true;
           }
           error!("Failed to mount {label} | {e:#}")

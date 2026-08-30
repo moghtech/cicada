@@ -32,6 +32,9 @@ pub struct FuseFs {
   /// a distinct generation keeps stale kernel handles from
   /// resolving to the new node.
   generation: fuser::Generation,
+  /// Marked once the kernel session is up (the `init` callback),
+  /// ie. the filesystem is being served.
+  ready: &'static crate::ready::Token,
 }
 
 impl FuseFs {
@@ -52,6 +55,7 @@ impl FuseFs {
       allow,
       ..
     }: FilesystemMountOptions,
+    ready: &'static crate::ready::Token,
   ) -> anyhow::Result<()> {
     let uid = uid.unwrap_or_else(|| unsafe { libc::getuid() });
     let gid = gid.unwrap_or_else(|| unsafe { libc::getgid() });
@@ -121,6 +125,7 @@ impl FuseFs {
           .unwrap_or_default()
           .as_secs(),
       ),
+      ready,
     };
 
     // Before mount, make sure any existing mount is cleaned up.

@@ -21,6 +21,7 @@ use crate::{
 /// `clear=false` keeps its contents across restarts.
 pub fn mount(
   options: &EnvironmentMountOptions,
+  ready: &crate::ready::Token,
 ) -> anyhow::Result<()> {
   let uid = options.uid.unwrap_or_else(|| unsafe { libc::getuid() });
   let gid = options.gid.unwrap_or_else(|| unsafe { libc::getgid() });
@@ -54,6 +55,7 @@ pub fn mount(
       );
     } else {
       synced = true;
+      ready.ready();
     }
 
     if crate::sleep_unless_shutdown(options.sync_interval) {

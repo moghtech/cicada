@@ -17,6 +17,7 @@ mod filesystem;
 mod mount;
 mod onboard;
 mod options;
+mod ready;
 
 static CICADA: OnceLock<CicadaClient> = OnceLock::new();
 
@@ -68,6 +69,10 @@ async fn app() -> anyhow::Result<()> {
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", periphery_keys().load().public);
 
+    // A marker left by a previous run must not report ready while
+    // this run is still onboarding / mounting.
+    ready::clear_marker();
+
     // Make sure auth is valid, if not then try onboarding device.
     onboard::ensure_onboarded().await?;
 
@@ -107,6 +112,8 @@ async fn main() -> anyhow::Result<()> {
     res = &mut app => res?,
     _ = shutdown => {
       SHOULD_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+      // Mounts are about to be cleared, so stop reporting ready.
+      ready::clear_marker();
       // Unmounting blocks (and may talk to Core), so keep it
       // off the async runtime threads.
       tokio::task::spawn_blocking(filesystem::unmount_all).await?;

@@ -17,9 +17,16 @@ COPY ./bin/entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 # Can mount config file to /config/*config*.toml and it will be picked up.
-ENV PERIPHERY_CONFIG_PATHS="/config"
+ENV CICADA_CONFIG_PATHS="/config"
 # Change the default in container to /config/keys to match Core
-ENV PERIPHERY_PRIVATE_KEY="file:/config/keys/periphery.key"
+ENV CICADA_PRIVATE_KEY="file:/config/keys/periphery.key"
+
+# Healthy once every configured filesystem / environment file mount has
+# completed its first sync. At this point, periphery writes the marker file, so
+# containers consuming the mounts can wait with
+# `depends_on: cicada-periphery: condition: service_healthy`.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --start-interval=1s \
+  CMD test -f "${CICADA_DEFAULT_MOUNT_ROOT:-/run/cicada}/.cicada-ready"
 
 ENTRYPOINT [ "entrypoint.sh" ]
 CMD [ "cperiphery" ]

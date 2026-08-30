@@ -18,7 +18,10 @@ const TMPFS_MAGIC: i64 = 0x0102_1994;
 /// /run), otherwise a tmpfs is mounted there. Blocks until shutdown, re-checking the mount
 /// and re-syncing contents every `sync_interval`. On shutdown the
 /// contents are cleared but the tmpfs itself is left mounted.
-pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
+pub fn mount(
+  options: FilesystemMountOptions,
+  ready: &crate::ready::Token,
+) -> anyhow::Result<()> {
   let uid = options.uid.unwrap_or_else(|| unsafe { libc::getuid() });
   let gid = options.gid.unwrap_or_else(|| unsafe { libc::getgid() });
 
@@ -61,6 +64,7 @@ pub fn mount(options: FilesystemMountOptions) -> anyhow::Result<()> {
       );
     } else {
       synced = true;
+      ready.ready();
     }
 
     if crate::sleep_unless_shutdown(options.sync_interval) {

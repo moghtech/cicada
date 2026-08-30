@@ -319,6 +319,13 @@ pub struct PeripheryConfig {
   /// are cleaned up on start. They are tracked in `.cicada-mounts`, so
   /// nothing else in the directory is ever touched.
   ///
+  /// Once every configured mount has completed its first sync (or is
+  /// being served, for fuse), a `.cicada-ready` marker file is
+  /// written under this root. The periphery container's healthcheck
+  /// tests for it, so containers consuming the mounts can wait with
+  /// `depends_on: condition: service_healthy`; outside a container,
+  /// wait for the file itself.
+  ///
   /// Default: `/cicada`
   #[serde(default = "default_mount_root")]
   pub default_mount_root: PathBuf,

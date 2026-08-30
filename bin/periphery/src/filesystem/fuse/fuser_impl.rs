@@ -13,6 +13,16 @@ use fuser::*;
 use crate::{cicada, filesystem::fuse::FuseFs};
 
 impl Filesystem for FuseFs {
+  fn init(
+    &mut self,
+    _req: &Request,
+    _config: &mut KernelConfig,
+  ) -> std::io::Result<()> {
+    // The kernel session is up: the filesystem is being served.
+    self.ready.ready();
+    Ok(())
+  }
+
   fn access(
     &self,
     req: &Request,

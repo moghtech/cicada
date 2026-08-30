@@ -168,6 +168,12 @@ default_sync_interval = "60s"
 ## longer configured there (removed, or moved to a custom `mount`)
 ## are cleaned up on start. They are tracked in `.cicada-mounts`, so
 ## nothing else in the directory is ever touched.
+## Once every configured mount has completed its first sync (or is
+## being served, for fuse), a `.cicada-ready` marker file is written
+## under this root. The periphery container's healthcheck tests for
+## it, so containers consuming the mounts can wait with
+## `depends_on: condition: service_healthy`; outside a container,
+## wait for the file itself.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT
 ## Default: `/run/cicada`
 default_mount_root = "/run/cicada"
