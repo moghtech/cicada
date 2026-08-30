@@ -131,20 +131,18 @@ function CreateSecretForm({
         placeholder="Enter name"
         key={form.key("name")}
       />
-      <EnvironmentSelector
-        label="Environment"
-        description={
-          !lockedEnvironment &&
-          "A secret name must be unique within an environment."
-        }
-        selected={environment || undefined}
-        onSelect={(id) => form.setFieldValue("environment", id)}
-        placeholder={lockedEnvironment ? undefined : "Select environment"}
-        withinPortal={false}
-        disabled={!!lockedEnvironment}
-        clearable={!lockedEnvironment}
-        targetProps={{ variant: "default", w: "100%" }}
-      />
+      {!lockedEnvironment && (
+        <EnvironmentSelector
+          label="Environment"
+          description="A secret name must be unique within an environment."
+          selected={environment || undefined}
+          onSelect={(id) => form.setFieldValue("environment", id)}
+          placeholder={lockedEnvironment ? undefined : "Select environment"}
+          withinPortal={false}
+          clearable
+          targetProps={{ variant: "default", w: "100%" }}
+        />
+      )}
       {!lockedEnvironment && !environment && isAdmin && (
         <>
           <Text size="sm" c="dimmed">

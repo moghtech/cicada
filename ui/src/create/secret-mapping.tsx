@@ -192,10 +192,6 @@ function CreateSecretMappingForm({
           </ActionIcon>
         </Tooltip>
       </Group>
-      <Text size="sm" c="dimmed">
-        One resolution rule on a secret provider: which remote location
-        serves the environment.
-      </Text>
       <TextInput
         {...form.getInputProps("name")}
         withAsterisk
@@ -204,17 +200,18 @@ function CreateSecretMappingForm({
         placeholder="Enter name"
         key={form.key("name")}
       />
-      <EnvironmentSelector
-        label="Environment"
-        description="The environment the mapping serves. Names no local secret resolves fall through the environment's mappings in position order."
-        selected={form.getValues().environment || undefined}
-        onSelect={(environment) =>
-          form.setFieldValue("environment", environment)
-        }
-        disabled={!!lockedEnvironment}
-        withinPortal={false}
-        targetProps={{ variant: "default", w: "100%" }}
-      />
+      {!lockedEnvironment && (
+        <EnvironmentSelector
+          label="Environment"
+          description="The environment the mapping serves. Names no local secret resolves fall through the environment's mappings in position order."
+          selected={form.getValues().environment || undefined}
+          onSelect={(environment) =>
+            form.setFieldValue("environment", environment)
+          }
+          withinPortal={false}
+          targetProps={{ variant: "default", w: "100%" }}
+        />
+      )}
       <NumberInput
         {...form.getInputProps("position")}
         label="Position"
