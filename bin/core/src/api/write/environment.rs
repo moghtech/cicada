@@ -9,27 +9,44 @@ use mogh_resolver::Resolve;
 
 use crate::{api::write::WriteArgs, db::query};
 
+/// Environment names address secrets as `<environment>/<name>`
+/// over the Vault compatible api, so `/` cannot appear in them.
+fn validate_environment_name(
+  name: &str,
+) -> Result<(), mogh_error::Error> {
+  if name.trim().is_empty() {
+    return Err(
+      anyhow!("Environment name cannot be empty")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if name.contains('/') {
+    return Err(
+      anyhow!(
+        "Environment name cannot contain '/': the Vault compatible \
+        api addresses secrets as <environment>/<name>"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
 impl Resolve<WriteArgs> for CreateEnvironment {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    if self.name.trim().is_empty() {
-      return Err(
-        anyhow!("Environment name cannot be empty")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
+    validate_environment_name(&self.name)?;
     // The in-use encryption key is environment-wide: resolve the
     // default at creation so every environment carries a concrete
     // key. An environment created before any key exists stays
     // keyless and adopts the default on its first secret write.
     if self.encryption_key.is_none() {
       self.encryption_key =
-        query::encryption_key::default_encryption_key()
-          .await
-          .ok()
+        query::encryption_key::maybe_default_encryption_key()
+          .await?
           .map(|key| key.id);
     }
     // A chosen key must be usable before it is adopted.
@@ -55,18 +72,11 @@ impl Resolve<WriteArgs> for CreateEnvironment {
 impl Resolve<WriteArgs> for UpdateEnvironment {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    if self
-      .name
-      .as_deref()
-      .is_some_and(|name| name.trim().is_empty())
-    {
-      return Err(
-        anyhow!("Environment name cannot be empty")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
+    if let Some(name) = self.name.as_deref() {
+      validate_environment_name(name)?;
     }
     // The environment-wide key must be usable before it is
     // adopted: every secret rotates onto it below.
@@ -106,7 +116,7 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
 impl Resolve<WriteArgs> for DeleteEnvironment {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::environment::delete_environment(self.id).await
@@ -118,7 +128,7 @@ impl Resolve<WriteArgs> for DeleteEnvironment {
 impl Resolve<WriteArgs> for BatchDeleteEnvironments {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::environment::batch_delete_environments(self.ids).await
@@ -130,7 +140,7 @@ impl Resolve<WriteArgs> for BatchDeleteEnvironments {
 impl Resolve<WriteArgs> for RestoreEnvironment {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::environment::restore_environment(self.id).await

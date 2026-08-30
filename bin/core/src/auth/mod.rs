@@ -183,7 +183,7 @@ impl AuthImpl for CicadaAuthImpl {
     mogh_error::Result<axum::extract::Request>,
   > {
     Box::pin(async move {
-      let mut client = get_client_from_auth(
+      let (mut client, api_key) = get_client_from_auth(
         auth,
         require_user_enabled,
         req.headers(),
@@ -193,6 +193,9 @@ impl AuthImpl for CicadaAuthImpl {
       // attaching to the request handlers.
       client.sanitize();
       req.extensions_mut().insert(client);
+      if let Some(api_key) = api_key {
+        req.extensions_mut().insert(api_key);
+      }
       Ok(req)
     })
   }

@@ -12,7 +12,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListUsers {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     list_all_users(&self.terms, Page::api(self.limit, self.page))
@@ -23,7 +23,7 @@ impl Resolve<ReadArgs> for ListUsers {
 impl Resolve<ReadArgs> for GetUser {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     find_user_entity(self.id).await

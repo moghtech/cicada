@@ -67,7 +67,7 @@ pub type ListNodesResponse = Vec<NodeListItem>;
 #[utoipa::path(
   post,
   path = "/read/GetNode",
-  description = "Get a folder or file by filesystem and path",
+  description = "Get a folder or file by id",
   request_body(content = GetNode),
   responses(
     (status = 200, description = "The filesystem node", body = GetNodeResponse),

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -29,16 +30,18 @@ type filesystemResource struct {
 }
 
 type filesystemModel struct {
-	Id            types.String `tfsdk:"id"`
-	Name          types.String `tfsdk:"name"`
-	Checkpointing types.String `tfsdk:"checkpointing"`
-	Interpolation types.String `tfsdk:"interpolation"`
-	EncryptionKey types.String `tfsdk:"encryption_key"`
+	Id             types.String `tfsdk:"id"`
+	Name           types.String `tfsdk:"name"`
+	Checkpointing  types.String `tfsdk:"checkpointing"`
+	Interpolation  types.String `tfsdk:"interpolation"`
+	EncryptionKey  types.String `tfsdk:"encryption_key"`
+	UnrotatedNodes types.Int64  `tfsdk:"unrotated_nodes"`
 	// The source mapping only: the sync status (synced commit /
 	// time / error) changes outside Terraform's control, so it is
 	// not part of the model.
 	SourceProvider types.String `tfsdk:"source_provider"`
 	Repo           types.String `tfsdk:"repo"`
+	Link           types.String `tfsdk:"link"`
 	GitRef         types.String `tfsdk:"git_ref"`
 	Subpath        types.String `tfsdk:"subpath"`
 	CreatedAt      types.String `tfsdk:"created_at"`
@@ -51,8 +54,10 @@ func (m *filesystemModel) fromApi(fs *client.Filesystem) {
 	m.Checkpointing = types.StringValue(fs.Checkpointing)
 	m.Interpolation = types.StringValue(fs.Interpolation)
 	m.EncryptionKey = stringPtrValue(fs.EncryptionKey)
+	m.UnrotatedNodes = types.Int64Value(fs.UnrotatedNodes)
 	m.SourceProvider = stringPtrValue(fs.Provider)
 	m.Repo = stringPtrValue(fs.Repo)
+	m.Link = stringPtrValue(fs.Link)
 	m.GitRef = stringPtrValue(fs.GitRef)
 	m.Subpath = types.StringValue(fs.Subpath)
 	m.CreatedAt = types.StringValue(fs.CreatedAt)
@@ -102,6 +107,12 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
+			"unrotated_nodes": schema.Int64Attribute{
+				MarkdownDescription: "The number of nodes (archived included) still encrypted under a key " +
+					"other than `encryption_key`. Nonzero marks an unfinished / failed key rotation, resolved " +
+					"by saving the filesystem's encryption key again.",
+				Computed: true,
+			},
 			"source_provider": schema.StringAttribute{
 				MarkdownDescription: "The filesystem provider (git host) this filesystem sources its content " +
 					"from; requires `repo`. While set, git is the source of truth: the files change " +
@@ -123,6 +134,11 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					noSurroundingSlashOrSpace,
 					stringvalidator.AlsoRequires(path.MatchRoot("source_provider")),
 				},
+			},
+			"link": schema.StringAttribute{
+				MarkdownDescription: "The full URL of the source repository (the provider's endpoint joined " +
+					"with `repo`), eg. `https://github.com/org/configs`. Read-only; null for local filesystems.",
+				Computed: true,
 			},
 			"git_ref": schema.StringAttribute{
 				MarkdownDescription: "The branch / tag synced from. Defaults to the remote HEAD " +
@@ -227,8 +243,10 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 	// Only send the encryption key when it changed: sending it
 	// (even unchanged) rotates the filesystem's nodes onto it,
 	// which an unrelated update should not trigger.
-	if !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.Equal(state.EncryptionKey) {
-		body["encryption_key"] = optString(plan.EncryptionKey)
+	keyChanged := !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.IsNull() &&
+		!plan.EncryptionKey.Equal(state.EncryptionKey)
+	if keyChanged {
+		body["encryption_key"] = plan.EncryptionKey.ValueString()
 	}
 	// Only send source fields that changed: the server merges them
 	// onto the current source, and (re)setting one verifies the
@@ -256,6 +274,12 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 	if err := r.client.Write(ctx, "UpdateFilesystem", body, &fs); err != nil {
 		res.Diagnostics.AddError("Failed to update filesystem", err.Error())
 		return
+	}
+	if keyChanged && fs.UnrotatedNodes > 0 {
+		res.Diagnostics.AddWarning("Partial encryption key rotation",
+			fmt.Sprintf("%d node(s) on filesystem %s are still encrypted under a previous key. "+
+				"Fix the cause and save the filesystem's encryption key again (eg. re-apply) to rotate the remainder.",
+				fs.UnrotatedNodes, fs.Id))
 	}
 	plan.fromApi(&fs)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)

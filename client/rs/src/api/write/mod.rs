@@ -4,6 +4,7 @@ use mogh_resolver::HasResponse;
 pub mod openapi;
 
 mod api_key;
+mod api_token;
 mod checkpoint;
 mod device;
 mod encryption_key;
@@ -19,6 +20,7 @@ mod secret_provider;
 mod user;
 
 pub use api_key::*;
+pub use api_token::*;
 pub use checkpoint::*;
 pub use device::*;
 pub use encryption_key::*;

@@ -354,7 +354,8 @@ pub fn rotate_encryption_key() {}
 /// the inline KMS credentials of keys bootstrapped by `from` have
 /// their envelope keys re-encrypted under the new master (the data
 /// itself is not re-encrypted, so this is cheap), and filesystems
-/// pointing at `from` as their default key are re-pointed. Both
+/// and environments pointing at `from` as their default key are
+/// re-pointed. Both
 /// keys must be usable (initialized), and moving bootstrapped key
 /// credentials requires `to` to be a Disk or Memory kind key.
 /// Archived items are included, so nothing is left pinning the
@@ -380,6 +381,8 @@ pub struct RotateEncryptionKey {
 pub struct RotateEncryptionKeyResponse {
   /// Number of filesystems re-pointed to the target key.
   pub filesystems: u32,
+  /// Number of environments re-pointed to the target key.
+  pub environments: u32,
   /// Number of nodes moved to the target key.
   pub nodes: u32,
   /// Number of secrets moved to the target key.

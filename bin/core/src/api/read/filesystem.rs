@@ -14,7 +14,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListFilesystems {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     list_filesystems_for_client(
       client,
@@ -29,7 +29,7 @@ impl Resolve<ReadArgs> for ListFilesystems {
 impl Resolve<ReadArgs> for GetFilesystem {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let filesystem =
       query::filesystem::get_filesystem(self.id).await?;
@@ -46,7 +46,7 @@ impl Resolve<ReadArgs> for GetFilesystem {
 impl Resolve<ReadArgs> for ListArchivedFilesystems {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let page = Page::api(self.limit, self.page);
     // Non admin clients only see archived filesystems their

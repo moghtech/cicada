@@ -77,8 +77,10 @@ func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 			"checkpointing":   computedString("Default checkpointing mode."),
 			"interpolation":   computedString("Default interpolation mode."),
 			"encryption_key":  computedString("Default encryption key id."),
+			"unrotated_nodes": computedInt64("The number of nodes (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
 			"source_provider": computedString("The filesystem provider (git host) this filesystem sources its content from, or null for a hand-managed one."),
 			"repo":            computedString("The source repository path on the provider, appended to its endpoint to form the clone URL, or null."),
+			"link":            computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or null for a hand-managed filesystem."),
 			"git_ref":         computedString("The branch / tag synced from, or null (the remote HEAD)."),
 			"subpath":         computedString("The repo subfolder — or single file — the filesystem materializes (empty: the repo root)."),
 			"created_at":      computedString("Creation time (ISO 8601)."),
@@ -131,6 +133,7 @@ type nodeDataSourceModel struct {
 	Interpolation types.String `tfsdk:"interpolation"`
 	Data          types.String `tfsdk:"data"`
 	EncryptionKey types.String `tfsdk:"encryption_key"`
+	SyncedOid     types.String `tfsdk:"synced_oid"`
 	Inode         types.Int64  `tfsdk:"inode"`
 	CreatedAt     types.String `tfsdk:"created_at"`
 	UpdatedAt     types.String `tfsdk:"updated_at"`
@@ -172,6 +175,7 @@ func (d *nodeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			"interpolation":  computedString("Interpolation mode."),
 			"data":           schema.StringAttribute{MarkdownDescription: "File contents.", Computed: true, Sensitive: true},
 			"encryption_key": computedString("Encryption key id."),
+			"synced_oid":     computedString("The git blob this node's data was synced from, when the filesystem is populated by a filesystem provider. Null on hand-managed nodes."),
 			"inode":          computedInt64("The inode number."),
 			"created_at":     computedString("Creation time (ISO 8601)."),
 			"updated_at":     computedString("Last update time (ISO 8601)."),
@@ -221,6 +225,7 @@ func (d *nodeDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	m.Interpolation = types.StringValue(node.Interpolation)
 	m.Data = stringPtrValue(node.Data)
 	m.EncryptionKey = stringPtrValue(node.EncryptionKey)
+	m.SyncedOid = stringPtrValue(node.SyncedOid)
 	m.Inode = types.Int64Value(int64(node.Inode))
 	m.CreatedAt = types.StringValue(node.CreatedAt)
 	m.UpdatedAt = types.StringValue(node.UpdatedAt)
@@ -242,14 +247,15 @@ func (d *secretDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a secret by `id`, or by `name` + `environment`.",
 		Attributes: map[string]schema.Attribute{
-			"id":             lookupString("The secret id (`secret_...`)."),
-			"name":           lookupString("The secret name. Required with `environment`."),
-			"environment":    lookupString("The secret's environment, by id or name. Required with `name`."),
-			"description":    computedString("The description."),
-			"data":           schema.StringAttribute{MarkdownDescription: "The secret value.", Computed: true, Sensitive: true},
-			"encryption_key": computedString("Encryption key id."),
-			"created_at":     computedString("Creation time (ISO 8601)."),
-			"updated_at":     computedString("Last update time (ISO 8601)."),
+			"id":               lookupString("The secret id (`secret_...`)."),
+			"name":             lookupString("The secret name. Required with `environment`."),
+			"environment":      lookupString("The secret's environment, by id or name. Required with `name`."),
+			"environment_name": computedString("The name of the secret's environment."),
+			"description":      computedString("The description."),
+			"data":             schema.StringAttribute{MarkdownDescription: "The secret value.", Computed: true, Sensitive: true},
+			"encryption_key":   computedString("Encryption key id."),
+			"created_at":       computedString("Creation time (ISO 8601)."),
+			"updated_at":       computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -591,16 +597,17 @@ type secretMappingDataSource struct{ baseDataSource }
 func newSecretMappingDataSource() datasource.DataSource { return &secretMappingDataSource{} }
 
 type secretMappingDataSourceModel struct {
-	Id          types.String `tfsdk:"id"`
-	Name        types.String `tfsdk:"name"`
-	Environment types.String `tfsdk:"environment"`
-	ProviderId  types.String `tfsdk:"provider_id"`
-	Position    types.Int64  `tfsdk:"position"`
-	Mode        types.String `tfsdk:"mode"`
-	Path        types.String `tfsdk:"path"`
-	Field       types.String `tfsdk:"field"`
-	CreatedAt   types.String `tfsdk:"created_at"`
-	UpdatedAt   types.String `tfsdk:"updated_at"`
+	Id              types.String `tfsdk:"id"`
+	Name            types.String `tfsdk:"name"`
+	Environment     types.String `tfsdk:"environment"`
+	EnvironmentName types.String `tfsdk:"environment_name"`
+	ProviderId      types.String `tfsdk:"provider_id"`
+	Position        types.Int64  `tfsdk:"position"`
+	Mode            types.String `tfsdk:"mode"`
+	Path            types.String `tfsdk:"path"`
+	Field           types.String `tfsdk:"field"`
+	CreatedAt       types.String `tfsdk:"created_at"`
+	UpdatedAt       types.String `tfsdk:"updated_at"`
 }
 
 func (d *secretMappingDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -611,10 +618,11 @@ func (d *secretMappingDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a secret mapping by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":          lookupString("The secret mapping id (`secmap_...`)."),
-			"name":        lookupString("The secret mapping name."),
-			"environment": computedString("The environment (`env_...`) the mapping serves."),
-			"provider_id": computedString("The secret provider (`secprov_...`) the mapping resolves through."),
+			"id":               lookupString("The secret mapping id (`secmap_...`)."),
+			"name":             lookupString("The secret mapping name."),
+			"environment":      computedString("The environment (`env_...`) the mapping serves."),
+			"environment_name": computedString("The name of the environment the mapping serves."),
+			"provider_id":      computedString("The secret provider (`secprov_...`) the mapping resolves through."),
 			"position": schema.Int64Attribute{
 				MarkdownDescription: "The mapping's place in the environment's fallback chain.",
 				Computed:            true,
@@ -668,6 +676,7 @@ func (d *secretMappingDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Id = types.StringValue(mapping.Id)
 	m.Name = types.StringValue(mapping.Name)
 	m.Environment = types.StringValue(mapping.Environment)
+	m.EnvironmentName = types.StringValue(mapping.EnvironmentName)
 	m.ProviderId = types.StringValue(mapping.Provider)
 	m.Position = types.Int64Value(mapping.Position)
 	m.Mode = types.StringValue(mapping.Mode)
@@ -904,6 +913,83 @@ func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 }
 
 // ---------------------------------------------------------------------------
+// cicada_environment
+
+type environmentDataSource struct{ baseDataSource }
+
+func newEnvironmentDataSource() datasource.DataSource { return &environmentDataSource{} }
+
+type environmentDataSourceModel struct {
+	Id               types.String `tfsdk:"id"`
+	Name             types.String `tfsdk:"name"`
+	Description      types.String `tfsdk:"description"`
+	EncryptionKey    types.String `tfsdk:"encryption_key"`
+	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
+	Read             types.Bool   `tfsdk:"read"`
+	Write            types.Bool   `tfsdk:"write"`
+	CreatedAt        types.String `tfsdk:"created_at"`
+	UpdatedAt        types.String `tfsdk:"updated_at"`
+}
+
+func (d *environmentDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_environment"
+}
+
+func (d *environmentDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a secret environment by `id` or `name`.",
+		Attributes: map[string]schema.Attribute{
+			"id":                lookupString("The environment id (`env_...`)."),
+			"name":              lookupString("The environment name."),
+			"description":       computedString("The environment description."),
+			"encryption_key":    computedString("The environment-wide encryption key id, or null."),
+			"unrotated_secrets": computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
+			"read":              computedBool("Whether the caller can read secrets in the environment."),
+			"write":             computedBool("Whether the caller can write secrets in the environment."),
+			"created_at":        computedString("Creation time (ISO 8601)."),
+			"updated_at":        computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *environmentDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return exactlyOneOf("id", "name")
+}
+
+func (d *environmentDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m environmentDataSourceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	lookup := m.Id
+	if lookup.IsNull() {
+		lookup = m.Name
+	}
+	var env client.Environment
+	if err := d.client.Read(ctx, "GetEnvironment", map[string]any{"environment": lookup.ValueString()}, &env); err != nil {
+		res.Diagnostics.AddError("Failed to read environment", err.Error())
+		return
+	}
+	// The configured lookup value keeps its spelling; only the
+	// attribute not used for the lookup is filled from the API.
+	if m.Id.IsNull() {
+		m.Id = types.StringValue(env.Id)
+	}
+	if m.Name.IsNull() {
+		m.Name = types.StringValue(env.Name)
+	}
+	m.Description = types.StringValue(env.Description)
+	m.EncryptionKey = types.StringPointerValue(env.EncryptionKey)
+	m.UnrotatedSecrets = types.Int64Value(env.UnrotatedSecrets)
+	m.Read = types.BoolValue(env.Read)
+	m.Write = types.BoolValue(env.Write)
+	m.CreatedAt = types.StringValue(env.CreatedAt)
+	m.UpdatedAt = types.StringValue(env.UpdatedAt)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
 // cicada_environments
 
 type environmentsDataSource struct{ baseDataSource }
@@ -911,12 +997,13 @@ type environmentsDataSource struct{ baseDataSource }
 func newEnvironmentsDataSource() datasource.DataSource { return &environmentsDataSource{} }
 
 type environmentModel struct {
-	Id            types.String `tfsdk:"id"`
-	Name          types.String `tfsdk:"name"`
-	Description   types.String `tfsdk:"description"`
-	EncryptionKey types.String `tfsdk:"encryption_key"`
-	Read          types.Bool   `tfsdk:"read"`
-	Write         types.Bool   `tfsdk:"write"`
+	Id               types.String `tfsdk:"id"`
+	Name             types.String `tfsdk:"name"`
+	Description      types.String `tfsdk:"description"`
+	EncryptionKey    types.String `tfsdk:"encryption_key"`
+	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
+	Read             types.Bool   `tfsdk:"read"`
+	Write            types.Bool   `tfsdk:"write"`
 }
 
 type environmentsDataSourceModel struct {
@@ -936,12 +1023,13 @@ func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 				Computed:            true,
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
-						"id":             computedString("The environment id (`env_...`)."),
-						"name":           computedString("The environment name."),
-						"description":    computedString("The environment description."),
-						"encryption_key": computedString("The environment-wide encryption key id, or null."),
-						"read":           computedBool("Whether the caller can read secrets in the environment."),
-						"write":          computedBool("Whether the caller can write secrets in the environment."),
+						"id":                computedString("The environment id (`env_...`)."),
+						"name":              computedString("The environment name."),
+						"description":       computedString("The environment description."),
+						"encryption_key":    computedString("The environment-wide encryption key id, or null."),
+						"unrotated_secrets": computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
+						"read":              computedBool("Whether the caller can read secrets in the environment."),
+						"write":             computedBool("Whether the caller can write secrets in the environment."),
 					},
 				},
 			},
@@ -959,12 +1047,13 @@ func (d *environmentsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 	m := environmentsDataSourceModel{Environments: make([]environmentModel, 0, len(envs))}
 	for _, e := range envs {
 		m.Environments = append(m.Environments, environmentModel{
-			Id:            types.StringValue(e.Id),
-			Name:          types.StringValue(e.Name),
-			Description:   types.StringValue(e.Description),
-			EncryptionKey: types.StringPointerValue(e.EncryptionKey),
-			Read:          types.BoolValue(e.Read),
-			Write:         types.BoolValue(e.Write),
+			Id:               types.StringValue(e.Id),
+			Name:             types.StringValue(e.Name),
+			Description:      types.StringValue(e.Description),
+			EncryptionKey:    types.StringPointerValue(e.EncryptionKey),
+			UnrotatedSecrets: types.Int64Value(e.UnrotatedSecrets),
+			Read:             types.BoolValue(e.Read),
+			Write:            types.BoolValue(e.Write),
 		})
 	}
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)

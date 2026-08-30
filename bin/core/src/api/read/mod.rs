@@ -14,11 +14,12 @@ use crate::config::{core_config, core_keys};
 use crate::{
   api::Variant,
   api::audit::{self, AuditTarget, NodeLocator},
-  auth::middleware::Client,
+  auth::{middleware::Client, token::TokenSession},
   db::query::user::get_user,
 };
 
 pub mod api_key;
+pub mod api_token;
 pub mod checkpoint;
 pub mod counts;
 pub mod device;
@@ -39,6 +40,9 @@ pub mod user;
 
 pub struct ReadArgs {
   pub(crate) client: Client,
+  /// The token session when the request authenticated with a
+  /// short lived api token ([GetApiTokenInfo] reads it).
+  pub(crate) token: Option<TokenSession>,
 }
 
 #[typeshare]
@@ -128,6 +132,9 @@ enum ReadRequest {
   // ==== API KEY ====
   ListApiKeys(ListApiKeys),
 
+  // ==== API TOKEN ====
+  GetApiTokenInfo(GetApiTokenInfo),
+
   // ==== LOG ====
   ListLogs(ListLogs),
 }
@@ -190,6 +197,7 @@ impl ReadRequest {
       | GetEncryptionKey(_)
       | GetEncryptionKeyUsage(_)
       | ListApiKeys(_)
+      | GetApiTokenInfo(_)
       | ListLogs(_) => return None,
 
       // Content reads: the response carries decrypted secret
@@ -235,6 +243,7 @@ pub fn router() -> Router {
 
 async fn variant_handler(
   client: Extension<Client>,
+  token: Option<Extension<TokenSession>>,
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<axum::response::Response> {
@@ -242,11 +251,12 @@ async fn variant_handler(
     "type": variant,
     "params": params,
   }))?;
-  handler(client, Json(req)).await
+  handler(client, token, Json(req)).await
 }
 
 async fn handler(
   Extension(client): Extension<Client>,
+  token: Option<Extension<TokenSession>>,
   Json(request): Json<ReadRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
   // Onboarding keys can't be used to directly access read api.
@@ -261,6 +271,7 @@ async fn handler(
   let res = request
     .resolve(&ReadArgs {
       client: client.clone(),
+      token: token.map(|Extension(token)| token),
     })
     .await;
 
@@ -289,7 +300,7 @@ async fn handler(
 impl Resolve<ReadArgs> for GetVersion {
   async fn resolve(
     self,
-    ReadArgs { client: _client }: &ReadArgs,
+    ReadArgs { .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     Ok(GetVersionResponse {
       version: env!("CARGO_PKG_VERSION").to_string(),

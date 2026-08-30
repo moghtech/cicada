@@ -9,7 +9,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListDevices {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::device::list_all_devices(
@@ -23,7 +23,7 @@ impl Resolve<ReadArgs> for ListDevices {
 impl Resolve<ReadArgs> for GetDevice {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::device::get_device(&self.id.0).await

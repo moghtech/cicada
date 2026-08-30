@@ -385,12 +385,12 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
 /// query::environment::unrotated_secrets_col /
 /// query::secret::environment_name_col; rows without them (plain
 /// RETURNING * write read-backs) yield the default.
-fn opt_derived<'r, T: sqlx::Decode<'r, sqlx::Postgres>>(
+fn opt_derived<'r, T>(
   r: &'r PgRow,
   col: &str,
 ) -> mogh_error::Result<Option<T>>
 where
-  T: sqlx::Type<sqlx::Postgres>,
+  T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
 {
   match r.try_get::<T, _>(col) {
     Ok(value) => Ok(Some(value)),

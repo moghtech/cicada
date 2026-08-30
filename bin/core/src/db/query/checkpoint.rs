@@ -117,7 +117,10 @@ pub struct CreateCheckpointQuery {
   pub data: EncryptedData,
 }
 
-pub async fn create_checkpoint(
+/// Insert a checkpoint. Takes the executor so callers can pair the
+/// insert with the entity's data update in one transaction.
+pub async fn create_checkpoint_on<'e>(
+  executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
   body: CreateCheckpointQuery,
 ) -> mogh_error::Result<CheckpointRecord> {
   let (node_id, secret_id) = match &body.target {
@@ -137,7 +140,7 @@ pub async fn create_checkpoint(
     data_data_nonce => body.data.data_nonce,
   });
   insert
-    .fetch_created(pool())
+    .fetch_created(executor)
     .await
     .context("Failed to create Checkpoint on database")
     .map(|row| checkpoint_record(&row))?
@@ -182,7 +185,7 @@ pub async fn delete_checkpoint(
   id: String,
 ) -> mogh_error::Result<CheckpointRecord> {
   sqlx::query("DELETE FROM checkpoints WHERE id = $1 RETURNING *")
-    .bind(id)
+    .bind(parse_id::<CheckpointId>(&id)?)
     .fetch_optional(pool())
     .await
     .context("Failed to delete checkpoint")?

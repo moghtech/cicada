@@ -12,7 +12,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListPolicies {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     list_all_policies(&self.terms, Page::api(self.limit, self.page))
@@ -23,7 +23,7 @@ impl Resolve<ReadArgs> for ListPolicies {
 impl Resolve<ReadArgs> for GetPolicy {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::policy::get_policy(self.id).await

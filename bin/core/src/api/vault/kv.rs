@@ -229,6 +229,7 @@ async fn read_current(
   }
   .resolve(&ReadArgs {
     client: client.clone(),
+    token: None,
   })
   .await?;
   let (version, created_at) =
@@ -427,18 +428,31 @@ async fn write_secret(
       }
       .resolve(&WriteArgs {
         client: client.clone(),
+        api_key: None,
+        token: None,
       })
       .await;
+      // Target the created id when the create succeeded, like the
+      // native dispatch lifting created ids, so the log links to
+      // the secret; a failed create only has the names.
       audit::record(
         LogOperation::Create,
         "VaultKvWrite",
         &client,
-        name_targets(&environment, &name),
+        match res.as_ref().ok() {
+          Some(secret) => {
+            AuditTarget::id(LogTargetKind::Secret, &secret.id)
+              .into_iter()
+              .collect()
+          }
+          None => name_targets(&environment, &name),
+        },
         res.as_ref().err(),
       );
       res?.id
     }
     Some(secret) => {
+      let secret_id = secret.id.clone();
       let res = UpdateSecretData {
         id: secret.id,
         data: value,
@@ -447,18 +461,17 @@ async fn write_secret(
       }
       .resolve(&WriteArgs {
         client: client.clone(),
+        api_key: None,
+        token: None,
       })
       .await;
+      // The target id is known before the call: record it whether
+      // or not the update succeeded.
       audit::record(
         LogOperation::Update,
         "VaultKvWrite",
         &client,
-        res
-          .as_ref()
-          .ok()
-          .and_then(|secret| {
-            AuditTarget::id(LogTargetKind::Secret, &secret.id)
-          })
+        AuditTarget::id(LogTargetKind::Secret, &secret_id)
           .into_iter()
           .collect(),
         res.as_ref().err(),
@@ -493,12 +506,14 @@ async fn archive_secret(
   method: &'static str,
 ) -> Result<Response, VaultError> {
   let (_, secret) =
-    find_any(&environment, &name, active_only).await?;
+    find_any(&client, &environment, &name, active_only).await?;
   let res = DeleteSecret {
     id: secret.id.clone(),
   }
   .resolve(&WriteArgs {
     client: client.clone(),
+    api_key: None,
+    token: None,
   })
   .await;
   // The Delete operation is refined to Archive at record time when
@@ -518,13 +533,19 @@ async fn archive_secret(
 
 /// The addressed secret: only the active row for data deletes
 /// (`active_only`), the archived one as well for metadata deletes.
+/// The write permission check runs before the secret lookup can
+/// disclose existence.
 async fn find_any(
+  client: &Client,
   environment: &str,
   name: &str,
   active_only: bool,
 ) -> Result<(EnvironmentId, SecretRecord), VaultError> {
   let environment =
     resolve_environment(environment).await.map_err(kv_err)?;
+  ensure_client_secret_permission(client, &environment.id, true)
+    .await
+    .map_err(VaultError::from)?;
   let secret = if active_only {
     query::secret::find_active_secret(&environment.id, name).await?
   } else {
@@ -585,7 +606,8 @@ pub async fn delete_versions(
       "no version number provided",
     ));
   }
-  let (_, secret) = find_any(&environment, &name, true).await?;
+  let (_, secret) =
+    find_any(&client, &environment, &name, true).await?;
   let (current, _) =
     query::checkpoint::current_version(&target(&secret.id)).await?;
   if !body
@@ -618,6 +640,9 @@ pub async fn undelete(
   };
   let environment =
     resolve_environment(&environment).await.map_err(kv_err)?;
+  ensure_client_secret_permission(&client, &environment.id, true)
+    .await
+    .map_err(VaultError::from)?;
   let secret =
     query::secret::find_archived_secret(&environment.id, &name)
       .await?
@@ -627,6 +652,8 @@ pub async fn undelete(
   }
   .resolve(&WriteArgs {
     client: client.clone(),
+    api_key: None,
+    token: None,
   })
   .await;
   audit::record(
@@ -883,4 +910,466 @@ pub async fn metadata_root(
     return Err(VaultError::not_found());
   }
   Ok(respond(json!({ "keys": keys })))
+}
+
+#[cfg(test)]
+pub(crate) use test_suite::vault_kv_suite;
+
+/// Db-backed handler tests, called from `crate::db::tests`'
+/// `full_db_suite` (the query layer runs on the process-global
+/// pool that suite installs). Lives here because the `kv` module
+/// is private to `api::vault`.
+#[cfg(test)]
+mod test_suite {
+  use axum::body::to_bytes;
+  use cicada_client::api::write::{CreateEnvironment, CreateUser};
+  use serde_json::Value;
+
+  use super::*;
+
+  async fn client(username: &str, admin: bool) -> Client {
+    let user = query::user::create_user(CreateUser {
+      username: String::from(username),
+      password: None,
+      avatar: None,
+      enabled: true,
+      groups: None,
+      admin: Some(admin),
+      super_admin: None,
+    })
+    .await
+    .unwrap();
+    Client::User(
+      query::user::get_user_entity(user.id.0).await.unwrap(),
+    )
+  }
+
+  /// [VaultError] carries no Debug: unwrap the handler results by
+  /// hand.
+  fn ok(res: Result<Response, VaultError>) -> Response {
+    match res {
+      Ok(res) => res,
+      Err(e) => {
+        panic!("expected success, got {} {:?}", e.status, e.errors)
+      }
+    }
+  }
+
+  fn err_status(res: Result<Response, VaultError>) -> StatusCode {
+    match res {
+      Ok(res) => panic!("expected error, got {}", res.status()),
+      Err(e) => e.status,
+    }
+  }
+
+  async fn body_json(res: Result<Response, VaultError>) -> Value {
+    let bytes =
+      to_bytes(ok(res).into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+  }
+
+  fn write_body(value: &str) -> Bytes {
+    Bytes::from(json!({"data": {"value": value}}).to_string())
+  }
+
+  fn cas_body(value: &str, cas: i64) -> Bytes {
+    Bytes::from(
+      json!({"data": {"value": value}, "options": {"cas": cas}})
+        .to_string(),
+    )
+  }
+
+  async fn put(
+    client: &Client,
+    path: &str,
+    body: Bytes,
+  ) -> Result<Response, VaultError> {
+    data(
+      Method::PUT,
+      Extension(client.clone()),
+      Path(String::from(path)),
+      Query(KvQuery::default()),
+      body,
+    )
+    .await
+  }
+
+  async fn get(
+    client: &Client,
+    path: &str,
+    version: Option<i64>,
+  ) -> Result<Response, VaultError> {
+    data(
+      Method::GET,
+      Extension(client.clone()),
+      Path(String::from(path)),
+      Query(KvQuery {
+        version,
+        list: None,
+      }),
+      Bytes::new(),
+    )
+    .await
+  }
+
+  async fn delete(
+    client: &Client,
+    path: &str,
+  ) -> Result<Response, VaultError> {
+    data(
+      Method::DELETE,
+      Extension(client.clone()),
+      Path(String::from(path)),
+      Query(KvQuery::default()),
+      Bytes::new(),
+    )
+    .await
+  }
+
+  async fn delete_metadata(
+    client: &Client,
+    path: &str,
+  ) -> Result<Response, VaultError> {
+    metadata(
+      Method::DELETE,
+      Extension(client.clone()),
+      Path(String::from(path)),
+      Query(KvQuery::default()),
+    )
+    .await
+  }
+
+  /// The KV v2 surface end to end over the db: versioned writes,
+  /// CAS, version reads, LIST folding, the archive / undelete /
+  /// two-stage-metadata-delete flow, unknown environments never
+  /// created implicitly — and the permission check hoisted before
+  /// every secret lookup (no existence oracle for ungranted
+  /// clients).
+  pub(crate) async fn vault_kv_suite() {
+    // A Memory key seeded straight into the process key map, and
+    // the environment carrying it.
+    let key = query::encryption_key::create_encryption_key(
+      query::encryption_key::CreateEncryptionKeyQuery {
+        id: crate::db::sql::new_id(),
+        credential_encryption_key: None,
+        credential: None,
+        name: String::from("kv-key"),
+        kind:
+          cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
+        key: None,
+        path: None,
+        endpoint: None,
+        auth_endpoint: None,
+        kms_id: None,
+        key_id: None,
+        token_path: None,
+        certificate_path: None,
+        certificate_key_path: None,
+        verification: String::from("verification"),
+        verification_encrypted: String::from(
+          "verification-encrypted",
+        ),
+        verification_nonce: String::from("verification-nonce"),
+        default: false,
+      },
+    )
+    .await
+    .unwrap();
+    crate::encryption::encryption_keys()
+      .insert(key.id.0.clone(), [77; 32]);
+    let env =
+      query::environment::create_environment(CreateEnvironment {
+        name: String::from("kv-env"),
+        description: String::new(),
+        encryption_key: Some(key.id.clone()),
+      })
+      .await
+      .unwrap();
+    let admin = client("kv-admin", true).await;
+    // No policies grant the outsider anything.
+    let outsider = client("kv-outsider", false).await;
+
+    // Write → version 1 (the secret's first checkpoint), rewrite
+    // → version 2.
+    let body = body_json(
+      put(&admin, "kv-env/app/db", write_body("one")).await,
+    )
+    .await;
+    assert_eq!(body["data"]["version"], 1);
+    let body = body_json(
+      put(&admin, "kv-env/app/db", write_body("two")).await,
+    )
+    .await;
+    assert_eq!(body["data"]["version"], 2);
+
+    // The current read carries the value and version metadata;
+    // `?version=1` reads the old value from the checkpoint chain.
+    let body =
+      body_json(get(&admin, "kv-env/app/db", None).await).await;
+    assert_eq!(body["data"]["data"]["value"], "two");
+    assert_eq!(body["data"]["metadata"]["version"], 2);
+    let body =
+      body_json(get(&admin, "kv-env/app/db", Some(1)).await).await;
+    assert_eq!(body["data"]["data"]["value"], "one");
+    assert_eq!(body["data"]["metadata"]["version"], 1);
+    // A destroyed / never-written version is a 404.
+    assert_eq!(
+      err_status(get(&admin, "kv-env/app/db", Some(9)).await),
+      StatusCode::NOT_FOUND,
+    );
+
+    // CAS: a mismatch is 400, and cas=0 means "only create" — 400
+    // on an existing secret. A matching cas writes.
+    assert_eq!(
+      err_status(
+        put(&admin, "kv-env/app/db", cas_body("three", 5)).await,
+      ),
+      StatusCode::BAD_REQUEST,
+    );
+    assert_eq!(
+      err_status(
+        put(&admin, "kv-env/app/db", cas_body("three", 0)).await,
+      ),
+      StatusCode::BAD_REQUEST,
+    );
+    let body = body_json(
+      put(&admin, "kv-env/app/db", cas_body("three", 2)).await,
+    )
+    .await;
+    assert_eq!(body["data"]["version"], 3);
+
+    // Cicada secrets hold one value: multi entry maps are refused.
+    assert_eq!(
+      err_status(
+        put(
+          &admin,
+          "kv-env/app/db",
+          Bytes::from(json!({"data": {"a": 1, "b": 2}}).to_string()),
+        )
+        .await,
+      ),
+      StatusCode::BAD_REQUEST,
+    );
+
+    // Unknown environments 404 and are never created implicitly.
+    assert_eq!(
+      err_status(
+        put(&admin, "kv-nope/app/db", write_body("x")).await
+      ),
+      StatusCode::NOT_FOUND,
+    );
+    assert_eq!(
+      err_status(get(&admin, "kv-nope/app/db", None).await),
+      StatusCode::NOT_FOUND,
+    );
+    assert!(
+      query::environment::find_environment_by_name("kv-nope")
+        .await
+        .unwrap()
+        .is_none(),
+      "the Vault surface must not create environments",
+    );
+
+    // LIST folds names at '/' the way Vault lists folders, both as
+    // the custom LIST method and as GET ?list=true.
+    let body = body_json(
+      metadata(
+        Method::from_bytes(b"LIST").unwrap(),
+        Extension(admin.clone()),
+        Path(String::from("kv-env")),
+        Query(KvQuery::default()),
+      )
+      .await,
+    )
+    .await;
+    assert_eq!(body["data"]["keys"], json!(["app/"]));
+    let body = body_json(
+      metadata(
+        Method::GET,
+        Extension(admin.clone()),
+        Path(String::from("kv-env/app")),
+        Query(KvQuery {
+          version: None,
+          list: Some(String::from("true")),
+        }),
+      )
+      .await,
+    )
+    .await;
+    assert_eq!(body["data"]["keys"], json!(["db"]));
+
+    // The write permission check runs before the secret lookup: an
+    // ungranted client gets 403 for existing and missing names
+    // alike (no existence oracle), on every content path.
+    for path in ["kv-env/app/db", "kv-env/no-such-secret"] {
+      assert_eq!(
+        err_status(delete(&outsider, path).await),
+        StatusCode::FORBIDDEN,
+        "{path}"
+      );
+      assert_eq!(
+        err_status(
+          delete_versions(
+            Extension(outsider.clone()),
+            Path(String::from(path)),
+            Bytes::from(r#"{"versions": ["1"]}"#),
+          )
+          .await,
+        ),
+        StatusCode::FORBIDDEN,
+        "{path}"
+      );
+      assert_eq!(
+        err_status(
+          undelete(
+            Extension(outsider.clone()),
+            Path(String::from(path)),
+          )
+          .await,
+        ),
+        StatusCode::FORBIDDEN,
+        "{path}"
+      );
+      assert_eq!(
+        err_status(
+          destroy(
+            Method::POST,
+            Extension(outsider.clone()),
+            Path(String::from(path)),
+            Bytes::from(r#"{"versions": ["1"]}"#),
+          )
+          .await,
+        ),
+        StatusCode::FORBIDDEN,
+        "{path}"
+      );
+      assert_eq!(
+        err_status(delete_metadata(&outsider, path).await),
+        StatusCode::FORBIDDEN,
+        "{path}"
+      );
+      assert_eq!(
+        err_status(get(&outsider, path, None).await),
+        StatusCode::FORBIDDEN,
+        "{path}"
+      );
+      assert_eq!(
+        err_status(get(&outsider, path, Some(1)).await),
+        StatusCode::FORBIDDEN,
+        "{path}"
+      );
+    }
+    // For the granted (admin) client a missing name is an honest
+    // 404.
+    assert_eq!(
+      err_status(delete(&admin, "kv-env/no-such-secret").await),
+      StatusCode::NOT_FOUND,
+    );
+
+    // DELETE data/ archives, restorable via undelete.
+    let res = ok(delete(&admin, "kv-env/app/db").await);
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+      err_status(get(&admin, "kv-env/app/db", None).await),
+      StatusCode::NOT_FOUND,
+    );
+    // Old versions of the archived secret stay readable, like on
+    // Vault.
+    let body =
+      body_json(get(&admin, "kv-env/app/db", Some(1)).await).await;
+    assert_eq!(body["data"]["data"]["value"], "one");
+    let res = ok(
+      undelete(
+        Extension(admin.clone()),
+        Path(String::from("kv-env/app/db")),
+      )
+      .await,
+    );
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let body =
+      body_json(get(&admin, "kv-env/app/db", None).await).await;
+    assert_eq!(body["data"]["data"]["value"], "three");
+
+    // DELETE metadata/ twice completes the two stage delete: the
+    // first call archives, the second removes for real.
+    let res = ok(delete_metadata(&admin, "kv-env/app/db").await);
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let res = ok(delete_metadata(&admin, "kv-env/app/db").await);
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let env_id =
+      query::environment::find_environment_by_name("kv-env")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    assert!(
+      query::secret::find_secret_any(&env_id, "app/db")
+        .await
+        .unwrap()
+        .is_none(),
+      "the second metadata delete must purge the secret",
+    );
+    assert_eq!(
+      err_status(delete_metadata(&admin, "kv-env/app/db").await),
+      StatusCode::NOT_FOUND,
+    );
+
+    // Purge the fixtures so nothing leaks out of the suite.
+    query::environment::delete_environment(env.id.clone())
+      .await
+      .unwrap();
+    query::environment::delete_environment(env.id)
+      .await
+      .unwrap();
+    query::encryption_key::delete_encryption_key(key.id.0.clone())
+      .await
+      .unwrap();
+    query::encryption_key::delete_encryption_key(key.id.0.clone())
+      .await
+      .unwrap();
+    crate::encryption::encryption_keys().remove(&key.id.0);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn parsed(path: &str) -> (String, Option<String>) {
+    parse_path(path).map_err(|e| e.status).unwrap()
+  }
+
+  #[test]
+  fn paths_split_into_environment_and_name() {
+    assert_eq!(parsed("prod"), (String::from("prod"), None));
+    // Surrounding slashes are trimmed.
+    assert_eq!(parsed("/prod/"), (String::from("prod"), None));
+    assert_eq!(
+      parsed("prod/db"),
+      (String::from("prod"), Some(String::from("db"))),
+    );
+    // The name may itself contain '/'.
+    assert_eq!(
+      parsed("prod/app/db/password"),
+      (String::from("prod"), Some(String::from("app/db/password"))),
+    );
+    assert!(parse_path("").is_err());
+    assert!(parse_path("///").is_err());
+  }
+
+  #[test]
+  fn list_requests_by_method_or_query() {
+    let query = |list: &str| KvQuery {
+      version: None,
+      list: Some(String::from(list)),
+    };
+    assert!(is_list(
+      &Method::from_bytes(b"LIST").unwrap(),
+      &KvQuery::default(),
+    ));
+    assert!(is_list(&Method::GET, &query("true")));
+    assert!(!is_list(&Method::GET, &query("false")));
+    assert!(!is_list(&Method::GET, &KvQuery::default()));
+    assert!(!is_list(&Method::DELETE, &KvQuery::default()));
+  }
 }

@@ -15,7 +15,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListNodes {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_filesystem_permission(
       client,
@@ -36,7 +36,7 @@ impl Resolve<ReadArgs> for ListNodes {
 impl Resolve<ReadArgs> for GetNode {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let node = query::node::get_node(&self.id.0).await?;
     // Don't know filesystem id for perm check until node query.
@@ -59,7 +59,7 @@ impl Resolve<ReadArgs> for GetNode {
 impl Resolve<ReadArgs> for FindNode {
   async fn resolve(
     mut self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_filesystem_permission(
       client,
@@ -81,7 +81,7 @@ impl Resolve<ReadArgs> for FindNode {
 impl Resolve<ReadArgs> for FindNodeWithPath {
   async fn resolve(
     mut self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_filesystem_permission(
       client,
@@ -103,7 +103,7 @@ impl Resolve<ReadArgs> for FindNodeWithPath {
 impl Resolve<ReadArgs> for ListArchivedNodes {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let page = Page::api(self.limit, self.page);
     // Non admin clients only see archived nodes on filesystems

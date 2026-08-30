@@ -88,7 +88,7 @@ async fn active_provider(
 impl Resolve<WriteArgs> for CreateSecretMapping {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     // The environment must exist and be active.
@@ -155,7 +155,7 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
 impl Resolve<WriteArgs> for UpdateSecretMapping {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let mapping =
@@ -200,7 +200,7 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
 impl Resolve<WriteArgs> for TestSecretMapping {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let mapping =
@@ -225,7 +225,7 @@ impl Resolve<WriteArgs> for TestSecretMapping {
 impl Resolve<WriteArgs> for DeleteSecretMapping {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let deleted =
@@ -240,7 +240,7 @@ impl Resolve<WriteArgs> for DeleteSecretMapping {
 impl Resolve<WriteArgs> for BatchDeleteSecretMappings {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let deleted =

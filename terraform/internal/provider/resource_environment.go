@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -27,12 +28,13 @@ type environmentResource struct {
 }
 
 type environmentResourceModel struct {
-	Id            types.String `tfsdk:"id"`
-	Name          types.String `tfsdk:"name"`
-	Description   types.String `tfsdk:"description"`
-	EncryptionKey types.String `tfsdk:"encryption_key"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	Id               types.String `tfsdk:"id"`
+	Name             types.String `tfsdk:"name"`
+	Description      types.String `tfsdk:"description"`
+	EncryptionKey    types.String `tfsdk:"encryption_key"`
+	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
+	CreatedAt        types.String `tfsdk:"created_at"`
+	UpdatedAt        types.String `tfsdk:"updated_at"`
 }
 
 func (m *environmentResourceModel) fromApi(e *client.Environment) {
@@ -40,6 +42,7 @@ func (m *environmentResourceModel) fromApi(e *client.Environment) {
 	m.Name = types.StringValue(e.Name)
 	m.Description = types.StringValue(e.Description)
 	m.EncryptionKey = stringPtrValue(e.EncryptionKey)
+	m.UnrotatedSecrets = types.Int64Value(e.UnrotatedSecrets)
 	m.CreatedAt = types.StringValue(e.CreatedAt)
 	m.UpdatedAt = types.StringValue(e.UpdatedAt)
 }
@@ -81,6 +84,12 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"unrotated_secrets": schema.Int64Attribute{
+				MarkdownDescription: "The number of secrets (archived included) still encrypted under a key " +
+					"other than `encryption_key`. Nonzero marks an unfinished / failed key rotation, resolved " +
+					"by saving the environment's encryption key again.",
+				Computed: true,
 			},
 			"created_at": schema.StringAttribute{
 				MarkdownDescription: "Creation time (ISO 8601).",
@@ -155,14 +164,21 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 	if !plan.Description.Equal(state.Description) {
 		body["description"] = plan.Description.ValueString()
 	}
-	if !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.IsNull() &&
-		!plan.EncryptionKey.Equal(state.EncryptionKey) {
+	keyChanged := !plan.EncryptionKey.IsUnknown() && !plan.EncryptionKey.IsNull() &&
+		!plan.EncryptionKey.Equal(state.EncryptionKey)
+	if keyChanged {
 		body["encryption_key"] = plan.EncryptionKey.ValueString()
 	}
 	var environment client.Environment
 	if err := r.client.Write(ctx, "UpdateEnvironment", body, &environment); err != nil {
 		res.Diagnostics.AddError("Failed to update environment", err.Error())
 		return
+	}
+	if keyChanged && environment.UnrotatedSecrets > 0 {
+		res.Diagnostics.AddWarning("Partial encryption key rotation",
+			fmt.Sprintf("%d secret(s) in environment %s are still encrypted under a previous key. "+
+				"Fix the cause and save the environment's encryption key again (eg. re-apply) to rotate the remainder.",
+				environment.UnrotatedSecrets, environment.Id))
 	}
 	plan.fromApi(&environment)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)

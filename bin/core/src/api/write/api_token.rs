@@ -1,0 +1,96 @@
+use cicada_client::api::write::{
+  CreateApiToken, CreateApiTokenResponse, RenewApiToken,
+  RenewApiTokenResponse, RevokeApiToken,
+};
+use cicada_client::entities::NoData;
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
+};
+use mogh_resolver::Resolve;
+
+use crate::{
+  api::write::WriteArgs,
+  auth::token::{
+    TokenSession, mint_api_token_for_key, renew_api_token,
+    revoke_api_token,
+  },
+};
+
+impl Resolve<WriteArgs> for CreateApiToken {
+  async fn resolve(
+    self,
+    WriteArgs {
+      client, api_key, ..
+    }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    // Minting requires the api key credentials themselves: the
+    // long lived key only ever travels to this request, and a
+    // token must not mint further tokens (that would extend its
+    // lifetime past `max_expires`).
+    let Some(api_key) = api_key else {
+      return Err(
+        anyhow!(
+          "Minting a token requires authenticating with api key \
+          credentials (X-API-KEY / X-API-SECRET)"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    };
+    let minted = mint_api_token_for_key(
+      api_key.id.clone(),
+      client.as_user()?.clone(),
+      self.name,
+      self.ttl_seconds,
+    )
+    .await?;
+    Ok(CreateApiTokenResponse {
+      token: minted.token,
+      expires: minted.expires,
+      max_expires: minted.max_expires,
+      renewable: true,
+    })
+  }
+}
+
+//
+
+/// The token session of a token-authenticated request; the other
+/// credential kinds have no token to act on.
+fn session(
+  token: &Option<TokenSession>,
+) -> mogh_error::Result<&TokenSession> {
+  token.as_ref().ok_or_else(|| {
+    anyhow!(
+      "This method acts on the presented token: authenticate with \
+      X-API-TOKEN"
+    )
+    .status_code(StatusCode::BAD_REQUEST)
+  })
+}
+
+impl Resolve<WriteArgs> for RenewApiToken {
+  async fn resolve(
+    self,
+    WriteArgs { token, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let session = session(token)?;
+    let expires =
+      renew_api_token(session, self.increment_seconds).await?;
+    Ok(RenewApiTokenResponse {
+      expires,
+      max_expires: session.max_expires,
+    })
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for RevokeApiToken {
+  async fn resolve(
+    self,
+    WriteArgs { token, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    revoke_api_token(session(token)?).await?;
+    Ok(NoData {})
+  }
+}

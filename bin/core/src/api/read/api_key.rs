@@ -9,7 +9,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListApiKeys {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     query::api_key::list_api_keys(
       client.as_user()?.id.clone(),

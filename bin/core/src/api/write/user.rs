@@ -10,7 +10,7 @@ use crate::{api::write::WriteArgs, auth::CicadaAuthImpl, db::query};
 impl Resolve<WriteArgs> for CreateUser {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
 
@@ -34,7 +34,7 @@ impl Resolve<WriteArgs> for CreateUser {
 impl Resolve<WriteArgs> for UpdateUser {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     // Make sure user can't un-enable or un-admin themselves
@@ -52,7 +52,7 @@ impl Resolve<WriteArgs> for UpdateUser {
 impl Resolve<WriteArgs> for DeleteUser {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     if client.as_user()?.id == self.id {
@@ -70,7 +70,7 @@ impl Resolve<WriteArgs> for DeleteUser {
 impl Resolve<WriteArgs> for BatchDeleteUsers {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let user = client.as_user()?;

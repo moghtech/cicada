@@ -1,6 +1,15 @@
 import { MoghAuthClient } from "mogh_auth_client";
 import { ReadResponses, WriteResponses } from "./responses";
-import { ReadRequest, UserEntity, WriteRequest } from "./types";
+import {
+  CreateApiToken,
+  CreateApiTokenResponse,
+  GetApiTokenInfoResponse,
+  ReadRequest,
+  RenewApiToken,
+  RenewApiTokenResponse,
+  UserEntity,
+  WriteRequest,
+} from "./types";
 
 export * as MoghAuth from "mogh_auth_client";
 export * as Types from "./types.js";
@@ -110,6 +119,72 @@ export function CicadaClient(url: string, options: InitOptions) {
       params,
     );
 
+  // The token requests ride the standard read / write dispatch,
+  // but the self-ops authenticate with the token they act on
+  // rather than the client's stored credentials.
+  const tokenRequest = async <Res>(
+    path: string,
+    token: string,
+    body: unknown,
+  ): Promise<Res> => {
+    const response = await fetch(`${url}${path}`, {
+      method: "POST",
+      body: JSON.stringify(body),
+      headers: {
+        "x-api-token": token,
+        "content-type": "application/json",
+      },
+    });
+    if (response.status === 200) {
+      return await response.json();
+    }
+    throw {
+      status: response.status,
+      result: await response.json().catch((error) => ({
+        error: "Failed to get response body",
+        trace: [JSON.stringify(error)],
+      })),
+    };
+  };
+
+  /**
+   * Mint a short lived api token (`/write/CreateApiToken`) from the
+   * client's api key credentials. Requires `api-key` init options —
+   * the server only mints for key-authenticated requests.
+   */
+  const createToken = async (body?: CreateApiToken) => {
+    if (!state.key || !state.secret) {
+      throw new Error(
+        "createToken requires api-key credentials (InitOptions type 'api-key')",
+      );
+    }
+    return await write("CreateApiToken", body ?? {});
+  };
+
+  /** The presented token's expiry (`/read/GetApiTokenInfo`). */
+  const tokenInfo = async (token: string) =>
+    await tokenRequest<GetApiTokenInfoResponse>(
+      "/read/GetApiTokenInfo",
+      token,
+      {},
+    );
+
+  /**
+   * Extend the presented token (`/write/RenewApiToken`), never past
+   * its max_expires.
+   */
+  const renewToken = async (token: string, body?: RenewApiToken) =>
+    await tokenRequest<RenewApiTokenResponse>(
+      "/write/RenewApiToken",
+      token,
+      body ?? {},
+    );
+
+  /** Revoke the presented token immediately (`/write/RevokeApiToken`). */
+  const revokeToken = async (token: string) => {
+    await tokenRequest<unknown>("/write/RevokeApiToken", token, {});
+  };
+
   return {
     /**
      * Call the `/auth` api.
@@ -159,5 +234,20 @@ export function CicadaClient(url: string, options: InitOptions) {
      * https://docs.rs/cicada_client/latest/cicada_client/api/write/index.html
      */
     write,
+    /**
+     * Mint a short lived api token from the client's api key
+     * credentials, presented as `X-API-TOKEN` afterwards.
+     *
+     * ```
+     * const { token, expires } = await cicada.createToken({ ttl_seconds: 3600 });
+     * ```
+     */
+    createToken,
+    /** The presented token's expiry. */
+    tokenInfo,
+    /** Extend the presented token, never past its max_expires. */
+    renewToken,
+    /** Revoke the presented token immediately. */
+    revokeToken,
   };
 }

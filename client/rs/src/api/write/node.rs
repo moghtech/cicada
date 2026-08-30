@@ -171,7 +171,7 @@ pub type UpdateNodeResponse = NodeEntity;
   post,
   path = "/write/UpdateNodeData",
   description = "Update a node's data",
-  request_body(content = UpdateNode),
+  request_body(content = UpdateNodeData),
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeDataResponse),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -184,7 +184,7 @@ pub fn update_node_data() {}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
-#[response(UpdateNodeResponse)]
+#[response(UpdateNodeDataResponse)]
 #[error(mogh_error::Error)]
 pub struct UpdateNodeData {
   /// The node id
@@ -222,7 +222,7 @@ pub type UpdateNodeDataResponse = NodeEntity;
   post,
   path = "/write/UpdateNodeDataBytes",
   description = "Update a node's data using bytes + offset",
-  request_body(content = UpdateNode),
+  request_body(content = UpdateNodeDataBytes),
   responses(
     (status = 200, description = "The updated node", body = UpdateNodeDataBytesResponse),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -237,7 +237,7 @@ pub fn update_node_data_bytes() {}
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
-#[response(UpdateNodeResponse)]
+#[response(UpdateNodeDataBytesResponse)]
 #[error(mogh_error::Error)]
 pub struct UpdateNodeDataBytes {
   /// The filesystem id
@@ -278,8 +278,8 @@ pub type UpdateNodeDataBytesResponse = NodeEntity;
 #[utoipa::path(
   post,
   path = "/write/RotateNodeEnvelopeKey",
-  description = "Update a node's data",
-  request_body(content = UpdateNode),
+  description = "Rotate a node's envelope key",
+  request_body(content = RotateNodeEnvelopeKey),
   responses(
     (status = 200, description = "The updated node", body = RotateNodeEnvelopeKeyResponse),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -470,7 +470,7 @@ pub fn batch_delete_nodes() {}
 #[response(BatchDeleteNodesResponse)]
 #[error(mogh_error::Error)]
 pub struct BatchDeleteNodes {
-  /// The onboarding_key ID
+  /// The node IDs
   pub ids: Vec<NodeId>,
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]

@@ -6,6 +6,7 @@ use typeshare::typeshare;
 pub mod openapi;
 
 mod api_key;
+mod api_token;
 mod checkpoint;
 mod counts;
 mod device;
@@ -25,6 +26,7 @@ mod secret_provider;
 mod user;
 
 pub use api_key::*;
+pub use api_token::*;
 pub use checkpoint::*;
 pub use counts::*;
 pub use device::*;

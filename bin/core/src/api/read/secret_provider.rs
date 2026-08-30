@@ -22,7 +22,7 @@ impl Resolve<ReadArgs> for ListSecretProviders {
 impl Resolve<ReadArgs> for ListArchivedSecretProviders {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::secret_provider::list_archived_secret_providers(

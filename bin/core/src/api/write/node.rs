@@ -62,7 +62,7 @@ async fn filesystem_write_key(
 impl Resolve<WriteArgs> for CreateNode {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_filesystem_permission(
       client,
@@ -112,35 +112,24 @@ impl Resolve<WriteArgs> for CreateNode {
         .checkpoint
         .unwrap_or_else(|| filesystem.checkpointing.enabled())
         // Doing like this only clones when necessary
-        .then(|| {
-          (node.id.clone(), encryption_key.clone(), data.clone())
+        .then(|| CreateCheckpointQuery {
+          target: CheckpointTarget::Node(node.id.clone()),
+          name: self
+            .checkpoint_name
+            .unwrap_or_else(|| String::from("Create file"))
+            .into(),
+          description: self.checkpoint_description,
+          encryption_key: encryption_key.clone(),
+          data: data.clone(),
         });
 
-      let (node, _) = tokio::try_join!(
-        query::node::update_node_data(node.id, encryption_key, data),
-        async {
-          if let Some((node, encryption_key, data)) = checkpoint {
-            query::checkpoint::create_checkpoint(
-              CreateCheckpointQuery {
-                target: CheckpointTarget::Node(node),
-                name: self
-                  .checkpoint_name
-                  .unwrap_or_else(|| String::from("Create file"))
-                  .into(),
-                description: self.checkpoint_description,
-                encryption_key,
-                data,
-              },
-            )
-            .await
-            .map(|_| ())
-          } else {
-            Ok(())
-          }
-        },
-      )?;
-
-      node
+      query::node::update_node_data_checkpointed(
+        node.id,
+        encryption_key,
+        data,
+        checkpoint,
+      )
+      .await?
     } else {
       node
     };
@@ -159,7 +148,7 @@ impl Resolve<WriteArgs> for CreateNode {
 impl Resolve<WriteArgs> for UpdateNode {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let node =
       query::node::get_node_list_item(self.id.clone()).await?;
@@ -193,7 +182,7 @@ impl Resolve<WriteArgs> for UpdateNode {
 impl Resolve<WriteArgs> for UpdateNodeData {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let node =
       query::node::get_node_list_item(self.id.clone()).await?;
@@ -233,28 +222,21 @@ impl Resolve<WriteArgs> for UpdateNodeData {
           .enabled()
       })
       // Doing like this only clones when necessary
-      .then(|| (encryption_key.clone(), data.clone()));
+      .then(|| CreateCheckpointQuery {
+        target: CheckpointTarget::Node(node.id),
+        name: self.checkpoint_name,
+        description: self.checkpoint_description,
+        encryption_key: encryption_key.clone(),
+        data: data.clone(),
+      });
 
-    let (node, _) = tokio::try_join!(
-      query::node::update_node_data(self.id, encryption_key, data),
-      async {
-        if let Some((encryption_key, data)) = checkpoint {
-          query::checkpoint::create_checkpoint(
-            CreateCheckpointQuery {
-              target: CheckpointTarget::Node(node.id),
-              name: self.checkpoint_name,
-              description: self.checkpoint_description,
-              encryption_key,
-              data,
-            },
-          )
-          .await
-          .map(|_| ())
-        } else {
-          Ok(())
-        }
-      },
-    )?;
+    let node = query::node::update_node_data_checkpointed(
+      self.id,
+      encryption_key,
+      data,
+      checkpoint,
+    )
+    .await?;
 
     let interpolation = client_interpolation(
       client,
@@ -271,7 +253,7 @@ impl Resolve<WriteArgs> for UpdateNodeData {
 impl Resolve<WriteArgs> for UpdateNodeDataBytes {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let node = query::node::find_node(FindNode {
       filesystem: self.filesystem,
@@ -345,32 +327,21 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
           .enabled()
       })
       // Doing like this only clones when necessary
-      .then(|| (encryption_key.clone(), data.clone()));
+      .then(|| CreateCheckpointQuery {
+        target: CheckpointTarget::Node(node_id.clone()),
+        name: self.checkpoint_name,
+        description: self.checkpoint_description,
+        encryption_key: encryption_key.clone(),
+        data: data.clone(),
+      });
 
-    let (node, _) = tokio::try_join!(
-      query::node::update_node_data(
-        node_id.clone(),
-        encryption_key,
-        data
-      ),
-      async {
-        if let Some((encryption_key, data)) = checkpoint {
-          query::checkpoint::create_checkpoint(
-            CreateCheckpointQuery {
-              target: CheckpointTarget::Node(node_id),
-              name: self.checkpoint_name,
-              description: self.checkpoint_description,
-              encryption_key,
-              data,
-            },
-          )
-          .await
-          .map(|_| ())
-        } else {
-          Ok(())
-        }
-      },
-    )?;
+    let node = query::node::update_node_data_checkpointed(
+      node_id,
+      encryption_key,
+      data,
+      checkpoint,
+    )
+    .await?;
 
     let interpolation = client_interpolation(
       client,
@@ -387,7 +358,7 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
 impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let node = query::node::get_node(&self.id.0).await?;
     ensure_client_filesystem_permission(
@@ -425,7 +396,7 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
 impl Resolve<WriteArgs> for MoveNode {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let node =
       query::node::get_node_list_item(self.id.clone()).await?;
@@ -465,7 +436,7 @@ impl Resolve<WriteArgs> for MoveNode {
 impl Resolve<WriteArgs> for DeleteNode {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let node =
       query::node::get_node_list_item(self.id.clone()).await?;
@@ -493,7 +464,7 @@ impl Resolve<WriteArgs> for DeleteNode {
 impl Resolve<WriteArgs> for BatchDeleteNodes {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let ids = if client.is_admin_user() {
       for id in &self.ids {
@@ -546,7 +517,7 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
 impl Resolve<WriteArgs> for RestoreNode {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let node =
       query::node::get_node_list_item(self.id.clone()).await?;
@@ -573,7 +544,7 @@ impl Resolve<WriteArgs> for RestoreNode {
 impl Resolve<WriteArgs> for CopyNode {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let source = query::node::get_node(&self.id.0).await?;
     ensure_client_filesystem_permission(
@@ -692,25 +663,19 @@ async fn copy_node(
     .maybe_inherit(filesystem.checkpointing)
     .enabled()
     // Doing like this only clones when necessary
-    .then(|| (node.id.clone(), encryption_key.clone(), data.clone()));
+    .then(|| CreateCheckpointQuery {
+      target: CheckpointTarget::Node(node.id.clone()),
+      name: Some(String::from("Copy file")),
+      description: None,
+      encryption_key: encryption_key.clone(),
+      data: data.clone(),
+    });
 
-  let (node, _) = tokio::try_join!(
-    query::node::update_node_data(node.id, encryption_key, data),
-    async {
-      if let Some((id, encryption_key, data)) = checkpoint {
-        query::checkpoint::create_checkpoint(CreateCheckpointQuery {
-          target: CheckpointTarget::Node(id),
-          name: Some(String::from("Copy file")),
-          description: None,
-          encryption_key,
-          data,
-        })
-        .await
-        .map(|_| ())
-      } else {
-        Ok(())
-      }
-    },
-  )?;
-  Ok(node)
+  query::node::update_node_data_checkpointed(
+    node.id,
+    encryption_key,
+    data,
+    checkpoint,
+  )
+  .await
 }

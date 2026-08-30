@@ -22,7 +22,7 @@ impl Resolve<ReadArgs> for ListFilesystemProviders {
 impl Resolve<ReadArgs> for ListArchivedFilesystemProviders {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::filesystem_provider::list_archived_filesystem_providers(

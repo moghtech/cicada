@@ -92,7 +92,7 @@ async fn credential_encryption_key(
 impl Resolve<WriteArgs> for CreateSecretProvider {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
 
@@ -209,7 +209,7 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
 impl Resolve<WriteArgs> for UpdateSecretProvider {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -227,6 +227,12 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     let credential = self.credential.take().filter(|c| !c.is_empty());
     self.endpoint = trimmed(self.endpoint);
     self.auth_endpoint = trimmed(self.auth_endpoint);
+    // An empty string clears the optional credential id (an absent
+    // field leaves it unchanged).
+    let clear_credential_id = self
+      .credential_id
+      .as_deref()
+      .is_some_and(|id| id.trim().is_empty());
     self.credential_id = trimmed(self.credential_id);
     self.token_path = trimmed(self.token_path);
     if credential.is_some() && self.token_path.is_some() {
@@ -236,17 +242,22 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       );
     }
     // Validate the merged config, so the update cannot blank
-    // fields into a combination create would reject.
+    // fields into a combination create would reject (clearing the
+    // credential id on Barbican, which requires one, fails here).
     validate_kind_config(
       provider.kind,
       self
         .auth_endpoint
         .as_deref()
         .or(provider.auth_endpoint.as_deref()),
-      self
-        .credential_id
-        .as_deref()
-        .or(provider.credential_id.as_deref()),
+      if clear_credential_id {
+        None
+      } else {
+        self
+          .credential_id
+          .as_deref()
+          .or(provider.credential_id.as_deref())
+      },
     )?;
     let encryption_key = self.encryption_key.take();
     if encryption_key.is_some() && credential.is_none() {
@@ -277,7 +288,9 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       None => UpdateCredential::Keep,
     };
     let updated = query::secret_provider::update_secret_provider(
-      self, credential,
+      self,
+      credential,
+      clear_credential_id,
     )
     .await?;
     // Drop the mappings' cached values so connection changes
@@ -292,7 +305,7 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
 impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -333,7 +346,7 @@ impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
 impl Resolve<WriteArgs> for RotateSecretProviderEnvelopeKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -370,7 +383,7 @@ impl Resolve<WriteArgs> for RotateSecretProviderEnvelopeKey {
 impl Resolve<WriteArgs> for TestSecretProvider {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -390,7 +403,7 @@ impl Resolve<WriteArgs> for TestSecretProvider {
 impl Resolve<WriteArgs> for DeleteSecretProvider {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     // Before the purge cascades the mappings away.
@@ -405,7 +418,7 @@ impl Resolve<WriteArgs> for DeleteSecretProvider {
 impl Resolve<WriteArgs> for BatchDeleteSecretProviders {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     // Before the purges cascade the mappings away.
@@ -422,7 +435,7 @@ impl Resolve<WriteArgs> for BatchDeleteSecretProviders {
 impl Resolve<WriteArgs> for RestoreSecretProvider {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let restored =

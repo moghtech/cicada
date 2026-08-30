@@ -47,6 +47,8 @@ pub mod user;
 
 #[typeshare(serialized_as = "number")]
 pub type U64 = u64;
+#[typeshare(serialized_as = "number")]
+pub type I64 = i64;
 #[typeshare(serialized_as = "string")]
 pub type Iso8601Timestamp = chrono::DateTime<chrono::Utc>;
 #[typeshare(serialized_as = "any")]

@@ -13,7 +13,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListEnvironments {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let access = client_secret_access(client).await?;
     let mut environments = query::environment::list_all_environments(
@@ -32,7 +32,7 @@ impl Resolve<ReadArgs> for ListEnvironments {
 impl Resolve<ReadArgs> for GetEnvironment {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let access = client_secret_access(client).await?;
     let mut environment =
@@ -46,7 +46,7 @@ impl Resolve<ReadArgs> for GetEnvironment {
 impl Resolve<ReadArgs> for ListArchivedEnvironments {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Non admin clients only see archived environments their
     // policies grant them.

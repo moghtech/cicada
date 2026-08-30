@@ -26,7 +26,9 @@ export default function Sidebar({ close }: { close: () => void }) {
   const encryptionPage = location.pathname.startsWith("/encryption-keys");
   const secretPage =
     location.pathname.startsWith("/secrets") ||
-    location.pathname.startsWith("/secret-providers");
+    location.pathname.startsWith("/secret-providers") ||
+    location.pathname.startsWith("/secret-mappings") ||
+    location.pathname.startsWith("/environments");
   const filesystemPage =
     location.pathname.startsWith("/filesystems") ||
     location.pathname.startsWith("/filesystem-providers");

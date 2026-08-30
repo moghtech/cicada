@@ -18,6 +18,7 @@ use cicada_client::{
     environment::EnvironmentId,
     external_login::ExternalLoginKind,
     node::{NodeId, NodeKind},
+    typeid::ResourceId as _,
     user::UserId,
   },
 };
@@ -79,6 +80,72 @@ async fn full_db_suite(pool: PgPool) {
   policies_suite(&filesystem).await;
   groups_suite().await;
   logs_suite().await;
+  permissions_suite().await;
+  token_auth_suite().await;
+  encryption_suite().await;
+  secret_move_rotation_suite().await;
+  crate::api::vault_kv_suite().await;
+}
+
+/// A user client for the permission / resolver suites: a freshly
+/// created user (usernames must be unique across suites), wrapped
+/// as the request [Client](crate::auth::middleware::Client).
+async fn user_client(
+  username: &str,
+  admin: bool,
+  groups: Vec<String>,
+) -> crate::auth::middleware::Client {
+  let user = query::user::create_user(CreateUser {
+    username: String::from(username),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: Some(groups),
+    admin: Some(admin),
+    super_admin: None,
+  })
+  .await
+  .unwrap();
+  crate::auth::middleware::Client::User(
+    query::user::get_user_entity(user.id.0).await.unwrap(),
+  )
+}
+
+/// A Memory-kind encryption key seeded straight into the process
+/// key map (the initialization API's job in production), so
+/// encrypt / decrypt paths work against it.
+async fn seeded_memory_key(
+  name: &str,
+  byte: u8,
+) -> cicada_client::entities::encryption_key::EncryptionKeyRecord {
+  let key = query::encryption_key::create_encryption_key(
+    query::encryption_key::CreateEncryptionKeyQuery {
+      id: crate::db::sql::new_id(),
+      credential_encryption_key: None,
+      credential: None,
+      name: String::from(name),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
+      key: None,
+      path: None,
+      endpoint: None,
+      auth_endpoint: None,
+      kms_id: None,
+      key_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+      default: false,
+    },
+  )
+  .await
+  .unwrap();
+  crate::encryption::encryption_keys()
+    .insert(key.id.0.clone(), [byte; 32]);
+  key
 }
 
 async fn users_suite() {
@@ -533,7 +600,8 @@ async fn encryption_key_usage_suite(
   )
   .await
   .unwrap();
-  query::checkpoint::create_checkpoint(
+  query::checkpoint::create_checkpoint_on(
+    crate::db::pool(),
     query::checkpoint::CreateCheckpointQuery {
       target: CheckpointTarget::Secret(secret.id.clone()),
       name: None,
@@ -584,13 +652,20 @@ async fn encryption_key_usage_suite(
   );
 
   // Repoint moves only rows without a data envelope
-  let (filesystems, nodes, secrets, secret_providers, fs_providers) =
+  let repointed =
     ek::repoint_encryption_key(&encryption_key.id, &other.id)
       .await
       .unwrap();
   assert_eq!(
-    (filesystems, nodes, secrets, secret_providers, fs_providers),
-    (1, 0, 0, 0, 0)
+    (
+      repointed.filesystems,
+      repointed.environments,
+      repointed.nodes,
+      repointed.secrets,
+      repointed.secret_providers,
+      repointed.filesystem_providers,
+    ),
+    (1, 0, 0, 0, 0, 0)
   );
   assert_eq!(
     ek::list_filesystems_by_encryption_key(&other.id)
@@ -975,7 +1050,8 @@ async fn checkpoints_suite(
   );
   assert!(with_data.updated_at > secret.updated_at);
 
-  let checkpoint = query::checkpoint::create_checkpoint(
+  let checkpoint = query::checkpoint::create_checkpoint_on(
+    crate::db::pool(),
     query::checkpoint::CreateCheckpointQuery {
       target: CheckpointTarget::Secret(secret.id.clone()),
       name: Some(String::from("v1")),
@@ -999,6 +1075,39 @@ async fn checkpoints_suite(
   .await
   .unwrap();
   assert_eq!(listed.len(), 1);
+
+  // delete_checkpoint takes the TypeID string and binds the
+  // decoded uuid (regression: it once bound the string itself
+  // against the uuid column and always errored).
+  let doomed = query::checkpoint::create_checkpoint_on(
+    crate::db::pool(),
+    query::checkpoint::CreateCheckpointQuery {
+      target: CheckpointTarget::Secret(secret.id.clone()),
+      name: Some(String::from("doomed")),
+      description: None,
+      encryption_key: encryption_key.id.clone(),
+      data: encrypted_data("doomed"),
+    },
+  )
+  .await
+  .unwrap();
+  let deleted =
+    query::checkpoint::delete_checkpoint(doomed.id.0.clone())
+      .await
+      .unwrap();
+  assert_eq!(deleted.id.0, doomed.id.0);
+  query::checkpoint::get_checkpoint(&doomed.id.0)
+    .await
+    .expect_err("deleted checkpoint should be gone");
+  // An unknown (but well formed) id is NOT_FOUND, not a bind error.
+  let bogus =
+    cicada_client::entities::checkpoint::CheckpointId::from_u128(
+      crate::db::sql::new_id().as_u128(),
+    );
+  let err = query::checkpoint::delete_checkpoint(bogus.0)
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::NOT_FOUND);
 
   // Point lookups return the same list items without the data
   // envelopes.
@@ -1679,6 +1788,7 @@ async fn secret_providers_suite() {
       key.id.clone(),
       encrypted_data("sp"),
     ),
+    false,
   )
   .await
   .unwrap();
@@ -1712,6 +1822,7 @@ async fn secret_providers_suite() {
       cache_ttl_secs: None,
     },
     sp::UpdateCredential::File,
+    false,
   )
   .await
   .unwrap();
@@ -1722,6 +1833,66 @@ async fn secret_providers_suite() {
       .unwrap()
       .is_none()
   );
+
+  // The credential id sets like any optional field, and the clear
+  // flag NULLs it (an absent field leaves it unchanged).
+  let with_role = sp::update_secret_provider(
+    UpdateSecretProvider {
+      id: vault.id.clone(),
+      name: None,
+      endpoint: None,
+      auth_endpoint: None,
+      credential_id: Some(String::from("approle-role-id")),
+      credential: None,
+      encryption_key: None,
+      token_path: None,
+      cache_ttl_secs: None,
+    },
+    sp::UpdateCredential::Keep,
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    with_role.credential_id.as_deref(),
+    Some("approle-role-id")
+  );
+  let kept = sp::update_secret_provider(
+    UpdateSecretProvider {
+      id: vault.id.clone(),
+      name: None,
+      endpoint: None,
+      auth_endpoint: None,
+      credential_id: None,
+      credential: None,
+      encryption_key: None,
+      token_path: None,
+      cache_ttl_secs: None,
+    },
+    sp::UpdateCredential::Keep,
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(kept.credential_id.as_deref(), Some("approle-role-id"));
+  let cleared = sp::update_secret_provider(
+    UpdateSecretProvider {
+      id: vault.id.clone(),
+      name: None,
+      endpoint: None,
+      auth_endpoint: None,
+      credential_id: None,
+      credential: None,
+      encryption_key: None,
+      token_path: None,
+      cache_ttl_secs: None,
+    },
+    sp::UpdateCredential::Keep,
+    true,
+  )
+  .await
+  .unwrap();
+  assert!(cleared.credential_id.is_none());
 
   // Archiving the provider suspends resolution but KEEPS the
   // mappings.
@@ -3251,13 +3422,29 @@ async fn environments_suite(
     })
     .await
     .unwrap();
-  query::environment::create_environment(CreateEnvironment {
-    name: String::from("env-suite"),
-    description: String::new(),
-    encryption_key: None,
-  })
+  let duplicate =
+    query::environment::create_environment(CreateEnvironment {
+      name: String::from("env-suite"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .expect_err("duplicate active environment name should fail");
+  // The dispatcher maps unique violations to 409 CONFLICT.
+  assert_eq!(
+    crate::db::sql::conflict_on_unique_violation(duplicate).status,
+    mogh_error::StatusCode::CONFLICT
+  );
+  // Unrelated errors pass through unchanged.
+  let unrelated = query::environment::get_environment(
+    "env_01K3W3PBM6XVN9V9NKFPYVJH5H",
+  )
   .await
-  .expect_err("duplicate active environment name should fail");
+  .expect_err("missing environment should fail");
+  assert_eq!(
+    crate::db::sql::conflict_on_unique_violation(unrelated).status,
+    mogh_error::StatusCode::NOT_FOUND
+  );
 
   // A secret holding data under a key the environment does not
   // carry counts as unrotated.
@@ -3944,7 +4131,8 @@ async fn checkpoint_versions_suite(
   let secret_uuid = crate::db::sql::id_uuid(&secret.id).unwrap();
 
   for tag in ["one", "two", "three"] {
-    query::checkpoint::create_checkpoint(
+    query::checkpoint::create_checkpoint_on(
+      crate::db::pool(),
       query::checkpoint::CreateCheckpointQuery {
         target: CheckpointTarget::Secret(secret.id.clone()),
         name: Some(tag.to_string()),
@@ -3981,7 +4169,8 @@ async fn checkpoint_versions_suite(
 
   // ...and the next checkpoint keeps counting up from the MAX,
   // never reusing the gap.
-  query::checkpoint::create_checkpoint(
+  query::checkpoint::create_checkpoint_on(
+    crate::db::pool(),
     query::checkpoint::CreateCheckpointQuery {
       target: CheckpointTarget::Secret(secret.id.clone()),
       name: Some(String::from("four")),
@@ -4134,4 +4323,829 @@ async fn api_tokens_suite() {
 
   // Clean up so later suites see an unchanged db.
   query::user::delete_user(user.id).await.unwrap();
+}
+
+/// Policy-driven permission checks (`crate::permission`):
+/// filesystem grants (read / write), per-environment secret
+/// grants, the disabled-policy and admin-bypass paths,
+/// interpolation environment resolution, and the policy-scoped
+/// filesystem listing.
+async fn permissions_suite() {
+  use cicada_client::{
+    api::write::CreateFilesystem, entities::device::DeviceRecord,
+  };
+  use mogh_error::StatusCode;
+
+  use crate::{
+    auth::middleware::Client,
+    encryption::Interpolation,
+    permission::{
+      client_interpolation, ensure_client_filesystem_permission,
+      ensure_client_secret_permission, list_filesystems_for_client,
+    },
+  };
+
+  let admin = user_client("perm-admin", true, Vec::new()).await;
+  let user =
+    user_client("perm-user", false, vec![String::from("perm-devs")])
+      .await;
+  // Devices carry policies through their groups exactly like
+  // users; the record itself need not exist in the database for
+  // the permission checks.
+  let device = Client::Device(DeviceRecord {
+    id: cicada_client::entities::device::DeviceId::from_u128(
+      crate::db::sql::new_id().as_u128(),
+    ),
+    name: String::from("perm-device"),
+    public_key: String::new(),
+    enabled: true,
+    groups: vec![String::from("perm-devs")],
+    created_at: chrono::Utc::now(),
+    updated_at: chrono::Utc::now(),
+  });
+
+  let create_fs = async |name: &str| {
+    query::filesystem::create_filesystem(CreateFilesystem {
+      name: String::from(name),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    })
+    .await
+    .unwrap()
+  };
+  let fs_a = create_fs("perm-fs-a").await;
+  let fs_b = create_fs("perm-fs-b").await;
+  let env_a = environment("perm-env-a").await;
+  let env_b = environment("perm-env-b").await;
+
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("perm-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("perm-devs")]),
+    filesystems: Some(vec![fs_a.id.clone()]),
+    environments: Some(vec![env_a.clone()]),
+    filesystem_write: true,
+    secret_write: false,
+  })
+  .await
+  .unwrap();
+  let set_policy = |enabled: Option<bool>,
+                    secret_write: Option<bool>| {
+    UpdatePolicy {
+      id: policy.id.clone(),
+      name: None,
+      enabled,
+      groups: None,
+      filesystems: None,
+      environments: None,
+      filesystem_write: None,
+      secret_write,
+    }
+  };
+
+  // The granted filesystem: read and (filesystem_write) write,
+  // for the user and the device sharing the group alike.
+  ensure_client_filesystem_permission(&user, fs_a.id.clone(), false)
+    .await
+    .unwrap();
+  ensure_client_filesystem_permission(&user, fs_a.id.clone(), true)
+    .await
+    .unwrap();
+  ensure_client_filesystem_permission(&device, fs_a.id.clone(), true)
+    .await
+    .unwrap();
+  // An ungranted filesystem is FORBIDDEN; admins bypass policies.
+  let err = ensure_client_filesystem_permission(
+    &user,
+    fs_b.id.clone(),
+    false,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  ensure_client_filesystem_permission(&admin, fs_b.id.clone(), true)
+    .await
+    .unwrap();
+
+  // Secret reads need the environment granted; writes also need
+  // secret_write on a granting policy.
+  ensure_client_secret_permission(&user, &env_a, false)
+    .await
+    .unwrap();
+  let err = ensure_client_secret_permission(&user, &env_a, true)
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = ensure_client_secret_permission(&user, &env_b, false)
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  ensure_client_secret_permission(&admin, &env_b, true)
+    .await
+    .unwrap();
+  // Granting secret_write turns writes on.
+  query::policy::update_policy(set_policy(None, Some(true)))
+    .await
+    .unwrap();
+  ensure_client_secret_permission(&user, &env_a, true)
+    .await
+    .unwrap();
+
+  // A disabled policy grants nothing at all.
+  query::policy::update_policy(set_policy(Some(false), None))
+    .await
+    .unwrap();
+  assert!(
+    ensure_client_filesystem_permission(
+      &user,
+      fs_a.id.clone(),
+      false
+    )
+    .await
+    .is_err()
+  );
+  assert!(
+    ensure_client_secret_permission(&user, &env_a, false)
+      .await
+      .is_err()
+  );
+  query::policy::update_policy(set_policy(Some(true), None))
+    .await
+    .unwrap();
+
+  // Interpolation: disabled requests skip resolution entirely.
+  assert!(matches!(
+    client_interpolation(
+      &user,
+      false,
+      vec![String::from("perm-env-b")]
+    )
+    .await
+    .unwrap(),
+    Interpolation::Disabled,
+  ));
+  // For admins, names with no active environment resolve to
+  // nothing rather than erroring.
+  match client_interpolation(
+    &admin,
+    true,
+    vec![String::from("perm-no-such-env")],
+  )
+  .await
+  .unwrap()
+  {
+    Interpolation::Enabled { environments } => {
+      assert!(environments.is_empty())
+    }
+    other => panic!("expected enabled interpolation, got {other:?}"),
+  }
+  // Non-admins resolve granted environments (request order kept)...
+  match client_interpolation(
+    &user,
+    true,
+    vec![String::from("perm-env-a")],
+  )
+  .await
+  .unwrap()
+  {
+    Interpolation::Enabled { environments } => {
+      assert_eq!(
+        environments.iter().map(|e| &e.0).collect::<Vec<_>>(),
+        vec![&env_a.0],
+      );
+    }
+    other => panic!("expected enabled interpolation, got {other:?}"),
+  }
+  // ...and are denied ungranted or unknown ones, named in the
+  // error (no policy can grant an unknown name).
+  let err = client_interpolation(
+    &user,
+    true,
+    vec![String::from("perm-env-a"), String::from("perm-env-b")],
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let message = format!("{:#}", err.error);
+  assert!(message.contains("perm-env-b"), "{message}");
+  assert!(!message.contains("perm-env-a"), "{message}");
+  let err = client_interpolation(
+    &user,
+    true,
+    vec![String::from("perm-no-such-env")],
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(
+    format!("{:#}", err.error).contains("perm-no-such-env"),
+    "{:#}",
+    err.error
+  );
+
+  // The policy-scoped listing returns only granted filesystems;
+  // admins get them all.
+  let mine = list_filesystems_for_client(&user, &[], Page::ALL, None)
+    .await
+    .unwrap();
+  assert_eq!(
+    mine.iter().map(|f| f.id.0.as_str()).collect::<Vec<_>>(),
+    vec![fs_a.id.0.as_str()],
+  );
+  let all = list_filesystems_for_client(&admin, &[], Page::ALL, None)
+    .await
+    .unwrap();
+  assert!(all.iter().any(|f| f.id.0 == fs_a.id.0));
+  assert!(all.iter().any(|f| f.id.0 == fs_b.id.0));
+
+  // Purge the fixtures so later suites see an unchanged db.
+  query::policy::delete_policy(policy.id.clone())
+    .await
+    .unwrap();
+  for fs in [fs_a.id, fs_b.id] {
+    query::filesystem::delete_filesystem(fs.clone())
+      .await
+      .unwrap();
+    query::filesystem::delete_filesystem(fs).await.unwrap();
+  }
+  for env in [env_a, env_b] {
+    query::environment::delete_environment(env.clone())
+      .await
+      .unwrap();
+    query::environment::delete_environment(env).await.unwrap();
+  }
+}
+
+/// The short lived api token flow over real credentials
+/// (`crate::auth::token`): bcrypt-verified minting, hashed
+/// storage, the resolution guards (token expiry, parent key
+/// disabled / expired, user disabled), the renewal cap, and
+/// revocation.
+async fn token_auth_suite() {
+  use mogh_error::StatusCode;
+  use sha2::Digest as _;
+
+  use crate::auth::{
+    middleware::Client,
+    token::{
+      DEFAULT_TOKEN_TTL_SECONDS, MAX_TOKEN_TTL_SECONDS,
+      mint_api_token, renew_api_token, resolve_api_token,
+      revoke_api_token,
+    },
+  };
+
+  // The Ok arm carries no Debug: unwrap the failure by hand.
+  async fn resolve_failure(token: &str) -> mogh_error::Error {
+    match crate::auth::token::resolve_api_token(token, true).await {
+      Ok(_) => panic!("expected token resolution to fail"),
+      Err(e) => e,
+    }
+  }
+
+  let user = query::user::create_user(CreateUser {
+    username: String::from("token-auth-user"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(false),
+    super_admin: None,
+  })
+  .await
+  .unwrap();
+  let key_string = String::from("K_token_auth_K");
+  let secret = "token-auth-secret";
+  let key = query::api_key::create_api_key(
+    query::api_key::CreateApiKeyQuery {
+      user: user.id.clone(),
+      name: String::from("token-auth-key"),
+      key: key_string.clone(),
+      // Low cost keeps the bcrypt verifications fast in tests.
+      secret: bcrypt::hash(secret, 4).unwrap(),
+      enabled: true,
+      expires: None,
+    },
+  )
+  .await
+  .unwrap();
+  let key_uuid = crate::db::sql::id_uuid(&key.id).unwrap();
+
+  // A wrong secret never mints.
+  assert!(
+    mint_api_token(
+      key_string.clone(),
+      String::from("wrong"),
+      String::new(),
+      None,
+    )
+    .await
+    .is_err(),
+    "wrong api key secret must not mint a token",
+  );
+
+  let minted = mint_api_token(
+    key_string.clone(),
+    String::from(secret),
+    String::from("cli"),
+    None,
+  )
+  .await
+  .unwrap();
+  assert!(
+    minted.token.starts_with("T_") && minted.token.ends_with("_T"),
+    "{}",
+    minted.token
+  );
+  assert_eq!(minted.user.id.0, user.id.0);
+  // Default ttl and the hard cap.
+  let now = chrono::Utc::now();
+  let ttl = (minted.expires - now).num_seconds();
+  assert!(
+    (DEFAULT_TOKEN_TTL_SECONDS - 5..=DEFAULT_TOKEN_TTL_SECONDS)
+      .contains(&ttl),
+    "{ttl}"
+  );
+  let max_ttl = (minted.max_expires - now).num_seconds();
+  assert!(
+    (MAX_TOKEN_TTL_SECONDS - 5..=MAX_TOKEN_TTL_SECONDS)
+      .contains(&max_ttl),
+    "{max_ttl}"
+  );
+
+  // The store holds sha256(token), never the token itself.
+  let hash = data_encoding::HEXLOWER
+    .encode(&sha2::Sha256::digest(&minted.token));
+  assert!(
+    query::api_token::find_api_token(&hash)
+      .await
+      .unwrap()
+      .is_some(),
+    "row should be found by the token hash"
+  );
+  assert!(
+    query::api_token::find_api_token(&minted.token)
+      .await
+      .unwrap()
+      .is_none(),
+    "the plaintext token must not be stored"
+  );
+
+  // Resolution returns the key holder.
+  let (client, session) =
+    resolve_api_token(&minted.token, true).await.unwrap();
+  match &client {
+    Client::User(resolved) => assert_eq!(resolved.id.0, user.id.0),
+    _ => panic!("expected a user client"),
+  }
+
+  // Disabling the parent key cuts the token off immediately...
+  sqlx::query("UPDATE api_keys SET enabled = FALSE WHERE id = $1")
+    .bind(key_uuid)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  let err = resolve_failure(&minted.token).await;
+  assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+  sqlx::query("UPDATE api_keys SET enabled = TRUE WHERE id = $1")
+    .bind(key_uuid)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+
+  // ...so does an expired parent key...
+  sqlx::query(
+    "UPDATE api_keys SET expires = now() - interval '1 hour' \
+     WHERE id = $1",
+  )
+  .bind(key_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let err = resolve_failure(&minted.token).await;
+  assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+  sqlx::query("UPDATE api_keys SET expires = NULL WHERE id = $1")
+    .bind(key_uuid)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+
+  // ...and a disabled user, when the route requires enablement.
+  query::user::update_user(UpdateUser {
+    id: user.id.clone(),
+    username: None,
+    enabled: Some(false),
+    groups: None,
+    admin: None,
+    super_admin: None,
+  })
+  .await
+  .unwrap();
+  let err = resolve_failure(&minted.token).await;
+  assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+  resolve_api_token(&minted.token, false).await.unwrap();
+  query::user::update_user(UpdateUser {
+    id: user.id.clone(),
+    username: None,
+    enabled: Some(true),
+    groups: None,
+    admin: None,
+    super_admin: None,
+  })
+  .await
+  .unwrap();
+
+  // Renewal: a huge increment is capped at the mint-time hard max.
+  let expires =
+    renew_api_token(&session, Some(MAX_TOKEN_TTL_SECONDS * 10))
+      .await
+      .unwrap();
+  assert_eq!(expires, session.max_expires);
+  // A tiny increment clamps up to the 60 second floor.
+  let expires = renew_api_token(&session, Some(1)).await.unwrap();
+  let ttl = (expires - chrono::Utc::now()).num_seconds();
+  assert!((50..=60).contains(&ttl), "{ttl}");
+
+  // Revocation stops authentication immediately.
+  revoke_api_token(&session).await.unwrap();
+  assert!(
+    resolve_api_token(&minted.token, true).await.is_err(),
+    "revoked token must not resolve",
+  );
+
+  // The read / write api requests carry the same semantics:
+  // minting requires the api key session the middleware records,
+  // and the self-ops act on the token session.
+  {
+    use cicada_client::api::{
+      read::GetApiTokenInfo,
+      write::{CreateApiToken, RenewApiToken, RevokeApiToken},
+    };
+    use mogh_resolver::Resolve as _;
+
+    use crate::{
+      api::{ReadArgs, WriteArgs},
+      auth::middleware::ApiKeySession,
+    };
+
+    let key_args = WriteArgs {
+      client: client.clone(),
+      api_key: Some(ApiKeySession { id: key.id.clone() }),
+      token: None,
+    };
+    // Any other auth kind cannot mint.
+    let err = CreateApiToken::default()
+      .resolve(&WriteArgs {
+        client: client.clone(),
+        api_key: None,
+        token: None,
+      })
+      .await
+      .expect_err("minting without an api key session must fail");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    let created = CreateApiToken {
+      ttl_seconds: None,
+      name: String::from("resolver"),
+    }
+    .resolve(&key_args)
+    .await
+    .unwrap();
+    assert!(created.renewable);
+    let (_, session) =
+      resolve_api_token(&created.token, true).await.unwrap();
+
+    let token_write_args = WriteArgs {
+      client: client.clone(),
+      api_key: None,
+      token: Some(session.clone()),
+    };
+    let info = GetApiTokenInfo {}
+      .resolve(&ReadArgs {
+        client: client.clone(),
+        token: Some(session.clone()),
+      })
+      .await
+      .unwrap();
+    assert!(
+      (0..=DEFAULT_TOKEN_TTL_SECONDS).contains(&info.ttl_seconds)
+    );
+    let renewed = RenewApiToken {
+      increment_seconds: Some(MAX_TOKEN_TTL_SECONDS * 10),
+    }
+    .resolve(&token_write_args)
+    .await
+    .unwrap();
+    assert_eq!(renewed.expires, session.max_expires);
+    RevokeApiToken {}.resolve(&token_write_args).await.unwrap();
+    assert!(
+      resolve_api_token(&created.token, true).await.is_err(),
+      "revoked token must not resolve",
+    );
+    // The self-ops without a token session are refused.
+    let err = RevokeApiToken {}
+      .resolve(&key_args)
+      .await
+      .expect_err("revoke without a token session must fail");
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  }
+
+  // Purge the fixtures so later suites see an unchanged db.
+  query::api_key::batch_delete_api_keys(vec![key.id])
+    .await
+    .unwrap();
+  query::user::delete_user(user.id).await.unwrap();
+}
+
+/// Encrypt / decrypt round trips over seeded Memory keys, envelope
+/// re-wrapping under master key rotation, full envelope key
+/// rotation, and the uninitialized-key posture (absent data, never
+/// an error — and never a silent write).
+async fn encryption_suite() {
+  use crate::encryption::{
+    decrypt_data, encrypt_data, encryption_keys,
+    rotate_encryption_key, rotate_envelope_key,
+  };
+
+  let k1 = seeded_memory_key("enc-suite-k1", 11).await;
+  let k2 = seeded_memory_key("enc-suite-k2", 22).await;
+  let ad = String::from("enc-suite-ad");
+
+  let data = encrypt_data(&k1.id.0, b"enc-suite-plaintext", &ad)
+    .await
+    .unwrap();
+  assert_ne!(data.data.as_bytes(), b"enc-suite-plaintext");
+  let round: Option<String> =
+    decrypt_data(&k1.id.0, data.clone(), &ad).await.unwrap();
+  assert_eq!(round.as_deref(), Some("enc-suite-plaintext"));
+
+  // The wrong master key or associated data fails loudly: silent
+  // misdecryption would look like data corruption.
+  assert!(
+    decrypt_data::<_, Vec<u8>>(&k2.id.0, data.clone(), &ad)
+      .await
+      .is_err()
+  );
+  assert!(
+    decrypt_data::<_, Vec<u8>>(
+      &k1.id.0,
+      data.clone(),
+      &String::from("enc-suite-other-ad"),
+    )
+    .await
+    .is_err()
+  );
+
+  // Master rotation re-wraps only the envelope: the inner
+  // ciphertext is untouched, and the result decrypts under the new
+  // key but no longer under the old.
+  let rotated =
+    rotate_encryption_key(&k1.id.0, data.clone(), &ad, &k2.id.0)
+      .await
+      .unwrap();
+  assert_eq!(rotated.data, data.data);
+  assert_eq!(rotated.data_nonce, data.data_nonce);
+  assert_ne!(rotated.key, data.key);
+  let round: Option<String> =
+    decrypt_data(&k2.id.0, rotated.clone(), &ad).await.unwrap();
+  assert_eq!(round.as_deref(), Some("enc-suite-plaintext"));
+  assert!(
+    decrypt_data::<_, Vec<u8>>(&k1.id.0, rotated, &ad)
+      .await
+      .is_err()
+  );
+
+  // Envelope key rotation re-encrypts the data itself under a
+  // fresh envelope key on the same master.
+  let refreshed = rotate_envelope_key(&k1.id.0, data.clone(), &ad)
+    .await
+    .unwrap();
+  assert_ne!(refreshed.data, data.data);
+  let round: Option<String> =
+    decrypt_data(&k1.id.0, refreshed, &ad).await.unwrap();
+  assert_eq!(round.as_deref(), Some("enc-suite-plaintext"));
+
+  // An uninitialized Memory key reads as absent data (Ok(None),
+  // not Err), and refuses to encrypt anything.
+  let cold = query::encryption_key::create_encryption_key(
+    query::encryption_key::CreateEncryptionKeyQuery {
+      id: crate::db::sql::new_id(),
+      credential_encryption_key: None,
+      credential: None,
+      name: String::from("enc-suite-cold"),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
+      key: None,
+      path: None,
+      endpoint: None,
+      auth_endpoint: None,
+      kms_id: None,
+      key_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+      default: false,
+    },
+  )
+  .await
+  .unwrap();
+  let missing: Option<Vec<u8>> =
+    decrypt_data(&cold.id.0, data.clone(), &ad).await.unwrap();
+  assert!(missing.is_none());
+  assert!(encrypt_data(&cold.id.0, b"x", &ad).await.is_err());
+
+  // Purge the keys (rows and process map) so later suites see an
+  // unchanged db.
+  for key in [k1.id, k2.id, cold.id] {
+    query::encryption_key::delete_encryption_key(key.0.clone())
+      .await
+      .unwrap();
+    query::encryption_key::delete_encryption_key(key.0.clone())
+      .await
+      .unwrap();
+    encryption_keys().remove(&key.0);
+  }
+}
+
+/// Environment-wide keys through the write resolvers: a secret
+/// moved between environments rotates (checkpoints first) onto the
+/// destination's key, re-keying an environment rotates every
+/// secret and checkpoint, and environment names reject `/`.
+async fn secret_move_rotation_suite() {
+  use cicada_client::api::write::{
+    CreateSecret, UpdateEnvironment, UpdateSecret,
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  use crate::api::WriteArgs;
+
+  let args = WriteArgs {
+    client: user_client("rot-admin", true, Vec::new()).await,
+    api_key: None,
+    token: None,
+  };
+  let k1 = seeded_memory_key("rot-k1", 31).await;
+  let k2 = seeded_memory_key("rot-k2", 32).await;
+
+  // `/` cannot appear in environment names: they address secrets
+  // as `<environment>/<name>` over the Vault compatible api.
+  let err = CreateEnvironment {
+    name: String::from("rot/a"),
+    description: String::new(),
+    encryption_key: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+  let create_env = async |name: &str, key| {
+    CreateEnvironment {
+      name: String::from(name),
+      description: String::new(),
+      encryption_key: Some(key),
+    }
+    .resolve(&args)
+    .await
+    .unwrap()
+  };
+  let env_a = create_env("rot-a", k1.id.clone()).await;
+  let env_b = create_env("rot-b", k2.id.clone()).await;
+
+  // Renames reject `/` the same way.
+  let err = UpdateEnvironment {
+    id: env_a.id.clone(),
+    name: Some(String::from("rot/a")),
+    description: None,
+    encryption_key: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+  // A secret created in A encrypts (data and checkpoint) under K1.
+  let create_secret = async |name: &str, environment, data: &str| {
+    CreateSecret {
+      name: String::from(name),
+      environment,
+      description: String::new(),
+      data: Some(String::from(data)),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&args)
+    .await
+    .unwrap()
+  };
+  let secret = create_secret(
+    "rot-move-secret",
+    env_a.id.clone(),
+    "rot-plaintext",
+  )
+  .await;
+  assert_eq!(secret.data.as_deref(), Some("rot-plaintext"));
+  assert_eq!(secret.encryption_key.as_ref().unwrap().0, k1.id.0);
+
+  // Moving it to B rotates the whole chain onto K2...
+  let moved = UpdateSecret {
+    id: secret.id.clone(),
+    name: None,
+    environment: Some(env_b.id.clone()),
+    description: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(moved.environment.0, env_b.id.0);
+  assert_eq!(moved.encryption_key.as_ref().unwrap().0, k2.id.0);
+  // ...with the data still decrypting to the original plaintext...
+  assert_eq!(moved.data.as_deref(), Some("rot-plaintext"));
+  // ...its checkpoints on K2 as well...
+  let checkpoints = query::checkpoint::list_checkpoint_records(
+    CheckpointTarget::Secret(secret.id.clone()),
+  )
+  .await
+  .unwrap();
+  assert!(!checkpoints.is_empty());
+  for checkpoint in checkpoints {
+    assert_eq!(checkpoint.encryption_key.0, k2.id.0);
+    let checkpoint =
+      crate::encryption::decrypt_checkpoint(checkpoint)
+        .await
+        .unwrap();
+    assert_eq!(checkpoint.data.as_deref(), Some("rot-plaintext"));
+  }
+  // ...so the destination reports no rotation remainder.
+  assert_eq!(
+    query::environment::get_environment(&env_b.id.0)
+      .await
+      .unwrap()
+      .unrotated_secrets,
+    0
+  );
+
+  // Environment re-key end-to-end: real data written under K1, the
+  // key update moves every secret (and checkpoint) onto K2, with
+  // everything still decrypting.
+  let env_c = create_env("rot-c", k1.id.clone()).await;
+  let mut ids = Vec::new();
+  for name in ["rot-c-one", "rot-c-two"] {
+    ids.push(
+      create_secret(name, env_c.id.clone(), &format!("{name}-data"))
+        .await
+        .id,
+    );
+  }
+  let rekeyed = UpdateEnvironment {
+    id: env_c.id.clone(),
+    name: None,
+    description: None,
+    encryption_key: Some(k2.id.clone()),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(rekeyed.encryption_key.as_ref().unwrap().0, k2.id.0);
+  assert_eq!(rekeyed.unrotated_secrets, 0);
+  for (id, name) in ids.iter().zip(["rot-c-one", "rot-c-two"]) {
+    let record = query::secret::get_secret(&id.0).await.unwrap();
+    assert_eq!(record.encryption_key.as_ref().unwrap().0, k2.id.0);
+    let entity =
+      crate::encryption::decrypt_secret(record).await.unwrap();
+    assert_eq!(entity.data, Some(format!("{name}-data")));
+    for checkpoint in query::checkpoint::list_checkpoint_records(
+      CheckpointTarget::Secret(id.clone()),
+    )
+    .await
+    .unwrap()
+    {
+      assert_eq!(checkpoint.encryption_key.0, k2.id.0);
+    }
+  }
+
+  // Purge the fixtures (environments cascade their secrets and
+  // checkpoints; keys go last: environments reference them).
+  for env in [env_a.id, env_b.id, env_c.id] {
+    query::environment::delete_environment(env.clone())
+      .await
+      .unwrap();
+    query::environment::delete_environment(env).await.unwrap();
+  }
+  for key in [k1.id, k2.id] {
+    query::encryption_key::delete_encryption_key(key.0.clone())
+      .await
+      .unwrap();
+    query::encryption_key::delete_encryption_key(key.0.clone())
+      .await
+      .unwrap();
+    crate::encryption::encryption_keys().remove(&key.0);
+  }
 }

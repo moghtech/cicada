@@ -121,7 +121,8 @@ pub struct UpdateSecretProvider {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Vault AppRole role id / Keystone application
-  /// credential id.
+  /// credential id. An empty string clears it (Vault only —
+  /// Barbican requires one); an absent field leaves it unchanged.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
   /// Store an inline credential on the database (encrypted under

@@ -587,6 +587,8 @@ function BulkMove({
         ["ListFilesystems"],
         ["ListNodes"],
         ["ListSecrets"],
+        ["ListEnvironments"],
+        ["GetEnvironment"],
         ["ListCheckpoints"],
         ["ListSecretProviders"],
         ["ListFilesystemProviders"],

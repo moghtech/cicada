@@ -23,6 +23,7 @@ const sidebars: SidebarsConfig = {
     "access-control",
     "encryption",
     "checkpoints",
+    "audit-logs",
     {
       type: "category",
       label: "Ecosystem",
@@ -32,6 +33,7 @@ const sidebars: SidebarsConfig = {
       },
       items: [
         "ecosystem/api",
+        "ecosystem/vault-api",
         "ecosystem/terraform",
         "ecosystem/development",
       ],

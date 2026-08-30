@@ -100,7 +100,7 @@ pub type UpdateSecretResponse = SecretEntity;
   post,
   path = "/write/UpdateSecretData",
   description = "Update a secret's data",
-  request_body(content = UpdateSecret),
+  request_body(content = UpdateSecretData),
   responses(
     (status = 200, description = "The updated secret", body = UpdateSecretDataResponse),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -113,7 +113,7 @@ pub fn update_secret_data() {}
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[empty_traits(CicadaWriteRequest)]
-#[response(UpdateSecretResponse)]
+#[response(UpdateSecretDataResponse)]
 #[error(mogh_error::Error)]
 pub struct UpdateSecretData {
   /// The secret id
@@ -138,8 +138,8 @@ pub type UpdateSecretDataResponse = SecretEntity;
 #[utoipa::path(
   post,
   path = "/write/RotateSecretEnvelopeKey",
-  description = "Update a secret's data",
-  request_body(content = UpdateSecret),
+  description = "Rotate a secret's envelope key",
+  request_body(content = RotateSecretEnvelopeKey),
   responses(
     (status = 200, description = "The updated secret", body = RotateSecretEnvelopeKeyResponse),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -222,7 +222,7 @@ pub fn batch_delete_secrets() {}
 #[response(BatchDeleteSecretsResponse)]
 #[error(mogh_error::Error)]
 pub struct BatchDeleteSecrets {
-  /// The onboarding_key ID
+  /// The secret IDs
   pub ids: Vec<SecretId>,
 }
 

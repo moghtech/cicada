@@ -78,6 +78,9 @@ export type ReadResponses = {
   // ==== API KEY ====
   ListApiKeys: Types.ListApiKeysResponse;
 
+  // ==== API TOKEN ====
+  GetApiTokenInfo: Types.GetApiTokenInfoResponse;
+
   // ==== LOG ====
   ListLogs: Types.ListLogsResponse;
 };
@@ -191,4 +194,9 @@ export type WriteResponses = {
   // ==== API KEY ====
   UpdateApiKey: Types.UpdateApiKeyResponse;
   BatchDeleteApiKeys: Types.BatchDeleteApiKeysResponse;
+
+  // ==== API TOKEN ====
+  CreateApiToken: Types.CreateApiTokenResponse;
+  RenewApiToken: Types.RenewApiTokenResponse;
+  RevokeApiToken: Types.RevokeApiTokenResponse;
 };

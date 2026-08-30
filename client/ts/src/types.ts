@@ -1401,6 +1401,8 @@ export interface UserEntity {
 /** Response for [GetUser]. */
 export type GetUserResponse = UserEntity;
 
+export type I64 = number;
+
 /** Represents an empty json object: `{}` */
 export interface NoData {
 }
@@ -1794,6 +1796,9 @@ export type RestoreSecretProviderResponse = SecretProviderRecord;
 /** Response for [RestoreSecret]. */
 export type RestoreSecretResponse = SecretEntity;
 
+/** Response for [RevokeApiToken]. */
+export type RevokeApiTokenResponse = NoData;
+
 /** Response for [RotateCheckpointEnvelopeKey]. */
 export type RotateCheckpointEnvelopeKeyResponse = CheckpointEntity;
 
@@ -1880,13 +1885,13 @@ export interface BatchDeleteApiKeys {
 
 /** Batch delete checkpoints. Response: [BatchDeleteCheckpointsResponse]. */
 export interface BatchDeleteCheckpoints {
-	/** The onboarding_key ID */
+	/** The checkpoint IDs */
 	ids: CheckpointId[];
 }
 
 /** Batch delete devices. Response: [BatchDeleteDevicesResponse]. */
 export interface BatchDeleteDevices {
-	/** The onboarding_key ID */
+	/** The device IDs */
 	ids: DeviceId[];
 }
 
@@ -1922,7 +1927,7 @@ export interface BatchDeleteFilesystemProviders {
 
 /** Batch delete filesystems. Response: [BatchDeleteFilesystemsResponse]. */
 export interface BatchDeleteFilesystems {
-	/** The onboarding_key ID */
+	/** The filesystem IDs */
 	ids: FilesystemId[];
 }
 
@@ -1932,7 +1937,7 @@ export interface BatchDeleteFilesystems {
  * Note. Not compatible with 'move_children'.
  */
 export interface BatchDeleteNodes {
-	/** The onboarding_key ID */
+	/** The node IDs */
 	ids: NodeId[];
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
@@ -1978,13 +1983,13 @@ export interface BatchDeleteSecretProviders {
 
 /** Batch delete secrets. Response: [BatchDeleteSecretsResponse]. */
 export interface BatchDeleteSecrets {
-	/** The onboarding_key ID */
+	/** The secret IDs */
 	ids: SecretId[];
 }
 
 /** Batch delete users. Response: [BatchDeleteUsersResponse]. */
 export interface BatchDeleteUsers {
-	/** The onboarding_key ID */
+	/** The user IDs */
 	ids: UserId[];
 }
 
@@ -2055,6 +2060,42 @@ export interface CopyNode {
 	 * Default: the source node's parent (copy alongside).
 	 */
 	parent?: U64;
+}
+
+/**
+ * Mint a short lived `T_.._T` api token from the api key the
+ * request authenticated with (`X-API-KEY` / `X-API-SECRET`), so
+ * the long lived key only ever travels to this request; everything
+ * else presents the expiring token as `X-API-TOKEN` (or an
+ * Authorization bearer) anywhere the api accepts credentials.
+ * Requests authenticated any other way (jwt, signature, token)
+ * cannot mint. Response: [CreateApiTokenResponse].
+ */
+export interface CreateApiToken {
+	/**
+	 * Seconds until the token expires. Defaults to 1 hour,
+	 * clamped to [60, 86400].
+	 */
+	ttl_seconds?: I64;
+	/** Optional label stored on the token row. */
+	name?: string;
+}
+
+/** Response for [CreateApiToken]. */
+export interface CreateApiTokenResponse {
+	/**
+	 * The `T_.._T` token. Returned exactly once; only its hash is
+	 * stored.
+	 */
+	token: string;
+	/** When the token expires. */
+	expires: Iso8601Timestamp;
+	/**
+	 * Renewals cannot push `expires` past this; re-authenticate
+	 * with the api key for a fresh token instead.
+	 */
+	max_expires: Iso8601Timestamp;
+	renewable: boolean;
 }
 
 /** Create a device. Response: [CreateDeviceResponse]. */
@@ -2782,6 +2823,24 @@ export interface FindSecret {
 	name: string;
 	/** The secret's environment, by id or name */
 	environment: string;
+}
+
+/**
+ * The expiry of the short lived api token the request
+ * authenticated with (`X-API-TOKEN`).
+ * Response: [GetApiTokenInfoResponse].
+ */
+export interface GetApiTokenInfo {
+}
+
+/** Response for [GetApiTokenInfo]. */
+export interface GetApiTokenInfoResponse {
+	/** When the token expires. */
+	expires: Iso8601Timestamp;
+	/** Renewals cannot push `expires` past this. */
+	max_expires: Iso8601Timestamp;
+	/** Seconds until the token expires. */
+	ttl_seconds: I64;
 }
 
 /** Get a specific checkpoint by id. Response: [GetCheckpointResponse]. */
@@ -3591,6 +3650,27 @@ export interface RefreshFilesystemProvider {
 }
 
 /**
+ * Extend the api token the request authenticated with
+ * (`X-API-TOKEN`), never past its `max_expires` — the hard cap
+ * set at mint time. Response: [RenewApiTokenResponse].
+ */
+export interface RenewApiToken {
+	/**
+	 * Seconds to extend by (from now). Defaults to 1 hour; the
+	 * result never passes `max_expires`.
+	 */
+	increment_seconds?: I64;
+}
+
+/** Response for [RenewApiToken]. */
+export interface RenewApiTokenResponse {
+	/** The new expiry. */
+	expires: Iso8601Timestamp;
+	/** Unchanged by renewal. */
+	max_expires: Iso8601Timestamp;
+}
+
+/**
  * Restore an archived encryption key.
  * Response: [RestoreEncryptionKeyResponse].
  * 
@@ -3689,12 +3769,18 @@ export interface RestoreSecretProvider {
 	id: SecretProviderId;
 }
 
+/**
+ * Revoke the api token the request authenticated with
+ * (`X-API-TOKEN`): it stops authenticating immediately.
+ * Response: [RevokeApiTokenResponse].
+ */
+export interface RevokeApiToken {
+}
+
 /** Rotate a checkpoint's envelope encryption key. Response: [RotateCheckpointEnvelopeKeyResponse]. */
 export interface RotateCheckpointEnvelopeKey {
 	/** The checkpoint id */
 	id: CheckpointId;
-	/** Whether to interpolate secrets into returned file contents */
-	interpolated?: boolean;
 }
 
 /**
@@ -3703,7 +3789,8 @@ export interface RotateCheckpointEnvelopeKey {
  * the inline KMS credentials of keys bootstrapped by `from` have
  * their envelope keys re-encrypted under the new master (the data
  * itself is not re-encrypted, so this is cheap), and filesystems
- * pointing at `from` as their default key are re-pointed. Both
+ * and environments pointing at `from` as their default key are
+ * re-pointed. Both
  * keys must be usable (initialized), and moving bootstrapped key
  * credentials requires `to` to be a Disk or Memory kind key.
  * Archived items are included, so nothing is left pinning the
@@ -3721,6 +3808,8 @@ export interface RotateEncryptionKey {
 export interface RotateEncryptionKeyResponse {
 	/** Number of filesystems re-pointed to the target key. */
 	filesystems: number;
+	/** Number of environments re-pointed to the target key. */
+	environments: number;
 	/** Number of nodes moved to the target key. */
 	nodes: number;
 	/** Number of secrets moved to the target key. */
@@ -3958,8 +4047,6 @@ export interface UpdateCheckpointEncryptionKey {
 	id: CheckpointId;
 	/** Update the encryption key used as master in the envelope encryption. */
 	encryption_key: EncryptionKeyId;
-	/** Whether to interpolate secrets into returned file contents */
-	interpolated?: boolean;
 }
 
 /** Update a device. Response: [UpdateDeviceResponse]. */
@@ -4424,7 +4511,8 @@ export interface UpdateSecretProvider {
 	auth_endpoint?: string;
 	/**
 	 * Update the Vault AppRole role id / Keystone application
-	 * credential id.
+	 * credential id. An empty string clears it (Vault only —
+	 * Barbican requires one); an absent field leaves it unchanged.
 	 */
 	credential_id?: string;
 	/**
@@ -4529,6 +4617,7 @@ export type ReadRequest =
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
 	| { type: "GetEncryptionKeyUsage", params: GetEncryptionKeyUsage }
 	| { type: "ListApiKeys", params: ListApiKeys }
+	| { type: "GetApiTokenInfo", params: GetApiTokenInfo }
 	| { type: "ListLogs", params: ListLogs };
 
 export enum Timelength {
@@ -4668,5 +4757,8 @@ export type WriteRequest =
 	| { type: "DeletePolicy", params: DeletePolicy }
 	| { type: "BatchDeletePolicies", params: BatchDeletePolicies }
 	| { type: "UpdateApiKey", params: UpdateApiKey }
-	| { type: "BatchDeleteApiKeys", params: BatchDeleteApiKeys };
+	| { type: "BatchDeleteApiKeys", params: BatchDeleteApiKeys }
+	| { type: "CreateApiToken", params: CreateApiToken }
+	| { type: "RenewApiToken", params: RenewApiToken }
+	| { type: "RevokeApiToken", params: RevokeApiToken };
 

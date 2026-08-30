@@ -90,9 +90,10 @@ Most resources require an **admin** user. The credentials are verified at plan t
 | `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment` and encrypt under the environment's key.              |
 | `cicada_secret_provider` | The connection to an external secret manager (`Vault` / OpenBao or `Barbican`): endpoint + credential. The credential is supplied as `credential` (stored encrypted on the Cicada database, write-only) or `token_path` (file on the Core host), exactly one of the two. Creating verifies the credential against the remote store. Only `kind` forces a replacement. |
 | `cicada_secret_mapping`  | One resolution rule on a secret provider (`provider_id`): which remote location (`mode` + `path`) serves the `environment`, at `position` in its fallback chain. Creating verifies against the remote store. Destroying deletes it permanently. |
+| `cicada_filesystem_provider` | A git host (`endpoint` + credential) filesystems sync their content from; filesystems name the repository in their own `source` block. The credential is supplied as `credential` (stored encrypted, write-only) or `token_path` (file on the Core host), or omitted for public repositories. Only `kind` forces a replacement. Destroying archives it; sourced filesystems keep their last synced content until it is permanently deleted. |
 | `cicada_policy`          | `groups` / `filesystems` / `environments` are sets.                                                                     |
 | `cicada_device`          | Register a device with a known public key. Devices are normally onboarded via an onboarding key instead.                |
-| `cicada_encryption_key`  | `Memory` or `Disk`. Only `name` updates in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |
+| `cicada_encryption_key`  | `Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`. Only `name` updates in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |
 | `cicada_onboarding_key`  | `private_key` is returned once at creation and kept in state (sensitive). `expires` cannot be changed.                  |
 | `cicada_user`            | Local user. `password` is only set at creation; changing it replaces the user.                                          |
 
@@ -102,8 +103,9 @@ All resources support `import` by id, eg. `tofu import cicada_filesystem.app fs_
 
 `cicada_filesystem` (id / name), `cicada_node` (id, or filesystem + path, optionally `interpolated`
 with `environments`), `cicada_secret` (id, or name + environment), `cicada_secret_provider`
-(id / name), `cicada_secret_mapping` (id / name), `cicada_policy` (id / name), `cicada_device` (id),
-`cicada_encryption_key` (id / name), `cicada_onboarding_key` (id), `cicada_user` (id / username)
+(id / name), `cicada_secret_mapping` (id / name), `cicada_filesystem_provider` (id / name),
+`cicada_policy` (id / name), `cicada_device` (id), `cicada_encryption_key` (id / name),
+`cicada_onboarding_key` (id), `cicada_user` (id / username), `cicada_environment` (id / name)
 and `cicada_environments`.
 
 `cicada_node` with `interpolated = true` is a handy way to render a file with secrets filled in

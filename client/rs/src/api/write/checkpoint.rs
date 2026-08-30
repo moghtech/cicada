@@ -53,8 +53,8 @@ pub type UpdateCheckpointResponse = CheckpointEntity;
 #[utoipa::path(
   post,
   path = "/write/UpdateCheckpointEncryptionKey",
-  description = "Update a checkpoint's data",
-  request_body(content = UpdateCheckpoint),
+  description = "Update a checkpoint's encryption key",
+  request_body(content = UpdateCheckpointEncryptionKey),
   responses(
     (status = 200, description = "The updated checkpoint", body = UpdateCheckpointEncryptionKeyResponse),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -74,9 +74,6 @@ pub struct UpdateCheckpointEncryptionKey {
   pub id: CheckpointId,
   /// Update the encryption key used as master in the envelope encryption.
   pub encryption_key: EncryptionKeyId,
-  /// Whether to interpolate secrets into returned file contents
-  #[serde(default)]
-  pub interpolated: bool,
 }
 
 /// Response for [UpdateCheckpointEncryptionKey].
@@ -89,8 +86,8 @@ pub type UpdateCheckpointEncryptionKeyResponse = CheckpointEntity;
 #[utoipa::path(
   post,
   path = "/write/RotateCheckpointEnvelopeKey",
-  description = "Update a checkpoint's data",
-  request_body(content = UpdateCheckpoint),
+  description = "Rotate a checkpoint's envelope key",
+  request_body(content = RotateCheckpointEnvelopeKey),
   responses(
     (status = 200, description = "The updated checkpoint", body = RotateCheckpointEnvelopeKeyResponse),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
@@ -108,9 +105,6 @@ pub fn rotate_checkpoint_envelope_key() {}
 pub struct RotateCheckpointEnvelopeKey {
   /// The checkpoint id
   pub id: CheckpointId,
-  /// Whether to interpolate secrets into returned file contents
-  #[serde(default)]
-  pub interpolated: bool,
 }
 
 /// Response for [RotateCheckpointEnvelopeKey].
@@ -172,7 +166,7 @@ pub fn batch_delete_checkpoints() {}
 #[response(BatchDeleteCheckpointsResponse)]
 #[error(mogh_error::Error)]
 pub struct BatchDeleteCheckpoints {
-  /// The onboarding_key ID
+  /// The checkpoint IDs
   pub ids: Vec<CheckpointId>,
 }
 

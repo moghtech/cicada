@@ -157,7 +157,7 @@ pub fn batch_delete_users() {}
 #[response(BatchDeleteUsersResponse)]
 #[error(mogh_error::Error)]
 pub struct BatchDeleteUsers {
-  /// The onboarding_key ID
+  /// The user IDs
   pub ids: Vec<UserId>,
 }
 

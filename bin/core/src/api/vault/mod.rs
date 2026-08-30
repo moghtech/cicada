@@ -62,6 +62,11 @@ use crate::{
 
 mod kv;
 
+/// The db-backed KV handler suite, run from `crate::db::tests`'
+/// `full_db_suite` (the `kv` module is private to this one).
+#[cfg(test)]
+pub(crate) use kv::vault_kv_suite;
+
 /// The name of the (single, virtual) KV v2 mount.
 pub const MOUNT: &str = "secret";
 
@@ -186,6 +191,7 @@ impl VaultError {
 
 impl From<mogh_error::Error> for VaultError {
   fn from(e: mogh_error::Error) -> VaultError {
+    let e = crate::db::sql::conflict_on_unique_violation(e);
     VaultError {
       status: e.status,
       errors: vec![format!("{:#}", e.error)],
@@ -277,7 +283,7 @@ async fn client_for_request(
   }
 
   let (key, secret) = split_token(token)?;
-  let client = get_client_from_auth(
+  let (client, _) = get_client_from_auth(
     RequestAuthentication::KeyAndSecret { key, secret },
     true,
     headers,
@@ -600,4 +606,43 @@ async fn lookup_self(
     "ttl": ttl,
     "type": "service",
   })))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn tokens_split_on_colon_or_the_key_secret_boundary() {
+    // The explicit `<key>:<secret>` form.
+    assert_eq!(
+      split_token("K_abc_K:S_def_S").unwrap(),
+      (String::from("K_abc_K"), String::from("S_def_S")),
+    );
+    // The bare concatenation splits at the `_KS_` boundary.
+    assert_eq!(
+      split_token("K_abc_KS_def_S").unwrap(),
+      (String::from("K_abc_K"), String::from("S_def_S")),
+    );
+    assert!(split_token("garbage").is_err());
+    assert!(split_token("").is_err());
+  }
+
+  #[test]
+  fn increments_parse_seconds_and_go_style_durations() {
+    assert_eq!(increment_seconds(None), None);
+    // Integer seconds, and integer seconds as a string.
+    assert_eq!(increment_seconds(Some(json!(300))), Some(300));
+    assert_eq!(increment_seconds(Some(json!("300"))), Some(300));
+    // Go style duration suffixes.
+    assert_eq!(increment_seconds(Some(json!("45s"))), Some(45));
+    assert_eq!(increment_seconds(Some(json!("5m"))), Some(300));
+    assert_eq!(increment_seconds(Some(json!("1h"))), Some(3600));
+    assert_eq!(increment_seconds(Some(json!(" 90m "))), Some(5400));
+    // Garbage yields None (renew falls back to the default ttl).
+    assert_eq!(increment_seconds(Some(json!("soon"))), None);
+    assert_eq!(increment_seconds(Some(json!("10d"))), None);
+    assert_eq!(increment_seconds(Some(json!(""))), None);
+    assert_eq!(increment_seconds(Some(json!(true))), None);
+  }
 }

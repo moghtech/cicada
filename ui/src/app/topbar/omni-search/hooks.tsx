@@ -83,10 +83,10 @@ export function useOmniSearch(): {
             onClick: () => nav("/secrets?tab=providers"),
           },
           {
-            id: "Mappings",
-            label: "Secret Mappings",
-            leftSection: <ICONS.SecretMapping size="1.3rem" />,
-            onClick: () => nav("/secrets?tab=mappings"),
+            id: "Environments",
+            label: "Environments",
+            leftSection: <ICONS.Environment size="1.3rem" />,
+            onClick: () => nav("/secrets?tab=environments"),
           },
           {
             id: "Encryption",
@@ -141,6 +141,17 @@ export function useOmniSearch(): {
                 <ICONS.File size="1.3rem" />
               ),
             description: `Filesystem: ${filesystems?.find((fs) => fs.id === node.filesystem)?.name}`,
+          })) ?? [],
+      },
+
+      {
+        group: "Environments",
+        actions:
+          data?.environments?.map((environment) => ({
+            id: environment.id,
+            label: environment.name,
+            onClick: () => nav(`/environments/${environment.id}`),
+            leftSection: <ICONS.Environment size="1.3rem" />,
           })) ?? [],
       },
 

@@ -1,9 +1,5 @@
 use cicada_client::{
-  api::read::SearchResponse,
-  entities::{
-    encryption_key::{EncryptionKeyEntity, EncryptionKeyRecord},
-    filesystem::FilesystemId,
-  },
+  api::read::SearchResponse, entities::filesystem::FilesystemId,
 };
 use mogh_error::anyhow::Context as _;
 use sqlx::postgres::PgRow;
@@ -169,7 +165,7 @@ pub async fn search(
       .map(encryption_key_record)
       .collect::<mogh_error::Result<Vec<_>>>()?
       .into_iter()
-      .map(encryption_key_entity)
+      .map(crate::encryption::convert_encryption_key)
       .collect(),
     environments: environments
       .iter()
@@ -208,40 +204,6 @@ pub async fn search(
 const RANKING: &str = "ORDER BY name ILIKE $1 DESC,
    similarity(name, $2) DESC, name
  LIMIT 5";
-
-/// Convert an [EncryptionKeyRecord] to the non-sensitive
-/// [EncryptionKeyEntity], with `initialized` status.
-fn encryption_key_entity(
-  key: EncryptionKeyRecord,
-) -> EncryptionKeyEntity {
-  // Remote KMS kinds load themselves on first use, so
-  // uninitialized means not-yet-loaded rather than unusable.
-  let initialized = if key.kind.tracks_initialization() {
-    crate::encryption::encryption_keys().contains(&key.id.0)
-  } else {
-    true
-  };
-  EncryptionKeyEntity {
-    id: key.id,
-    name: key.name,
-    kind: key.kind,
-    path: key.path,
-    endpoint: key.endpoint,
-    auth_endpoint: key.auth_endpoint,
-    kms_id: key.kms_id,
-    key_id: key.key_id,
-    token_path: key.token_path,
-    certificate_path: key.certificate_path,
-    certificate_key_path: key.certificate_key_path,
-    credential_set: key.credential_set,
-    credential_encryption_key: key.credential_encryption_key,
-    default: key.default,
-    archived: key.archived,
-    initialized: Some(initialized),
-    created_at: key.created_at,
-    updated_at: key.updated_at,
-  }
-}
 
 /// Assemble [PolicyRecord]s from matched rows, with filesystem /
 /// environment id vecs hydrated from the policy join tables.

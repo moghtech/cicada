@@ -2,8 +2,8 @@
 //! `T_.._T` bearer credential, renewable up to a hard cap, and
 //! revocable server side (the `api_tokens` table stores only the
 //! sha256 hash). The api key itself then only travels to the mint
-//! endpoints — native `POST /token`, or the Vault compatible API's
-//! AppRole login — and everything else presents the expiring
+//! requests — the write api's `CreateApiToken`, or the Vault
+//! compatible API's AppRole login — and everything else presents the expiring
 //! token, whose leak is bounded by its ttl. Resolution rechecks
 //! the parent key and user on every request, so disabling either
 //! cuts tokens off immediately.
@@ -70,8 +70,11 @@ fn clamp_ttl(ttl_seconds: Option<i64>) -> i64 {
 }
 
 /// Verifies the api key credentials (bcrypt) and mints a token
-/// carrying the key holder's identity. Also purges expired token
-/// rows, keeping the table small without a background task.
+/// carrying the key holder's identity. Used where the raw
+/// credentials arrive directly (the Vault compatible API's AppRole
+/// login); the write api's `CreateApiToken` mints from the already
+/// verified [ApiKeySession](super::middleware::ApiKeySession) via
+/// [mint_api_token_for_key].
 pub async fn mint_api_token(
   key: String,
   secret: String,
@@ -86,7 +89,18 @@ pub async fn mint_api_token(
         .status_code(StatusCode::UNAUTHORIZED),
     );
   }
+  mint_api_token_for_key(key.id, user, name, ttl_seconds).await
+}
 
+/// [mint_api_token] for an already verified api key and its
+/// (enabled) user. Also purges expired token rows, keeping the
+/// table small without a background task.
+pub async fn mint_api_token_for_key(
+  api_key: cicada_client::entities::api_key::ApiKeyId,
+  user: UserEntity,
+  name: String,
+  ttl_seconds: Option<i64>,
+) -> mogh_error::Result<MintedToken> {
   if let Err(e) = query::api_token::delete_expired_api_tokens().await
   {
     warn!("Failed to purge expired api tokens | {:#}", e.error);
@@ -102,8 +116,8 @@ pub async fn mint_api_token(
   let token = format!("{TOKEN_PREFIX}{}_T", random_string(40));
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
-      api_key: key.id,
-      user: key.user,
+      api_key,
+      user: user.id.clone(),
       name,
       token_hash: hash_token(&token),
       expires_at: expires,
@@ -176,4 +190,32 @@ pub async fn revoke_api_token(
   session: &TokenSession,
 ) -> mogh_error::Result<()> {
   query::api_token::delete_api_token(session.id).await
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn requested_ttls_clamp_to_the_token_bounds() {
+    // No request: the default ttl.
+    assert_eq!(clamp_ttl(None), DEFAULT_TOKEN_TTL_SECONDS);
+    // Below the 60 second floor (zero and negatives included).
+    assert_eq!(clamp_ttl(Some(59)), 60);
+    assert_eq!(clamp_ttl(Some(0)), 60);
+    assert_eq!(clamp_ttl(Some(i64::MIN)), 60);
+    // The bounds themselves and values in between pass through.
+    assert_eq!(clamp_ttl(Some(60)), 60);
+    assert_eq!(clamp_ttl(Some(4000)), 4000);
+    assert_eq!(
+      clamp_ttl(Some(MAX_TOKEN_TTL_SECONDS)),
+      MAX_TOKEN_TTL_SECONDS
+    );
+    // Above the hard cap.
+    assert_eq!(
+      clamp_ttl(Some(MAX_TOKEN_TTL_SECONDS + 1)),
+      MAX_TOKEN_TTL_SECONDS
+    );
+    assert_eq!(clamp_ttl(Some(i64::MAX)), MAX_TOKEN_TTL_SECONDS);
+  }
 }

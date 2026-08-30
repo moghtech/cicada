@@ -52,6 +52,8 @@ With an empty `jwt_secret`, all sessions are invalidated whenever Core restarts.
 
 Login attempts are rate limited per client IP (`5` failed attempts per `15` seconds by default) — tune with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or set `auth_rate_limit_disabled = true` behind your own protection. When Core sits behind a reverse proxy, the client IP is taken from `X-Forwarded-For` / `X-Real-IP`.
 
+When the UI is hosted on a different origin than Core, add it to `cors_allowed_origins` and set `session_allow_cross_site = true` — this switches the session cookie to `SameSite=None` so the login flows work cross-site.
+
 ## HTTPS
 
 Core serves plain HTTP on port `9220` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly:
@@ -84,3 +86,7 @@ pretty_startup_config = true  # multi-line startup config log
 ```
 
 Both Core and Periphery log their (sanitized) resolved config on startup — useful for verifying what actually got loaded. `unsafe_unsanitized_startup_config = true` logs it unredacted; never leave that on.
+
+## Audit logs
+
+The [audit trail](../audit-logs.md) needs no configuration. One knob: `audit_read_dedupe_disabled = true` records every content read as its own row instead of collapsing repeated reads within a one hour window into one record with a count.

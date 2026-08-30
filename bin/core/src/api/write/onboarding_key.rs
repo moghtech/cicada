@@ -18,7 +18,7 @@ use crate::{
 impl Resolve<WriteArgs> for CreateOnboardingKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
 
@@ -66,7 +66,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
 impl Resolve<WriteArgs> for UpdateOnboardingKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::onboarding_key::update_onboarding_key(self).await
@@ -78,7 +78,7 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
 impl Resolve<WriteArgs> for DeleteOnboardingKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::onboarding_key::delete_onboarding_key(self.id.0).await
@@ -88,7 +88,7 @@ impl Resolve<WriteArgs> for DeleteOnboardingKey {
 impl Resolve<WriteArgs> for BatchDeleteOnboardingKeys {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::onboarding_key::batch_delete_onboarding_keys(self.ids)

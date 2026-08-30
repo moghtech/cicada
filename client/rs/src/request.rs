@@ -459,3 +459,192 @@ impl CicadaClient {
     }
   }
 }
+
+// ==============
+// = API TOKENS =
+// ==============
+
+use crate::api::{
+  read::{GetApiTokenInfo, GetApiTokenInfoResponse},
+  write::{
+    CreateApiToken, CreateApiTokenResponse, RenewApiToken,
+    RenewApiTokenResponse, RevokeApiToken,
+  },
+};
+
+/// Typed access to the short lived api token requests (see
+/// [crate::api::write::CreateApiToken] and friends). They ride the
+/// standard `/read` / `/write` dispatch, but with their own
+/// credentials instead of the client's PKI identity: minting takes
+/// the api key explicitly, and the self-ops present the token they
+/// act on.
+impl CicadaClient {
+  #[cfg(not(feature = "blocking"))]
+  pub async fn create_api_token(
+    &self,
+    key: &str,
+    secret: &str,
+    body: CreateApiToken,
+  ) -> anyhow::Result<CreateApiTokenResponse> {
+    let res = self
+      .reqwest
+      .post(format!("{}/write/CreateApiToken", self.address))
+      .header("x-api-key", key)
+      .header("x-api-secret", secret)
+      .json(&body)
+      .send()
+      .await
+      .context("Failed to reach Cicada API")?;
+    token_response(res).await
+  }
+
+  #[cfg(feature = "blocking")]
+  pub fn create_api_token(
+    &self,
+    key: &str,
+    secret: &str,
+    body: CreateApiToken,
+  ) -> anyhow::Result<CreateApiTokenResponse> {
+    let res = self
+      .reqwest
+      .post(format!("{}/write/CreateApiToken", self.address))
+      .header("x-api-key", key)
+      .header("x-api-secret", secret)
+      .json(&body)
+      .send()
+      .context("Failed to reach Cicada API")?;
+    token_response_blocking(res)
+  }
+
+  #[cfg(not(feature = "blocking"))]
+  pub async fn api_token_info(
+    &self,
+    token: &str,
+  ) -> anyhow::Result<GetApiTokenInfoResponse> {
+    let res = self
+      .reqwest
+      .post(format!("{}/read/GetApiTokenInfo", self.address))
+      .header("x-api-token", token)
+      .json(&GetApiTokenInfo {})
+      .send()
+      .await
+      .context("Failed to reach Cicada API")?;
+    token_response(res).await
+  }
+
+  #[cfg(feature = "blocking")]
+  pub fn api_token_info(
+    &self,
+    token: &str,
+  ) -> anyhow::Result<GetApiTokenInfoResponse> {
+    let res = self
+      .reqwest
+      .post(format!("{}/read/GetApiTokenInfo", self.address))
+      .header("x-api-token", token)
+      .json(&GetApiTokenInfo {})
+      .send()
+      .context("Failed to reach Cicada API")?;
+    token_response_blocking(res)
+  }
+
+  #[cfg(not(feature = "blocking"))]
+  pub async fn renew_api_token(
+    &self,
+    token: &str,
+    body: RenewApiToken,
+  ) -> anyhow::Result<RenewApiTokenResponse> {
+    let res = self
+      .reqwest
+      .post(format!("{}/write/RenewApiToken", self.address))
+      .header("x-api-token", token)
+      .json(&body)
+      .send()
+      .await
+      .context("Failed to reach Cicada API")?;
+    token_response(res).await
+  }
+
+  #[cfg(feature = "blocking")]
+  pub fn renew_api_token(
+    &self,
+    token: &str,
+    body: RenewApiToken,
+  ) -> anyhow::Result<RenewApiTokenResponse> {
+    let res = self
+      .reqwest
+      .post(format!("{}/write/RenewApiToken", self.address))
+      .header("x-api-token", token)
+      .json(&body)
+      .send()
+      .context("Failed to reach Cicada API")?;
+    token_response_blocking(res)
+  }
+
+  #[cfg(not(feature = "blocking"))]
+  pub async fn revoke_api_token(
+    &self,
+    token: &str,
+  ) -> anyhow::Result<()> {
+    let res = self
+      .reqwest
+      .post(format!("{}/write/RevokeApiToken", self.address))
+      .header("x-api-token", token)
+      .json(&RevokeApiToken {})
+      .send()
+      .await
+      .context("Failed to reach Cicada API")?;
+    token_response::<serde_json::Value>(res).await.map(|_| ())
+  }
+
+  #[cfg(feature = "blocking")]
+  pub fn revoke_api_token(&self, token: &str) -> anyhow::Result<()> {
+    let res = self
+      .reqwest
+      .post(format!("{}/write/RevokeApiToken", self.address))
+      .header("x-api-token", token)
+      .json(&RevokeApiToken {})
+      .send()
+      .context("Failed to reach Cicada API")?;
+    token_response_blocking::<serde_json::Value>(res).map(|_| ())
+  }
+}
+
+/// The shared success / error handling of the token requests,
+/// matching [CicadaClient::post].
+#[cfg(not(feature = "blocking"))]
+async fn token_response<R: DeserializeOwned>(
+  res: reqwest::Response,
+) -> anyhow::Result<R> {
+  let status = res.status();
+  if status.is_success() {
+    match res.json().await {
+      Ok(res) => Ok(res),
+      Err(e) => Err(anyhow!("{e:#?}").context(status)),
+    }
+  } else {
+    match res.text().await {
+      Ok(res) => Err(deserialize_error(res).context(status)),
+      Err(e) => Err(anyhow!("{e:?}").context(status)),
+    }
+  }
+}
+
+/// The shared success / error handling of the token requests,
+/// matching [CicadaClient::post].
+#[cfg(feature = "blocking")]
+fn token_response_blocking<R: DeserializeOwned>(
+  res: reqwest::blocking::Response,
+) -> anyhow::Result<R> {
+  let status = res.status();
+  if status.is_success() {
+    match res.json() {
+      Ok(res) => Ok(res),
+      Err(e) => Err(anyhow!("{e:#?}").context(status)),
+    }
+  } else {
+    match res.text() {
+      Ok(res) => Err(deserialize_error(res).context(status)),
+      Err(e) => Err(anyhow!("{e:?}").context(status)),
+    }
+  }
+}

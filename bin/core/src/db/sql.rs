@@ -1,7 +1,40 @@
 use cicada_client::entities::{EncryptedData, typeid::ResourceId};
-use mogh_error::{AddStatusCode as _, StatusCode, anyhow::anyhow};
+use mogh_error::{
+  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
+  anyhow::anyhow,
+};
 use sqlx::{Postgres, QueryBuilder, postgres::PgRow};
 use uuid::Uuid;
+
+/// Map a Postgres unique violation (SQLSTATE 23505) to a 409
+/// CONFLICT. The name-availability pre-checks race with concurrent
+/// writes and the (partial) unique indexes are the backstop:
+/// losing that race is a conflict, not a server error. Applied
+/// centrally by the write dispatcher and the Vault error
+/// conversion; everything else passes through unchanged.
+pub fn conflict_on_unique_violation(
+  e: mogh_error::Error,
+) -> mogh_error::Error {
+  let constraint = e.error.chain().find_map(|cause| {
+    cause
+      .downcast_ref::<sqlx::Error>()
+      .and_then(|e| e.as_database_error())
+      .filter(|db| db.code().as_deref() == Some("23505"))
+      .map(|db| {
+        db.constraint().unwrap_or("unique constraint").to_string()
+      })
+  });
+  match constraint {
+    Some(constraint) => e
+      .error
+      .context(format!(
+        "The name is already taken (a concurrent write may have \
+        taken it first; unique constraint: {constraint})"
+      ))
+      .status_code(StatusCode::CONFLICT),
+    None => e,
+  }
+}
 
 /// A new resource id: UUIDv7, so ids sort by creation time and
 /// inserts append at the end of the primary key index.
@@ -110,7 +143,7 @@ type BindFn = Box<dyn FnOnce(&mut QueryBuilder<Postgres>) + Send>;
 /// Builder for INSERT statements, keeping each column name and its
 /// value at a single call site (no positional `$N` alignment).
 ///
-/// [InsertBuilder::new] generates a fresh ULID `id` and sets
+/// [InsertBuilder::new] generates a fresh UUIDv7 `id` and sets
 /// `created_at` / `updated_at` to now, so callers only provide the
 /// table's own fields. The created row (including the generated id)
 /// comes back from [InsertBuilder::fetch_created].

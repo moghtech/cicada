@@ -96,7 +96,7 @@ async fn source_change_guards(
 impl Resolve<WriteArgs> for CreateFilesystem {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     // The in-use encryption key is filesystem-wide: resolve the
@@ -159,7 +159,7 @@ impl Resolve<WriteArgs> for CreateFilesystem {
 impl Resolve<WriteArgs> for UpdateFilesystem {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let clear_source = self.clear_source.unwrap_or_default();
     let source_fields = self.provider.is_some()
@@ -329,7 +329,7 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
 impl Resolve<WriteArgs> for RefreshFilesystem {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let filesystem =
@@ -349,7 +349,7 @@ impl Resolve<WriteArgs> for RefreshFilesystem {
 impl Resolve<WriteArgs> for DeleteFilesystem {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_filesystem_permission(
       client,
@@ -366,7 +366,7 @@ impl Resolve<WriteArgs> for DeleteFilesystem {
 impl Resolve<WriteArgs> for BatchDeleteFilesystems {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let ids = if client.is_admin_user() {
       self.ids
@@ -401,7 +401,7 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystems {
 impl Resolve<WriteArgs> for RestoreFilesystem {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_filesystem_permission(
       client,

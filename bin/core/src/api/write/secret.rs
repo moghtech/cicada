@@ -23,7 +23,7 @@ use crate::{
   },
   encryption::{
     decrypt_secret, decrypt_secrets, encrypt_data, encryption_keys,
-    rotate_envelope_key,
+    rotate_envelope_key, rotate_secret_onto_key,
   },
   permission::{
     ensure_client_secret_permission, ensure_client_secret_permissions,
@@ -48,7 +48,7 @@ async fn environment_write_key(
 impl Resolve<WriteArgs> for CreateSecret {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     if self.name.trim().is_empty() {
       return Err(
@@ -88,13 +88,11 @@ impl Resolve<WriteArgs> for CreateSecret {
     )
     .await?;
 
-    let (secret, _) = tokio::try_join!(
-      query::secret::update_secret_data(
-        secret.id.clone(),
-        encryption_key.clone(),
-        data.clone(),
-      ),
-      query::checkpoint::create_checkpoint(CreateCheckpointQuery {
+    let secret = query::secret::update_secret_data_checkpointed(
+      secret.id.clone(),
+      encryption_key.clone(),
+      data.clone(),
+      CreateCheckpointQuery {
         target: CheckpointTarget::Secret(secret.id),
         name: self
           .checkpoint_name
@@ -103,8 +101,9 @@ impl Resolve<WriteArgs> for CreateSecret {
         description: self.checkpoint_description,
         encryption_key,
         data,
-      })
-    )?;
+      },
+    )
+    .await?;
 
     decrypt_secret(secret).await
   }
@@ -115,7 +114,7 @@ impl Resolve<WriteArgs> for CreateSecret {
 impl Resolve<WriteArgs> for UpdateSecret {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     if self
       .name
@@ -131,16 +130,43 @@ impl Resolve<WriteArgs> for UpdateSecret {
     // when moving the secret between environments.
     let current = query::secret::get_secret(&self.id.0).await?;
     let mut environments = vec![current.environment.clone()];
+    let mut destination = None;
     if let Some(environment) = &self.environment
       && *environment != current.environment
     {
       // The destination must exist and be active.
-      query::environment::get_environment(&environment.0).await?;
+      destination = Some(
+        query::environment::get_environment(&environment.0).await?,
+      );
       environments.push(environment.clone());
     }
     ensure_client_secret_permissions(client, &environments, true)
       .await?;
-    let secret = query::secret::update_secret(self).await?;
+    let mut secret = query::secret::update_secret(self).await?;
+    // A moved secret adopts the destination's environment-wide key:
+    // rotate the data envelope (checkpoints first) so the secret
+    // cannot stay pinned to the source environment's key.
+    if let Some(environment) = destination {
+      let new_key = environment_write_key(&environment).await?;
+      if secret
+        .encryption_key
+        .as_ref()
+        .is_some_and(|key| key.0 != new_key.0)
+      {
+        let id = secret.id.clone();
+        rotate_secret_onto_key(secret, &new_key).await.map_err(
+          |e| {
+            e.error.context(
+              "Secret moved to the new environment but could not \
+              be rotated onto its encryption key; fix the cause and \
+              save the environment's encryption key again to rotate \
+              the remainder",
+            )
+          },
+        )?;
+        secret = query::secret::get_secret(&id.0).await?;
+      }
+    }
     decrypt_secret(secret).await
   }
 }
@@ -150,7 +176,7 @@ impl Resolve<WriteArgs> for UpdateSecret {
 impl Resolve<WriteArgs> for UpdateSecretData {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let current = query::secret::get_secret(&self.id.0).await?;
     ensure_client_secret_permission(
@@ -179,20 +205,19 @@ impl Resolve<WriteArgs> for UpdateSecretData {
     )
     .await?;
 
-    let (secret, _) = tokio::try_join!(
-      query::secret::update_secret_data(
-        self.id.clone(),
-        encryption_key.clone(),
-        data.clone(),
-      ),
-      query::checkpoint::create_checkpoint(CreateCheckpointQuery {
+    let secret = query::secret::update_secret_data_checkpointed(
+      self.id.clone(),
+      encryption_key.clone(),
+      data.clone(),
+      CreateCheckpointQuery {
         target: CheckpointTarget::Secret(self.id),
         name: self.checkpoint_name,
         description: self.checkpoint_description,
         encryption_key,
         data,
-      })
-    )?;
+      },
+    )
+    .await?;
 
     decrypt_secret(secret).await
   }
@@ -203,7 +228,7 @@ impl Resolve<WriteArgs> for UpdateSecretData {
 impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let mut secret = query::secret::get_secret(&self.id.0).await?;
     ensure_client_secret_permission(
@@ -242,7 +267,7 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
 impl Resolve<WriteArgs> for DeleteSecret {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let secret = query::secret::get_secret(&self.id.0).await?;
     ensure_client_secret_permission(
@@ -261,7 +286,7 @@ impl Resolve<WriteArgs> for DeleteSecret {
 impl Resolve<WriteArgs> for BatchDeleteSecrets {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let secrets =
       query::secret::list_secrets_by_ids(&self.ids).await?;
@@ -284,7 +309,7 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
 impl Resolve<WriteArgs> for RestoreSecret {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let secret = query::secret::get_secret(&self.id.0).await?;
     ensure_client_secret_permission(

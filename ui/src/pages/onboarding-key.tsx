@@ -42,7 +42,7 @@ export default function OnboardingKeyPage() {
         color: "green",
       });
       inv(["ListOnboardingKeys"]);
-      nav("/secrets?tab=secrets");
+      nav("/access?tab=onboarding");
     },
   });
 

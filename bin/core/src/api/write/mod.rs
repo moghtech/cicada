@@ -17,10 +17,14 @@ use cicada_client::entities::{
 use crate::{
   api::Variant,
   api::audit::{self, AuditTarget},
-  auth::middleware::Client,
+  auth::{
+    middleware::{ApiKeySession, Client},
+    token::TokenSession,
+  },
 };
 
 pub mod api_key;
+pub mod api_token;
 pub mod checkpoint;
 pub mod device;
 pub mod encryption_key;
@@ -37,6 +41,12 @@ pub mod user;
 
 pub struct WriteArgs {
   pub(crate) client: Client,
+  /// The api key behind a key-authenticated request
+  /// ([CreateApiToken] mints from it).
+  pub(crate) api_key: Option<ApiKeySession>,
+  /// The token session when the request authenticated with a
+  /// short lived api token (the token self-ops act on it).
+  pub(crate) token: Option<TokenSession>,
 }
 
 /// Trim an optional request string, mapping whitespace-only to
@@ -177,6 +187,11 @@ pub enum WriteRequest {
   // ==== API KEY ====
   UpdateApiKey(UpdateApiKey),
   BatchDeleteApiKeys(BatchDeleteApiKeys),
+
+  // ==== API TOKEN ====
+  CreateApiToken(CreateApiToken),
+  RenewApiToken(RenewApiToken),
+  RevokeApiToken(RevokeApiToken),
 }
 
 impl WriteRequest {
@@ -390,6 +405,13 @@ impl WriteRequest {
       BatchDeleteApiKeys(r) => {
         return AuditTarget::ids(ApiKey, &r.ids);
       }
+
+      // ==== API TOKEN ====
+      // Token requests address no persisted named resource: the
+      // record carries the actor and method alone.
+      CreateApiToken(_) | RenewApiToken(_) | RevokeApiToken(_) => {
+        return Vec::new();
+      }
     };
     target.into_iter().collect()
   }
@@ -415,7 +437,8 @@ impl WriteRequest {
       | CreateSecretMapping
       | CreateSecretProvider
       | CreateEncryptionKey
-      | CreatePolicy => LogOperation::Create,
+      | CreatePolicy
+      | CreateApiToken => LogOperation::Create,
 
       // Requests removing (or, for archivable kinds, archiving) a
       // resource.
@@ -445,7 +468,8 @@ impl WriteRequest {
       | BatchDeleteEncryptionKeys
       | DeletePolicy
       | BatchDeletePolicies
-      | BatchDeleteApiKeys => LogOperation::Delete,
+      | BatchDeleteApiKeys
+      | RevokeApiToken => LogOperation::Delete,
 
       // Everything else acts on an existing resource: updates,
       // moves, restores, rotations, refreshes, inits, tests.
@@ -490,7 +514,8 @@ impl WriteRequest {
       | RotateEncryptionKey
       | RestoreEncryptionKey
       | UpdatePolicy
-      | UpdateApiKey => LogOperation::Update,
+      | UpdateApiKey
+      | RenewApiToken => LogOperation::Update,
     }
   }
 }
@@ -508,6 +533,8 @@ pub fn router() -> Router {
 
 async fn variant_handler(
   client: Extension<Client>,
+  api_key: Option<Extension<ApiKeySession>>,
+  token: Option<Extension<TokenSession>>,
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<axum::response::Response> {
@@ -515,16 +542,23 @@ async fn variant_handler(
     "type": variant,
     "params": params,
   }))?;
-  handler(client, Json(req)).await
+  handler(client, api_key, token, Json(req)).await
 }
 
 async fn handler(
   Extension(client): Extension<Client>,
+  api_key: Option<Extension<ApiKeySession>>,
+  token: Option<Extension<TokenSession>>,
   Json(request): Json<WriteRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
-  let res = tokio::spawn(task(request, client))
-    .await
-    .context("failure in spawned task");
+  let res = tokio::spawn(task(
+    request,
+    client,
+    api_key.map(|Extension(api_key)| api_key),
+    token.map(|Extension(token)| token),
+  ))
+  .await
+  .context("failure in spawned task");
 
   res?
 }
@@ -534,6 +568,8 @@ async fn handler(
 async fn task(
   request: WriteRequest,
   client: Client,
+  api_key: Option<ApiKeySession>,
+  token: Option<TokenSession>,
 ) -> mogh_error::Result<axum::response::Response> {
   let req_id = Ulid::generate();
   let method: WriteRequestMethod = (&request).into();
@@ -545,8 +581,11 @@ async fn task(
   let res = request
     .resolve(&WriteArgs {
       client: client.clone(),
+      api_key,
+      token,
     })
-    .await;
+    .await
+    .map_err(crate::db::sql::conflict_on_unique_violation);
 
   if let Err(e) = &res {
     warn!(

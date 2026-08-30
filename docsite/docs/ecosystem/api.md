@@ -22,6 +22,35 @@ curl https://cicada.example.com/write/CreateFilesystem \
 
 Requests authenticate with either an **API key pair** (`X-Api-Key` / `X-Api-Secret` headers — create keys from your user profile; a key carries the full permissions of its user) or a login **JWT** (`Authorization` header). Devices and onboarding keys use a third mechanism, signed requests over their X25519 keypairs — that's what the Periphery agent and the Rust client's `ClientType::Device` use.
 
+## Short-lived API tokens
+
+An API key is a durable credential — anywhere it travels, a leak is permanent until the key is disabled. `CreateApiToken` exchanges the key pair for a **short-lived token** instead, so the key itself only ever travels to this one request and everything else presents an expiring, revocable credential:
+
+```bash
+curl -X POST https://cicada.example.com/write/CreateApiToken \
+  --header "Content-Type: application/json" \
+  --header "X-API-KEY: your_api_key" \
+  --header "X-API-SECRET: your_api_secret" \
+  --data '{ "ttl_seconds": 3600 }'
+# => { "token": "T_.._T", "expires": ..., "max_expires": ..., "renewable": true }
+```
+
+The token is returned exactly once (only its hash is stored) and rides in the **`X-API-TOKEN`** header — or as an `Authorization` bearer — anywhere the API accepts credentials. `ttl_seconds` defaults to **1 hour** and is clamped to between 60 seconds and **24 hours**. Minting requires authenticating with the API key credentials themselves: requests authenticated any other way (JWT, signature, or a token — a token must not mint further tokens) are refused.
+
+Three requests act on the token they authenticate with (`X-API-TOKEN`):
+
+- `/read/GetApiTokenInfo` — the token's `expires`, `max_expires`, and remaining `ttl_seconds`.
+- `/write/RenewApiToken` — extends the token by `increment_seconds` from now (default 1 hour), never past `max_expires`, the **24 hour hard cap** set at mint time. To keep a client working longer, re-authenticate with the API key for a fresh token.
+- `/write/RevokeApiToken` — the token stops authenticating immediately.
+
+Revocation is immediate and server-side, and every token-authenticated request re-checks the parent API key and user — disabling either cuts its tokens off on the spot. The [Vault compatible API](./vault-api.md)'s AppRole login mints these same tokens under Vault's lease model.
+
+Both typed clients cover the flow: `create_api_token` / `api_token_info` / `renew_api_token` / `revoke_api_token` on the Rust client, and `createToken` / `tokenInfo` / `renewToken` / `revokeToken` on the TypeScript client (`createToken` works when the client is initialized with api-key credentials).
+
+## Pagination and search
+
+`List*` requests accept three optional params: `limit` (items per page, default `50`; an explicit `0` disables pagination and returns everything), `page` (zero-indexed), and `terms` — server-side search returning only entries whose name contains every term as a case-insensitive substring. Responses stay bare arrays, so omitting the params keeps the pre-pagination behavior.
+
 ## OpenAPI docs
 
 Core serves its own interactive API reference at **`/docs`** on your deployment — every read and write request with schemas, generated from the same types the server is built from. The spec also powers docs on [docs.rs](https://docs.rs/cicada_client/latest/cicada_client/api/index.html).

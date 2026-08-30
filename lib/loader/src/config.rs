@@ -7,12 +7,12 @@ use serde::Deserialize;
 pub struct Env {
   /// Address of Cicada Core
   pub cicada_core_address: String,
-  /// Allow Periphery to connect to Core
+  /// Allow the loader to connect to Core
   /// without validating the Core certs
   #[serde(default)]
   pub cicada_core_tls_insecure_skip_verify: bool,
   /// Specify the core public key to use with authentication signature.
-  /// If not specified, will be retreived from the Core '/public_key' route.
+  /// If not specified, will be retrieved from the Core '/public_key' route.
   #[serde(default)]
   pub cicada_core_public_key: String,
   /// Private key to use with Noise handshake to authenticate with Cicada Core.

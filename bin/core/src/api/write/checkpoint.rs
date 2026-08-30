@@ -19,7 +19,7 @@ use crate::{
 impl Resolve<WriteArgs> for UpdateCheckpoint {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let checkpoint =
@@ -33,7 +33,7 @@ impl Resolve<WriteArgs> for UpdateCheckpoint {
 impl Resolve<WriteArgs> for UpdateCheckpointEncryptionKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let checkpoint =
@@ -61,7 +61,7 @@ impl Resolve<WriteArgs> for UpdateCheckpointEncryptionKey {
 impl Resolve<WriteArgs> for RotateCheckpointEnvelopeKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let checkpoint =
@@ -88,7 +88,7 @@ impl Resolve<WriteArgs> for RotateCheckpointEnvelopeKey {
 impl Resolve<WriteArgs> for DeleteCheckpoint {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let deleted =
@@ -102,7 +102,7 @@ impl Resolve<WriteArgs> for DeleteCheckpoint {
 impl Resolve<WriteArgs> for BatchDeleteCheckpoints {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let deleted =

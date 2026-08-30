@@ -8,12 +8,18 @@ type Filesystem struct {
 	Checkpointing string  `json:"checkpointing"`
 	Interpolation string  `json:"interpolation"`
 	EncryptionKey *string `json:"encryption_key"`
+	// Nodes still encrypted under a key other than EncryptionKey:
+	// nonzero marks an unfinished / failed key rotation.
+	UnrotatedNodes int64 `json:"unrotated_nodes"`
 	// The git source: `Provider` + `Repo` are set together;
 	// nil `Provider` means a local (hand-managed) filesystem.
 	Provider *string `json:"provider"`
 	Repo     *string `json:"repo"`
-	GitRef   *string `json:"git_ref"`
-	Subpath  string  `json:"subpath"`
+	// The provider endpoint joined with Repo. Derived, read-only;
+	// nil for local filesystems.
+	Link    *string `json:"link"`
+	GitRef  *string `json:"git_ref"`
+	Subpath string  `json:"subpath"`
 	// Sync status, read-only and excluded from the Terraform
 	// models (it changes outside Terraform's control).
 	SyncedCommit *string `json:"synced_commit"`
@@ -35,19 +41,25 @@ type Node struct {
 	Interpolation string  `json:"interpolation"`
 	EncryptionKey *string `json:"encryption_key"`
 	Data          *string `json:"data"`
-	CreatedAt     string  `json:"created_at"`
-	UpdatedAt     string  `json:"updated_at"`
+	// The git blob the node's data was synced from, when the
+	// filesystem is populated by a filesystem provider.
+	SyncedOid *string `json:"synced_oid"`
+	CreatedAt string  `json:"created_at"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 type Secret struct {
-	Id            string  `json:"id"`
-	Name          string  `json:"name"`
-	Environment   string  `json:"environment"`
-	Description   string  `json:"description"`
-	EncryptionKey *string `json:"encryption_key"`
-	Data          *string `json:"data"`
-	CreatedAt     string  `json:"created_at"`
-	UpdatedAt     string  `json:"updated_at"`
+	Id          string `json:"id"`
+	Name        string `json:"name"`
+	Environment string `json:"environment"`
+	// The environment's name. Derived, read-only; queries that
+	// skip the lookup yield an empty string.
+	EnvironmentName string  `json:"environment_name"`
+	Description     string  `json:"description"`
+	EncryptionKey   *string `json:"encryption_key"`
+	Data            *string `json:"data"`
+	CreatedAt       string  `json:"created_at"`
+	UpdatedAt       string  `json:"updated_at"`
 }
 
 type Policy struct {
@@ -175,10 +187,13 @@ type Environment struct {
 	Name          string  `json:"name"`
 	Description   string  `json:"description"`
 	EncryptionKey *string `json:"encryption_key"`
-	Read          bool    `json:"read"`
-	Write         bool    `json:"write"`
-	CreatedAt     string  `json:"created_at"`
-	UpdatedAt     string  `json:"updated_at"`
+	// Secrets still encrypted under a key other than EncryptionKey:
+	// nonzero marks an unfinished / failed key rotation.
+	UnrotatedSecrets int64  `json:"unrotated_secrets"`
+	Read             bool   `json:"read"`
+	Write            bool   `json:"write"`
+	CreatedAt        string `json:"created_at"`
+	UpdatedAt        string `json:"updated_at"`
 }
 
 type Version struct {

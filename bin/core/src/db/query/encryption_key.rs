@@ -127,6 +127,16 @@ pub async fn encryption_key_in_use(
 /// created active key when none is.
 pub async fn default_encryption_key()
 -> mogh_error::Result<EncryptionKeyRecord> {
+  maybe_default_encryption_key()
+    .await?
+    .context("No encryption keys")
+    .status_code(StatusCode::BAD_REQUEST)
+}
+
+/// [default_encryption_key], as `None` instead of an error when no
+/// active keys exist at all.
+pub async fn maybe_default_encryption_key()
+-> mogh_error::Result<Option<EncryptionKeyRecord>> {
   sqlx::query(
     "SELECT * FROM encryption_keys WHERE archived IS NULL \
     ORDER BY is_default DESC, created_at DESC LIMIT 1",
@@ -136,8 +146,7 @@ pub async fn default_encryption_key()
   .context("Failed to query default encryption key")?
   .as_ref()
   .map(encryption_key_record)
-  .context("No encryption keys")
-  .status_code(StatusCode::BAD_REQUEST)?
+  .transpose()
 }
 
 pub async fn get_encryption_key(
@@ -638,41 +647,56 @@ pub async fn list_checkpoint_records_by_encryption_key(
     .collect()
 }
 
+/// Counts of rows re-pointed by [repoint_encryption_key].
+pub struct RepointedCounts {
+  pub filesystems: u64,
+  pub environments: u64,
+  pub nodes: u64,
+  pub secrets: u64,
+  pub secret_providers: u64,
+  pub filesystem_providers: u64,
+}
+
 /// Re-points rows that reference the key without holding encrypted
 /// data: all filesystems / environments (default key pointers),
-/// plus nodes / secrets with no data envelope. Returns
-/// (filesystems, nodes, secrets, secret_providers,
-/// filesystem_providers) counts.
+/// plus nodes / secrets with no data envelope. Runs in one
+/// transaction so a failure can't leave references split between
+/// the two keys.
 pub async fn repoint_encryption_key(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,
-) -> mogh_error::Result<(u64, u64, u64, u64, u64)> {
+) -> mogh_error::Result<RepointedCounts> {
   let from = id_uuid(from)?;
   let to = id_uuid(to)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
   let filesystems = sqlx::query(
     "UPDATE filesystems SET encryption_key = $2 WHERE encryption_key = $1",
   )
   .bind(from)
   .bind(to)
-  .execute(pool())
+  .execute(&mut *tx)
   .await
   .context("Failed to re-point filesystem encryption keys")?
   .rows_affected();
-  sqlx::query(
+  let environments = sqlx::query(
     "UPDATE environments SET encryption_key = $2 WHERE encryption_key = $1",
   )
   .bind(from)
   .bind(to)
-  .execute(pool())
+  .execute(&mut *tx)
   .await
-  .context("Failed to re-point environment encryption keys")?;
+  .context("Failed to re-point environment encryption keys")?
+  .rows_affected();
   let nodes = sqlx::query(
     "UPDATE nodes SET encryption_key = $2 \
     WHERE encryption_key = $1 AND data_key IS NULL",
   )
   .bind(from)
   .bind(to)
-  .execute(pool())
+  .execute(&mut *tx)
   .await
   .context("Failed to re-point node encryption keys")?
   .rows_affected();
@@ -682,7 +706,7 @@ pub async fn repoint_encryption_key(
   )
   .bind(from)
   .bind(to)
-  .execute(pool())
+  .execute(&mut *tx)
   .await
   .context("Failed to re-point secret encryption keys")?
   .rows_affected();
@@ -692,7 +716,7 @@ pub async fn repoint_encryption_key(
   )
   .bind(from)
   .bind(to)
-  .execute(pool())
+  .execute(&mut *tx)
   .await
   .context("Failed to re-point secret provider encryption keys")?
   .rows_affected();
@@ -702,17 +726,21 @@ pub async fn repoint_encryption_key(
   )
   .bind(from)
   .bind(to)
-  .execute(pool())
+  .execute(&mut *tx)
   .await
   .context("Failed to re-point filesystem provider encryption keys")?
   .rows_affected();
-  Ok((
+  tx.commit()
+    .await
+    .context("Failed to commit encryption key re-point")?;
+  Ok(RepointedCounts {
     filesystems,
+    environments,
     nodes,
     secrets,
     secret_providers,
     filesystem_providers,
-  ))
+  })
 }
 
 /// Batch [delete_encryption_key]: archived ids are deleted for

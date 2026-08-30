@@ -17,7 +17,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListSecrets {
   async fn resolve(
     self,
-    ReadArgs { client: _client }: &ReadArgs,
+    ReadArgs { .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     query::secret::list_secrets(
       &self.environments,
@@ -31,7 +31,7 @@ impl Resolve<ReadArgs> for ListSecrets {
 impl Resolve<ReadArgs> for GetSecretInfo {
   async fn resolve(
     self,
-    ReadArgs { client: _client }: &ReadArgs,
+    ReadArgs { .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Secret metadata (no data envelope) is visible to any
     // authenticated client, matching ListSecrets.
@@ -42,7 +42,7 @@ impl Resolve<ReadArgs> for GetSecretInfo {
 impl Resolve<ReadArgs> for GetSecret {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let secret = query::secret::get_secret(&self.id.0).await?;
     ensure_client_secret_permission(
@@ -58,7 +58,7 @@ impl Resolve<ReadArgs> for GetSecret {
 impl Resolve<ReadArgs> for FindSecret {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Resolve the environment first so the permission check runs
     // before the secret lookup can disclose existence.
@@ -74,7 +74,7 @@ impl Resolve<ReadArgs> for FindSecret {
 impl Resolve<ReadArgs> for ListArchivedSecrets {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Non admin clients only see archived secrets in environments
     // their policies grant them.

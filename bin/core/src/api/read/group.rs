@@ -9,7 +9,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListGroups {
   async fn resolve(
     self,
-    ReadArgs { client: _client }: &ReadArgs,
+    ReadArgs { .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     query::group::list_groups(
       &self.terms,

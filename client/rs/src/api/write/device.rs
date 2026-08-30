@@ -148,7 +148,7 @@ pub fn batch_delete_devices() {}
 #[response(BatchDeleteDevicesResponse)]
 #[error(mogh_error::Error)]
 pub struct BatchDeleteDevices {
-  /// The onboarding_key ID
+  /// The device IDs
   pub ids: Vec<DeviceId>,
 }
 

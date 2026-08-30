@@ -11,7 +11,7 @@ Cicada is a web application for managing secrets and configuration files, and de
 - **Template your files**. Reference secrets inline (`[[SECRET_NAME]]`, `{{SECRET_NAME}}`, or `${SECRET_NAME}`), and Cicada interpolates them into the delivered files.
 - **Deliver in memory**. Files are mounted on devices via RAM-backed tmpfs (or live over FUSE), so secrets never touch disk.
 - **Control access centrally**. Policies grant groups of users and devices access to specific filesystems and secret environments, read-only or read-write.
-- **Encrypt everything at rest**. Secrets and file contents are encrypted with named encryption keys, held in memory or on disk.
+- **Encrypt everything at rest**. Secrets and file contents are encrypted with named encryption keys — held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, or Vault / OpenBao).
 - **Checkpoint and roll back**. Files and secrets keep version history via checkpoints, and deletes archive rather than destroy.
 
 There is no limit to the number of devices you can connect, and there never will be.
@@ -89,7 +89,7 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 
 ## Encryption and history
 
-Secret and file data is encrypted at rest with named **encryption keys**. Data keys are themselves wrapped by a master key held in memory or on disk, and different secrets, files, or filesystems can use different keys.
+Secret and file data is encrypted at rest with named **encryption keys**. Data keys are themselves wrapped by a master key — held in memory, on disk, or in an external KMS — and keys are assigned per filesystem and per secret environment, so different filesystems and environments can use different keys.
 
 **Checkpoints** capture named versions of any file or secret, so config changes can be reviewed and rolled back. Deleting a resource moves it to the archive rather than destroying it.
 

@@ -13,7 +13,7 @@ use crate::{
 impl Resolve<ReadArgs> for ListCheckpoints {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_checkpoint_target_permission(client, &self.target)
       .await?;
@@ -29,7 +29,7 @@ impl Resolve<ReadArgs> for ListCheckpoints {
 impl Resolve<ReadArgs> for GetCheckpointInfo {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let checkpoint =
       query::checkpoint::get_checkpoint_list_item(&self.id.0).await?;
@@ -45,7 +45,7 @@ impl Resolve<ReadArgs> for GetCheckpointInfo {
 impl Resolve<ReadArgs> for GetCheckpoint {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let checkpoint =
       query::checkpoint::get_checkpoint(&self.id.0).await?;

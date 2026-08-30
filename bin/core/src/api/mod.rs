@@ -16,9 +16,17 @@ use crate::{
 mod audit;
 mod openapi;
 mod read;
-mod token;
 mod vault;
 mod write;
+
+// Test-only re-exports for `crate::db::tests`' full_db_suite (the
+// api submodules are private to this one).
+#[cfg(test)]
+pub(crate) use read::ReadArgs;
+#[cfg(test)]
+pub(crate) use vault::vault_kv_suite;
+#[cfg(test)]
+pub(crate) use write::WriteArgs;
 
 #[derive(serde::Deserialize)]
 struct Variant {
@@ -36,8 +44,6 @@ pub fn app() -> Router {
     )
     .nest("/auth", mogh_auth_server::api::router::<CicadaAuthImpl>())
     .nest("/user", user_router())
-    // Short lived api tokens minted from api keys.
-    .nest("/token", token::router())
     .nest("/read", read::router())
     .nest("/write", write::router())
     // Vault / OpenBao compatible KV v2 facade over secrets.

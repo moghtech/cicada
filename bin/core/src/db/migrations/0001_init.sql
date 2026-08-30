@@ -321,6 +321,12 @@ CREATE UNIQUE INDEX filesystems_name_active
 CREATE INDEX filesystems_name_trgm
   ON filesystems USING GIN (name gin_trgm_ops);
 
+-- Serves the RESTRICT FK check on key purge, the in-use check,
+-- and the rotation listings.
+CREATE INDEX filesystems_encryption_key
+  ON filesystems(encryption_key)
+  WHERE encryption_key IS NOT NULL;
+
 -- Serves the provider's sourced-filesystems listing, the sync
 -- engine's source enumeration, and the purge release.
 CREATE INDEX filesystems_provider ON filesystems(provider)
@@ -378,6 +384,12 @@ CREATE UNIQUE INDEX nodes_fs_parent_name_active
 
 CREATE INDEX nodes_name_trgm
   ON nodes USING GIN (name gin_trgm_ops);
+
+-- Serves the RESTRICT FK check on key purge, the in-use check,
+-- and the rotation listings.
+CREATE INDEX nodes_encryption_key
+  ON nodes(encryption_key)
+  WHERE encryption_key IS NOT NULL;
 
 -- Inode allocation, one UPSERT per create with no MAX(inode) race:
 -- a counter row per filesystem allocates atomically and never
@@ -463,6 +475,12 @@ CREATE UNIQUE INDEX secrets_name_environment_active
 CREATE INDEX secrets_name_trgm
   ON secrets USING GIN (name gin_trgm_ops);
 
+-- Serves the RESTRICT FK check on key purge, the in-use check,
+-- and the rotation listings.
+CREATE INDEX secrets_encryption_key
+  ON secrets(encryption_key)
+  WHERE encryption_key IS NOT NULL;
+
 CREATE TABLE checkpoints (
   id              UUID PRIMARY KEY,
   -- Polymorphic target: exactly one of node_id / secret_id is set.
@@ -497,6 +515,12 @@ CREATE INDEX checkpoints_secret
 
 CREATE INDEX checkpoints_name_trgm
   ON checkpoints USING GIN (name gin_trgm_ops);
+
+-- Serves the RESTRICT FK check on key purge, the in-use check,
+-- and the rotation listings — checkpoints is the table that grows
+-- with every data write.
+CREATE INDEX checkpoints_encryption_key
+  ON checkpoints(encryption_key);
 
 -- Versions are unique within a target's chain, and stable:
 -- deleting a checkpoint must never renumber the ones after it
@@ -663,10 +687,9 @@ CREATE TABLE secret_mappings (
 );
 
 -- Mapping names are scoped to their environment, like secrets.
+-- Also serves environment-scoped lookups (leading column).
 CREATE UNIQUE INDEX secret_mappings_environment_name
   ON secret_mappings(environment_id, name);
-CREATE INDEX secret_mappings_environment
-  ON secret_mappings(environment_id);
 CREATE INDEX secret_mappings_provider
   ON secret_mappings(provider_id);
 CREATE INDEX secret_mappings_name_trgm

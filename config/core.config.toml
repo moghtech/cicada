@@ -55,13 +55,6 @@ private_key = "file:/config/keys/core.key"
 
 ## Allow user login with a username / password.
 ## The password will be hashed and stored in the db for login comparison.
-##
-## NOTE:
-## Cicada has no API to recover account logins, but if this happens you can doctor the database using Mongo Compass.
-## Create a new Cicada user (Sign Up button), login to the database with Compass, note down your old users username and _id.
-## Then delete the old user, and update the new user to have the same username and _id. 
-## Make sure to set `enabled: true` and maybe `admin: true` on the new user as well, while using Compass.
-##
 ## Env: CICADA_LOCAL_AUTH
 ## Default: false
 local_auth = false
@@ -110,7 +103,7 @@ jwt_ttl = "1-day"
 ## Enable logins with configured OIDC provider.
 ## Env: CICADA_OIDC_ENABLED
 ## Default: false
-oidc_enabled = false
+oidc.enabled = false
 
 ## Give the provider address.
 ##
@@ -121,7 +114,7 @@ oidc_enabled = false
 ##
 ## Env: CICADA_OIDC_PROVIDER
 ## Optional, no default.
-oidc_provider = "https://oidc.provider.internal/application/o/cicada"
+oidc.provider = "https://oidc.provider.internal/application/o/cicada"
 
 ## Configure OIDC user redirect host.
 ##
@@ -134,17 +127,17 @@ oidc_provider = "https://oidc.provider.internal/application/o/cicada"
 ##
 ## Env: CICADA_OIDC_REDIRECT_HOST
 ## Optional, no default.
-oidc_redirect_host = ""
+oidc.redirect_host = ""
 
 ## Set the OIDC Client ID.
 ## Env: CICADA_OIDC_CLIENT_ID or CICADA_OIDC_CLIENT_ID_FILE
-oidc_client_id = ""
+oidc.client_id = ""
 
 ## Set the OIDC Client Secret.
 ## If the OIDC provider supports PKCE-only flow,
 ## the client secret is not necessary and can be ommitted or left empty.
 ## Env: CICADA_OIDC_CLIENT_SECRET or CICADA_OIDC_CLIENT_SECRET_FILE
-oidc_client_secret = ""
+oidc.client_secret = ""
 
 ## If true, use the full email for usernames.
 ## Otherwise, the @address will be stripped,
@@ -152,14 +145,20 @@ oidc_client_secret = ""
 ## Note. This does not work for all OIDC providers.
 ## Env: CICADA_OIDC_USE_FULL_EMAIL
 ## Default: false.
-oidc_use_full_email = false
+oidc.use_full_email = false
 
 ## Some providers attach other audiences in addition to the client_id.
 ## If you have this issue, `Invalid audiences: `...` is not a trusted audience"`,
 ## you can add the audience `...` to the list here (assuming it should be trusted).
 ## Env: CICADA_OIDC_ADDITIONAL_AUDIENCES or CICADA_OIDC_ADDITIONAL_AUDIENCES_FILE
 ## Default: empty
-oidc_additional_audiences = []
+oidc.additional_audiences = []
+
+## Automatically redirect unauthenticated users to the OIDC provider
+## instead of showing the login page.
+## Env: CICADA_OIDC_AUTO_REDIRECT
+## Default: false
+oidc.auto_redirect = false
 
 #########
 # OAUTH #
@@ -234,6 +233,8 @@ cors_allow_credentials = false
 
 ## Enabling this sets 'SameSite=None', which allows externally
 ## hosted UIs to use the login flows.
+## Env: CICADA_SESSION_ALLOW_CROSS_SITE
+## Default: false
 session_allow_cross_site = false
 
 #########
@@ -336,8 +337,52 @@ logging.opentelemetry_scope_name = "Cicada"
 ## Default: false
 logging.pretty = false
 
+## Include information about the log location
+## (ie. the function which produced the log).
+## Env: CICADA_LOGGING_LOCATION
+## Default: false
+logging.location = false
+
+## Use ansi colors in the logs for readability.
+## Env: CICADA_LOGGING_ANSI
+## Default: true
+logging.ansi = true
+
 ## Specify whether startup config log
 ## is more human readable (multi-line)
 ## Env: CICADA_PRETTY_STARTUP_CONFIG
 ## Default: false
 pretty_startup_config = false
+
+## Unsafe: log the unsanitized (unredacted) startup config,
+## in order to verify everything is being passed correctly.
+## Never leave this enabled.
+## Env: CICADA_UNSAFE_UNSANITIZED_STARTUP_CONFIG
+## Default: false
+unsafe_unsanitized_startup_config = false
+
+##############
+# REPO CACHE #
+##############
+
+## Directory holding the bare repository caches of Git kind
+## filesystem providers. Purely a cache — safe to clear,
+## and a tmpfs mount works — refetched on the next sync.
+## Env: CICADA_REPO_CACHE_PATH
+## Default: /repo-cache
+repo_cache_path = "/repo-cache"
+
+#######
+# DEV #
+#######
+
+## The path to the built ui static folder.
+## Env: CICADA_UI_PATH
+## Default: /app/ui
+ui_path = "/app/ui"
+
+## Force the index.html to be served with 'Cache-Control: no-cache'
+## header instead of using the content hash as ETag.
+## Env: CICADA_UI_INDEX_FORCE_NO_CACHE
+## Default: false
+ui_index_force_no_cache = false

@@ -44,9 +44,10 @@ use crate::api::read;
     read::get_secret_info,
     read::find_secret,
     read::list_archived_secrets,
-    // SECRET PROVIDER
+    // SECRET MAPPING
     read::list_secret_mappings,
     read::get_secret_mapping,
+    // SECRET PROVIDER
     read::list_secret_providers,
     read::list_archived_secret_providers,
     read::get_secret_provider,
@@ -62,6 +63,8 @@ use crate::api::read;
     read::list_groups,
     // API KEY
     read::list_api_keys,
+    // API TOKEN
+    read::get_api_token_info,
     // USER
     read::list_users,
     read::get_user,

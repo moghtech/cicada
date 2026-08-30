@@ -153,6 +153,7 @@ func (p *cicadaProvider) DataSources(_ context.Context) []func() datasource.Data
 	return []func() datasource.DataSource{
 		newFilesystemDataSource,
 		newNodeDataSource,
+		newEnvironmentDataSource,
 		newSecretDataSource,
 		newSecretProviderDataSource,
 		newSecretMappingDataSource,

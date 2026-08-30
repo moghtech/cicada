@@ -14,7 +14,7 @@ use crate::{
 impl Resolve<ReadArgs> for GetCounts {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Non admin clients only count the filesystems their policies
     // grant, matching what ListFilesystems shows them.

@@ -44,6 +44,7 @@ type nodeModel struct {
 	Interpolation types.String `tfsdk:"interpolation"`
 	Data          types.String `tfsdk:"data"`
 	EncryptionKey types.String `tfsdk:"encryption_key"`
+	SyncedOid     types.String `tfsdk:"synced_oid"`
 	Inode         types.Int64  `tfsdk:"inode"`
 	CreatedAt     types.String `tfsdk:"created_at"`
 	UpdatedAt     types.String `tfsdk:"updated_at"`
@@ -64,6 +65,7 @@ func (m *nodeModel) fromApi(n *client.Node) {
 	m.Checkpointing = types.StringValue(n.Checkpointing)
 	m.Interpolation = types.StringValue(n.Interpolation)
 	m.EncryptionKey = stringPtrValue(n.EncryptionKey)
+	m.SyncedOid = stringPtrValue(n.SyncedOid)
 	m.Inode = types.Int64Value(int64(n.Inode))
 	m.CreatedAt = types.StringValue(n.CreatedAt)
 	m.UpdatedAt = types.StringValue(n.UpdatedAt)
@@ -154,6 +156,12 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				MarkdownDescription: "Encryption key id (`enckey_...`) the node data is encrypted under. " +
 					"Read-only: the in-use key is filesystem-wide, managed on the `cicada_filesystem` " +
 					"(changing it there rotates every file).",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"synced_oid": schema.StringAttribute{
+				MarkdownDescription: "The git blob this node's data was synced from, when the filesystem " +
+					"is populated by a filesystem provider. Null on hand-managed nodes.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},

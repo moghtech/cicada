@@ -6,12 +6,13 @@ use mogh_resolver::Resolve;
 use crate::{
   api::read::ReadArgs,
   db::query::{self, policy::list_policies_for_client},
+  permission::client_secret_access,
 };
 
 impl Resolve<ReadArgs> for Search {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Admins search everything. Others only see filesystems /
     // nodes their policies grant, and no policies at all. The
@@ -27,7 +28,19 @@ impl Resolve<ReadArgs> for Search {
         .collect::<HashSet<_>>();
       (Some(filesystems.into_iter().collect()), false)
     };
-    query::search::search(self.keyword, filesystems, include_policies)
-      .await
+    let mut response = query::search::search(
+      self.keyword,
+      filesystems,
+      include_policies,
+    )
+    .await?;
+    // The per-client environment flags are filled by the api
+    // layer, like ListEnvironments.
+    let access = client_secret_access(client).await?;
+    for environment in &mut response.environments {
+      environment.read = access.can_read(&environment.id);
+      environment.write = access.can_write(&environment.id);
+    }
+    Ok(response)
   }
 }

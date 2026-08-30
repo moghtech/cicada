@@ -302,7 +302,12 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 	if plan.Kind.ValueString() == "Barbican" {
 		body["auth_endpoint"] = optString(plan.AuthEndpoint)
 	}
-	body["credential_id"] = optString(plan.CredentialId)
+	// Only send credential_id when it changed. An absent field
+	// means unchanged; an empty string (a removed credential_id)
+	// clears it server side (Vault only — Barbican requires one).
+	if !plan.CredentialId.Equal(state.CredentialId) {
+		body["credential_id"] = plan.CredentialId.ValueString()
+	}
 	var provider client.SecretProvider
 	if err := r.client.Write(ctx, "UpdateSecretProvider", body, &provider); err != nil {
 		res.Diagnostics.AddError("Failed to update secret provider", err.Error())

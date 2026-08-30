@@ -31,7 +31,7 @@ fn filter_ids(ids: &[String]) -> Vec<Uuid> {
 impl Resolve<ReadArgs> for ListLogs {
   async fn resolve(
     self,
-    ReadArgs { client }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::log::list_logs(

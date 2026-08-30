@@ -8,6 +8,7 @@ import {
 import { ICONS } from "@/lib/icons";
 import { Badge, Button, Group, Text, TextInput } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
+import { Types } from "cicada_client";
 import {
   EntityHeader,
   EntityPage,
@@ -142,7 +143,7 @@ function Config({
   onSave,
   saving,
 }: {
-  environment: import("cicada_client").Types.EnvironmentRecord;
+  environment: Types.EnvironmentRecord;
   editable: boolean;
   onSave: (update: {
     description?: string;

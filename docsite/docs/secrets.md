@@ -14,7 +14,7 @@ Every secret belongs to an **environment** — a named container like `base`, `d
 
 Environments are also the unit of access control for secrets: [policies](./access-control.md) grant groups the ability to interpolate secrets from specific environments, and optionally to manage them (`secret_write`). Creating, configuring, and deleting environments themselves is admin-only — an environment carries its encryption key, so environment config is key management.
 
-Mounts, interpolation requests, and the [Vault compatible API](./ecosystem/api.md) address environments by name, so renaming an environment changes those paths.
+Mounts, interpolation requests, and the [Vault compatible API](./ecosystem/vault-api.md) address environments by name, so renaming an environment changes those paths.
 
 ## Layering
 

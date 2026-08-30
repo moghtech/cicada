@@ -342,8 +342,44 @@ pub async fn update_node_data(
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<NodeRecord> {
+  update_node_data_on(pool(), id, encryption_key, data).await
+}
+
+/// [update_node_data] and the (optional) checkpoint insert in one
+/// transaction: a failure between the two can't leave a value
+/// change missing from the checkpoint version chain.
+pub async fn update_node_data_checkpointed(
+  id: NodeId,
+  encryption_key: EncryptionKeyId,
+  data: EncryptedData,
+  checkpoint: Option<super::checkpoint::CreateCheckpointQuery>,
+) -> mogh_error::Result<NodeRecord> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  let node =
+    update_node_data_on(&mut *tx, id, encryption_key, data).await?;
+  if let Some(checkpoint) = checkpoint {
+    super::checkpoint::create_checkpoint_on(&mut *tx, checkpoint)
+      .await?;
+  }
+  tx.commit()
+    .await
+    .context("Failed to commit node data update")?;
+  Ok(node)
+}
+
+/// [update_node_data] on the given executor, so callers can pair
+/// the update with the checkpoint insert in one transaction.
+pub async fn update_node_data_on<'e>(
+  executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+  id: NodeId,
+  encryption_key: EncryptionKeyId,
+  data: EncryptedData,
+) -> mogh_error::Result<NodeRecord> {
   encrypted_data_update("nodes", id_uuid(&encryption_key)?, data)
-    .fetch_updated(id_uuid(&id)?, pool())
+    .fetch_updated(id_uuid(&id)?, executor)
     .await
     .context("Failed to update Node on database")?
     .as_ref()

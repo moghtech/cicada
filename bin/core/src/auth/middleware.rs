@@ -1,6 +1,6 @@
 use axum::http::{HeaderMap, StatusCode};
 use cicada_client::entities::{
-  ClientType, device::DeviceRecord,
+  ClientType, api_key::ApiKeyId, device::DeviceRecord,
   onboarding_key::OnboardingKeyRecord, user::UserEntity,
 };
 use mogh_auth_server::RequestAuthentication;
@@ -10,6 +10,15 @@ use mogh_error::{
 };
 
 use crate::db::query::{self, api_key::find_api_key};
+
+/// The api key behind a key-authenticated request, inserted as a
+/// request extension by the auth path so the write api can mint
+/// short lived tokens from it ([CreateApiToken]
+/// (cicada_client::api::write::CreateApiToken)).
+#[derive(Clone)]
+pub struct ApiKeySession {
+  pub id: ApiKeyId,
+}
 
 #[derive(Clone)]
 pub enum Client {
@@ -135,16 +144,18 @@ impl std::fmt::Display for Client {
   }
 }
 
+/// The [Client] for the request's authentication, plus the
+/// [ApiKeySession] when it authenticated with api key credentials.
 pub async fn get_client_from_auth(
   auth: RequestAuthentication,
   require_user_enabled: bool,
   headers: &HeaderMap,
-) -> mogh_error::Result<Client> {
+) -> mogh_error::Result<(Client, Option<ApiKeySession>)> {
   match auth {
     RequestAuthentication::UserId(user_id) => {
       let user = query::user::get_user_entity(user_id).await?;
       if !require_user_enabled || user.enabled {
-        Ok(Client::User(user))
+        Ok((Client::User(user), None))
       } else {
         Err(
           anyhow!("Invalid client credentials")
@@ -156,7 +167,7 @@ pub async fn get_client_from_auth(
       let key = verify_api_key(key, secret).await?;
       let user = query::user::get_user_entity(key.user.0).await?;
       if !require_user_enabled || user.enabled {
-        Ok(Client::User(user))
+        Ok((Client::User(user), Some(ApiKeySession { id: key.id })))
       } else {
         Err(
           anyhow!("Invalid client credentials")
@@ -182,7 +193,7 @@ pub async fn get_client_from_auth(
               .await?
               .context("Invalid client credentials")?;
           if device.enabled {
-            Ok(Client::Device(device))
+            Ok((Client::Device(device), None))
           } else {
             Err(
               anyhow!("Invalid client credentials")
@@ -212,7 +223,7 @@ pub async fn get_client_from_auth(
             );
           }
 
-          Ok(Client::OnboardingKey(onboarding_key))
+          Ok((Client::OnboardingKey(onboarding_key), None))
         }
       }
     }
@@ -220,9 +231,9 @@ pub async fn get_client_from_auth(
 }
 
 /// Api key credential verification shared by request
-/// authentication ([get_client_from_auth]), native token minting
-/// (`POST /token`) and the Vault compatible API's AppRole login:
-/// key existence, enabled, expiry, and the bcrypt secret match.
+/// authentication ([get_client_from_auth]) and the Vault
+/// compatible API's AppRole login: key existence, enabled,
+/// expiry, and the bcrypt secret match.
 pub async fn verify_api_key(
   key: String,
   secret: String,

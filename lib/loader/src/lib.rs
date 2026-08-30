@@ -71,7 +71,23 @@ pub fn cicada() -> anyhow::Result<&'static CicadaClient> {
     return Ok(cicada);
   }
 
-  let env = envy::from_env::<Env>()?;
+  let mut env = envy::from_env::<Env>()?;
+
+  if env.cicada_onboarding_key.is_none()
+    && let Some(path) = &env.cicada_onboarding_key_file
+  {
+    env.cicada_onboarding_key = Some(
+      std::fs::read_to_string(path)
+        .with_context(|| {
+          format!(
+            "Failed to read CICADA_ONBOARDING_KEY_FILE at {}",
+            path.display()
+          )
+        })?
+        .trim()
+        .to_string(),
+    );
+  }
 
   let cicada = CicadaClient::builder(
     env.cicada_core_address.clone(),
@@ -79,6 +95,7 @@ pub fn cicada() -> anyhow::Result<&'static CicadaClient> {
     &cperiphery_keys(&env.cicada_private_key).load().private,
   )
   .core_public_key(core_public_key(&env.cicada_core_public_key))
+  .reqwest(reqwest_client(&env)?)
   .build()?;
 
   ensure_onboarded(&cicada, &env)?;
@@ -90,6 +107,17 @@ pub fn cicada() -> anyhow::Result<&'static CicadaClient> {
   CICADA
     .get()
     .context("CICADA client lock missing after initialization")
+}
+
+fn reqwest_client(
+  env: &Env,
+) -> anyhow::Result<cicada_client::reqwest::blocking::Client> {
+  cicada_client::reqwest::blocking::Client::builder()
+    .danger_accept_invalid_certs(
+      env.cicada_core_tls_insecure_skip_verify,
+    )
+    .build()
+    .context("Failed to build http client")
 }
 
 fn ensure_onboarded(
@@ -125,6 +153,7 @@ fn ensure_onboarded(
     &onboarding_key,
   )
   .core_public_key(core_public_key(&env.cicada_core_public_key))
+  .reqwest(reqwest_client(env)?)
   .build()?;
 
   onboarding_client

@@ -158,6 +158,7 @@ pub enum UpdateCredential {
 pub async fn update_secret_provider(
   body: UpdateSecretProvider,
   credential: UpdateCredential,
+  clear_credential_id: bool,
 ) -> mogh_error::Result<SecretProviderRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
@@ -173,6 +174,9 @@ pub async fn update_secret_provider(
     token_path,
     cache_ttl_secs => body.cache_ttl_secs.map(|ttl| ttl as i64),
   });
+  if clear_credential_id {
+    update.set("credential_id", Option::<String>::None);
+  }
   let mut provider = update
     .fetch_updated(id, &mut *tx)
     .await

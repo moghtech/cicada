@@ -12,9 +12,7 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::{
-    read::encryption_key::convert_encryption_key, write::WriteArgs,
-  },
+  api::write::WriteArgs,
   clients::{KeyCredential, ProviderCredential},
   db::{
     query::{
@@ -25,7 +23,10 @@ use crate::{
     },
     sql::new_id,
   },
-  encryption::{base64url_to_array, encrypt_data, encryption_keys},
+  encryption::{
+    base64url_to_array, convert_encryption_key, encrypt_data,
+    encryption_keys,
+  },
 };
 
 /// The local, self-loading kinds an inline credential may be
@@ -138,7 +139,7 @@ fn inline_credential(
 impl Resolve<WriteArgs> for CreateEncryptionKey {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
 
@@ -567,7 +568,7 @@ async fn write_key_file(
 impl Resolve<WriteArgs> for UpdateEncryptionKey {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let encryption_key =
@@ -699,7 +700,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
 impl Resolve<WriteArgs> for UpdateEncryptionKeyCredentialKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let encryption_key =
@@ -746,7 +747,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKeyCredentialKey {
 impl Resolve<WriteArgs> for InitializeEncryptionKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
 
@@ -799,7 +800,7 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
 impl Resolve<WriteArgs> for UninitializeEncryptionKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     Ok(UninitializeEncryptionKeyResponse {
@@ -813,7 +814,7 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
 impl Resolve<WriteArgs> for RotateEncryptionKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     if self.from.0 == self.to.0 {
@@ -1005,27 +1006,23 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     }
 
     // Re-point rows that reference the key without holding data:
-    // filesystem default keys and empty nodes / secrets /
-    // provider credentials.
-    let (
-      filesystems,
-      nodes_repointed,
-      secrets_repointed,
-      providers_repointed,
-      fs_providers_repointed,
-    ) = query::encryption_key::repoint_encryption_key(
+    // filesystem / environment default keys and empty nodes /
+    // secrets / provider credentials.
+    let repointed = query::encryption_key::repoint_encryption_key(
       &self.from, &self.to,
     )
     .await?;
 
     Ok(RotateEncryptionKeyResponse {
-      filesystems: filesystems as u32,
-      nodes: nodes + nodes_repointed as u32,
-      secrets: secrets + secrets_repointed as u32,
+      filesystems: repointed.filesystems as u32,
+      environments: repointed.environments as u32,
+      nodes: nodes + repointed.nodes as u32,
+      secrets: secrets + repointed.secrets as u32,
       checkpoints,
-      secret_providers: secret_providers + providers_repointed as u32,
+      secret_providers: secret_providers
+        + repointed.secret_providers as u32,
       filesystem_providers: moved_filesystem_providers
-        + fs_providers_repointed as u32,
+        + repointed.filesystem_providers as u32,
       encryption_keys: moved_encryption_keys,
     })
   }
@@ -1036,7 +1033,7 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
 impl Resolve<WriteArgs> for DeleteEncryptionKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     ensure_not_in_use(&self.id).await?;
@@ -1076,7 +1073,7 @@ async fn ensure_not_in_use(
 impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     for id in &self.ids {
@@ -1101,7 +1098,7 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
 impl Resolve<WriteArgs> for RestoreEncryptionKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let restored =

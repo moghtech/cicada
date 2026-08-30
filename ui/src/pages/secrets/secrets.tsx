@@ -86,7 +86,11 @@ export default function SecretsPage({
   const { mutate: updateSecret } = useWrite("UpdateSecret", {
     onSuccess: (secret) => {
       notifications.show({ message: "Updated secret.", color: "green" });
-      inv(["ListSecrets"], ["GetSecret", { id: secret.id }]);
+      inv(
+        ["ListSecrets"],
+        ["ListEnvironments"],
+        ["GetSecret", { id: secret.id }],
+      );
     },
   });
 

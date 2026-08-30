@@ -79,7 +79,7 @@ fn ensure_endpoint_not_http(
 impl Resolve<WriteArgs> for CreateFilesystemProvider {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
 
@@ -159,7 +159,7 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
 impl Resolve<WriteArgs> for UpdateFilesystemProvider {
   async fn resolve(
     mut self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -255,7 +255,7 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
 impl Resolve<WriteArgs> for UpdateFilesystemProviderEncryptionKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -295,7 +295,7 @@ impl Resolve<WriteArgs> for UpdateFilesystemProviderEncryptionKey {
 impl Resolve<WriteArgs> for RotateFilesystemProviderEnvelopeKey {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -331,7 +331,7 @@ impl Resolve<WriteArgs> for RotateFilesystemProviderEnvelopeKey {
 impl Resolve<WriteArgs> for RefreshFilesystemProvider {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -363,7 +363,7 @@ impl Resolve<WriteArgs> for RefreshFilesystemProvider {
 impl Resolve<WriteArgs> for TestFilesystemProvider {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -389,7 +389,7 @@ impl Resolve<WriteArgs> for TestFilesystemProvider {
 impl Resolve<WriteArgs> for DeleteFilesystemProvider {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     let provider =
@@ -423,7 +423,7 @@ impl Resolve<WriteArgs> for DeleteFilesystemProvider {
 impl Resolve<WriteArgs> for BatchDeleteFilesystemProviders {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     // Already-archived ids get purged: take their sync locks (so
@@ -461,7 +461,7 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystemProviders {
 impl Resolve<WriteArgs> for RestoreFilesystemProvider {
   async fn resolve(
     self,
-    WriteArgs { client }: &WriteArgs,
+    WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::filesystem_provider::restore_filesystem_provider(self.id)

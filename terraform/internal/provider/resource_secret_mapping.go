@@ -31,22 +31,24 @@ type secretMappingResource struct {
 }
 
 type secretMappingModel struct {
-	Id          types.String `tfsdk:"id"`
-	Name        types.String `tfsdk:"name"`
-	Environment types.String `tfsdk:"environment"`
-	ProviderId  types.String `tfsdk:"provider_id"`
-	Position    types.Int64  `tfsdk:"position"`
-	Mode        types.String `tfsdk:"mode"`
-	Path        types.String `tfsdk:"path"`
-	Field       types.String `tfsdk:"field"`
-	CreatedAt   types.String `tfsdk:"created_at"`
-	UpdatedAt   types.String `tfsdk:"updated_at"`
+	Id              types.String `tfsdk:"id"`
+	Name            types.String `tfsdk:"name"`
+	Environment     types.String `tfsdk:"environment"`
+	EnvironmentName types.String `tfsdk:"environment_name"`
+	ProviderId      types.String `tfsdk:"provider_id"`
+	Position        types.Int64  `tfsdk:"position"`
+	Mode            types.String `tfsdk:"mode"`
+	Path            types.String `tfsdk:"path"`
+	Field           types.String `tfsdk:"field"`
+	CreatedAt       types.String `tfsdk:"created_at"`
+	UpdatedAt       types.String `tfsdk:"updated_at"`
 }
 
 func (m *secretMappingModel) fromApi(_ context.Context, sm *client.SecretMapping, _ *diag.Diagnostics) {
 	m.Id = types.StringValue(sm.Id)
 	m.Name = types.StringValue(sm.Name)
 	m.Environment = types.StringValue(sm.Environment)
+	m.EnvironmentName = types.StringValue(sm.EnvironmentName)
 	m.ProviderId = types.StringValue(sm.Provider)
 	m.Position = types.Int64Value(sm.Position)
 	m.Mode = types.StringValue(sm.Mode)
@@ -85,6 +87,10 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "The environment (`env_...`) the mapping serves. Changing it moves " +
 					"the mapping into another environment in place.",
 				Required: true,
+			},
+			"environment_name": schema.StringAttribute{
+				MarkdownDescription: "The name of the environment the mapping serves. Read-only.",
+				Computed:            true,
 			},
 			"position": schema.Int64Attribute{
 				MarkdownDescription: "The mapping's place in the environment's fallback chain: local " +

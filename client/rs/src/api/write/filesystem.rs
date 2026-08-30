@@ -250,7 +250,7 @@ pub fn batch_delete_filesystems() {}
 #[response(BatchDeleteFilesystemsResponse)]
 #[error(mogh_error::Error)]
 pub struct BatchDeleteFilesystems {
-  /// The onboarding_key ID
+  /// The filesystem IDs
   pub ids: Vec<FilesystemId>,
 }
 

@@ -27,25 +27,46 @@ type secretResource struct {
 }
 
 type secretModel struct {
-	Id            types.String `tfsdk:"id"`
-	Name          types.String `tfsdk:"name"`
-	Environment   types.String `tfsdk:"environment"`
-	Description   types.String `tfsdk:"description"`
-	Data          types.String `tfsdk:"data"`
-	EncryptionKey types.String `tfsdk:"encryption_key"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	Id              types.String `tfsdk:"id"`
+	Name            types.String `tfsdk:"name"`
+	Environment     types.String `tfsdk:"environment"`
+	EnvironmentName types.String `tfsdk:"environment_name"`
+	Description     types.String `tfsdk:"description"`
+	Data            types.String `tfsdk:"data"`
+	EncryptionKey   types.String `tfsdk:"encryption_key"`
+	CreatedAt       types.String `tfsdk:"created_at"`
+	UpdatedAt       types.String `tfsdk:"updated_at"`
 }
 
 // fromApi maps the API entity into the model. `data` follows the prior
 // (config / state) value: when it is null the secret's value is not managed
 // by Terraform, so the API value (Cicada stores "" for a dataless secret) is
 // not tracked and never produces a diff.
+//
+// `environment` also follows the prior (config / state) spelling: the API
+// accepts an id or a name but always reports the `env_...` id back, and
+// overwriting a configured name with the id would make Terraform reject the
+// read as inconsistent. The prior spelling is kept whenever it still denotes
+// the secret's environment (or the API skipped the name lookup); a secret
+// moved to a different environment outside Terraform still surfaces as drift.
 func (m *secretModel) fromApi(s *client.Secret) {
 	prior := m.Data
+	priorEnv := m.Environment
 	m.Id = types.StringValue(s.Id)
 	m.Name = types.StringValue(s.Name)
-	m.Environment = types.StringValue(s.Environment)
+	if priorEnv.IsNull() || priorEnv.IsUnknown() ||
+		(priorEnv.ValueString() != s.Environment &&
+			priorEnv.ValueString() != s.EnvironmentName &&
+			s.EnvironmentName != "") {
+		m.Environment = types.StringValue(s.Environment)
+	}
+	if s.EnvironmentName != "" {
+		m.EnvironmentName = types.StringValue(s.EnvironmentName)
+	} else if m.EnvironmentName.IsNull() || m.EnvironmentName.IsUnknown() {
+		// The API skipped the name lookup (eg. on create); keep a
+		// known prior value, else leave it null until the next read.
+		m.EnvironmentName = types.StringNull()
+	}
 	m.Description = types.StringValue(s.Description)
 	if s.Data != nil && !prior.IsNull() {
 		m.Data = types.StringValue(*s.Data)
@@ -79,6 +100,11 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				MarkdownDescription: "The environment (`env_...`) the secret belongs to. Reference a " +
 					"`cicada_environment` resource or data source.",
 				Required: true,
+			},
+			"environment_name": schema.StringAttribute{
+				MarkdownDescription: "The name of the environment the secret belongs to. Read-only; " +
+					"may be null until the next refresh after a create.",
+				Computed: true,
 			},
 			"description": schema.StringAttribute{
 				MarkdownDescription: "An optional description.",
@@ -185,6 +211,10 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 
+	// UpdateSecret responds with the environment name resolved;
+	// UpdateSecretData skips the lookup, so carry it over.
+	envName := secret.EnvironmentName
+
 	dataChanged := !plan.Data.IsNull() && !plan.Data.Equal(state.Data)
 	if dataChanged {
 		body := map[string]any{
@@ -195,6 +225,9 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 			res.Diagnostics.AddError("Failed to update secret data", err.Error())
 			return
 		}
+	}
+	if secret.EnvironmentName == "" {
+		secret.EnvironmentName = envName
 	}
 
 	plan.fromApi(&secret)
