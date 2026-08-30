@@ -5,7 +5,7 @@ use cicada_client::entities::{
 };
 use mogh_auth_server::RequestAuthentication;
 use mogh_error::{
-  AddStatusCodeError as _,
+  AddStatusCode as _, AddStatusCodeError as _,
   anyhow::{Context as _, anyhow},
 };
 
@@ -188,10 +188,14 @@ pub async fn get_client_from_auth(
       match client_type {
         ClientType::User => Err(anyhow!("Not implemented").into()),
         ClientType::Device => {
+          // UNAUTHORIZED so a not yet onboarded periphery knows to
+          // attempt onboarding rather than treating it as a Core
+          // failure.
           let device =
             query::device::find_device_with_public_key(public_key)
               .await?
-              .context("Invalid client credentials")?;
+              .context("Invalid client credentials")
+              .status_code(StatusCode::UNAUTHORIZED)?;
           if device.enabled {
             Ok((Client::Device(device), None))
           } else {
@@ -205,7 +209,8 @@ pub async fn get_client_from_auth(
           let onboarding_key =
             query::onboarding_key::find_onboarding_key_with_public_key(public_key)
               .await?
-              .context("Invalid client credentials")?;
+              .context("Invalid client credentials")
+              .status_code(StatusCode::UNAUTHORIZED)?;
 
           if !onboarding_key.enabled {
             return Err(

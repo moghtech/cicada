@@ -12,7 +12,10 @@ use mogh_config::ConfigLoader;
 use mogh_pki::{RotatableKeyPair, SpkiPublicKey};
 use mogh_secret_file::maybe_read_item_from_file;
 
-use crate::{cicada, options::FilesystemMountOptions};
+use crate::{
+  cicada,
+  options::{EnvironmentMountOptions, FilesystemMountOptions},
+};
 
 /// Should call in startup to ensure Periphery errors without valid private key.
 pub fn periphery_keys() -> &'static RotatableKeyPair {
@@ -84,6 +87,29 @@ pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
 pub fn loaded_filesystem_mount_options()
 -> Option<&'static [FilesystemMountOptions]> {
   FILESYSTEM_MOUNT_OPTIONS.get().map(Vec::as_slice)
+}
+
+/// Parses the configured environment file mounts. Pure config
+/// parsing, no request to Core: the environment references are
+/// passed through to GetEnvironmentEnvFile as given (name or id).
+pub fn environment_mount_options()
+-> &'static [EnvironmentMountOptions] {
+  static ENVIRONMENT_MOUNT_OPTIONS: OnceLock<
+    Vec<EnvironmentMountOptions>,
+  > = OnceLock::new();
+  ENVIRONMENT_MOUNT_OPTIONS
+    .get_or_init(|| {
+      periphery_config()
+        .environments
+        .iter()
+        .flat_map(|environment_spec| {
+          EnvironmentMountOptions::parse(environment_spec)
+            .inspect_err(|e| warn!("Failed to parse options from environment spec: '{environment_spec}' | {e:#}"))
+            .ok()
+        })
+        .collect()
+    })
+    .as_slice()
 }
 
 pub fn periphery_config() -> &'static PeripheryConfig {
@@ -175,6 +201,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       filesystems: env
         .cicada_filesystems
         .unwrap_or(config.filesystems),
+      environments: env
+        .cicada_environments
+        .unwrap_or(config.environments),
       logging: LogConfig {
         level: env
           .cicada_logging_level

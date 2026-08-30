@@ -2966,22 +2966,29 @@ export interface GetEnvironment {
 }
 
 /**
- * Export an environment's local secrets as a `.env` file, one
- * `NAME=value` line per secret, ordered by name. A secret's
- * description is written as `#` comment lines directly above its
- * entry (one line per description line). Values needing it are
- * double quoted, with `\n` style escapes. The file round trips
+ * Export the local secrets of one or more environments as a
+ * merged `.env` file, one `NAME=value` line per secret, ordered
+ * by name. The environments are applied in order: when several
+ * hold the same secret name, the later environment's entry (value
+ * and description) wins. A secret's description is written as `#`
+ * comment lines directly above its entry (one line per
+ * description line). Values needing it are double quoted, with
+ * `\n` style escapes. A single environment's file round trips
  * through [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
  * without changes. Response: [GetEnvironmentEnvFileResponse].
  */
 export interface GetEnvironmentEnvFile {
-	/** The environment id */
-	environment: EnvironmentId;
+	/**
+	 * The environments to export, each by id or name, applied in
+	 * order: later environments win on secret name collisions.
+	 * Must not be empty.
+	 */
+	environments: string[];
 }
 
 /** Response for [GetEnvironmentEnvFile]. */
 export interface GetEnvironmentEnvFileResponse {
-	/** The environment's local secrets in .env syntax. */
+	/** The environments' local secrets in .env syntax. */
 	env_file: string;
 }
 

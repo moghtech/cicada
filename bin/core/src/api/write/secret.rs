@@ -4,8 +4,7 @@ use cicada_client::{
   api::write::{
     BatchDeleteSecrets, CreateSecret, DeleteSecret, RestoreSecret,
     RotateSecretEnvelopeKey, UpdateEnvironmentEnvFile,
-    UpdateEnvironmentEnvFileResponse, UpdateSecret,
-    UpdateSecretData,
+    UpdateEnvironmentEnvFileResponse, UpdateSecret, UpdateSecretData,
   },
   entities::{
     checkpoint::CheckpointTarget,
@@ -255,8 +254,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
     // failure here must not fall through to a spurious rewrite.
     let mut current = Vec::new();
     for secret in
-      query::secret::list_environment_secrets(&environment.id)
-        .await?
+      query::secret::list_environment_secrets(&environment.id).await?
     {
       current.push(decrypt_secret(secret).await?);
     }
@@ -349,16 +347,11 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
             description: entry.description.clone(),
           })
           .await?;
-        create_targets.extend(AuditTarget::id(
-          LogTargetKind::Secret,
-          &secret.id,
-        ));
-        let data = encrypt_data(
-          &key.0,
-          entry.value.as_bytes(),
-          &secret.id.0,
-        )
-        .await?;
+        create_targets
+          .extend(AuditTarget::id(LogTargetKind::Secret, &secret.id));
+        let data =
+          encrypt_data(&key.0, entry.value.as_bytes(), &secret.id.0)
+            .await?;
         query::secret::update_secret_data_checkpointed(
           secret.id.clone(),
           key.clone(),

@@ -221,7 +221,7 @@ pub(super) fn ensure_file_target(
 /// Only entries inside the default mount root are removed, as that
 /// tree is owned by periphery and holds nothing but synced copies.
 /// Anywhere else, a conflicting entry is an error.
-fn clear_conflicts(
+pub(crate) fn clear_conflicts(
   target: &Path,
   want_dir: bool,
   root: &Path,

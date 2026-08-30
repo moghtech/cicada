@@ -1,5 +1,5 @@
-//! Parse and serialize an environment's local secrets in `.env`
-//! file syntax (GetEnvironmentEnvFile / UpdateEnvironmentEnvFile).
+//! Parse and serialize local secrets in `.env` file syntax
+//! (GetEnvironmentEnvFile / UpdateEnvironmentEnvFile).
 //!
 //! `#` comment lines directly above a `NAME=value` line are that
 //! secret's description, one comment line per description line;
@@ -35,9 +35,7 @@ fn bad_request(
 
 /// Parse an env file into entries, in file order. Errors carry the
 /// offending line number and map to BAD_REQUEST.
-pub fn parse(
-  content: &str,
-) -> mogh_error::Result<Vec<EnvFileEntry>> {
+pub fn parse(content: &str) -> mogh_error::Result<Vec<EnvFileEntry>> {
   let mut entries: Vec<EnvFileEntry> = Vec::new();
   let mut comments: Vec<&str> = Vec::new();
   for (idx, raw) in content.lines().enumerate() {

@@ -116,6 +116,45 @@ private_key = "file:/config/keys/periphery.key"
 ## Default: []
 filesystems = []
 
+## Specify environment file mounts: the local secrets of one or more
+## environments written to a file in `.env` syntax, using
+## `environment_names|mount=/path/to/file|uid=$UID|sync=60` syntax.
+##
+## Before the first `|`, one or more environments (by name or id)
+## separated by `,`. They are merged by Core in order, so when several
+## hold the same secret name, the later environment wins. Secret
+## descriptions are written as `#` comments above their entries. The
+## device must be granted read on every listed environment by a policy.
+##
+## After the environments, the order of the parameters does not matter:
+## - `mount` (or `local`): the file to write. Relative paths are relative
+##   to `$default_mount_root`; when omitted the file is
+##   `$default_mount_root/<names joined with '-'>.env`. When the file is
+##   not RAM backed (tmpfs), a warning is logged, as the secrets are then
+##   written to persistent storage.
+## - `uid` / `gid`: owner of the file. Defaults to the periphery user,
+##   `gid` inherits `uid`. The file mode is `0600`.
+## - `sync` (or `interval`): how often the file is re-fetched, like the
+##   filesystem `sync` parameter (default: `default_sync_interval`).
+## - `clear`: whether the file contents are cleared (truncated) on
+##   shutdown, like the filesystem `clear` parameter. Set `clear=false`
+##   to keep the secrets available across periphery restarts.
+##   Default: `true`.
+##
+## Example:
+##
+## ```
+## environments = [
+##   "env1|mount=app1.env",      # writes env1 secrets to /cicada/app1.env
+##   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /cicada/app2.env
+##   "env4|uid=1000|sync=30",    # /cicada/env4.env owned by 1000:1000, re-fetched every 30s
+## ]
+## ```
+## Env: CICADA_ENVIRONMENTS (specs separated by `;` or newlines, since `,`
+##   is used to list environments inside a spec)
+## Default: []
+environments = []
+
 ## The sync interval for tmpfs mounts which do not
 ## specify their own `sync` parameter.
 ## Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.

@@ -12,6 +12,7 @@ use tracing::Instrument;
 use crate::config::{periphery_config, periphery_keys};
 
 mod config;
+mod environment;
 mod filesystem;
 mod mount;
 mod onboard;
@@ -75,8 +76,8 @@ async fn app() -> anyhow::Result<()> {
   .instrument(startup_span)
   .await?;
 
-  // Mount the configured filesystems
-  mount::filesystems().await
+  // Mount the configured filesystems and environment files
+  mount::mounts().await
 }
 
 #[tokio::main]

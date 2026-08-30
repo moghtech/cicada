@@ -47,7 +47,7 @@ export default function EnvFileModal({
 
   const { data, isPending } = useRead(
     "GetEnvironmentEnvFile",
-    { environment },
+    { environments: [environment] },
     { enabled: opened },
   );
 

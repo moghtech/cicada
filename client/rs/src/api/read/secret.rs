@@ -171,21 +171,24 @@ pub type FindSecretResponse = SecretEntity;
 #[utoipa::path(
   post,
   path = "/read/GetEnvironmentEnvFile",
-  description = "Export an environment's local secrets as a .env file",
+  description = "Export local secrets of one or more environments as a merged .env file",
   request_body(content = GetEnvironmentEnvFile),
   responses(
     (status = 200, description = "The env file", body = GetEnvironmentEnvFileResponse),
-    (status = 404, description = "Failed to find environment with given id", body = mogh_error::Serror),
+    (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror),
   ),
 )]
 pub fn get_environment_env_file() {}
 
-/// Export an environment's local secrets as a `.env` file, one
-/// `NAME=value` line per secret, ordered by name. A secret's
-/// description is written as `#` comment lines directly above its
-/// entry (one line per description line). Values needing it are
-/// double quoted, with `\n` style escapes. The file round trips
+/// Export the local secrets of one or more environments as a
+/// merged `.env` file, one `NAME=value` line per secret, ordered
+/// by name. The environments are applied in order: when several
+/// hold the same secret name, the later environment's entry (value
+/// and description) wins. A secret's description is written as `#`
+/// comment lines directly above its entry (one line per
+/// description line). Values needing it are double quoted, with
+/// `\n` style escapes. A single environment's file round trips
 /// through [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
 /// without changes. Response: [GetEnvironmentEnvFileResponse].
 #[typeshare]
@@ -195,8 +198,10 @@ pub fn get_environment_env_file() {}
 #[response(GetEnvironmentEnvFileResponse)]
 #[error(mogh_error::Error)]
 pub struct GetEnvironmentEnvFile {
-  /// The environment id
-  pub environment: EnvironmentId,
+  /// The environments to export, each by id or name, applied in
+  /// order: later environments win on secret name collisions.
+  /// Must not be empty.
+  pub environments: Vec<String>,
 }
 
 /// Response for [GetEnvironmentEnvFile].
@@ -204,7 +209,7 @@ pub struct GetEnvironmentEnvFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct GetEnvironmentEnvFileResponse {
-  /// The environment's local secrets in .env syntax.
+  /// The environments' local secrets in .env syntax.
   pub env_file: String,
 }
 

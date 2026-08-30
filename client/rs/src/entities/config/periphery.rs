@@ -93,6 +93,17 @@ pub struct Env {
     deserialize_with = "deserialize_filesystem_specs"
   )]
   pub cicada_filesystems: Option<Vec<String>>,
+  /// Override `environments`.
+  ///
+  /// Environment file mount specs are separated by `;` (or
+  /// newlines), like `CICADA_FILESYSTEMS`. Eg:
+  /// `CICADA_ENVIRONMENTS="prod|mount=app.env; base,dev|mount=dev.env"`
+  #[serde(
+    alias = "cicada_environment",
+    default,
+    deserialize_with = "deserialize_filesystem_specs"
+  )]
+  pub cicada_environments: Option<Vec<String>>,
   /// Override `default_sync_interval`
   pub cicada_default_sync_interval: Option<String>,
   /// Override `default_mount_root`
@@ -234,21 +245,64 @@ pub struct PeripheryConfig {
   /// Example:
   ///
   /// ```toml
-  /// default_mount_root = "/cicada"
   /// filesystems = [
-  ///   "app1",                                      # mounts app1 to /cicada/app1
-  ///   "app2|mount=relative/path",                  # mounts app2 to /cicada/app2/relative/path
+  ///   "app1",                                      # mounts app1 to /run/cicada/app1
+  ///   "app2|mount=relative/path",                  # mounts app2 to /run/cicada/app2/relative/path
   ///   "app3|mount=/custom/app3",                   # mounts app3 to /custom/app3
   ///   "app4|mount=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
   ///   "app5|mount=/custom/app5|uid=1000|gid=999",  # mounts app5 to /custom/app5 with files owned by UID 1000 and GID 999
-  ///   "app6|kind=fuse",                            # serves app6 over FUSE at /cicada/app6
-  ///   "app7|kind=tmpfs|sync=30",                   # tmpfs at /cicada/app7, resynced every 30s
-  ///   "app8|clear=false",                          # tmpfs at /cicada/app8, contents kept on shutdown
-  ///   "app9|env=base,prod",                        # tmpfs at /cicada/app9 with secrets from 'base', overlaid by 'prod'
+  ///   "app6|kind=fuse|mount=/custom/fuse",         # serves app6 over FUSE at /custom/fuse
+  ///   "app7|kind=tmpfs|sync=30",                   # tmpfs at /run/cicada/app7, resynced every 30s
+  ///   "app8|clear=false",                          # tmpfs at /run/cicada/app8, contents kept on shutdown
+  ///   "app9|env=base,prod",                        # tmpfs at /run/cicada/app9 with secrets from 'base', overlaid by 'prod'
   /// ]
   /// ```
   #[serde(default)]
   pub filesystems: Vec<String>,
+
+  /// Specify environment file mounts: the local secrets of one or
+  /// more environments written to a file in `.env` syntax, using
+  /// `environment_names|mount=/path/to/file|uid=$UID|sync=60` syntax.
+  ///
+  /// Before the first `|`, one or more environments (by name or id)
+  /// separated by `,`. They are merged by Core in order, so when
+  /// several hold the same secret name, the later environment wins.
+  /// Secret descriptions are written as `#` comments above their
+  /// entries. The device must be granted read on every listed
+  /// environment by a policy.
+  ///
+  /// After the environments, the order of the parameters does not
+  /// matter:
+  /// - `mount` (or `local`): the file to write. Relative paths are
+  ///   relative to `$default_mount_root`; when omitted the file is
+  ///   `$default_mount_root/<names joined with '-'>.env`. When the
+  ///   file is not RAM backed (tmpfs), a warning is logged, as the
+  ///   secrets are then written to persistent storage.
+  /// - `uid` / `gid`: owner of the file. Defaults to the periphery
+  ///   user, `gid` inherits `uid`. The file mode is `0600`.
+  /// - `sync` (or `interval`): how often the file is re-fetched,
+  ///   like the filesystem `sync` parameter
+  ///   (default: `default_sync_interval`).
+  /// - `clear`: whether the file contents are cleared (truncated)
+  ///   on shutdown, like the filesystem `clear` parameter. Set
+  ///   `clear=false` to keep the secrets available across periphery
+  ///   restarts (default: `true`).
+  ///
+  /// When passing environment file mounts through the
+  /// `CICADA_ENVIRONMENTS` env var, separate the specs with `;`
+  /// (or newlines).
+  ///
+  /// Example:
+  ///
+  /// ```toml
+  /// environments = [
+  ///   "env1|mount=app1.env",      # writes env1 secrets to /run/cicada/app1.env
+  ///   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
+  ///   "env4|uid=1000|sync=30",    # /run/cicada/env4.env owned by 1000:1000, re-fetched every 30s
+  /// ]
+  /// ```
+  #[serde(default)]
+  pub environments: Vec<String>,
 
   /// The sync interval for tmpfs mounts which do not
   /// specify their own `sync` parameter.
@@ -352,6 +406,7 @@ impl Default for PeripheryConfig {
       default_mount_root_group: Default::default(),
       default_sync_interval: default_sync_interval(),
       filesystems: Default::default(),
+      environments: Default::default(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       unsafe_unsanitized_startup_config: Default::default(),
@@ -384,6 +439,7 @@ impl PeripheryConfig {
       default_mount_root_group: self.default_mount_root_group.clone(),
       default_sync_interval: self.default_sync_interval.clone(),
       filesystems: self.filesystems.clone(),
+      environments: self.environments.clone(),
       logging: self.logging.clone(),
       pretty_startup_config: self.pretty_startup_config,
       unsafe_unsanitized_startup_config: self
@@ -437,6 +493,24 @@ mod tests {
     let env: super::Env =
       envy::from_iter(Vec::<(String, String)>::new()).unwrap();
     assert!(env.cicada_filesystems.is_none());
+    assert!(env.cicada_environments.is_none());
+  }
+
+  #[test]
+  fn env_var_parses_environment_specs() {
+    let env: super::Env = envy::from_iter([(
+      "CICADA_ENVIRONMENTS".to_string(),
+      "prod|mount=app.env; base,dev|mount=dev.env|uid=1000"
+        .to_string(),
+    )])
+    .unwrap();
+    assert_eq!(
+      env.cicada_environments.unwrap(),
+      vec![
+        "prod|mount=app.env".to_string(),
+        "base,dev|mount=dev.env|uid=1000".to_string()
+      ]
+    );
   }
 
   #[test]

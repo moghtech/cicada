@@ -10,14 +10,60 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use anyhow::Context as _;
 
 use crate::{
-  config::{filesystem_mount_options, periphery_config},
-  options::FilesystemMountOptions,
+  config::{
+    environment_mount_options, filesystem_mount_options,
+    periphery_config,
+  },
+  options::{EnvironmentMountOptions, FilesystemMountOptions},
 };
+
+/// One configured mount of either kind, as loaded into the static
+/// option slices: filesystems (tmpfs / fuse) and environment files.
+#[derive(Clone, Copy)]
+enum Mount {
+  Filesystem(&'static FilesystemMountOptions),
+  Environment(&'static EnvironmentMountOptions),
+}
+
+impl Mount {
+  /// Display label for logs, eg. `filesystem app1`.
+  fn label(&self) -> String {
+    match self {
+      Mount::Filesystem(options) => {
+        format!("filesystem {}", options.name)
+      }
+      Mount::Environment(options) => {
+        format!("environment file {}", options.name)
+      }
+    }
+  }
+
+  fn mountpoint(&self) -> &'static Path {
+    match self {
+      Mount::Filesystem(options) => &options.local_mountpoint,
+      Mount::Environment(options) => &options.local_mountpoint,
+    }
+  }
+
+  /// Mounts and blocks until unmounted (fuse) or shutdown
+  /// (tmpfs, environment files).
+  fn run(&self) -> anyhow::Result<()> {
+    match self {
+      Mount::Filesystem(options) => {
+        crate::filesystem::mount((*options).clone())
+      }
+      Mount::Environment(options) => {
+        crate::environment::mount(options)
+      }
+    }
+  }
+}
 
 /// Creates the default mount root if missing and applies the
 /// configured permissions to it.
 fn ensure_mount_root(
   all_options: &[FilesystemMountOptions],
+  environment_options: &[EnvironmentMountOptions],
 ) -> anyhow::Result<()> {
   use std::os::unix::fs::PermissionsExt as _;
 
@@ -29,11 +75,15 @@ fn ensure_mount_root(
   // exactly that, so without an explicit perm the root opens up
   // just enough (execute only, no listing) when any mount needs it.
   let own_uid = unsafe { libc::getuid() };
-  let needs_traversal = all_options.iter().any(|options| {
-    let other_uid = options.uid.is_some_and(|uid| uid != own_uid);
-    (other_uid || !options.allow.is_empty())
-      && options.local_mountpoint.starts_with(root)
-  });
+  let needs_traversal =
+    all_options.iter().any(|options| {
+      let other_uid = options.uid.is_some_and(|uid| uid != own_uid);
+      (other_uid || !options.allow.is_empty())
+        && options.local_mountpoint.starts_with(root)
+    }) || environment_options.iter().any(|options| {
+      options.uid.is_some_and(|uid| uid != own_uid)
+        && options.local_mountpoint.starts_with(root)
+    });
 
   let perm = match config.default_mount_root_perm.trim() {
     "" if needs_traversal => 0o711,
@@ -125,10 +175,7 @@ fn root_entry(
 /// an earlier configuration and which no configured filesystem uses
 /// any more, then records the current set. Failures are logged and
 /// retried on the next start, they never block mounting.
-fn prune_stale_mounts(
-  root: &Path,
-  all_options: &[FilesystemMountOptions],
-) {
+fn prune_stale_mounts(root: &Path, mounts: &[Mount]) {
   let manifest = root.join(MOUNTS_MANIFEST);
   let previous = match std::fs::read_to_string(&manifest) {
     Ok(contents) => contents
@@ -147,9 +194,9 @@ fn prune_stale_mounts(
     }
   };
 
-  let mut current = all_options
+  let mut current = mounts
     .iter()
-    .filter_map(|options| root_entry(root, &options.local_mountpoint))
+    .filter_map(|mount| root_entry(root, mount.mountpoint()))
     .collect::<std::collections::BTreeSet<_>>();
 
   let stale =
@@ -273,70 +320,71 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// so the next failure starts back at INITIAL_BACKOFF.
 const BACKOFF_RESET_AFTER: Duration = Duration::from_secs(15);
 
-pub async fn filesystems() -> anyhow::Result<()> {
-  // Each task resolves to whether it gave up on its filesystem.
+pub async fn mounts() -> anyhow::Result<()> {
+  // Each task resolves to whether it gave up on its mount.
   let mut handles =
     FuturesUnordered::<tokio::task::JoinHandle<bool>>::new();
 
   let all_options =
     tokio::task::spawn_blocking(filesystem_mount_options).await?;
+  let environment_options = environment_mount_options();
 
-  tokio::task::spawn_blocking(|| {
-    ensure_mount_root(all_options)?;
-    prune_stale_mounts(
-      &periphery_config().default_mount_root,
-      all_options,
-    );
-    anyhow::Ok(())
-  })
-  .await??;
+  let mounts = all_options
+    .iter()
+    .map(Mount::Filesystem)
+    .chain(environment_options.iter().map(Mount::Environment))
+    .collect::<Vec<_>>();
 
-  for (i, options) in all_options.iter().enumerate() {
-    if let Some(other) =
-      all_options.iter().enumerate().find(|(other_i, other)| {
+  {
+    let mounts = mounts.clone();
+    tokio::task::spawn_blocking(move || {
+      ensure_mount_root(all_options, environment_options)?;
+      prune_stale_mounts(
+        &periphery_config().default_mount_root,
+        &mounts,
+      );
+      anyhow::Ok(())
+    })
+    .await??;
+  }
+
+  for (i, mount) in mounts.iter().enumerate() {
+    if let Some((_, other)) =
+      mounts.iter().enumerate().find(|(other_i, other)| {
         *other_i != i
-          && options
-            .local_mountpoint
-            .starts_with(&other.local_mountpoint)
-          && (options.local_mountpoint != other.local_mountpoint
+          && mount.mountpoint().starts_with(other.mountpoint())
+          && (mount.mountpoint() != other.mountpoint()
             || *other_i < i)
       })
     {
       error!(
-        "Refusing to mount filesystem {} at {:?} | It is nested inside (or duplicates) the mountpoint {:?} of filesystem {}",
-        options.name,
-        options.local_mountpoint,
-        other.1.local_mountpoint,
-        other.1.name
+        "Refusing to mount {} at {:?} | It is nested inside (or duplicates) the mountpoint {:?} of {}",
+        mount.label(),
+        mount.mountpoint(),
+        other.mountpoint(),
+        other.label()
       );
       continue;
     }
 
+    let mount = *mount;
     handles.push(tokio::task::spawn_blocking(move || {
+      let label = mount.label();
       let mut backoff = INITIAL_BACKOFF;
       loop {
         let mounted_at = Instant::now();
 
-        if let Err(e) = crate::filesystem::mount(options.clone()) {
+        if let Err(e) = mount.run() {
           if e
             .downcast_ref::<crate::filesystem::Unrecoverable>()
             .is_some()
           {
-            error!(
-              "Giving up on filesystem {} | {e:#}",
-              options.name
-            );
+            error!("Giving up on {label} | {e:#}");
             return true;
           }
-          error!(
-            "Failed to mount filesystem {} | {e:#}",
-            options.name
-          )
+          error!("Failed to mount {label} | {e:#}")
         } else if !crate::SHOULD_SHUTDOWN.load(Ordering::SeqCst) {
-          warn!(
-            "Filesystem {} mount has finished unexpectedly",
-            options.name
-          )
+          warn!("Mount of {label} has finished unexpectedly")
         }
 
         if crate::SHOULD_SHUTDOWN.load(Ordering::SeqCst) {
@@ -349,11 +397,7 @@ pub async fn filesystems() -> anyhow::Result<()> {
           backoff = INITIAL_BACKOFF;
         }
 
-        info!(
-          "Remounting filesystem {} in {}s",
-          options.name,
-          backoff.as_secs()
-        );
+        info!("Remounting {label} in {}s", backoff.as_secs());
 
         if crate::sleep_unless_shutdown(backoff) {
           return false;
@@ -375,11 +419,11 @@ pub async fn filesystems() -> anyhow::Result<()> {
   }
 
   if crate::should_shutdown() {
-    info!("All filesystem tasks have stopped");
+    info!("All mount tasks have stopped");
     Ok(())
   } else if given_up > 0 {
     Err(anyhow::anyhow!(
-      "{given_up} filesystem(s) could not be mounted, exiting"
+      "{given_up} mount(s) could not be set up, exiting"
     ))
   } else {
     info!("No mounts are active, exiting...");
@@ -413,6 +457,15 @@ mod tests {
     }
   }
 
+  /// Leaks the options into [Mount]s: prune_stale_mounts takes the
+  /// static mounts list at runtime.
+  fn mounts(options: Vec<FilesystemMountOptions>) -> Vec<Mount> {
+    Box::leak(options.into_boxed_slice())
+      .iter()
+      .map(Mount::Filesystem)
+      .collect()
+  }
+
   #[test]
   fn prunes_only_previously_recorded_mounts() {
     let root = std::env::temp_dir()
@@ -421,10 +474,10 @@ mod tests {
     std::fs::create_dir_all(&root).unwrap();
 
     // First start: app1 and app2 configured.
-    let first = [
+    let first = mounts(vec![
       options(root.join("app1")),
       options(root.join("app2/sub/config.yaml")),
-    ];
+    ]);
     std::fs::create_dir_all(root.join("app1")).unwrap();
     std::fs::create_dir_all(root.join("app2/sub")).unwrap();
     // Something periphery did not create.
@@ -438,7 +491,7 @@ mod tests {
     );
 
     // Second start: app1 moved to a custom path, app2 dropped.
-    let second = [options(PathBuf::from("/custom/app1"))];
+    let second = mounts(vec![options(PathBuf::from("/custom/app1"))]);
     prune_stale_mounts(&root, &second);
     assert!(!root.join("app1").exists());
     assert!(!root.join("app2").exists());

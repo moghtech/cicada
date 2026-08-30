@@ -205,9 +205,22 @@ impl ReadRequest {
       // values or file / checkpoint contents.
       GetSecret(r) => AuditTarget::id(Secret, &r.id),
       // The env file export carries every decrypted secret value
-      // in the environment: one record targeting the environment.
+      // of every listed environment: one record per environment,
+      // by id when the reference is one, by name otherwise.
       GetEnvironmentEnvFile(r) => {
-        AuditTarget::id(Environment, &r.environment)
+        use cicada_client::entities::environment::EnvironmentId;
+        return Some(
+          r.environments
+            .iter()
+            .filter_map(|environment| {
+              AuditTarget::id(
+                Environment,
+                &EnvironmentId(environment.clone()),
+              )
+              .or_else(|| AuditTarget::name(Environment, environment))
+            })
+            .collect(),
+        );
       }
       FindSecret(r) => {
         return Some(

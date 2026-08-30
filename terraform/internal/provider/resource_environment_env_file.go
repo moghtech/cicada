@@ -109,7 +109,7 @@ func (r *environmentEnvFileResource) apply(ctx context.Context, m *environmentEn
 // env file, JSON encoded for the private state.
 func (r *environmentEnvFileResource) snapshot(ctx context.Context, environment string) ([]byte, error) {
 	var remote client.EnvFile
-	if err := r.client.Read(ctx, "GetEnvironmentEnvFile", map[string]any{"environment": environment}, &remote); err != nil {
+	if err := r.client.Read(ctx, "GetEnvironmentEnvFile", map[string]any{"environments": []string{environment}}, &remote); err != nil {
 		return nil, fmt.Errorf("failed to read back env file: %w", err)
 	}
 	snapshot, err := json.Marshal(remote.EnvFile)
@@ -143,7 +143,7 @@ func (r *environmentEnvFileResource) Read(ctx context.Context, req resource.Read
 
 	var remote client.EnvFile
 	if err := r.client.Read(ctx, "GetEnvironmentEnvFile",
-		map[string]any{"environment": state.Environment.ValueString()}, &remote); err != nil {
+		map[string]any{"environments": []string{state.Environment.ValueString()}}, &remote); err != nil {
 		if client.IsNotFound(err) {
 			res.State.RemoveResource(ctx)
 			return
