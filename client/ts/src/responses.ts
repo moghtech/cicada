@@ -53,6 +53,7 @@ export type ReadResponses = {
   GetSecret: Types.GetSecretResponse;
   GetSecretInfo: Types.GetSecretInfoResponse;
   FindSecret: Types.FindSecretResponse;
+  GetEnvironmentEnvFile: Types.GetEnvironmentEnvFileResponse;
   ListArchivedSecrets: Types.ListArchivedSecretsResponse;
 
   // ==== SECRET PROVIDER ====
@@ -141,6 +142,7 @@ export type WriteResponses = {
   CreateSecret: Types.CreateSecretResponse;
   UpdateSecret: Types.UpdateSecretResponse;
   UpdateSecretData: Types.UpdateSecretDataResponse;
+  UpdateEnvironmentEnvFile: Types.UpdateEnvironmentEnvFileResponse;
   RotateSecretEnvelopeKey: Types.RotateSecretEnvelopeKeyResponse;
   DeleteSecret: Types.DeleteSecretResponse;
   BatchDeleteSecrets: Types.BatchDeleteSecretsResponse;

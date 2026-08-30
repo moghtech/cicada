@@ -8,6 +8,7 @@ import {
 } from "mogh_ui";
 import CreateSecret from "@/create/secret";
 import EditSecretModal from "@/components/edit-secret-modal";
+import EnvFileModal from "@/components/env-file-modal";
 import {
   useInvalidate,
   useListParams,
@@ -279,7 +280,13 @@ export default function SecretsPage({
             </>
           }
         />
-        {!environment && (
+
+        {environment ? (
+          <EnvFileModal
+            environment={environment}
+            write={canWrite(environment)}
+          />
+        ) : (
           <EnvironmentMultiSelector
             value={environments}
             onChange={setEnvironments}

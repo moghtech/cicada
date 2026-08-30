@@ -137,6 +137,7 @@ func (p *cicadaProvider) Resources(_ context.Context) []func() resource.Resource
 		newFilesystemResource,
 		newNodeResource,
 		newEnvironmentResource,
+		newEnvironmentEnvFileResource,
 		newSecretResource,
 		newSecretProviderResource,
 		newSecretMappingResource,

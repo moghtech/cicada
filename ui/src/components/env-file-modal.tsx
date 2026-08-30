@@ -1,0 +1,158 @@
+import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import {
+  Button,
+  Center,
+  Checkbox,
+  Group,
+  Loader,
+  Modal,
+  Stack,
+  Text,
+} from "@mantine/core";
+import { useDisclosure } from "@mantine/hooks";
+import { notifications } from "@mantine/notifications";
+import { useState } from "react";
+import { ICONS } from "@/lib/icons";
+import { MonacoEditor } from "mogh_ui";
+import { Types } from "cicada_client";
+
+/** Summarize an applied env file edit for the notification. */
+function summary(res: Types.UpdateEnvironmentEnvFileResponse) {
+  const parts = [
+    res.created.length && `${res.created.length} created`,
+    res.updated.length && `${res.updated.length} updated`,
+    res.deleted.length && `${res.deleted.length} deleted`,
+  ].filter(Boolean);
+  if (!parts.length) {
+    return "No secrets changed.";
+  }
+  return `Applied env file: ${parts.join(", ")} (${res.unchanged.length} unchanged).`;
+}
+
+/** Bulk edit an environment's local secrets as a .env file.
+ * Comment lines directly above an entry are the secret's
+ * description. Only secrets whose value or description actually
+ * changed are written (and audited); removed lines only delete
+ * their secrets when the checkbox opts in. */
+export default function EnvFileModal({
+  environment,
+  write,
+}: {
+  environment: string;
+  /** Without write access the modal only displays the file. */
+  write: boolean;
+}) {
+  const [opened, { open, close }] = useDisclosure(false);
+  const inv = useInvalidate();
+
+  const { data, isPending } = useRead(
+    "GetEnvironmentEnvFile",
+    { environment },
+    { enabled: opened },
+  );
+
+  const [edited, setEdited] = useState<string | undefined>(undefined);
+  const [deleteUnlisted, setDeleteUnlisted] = useState(false);
+
+  const reset = () => {
+    setEdited(undefined);
+    setDeleteUnlisted(false);
+  };
+
+  const { mutate: updateEnvFile, isPending: saving } = useWrite(
+    "UpdateEnvironmentEnvFile",
+    {
+      onSuccess: (res) => {
+        notifications.show({ message: summary(res), color: "green" });
+        inv(
+          ["ListSecrets"],
+          ["GetSecret"],
+          ["GetEnvironment"],
+          ["GetEnvironmentEnvFile", { environment }],
+        );
+        reset();
+        close();
+      },
+    },
+  );
+
+  return (
+    <>
+      <Modal
+        opened={opened}
+        onClose={() => {
+          reset();
+          close();
+        }}
+        title={
+          <Group align="center">
+            <Text fz="lg">Secrets as .env</Text>
+            {!write && (
+              <Text fz="md" c="dimmed">
+                View only
+              </Text>
+            )}
+          </Group>
+        }
+        size="xl"
+      >
+        {isPending || saving ? (
+          <Center py="xl">
+            <Loader />
+          </Center>
+        ) : (
+          <Stack>
+            <Text c="dimmed" fz="sm">
+              One NAME=value line per secret. # comments directly above a line
+              are that secret's description. Only secrets that actually changed
+              are written.
+            </Text>
+            <MonacoEditor
+              language="key_value"
+              value={edited ?? data?.env_file ?? ""}
+              onValueChange={write ? setEdited : undefined}
+              readOnly={!write}
+              minHeight={300}
+              maxHeightProportion={0.6}
+            />
+            {write && (
+              <Group justify="space-between" align="center">
+                <Checkbox
+                  label="Delete secrets missing from the file"
+                  description="Deleted secrets move to the Archive."
+                  checked={deleteUnlisted}
+                  onChange={(e) => setDeleteUnlisted(e.currentTarget.checked)}
+                />
+                <Button
+                  leftSection={<ICONS.Save size="1rem" />}
+                  onClick={() =>
+                    updateEnvFile({
+                      environment,
+                      env_file: edited ?? data?.env_file ?? "",
+                      delete_unlisted: deleteUnlisted,
+                    })
+                  }
+                  loading={saving}
+                  disabled={edited === undefined && !deleteUnlisted}
+                >
+                  Save
+                </Button>
+              </Group>
+            )}
+          </Stack>
+        )}
+      </Modal>
+
+      <Button
+        variant="light"
+        leftSection={<ICONS.File size="1rem" />}
+        onClick={() => {
+          reset();
+          open();
+        }}
+      >
+        {write ? "Edit as .env" : "View as .env"}
+      </Button>
+    </>
+  );
+}

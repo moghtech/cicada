@@ -199,3 +199,18 @@ type Environment struct {
 type Version struct {
 	Version string `json:"version"`
 }
+
+// EnvFile is the response of GetEnvironmentEnvFile: an environment's
+// local secrets rendered in .env syntax.
+type EnvFile struct {
+	EnvFile string `json:"env_file"`
+}
+
+// EnvFileChanges is the response of UpdateEnvironmentEnvFile: the
+// secret names each part of the bulk edit touched.
+type EnvFileChanges struct {
+	Created   []string `json:"created"`
+	Updated   []string `json:"updated"`
+	Deleted   []string `json:"deleted"`
+	Unchanged []string `json:"unchanged"`
+}

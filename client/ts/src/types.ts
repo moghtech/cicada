@@ -2965,6 +2965,26 @@ export interface GetEnvironment {
 	environment: string;
 }
 
+/**
+ * Export an environment's local secrets as a `.env` file, one
+ * `NAME=value` line per secret, ordered by name. A secret's
+ * description is written as `#` comment lines directly above its
+ * entry (one line per description line). Values needing it are
+ * double quoted, with `\n` style escapes. The file round trips
+ * through [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
+ * without changes. Response: [GetEnvironmentEnvFileResponse].
+ */
+export interface GetEnvironmentEnvFile {
+	/** The environment id */
+	environment: EnvironmentId;
+}
+
+/** Response for [GetEnvironmentEnvFile]. */
+export interface GetEnvironmentEnvFileResponse {
+	/** The environment's local secrets in .env syntax. */
+	env_file: string;
+}
+
 /** Get a specific filesystem by id or name. Response: [GetFilesystemResponse]. */
 export interface GetFilesystem {
 	/** Filesystem id or name */
@@ -4171,6 +4191,46 @@ export interface UpdateEnvironment {
 	encryption_key?: EncryptionKeyId;
 }
 
+/**
+ * Bulk edit an environment's local secrets using `.env` file
+ * syntax. Response: [UpdateEnvironmentEnvFileResponse].
+ * 
+ * Each `NAME=value` line is one secret; `#` comment lines directly
+ * above it are its description (one comment line per description
+ * line, reset by blank lines). Secrets new to the environment are
+ * created, existing ones only written — and audited — when their
+ * value or description actually changed. Secrets missing from the
+ * file are left alone unless `delete_unlisted` is set, which
+ * deletes them with the usual archive-before-delete semantics.
+ */
+export interface UpdateEnvironmentEnvFile {
+	/** The environment the env file applies to. */
+	environment: EnvironmentId;
+	/** The environment's local secrets in .env syntax. */
+	env_file: string;
+	/**
+	 * Also delete the environment's secrets missing from the file
+	 * (archive-before-delete). Default: `false`, unlisted secrets
+	 * are left alone.
+	 */
+	delete_unlisted?: boolean;
+}
+
+/**
+ * Response for [UpdateEnvironmentEnvFile]: the names of the
+ * secrets each part of the edit touched.
+ */
+export interface UpdateEnvironmentEnvFileResponse {
+	/** Secrets created by this edit. */
+	created: string[];
+	/** Secrets whose value and/or description changed. */
+	updated: string[];
+	/** Secrets deleted (or archived) via `delete_unlisted`. */
+	deleted: string[];
+	/** Secrets in the file left untouched: nothing changed. */
+	unchanged: string[];
+}
+
 /** Update a filesystem. Response: [UpdateFilesystemResponse]. */
 export interface UpdateFilesystem {
 	/** The filesystem ID */
@@ -4603,6 +4663,7 @@ export type ReadRequest =
 	| { type: "GetSecret", params: GetSecret }
 	| { type: "GetSecretInfo", params: GetSecretInfo }
 	| { type: "FindSecret", params: FindSecret }
+	| { type: "GetEnvironmentEnvFile", params: GetEnvironmentEnvFile }
 	| { type: "ListArchivedSecrets", params: ListArchivedSecrets }
 	| { type: "ListSecretMappings", params: ListSecretMappings }
 	| { type: "GetSecretMapping", params: GetSecretMapping }
@@ -4717,6 +4778,7 @@ export type WriteRequest =
 	| { type: "CreateSecret", params: CreateSecret }
 	| { type: "UpdateSecret", params: UpdateSecret }
 	| { type: "UpdateSecretData", params: UpdateSecretData }
+	| { type: "UpdateEnvironmentEnvFile", params: UpdateEnvironmentEnvFile }
 	| { type: "RotateSecretEnvelopeKey", params: RotateSecretEnvelopeKey }
 	| { type: "DeleteSecret", params: DeleteSecret }
 	| { type: "BatchDeleteSecrets", params: BatchDeleteSecrets }

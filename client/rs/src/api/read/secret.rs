@@ -170,6 +170,49 @@ pub type FindSecretResponse = SecretEntity;
 #[cfg(feature = "utoipa")]
 #[utoipa::path(
   post,
+  path = "/read/GetEnvironmentEnvFile",
+  description = "Export an environment's local secrets as a .env file",
+  request_body(content = GetEnvironmentEnvFile),
+  responses(
+    (status = 200, description = "The env file", body = GetEnvironmentEnvFileResponse),
+    (status = 404, description = "Failed to find environment with given id", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn get_environment_env_file() {}
+
+/// Export an environment's local secrets as a `.env` file, one
+/// `NAME=value` line per secret, ordered by name. A secret's
+/// description is written as `#` comment lines directly above its
+/// entry (one line per description line). Values needing it are
+/// double quoted, with `\n` style escapes. The file round trips
+/// through [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
+/// without changes. Response: [GetEnvironmentEnvFileResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetEnvironmentEnvFileResponse)]
+#[error(mogh_error::Error)]
+pub struct GetEnvironmentEnvFile {
+  /// The environment id
+  pub environment: EnvironmentId,
+}
+
+/// Response for [GetEnvironmentEnvFile].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct GetEnvironmentEnvFileResponse {
+  /// The environment's local secrets in .env syntax.
+  pub env_file: String,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
   path = "/read/ListArchivedSecrets",
   description = "List archived secrets",
   request_body(content = ListArchivedSecrets),

@@ -11,6 +11,7 @@ mod clients;
 mod config;
 mod db;
 mod encryption;
+mod env_file;
 mod filesystem_providers;
 mod interpolate;
 mod permission;

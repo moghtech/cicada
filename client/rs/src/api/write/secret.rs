@@ -137,6 +137,66 @@ pub type UpdateSecretDataResponse = SecretEntity;
 #[cfg(feature = "utoipa")]
 #[utoipa::path(
   post,
+  path = "/write/UpdateEnvironmentEnvFile",
+  description = "Bulk edit an environment's local secrets using .env file syntax",
+  request_body(content = UpdateEnvironmentEnvFile),
+  responses(
+    (status = 200, description = "The applied changes", body = UpdateEnvironmentEnvFileResponse),
+    (status = 400, description = "Invalid env file", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn update_environment_env_file() {}
+
+/// Bulk edit an environment's local secrets using `.env` file
+/// syntax. Response: [UpdateEnvironmentEnvFileResponse].
+///
+/// Each `NAME=value` line is one secret; `#` comment lines directly
+/// above it are its description (one comment line per description
+/// line, reset by blank lines). Secrets new to the environment are
+/// created, existing ones only written — and audited — when their
+/// value or description actually changed. Secrets missing from the
+/// file are left alone unless `delete_unlisted` is set, which
+/// deletes them with the usual archive-before-delete semantics.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(UpdateEnvironmentEnvFileResponse)]
+#[error(mogh_error::Error)]
+pub struct UpdateEnvironmentEnvFile {
+  /// The environment the env file applies to.
+  pub environment: EnvironmentId,
+  /// The environment's local secrets in .env syntax.
+  pub env_file: String,
+  /// Also delete the environment's secrets missing from the file
+  /// (archive-before-delete). Default: `false`, unlisted secrets
+  /// are left alone.
+  #[serde(default)]
+  pub delete_unlisted: bool,
+}
+
+/// Response for [UpdateEnvironmentEnvFile]: the names of the
+/// secrets each part of the edit touched.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UpdateEnvironmentEnvFileResponse {
+  /// Secrets created by this edit.
+  pub created: Vec<String>,
+  /// Secrets whose value and/or description changed.
+  pub updated: Vec<String>,
+  /// Secrets deleted (or archived) via `delete_unlisted`.
+  pub deleted: Vec<String>,
+  /// Secrets in the file left untouched: nothing changed.
+  pub unchanged: Vec<String>,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
   path = "/write/RotateSecretEnvelopeKey",
   description = "Rotate a secret's envelope key",
   request_body(content = RotateSecretEnvelopeKey),

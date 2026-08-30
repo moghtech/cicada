@@ -54,6 +54,7 @@ use crate::api::write;
     write::create_secret,
     write::update_secret,
     write::update_secret_data,
+    write::update_environment_env_file,
     write::rotate_secret_envelope_key,
     write::delete_secret,
     write::batch_delete_secrets,

@@ -54,6 +54,25 @@ resource "cicada_secret" "db_password" {
   data        = "hunter2"
 }
 
+# Bulk manage local secrets from a .env file — typically a
+# gitignored file next to the configuration:
+#   env_file = file("${path.module}/.env")
+# Comment lines directly above an entry are its description. Only
+# secrets whose value or description actually changed are written.
+resource "cicada_environment_env_file" "prod" {
+  environment = cicada_environment.prod.id
+  env_file    = <<-EOT
+    API_URL=https://api.example.com
+
+    # Signing key for session tokens
+    SESSION_KEY="s3cr3t value"
+  EOT
+  # true makes the file authoritative: secrets missing from it are
+  # deleted. Keep false alongside cicada_secret resources like
+  # DB_PASSWORD above, which the file must not touch.
+  delete_unlisted = false
+}
+
 # Resolve names from an external secret manager during interpolation.
 # The provider is the connection (endpoint + credential); each
 # cicada_secret_mapping picks a remote location (mode + path) and the

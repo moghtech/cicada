@@ -1,6 +1,6 @@
 use cicada_client::api::read::{
-  FindSecret, GetSecret, GetSecretInfo, ListArchivedSecrets,
-  ListSecrets,
+  FindSecret, GetEnvironmentEnvFile, GetEnvironmentEnvFileResponse,
+  GetSecret, GetSecretInfo, ListArchivedSecrets, ListSecrets,
 };
 use cicada_client::entities::environment::EnvironmentId;
 use mogh_resolver::Resolve;
@@ -68,6 +68,37 @@ impl Resolve<ReadArgs> for FindSecret {
       .await?;
     let secret = query::secret::find_secret(&self).await?;
     decrypt_secret(secret).await
+  }
+}
+
+impl Resolve<ReadArgs> for GetEnvironmentEnvFile {
+  async fn resolve(
+    self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    ensure_client_secret_permission(client, &self.environment, false)
+      .await?;
+    // The environment must exist and be active.
+    let environment =
+      query::environment::get_environment(&self.environment.0)
+        .await?;
+    let secrets =
+      query::secret::list_environment_secrets(&environment.id)
+        .await?;
+    // Decrypt strictly: silently exporting a secret without its
+    // value would corrupt a later import round trip.
+    let mut entries = Vec::with_capacity(secrets.len());
+    for secret in secrets {
+      let secret = decrypt_secret(secret).await?;
+      entries.push(crate::env_file::EnvFileEntry {
+        name: secret.name,
+        value: secret.data.unwrap_or_default(),
+        description: secret.description,
+      });
+    }
+    Ok(GetEnvironmentEnvFileResponse {
+      env_file: crate::env_file::serialize(entries)?,
+    })
   }
 }
 

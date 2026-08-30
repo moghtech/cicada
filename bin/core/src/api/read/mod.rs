@@ -107,6 +107,7 @@ enum ReadRequest {
   GetSecret(GetSecret),
   GetSecretInfo(GetSecretInfo),
   FindSecret(FindSecret),
+  GetEnvironmentEnvFile(GetEnvironmentEnvFile),
   ListArchivedSecrets(ListArchivedSecrets),
 
   // ==== SECRET MAPPING ====
@@ -203,6 +204,11 @@ impl ReadRequest {
       // Content reads: the response carries decrypted secret
       // values or file / checkpoint contents.
       GetSecret(r) => AuditTarget::id(Secret, &r.id),
+      // The env file export carries every decrypted secret value
+      // in the environment: one record targeting the environment.
+      GetEnvironmentEnvFile(r) => {
+        AuditTarget::id(Environment, &r.environment)
+      }
       FindSecret(r) => {
         return Some(
           [

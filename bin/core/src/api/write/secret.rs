@@ -1,12 +1,18 @@
+use std::collections::{HashMap, HashSet};
+
 use cicada_client::{
   api::write::{
     BatchDeleteSecrets, CreateSecret, DeleteSecret, RestoreSecret,
-    RotateSecretEnvelopeKey, UpdateSecret, UpdateSecretData,
+    RotateSecretEnvelopeKey, UpdateEnvironmentEnvFile,
+    UpdateEnvironmentEnvFileResponse, UpdateSecret,
+    UpdateSecretData,
   },
   entities::{
     checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
     environment::{EnvironmentId, EnvironmentRecord},
+    log::{LogOperation, LogTargetKind},
+    secret::SecretEntity,
   },
 };
 use mogh_error::{
@@ -16,7 +22,10 @@ use mogh_error::{
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
+  api::{
+    audit::{self, AuditTarget},
+    write::{WriteArgs, WriteRequestMethod},
+  },
   db::query::{
     self, checkpoint::CreateCheckpointQuery,
     secret::CreateSecretQuery,
@@ -25,6 +34,7 @@ use crate::{
     decrypt_secret, decrypt_secrets, encrypt_data, encryption_keys,
     rotate_envelope_key, rotate_secret_onto_key,
   },
+  env_file,
   permission::{
     ensure_client_secret_permission, ensure_client_secret_permissions,
   },
@@ -220,6 +230,244 @@ impl Resolve<WriteArgs> for UpdateSecretData {
     .await?;
 
     decrypt_secret(secret).await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let entries = env_file::parse(&self.env_file)?;
+
+    ensure_client_secret_permission(client, &self.environment, true)
+      .await?;
+
+    // The environment must exist and be active.
+    let environment =
+      query::environment::get_environment(&self.environment.0)
+        .await?;
+
+    // The environment's current secrets, decrypted strictly: a
+    // value that cannot be decrypted cannot be diffed, and a
+    // failure here must not fall through to a spurious rewrite.
+    let mut current = Vec::new();
+    for secret in
+      query::secret::list_environment_secrets(&environment.id)
+        .await?
+    {
+      current.push(decrypt_secret(secret).await?);
+    }
+
+    // Diff the file against the environment. Only actual changes
+    // turn into writes (and audit records) below.
+    let by_name: HashMap<&str, &SecretEntity> = current
+      .iter()
+      .map(|secret| (secret.name.as_str(), secret))
+      .collect();
+    let mut creates = Vec::new();
+    let mut updates = Vec::new();
+    let mut unchanged = Vec::new();
+    for entry in &entries {
+      match by_name.get(entry.name.as_str()) {
+        None => creates.push(entry),
+        Some(secret) => {
+          let value_changed =
+            secret.data.as_deref().unwrap_or_default() != entry.value;
+          let description_changed =
+            secret.description != entry.description;
+          if value_changed || description_changed {
+            updates.push((
+              entry,
+              *secret,
+              value_changed,
+              description_changed,
+            ));
+          } else {
+            unchanged.push(entry.name.clone());
+          }
+        }
+      }
+    }
+    let deletes: Vec<&SecretEntity> = if self.delete_unlisted {
+      let listed: HashSet<&str> =
+        entries.iter().map(|entry| entry.name.as_str()).collect();
+      current
+        .iter()
+        .filter(|secret| !listed.contains(secret.name.as_str()))
+        .collect()
+    } else {
+      Vec::new()
+    };
+
+    let mut response = UpdateEnvironmentEnvFileResponse {
+      created: Vec::new(),
+      updated: Vec::new(),
+      deleted: Vec::new(),
+      unchanged,
+    };
+    if creates.is_empty() && updates.is_empty() && deletes.is_empty()
+    {
+      return Ok(response);
+    }
+
+    // Creates (and value updates on secrets without data yet)
+    // encrypt under the environment-wide key: resolve and load it
+    // up front, like CreateSecret, so an unusable key fails the
+    // request before any write.
+    let environment_key = if !creates.is_empty()
+      || updates.iter().any(|(_, secret, value_changed, _)| {
+        *value_changed && secret.encryption_key.is_none()
+      }) {
+      let key = environment_write_key(&environment).await?;
+      encryption_keys().get_or_insert(&key.0).await.map_err(|e| {
+        e.error.context("Encryption key is not usable")
+      })?;
+      Some(key)
+    } else {
+      None
+    };
+
+    // Apply the changes one secret at a time, collecting the audit
+    // targets of what actually happened: a failure part way leaves
+    // the earlier changes applied and recorded, and the error on
+    // the request-level (environment targeted) record.
+    let mut create_targets = Vec::new();
+    let mut update_targets = Vec::new();
+    let mut delete_targets = Vec::new();
+    let res = async {
+      for entry in creates {
+        let key = environment_key
+          .clone()
+          .context("Environment encryption key not resolved")?;
+        let secret =
+          query::secret::create_secret(CreateSecretQuery {
+            name: entry.name.clone(),
+            environment: self.environment.clone(),
+            description: entry.description.clone(),
+          })
+          .await?;
+        create_targets.extend(AuditTarget::id(
+          LogTargetKind::Secret,
+          &secret.id,
+        ));
+        let data = encrypt_data(
+          &key.0,
+          entry.value.as_bytes(),
+          &secret.id.0,
+        )
+        .await?;
+        query::secret::update_secret_data_checkpointed(
+          secret.id.clone(),
+          key.clone(),
+          data.clone(),
+          CreateCheckpointQuery {
+            target: CheckpointTarget::Secret(secret.id),
+            name: Some(String::from("Create secret")),
+            description: None,
+            encryption_key: key,
+            data,
+          },
+        )
+        .await?;
+        response.created.push(entry.name.clone());
+      }
+
+      for (entry, secret, value_changed, description_changed) in
+        updates
+      {
+        if description_changed {
+          query::secret::update_secret(UpdateSecret {
+            id: secret.id.clone(),
+            name: None,
+            environment: None,
+            description: Some(entry.description.clone()),
+          })
+          .await?;
+        }
+        if value_changed {
+          // The secret's current key (only differing from the
+          // environment's mid rotation), or the environment-wide
+          // key for a secret without data yet.
+          let key = match secret.encryption_key.clone() {
+            Some(key) => key,
+            None => environment_key
+              .clone()
+              .context("Environment encryption key not resolved")?,
+          };
+          let data = encrypt_data(
+            &key.0,
+            entry.value.as_bytes(),
+            &secret.id.0,
+          )
+          .await?;
+          query::secret::update_secret_data_checkpointed(
+            secret.id.clone(),
+            key.clone(),
+            data.clone(),
+            CreateCheckpointQuery {
+              target: CheckpointTarget::Secret(secret.id.clone()),
+              name: None,
+              description: None,
+              encryption_key: key,
+              data,
+            },
+          )
+          .await?;
+        }
+        update_targets
+          .extend(AuditTarget::id(LogTargetKind::Secret, &secret.id));
+        response.updated.push(entry.name.clone());
+      }
+
+      for secret in deletes {
+        query::secret::delete_secret(secret.id.0.clone()).await?;
+        delete_targets
+          .extend(AuditTarget::id(LogTargetKind::Secret, &secret.id));
+        response.deleted.push(secret.name.clone());
+      }
+
+      Ok::<_, mogh_error::Error>(())
+    }
+    .await;
+
+    // One audit record per secret actually changed, alongside the
+    // request-level record the write dispatch adds on the
+    // environment. Deletes are refined to Archive at record time
+    // like everywhere else.
+    let method = WriteRequestMethod::UpdateEnvironmentEnvFile;
+    if !create_targets.is_empty() {
+      audit::record(
+        LogOperation::Create,
+        method,
+        client,
+        create_targets,
+        None,
+      );
+    }
+    if !update_targets.is_empty() {
+      audit::record(
+        LogOperation::Update,
+        method,
+        client,
+        update_targets,
+        None,
+      );
+    }
+    if !delete_targets.is_empty() {
+      audit::record(
+        LogOperation::Delete,
+        method,
+        client,
+        delete_targets,
+        None,
+      );
+    }
+
+    res?;
+    Ok(response)
   }
 }
 

@@ -128,6 +128,7 @@ pub enum WriteRequest {
   CreateSecret(CreateSecret),
   UpdateSecret(UpdateSecret),
   UpdateSecretData(UpdateSecretData),
+  UpdateEnvironmentEnvFile(UpdateEnvironmentEnvFile),
   RotateSecretEnvelopeKey(RotateSecretEnvelopeKey),
   DeleteSecret(DeleteSecret),
   BatchDeleteSecrets(BatchDeleteSecrets),
@@ -290,6 +291,11 @@ impl WriteRequest {
       }
       UpdateSecret(r) => AuditTarget::id(Secret, &r.id),
       UpdateSecretData(r) => AuditTarget::id(Secret, &r.id),
+      // The environment-level record; the resolver records one
+      // Create / Update / Delete per secret it actually changed.
+      UpdateEnvironmentEnvFile(r) => {
+        AuditTarget::id(Environment, &r.environment)
+      }
       RotateSecretEnvelopeKey(r) => AuditTarget::id(Secret, &r.id),
       DeleteSecret(r) => AuditTarget::id(Secret, &r.id),
       BatchDeleteSecrets(r) => {
@@ -492,6 +498,7 @@ impl WriteRequest {
       | RestoreEnvironment
       | UpdateSecret
       | UpdateSecretData
+      | UpdateEnvironmentEnvFile
       | RotateSecretEnvelopeKey
       | RestoreSecret
       | UpdateFilesystemProvider
