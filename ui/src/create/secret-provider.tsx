@@ -57,7 +57,7 @@ export default function CreateSecretProvider() {
       opened={opened}
       position="bottom-start"
       offset={16}
-      width="640"
+      width="500"
       onChange={toggle}
       trapFocus
     >
@@ -193,11 +193,11 @@ function CreateSecretProviderForm({
           </ActionIcon>
         </Tooltip>
       </Group>
-      <Text size="sm" c="dimmed">
+      {/* <Text size="sm" c="dimmed">
         The provider is the connection: endpoint and credential. Which
         remote locations serve which environments is configured per
         Mapping, created after the provider.
-      </Text>
+      </Text> */}
       <TextInput
         {...form.getInputProps("name")}
         withAsterisk

@@ -6,16 +6,10 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Button, Group, Text, TextInput } from "@mantine/core";
+import { Badge, Button, Group } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import {
-  EntityHeader,
-  EntityPage,
-  PageGuard,
-  Section,
-} from "mogh_ui";
-import { useState } from "react";
+import { EntityHeader, EntityPage, PageGuard, Section } from "mogh_ui";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
@@ -43,8 +37,9 @@ export default function EnvironmentPage() {
   const invalidate = () =>
     inv(["ListEnvironments"], ["GetEnvironment"], ["ListSecrets"]);
 
-  const { mutateAsync: updateEnvironment, isPending: updatePending } =
-    useWrite("UpdateEnvironment", {
+  const { mutateAsync: updateEnvironment, isPending: updatePending } = useWrite(
+    "UpdateEnvironment",
+    {
       onSuccess: () => {
         invalidate();
         notifications.show({
@@ -52,10 +47,12 @@ export default function EnvironmentPage() {
           color: "green",
         });
       },
-    });
+    },
+  );
 
-  const { mutateAsync: deleteEnvironment, isPending: deletePending } =
-    useWrite("DeleteEnvironment", {
+  const { mutateAsync: deleteEnvironment, isPending: deletePending } = useWrite(
+    "DeleteEnvironment",
+    {
       onSuccess: () => {
         invalidate();
         notifications.show({
@@ -64,7 +61,8 @@ export default function EnvironmentPage() {
         });
         nav("/secrets?tab=environments");
       },
-    });
+    },
+  );
 
   const unrotated = Number(environment?.unrotated_secrets ?? 0);
 
@@ -74,10 +72,7 @@ export default function EnvironmentPage() {
       error={!environment ? "Environment could not be found." : undefined}
     >
       {environment && (
-        <EntityPage
-          title={environment.name}
-          backTo="/secrets?tab=environments"
-        >
+        <EntityPage title={environment.name} backTo="/secrets?tab=environments">
           <EntityHeader
             name={environment.name}
             state="Environment"
@@ -117,15 +112,17 @@ export default function EnvironmentPage() {
           <Section
             title="Secrets"
             icon={<ICONS.Secret size="1.3rem" />}
-            description="The local secrets in the environment. Interpolation resolves them first, before the mapping chain below."
+            description="The local secrets in the environment. Interpolation resolves them first, before the external secret mapping chain below."
+            mt="md"
           >
             <SecretsPage environment={environment.id} />
           </Section>
 
           <Section
-            title="Mappings"
+            title="External Mappings"
             icon={<ICONS.SecretMapping size="1.3rem" />}
-            description="External sources for the environment: names no local secret resolves fall through the mappings in position order — the first mapping holding the name wins."
+            description="External sources for the environment. Secrets not defined locally fall through to the external mappings. The first mapping holding a matching secret name wins."
+            mt="md"
           >
             <SecretMappingsTable environment={environment.id} />
           </Section>
@@ -151,9 +148,7 @@ function Config({
   }) => Promise<unknown>;
   saving: boolean;
 }) {
-  const [description, setDescription] = useState<string | undefined>(
-    undefined,
-  );
+  // const [description, setDescription] = useState<string | undefined>(undefined);
   const unrotated = Number(environment.unrotated_secrets ?? 0);
   return (
     <Section
@@ -204,7 +199,7 @@ function Config({
           </Group>
         )}
       </Group>
-      {editable ? (
+      {/* {editable ? (
         <Group align="end" gap="md" maw={{ base: "100%", sm: 600 }}>
           <TextInput
             label="Description"
@@ -232,7 +227,7 @@ function Config({
         environment.description && (
           <Text c="dimmed">{environment.description}</Text>
         )
-      )}
+      )} */}
     </Section>
   );
 }

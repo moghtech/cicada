@@ -68,7 +68,6 @@ function CreateEnvironmentForm({ close }: { close: () => void }) {
         autoFocus
         label="Name"
         placeholder="Enter name"
-        description="Interpolation and the Vault API address environments by name."
         key={form.key("name")}
       />
       <TextInput

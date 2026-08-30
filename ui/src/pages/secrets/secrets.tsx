@@ -135,7 +135,7 @@ export default function SecretsPage({
                   id={row.original.id}
                   resource={row.original}
                 />
-                <CopyButton content={row.original.name} />
+                <CopyButton content={row.original.name} label="secret name" />
               </Group>
             ),
           },

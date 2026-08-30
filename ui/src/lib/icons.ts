@@ -31,7 +31,7 @@ import {
   ScrollText,
   FolderGit2,
   Waypoints,
-  Asterisk,
+  SquareMenu,
 } from "lucide-react";
 
 export const ICONS = {
@@ -47,13 +47,13 @@ export const ICONS = {
   File,
   Checkpoint: History,
   EncryptionKey: KeySquare,
-  Environment: SquareAsterisk,
-  Secret: Asterisk,
+  Environment: SquareMenu,
+  Secret: SquareAsterisk,
   SecretProvider: Vault,
   SecretMapping: Waypoints,
   FilesystemProvider: FolderGit2,
   Log: ScrollText,
-  Interpolation: Asterisk,
+  Interpolation: SquareAsterisk,
   Permission: FileLock,
   Search,
   Info,

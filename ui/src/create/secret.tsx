@@ -133,12 +133,13 @@ function CreateSecretForm({
       />
       <EnvironmentSelector
         label="Environment"
-        description="A secret name must be unique within an environment."
+        description={
+          !lockedEnvironment &&
+          "A secret name must be unique within an environment."
+        }
         selected={environment || undefined}
         onSelect={(id) => form.setFieldValue("environment", id)}
-        placeholder={
-          lockedEnvironment ? undefined : "Select environment (or create below)"
-        }
+        placeholder={lockedEnvironment ? undefined : "Select environment"}
         withinPortal={false}
         disabled={!!lockedEnvironment}
         clearable={!lockedEnvironment}
