@@ -17,6 +17,7 @@ import ResourceLink from "@/components/resource-link";
 import { InfoRow } from "@/secret-provider";
 import SecretsPage from "@/pages/secrets/secrets";
 import SecretMappingsTable from "@/pages/secrets/mappings";
+import { useState } from "react";
 
 export default function EnvironmentPage() {
   const { environment: _environment } = useParams() as {
@@ -149,24 +150,37 @@ function Config({
   saving: boolean;
 }) {
   // const [description, setDescription] = useState<string | undefined>(undefined);
+  const [newKey, setNewKey] = useState<string>();
   const unrotated = Number(environment.unrotated_secrets ?? 0);
   return (
     <Section
-      title="Configuration"
-      icon={<ICONS.Config size="1.3rem" />}
-      description="The environment-wide encryption key: every secret in the environment encrypts under it. Changing it rotates every secret onto the new key."
+      title="Encryption Key"
+      icon={<ICONS.EncryptionKey size="1.3rem" />}
+      description="Every local secret in the environment encrypts under this key. Changing it rotates all secrets onto the new key."
     >
       <Group align="end" gap="md" wrap="wrap">
         {editable ? (
-          <EncryptionKeySelector
-            label="Encryption Key"
-            selected={environment.encryption_key ?? undefined}
-            onSelect={(encryption_key) => onSave({ encryption_key })}
-            targetProps={{
-              w: { base: "100%", xs: 260 },
-              loading: saving,
-            }}
-          />
+          <Group>
+            <EncryptionKeySelector
+              selected={newKey ?? environment.encryption_key}
+              onSelect={setNewKey}
+              targetProps={{
+                w: { base: "100%", xs: 260 },
+                loading: saving,
+              }}
+            />
+            <Button
+              leftSection={<ICONS.Save size="1rem" />}
+              disabled={!newKey || newKey === environment.encryption_key}
+              onClick={() =>
+                newKey &&
+                newKey !== environment.encryption_key &&
+                onSave({ encryption_key: newKey })
+              }
+            >
+              Save
+            </Button>
+          </Group>
         ) : (
           environment.encryption_key && (
             <InfoRow label="Encryption Key">
