@@ -205,12 +205,15 @@ function CreateSecretMappingForm({
         key={form.key("name")}
       />
       <EnvironmentSelector
-        {...form.getInputProps("environment")}
         label="Environment"
         description="The environment the mapping serves. Names no local secret resolves fall through the environment's mappings in position order."
+        selected={form.getValues().environment || undefined}
+        onSelect={(environment) =>
+          form.setFieldValue("environment", environment)
+        }
         disabled={!!lockedEnvironment}
-        comboboxProps={{ withinPortal: false }}
-        key={form.key("environment")}
+        withinPortal={false}
+        targetProps={{ variant: "default", w: "100%" }}
       />
       <NumberInput
         {...form.getInputProps("position")}

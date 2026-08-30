@@ -132,16 +132,17 @@ function CreateSecretForm({
         key={form.key("name")}
       />
       <EnvironmentSelector
-        {...form.getInputProps("environment")}
         label="Environment"
         description="A secret name must be unique within an environment."
+        selected={environment || undefined}
+        onSelect={(id) => form.setFieldValue("environment", id)}
         placeholder={
           lockedEnvironment ? undefined : "Select environment (or create below)"
         }
-        comboboxProps={{ withinPortal: false }}
+        withinPortal={false}
         disabled={!!lockedEnvironment}
         clearable={!lockedEnvironment}
-        key={form.key("environment")}
+        targetProps={{ variant: "default", w: "100%" }}
       />
       {!lockedEnvironment && !environment && isAdmin && (
         <>

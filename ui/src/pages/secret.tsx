@@ -103,6 +103,13 @@ export default function SecretPage() {
           <EntityHeader
             name={secret?.name}
             state="Secret"
+            status={
+              <ResourceLink
+                type="Environment"
+                id={secret.environment}
+                resource={{ name: secret.environment_name ?? "" }}
+              />
+            }
             icon={ICONS.Secret}
             intent={missingKey ? "Critical" : "Good"}
             onRename={
@@ -140,26 +147,15 @@ export default function SecretPage() {
                 setEdit={setEdit}
               />
               <EnvironmentSelector
-                key={secret.environment}
-                defaultValue={secret.environment}
-                allowDeselect={false}
-                onChange={(environment) => {
-                  if (environment && environment !== secret.environment) {
-                    updateSecret({ id: secret.id, environment });
-                  }
-                }}
-                leftSection={
-                  <Text size="xs" c="dimmed">
-                    env
-                  </Text>
+                selected={secret.environment}
+                onSelect={(environment) =>
+                  updateSecret({ id: secret.id, environment })
                 }
+                targetProps={{ w: { base: "100%", xs: 250 } }}
               />
-              {secret.encryption_key && (
-                <ResourceLink
-                  type="EncryptionKey"
-                  id={secret.encryption_key}
-                />
-              )}
+              {/* {secret.encryption_key && (
+                <ResourceLink type="EncryptionKey" id={secret.encryption_key} />
+              )} */}
             </Group>
           ) : (
             <Group gap="xs">

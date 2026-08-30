@@ -22,9 +22,7 @@ import { RowSelectionState } from "@tanstack/react-table";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
 import ResourceLink from "@/components/resource-link";
-import EnvironmentSelector, {
-  EnvironmentMultiSelector,
-} from "@/components/environment-selector";
+import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 
@@ -151,29 +149,13 @@ export default function SecretsPage({
                     <SortableHeader column={column} title="Environment" />
                   ),
                   accessorKey: "environment_name",
-                  cell: ({ row }: any) =>
-                    !canWrite(row.original.environment) ? (
-                      <Text>{row.original.environment_name}</Text>
-                    ) : (
-                      <EnvironmentSelector
-                        // Uncontrolled: the change commits on select.
-                        // The key resets the field when the secret's
-                        // environment updates.
-                        key={row.original.environment}
-                        defaultValue={row.original.environment}
-                        allowDeselect={false}
-                        onChange={(environment) => {
-                          if (
-                            environment &&
-                            environment !== row.original.environment
-                          ) {
-                            updateSecret({ id: row.original.id, environment });
-                          }
-                        }}
-                        onClick={(e: React.MouseEvent) => e.stopPropagation()}
-                        styles={{ input: { width: 150 } }}
-                      />
-                    ),
+                  cell: ({ row }: any) => (
+                    <ResourceLink
+                      type="Environment"
+                      id={row.original.environment}
+                      resource={{ name: row.original.environment_name }}
+                    />
+                  ),
                 },
               ]),
           {

@@ -10,6 +10,7 @@ export type ResourceType =
   | "Secret"
   | "SecretProvider"
   | "SecretMapping"
+  | "Environment"
   | "FilesystemProvider"
   | "Filesystem"
   | "Device"
@@ -21,10 +22,12 @@ type Resource =
   | Types.SecretListItem
   | Types.SecretProviderRecord
   | Types.SecretMappingRecord
+  | Types.EnvironmentRecord
   | Types.FilesystemProviderRecord
   | Types.FilesystemRecord
   | Types.DeviceRecord
-  | Types.OnboardingKeyRecord;
+  | Types.OnboardingKeyRecord
+  | { name: string };
 
 export interface ResourceLinkProps {
   type: ResourceType;
@@ -46,6 +49,7 @@ const GET = {
   Secret: "GetSecretInfo",
   SecretProvider: "GetSecretProvider",
   SecretMapping: "GetSecretMapping",
+  Environment: "GetEnvironment",
   FilesystemProvider: "GetFilesystemProvider",
   Filesystem: "GetFilesystem",
   Device: "GetDevice",
@@ -62,6 +66,8 @@ function link(type: ResourceType, id: string) {
       return "/secret-providers/" + id;
     case "SecretMapping":
       return "/secret-mappings/" + id;
+    case "Environment":
+      return "/environments/" + id;
     case "FilesystemProvider":
       return "/filesystem-providers/" + id;
     case "Filesystem":
@@ -134,7 +140,9 @@ export default function ResourceLink({
             : "Critical"
           : type === "Filesystem"
             ? "Good"
-            : "None";
+            : type === "Environment"
+              ? "Good"
+              : "None";
   return (
     <Group
       renderRoot={(props) => <Link to={link(type, id)} {...props} />}
@@ -143,6 +151,7 @@ export default function ResourceLink({
       w="fit-content"
       className="hover-underline"
       onClick={(e) => e.stopPropagation()}
+      tt="none"
     >
       <Icon size="1rem" color={hexColorByIntention(intention)} />
       {resource?.name ?? "Unknown"}

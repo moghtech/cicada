@@ -250,11 +250,9 @@ function Config({
           <>
             <EnvironmentSelector
               label="Environment"
-              value={environment}
-              allowDeselect={false}
-              onChange={(environment) =>
-                environment && setEdit({ ...edit, environment })
-              }
+              selected={environment}
+              onSelect={(environment) => setEdit({ ...edit, environment })}
+              targetProps={{ variant: "default", w: "100%" }}
             />
             <NumberInput
               label="Position"

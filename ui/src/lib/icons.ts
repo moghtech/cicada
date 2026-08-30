@@ -19,7 +19,6 @@ import {
   CircleMinus,
   X,
   Save,
-  Layers,
   Lock,
   ChevronsLeftRightEllipsis,
   Edit,
@@ -32,6 +31,7 @@ import {
   ScrollText,
   FolderGit2,
   Waypoints,
+  Asterisk,
 } from "lucide-react";
 
 export const ICONS = {
@@ -47,13 +47,13 @@ export const ICONS = {
   File,
   Checkpoint: History,
   EncryptionKey: KeySquare,
-  Environment: Layers,
-  Secret: SquareAsterisk,
+  Environment: SquareAsterisk,
+  Secret: Asterisk,
   SecretProvider: Vault,
   SecretMapping: Waypoints,
   FilesystemProvider: FolderGit2,
   Log: ScrollText,
-  Interpolation: SquareAsterisk,
+  Interpolation: Asterisk,
   Permission: FileLock,
   Search,
   Info,
