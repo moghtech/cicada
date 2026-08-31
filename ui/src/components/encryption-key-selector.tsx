@@ -18,6 +18,7 @@ import { hexColorByIntention, useSearchCombobox } from "mogh_ui";
 
 export interface EncryptionKeySelectorProps extends ComboboxProps {
   label?: ReactNode;
+  description?: ReactNode;
   defaultKey?: string;
   selected: string | undefined;
   onSelect?: (id: string) => void;
@@ -32,6 +33,7 @@ export interface EncryptionKeySelectorProps extends ComboboxProps {
 
 export default function EncryptionKeySelector({
   label,
+  description,
   defaultKey,
   selected,
   onSelect,
@@ -175,12 +177,19 @@ export default function EncryptionKeySelector({
     </Combobox>
   );
 
-  if (label) {
+  if (label || description) {
     return (
       <Stack gap="0.1rem">
-        <Text size="sm" fw="600">
-          {label}
-        </Text>
+        {label && (
+          <Text size="sm" fw="600">
+            {label}
+          </Text>
+        )}
+        {description && (
+          <Text size="xs" c="dimmed">
+            {description}
+          </Text>
+        )}
         {Selector}
       </Stack>
     );

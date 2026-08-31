@@ -237,6 +237,7 @@ function CreateKeyProviderForm({
       {credentialSource === "Database" && (
         <EncryptionKeySelector
           label="Bootstrap Key"
+          // description="Choose a local key to encrypt the credential"
           selected={form.getValues().encryption_key || undefined}
           onSelect={(id) => form.setFieldValue("encryption_key", id)}
           kinds={[Types.EncryptionKeyKind.Disk, Types.EncryptionKeyKind.Memory]}
