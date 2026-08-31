@@ -53,11 +53,29 @@ An OvhKms **key provider** is configured with:
 
 - **Endpoint** — the regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`.
 - **KMS ID** — the KMS (okms) domain id (UUID). Fixed at creation: the wrapped keys are bound to the domain.
-- Credentials: a **bearer token** ([Personal Access Token or service account access token](https://help.ovhcloud.com/csm/en-kms-quick-start)), or a KMS **access certificate** and its **private key** (PEM) for mTLS — supplied inline (stored encrypted under a bootstrap key) or as file paths on the **Core host**. One of token / certificate is required. The credential needs no permission beyond the service keys' **wrapKey / unwrapKey**: creating the first key exercises the KMS, and **Test Provider** unwraps one of the provider's keys.
+- Credentials: a **bearer token** ([Personal Access Token or service account access token](https://docs.ovhcloud.com/en/guides/manage-and-operate/kms/okms-authentication-methods)), or a KMS **access certificate** and its **private key** (PEM) for mTLS — supplied inline (stored encrypted under a bootstrap key) or as file paths on the **Core host**. One of token / certificate is required. The identity behind it needs an IAM policy on the KMS domain granting the two actions below.
 
 An OvhKms **key** on it is configured with:
 
 - **Service Key ID** — the id (UUID) of the service key that wraps the master key. Use a symmetric (AES 256) key with the **wrapKey / unwrapKey** operations enabled. Several keys on one provider may use different service keys.
+
+Cicada calls exactly two endpoints on the KMS — `datakey` to generate the wrapped master key, and `datakey/decrypt` to unwrap it — so the [IAM policy](https://docs.ovhcloud.com/en/guides/account-and-service-management/account-information/iam-policy-ui) on the KMS domain needs only their two actions:
+
+```json
+{
+  "name": "cicada-okms",
+  "identities": ["<identity_urn>"],
+  "resources": [{ "urn": "<okms_urn>" }],
+  "action": [
+    "okms:apikms:serviceKey/dataKey/create",
+    "okms:apikms:serviceKey/dataKey/decrypt"
+  ]
+}
+```
+
+Mind the channel and the capitalization: these are `okms:apikms` (**regional data plane**) actions with a capital K in `dataKey`, not the `okms:apiovh:serviceKey/datakey` / `datakeyDecrypt` pair listed for the OVHcloud API — Cicada calls the regional endpoint directly. `dataKey/create` is only exercised when a key is created or rotated: a Core that just loads existing keys runs on `dataKey/decrypt` alone. The **wrapKey / unwrapKey** operations above are a property of the service key itself, set when you create it in OVHcloud, and are not IAM actions.
+
+Cicada never lists or reads key metadata, so no `serviceKey/get` grant is needed — and with none, there is no permission-free call to probe with: a provider is verified through its keys, so creating the first key is what exercises the KMS, and **Test Provider** unwraps one of the provider's existing keys.
 
 The create response returns the raw key **once**, like a Memory key — save it as a disaster-recovery backup. If the KMS (or your access to it) ever goes away, submit that backup through the key's **Initialize** action: it is verified against the verification blob and loaded into Core memory, bringing the key online without the KMS. Creating the key also proves the KMS config and credentials work before anything is encrypted under it.
 
