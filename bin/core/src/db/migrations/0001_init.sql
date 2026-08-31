@@ -30,16 +30,10 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 -- host, at 'path'), 'Database' (in the row itself, in 'key'), and
 -- the remote kinds — 'OvhKms' (wrapped by a KMS-held service key,
 -- the wrapped blob in 'key'), 'Barbican' / 'Vault' (stored in the
--- remote manager, only its location in 'key').
---
--- Remote kind credentials are stored one of two ways: as files on
--- the Core host referenced by path (token_path /
--- certificate_path), or inline in the credential envelope,
--- encrypted under a local bootstrap key (Disk or Memory kind). A
--- host disk breach then yields no KMS credential and no master
--- key material. The hierarchy is two levels by construction:
--- bootstrap keys are self-loading local kinds and never carry a
--- credential.
+-- remote manager, only its location in 'key'). Remote kinds reach
+-- their KMS through a key provider (the connection + credential,
+-- below); the key itself only carries its location on that
+-- provider ('key', plus the OvhKms service key id).
 CREATE TABLE encryption_keys (
   id                      UUID PRIMARY KEY,
   name                    TEXT NOT NULL,
@@ -51,41 +45,18 @@ CREATE TABLE encryption_keys (
   verification_nonce      TEXT NOT NULL,
   -- Disk kind: path to the base64 encoded key file on the Core host.
   path                    TEXT,
-  -- Remote kind connection config. The credential file paths point
-  -- at the Core host's disk, like Disk kind key files.
-  endpoint                TEXT,
-  -- Barbican: the Keystone identity endpoint.
-  auth_endpoint           TEXT,
-  kms_id                  TEXT,
-  key_id                  TEXT,
-  token_path              TEXT,
-  certificate_path        TEXT,
-  certificate_key_path    TEXT,
-  -- The local (bootstrap) key the inline credential is encrypted
-  -- under, plus the credential envelope. The plaintext is a JSON
-  -- object holding the parts the kind uses: {"token": ...} and/or
-  -- {"certificate": ...} (the OvhKms mTLS certificate PEM with its
-  -- private key appended).
-  credential_encryption_key  UUID
-    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
-  credential_key          TEXT,
-  credential_key_nonce    TEXT,
-  credential_data         TEXT,
-  credential_data_nonce   TEXT,
-  CONSTRAINT encryption_keys_credential_envelope CHECK (
-    (
-      credential_key IS NULL
-      AND credential_key_nonce IS NULL
-      AND credential_data IS NULL
-      AND credential_data_nonce IS NULL
-    ) OR (
-      credential_key IS NOT NULL
-      AND credential_key_nonce IS NOT NULL
-      AND credential_data IS NOT NULL
-      AND credential_data_nonce IS NOT NULL
-      AND credential_encryption_key IS NOT NULL
-    )
+  -- Remote kinds: the key provider holding the connection and
+  -- credential (FK added below key_providers, which references
+  -- this table for its bootstrap key). Exactly the remote kinds
+  -- carry one; the handler checks the provider's kind matches.
+  provider                UUID,
+  CONSTRAINT encryption_keys_provider_by_kind CHECK (
+    (kind IN ('OvhKms', 'Barbican', 'Vault')) = (provider IS NOT NULL)
   ),
+  -- OvhKms kind: the remote service key id (UUID) wrapping the
+  -- master key. Per key, so several keys on one provider can be
+  -- wrapped by different service keys.
+  key_id                  TEXT,
   -- The key used for newly encrypted data when none is picked
   -- explicitly. At most one key holds the flag (partial unique
   -- index below); when none does, default selection falls back to
@@ -103,11 +74,90 @@ CREATE UNIQUE INDEX encryption_keys_name_active
   ON encryption_keys (name) WHERE archived IS NULL;
 CREATE UNIQUE INDEX encryption_keys_single_default
   ON encryption_keys (is_default) WHERE is_default;
-CREATE INDEX encryption_keys_credential_encryption_key
-  ON encryption_keys(credential_encryption_key)
-  WHERE credential_encryption_key IS NOT NULL;
+CREATE INDEX encryption_keys_provider
+  ON encryption_keys(provider) WHERE provider IS NOT NULL;
 CREATE INDEX encryption_keys_name_trgm
   ON encryption_keys USING GIN (name gin_trgm_ops);
+
+-- Key providers: the connection to an external KMS / secret
+-- manager remote encryption keys live in — the endpoint and one
+-- credential, shared by every key on the provider (so a rotation
+-- that creates a new key against the same KMS, or a credential
+-- rotation, touches one row).
+--
+-- The credential is stored one of two ways: as files on the Core
+-- host referenced by path (token_path / certificate_path), or
+-- inline in the credential envelope, encrypted under a local
+-- bootstrap key (Disk or Memory kind). A host disk breach then
+-- yields no KMS credential and no master key material. The
+-- hierarchy is two levels by construction: bootstrap keys are
+-- self-loading local kinds, which never go through a provider.
+CREATE TABLE key_providers (
+  id              UUID PRIMARY KEY,
+  name            TEXT NOT NULL,
+  kind            TEXT NOT NULL CHECK (kind IN ('OvhKms', 'Barbican', 'Vault')),
+  endpoint        TEXT NOT NULL,
+  -- Barbican: the Keystone identity endpoint.
+  auth_endpoint   TEXT,
+  -- OvhKms: the KMS (okms) domain id (UUID), part of the API path.
+  -- Fixed at creation: the wrapped blobs are bound to the domain.
+  kms_id          TEXT,
+  -- Barbican: the Keystone application credential id (UUID).
+  -- Vault: the AppRole role id (optional; the credential then
+  -- holds the secret id).
+  credential_id   TEXT,
+  -- Credential files on the Core host: the bearer token / AppRole
+  -- secret id / application credential secret, and for OvhKms
+  -- the mTLS access certificate PEM (with its private key
+  -- appended, or in its own file).
+  token_path            TEXT,
+  certificate_path      TEXT,
+  certificate_key_path  TEXT,
+  -- The local (bootstrap) key the inline credential is encrypted
+  -- under, plus the credential envelope. The plaintext is a JSON
+  -- object holding the parts the kind uses: {"token": ...} and/or
+  -- {"certificate": ...} (the OvhKms mTLS certificate PEM with its
+  -- private key appended).
+  encryption_key  UUID
+    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  credential_key         TEXT,
+  credential_key_nonce   TEXT,
+  credential_data        TEXT,
+  credential_data_nonce  TEXT,
+  CONSTRAINT key_providers_credential_envelope CHECK (
+    (
+      credential_key IS NULL
+      AND credential_key_nonce IS NULL
+      AND credential_data IS NULL
+      AND credential_data_nonce IS NULL
+    ) OR (
+      credential_key IS NOT NULL
+      AND credential_key_nonce IS NOT NULL
+      AND credential_data IS NOT NULL
+      AND credential_data_nonce IS NOT NULL
+      AND encryption_key IS NOT NULL
+    )
+  ),
+  -- Archive-before-delete. A provider can only be archived while
+  -- no encryption key (archived included) references it: a
+  -- suspended provider would leave its keys unloadable.
+  archived        TIMESTAMPTZ,
+  created_at      TIMESTAMPTZ NOT NULL,
+  updated_at      TIMESTAMPTZ NOT NULL
+);
+
+CREATE UNIQUE INDEX key_providers_name_active
+  ON key_providers (name) WHERE archived IS NULL;
+CREATE INDEX key_providers_name_trgm
+  ON key_providers USING GIN (name gin_trgm_ops);
+CREATE INDEX key_providers_encryption_key
+  ON key_providers(encryption_key)
+  WHERE encryption_key IS NOT NULL;
+
+ALTER TABLE encryption_keys
+  ADD CONSTRAINT encryption_keys_provider_fkey
+  FOREIGN KEY (provider) REFERENCES key_providers(id)
+  ON DELETE RESTRICT;
 
 CREATE TABLE users (
   id                 UUID PRIMARY KEY,
@@ -789,6 +839,9 @@ $$;
 
 CREATE TRIGGER encryption_keys_updated_at
   BEFORE UPDATE ON encryption_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER key_providers_updated_at
+  BEFORE UPDATE ON key_providers
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER users_updated_at
   BEFORE UPDATE ON users

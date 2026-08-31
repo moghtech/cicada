@@ -10,6 +10,7 @@ use crate::{
     environment::EnvironmentRecord,
     filesystem::FilesystemRecord,
     filesystem_provider::FilesystemProviderRecord,
+    key_provider::{KeyProviderId, KeyProviderRecord},
     node::NodeListItem,
     secret::SecretListItem,
     secret_provider::SecretProviderRecord,
@@ -43,6 +44,10 @@ pub struct ListEncryptionKeys {
   /// case insensitive substring. Empty: no name filter.
   #[serde(default)]
   pub terms: Vec<String>,
+  /// Only list remote keys on this key provider.
+  /// Default: no provider filter.
+  #[serde(default)]
+  pub provider: Option<KeyProviderId>,
   /// Paginate, with `limit` items per page. Default: `50`.
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,
@@ -179,7 +184,7 @@ pub struct GetEncryptionKeyUsageResponse {
   /// Filesystem providers whose inline credential is encrypted
   /// with this key.
   pub filesystem_providers: Vec<FilesystemProviderRecord>,
-  /// Remote encryption keys whose inline KMS credential is
-  /// encrypted with this key (as their bootstrap key).
-  pub encryption_keys: Vec<EncryptionKeyEntity>,
+  /// Key providers whose inline KMS credential is encrypted with
+  /// this key (as their bootstrap key).
+  pub key_providers: Vec<KeyProviderRecord>,
 }

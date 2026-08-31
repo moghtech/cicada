@@ -40,10 +40,10 @@ impl ProviderCredential {
   }
 }
 
-/// The decrypted inline credential of a remote encryption key,
-/// stored JSON-serialized in the key's credential envelope. Each
+/// The decrypted inline credential of a key provider, stored
+/// JSON-serialized in the provider's credential envelope. Each
 /// kind uses the parts it needs.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyCredential {
   /// OvhKms bearer token / Vault token (or AppRole secret id) /
   /// Barbican application credential secret.
@@ -53,6 +53,27 @@ pub struct KeyCredential {
   /// appended.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub certificate: Option<String>,
+}
+
+/// A key provider's token-shaped credential source: the decrypted
+/// inline token, or the `token_path` file on the Core host.
+pub fn key_provider_token(
+  provider: &cicada_client::entities::key_provider::KeyProviderRecord,
+  credential: Option<KeyCredential>,
+) -> mogh_error::anyhow::Result<ProviderCredential> {
+  match credential.and_then(|c| c.token) {
+    Some(token) => Ok(ProviderCredential::Inline(token)),
+    None => provider
+      .token_path
+      .clone()
+      .map(ProviderCredential::File)
+      .with_context(|| {
+        format!(
+          "Key provider '{}' has no credential (neither an inline credential nor 'token_path' is set)",
+          provider.name
+        )
+      }),
+  }
 }
 
 /// The client builder shared by the external system clients, for

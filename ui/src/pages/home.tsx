@@ -32,11 +32,11 @@ export default function HomePage() {
       description: "Manage encrypted secrets and external secret providers",
     },
     {
-      title: "Encryption Keys",
+      title: "Encryption",
       icon: ICONS.EncryptionKey,
       path: "/encryption-keys",
       count: counts?.encryption_keys,
-      description: "Manage encryption keys",
+      description: "Manage encryption keys and external key providers",
     },
     {
       title: "Access",

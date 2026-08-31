@@ -47,7 +47,7 @@ Fetched values are cached in Core memory with a per-mapping TTL (the provider's 
 
 The provider credential — a Vault token (or an AppRole secret id, with the role id on the provider), or a Keystone application credential secret — is stored one of two ways:
 
-- **Encrypted on the database** (the default): the credential is envelope encrypted under one of your encryption keys, just like secrets and file data, and managed entirely through the API / UI. It is write-only: reads never return it. Encryption keys themselves keep their credentials on the Core host — they are the root of trust everything else is encrypted under.
+- **Encrypted on the database** (the default): the credential is envelope encrypted under one of your encryption keys, just like secrets and file data, and managed entirely through the API / UI. It is write-only: reads never return it. Key providers (the KMS connections of remote encryption keys) are the root of trust: their credentials are encrypted only under local Disk / Memory bootstrap keys, or kept on the Core host (see [Encryption](./encryption.md#key-providers)).
 - **A file on the Core host** (`token_path`): the credential is read from the file on use, so it can be rotated externally — for example by a Vault agent sidecar or a mounted Kubernetes secret — without touching the Cicada API.
 
 Creating a provider verifies the credentials against the remote store first, and the **Test Provider** action re-checks connectivity any time; creating a mapping verifies its remote location, and **Test Mapping** re-checks it (listing the map's names in Map mode).

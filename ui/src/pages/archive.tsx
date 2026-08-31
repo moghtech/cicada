@@ -28,6 +28,7 @@ type ArchivedType =
   | "Secret"
   | "Secret Provider"
   | "Filesystem Provider"
+  | "Key Provider"
   | "Encryption Key";
 
 /** One row of the unified archive: an archived filesystem, the root
@@ -85,6 +86,7 @@ const TYPE_ICONS: Record<ArchivedType, (props: { size: string }) => ReactNode> =
     Secret: ICONS.Secret,
     "Secret Provider": ICONS.SecretProvider,
     "Filesystem Provider": ICONS.FilesystemProvider,
+    "Key Provider": ICONS.KeyProvider,
     "Encryption Key": ICONS.EncryptionKey,
   };
 
@@ -150,6 +152,11 @@ export default function ArchivePage() {
     { limit: 0 },
     { enabled: isAdmin },
   );
+  const { data: archivedKeyProviders } = useRead(
+    "ListArchivedKeyProviders",
+    { limit: 0 },
+    { enabled: isAdmin },
+  );
   const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
   const filesystemName = useMemo(
     () =>
@@ -208,6 +215,13 @@ export default function ArchivePage() {
         location: provider.kind,
         archived: provider.archived,
       })) ?? []),
+      ...(archivedKeyProviders?.map((provider) => ({
+        type: "Key Provider" as const,
+        id: provider.id,
+        name: provider.name,
+        location: provider.kind,
+        archived: provider.archived,
+      })) ?? []),
       ...(archivedEncryptionKeys?.map((key) => ({
         type: "Encryption Key" as const,
         id: key.id,
@@ -227,6 +241,7 @@ export default function ArchivePage() {
     archivedSecrets,
     archivedSecretProviders,
     archivedFilesystemProviders,
+    archivedKeyProviders,
     archivedEncryptionKeys,
     filesystemName,
   ]);
@@ -240,6 +255,7 @@ export default function ArchivePage() {
       ["ListArchivedEncryptionKeys"],
       ["ListArchivedSecretProviders"],
       ["ListArchivedFilesystemProviders"],
+      ["ListArchivedKeyProviders"],
       ["ListFilesystems"],
       ["ListNodes"],
       ["ListSecrets"],
@@ -248,6 +264,7 @@ export default function ArchivePage() {
       ["ListSecretProviders"],
       ["ListSecretMappings"],
       ["ListFilesystemProviders"],
+      ["ListKeyProviders"],
       ["GetFilesystem"],
     );
 
@@ -323,6 +340,19 @@ export default function ArchivePage() {
   });
 
   const {
+    mutate: restoreKeyProvider,
+    isPending: restoreKeyProviderPending,
+  } = useWrite("RestoreKeyProvider", {
+    onSuccess: (provider) => {
+      notifications.show({
+        message: `Restored key provider ${provider.name}.`,
+        color: "green",
+      });
+      invalidateArchive();
+    },
+  });
+
+  const {
     mutate: restoreEncryptionKey,
     isPending: restoreEncryptionKeyPending,
   } = useWrite("RestoreEncryptionKey", {
@@ -376,6 +406,12 @@ export default function ArchivePage() {
     onSuccess: (provider) => purged(`filesystem provider ${provider.name}`),
   });
   const {
+    mutateAsync: purgeKeyProvider,
+    isPending: purgeKeyProviderPending,
+  } = useWrite("DeleteKeyProvider", {
+    onSuccess: (provider) => purged(`key provider ${provider.name}`),
+  });
+  const {
     mutateAsync: purgeEncryptionKey,
     isPending: purgeEncryptionKeyPending,
   } = useWrite("DeleteEncryptionKey", {
@@ -388,6 +424,7 @@ export default function ArchivePage() {
     purgeSecretPending ||
     purgeSecretProviderPending ||
     purgeFilesystemProviderPending ||
+    purgeKeyProviderPending ||
     purgeEncryptionKeyPending;
 
   // Scopes the loading spinner to the row actually being restored.
@@ -405,6 +442,8 @@ export default function ArchivePage() {
         return restoreSecretProvider({ id: row.id });
       case "Filesystem Provider":
         return restoreFilesystemProvider({ id: row.id });
+      case "Key Provider":
+        return restoreKeyProvider({ id: row.id });
       case "Encryption Key":
         return restoreEncryptionKey({ id: row.id });
       default:
@@ -418,6 +457,7 @@ export default function ArchivePage() {
     restoreSecretPending ||
     restoreSecretProviderPending ||
     restoreFilesystemProviderPending ||
+    restoreKeyProviderPending ||
     restoreEncryptionKeyPending;
 
   const purge = async (row: ArchivedRow) => {
@@ -432,6 +472,8 @@ export default function ArchivePage() {
         return await purgeSecretProvider({ id: row.id });
       case "Filesystem Provider":
         return await purgeFilesystemProvider({ id: row.id });
+      case "Key Provider":
+        return await purgeKeyProvider({ id: row.id });
       case "Encryption Key":
         return await purgeEncryptionKey({ id: row.id });
       default:

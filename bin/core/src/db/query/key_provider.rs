@@ -1,0 +1,451 @@
+use cicada_client::{
+  api::write::UpdateKeyProvider,
+  entities::{
+    EncryptedData,
+    encryption_key::EncryptionKeyId,
+    key_provider::{
+      KeyProviderId, KeyProviderKind, KeyProviderRecord,
+    },
+  },
+};
+use mogh_error::{
+  AddStatusCode, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
+use uuid::Uuid;
+
+use crate::db::sql::{
+  id_uuid, ids_uuid, parse_id, restored_name_candidates,
+  restored_names_exhausted,
+};
+use crate::db::{
+  pool,
+  row::key_provider_record,
+  sql::{
+    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
+  },
+};
+
+pub async fn list_all_key_providers(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<KeyProviderRecord>> {
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 3, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM key_providers \
+      WHERE archived IS NULL{terms_sql} \
+      ORDER BY created_at ASC \
+      LIMIT NULLIF($1, 0) OFFSET $2"
+    ))
+    .bind(limit)
+    .bind(offset),
+    terms,
+  )
+  .fetch_all(pool())
+  .await
+  .context("Failed to query for KeyProviders")?
+  .iter()
+  .map(key_provider_record)
+  .collect()
+}
+
+pub async fn list_archived_key_providers(
+  terms: &[String],
+  page: Page,
+) -> mogh_error::Result<Vec<KeyProviderRecord>> {
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 3, terms);
+  bind_terms(
+    query_dyn(format!(
+      "SELECT * FROM key_providers \
+      WHERE archived IS NOT NULL{terms_sql} \
+      ORDER BY archived DESC \
+      LIMIT NULLIF($1, 0) OFFSET $2"
+    ))
+    .bind(limit)
+    .bind(offset),
+    terms,
+  )
+  .fetch_all(pool())
+  .await
+  .context("Failed to query for archived KeyProviders")?
+  .iter()
+  .map(key_provider_record)
+  .collect()
+}
+
+/// Active key provider count.
+pub async fn count_key_providers() -> mogh_error::Result<i64> {
+  Ok(
+    sqlx::query_scalar::<_, i64>(
+      "SELECT COUNT(*) FROM key_providers WHERE archived IS NULL",
+    )
+    .fetch_one(pool())
+    .await
+    .context("Failed to count key providers")?,
+  )
+}
+
+pub async fn get_key_provider(
+  key_provider_id: &str,
+) -> mogh_error::Result<KeyProviderRecord> {
+  sqlx::query("SELECT * FROM key_providers WHERE id = $1")
+    .bind(parse_id::<KeyProviderId>(key_provider_id)?)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query database for key provider")?
+    .as_ref()
+    .map(key_provider_record)
+    .context("No key provider found with given ID")
+    .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Whether any encryption key (archived included) lives on the
+/// provider. Archived keys count: restoring one needs its
+/// provider, and the database restricts the purge anyway.
+pub async fn key_provider_in_use(
+  id: &KeyProviderId,
+) -> mogh_error::Result<bool> {
+  sqlx::query_scalar(
+    "SELECT EXISTS(SELECT 1 FROM encryption_keys WHERE provider = $1)",
+  )
+  .bind(id_uuid(id)?)
+  .fetch_one(pool())
+  .await
+  .context("Failed to query key provider usage")
+  .map_err(Into::into)
+}
+
+/// Key providers whose inline credential is encrypted with the
+/// key (as their bootstrap key).
+pub async fn list_key_providers_by_encryption_key(
+  id: &EncryptionKeyId,
+) -> mogh_error::Result<Vec<KeyProviderRecord>> {
+  sqlx::query(
+    "SELECT * FROM key_providers \
+    WHERE encryption_key = $1 ORDER BY name ASC",
+  )
+  .bind(id_uuid(id)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query key providers by bootstrap key")?
+  .iter()
+  .map(key_provider_record)
+  .collect()
+}
+
+pub struct CreateKeyProviderQuery {
+  /// Caller generated, so the inline credential can be encrypted
+  /// (with the id as associated data) before the insert.
+  pub id: Uuid,
+  pub name: String,
+  pub kind: KeyProviderKind,
+  pub endpoint: String,
+  pub auth_endpoint: Option<String>,
+  pub kms_id: Option<String>,
+  pub credential_id: Option<String>,
+  pub token_path: Option<String>,
+  pub certificate_path: Option<String>,
+  pub certificate_key_path: Option<String>,
+  pub encryption_key: Option<Uuid>,
+  pub credential: Option<EncryptedData>,
+}
+
+pub async fn create_key_provider(
+  body: CreateKeyProviderQuery,
+) -> mogh_error::Result<KeyProviderRecord> {
+  let mut insert = InsertBuilder::with_id("key_providers", body.id);
+  set_fields!(insert, body: {
+    name,
+    kind => body.kind.as_ref().to_string(),
+    endpoint,
+    auth_endpoint,
+    kms_id,
+    credential_id,
+    token_path,
+    certificate_path,
+    certificate_key_path,
+    encryption_key,
+  });
+  if let Some(credential) = body.credential {
+    crate::db::sql::set_credential_envelope(&mut insert, credential);
+  }
+  insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create KeyProvider on database")
+    .map(|row| key_provider_record(&row))?
+}
+
+/// How an update changes the provider's credential source.
+pub enum UpdateCredential {
+  /// Leave the credential columns untouched.
+  Keep,
+  /// Store the encrypted inline credential under the bootstrap
+  /// key, clearing the credential file path columns.
+  Inline(EncryptionKeyId, EncryptedData),
+  /// Switch back to credential files, clearing any stored inline
+  /// credential (the update body carries the new paths).
+  Clear,
+}
+
+pub async fn update_key_provider(
+  body: UpdateKeyProvider,
+  credential: UpdateCredential,
+  clear_credential_id: bool,
+) -> mogh_error::Result<KeyProviderRecord> {
+  let id = id_uuid(&body.id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  let mut update = UpdateBuilder::new("key_providers");
+  set_opt_fields!(update, body: {
+    name,
+    endpoint,
+    auth_endpoint,
+    credential_id,
+    token_path,
+    certificate_path,
+    certificate_key_path,
+  });
+  if clear_credential_id {
+    update.set("credential_id", Option::<String>::None);
+  }
+  let mut provider = update
+    .fetch_updated(id, &mut *tx)
+    .await
+    .context("Failed to update key provider")?
+    .as_ref()
+    .map(key_provider_record)
+    .context("Failed to find key provider with given parameters.")
+    .status_code(StatusCode::NOT_FOUND)??;
+  match credential {
+    UpdateCredential::Keep => {}
+    UpdateCredential::Inline(bootstrap, credential) => {
+      provider =
+        set_credential_columns(&mut *tx, id, &bootstrap, credential)
+          .await?;
+    }
+    UpdateCredential::Clear => {
+      provider = sqlx::query(
+        "UPDATE key_providers SET encryption_key = NULL, \
+        credential_key = NULL, credential_key_nonce = NULL, \
+        credential_data = NULL, credential_data_nonce = NULL \
+        WHERE id = $1 RETURNING *",
+      )
+      .bind(id)
+      .fetch_one(&mut *tx)
+      .await
+      .context("Failed to clear key provider credential")
+      .map(|row| key_provider_record(&row))??;
+    }
+  }
+  tx.commit()
+    .await
+    .context("Failed to commit key provider update")?;
+  Ok(provider)
+}
+
+/// The stored inline credential envelope, if set.
+pub async fn get_key_provider_credential(
+  id: &KeyProviderId,
+) -> mogh_error::Result<Option<EncryptedData>> {
+  let row = sqlx::query(
+    "SELECT credential_key, credential_key_nonce, \
+    credential_data, credential_data_nonce \
+    FROM key_providers WHERE id = $1",
+  )
+  .bind(id_uuid(id)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query key provider credential")?
+  .context("No key provider found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?;
+  Ok(crate::db::row::opt_envelope(&row, "credential")?)
+}
+
+/// Store the (encrypted) inline credential under the bootstrap
+/// key, taking the provider off its credential files. Used when
+/// updates / rotations replace the stored credential.
+pub async fn update_key_provider_credential(
+  id: &KeyProviderId,
+  bootstrap: &EncryptionKeyId,
+  credential: EncryptedData,
+) -> mogh_error::Result<KeyProviderRecord> {
+  set_credential_columns(pool(), id_uuid(id)?, bootstrap, credential)
+    .await
+}
+
+async fn set_credential_columns<'e, E>(
+  executor: E,
+  id: Uuid,
+  bootstrap: &EncryptionKeyId,
+  credential: EncryptedData,
+) -> mogh_error::Result<KeyProviderRecord>
+where
+  E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+  sqlx::query(
+    "UPDATE key_providers SET encryption_key = $2, \
+    credential_key = $3, credential_key_nonce = $4, \
+    credential_data = $5, credential_data_nonce = $6, \
+    token_path = NULL, certificate_path = NULL, \
+    certificate_key_path = NULL \
+    WHERE id = $1 RETURNING *",
+  )
+  .bind(id)
+  .bind(id_uuid(bootstrap)?)
+  .bind(credential.key)
+  .bind(credential.key_nonce)
+  .bind(credential.data)
+  .bind(credential.data_nonce)
+  .fetch_optional(executor)
+  .await
+  .context("Failed to store key provider credential")?
+  .as_ref()
+  .map(key_provider_record)
+  .context("No key provider found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Archive-before-delete: an already archived key provider is
+/// deleted for real (database-restricted while a key references
+/// it), an active one is archived. The handler refuses both while
+/// keys live on the provider.
+pub async fn delete_key_provider(
+  id: String,
+) -> mogh_error::Result<KeyProviderRecord> {
+  let id = parse_id::<KeyProviderId>(&id)?;
+  let purged = sqlx::query(
+    "DELETE FROM key_providers \
+    WHERE id = $1 AND archived IS NOT NULL RETURNING *",
+  )
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to delete key provider")?;
+  if let Some(row) = &purged {
+    return key_provider_record(row);
+  }
+  sqlx::query(
+    "UPDATE key_providers SET archived = now() \
+    WHERE id = $1 RETURNING *",
+  )
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to archive key provider")?
+  .as_ref()
+  .map(key_provider_record)
+  .context("No KeyProvider matching given ID")
+  .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Batch [delete_key_provider]: archived ids are deleted for
+/// real, active ids are archived, in one transaction.
+pub async fn batch_delete_key_providers(
+  ids: Vec<KeyProviderId>,
+) -> mogh_error::Result<Vec<KeyProviderRecord>> {
+  let ids = ids_uuid(&ids)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  let mut deleted = sqlx::query(
+    "DELETE FROM key_providers \
+    WHERE id = ANY($1) AND archived IS NOT NULL RETURNING *",
+  )
+  .bind(&ids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to delete key providers")?
+  .iter()
+  .map(key_provider_record)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
+  let archived = sqlx::query(
+    "UPDATE key_providers SET archived = now() \
+    WHERE id = ANY($1) AND archived IS NULL RETURNING *",
+  )
+  .bind(&ids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to archive key providers")?
+  .iter()
+  .map(key_provider_record)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
+  deleted.extend(archived);
+  tx.commit()
+    .await
+    .context("Failed to commit key provider deletes")?;
+  Ok(deleted)
+}
+
+/// Restore an archived key provider, renaming with a
+/// ` (restored)` suffix if an active provider took the name.
+pub async fn restore_key_provider(
+  id: KeyProviderId,
+) -> mogh_error::Result<KeyProviderRecord> {
+  let id = id_uuid(&id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+
+  let provider = sqlx::query(
+    "SELECT * FROM key_providers WHERE id = $1 FOR UPDATE",
+  )
+  .bind(id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to query key provider")?
+  .as_ref()
+  .map(key_provider_record)
+  .context("No KeyProvider matching given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
+  if provider.archived.is_none() {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Key provider is not archived"
+      ))
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+
+  let mut free = None;
+  for name in restored_name_candidates(&provider.name) {
+    let taken: bool = sqlx::query_scalar(
+      "SELECT EXISTS(SELECT 1 FROM key_providers \
+      WHERE name = $1 AND archived IS NULL)",
+    )
+    .bind(&name)
+    .fetch_one(&mut *tx)
+    .await
+    .context("Failed to check restored key provider name")?;
+    if !taken {
+      free = Some(name);
+      break;
+    }
+  }
+  let name =
+    free.ok_or_else(|| restored_names_exhausted(&provider.name))?;
+
+  let restored = sqlx::query(
+    "UPDATE key_providers SET archived = NULL, name = $2 \
+    WHERE id = $1 RETURNING *",
+  )
+  .bind(id)
+  .bind(&name)
+  .fetch_one(&mut *tx)
+  .await
+  .context("Failed to restore key provider")
+  .map(|row| key_provider_record(&row))??;
+
+  tx.commit()
+    .await
+    .context("Failed to commit key provider restore")?;
+  Ok(restored)
+}

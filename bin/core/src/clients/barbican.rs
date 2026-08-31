@@ -1,5 +1,5 @@
 use cicada_client::entities::{
-  encryption_key::EncryptionKeyRecord,
+  key_provider::KeyProviderRecord,
   secret_provider::SecretProviderRecord,
 };
 use mogh_error::anyhow::Context as _;
@@ -27,26 +27,19 @@ pub struct Barbican {
 }
 
 impl Barbican {
-  /// For Barbican kind encryption keys, the application
-  /// credential secret comes from the decrypted inline credential
-  /// (wrapped by a local bootstrap key), or the `token_path` file.
-  pub fn from_record(
-    record: &EncryptionKeyRecord,
+  /// For Barbican kind key providers, the application credential
+  /// secret comes from the decrypted inline credential (wrapped
+  /// by a local bootstrap key), or the provider's `token_path`
+  /// file.
+  pub fn from_key_provider(
+    provider: &KeyProviderRecord,
     credential: Option<crate::clients::KeyCredential>,
   ) -> mogh_error::anyhow::Result<Barbican> {
-    let secret = match credential.and_then(|c| c.token) {
-      Some(secret) => ProviderCredential::Inline(secret),
-      None => ProviderCredential::File(
-        record.token_path.clone().context(
-          "Barbican encryption key missing 'token_path' (application credential secret file)",
-        )?,
-      ),
-    };
     Barbican::with_credential(
-      record.endpoint.clone(),
-      record.auth_endpoint.clone(),
-      record.kms_id.clone(),
-      secret,
+      Some(provider.endpoint.clone()),
+      provider.auth_endpoint.clone(),
+      provider.credential_id.clone(),
+      crate::clients::key_provider_token(provider, credential)?,
     )
   }
 
@@ -65,21 +58,21 @@ impl Barbican {
   pub fn with_credential(
     endpoint: Option<String>,
     auth_endpoint: Option<String>,
-    kms_id: Option<String>,
+    credential_id: Option<String>,
     credential_secret: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Barbican> {
     Ok(Barbican {
       endpoint: endpoint
-        .context("Barbican encryption key missing 'endpoint'")?
+        .context("Barbican provider missing 'endpoint'")?
         .trim_end_matches('/')
         .to_string(),
       auth_endpoint: auth_endpoint
-        .context("Barbican encryption key missing 'auth_endpoint'")?
+        .context("Barbican provider missing 'auth_endpoint'")?
         .trim_end_matches('/')
         .trim_end_matches("/v3")
         .to_string(),
-      credential_id: kms_id.context(
-        "Barbican encryption key missing 'kms_id' (application credential id)",
+      credential_id: credential_id.context(
+        "Barbican provider missing 'credential_id' (application credential id)",
       )?,
       credential_secret,
     })

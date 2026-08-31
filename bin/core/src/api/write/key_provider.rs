@@ -1,0 +1,637 @@
+use axum::http::StatusCode;
+use cicada_client::{
+  api::write::*,
+  entities::{
+    encryption_key::EncryptionKeyId,
+    key_provider::{
+      KeyProviderId, KeyProviderKind, KeyProviderRecord,
+    },
+    typeid::ResourceId as _,
+  },
+};
+use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{AddStatusCode, AddStatusCodeError};
+use mogh_resolver::Resolve;
+
+use crate::{
+  api::write::{WriteArgs, trimmed},
+  clients::KeyCredential,
+  db::{
+    query::{
+      self,
+      key_provider::{CreateKeyProviderQuery, UpdateCredential},
+    },
+    sql::{id_uuid, new_id},
+  },
+  encryption::{
+    encrypt_data,
+    key_provider::{
+      ensure_bootstrap_kind, probe_key_provider,
+      resolve_provider_credential,
+    },
+    rotate_encryption_key, rotate_envelope_key,
+  },
+};
+
+/// Kind specific connection requirements, applied to the final
+/// (merged) values at both create and update time, so an update
+/// cannot blank fields into a broken config.
+fn validate_kind_config(
+  kind: KeyProviderKind,
+  auth_endpoint: Option<&str>,
+  kms_id: Option<&str>,
+  credential_id: Option<&str>,
+) -> mogh_error::Result<()> {
+  match kind {
+    KeyProviderKind::OvhKms => {
+      if kms_id.is_none() {
+        return Err(
+          anyhow!(
+            "OvhKms kind requires 'kms_id' (the KMS domain id)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
+    KeyProviderKind::Barbican => {
+      if auth_endpoint.is_none() {
+        return Err(
+          anyhow!(
+            "Barbican kind requires 'auth_endpoint' (Keystone identity endpoint)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      if credential_id.is_none() {
+        return Err(
+          anyhow!(
+            "Barbican kind requires 'credential_id' (Keystone application credential id)"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
+    KeyProviderKind::Vault => {}
+  }
+  Ok(())
+}
+
+/// The inline credential parts of a create / update request:
+/// trimmed token, and the certificate PEM with a separately
+/// passed private key PEM appended.
+fn inline_credential(
+  credential: Option<String>,
+  certificate: Option<String>,
+  certificate_key: Option<String>,
+) -> mogh_error::Result<Option<KeyCredential>> {
+  let token = trimmed(credential);
+  let certificate =
+    certificate.filter(|c| !c.trim().is_empty()).map(|c| {
+      match certificate_key.as_ref().filter(|k| !k.trim().is_empty())
+      {
+        Some(key) => format!("{}\n{}", c.trim_end(), key.trim()),
+        None => c.trim().to_string(),
+      }
+    });
+  if certificate.is_none()
+    && certificate_key.is_some_and(|k| !k.trim().is_empty())
+  {
+    return Err(
+      anyhow!("'certificate_key' requires 'certificate'")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if token.is_none() && certificate.is_none() {
+    return Ok(None);
+  }
+  Ok(Some(KeyCredential { token, certificate }))
+}
+
+/// The inline-credential request checks shared by create and
+/// update: `certificate` only for OvhKms, and no mixing with
+/// credential file paths on the Core host.
+fn validate_inline_credential(
+  kind: KeyProviderKind,
+  inline: &KeyCredential,
+  has_file_paths: bool,
+) -> mogh_error::Result<()> {
+  if inline.certificate.is_some()
+    && !matches!(kind, KeyProviderKind::OvhKms)
+  {
+    return Err(
+      anyhow!(
+        "'certificate' only applies to 'OvhKms' kind providers"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if has_file_paths {
+    return Err(
+      anyhow!(
+        "An inline 'credential' / 'certificate' cannot be combined \
+        with credential file paths on the Core host"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// The credential file path checks shared by create and update:
+/// certificate paths only for OvhKms, and a key path needs its
+/// certificate path.
+fn validate_file_paths(
+  kind: KeyProviderKind,
+  certificate_path: Option<&str>,
+  certificate_key_path: Option<&str>,
+) -> mogh_error::Result<()> {
+  if (certificate_path.is_some() || certificate_key_path.is_some())
+    && !matches!(kind, KeyProviderKind::OvhKms)
+  {
+    return Err(
+      anyhow!(
+        "'certificate_path' / 'certificate_key_path' only apply to 'OvhKms' kind providers"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if certificate_key_path.is_some() && certificate_path.is_none() {
+    return Err(
+      anyhow!("'certificate_key_path' requires 'certificate_path'")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// Load and vet the bootstrap key an inline credential is
+/// encrypted under.
+async fn bootstrap_key(
+  id: &EncryptionKeyId,
+) -> mogh_error::Result<
+  cicada_client::entities::encryption_key::EncryptionKeyRecord,
+> {
+  let key = query::encryption_key::get_encryption_key(&id.0).await?;
+  ensure_bootstrap_kind(&key)?;
+  Ok(key)
+}
+
+/// Encrypt the inline credential under the bootstrap key, with
+/// the provider id as associated data.
+async fn encrypt_credential(
+  bootstrap: &EncryptionKeyId,
+  inline: &KeyCredential,
+  provider_id: &str,
+) -> mogh_error::Result<cicada_client::entities::EncryptedData> {
+  let payload = serde_json::to_vec(inline)
+    .context("Failed to serialize key provider credential")?;
+  encrypt_data(&bootstrap.0, &payload, &provider_id)
+    .await
+    .map_err(|e| {
+      e.error
+        .context(
+          "Failed to encrypt the credential under the bootstrap key (is it initialized?)",
+        )
+        .into()
+    })
+}
+
+impl Resolve<WriteArgs> for CreateKeyProvider {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+
+    let endpoint = trimmed(Some(self.endpoint))
+      .context("Key provider requires 'endpoint'")
+      .status_code(StatusCode::BAD_REQUEST)?;
+    let mut auth_endpoint = trimmed(self.auth_endpoint);
+    let mut kms_id = trimmed(self.kms_id);
+    let credential_id = trimmed(self.credential_id);
+    let token_path = trimmed(self.token_path);
+    let certificate_path = trimmed(self.certificate_path);
+    let certificate_key_path = trimmed(self.certificate_key_path);
+    let has_file_paths = token_path.is_some()
+      || certificate_path.is_some()
+      || certificate_key_path.is_some();
+
+    match self.kind {
+      KeyProviderKind::OvhKms => auth_endpoint = None,
+      KeyProviderKind::Barbican => kms_id = None,
+      KeyProviderKind::Vault => {
+        // credential_id doubles as the optional AppRole role id.
+        auth_endpoint = None;
+        kms_id = None;
+      }
+    }
+    validate_kind_config(
+      self.kind,
+      auth_endpoint.as_deref(),
+      kms_id.as_deref(),
+      credential_id.as_deref(),
+    )?;
+    validate_file_paths(
+      self.kind,
+      certificate_path.as_deref(),
+      certificate_key_path.as_deref(),
+    )?;
+
+    let inline = inline_credential(
+      self.credential,
+      self.certificate,
+      self.certificate_key,
+    )?;
+    let bootstrap = match (&inline, self.encryption_key) {
+      (Some(inline), Some(id)) => {
+        validate_inline_credential(
+          self.kind,
+          inline,
+          has_file_paths,
+        )?;
+        Some(bootstrap_key(&id).await?)
+      }
+      (Some(_), None) => {
+        return Err(
+          anyhow!(
+            "Inline credentials require 'encryption_key': the local \
+            'Disk' or 'Memory' kind bootstrap key to encrypt the credential under"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      (None, Some(_)) => {
+        return Err(
+          anyhow!(
+            "'encryption_key' only applies alongside an inline \
+            'credential' / 'certificate'"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      (None, None) => {
+        if !has_file_paths {
+          return Err(
+            anyhow!(
+              "Key provider requires a credential: 'credential' (stored encrypted on the database under a bootstrap key) or 'token_path' / 'certificate_path' (credential files on the Core host)"
+            )
+            .status_code(StatusCode::BAD_REQUEST),
+          );
+        }
+        None
+      }
+    };
+
+    // Prove the connection / credentials against the KMS before
+    // the provider is created.
+    let candidate = KeyProviderRecord {
+      id: KeyProviderId(String::new()),
+      name: self.name.clone(),
+      kind: self.kind,
+      endpoint: endpoint.clone(),
+      auth_endpoint: auth_endpoint.clone(),
+      kms_id: kms_id.clone(),
+      credential_id: credential_id.clone(),
+      credential_set: false,
+      encryption_key: None,
+      token_path: token_path.clone(),
+      certificate_path: certificate_path.clone(),
+      certificate_key_path: certificate_key_path.clone(),
+      archived: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    };
+    probe_key_provider(&candidate, inline.clone())
+      .await
+      .map_err(|e| {
+        e.error.context("Key provider verification failed")
+      })
+      .status_code(StatusCode::BAD_REQUEST)?;
+
+    // The id is generated up front so the inline credential can
+    // be encrypted (with the id as associated data) and inserted
+    // atomically with the provider row.
+    let id = new_id();
+    let credential = match (&inline, &bootstrap) {
+      (Some(inline), Some(bootstrap)) => Some(
+        encrypt_credential(
+          &bootstrap.id,
+          inline,
+          &KeyProviderId::from_u128(id.as_u128()).0,
+        )
+        .await?,
+      ),
+      _ => None,
+    };
+
+    query::key_provider::create_key_provider(CreateKeyProviderQuery {
+      id,
+      name: self.name,
+      kind: self.kind,
+      endpoint,
+      auth_endpoint,
+      kms_id,
+      credential_id,
+      token_path,
+      certificate_path,
+      certificate_key_path,
+      encryption_key: bootstrap
+        .as_ref()
+        .map(|b| id_uuid(&b.id))
+        .transpose()?,
+      credential,
+    })
+    .await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for UpdateKeyProvider {
+  async fn resolve(
+    mut self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let provider =
+      query::key_provider::get_key_provider(&self.id.0).await?;
+    if self.auth_endpoint.is_some()
+      && !matches!(provider.kind, KeyProviderKind::Barbican)
+    {
+      return Err(
+        anyhow!(
+          "'auth_endpoint' can only be updated on 'Barbican' kind providers"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if self.credential_id.is_some()
+      && matches!(provider.kind, KeyProviderKind::OvhKms)
+    {
+      return Err(
+        anyhow!(
+          "'credential_id' does not apply to 'OvhKms' kind providers"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    self.endpoint = trimmed(self.endpoint);
+    self.auth_endpoint = trimmed(self.auth_endpoint);
+    // An empty string clears the optional credential id (an absent
+    // field leaves it unchanged).
+    let clear_credential_id = self
+      .credential_id
+      .as_deref()
+      .is_some_and(|id| id.trim().is_empty());
+    self.credential_id = trimmed(self.credential_id);
+    self.token_path = trimmed(self.token_path);
+    self.certificate_path = trimmed(self.certificate_path);
+    self.certificate_key_path = trimmed(self.certificate_key_path);
+    let file_field = self.token_path.is_some()
+      || self.certificate_path.is_some()
+      || self.certificate_key_path.is_some();
+
+    // Validate the merged config, so the update cannot blank
+    // fields into a combination create would reject (clearing the
+    // credential id on Barbican, which requires one, fails here).
+    validate_kind_config(
+      provider.kind,
+      self
+        .auth_endpoint
+        .as_deref()
+        .or(provider.auth_endpoint.as_deref()),
+      provider.kms_id.as_deref(),
+      if clear_credential_id {
+        None
+      } else {
+        self
+          .credential_id
+          .as_deref()
+          .or(provider.credential_id.as_deref())
+      },
+    )?;
+    validate_file_paths(
+      provider.kind,
+      self
+        .certificate_path
+        .as_deref()
+        .or(provider.certificate_path.as_deref()),
+      self
+        .certificate_key_path
+        .as_deref()
+        .or(provider.certificate_key_path.as_deref()),
+    )?;
+
+    let inline = inline_credential(
+      self.credential.take(),
+      self.certificate.take(),
+      self.certificate_key.take(),
+    )?;
+    let bootstrap_id = self.encryption_key.take();
+    let credential = if let Some(mut inline) = inline {
+      validate_inline_credential(provider.kind, &inline, file_field)?;
+      // OvhKms stores token and certificate as one blob: a
+      // partial update merges with the stored parts, so supplying
+      // a fresh token does not wipe the stored certificate.
+      if matches!(provider.kind, KeyProviderKind::OvhKms)
+        && provider.credential_set
+        && (inline.token.is_none() || inline.certificate.is_none())
+        && let Some(stored) =
+          resolve_provider_credential(&provider).await?
+      {
+        inline.token = inline.token.or(stored.token);
+        inline.certificate =
+          inline.certificate.or(stored.certificate);
+      }
+      let bootstrap_id = bootstrap_id
+        .or_else(|| provider.encryption_key.clone())
+        .context(
+          "Storing an inline credential requires 'encryption_key': \
+          the local 'Disk' or 'Memory' kind bootstrap key to encrypt the credential under",
+        )
+        .status_code(StatusCode::BAD_REQUEST)?;
+      let bootstrap = bootstrap_key(&bootstrap_id).await?;
+      let encrypted =
+        encrypt_credential(&bootstrap.id, &inline, &provider.id.0)
+          .await?;
+      UpdateCredential::Inline(bootstrap.id, encrypted)
+    } else if file_field && provider.credential_set {
+      // Providing credential file paths switches the provider off
+      // (and clears) its stored inline credential — otherwise the
+      // stored credential would silently keep winning.
+      UpdateCredential::Clear
+    } else {
+      if bootstrap_id.is_some() {
+        return Err(
+          anyhow!(
+            "'encryption_key' only applies alongside an inline \
+            'credential' / 'certificate'; use UpdateKeyProviderEncryptionKey \
+            to move a stored credential to another bootstrap key"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      UpdateCredential::Keep
+    };
+    query::key_provider::update_key_provider(
+      self,
+      credential,
+      clear_credential_id,
+    )
+    .await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let provider =
+      query::key_provider::get_key_provider(&self.id.0).await?;
+    let Some(data) =
+      query::key_provider::get_key_provider_credential(&provider.id)
+        .await?
+    else {
+      // Nothing stored to move: credential-file providers no-op.
+      return Ok(provider);
+    };
+    let bootstrap = bootstrap_key(&self.encryption_key).await?;
+    let current = provider.encryption_key.as_ref().context(
+      "Key provider has a credential but no bootstrap key",
+    )?;
+
+    // Re encrypt the envelope key with the new master key.
+    let data = rotate_encryption_key(
+      &current.0,
+      data,
+      &provider.id.0,
+      &bootstrap.id.0,
+    )
+    .await?;
+
+    query::key_provider::update_key_provider_credential(
+      &provider.id,
+      &bootstrap.id,
+      data,
+    )
+    .await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for RotateKeyProviderEnvelopeKey {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let provider =
+      query::key_provider::get_key_provider(&self.id.0).await?;
+    let Some(data) =
+      query::key_provider::get_key_provider_credential(&provider.id)
+        .await?
+    else {
+      // Nothing stored to rotate: credential-file providers no-op.
+      return Ok(provider);
+    };
+    let bootstrap = provider.encryption_key.as_ref().context(
+      "Key provider has a credential but no bootstrap key",
+    )?;
+
+    // Re encrypt the credential with a fresh envelope key.
+    let data =
+      rotate_envelope_key(&bootstrap.0, data, &provider.id.0).await?;
+
+    query::key_provider::update_key_provider_credential(
+      &provider.id,
+      bootstrap,
+      data,
+    )
+    .await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for TestKeyProvider {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let provider =
+      query::key_provider::get_key_provider(&self.id.0).await?;
+    probe_key_provider(&provider, None).await.map_err(|e| {
+      e.error.context(format!(
+        "Key provider '{}' verification failed",
+        provider.name
+      ))
+    })?;
+    Ok(TestKeyProviderResponse {})
+  }
+}
+
+//
+
+/// A key provider can only be archived or purged while no
+/// encryption key (archived included) lives on it: a suspended
+/// provider would leave its keys unloadable, and restoring an
+/// archived key needs its provider back.
+async fn ensure_not_in_use(
+  id: &KeyProviderId,
+) -> mogh_error::Result<()> {
+  let provider = query::key_provider::get_key_provider(&id.0).await?;
+  if query::key_provider::key_provider_in_use(id).await? {
+    return Err(
+      anyhow!(
+        "Key provider '{}' still has encryption keys on it (archived keys included). Delete them first.",
+        provider.name
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+impl Resolve<WriteArgs> for DeleteKeyProvider {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    ensure_not_in_use(&self.id).await?;
+    query::key_provider::delete_key_provider(self.id.0).await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for BatchDeleteKeyProviders {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    for id in &self.ids {
+      ensure_not_in_use(id).await?;
+    }
+    query::key_provider::batch_delete_key_providers(self.ids).await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for RestoreKeyProvider {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    query::key_provider::restore_key_provider(self.id).await
+  }
+}

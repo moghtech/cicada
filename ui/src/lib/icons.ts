@@ -32,6 +32,7 @@ import {
   FolderGit2,
   Waypoints,
   SquareMenu,
+  ShieldCheck,
 } from "lucide-react";
 
 export const ICONS = {
@@ -47,6 +48,7 @@ export const ICONS = {
   File,
   Checkpoint: History,
   EncryptionKey: KeySquare,
+  KeyProvider: ShieldCheck,
   Environment: SquareMenu,
   Secret: SquareAsterisk,
   SecretProvider: Vault,

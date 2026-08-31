@@ -8,7 +8,8 @@ use crate::{
     encryption_key::EncryptionKeyEntity,
     environment::EnvironmentRecord, filesystem::FilesystemRecord,
     filesystem_provider::FilesystemProviderRecord,
-    node::NodeListItem, policy::PolicyRecord, secret::SecretListItem,
+    key_provider::KeyProviderRecord, node::NodeListItem,
+    policy::PolicyRecord, secret::SecretListItem,
     secret_mapping::SecretMappingRecord,
     secret_provider::SecretProviderRecord,
   },
@@ -47,6 +48,8 @@ pub struct Search {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SearchResponse {
   pub encryption_keys: Vec<EncryptionKeyEntity>,
+  /// Key providers whose name matches.
+  pub key_providers: Vec<KeyProviderRecord>,
   /// Secret environments whose name matches. Access flags are not
   /// stamped in search results.
   pub environments: Vec<EnvironmentRecord>,

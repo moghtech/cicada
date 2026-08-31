@@ -1050,21 +1050,13 @@ mod test_suite {
     // the environment carrying it.
     let key = query::encryption_key::create_encryption_key(
       query::encryption_key::CreateEncryptionKeyQuery {
-        id: crate::db::sql::new_id(),
-        credential_encryption_key: None,
-        credential: None,
         name: String::from("kv-key"),
         kind:
           cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
         key: None,
         path: None,
-        endpoint: None,
-        auth_endpoint: None,
-        kms_id: None,
+        provider: None,
         key_id: None,
-        token_path: None,
-        certificate_path: None,
-        certificate_key_path: None,
         verification: String::from("verification"),
         verification_encrypted: String::from(
           "verification-encrypted",

@@ -3,6 +3,17 @@
  * key create forms. */
 export type CredentialSource = "Database" | "File";
 
+/** Create form descriptions of the credential sources, for the
+ * providers whose inline credential is encrypted under any
+ * encryption key (key providers word their own: they need a local
+ * bootstrap key). */
+export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
+  {
+    Database:
+      "The credential is stored on the database, encrypted under an encryption key.",
+    File: "The credential is read from a file on the Core host.",
+  };
+
 type Validator<Values> = (
   value: string,
   values: Values,

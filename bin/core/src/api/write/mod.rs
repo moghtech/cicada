@@ -31,6 +31,7 @@ pub mod encryption_key;
 pub mod environment;
 pub mod filesystem;
 pub mod filesystem_provider;
+pub mod key_provider;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
@@ -168,10 +169,19 @@ pub enum WriteRequest {
   BatchDeleteSecretProviders(BatchDeleteSecretProviders),
   RestoreSecretProvider(RestoreSecretProvider),
 
+  // ==== KEY PROVIDER ====
+  CreateKeyProvider(CreateKeyProvider),
+  UpdateKeyProvider(UpdateKeyProvider),
+  UpdateKeyProviderEncryptionKey(UpdateKeyProviderEncryptionKey),
+  RotateKeyProviderEnvelopeKey(RotateKeyProviderEnvelopeKey),
+  TestKeyProvider(TestKeyProvider),
+  DeleteKeyProvider(DeleteKeyProvider),
+  BatchDeleteKeyProviders(BatchDeleteKeyProviders),
+  RestoreKeyProvider(RestoreKeyProvider),
+
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey(CreateEncryptionKey),
   UpdateEncryptionKey(UpdateEncryptionKey),
-  UpdateEncryptionKeyCredentialKey(UpdateEncryptionKeyCredentialKey),
   InitializeEncryptionKey(InitializeEncryptionKey),
   UninitializeEncryptionKey(UninitializeEncryptionKey),
   RotateEncryptionKey(RotateEncryptionKey),
@@ -367,14 +377,27 @@ impl WriteRequest {
         AuditTarget::id(SecretProvider, &r.id)
       }
 
+      // ==== KEY PROVIDER ====
+      CreateKeyProvider(r) => AuditTarget::name(KeyProvider, &r.name),
+      UpdateKeyProvider(r) => AuditTarget::id(KeyProvider, &r.id),
+      UpdateKeyProviderEncryptionKey(r) => {
+        AuditTarget::id(KeyProvider, &r.id)
+      }
+      RotateKeyProviderEnvelopeKey(r) => {
+        AuditTarget::id(KeyProvider, &r.id)
+      }
+      TestKeyProvider(r) => AuditTarget::id(KeyProvider, &r.id),
+      DeleteKeyProvider(r) => AuditTarget::id(KeyProvider, &r.id),
+      BatchDeleteKeyProviders(r) => {
+        return AuditTarget::ids(KeyProvider, &r.ids);
+      }
+      RestoreKeyProvider(r) => AuditTarget::id(KeyProvider, &r.id),
+
       // ==== ENCRYPTION KEY ====
       CreateEncryptionKey(r) => {
         AuditTarget::name(EncryptionKey, &r.name)
       }
       UpdateEncryptionKey(r) => AuditTarget::id(EncryptionKey, &r.id),
-      UpdateEncryptionKeyCredentialKey(r) => {
-        AuditTarget::id(EncryptionKey, &r.id)
-      }
       InitializeEncryptionKey(r) => {
         AuditTarget::id(EncryptionKey, &r.id)
       }
@@ -442,6 +465,7 @@ impl WriteRequest {
       | CreateFilesystemProvider
       | CreateSecretMapping
       | CreateSecretProvider
+      | CreateKeyProvider
       | CreateEncryptionKey
       | CreatePolicy
       | CreateApiToken => LogOperation::Create,
@@ -470,6 +494,8 @@ impl WriteRequest {
       | BatchDeleteSecretMappings
       | DeleteSecretProvider
       | BatchDeleteSecretProviders
+      | DeleteKeyProvider
+      | BatchDeleteKeyProviders
       | DeleteEncryptionKey
       | BatchDeleteEncryptionKeys
       | DeletePolicy
@@ -514,8 +540,12 @@ impl WriteRequest {
       | RotateSecretProviderEnvelopeKey
       | TestSecretProvider
       | RestoreSecretProvider
+      | UpdateKeyProvider
+      | UpdateKeyProviderEncryptionKey
+      | RotateKeyProviderEnvelopeKey
+      | TestKeyProvider
+      | RestoreKeyProvider
       | UpdateEncryptionKey
-      | UpdateEncryptionKeyCredentialKey
       | InitializeEncryptionKey
       | UninitializeEncryptionKey
       | RotateEncryptionKey

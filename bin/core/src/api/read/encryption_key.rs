@@ -33,6 +33,7 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
     let keys = query::encryption_key::list_all_encryption_keys(
       &self.terms,
       Page::api(self.limit, self.page),
+      self.provider.as_ref(),
     )
     .await?
     .into_iter()
@@ -73,7 +74,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       checkpoints,
       secret_providers,
       filesystem_providers,
-      encryption_keys,
+      key_providers,
     ) = tokio::try_join!(
       query::encryption_key::list_filesystems_by_encryption_key(
         &self.id
@@ -92,7 +93,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       query::filesystem_provider::list_filesystem_providers_by_encryption_key(
         &self.id
       ),
-      query::encryption_key::list_encryption_keys_by_credential_key(
+      query::key_provider::list_key_providers_by_encryption_key(
         &self.id
       ),
     )?;
@@ -104,10 +105,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       checkpoints,
       secret_providers,
       filesystem_providers,
-      encryption_keys: encryption_keys
-        .into_iter()
-        .map(convert_encryption_key)
-        .collect(),
+      key_providers,
     })
   }
 }

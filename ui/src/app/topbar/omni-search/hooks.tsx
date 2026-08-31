@@ -90,9 +90,15 @@ export function useOmniSearch(): {
           },
           {
             id: "Encryption",
-            label: "Encryption",
+            label: "Encryption Keys",
             leftSection: <ICONS.EncryptionKey size="1.3rem" />,
-            onClick: () => nav("/encryption-keys"),
+            onClick: () => nav("/encryption-keys?tab=keys"),
+          },
+          {
+            id: "Key Providers",
+            label: "Key Providers",
+            leftSection: <ICONS.KeyProvider size="1.3rem" />,
+            onClick: () => nav("/encryption-keys?tab=providers"),
           },
           {
             id: "Archive",
@@ -207,6 +213,17 @@ export function useOmniSearch(): {
             label: encryptionKey.name,
             onClick: () => nav(`/encryption-keys/${encryptionKey.id}`),
             leftSection: <ICONS.EncryptionKey size="1.3rem" />,
+          })) ?? [],
+      },
+
+      {
+        group: "Key Providers",
+        actions:
+          data?.key_providers?.map((provider) => ({
+            id: provider.id,
+            label: provider.name,
+            onClick: () => nav(`/key-providers/${provider.id}`),
+            leftSection: <ICONS.KeyProvider size="1.3rem" />,
           })) ?? [],
       },
     ];

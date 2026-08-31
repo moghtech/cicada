@@ -1,6 +1,6 @@
 import { useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/encryption-key";
+import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/lib/kind-modules";
 import type { CredentialSource } from "@/lib/kind-modules";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {

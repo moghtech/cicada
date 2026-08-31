@@ -70,7 +70,7 @@ async fn full_db_suite(pool: PgPool) {
   pagination_suite().await;
   search_suite().await;
   secret_providers_suite().await;
-  encryption_key_credentials_suite().await;
+  key_providers_suite().await;
   filesystem_providers_suite().await;
   inode_allocation_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
@@ -120,21 +120,13 @@ async fn seeded_memory_key(
 ) -> cicada_client::entities::encryption_key::EncryptionKeyRecord {
   let key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
-      id: crate::db::sql::new_id(),
-      credential_encryption_key: None,
-      credential: None,
       name: String::from(name),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
       key: None,
       path: None,
-      endpoint: None,
-      auth_endpoint: None,
-      kms_id: None,
+      provider: None,
       key_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
@@ -268,116 +260,147 @@ async fn users_suite() {
 
 async fn encryption_keys_suite()
 -> cicada_client::entities::encryption_key::EncryptionKeyRecord {
-  // OvhKms keys store the KMS-wrapped key and connection config.
-  let kms = query::encryption_key::create_encryption_key(
-    query::encryption_key::CreateEncryptionKeyQuery {
+  use cicada_client::entities::{
+    encryption_key::EncryptionKeyKind, key_provider::KeyProviderKind,
+  };
+  use query::{encryption_key as ek, key_provider as kp};
+
+  fn provider_query(
+    name: &str,
+    kind: KeyProviderKind,
+    endpoint: &str,
+  ) -> kp::CreateKeyProviderQuery {
+    kp::CreateKeyProviderQuery {
       id: crate::db::sql::new_id(),
-      credential_encryption_key: None,
-      credential: None,
-      name: String::from("kms-key"),
-      kind:
-        cicada_client::entities::encryption_key::EncryptionKeyKind::OvhKms,
-      key: Some(String::from("wrapped-jwe")),
-      path: None,
-      endpoint: Some(String::from(
-        "https://eu-west-rbx.okms.ovh.net",
-      )),
-      auth_endpoint: Some(String::from(
-        "https://keystone.example.com:5000",
-      )),
-      kms_id: Some(String::from("kms-uuid")),
-      key_id: Some(String::from("service-key-uuid")),
-      token_path: Some(String::from("/var/lib/cicada/okms-token")),
+      name: String::from(name),
+      kind,
+      endpoint: String::from(endpoint),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: Some(format!("/var/lib/cicada/{name}-token")),
       certificate_path: None,
       certificate_key_path: None,
+      encryption_key: None,
+      credential: None,
+    }
+  }
+  fn key_query(
+    name: &str,
+    kind: EncryptionKeyKind,
+    key: Option<&str>,
+    provider: Option<
+      &cicada_client::entities::key_provider::KeyProviderId,
+    >,
+  ) -> ek::CreateEncryptionKeyQuery {
+    ek::CreateEncryptionKeyQuery {
+      name: String::from(name),
+      kind,
+      key: key.map(String::from),
+      path: None,
+      provider: provider.map(|p| crate::db::sql::id_uuid(p).unwrap()),
+      key_id: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
       default: false,
-    },
-  )
-  .await
-  .unwrap();
-  let kms = query::encryption_key::get_encryption_key(&kms.id.0)
-    .await
-    .unwrap();
-  assert_eq!(kms.key.as_deref(), Some("wrapped-jwe"));
-  assert_eq!(
-    kms.endpoint.as_deref(),
-    Some("https://eu-west-rbx.okms.ovh.net")
+    }
+  }
+
+  // Remote keys live on a key provider of their kind, which holds
+  // the connection config; the key row keeps only its location
+  // on the provider.
+  let mut okms = provider_query(
+    "okms",
+    KeyProviderKind::OvhKms,
+    "https://eu-west-rbx.okms.ovh.net",
   );
-  assert_eq!(kms.kms_id.as_deref(), Some("kms-uuid"));
-  assert_eq!(kms.key_id.as_deref(), Some("service-key-uuid"));
+  okms.kms_id = Some(String::from("kms-uuid"));
+  let okms = kp::create_key_provider(okms).await.unwrap();
+  let okms = kp::get_key_provider(&okms.id.0).await.unwrap();
+  assert_eq!(okms.endpoint, "https://eu-west-rbx.okms.ovh.net");
+  assert_eq!(okms.kms_id.as_deref(), Some("kms-uuid"));
   assert_eq!(
-    kms.token_path.as_deref(),
+    okms.token_path.as_deref(),
     Some("/var/lib/cicada/okms-token")
   );
-  assert_eq!(kms.certificate_path, None);
-  assert_eq!(kms.certificate_key_path, None);
+  assert!(!okms.credential_set);
+  assert!(okms.encryption_key.is_none());
 
-  // Vault keys store the KV location and connection config.
-  let vault = query::encryption_key::create_encryption_key(
-    query::encryption_key::CreateEncryptionKeyQuery {
-      id: crate::db::sql::new_id(),
-      credential_encryption_key: None,
-      credential: None,
-      name: String::from("vault-key"),
-      kind:
-        cicada_client::entities::encryption_key::EncryptionKeyKind::Vault,
-      key: Some(String::from("secret/cicada/master-key")),
-      path: None,
-      endpoint: Some(String::from("http://127.0.0.1:8200")),
-      auth_endpoint: None,
-      kms_id: None,
-      key_id: None,
-      token_path: Some(String::from("/var/lib/cicada/vault-token")),
-      certificate_path: None,
-      certificate_key_path: None,
-      verification: String::from("verification"),
-      verification_encrypted: String::from("verification-encrypted"),
-      verification_nonce: String::from("verification-nonce"),
-      default: false,
-    },
+  let mut kms = key_query(
+    "kms-key",
+    EncryptionKeyKind::OvhKms,
+    Some("wrapped-jwe"),
+    Some(&okms.id),
+  );
+  kms.key_id = Some(String::from("service-key-uuid"));
+  let kms = ek::create_encryption_key(kms).await.unwrap();
+  let kms = ek::get_encryption_key(&kms.id.0).await.unwrap();
+  assert_eq!(kms.key.as_deref(), Some("wrapped-jwe"));
+  assert_eq!(kms.provider.as_ref().unwrap().0, okms.id.0);
+  assert_eq!(kms.key_id.as_deref(), Some("service-key-uuid"));
+
+  // Vault keys store the KV location, on a Vault provider.
+  let vault_provider = kp::create_key_provider(provider_query(
+    "vault",
+    KeyProviderKind::Vault,
+    "http://127.0.0.1:8200",
+  ))
+  .await
+  .unwrap();
+  let vault = ek::create_encryption_key(key_query(
+    "vault-key",
+    EncryptionKeyKind::Vault,
+    Some("secret/cicada/master-key"),
+    Some(&vault_provider.id),
+  ))
+  .await
+  .unwrap();
+  let vault = ek::get_encryption_key(&vault.id.0).await.unwrap();
+  assert_eq!(vault.key.as_deref(), Some("secret/cicada/master-key"));
+  assert_eq!(vault.provider.as_ref().unwrap().0, vault_provider.id.0);
+  assert!(vault.kind.tracks_initialization());
+  assert_eq!(
+    vault.kind.provider_kind(),
+    Some(KeyProviderKind::Vault)
+  );
+
+  // Exactly the remote kinds carry a provider (database CHECK).
+  ek::create_encryption_key(key_query(
+    "vault-no-provider",
+    EncryptionKeyKind::Vault,
+    Some("secret/x"),
+    None,
+  ))
+  .await
+  .expect_err("remote key without a provider should fail");
+  ek::create_encryption_key(key_query(
+    "memory-with-provider",
+    EncryptionKeyKind::Memory,
+    None,
+    Some(&vault_provider.id),
+  ))
+  .await
+  .expect_err("local key with a provider should fail");
+
+  // The provider filter on the listing.
+  let on_vault = ek::list_all_encryption_keys(
+    &[],
+    Page::ALL,
+    Some(&vault_provider.id),
   )
   .await
   .unwrap();
-  let vault = query::encryption_key::get_encryption_key(&vault.id.0)
-    .await
-    .unwrap();
-  assert_eq!(vault.key.as_deref(), Some("secret/cicada/master-key"));
-  assert_eq!(
-    vault.endpoint.as_deref(),
-    Some("http://127.0.0.1:8200")
-  );
-  assert_eq!(
-    vault.token_path.as_deref(),
-    Some("/var/lib/cicada/vault-token")
-  );
-  assert!(vault.kind.tracks_initialization());
+  assert_eq!(on_vault.len(), 1);
+  assert_eq!(on_vault[0].id.0, vault.id.0);
+  assert!(kp::key_provider_in_use(&vault_provider.id).await.unwrap());
 
-  query::encryption_key::create_encryption_key(
-    query::encryption_key::CreateEncryptionKeyQuery {
-      id: crate::db::sql::new_id(),
-      credential_encryption_key: None,
-      credential: None,
-      name: String::from("main-key"),
-      kind:
-        cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
-      key: None,
-      path: None,
-      endpoint: None,
-      auth_endpoint: None,
-      kms_id: None,
-      key_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
-      verification: String::from("verification"),
-      verification_encrypted: String::from("verification-encrypted"),
-      verification_nonce: String::from("verification-nonce"),
-      default: false,
-    },
-  )
+  ek::create_encryption_key(key_query(
+    "main-key",
+    EncryptionKeyKind::Memory,
+    None,
+    None,
+  ))
   .await
   .unwrap()
 }
@@ -399,20 +422,12 @@ async fn default_encryption_key_suite(
     default: bool,
   ) -> ek::CreateEncryptionKeyQuery {
     ek::CreateEncryptionKeyQuery {
-      id: crate::db::sql::new_id(),
-      credential_encryption_key: None,
-      credential: None,
       name: name.to_string(),
       kind: EncryptionKeyKind::Disk,
       key: None,
       path: Some(format!("/var/lib/cicada/{name}.key")),
-      endpoint: None,
-      auth_endpoint: None,
-      kms_id: None,
+      provider: None,
       key_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
@@ -427,15 +442,7 @@ async fn default_encryption_key_suite(
       id: id.clone(),
       name: None,
       path: None,
-      endpoint: None,
-      auth_endpoint: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
-      credential: None,
-      certificate: None,
-      certificate_key: None,
-      credential_encryption_key: None,
+      provider: None,
       default: Some(default),
     }
   }
@@ -461,12 +468,9 @@ async fn default_encryption_key_suite(
   );
 
   // Making another key the default takes the flag off the holder.
-  let b = ek::update_encryption_key(
-    set_default(&b.id, true),
-    ek::UpdateKeyCredential::Keep,
-  )
-  .await
-  .unwrap();
+  let b = ek::update_encryption_key(set_default(&b.id, true))
+    .await
+    .unwrap();
   assert!(b.default);
   assert!(!ek::get_encryption_key(&a.id.0).await.unwrap().default);
   assert_eq!(
@@ -502,23 +506,17 @@ async fn default_encryption_key_suite(
   );
 
   // Unsetting the flag falls back to the most recently created.
-  let b = ek::update_encryption_key(
-    set_default(&b.id, true),
-    ek::UpdateKeyCredential::Keep,
-  )
-  .await
-  .unwrap();
+  let b = ek::update_encryption_key(set_default(&b.id, true))
+    .await
+    .unwrap();
   assert!(b.default);
   assert_eq!(
     ek::default_encryption_key().await.unwrap().id.0,
     b.id.0
   );
-  let b = ek::update_encryption_key(
-    set_default(&b.id, false),
-    ek::UpdateKeyCredential::Keep,
-  )
-  .await
-  .unwrap();
+  let b = ek::update_encryption_key(set_default(&b.id, false))
+    .await
+    .unwrap();
   assert!(!b.default);
   assert_eq!(
     ek::default_encryption_key().await.unwrap().id.0,
@@ -544,21 +542,13 @@ async fn encryption_key_usage_suite(
 
   let other =
     ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
-      id: crate::db::sql::new_id(),
-      credential_encryption_key: None,
-      credential: None,
       name: String::from("other-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
       key: None,
       path: Some(String::from("/var/lib/cicada/other-key")),
-      endpoint: None,
-      auth_endpoint: None,
-      kms_id: None,
+      provider: None,
       key_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
@@ -664,8 +654,9 @@ async fn encryption_key_usage_suite(
       repointed.secrets,
       repointed.secret_providers,
       repointed.filesystem_providers,
+      repointed.key_providers,
     ),
-    (1, 0, 0, 0, 0, 0)
+    (1, 0, 0, 0, 0, 0, 0)
   );
   assert_eq!(
     ek::list_filesystems_by_encryption_key(&other.id)
@@ -1312,10 +1303,14 @@ async fn pagination_suite() {
     query::encryption_key::count_encryption_keys()
       .await
       .unwrap() as usize,
-    query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
-      .await
-      .unwrap()
-      .len(),
+    query::encryption_key::list_all_encryption_keys(
+      &[],
+      Page::ALL,
+      None
+    )
+    .await
+    .unwrap()
+    .len(),
   );
 
   // Purge (archive + delete) so later suites see an unchanged db.
@@ -1749,22 +1744,14 @@ async fn secret_providers_suite() {
   // Inline credential storage on the provider.
   let key = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
-      id: new_id(),
-      credential_encryption_key: None,
-      credential: None,
       name: String::from("sp-cred-key"),
       default: false,
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Database,
       key: Some(String::from("k")),
       path: None,
-      endpoint: None,
-      auth_endpoint: None,
-      kms_id: None,
+      provider: None,
       key_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
       verification: String::from("v"),
       verification_encrypted: String::from("ve"),
       verification_nonce: String::from("vn"),
@@ -1999,35 +1986,33 @@ fn id_uuid_of(
   crate::db::sql::id_uuid(id).unwrap()
 }
 
-/// Inline KMS credentials on remote encryption keys: stored
-/// atomically with the row, read back as the envelope, moved
-/// between bootstrap keys, cleared on the switch back to files,
-/// and counted by the bootstrap key's usage.
-async fn encryption_key_credentials_suite() {
+/// Key providers at the query layer: inline KMS credentials are
+/// stored atomically with the row, read back as the envelope,
+/// moved between bootstrap keys, cleared on the switch back to
+/// files, and counted by the bootstrap key's usage; keys pin
+/// their provider (archived included) and the database restricts
+/// purging a referenced provider or bootstrap key.
+async fn key_providers_suite() {
   use cicada_client::{
-    api::write::UpdateEncryptionKey,
-    entities::encryption_key::EncryptionKeyKind,
+    api::write::UpdateKeyProvider,
+    entities::{
+      EncryptedData,
+      encryption_key::EncryptionKeyKind,
+      key_provider::{KeyProviderId, KeyProviderKind},
+    },
   };
 
-  use crate::db::query::encryption_key as ek;
+  use crate::db::query::{encryption_key as ek, key_provider as kp};
   use crate::db::sql::{id_uuid, new_id};
 
   fn disk_key_query(name: &str) -> ek::CreateEncryptionKeyQuery {
     ek::CreateEncryptionKeyQuery {
-      id: new_id(),
-      credential_encryption_key: None,
-      credential: None,
       name: name.to_string(),
       kind: EncryptionKeyKind::Disk,
       key: None,
       path: Some(format!("/var/lib/cicada/{name}.key")),
-      endpoint: None,
-      auth_endpoint: None,
-      kms_id: None,
+      provider: None,
       key_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
@@ -2035,24 +2020,46 @@ async fn encryption_key_credentials_suite() {
     }
   }
 
-  fn update_body(
-    id: &cicada_client::entities::encryption_key::EncryptionKeyId,
-    token_path: Option<String>,
-  ) -> UpdateEncryptionKey {
-    UpdateEncryptionKey {
-      id: id.clone(),
-      name: None,
-      path: None,
-      endpoint: None,
+  fn provider_query(
+    name: &str,
+    encryption_key: Option<uuid::Uuid>,
+    credential: Option<EncryptedData>,
+  ) -> kp::CreateKeyProviderQuery {
+    kp::CreateKeyProviderQuery {
+      id: new_id(),
+      name: name.to_string(),
+      kind: KeyProviderKind::Vault,
+      endpoint: String::from("http://127.0.0.1:8200"),
       auth_endpoint: None,
-      token_path,
+      kms_id: None,
+      credential_id: None,
+      token_path: credential
+        .is_none()
+        .then(|| String::from("/var/lib/cicada/vault-token")),
       certificate_path: None,
       certificate_key_path: None,
+      encryption_key,
+      credential,
+    }
+  }
+
+  fn update_body(
+    id: &KeyProviderId,
+    token_path: Option<String>,
+  ) -> UpdateKeyProvider {
+    UpdateKeyProvider {
+      id: id.clone(),
+      name: None,
+      endpoint: None,
+      auth_endpoint: None,
+      credential_id: None,
       credential: None,
       certificate: None,
       certificate_key: None,
-      credential_encryption_key: None,
-      default: None,
+      encryption_key: None,
+      token_path,
+      certificate_path: None,
+      certificate_key_path: None,
     }
   }
 
@@ -2064,23 +2071,21 @@ async fn encryption_key_credentials_suite() {
       .await
       .unwrap();
 
-  // A remote key created with an inline credential.
-  let mut remote_query = disk_key_query("remote-vault");
-  remote_query.kind = EncryptionKeyKind::Vault;
-  remote_query.path = None;
-  remote_query.key = Some(String::from("secret/cicada/master"));
-  remote_query.endpoint = Some(String::from("http://127.0.0.1:8200"));
-  remote_query.credential_encryption_key =
-    Some(id_uuid(&bootstrap.id).unwrap());
-  remote_query.credential = Some(encrypted_data("kms"));
-  let remote = ek::create_encryption_key(remote_query).await.unwrap();
-  assert!(remote.credential_set);
+  // A provider created with an inline credential.
+  let provider = kp::create_key_provider(provider_query(
+    "vault-prov",
+    Some(id_uuid(&bootstrap.id).unwrap()),
+    Some(encrypted_data("kms")),
+  ))
+  .await
+  .unwrap();
+  assert!(provider.credential_set);
   assert_eq!(
-    remote.credential_encryption_key.as_ref().unwrap().0,
+    provider.encryption_key.as_ref().unwrap().0,
     bootstrap.id.0
   );
-  assert!(remote.token_path.is_none());
-  let stored = ek::get_encryption_key_credential(&remote.id)
+  assert!(provider.token_path.is_none());
+  let stored = kp::get_key_provider_credential(&provider.id)
     .await
     .unwrap()
     .unwrap();
@@ -2090,7 +2095,7 @@ async fn encryption_key_credentials_suite() {
   // The bootstrap key is pinned by the wrapped credential.
   assert!(ek::encryption_key_in_use(&bootstrap.id).await.unwrap());
   assert_eq!(
-    ek::list_encryption_keys_by_credential_key(&bootstrap.id)
+    kp::list_key_providers_by_encryption_key(&bootstrap.id)
       .await
       .unwrap()
       .len(),
@@ -2099,8 +2104,8 @@ async fn encryption_key_credentials_suite() {
 
   // Moving the credential onto another bootstrap key releases
   // the old one.
-  ek::update_encryption_key_credential(
-    &remote.id,
+  kp::update_key_provider_credential(
+    &provider.id,
     &bootstrap2.id,
     encrypted_data("moved"),
   )
@@ -2108,30 +2113,31 @@ async fn encryption_key_credentials_suite() {
   .unwrap();
   assert!(!ek::encryption_key_in_use(&bootstrap.id).await.unwrap());
   assert!(ek::encryption_key_in_use(&bootstrap2.id).await.unwrap());
-  let stored = ek::get_encryption_key_credential(&remote.id)
+  let stored = kp::get_key_provider_credential(&provider.id)
     .await
     .unwrap()
     .unwrap();
   assert_eq!(stored.data, "moved-data");
 
   // Switching back to a credential file clears the envelope...
-  let cleared = ek::update_encryption_key(
+  let cleared = kp::update_key_provider(
     update_body(
-      &remote.id,
+      &provider.id,
       Some(String::from("/var/lib/cicada/vault-token")),
     ),
-    ek::UpdateKeyCredential::Clear,
+    kp::UpdateCredential::Clear,
+    false,
   )
   .await
   .unwrap();
   assert!(!cleared.credential_set);
-  assert!(cleared.credential_encryption_key.is_none());
+  assert!(cleared.encryption_key.is_none());
   assert_eq!(
     cleared.token_path.as_deref(),
     Some("/var/lib/cicada/vault-token")
   );
   assert!(
-    ek::get_encryption_key_credential(&remote.id)
+    kp::get_key_provider_credential(&provider.id)
       .await
       .unwrap()
       .is_none()
@@ -2139,24 +2145,57 @@ async fn encryption_key_credentials_suite() {
   assert!(!ek::encryption_key_in_use(&bootstrap2.id).await.unwrap());
 
   // ...and switching back to inline clears the file path.
-  let inlined = ek::update_encryption_key(
-    update_body(&remote.id, None),
-    ek::UpdateKeyCredential::Inline(
+  let inlined = kp::update_key_provider(
+    update_body(&provider.id, None),
+    kp::UpdateCredential::Inline(
       bootstrap.id.clone(),
       encrypted_data("switched"),
     ),
+    false,
   )
   .await
   .unwrap();
   assert!(inlined.credential_set);
   assert!(inlined.token_path.is_none());
   assert_eq!(
-    inlined.credential_encryption_key.as_ref().unwrap().0,
+    inlined.encryption_key.as_ref().unwrap().0,
     bootstrap.id.0
   );
 
+  // A remote key on the provider pins it, archived or not: the
+  // archive is refused by the handler (in_use), the purge by the
+  // database.
+  assert!(!kp::key_provider_in_use(&provider.id).await.unwrap());
+  let mut remote_query = disk_key_query("remote-vault");
+  remote_query.kind = EncryptionKeyKind::Vault;
+  remote_query.path = None;
+  remote_query.key = Some(String::from("secret/cicada/master"));
+  remote_query.provider = Some(id_uuid(&provider.id).unwrap());
+  let remote = ek::create_encryption_key(remote_query).await.unwrap();
+  assert_eq!(remote.provider.as_ref().unwrap().0, provider.id.0);
+  assert!(kp::key_provider_in_use(&provider.id).await.unwrap());
+  kp::delete_key_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+  assert!(
+    kp::delete_key_provider(provider.id.0.clone())
+      .await
+      .is_err()
+  );
+  let restored =
+    kp::restore_key_provider(provider.id.clone()).await.unwrap();
+  assert!(restored.archived.is_none());
+  ek::delete_encryption_key(remote.id.0.clone())
+    .await
+    .unwrap();
+  assert!(kp::key_provider_in_use(&provider.id).await.unwrap());
+  ek::delete_encryption_key(remote.id.0.clone())
+    .await
+    .unwrap();
+  assert!(!kp::key_provider_in_use(&provider.id).await.unwrap());
+
   // Purging a bootstrap key is database-restricted (FK) while a
-  // dependent key's credential still references it.
+  // provider's credential still references it.
   ek::delete_encryption_key(bootstrap.id.0.clone())
     .await
     .unwrap();
@@ -2169,9 +2208,13 @@ async fn encryption_key_credentials_suite() {
     .await
     .unwrap();
 
-  // Cleanup: the dependent key goes first (a bootstrap key purge
-  // is blocked by the database while referenced).
-  for key in [remote.id, bootstrap.id, bootstrap2.id] {
+  // Cleanup: the provider goes first (a bootstrap key purge is
+  // blocked by the database while referenced).
+  kp::delete_key_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+  kp::delete_key_provider(provider.id.0).await.unwrap();
+  for key in [bootstrap.id, bootstrap2.id] {
     ek::delete_encryption_key(key.0.clone()).await.unwrap();
     ek::delete_encryption_key(key.0).await.unwrap();
   }
@@ -2504,21 +2547,13 @@ async fn filesystem_providers_suite() {
   let key_id = {
     let key = query::encryption_key::create_encryption_key(
       query::encryption_key::CreateEncryptionKeyQuery {
-        id: new_id(),
-        credential_encryption_key: None,
-        credential: None,
         name: String::from("fp-cred-key"),
         kind:
           cicada_client::entities::encryption_key::EncryptionKeyKind::Database,
         key: Some(String::from("k")),
         path: None,
-        endpoint: None,
-        auth_endpoint: None,
-        kms_id: None,
+        provider: None,
         key_id: None,
-        token_path: None,
-        certificate_path: None,
-        certificate_key_path: None,
         verification: String::from("v"),
         verification_encrypted: String::from("ve"),
         verification_nonce: String::from("vn"),
@@ -2796,21 +2831,13 @@ async fn filesystem_key_rotation_suite(
 
   let other =
     ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
-      id: crate::db::sql::new_id(),
-      credential_encryption_key: None,
-      credential: None,
       name: String::from("rotation-other-key"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
       key: None,
       path: Some(String::from("/var/lib/cicada/rotation-other-key")),
-      endpoint: None,
-      auth_endpoint: None,
-      kms_id: None,
+      provider: None,
       key_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
@@ -3206,20 +3233,12 @@ async fn archive_suite() {
   let create_key = |name: &str| {
     query::encryption_key::create_encryption_key(
       query::encryption_key::CreateEncryptionKeyQuery {
-        id: crate::db::sql::new_id(),
-        credential_encryption_key: None,
-        credential: None,
         name: String::from(name),
         kind: cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
         key: None,
         path: None,
-        endpoint: None,
-        auth_endpoint: None,
-        kms_id: None,
+        provider: None,
         key_id: None,
-        token_path: None,
-        certificate_path: None,
-        certificate_key_path: None,
         verification: String::from("verification"),
         verification_encrypted: String::from("verification-encrypted"),
         verification_nonce: String::from("verification-nonce"),
@@ -3240,11 +3259,15 @@ async fn archive_suite() {
       .unwrap();
   assert!(archived_key.archived.is_some());
   assert!(
-    query::encryption_key::list_all_encryption_keys(&[], Page::ALL)
-      .await
-      .unwrap()
-      .iter()
-      .all(|k| k.id.0 != key.id.0)
+    query::encryption_key::list_all_encryption_keys(
+      &[],
+      Page::ALL,
+      None
+    )
+    .await
+    .unwrap()
+    .iter()
+    .all(|k| k.id.0 != key.id.0)
   );
   assert_eq!(
     query::encryption_key::list_archived_encryption_keys(
@@ -4932,21 +4955,13 @@ async fn encryption_suite() {
   // not Err), and refuses to encrypt anything.
   let cold = query::encryption_key::create_encryption_key(
     query::encryption_key::CreateEncryptionKeyQuery {
-      id: crate::db::sql::new_id(),
-      credential_encryption_key: None,
-      credential: None,
       name: String::from("enc-suite-cold"),
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
       key: None,
       path: None,
-      endpoint: None,
-      auth_endpoint: None,
-      kms_id: None,
+      provider: None,
       key_id: None,
-      token_path: None,
-      certificate_path: None,
-      certificate_key_path: None,
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),

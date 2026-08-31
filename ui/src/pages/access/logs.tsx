@@ -40,6 +40,7 @@ const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   SecretProvider: ICONS.SecretProvider,
   SecretMapping: ICONS.SecretMapping,
   FilesystemProvider: ICONS.FilesystemProvider,
+  KeyProvider: ICONS.KeyProvider,
   EncryptionKey: ICONS.EncryptionKey,
   Checkpoint: ICONS.Checkpoint,
   Policy: ICONS.Policy,
@@ -80,6 +81,8 @@ function targetLink(target: Types.LogTarget): string | undefined {
       return id ? `/secret-mappings/${id}` : undefined;
     case Types.LogTargetKind.FilesystemProvider:
       return id ? `/filesystem-providers/${id}` : undefined;
+    case Types.LogTargetKind.KeyProvider:
+      return id ? `/key-providers/${id}` : undefined;
     case Types.LogTargetKind.EncryptionKey:
       return id ? `/encryption-keys/${id}` : undefined;
     case Types.LogTargetKind.Checkpoint:

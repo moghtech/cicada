@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use cicada_client::entities::{
-  encryption_key::EncryptionKeyRecord,
+  key_provider::KeyProviderRecord,
   secret_provider::SecretProviderRecord,
 };
 use mogh_error::anyhow::{Context as _, anyhow};
@@ -57,35 +57,22 @@ impl Vault {
     )
   }
 
-  /// For Vault kind encryption keys, the KV location of the key
-  /// secret is stored in the record's `key` column, and the
-  /// AppRole role id (if any) in `kms_id`. The token comes from
-  /// the decrypted inline credential (wrapped by a local
-  /// bootstrap key), or the `token_path` file.
-  pub fn from_encryption_key(
-    record: &EncryptionKeyRecord,
+  /// For Vault kind key providers: `kv_location` is the key
+  /// secret's location (stored in the encryption key's `key`
+  /// column; empty for pure auth probes), and the AppRole role id
+  /// (if any) is the provider's `credential_id`. The token comes
+  /// from the decrypted inline credential (wrapped by a local
+  /// bootstrap key), or the provider's `token_path` file.
+  pub fn from_key_provider(
+    provider: &KeyProviderRecord,
+    kv_location: &str,
     credential: Option<crate::clients::KeyCredential>,
   ) -> mogh_error::anyhow::Result<Vault> {
-    let token = match credential.and_then(|c| c.token) {
-      Some(token) => ProviderCredential::Inline(token),
-      None => ProviderCredential::File(
-        record
-          .token_path
-          .clone()
-          .context("Vault encryption key missing 'token_path'")?,
-      ),
-    };
     Vault::new(
-      record
-        .endpoint
-        .as_deref()
-        .context("Vault encryption key missing 'endpoint'")?,
-      record
-        .key
-        .as_deref()
-        .context("Vault encryption key missing stored KV location")?,
-      token,
-      record.kms_id.clone(),
+      &provider.endpoint,
+      kv_location,
+      crate::clients::key_provider_token(provider, credential)?,
+      provider.credential_id.clone(),
     )
   }
 

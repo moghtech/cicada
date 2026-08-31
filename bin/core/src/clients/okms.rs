@@ -1,4 +1,4 @@
-use cicada_client::entities::encryption_key::EncryptionKeyRecord;
+use cicada_client::entities::key_provider::KeyProviderRecord;
 use data_encoding::BASE64;
 use mogh_error::anyhow::{Context as _, anyhow};
 use serde::{Deserialize, Serialize};
@@ -54,8 +54,9 @@ pub struct Okms {
   endpoint: String,
   /// The KMS (okms) domain id (UUID), part of the API path.
   kms_id: String,
-  /// The service key id (UUID) wrapping the master key.
-  key_id: String,
+  /// The service key id (UUID) wrapping the master key. None for
+  /// provider-level config checks, which make no call.
+  key_id: Option<String>,
   /// A bearer token (PAT or service account access token).
   token: Option<ProviderCredential>,
   /// The mTLS access certificate identity.
@@ -63,8 +64,13 @@ pub struct Okms {
 }
 
 impl Okms {
-  pub fn from_record(
-    record: &EncryptionKeyRecord,
+  /// A client on the provider's KMS domain, for the service key
+  /// (None only validates the config). The credential comes from
+  /// the decrypted inline credential (wrapped by a local
+  /// bootstrap key), or the provider's credential files.
+  pub fn from_provider(
+    provider: &KeyProviderRecord,
+    key_id: Option<String>,
     credential: Option<KeyCredential>,
   ) -> mogh_error::anyhow::Result<Okms> {
     let (token, certificate) = match credential {
@@ -73,45 +79,28 @@ impl Okms {
         credential.certificate.map(CertificateSource::Inline),
       ),
       None => (
-        record.token_path.clone().map(ProviderCredential::File),
-        record.certificate_path.clone().map(|certificate_path| {
+        provider.token_path.clone().map(ProviderCredential::File),
+        provider.certificate_path.clone().map(|certificate_path| {
           CertificateSource::Files {
             certificate_path,
-            key_path: record.certificate_key_path.clone(),
+            key_path: provider.certificate_key_path.clone(),
           }
         }),
       ),
     };
-    Okms::new(
-      record.endpoint.clone(),
-      record.kms_id.clone(),
-      record.key_id.clone(),
-      token,
-      certificate,
-    )
-  }
-
-  pub fn new(
-    endpoint: Option<String>,
-    kms_id: Option<String>,
-    key_id: Option<String>,
-    token: Option<ProviderCredential>,
-    certificate: Option<CertificateSource>,
-  ) -> mogh_error::anyhow::Result<Okms> {
     if token.is_none() && certificate.is_none() {
       return Err(anyhow!(
-        "OvhKms encryption key requires a bearer token or an mTLS access certificate"
+        "OvhKms key provider '{}' requires a bearer token or an mTLS access certificate",
+        provider.name
       ));
     }
     Ok(Okms {
-      endpoint: endpoint
-        .context("OvhKms encryption key missing 'endpoint'")?
-        .trim_end_matches('/')
-        .to_string(),
-      kms_id: kms_id
-        .context("OvhKms encryption key missing 'kms_id'")?,
-      key_id: key_id
-        .context("OvhKms encryption key missing 'key_id'")?,
+      endpoint: provider.endpoint.trim_end_matches('/').to_string(),
+      kms_id: provider
+        .kms_id
+        .clone()
+        .context("OvhKms key provider missing 'kms_id'")?,
+      key_id,
       token,
       certificate,
     })
@@ -157,21 +146,19 @@ impl Okms {
       key_id,
       ..
     } = &self;
-    let mut request = self
+    let key_id = key_id
+      .as_deref()
+      .context("OvhKms encryption key missing 'key_id'")?;
+    let request = self
       .client()
       .await?
       .post(format!(
         "{endpoint}/api/{kms_id}/v1/servicekey/{key_id}/{operation}"
       ))
       .json(body);
-    if let Some(token) = &self.token {
-      let token = token
-        .value()
-        .await
-        .context("Failed to read OVH KMS bearer token")?;
-      request = request.bearer_auth(token);
-    }
-    let response = request
+    let response = self
+      .authorize(request)
+      .await?
       .send()
       .await
       .context("Failed to reach OVH KMS endpoint")?;
@@ -184,6 +171,24 @@ impl Okms {
       .json()
       .await
       .context("Failed to parse OVH KMS response body")
+  }
+
+  /// Attach the bearer token, when the provider has one (mTLS
+  /// only providers authenticate through the client identity).
+  async fn authorize(
+    &self,
+    request: reqwest::RequestBuilder,
+  ) -> mogh_error::anyhow::Result<reqwest::RequestBuilder> {
+    match &self.token {
+      Some(token) => {
+        let token = token
+          .value()
+          .await
+          .context("Failed to read OVH KMS bearer token")?;
+        Ok(request.bearer_auth(token))
+      }
+      None => Ok(request),
+    }
   }
 
   async fn client(

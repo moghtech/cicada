@@ -3,12 +3,10 @@ import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
   CreateEncryptionKeyValues,
   KIND_MODULES,
-  KeyCredentialSource,
   kindInitialValues,
-  kindSecretFields,
   kindValidators,
 } from "@/encryption-key";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import KeyProviderSelector from "@/components/key-provider-selector";
 import {
   ActionIcon,
   Button,
@@ -27,15 +25,13 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { CircleCheckBig, Plus, X } from "lucide-react";
 import { useState } from "react";
-import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/encryption-key";
 
 const EMPTY_DRAFT: CreateEncryptionKeyValues = {
   name: "",
   kind: Types.EncryptionKeyKind.Memory,
   key: "",
   path: "",
-  credential_source: "Database",
-  credential_encryption_key: "",
+  provider: "",
   ...kindInitialValues(),
 };
 
@@ -45,7 +41,7 @@ export default function CreateEncryptionKey() {
   // The dropdown unmounts on close, so the in-progress key
   // lives here (persisted) and is restored when reopened.
   const [draft, setDraft] = useLocalStorage<CreateEncryptionKeyValues>({
-    key: "create-encryption-key-draft-v2",
+    key: "create-encryption-key-draft-v3",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -60,7 +56,7 @@ export default function CreateEncryptionKey() {
     >
       <Popover.Target>
         <Button onClick={toggle} rightSection={<Plus size="1rem" />}>
-          Create Encryption Key
+          Create Key
         </Button>
       </Popover.Target>
       <Popover.Dropdown
@@ -114,9 +110,6 @@ function CreateEncryptionKeyForm({
     },
   );
   const [kind, setKind] = useState(draft.kind);
-  const [credentialSource, setCredentialSource] = useState<KeyCredentialSource>(
-    (draft.credential_source as KeyCredentialSource) ?? "Database",
-  );
   const moduleValidators = kindValidators();
   const form = useForm<CreateEncryptionKeyValues>({
     mode: "uncontrolled",
@@ -137,29 +130,20 @@ function CreateEncryptionKeyForm({
         values.kind === Types.EncryptionKeyKind.Disk && !path.trim()
           ? "Path is required for Disk keys"
           : (moduleValidators.path?.(path, values) ?? null),
-      credential_encryption_key: (credential_encryption_key, values) =>
-        KIND_MODULES[values.kind] &&
-        values.credential_source === "Database" &&
-        !credential_encryption_key
-          ? "Database-stored credentials need a bootstrap key"
+      provider: (provider, values) =>
+        KIND_MODULES[values.kind] && !provider
+          ? "Remote keys need a key provider"
           : null,
     },
-    // Pre-existing `key` is master key material, and the modules'
-    // secretFields are credentials: none of them may ever sit in
-    // localStorage, so they are stripped from the draft.
-    onValuesChange: (values) =>
-      setDraft({
-        ...values,
-        key: "",
-        ...Object.fromEntries(kindSecretFields().map((field) => [field, ""])),
-      }),
+    // Pre-existing `key` is master key material: it may never sit
+    // in localStorage, so it is stripped from the draft.
+    onValuesChange: (values) => setDraft({ ...values, key: "" }),
   });
   const clear = () => {
     form.setValues(EMPTY_DRAFT);
     form.resetDirty(EMPTY_DRAFT);
     setDraft(EMPTY_DRAFT);
     setKind(EMPTY_DRAFT.kind);
-    setCredentialSource(EMPTY_DRAFT.credential_source as KeyCredentialSource);
   };
 
   if (created?.key) {
@@ -193,11 +177,10 @@ function CreateEncryptionKeyForm({
           {...props}
           onSubmit={form.onSubmit((values) => {
             // Only the selected kind's fields are sent: values
-            // typed under other kinds (or the unselected
-            // credential source) survive in the form and would
-            // fail the server's cross-field validation. Empty
-            // strings mean "not set" and are stripped so optional
-            // typed fields (ids) deserialize as null.
+            // typed under other kinds survive in the form and
+            // would fail the server's cross-field validation.
+            // Empty strings mean "not set" and are stripped so
+            // optional typed fields (ids) deserialize as null.
             const module = KIND_MODULES[values.kind];
             const fields = new Set(["name", "kind"]);
             if (!module?.hideKeyInput) fields.add("key");
@@ -207,24 +190,9 @@ function CreateEncryptionKeyForm({
             ) {
               fields.add("path");
             }
+            if (module) fields.add("provider");
             for (const field of Object.keys(module?.initialValues ?? {})) {
               fields.add(field);
-            }
-            if (module) {
-              if (values.credential_source === "Database") {
-                for (const field of [
-                  "token_path",
-                  "certificate_path",
-                  "certificate_key_path",
-                ]) {
-                  fields.delete(field);
-                }
-                fields.add("credential_encryption_key");
-              } else {
-                for (const field of kindSecretFields()) {
-                  fields.delete(field);
-                }
-              }
             }
             createEncryptionKey(
               Object.fromEntries(
@@ -286,49 +254,18 @@ function CreateEncryptionKeyForm({
         />
       )}
       {KindModule && (
-        <KindModule.Fields
-          form={form}
-          credentialSource={credentialSource}
-          credentialSelect={
-            <>
-              <Select
-                {...form.getInputProps("credential_source")}
-                onChange={(value) => {
-                  if (value) {
-                    form.setFieldValue("credential_source", value);
-                    setCredentialSource(value as KeyCredentialSource);
-                  }
-                }}
-                label="Credential Storage"
-                description={CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource]}
-                key={form.key("credential_source")}
-                data={[
-                  { value: "Database", label: "Encrypted on Database" },
-                  { value: "File", label: "Files on Core Host" },
-                ]}
-                allowDeselect={false}
-                comboboxProps={{ withinPortal: false }}
-              />
-              {credentialSource === "Database" && (
-                <EncryptionKeySelector
-                  label="Credential Encryption Key"
-                  selected={
-                    form.getValues().credential_encryption_key || undefined
-                  }
-                  onSelect={(id) =>
-                    form.setFieldValue("credential_encryption_key", id)
-                  }
-                  kinds={[
-                    Types.EncryptionKeyKind.Disk,
-                    Types.EncryptionKeyKind.Memory,
-                  ]}
-                  placeholder="Local key to encrypt the credential"
-                  withinPortal={false}
-                />
-              )}
-            </>
-          }
-        />
+        <>
+          <KeyProviderSelector
+            label="Key Provider"
+            kind={KindModule.providerKind}
+            selected={form.getValues().provider || undefined}
+            onSelect={(id) => form.setFieldValue("provider", id)}
+            autoSelectFirst
+            placeholder={`Select ${KindModule.providerKind} provider`}
+            withinPortal={false}
+          />
+          {KindModule.Fields && <KindModule.Fields form={form} />}
+        </>
       )}
       {!KindModule?.hideKeyInput && (
         <TextInput

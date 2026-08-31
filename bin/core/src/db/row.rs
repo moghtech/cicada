@@ -24,6 +24,7 @@ use cicada_client::entities::{
   filesystem_provider::{
     FilesystemProviderId, FilesystemProviderRecord,
   },
+  key_provider::{KeyProviderId, KeyProviderRecord},
   log::{LogActor, LogId, LogRecord, LogTarget, actor_id_prefix},
   node::{ArchivedNodeListItem, NodeId, NodeListItem, NodeRecord},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
@@ -204,23 +205,8 @@ pub fn encryption_key_record(
       .context("Invalid EncryptionKeyKind in database")?,
     key: r.try_get("key")?,
     path: r.try_get("path")?,
-    endpoint: r.try_get("endpoint")?,
-    auth_endpoint: r.try_get("auth_endpoint")?,
-    kms_id: r.try_get("kms_id")?,
+    provider: get_opt_id::<KeyProviderId>(r, "provider")?,
     key_id: r.try_get("key_id")?,
-    token_path: r.try_get("token_path")?,
-    certificate_path: r.try_get("certificate_path")?,
-    certificate_key_path: r.try_get("certificate_key_path")?,
-    // The credential envelope itself is never mapped onto the
-    // record: it is write-only over the API, and read via
-    // get_encryption_key_credential when loading the key.
-    credential_set: r
-      .try_get::<Option<String>, _>("credential_data")?
-      .is_some(),
-    credential_encryption_key: get_opt_id::<EncryptionKeyId>(
-      r,
-      "credential_encryption_key",
-    )?,
     verification: r.try_get("verification")?,
     verification_encrypted: r.try_get("verification_encrypted")?,
     verification_nonce: r.try_get("verification_nonce")?,
@@ -499,6 +485,39 @@ pub fn filesystem_provider_record(
     )?,
     token_path: r.try_get("token_path")?,
     last_sync: get_opt_ts(r, "last_sync")?,
+    archived: get_opt_ts(r, "archived")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn key_provider_record(
+  r: &PgRow,
+) -> mogh_error::Result<KeyProviderRecord> {
+  Ok(KeyProviderRecord {
+    id: get_id::<KeyProviderId>(r, "id")?,
+    name: r.try_get("name")?,
+    kind: r
+      .try_get::<String, _>("kind")?
+      .parse()
+      .context("Invalid KeyProviderKind in database")?,
+    endpoint: r.try_get("endpoint")?,
+    auth_endpoint: r.try_get("auth_endpoint")?,
+    kms_id: r.try_get("kms_id")?,
+    credential_id: r.try_get("credential_id")?,
+    // The credential envelope itself is never mapped onto the
+    // record: it is write-only over the API, and read via
+    // get_key_provider_credential when loading a key.
+    credential_set: r
+      .try_get::<Option<String>, _>("credential_data")?
+      .is_some(),
+    encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "encryption_key",
+    )?,
+    token_path: r.try_get("token_path")?,
+    certificate_path: r.try_get("certificate_path")?,
+    certificate_key_path: r.try_get("certificate_key_path")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,

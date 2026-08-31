@@ -8,6 +8,7 @@ pub mod filesystem;
 pub mod filesystem_provider;
 pub mod filesystem_source;
 pub mod group;
+pub mod key_provider;
 pub mod log;
 pub mod node;
 pub mod onboarding_key;

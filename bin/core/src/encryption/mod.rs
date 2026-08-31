@@ -18,8 +18,11 @@ use mogh_encryption::{
 };
 use mogh_error::anyhow::{Context as _, anyhow};
 
-use crate::clients::KeyCredential;
 use crate::db::{query, sql::Page};
+
+pub mod key_provider;
+
+use key_provider::{key_provider_for, resolve_provider_credential};
 
 /// Convert an [EncryptionKeyRecord] to the non-sensitive
 /// [EncryptionKeyEntity], with `initialized` status from the
@@ -39,15 +42,8 @@ pub fn convert_encryption_key(
     name: key.name,
     kind: key.kind,
     path: key.path,
-    endpoint: key.endpoint,
-    auth_endpoint: key.auth_endpoint,
-    kms_id: key.kms_id,
+    provider: key.provider,
     key_id: key.key_id,
-    token_path: key.token_path,
-    certificate_path: key.certificate_path,
-    certificate_key_path: key.certificate_key_path,
-    credential_set: key.credential_set,
-    credential_encryption_key: key.credential_encryption_key,
     default: key.default,
     archived: key.archived,
     created_at: key.created_at,
@@ -62,70 +58,6 @@ pub fn convert_encryption_key(
 /// key load, which is an error.
 pub const KEY_NOT_INITIALIZED: &str =
   "Encryption key not initialized";
-
-/// Resolve a remote key's inline credential: fetch the envelope,
-/// load the bootstrap key, decrypt and parse. None when the key
-/// uses credential files on the Core host.
-///
-/// Returns an explicitly boxed `Send` future to break the
-/// `get_or_insert` -> `resolve_key_credential` -> `get_or_insert`
-/// future cycle (both its size and its auto-trait computation).
-/// The hierarchy is two levels by construction: bootstrap keys
-/// are local kinds, which never resolve a credential themselves.
-pub fn resolve_key_credential<'a>(
-  record: &'a EncryptionKeyRecord,
-) -> std::pin::Pin<
-  Box<
-    dyn Future<Output = mogh_error::Result<Option<KeyCredential>>>
-      + Send
-      + 'a,
-  >,
-> {
-  Box::pin(async move {
-    if !record.credential_set {
-      return Ok(None);
-    }
-    let bootstrap =
-      record.credential_encryption_key.as_ref().context(
-        "Encryption key has an inline credential but no bootstrap key",
-      )?;
-    let data = query::encryption_key::get_encryption_key_credential(
-      &record.id,
-    )
-    .await?
-    .context(
-      "Encryption key inline credential missing from database",
-    )?;
-    let master = encryption_keys()
-      .get_or_insert(&bootstrap.0)
-      .await
-      .map_err(|e| {
-        e.error.context(
-          "Failed to load the bootstrap key holding the KMS credential",
-        )
-      })?;
-    let data = EnvelopeEncryptedData {
-      key: mogh_encryption::EncryptedData {
-        data: data.key,
-        nonce: data.key_nonce,
-      },
-      data: mogh_encryption::EncryptedData {
-        data: data.data,
-        nonce: data.data_nonce,
-      },
-    };
-    let bytes = xchacha20poly1305::envelope_decrypt(
-      &data,
-      master,
-      &record.id.0,
-    )
-    .context("Failed to decrypt encryption key credential")?;
-    serde_json::from_slice(&bytes)
-      .context("Invalid encryption key credential payload")
-      .map(Some)
-      .map_err(Into::into)
-  })
-}
 
 #[derive(Default)]
 pub struct EncryptionKeys(DashMap<String, Option<[u8; 32]>>);
@@ -180,10 +112,12 @@ impl EncryptionKeys {
         base64url_to_array(key.as_bytes())?
       }
       EncryptionKeyKind::OvhKms => {
+        let provider = key_provider_for(&encryption_key).await?;
         let credential =
-          resolve_key_credential(&encryption_key).await?;
-        let okms = crate::clients::okms::Okms::from_record(
-          &encryption_key,
+          resolve_provider_credential(&provider).await?;
+        let okms = crate::clients::okms::Okms::from_provider(
+          &provider,
+          encryption_key.key_id.clone(),
           credential,
         )?;
         let wrapped = encryption_key
@@ -199,12 +133,12 @@ impl EncryptionKeys {
         })?
       }
       EncryptionKeyKind::Barbican => {
+        let provider = key_provider_for(&encryption_key).await?;
         let credential =
-          resolve_key_credential(&encryption_key).await?;
+          resolve_provider_credential(&provider).await?;
         let barbican =
-          crate::clients::barbican::Barbican::from_record(
-            &encryption_key,
-            credential,
+          crate::clients::barbican::Barbican::from_key_provider(
+            &provider, credential,
           )?;
         let secret_ref = encryption_key.key.as_deref().context(
           "Barbican encryption key missing stored secret ref",
@@ -216,13 +150,15 @@ impl EncryptionKeys {
         base64url_to_array(contents.trim().as_bytes())?
       }
       EncryptionKeyKind::Vault => {
+        let provider = key_provider_for(&encryption_key).await?;
         let credential =
-          resolve_key_credential(&encryption_key).await?;
-        let vault =
-          crate::clients::vault::Vault::from_encryption_key(
-            &encryption_key,
-            credential,
-          )?;
+          resolve_provider_credential(&provider).await?;
+        let location = encryption_key.key.as_deref().context(
+          "Vault encryption key missing stored KV location",
+        )?;
+        let vault = crate::clients::vault::Vault::from_key_provider(
+          &provider, location, credential,
+        )?;
         let contents = vault
           .fetch_key()
           .await
@@ -293,6 +229,7 @@ pub async fn initialize_encryption_keys() {
   let keys = match query::encryption_key::list_all_encryption_keys(
     &[],
     Page::ALL,
+    None,
   )
   .await
   {
@@ -305,10 +242,11 @@ pub async fn initialize_encryption_keys() {
       return;
     }
   };
-  // Local kinds load first: remote kinds with an inline
-  // credential decrypt it under a local bootstrap key. A remote
-  // key bootstrapped by a Memory key stays unloadable (and warns)
-  // until the Memory key is initialized; it retries on use.
+  // Local kinds load first: remote kinds reach their KMS through
+  // a key provider whose inline credential decrypts under a local
+  // bootstrap key. A remote key whose provider is bootstrapped by
+  // a Memory key stays unloadable (and warns) until the Memory
+  // key is initialized; it retries on use.
   let (local, remote): (Vec<_>, Vec<_>) = keys
     .into_iter()
     .filter(|key| !matches!(key.kind, EncryptionKeyKind::Memory))

@@ -161,6 +161,7 @@ pub async fn target_name(
     LogTargetKind::FilesystemProvider => {
       ("filesystem_providers", "name")
     }
+    LogTargetKind::KeyProvider => ("key_providers", "name"),
     LogTargetKind::EncryptionKey => ("encryption_keys", "name"),
     LogTargetKind::Checkpoint => ("checkpoints", "name"),
     LogTargetKind::Policy => ("policies", "name"),
@@ -197,6 +198,7 @@ pub async fn target_archived(
     LogTargetKind::Secret => "secrets",
     LogTargetKind::FilesystemProvider => "filesystem_providers",
     LogTargetKind::SecretProvider => "secret_providers",
+    LogTargetKind::KeyProvider => "key_providers",
     LogTargetKind::EncryptionKey => "encryption_keys",
     _ => return Ok(false),
   };

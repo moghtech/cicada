@@ -21,11 +21,13 @@ pub mod environment;
 pub mod external_login;
 /// Represents virtual filesystems which can be mounted to clients.
 pub mod filesystem;
-/// External secret managers (Vault / OpenBao, Barbican)
-/// resolved during file interpolation.
+/// Git hosts (endpoint + credential) filesystems sync from.
 pub mod filesystem_provider;
 /// Assign groups to users and devices for access
 pub mod group;
+/// External KMS connections (OVH KMS, Barbican, Vault / OpenBao)
+/// remote encryption keys live in.
+pub mod key_provider;
 /// The audit trail of read / write api requests.
 pub mod log;
 /// Nodes represent entries in a filesystem.

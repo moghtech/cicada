@@ -1,0 +1,140 @@
+use serde::{Deserialize, Serialize};
+use strum::{AsRefStr, Display, EnumString};
+use typeshare::typeshare;
+
+use crate::entities::{
+  Iso8601Timestamp, encryption_key::EncryptionKeyId,
+};
+
+/// The connection to an external KMS / secret manager that remote
+/// encryption keys live in: the endpoint and one credential.
+///
+/// Which keys live on the provider (and where) is configured per
+/// [crate::entities::encryption_key::EncryptionKeyRecord], so one
+/// credential serves any number of keys on the same KMS — a
+/// rotation that creates a new key against the same KMS, or a
+/// credential rotation, touches one row.
+///
+/// The provider credential is stored one of two ways: inline on
+/// the database, envelope encrypted under a local **bootstrap key**
+/// (`encryption_key`, a Disk or Memory kind key — never a remote
+/// one, keeping the trust hierarchy two levels deep), or as files
+/// on the Core host referenced by `token_path` /
+/// `certificate_path` (allowing external rotation). Inline
+/// credentials are write-only over the API: records only expose
+/// `credential_set`.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct KeyProviderRecord {
+  /// The unique key provider id
+  pub id: KeyProviderId,
+  /// The name of the key provider. Must be unique.
+  pub name: String,
+  /// The kind of key provider.
+  /// - OvhKms
+  /// - Barbican
+  /// - Vault (also OpenBao)
+  pub kind: KeyProviderKind,
+  /// For OvhKms providers, the regional KMS REST endpoint,
+  /// eg. `https://eu-west-rbx.okms.ovh.net`.
+  /// For Barbican providers, the Key Manager endpoint,
+  /// eg. `https://keymanager.example.com:9311`.
+  /// For Vault providers, the server address,
+  /// eg. `https://vault.example.com:8200`.
+  pub endpoint: String,
+  /// For Barbican providers:
+  /// The Keystone identity endpoint used to authenticate,
+  /// eg. `https://keystone.example.com:5000`.
+  pub auth_endpoint: Option<String>,
+  /// For OvhKms providers:
+  /// The KMS (okms) domain id (UUID). Fixed at creation.
+  pub kms_id: Option<String>,
+  /// For Barbican providers, the Keystone application credential
+  /// id (UUID).
+  /// For Vault providers (optional), the AppRole role id. The
+  /// provider then logs in through `auth/approle/login` and the
+  /// credential holds the secret id.
+  pub credential_id: Option<String>,
+  /// Whether an inline credential is stored (encrypted) on the
+  /// database. The credential itself is write-only and never
+  /// returned. When false, the credential is read from the files
+  /// at `token_path` / `certificate_path` instead.
+  pub credential_set: bool,
+  /// The local bootstrap key (Disk or Memory kind) the inline
+  /// credential is encrypted under. Null when the provider uses
+  /// credential files on the Core host.
+  pub encryption_key: Option<EncryptionKeyId>,
+  /// For OvhKms providers, path to a file on the Core host
+  /// containing a bearer token (Personal Access Token or service
+  /// account access token).
+  /// For Barbican providers, path to a file on the Core host
+  /// containing the application credential secret.
+  /// For Vault providers, path to a file on the Core host
+  /// containing the Vault token, or the AppRole secret id when
+  /// `credential_id` is set.
+  /// Null when an inline credential is stored instead.
+  pub token_path: Option<String>,
+  /// For OvhKms providers:
+  /// Path to a PEM file on the Core host containing the mTLS
+  /// access certificate. May also hold the private key (combined
+  /// PEM) when `certificate_key_path` is not set.
+  pub certificate_path: Option<String>,
+  /// For OvhKms providers:
+  /// Path to a PEM file on the Core host containing the private
+  /// key for the mTLS access certificate.
+  pub certificate_key_path: Option<String>,
+  /// When the key provider was archived (moved to the archive by
+  /// a delete), as ISO8601 timestamp. Null for active providers.
+  /// A provider can only be archived while no encryption key
+  /// references it.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub archived: Option<Iso8601Timestamp>,
+  /// Created at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub created_at: Iso8601Timestamp,
+  /// Updated at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub updated_at: Iso8601Timestamp,
+}
+
+#[typeshare(serialized_as = "string")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct KeyProviderId(pub String);
+
+crate::resource_id!(KeyProviderId, "keyprov");
+
+/// The available kinds of external key providers.
+#[typeshare]
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Hash,
+  Serialize,
+  Deserialize,
+  Display,
+  EnumString,
+  AsRefStr,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum KeyProviderKind {
+  /// An OVHcloud KMS domain. Keys are generated by, and wrapped
+  /// with, a service key held in the KMS; only the wrapped blob
+  /// is stored. Authenticates with a bearer token or an mTLS
+  /// access certificate.
+  OvhKms,
+  /// An OpenStack Key Manager (Barbican). Keys are stored as
+  /// secrets in the Key Manager; only their secret ref is stored.
+  /// Authenticates against Keystone with an application
+  /// credential.
+  Barbican,
+  /// A HashiCorp Vault or OpenBao (identical API). Keys are
+  /// stored as KV version 2 secrets; only their KV location is
+  /// stored. Authenticates with a token, or via AppRole login
+  /// when a role id is configured.
+  Vault,
+}

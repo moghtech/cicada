@@ -6,13 +6,7 @@ import { Barbican } from "./barbican";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
 
-import type { CredentialSource } from "@/lib/kind-modules";
 import { mergeKindValidators } from "@/lib/kind-modules";
-
-/** Where a remote kind's KMS credential lives: encrypted on the
- * database under a local bootstrap key, or files on the Core
- * host. */
-export type KeyCredentialSource = CredentialSource;
 
 /** All create form values are strings, except the selected kind. */
 export type CreateEncryptionKeyValues = Record<string, string> & {
@@ -20,20 +14,17 @@ export type CreateEncryptionKeyValues = Record<string, string> & {
   kind: Types.EncryptionKeyKind;
 };
 
-export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
-  {
-    Database:
-      "The credential is stored on the database, encrypted under an encryption key.",
-    File: "The credential is read from a file on the Core host.",
-  };
-
-/** Everything the frontend needs to support an encryption key kind
- * beyond the shared name / kind / key fields. New encryption key
+/** Everything the frontend needs to support a remote encryption
+ * key kind beyond the shared name / kind / key / provider fields.
+ * The KMS connection and credential live on the key provider; the
+ * module covers the key's own location on it. New encryption key
  * kinds implement this in their own file and register in
  * [KIND_MODULES]. */
 export interface EncryptionKeyKindModule {
   /** One line explanation of the kind, shown on the key's page. */
   description: string;
+  /** The key provider kind the key is created on. */
+  providerKind: Types.KeyProviderKind;
   /** Kind specific request fields, with empty initial values. */
   initialValues: Record<string, string>;
   /** Validators for the kind specific fields.
@@ -42,19 +33,10 @@ export interface EncryptionKeyKindModule {
     string,
     (value: string, values: CreateEncryptionKeyValues) => string | null
   >;
-  /** Inputs rendered below the kind selector while selected. The
-   * credential inputs switch on the selected credential source, and
-   * the module renders `credentialSelect` (the Credential Storage
-   * selector, plus the bootstrap key selector when storing on the
-   * database) directly above them. */
-  Fields: (props: {
+  /** Inputs rendered below the provider selector while selected. */
+  Fields?: (props: {
     form: UseFormReturnType<CreateEncryptionKeyValues>;
-    credentialSource: KeyCredentialSource;
-    credentialSelect: ReactNode;
   }) => ReactNode;
-  /** Form fields holding secret material, stripped from the
-   * localStorage draft by the create form. */
-  secretFields?: string[];
   /** Whether the create response shows the raw key once, for backup. */
   showCreatedKey?: boolean;
   /** Whether to hide the pre-existing key input for this kind. */
@@ -95,13 +77,21 @@ const BUILT_IN_DESCRIPTIONS: Partial<Record<Types.EncryptionKeyKind, string>> =
   };
 
 /** Whether the kind supports Initialize / Uninitialize:
- * Memory keys, plus provider kinds that opt in (for which
+ * Memory keys, plus remote kinds that opt in (for which
  * Initialize is a manual override using the backed up key). */
 export function kindInitializable(kind: Types.EncryptionKeyKind): boolean {
   return (
     kind === Types.EncryptionKeyKind.Memory ||
     !!KIND_MODULES[kind]?.initializable
   );
+}
+
+/** The key provider kind a remote key kind is created on;
+ * undefined for the local kinds. */
+export function kindProviderKind(
+  kind: Types.EncryptionKeyKind,
+): Types.KeyProviderKind | undefined {
+  return KIND_MODULES[kind]?.providerKind;
 }
 
 /** One line explanation of the kind, shown on the key's page. */
@@ -126,14 +116,6 @@ export function InfoRow({
       </Text>
       {typeof children === "string" ? <Text>{children}</Text> : children}
     </Group>
-  );
-}
-
-/** Every registered module's secret form fields, stripped from
- * the persisted create-form draft alongside the shared `key`. */
-export function kindSecretFields(): string[] {
-  return Object.values(KIND_MODULES).flatMap(
-    (module) => module.secretFields ?? [],
   );
 }
 

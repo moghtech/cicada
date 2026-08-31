@@ -70,6 +70,11 @@ export type ReadResponses = {
   ListArchivedFilesystemProviders: Types.ListArchivedFilesystemProvidersResponse;
   GetFilesystemProvider: Types.GetFilesystemProviderResponse;
 
+  // ==== KEY PROVIDER ====
+  ListKeyProviders: Types.ListKeyProvidersResponse;
+  ListArchivedKeyProviders: Types.ListArchivedKeyProvidersResponse;
+  GetKeyProvider: Types.GetKeyProviderResponse;
+
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys: Types.ListEncryptionKeysResponse;
   ListArchivedEncryptionKeys: Types.ListArchivedEncryptionKeysResponse;
@@ -176,10 +181,19 @@ export type WriteResponses = {
   BatchDeleteFilesystemProviders: Types.BatchDeleteFilesystemProvidersResponse;
   RestoreFilesystemProvider: Types.RestoreFilesystemProviderResponse;
 
+  // ==== KEY PROVIDER ====
+  CreateKeyProvider: Types.CreateKeyProviderResponse;
+  UpdateKeyProvider: Types.UpdateKeyProviderResponse;
+  UpdateKeyProviderEncryptionKey: Types.UpdateKeyProviderEncryptionKeyResponse;
+  RotateKeyProviderEnvelopeKey: Types.RotateKeyProviderEnvelopeKeyResponse;
+  TestKeyProvider: Types.TestKeyProviderResponse;
+  DeleteKeyProvider: Types.DeleteKeyProviderResponse;
+  BatchDeleteKeyProviders: Types.BatchDeleteKeyProvidersResponse;
+  RestoreKeyProvider: Types.RestoreKeyProviderResponse;
+
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey: Types.CreateEncryptionKeyResponse;
   UpdateEncryptionKey: Types.UpdateEncryptionKeyResponse;
-  UpdateEncryptionKeyCredentialKey: Types.UpdateEncryptionKeyCredentialKeyResponse;
   InitializeEncryptionKey: Types.InitializeEncryptionKeyResponse;
   UninitializeEncryptionKey: Types.UninitializeEncryptionKeyResponse;
   RotateEncryptionKey: Types.RotateEncryptionKeyResponse;

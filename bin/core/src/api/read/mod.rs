@@ -28,6 +28,7 @@ pub mod environment;
 pub mod filesystem;
 pub mod filesystem_provider;
 pub mod group;
+pub mod key_provider;
 pub mod log;
 pub mod node;
 pub mod onboarding_key;
@@ -124,6 +125,11 @@ enum ReadRequest {
   ListArchivedFilesystemProviders(ListArchivedFilesystemProviders),
   GetFilesystemProvider(GetFilesystemProvider),
 
+  // ==== KEY PROVIDER ====
+  ListKeyProviders(ListKeyProviders),
+  ListArchivedKeyProviders(ListArchivedKeyProviders),
+  GetKeyProvider(GetKeyProvider),
+
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys(ListEncryptionKeys),
   ListArchivedEncryptionKeys(ListArchivedEncryptionKeys),
@@ -193,6 +199,9 @@ impl ReadRequest {
       | ListFilesystemProviders(_)
       | ListArchivedFilesystemProviders(_)
       | GetFilesystemProvider(_)
+      | ListKeyProviders(_)
+      | ListArchivedKeyProviders(_)
+      | GetKeyProvider(_)
       | ListEncryptionKeys(_)
       | ListArchivedEncryptionKeys(_)
       | GetEncryptionKey(_)

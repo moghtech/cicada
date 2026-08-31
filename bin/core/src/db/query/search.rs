@@ -8,8 +8,8 @@ use crate::db::{
   pool,
   row::{
     NODE_LIST_COLS, SECRET_LIST_COLS, encryption_key_record,
-    environment_record, filesystem_record, node_list_item,
-    secret_list_item, secret_provider_record,
+    environment_record, filesystem_record, key_provider_record,
+    node_list_item, secret_list_item, secret_provider_record,
   },
   sql::{ids_uuid, like_pattern, query_dyn},
 };
@@ -34,6 +34,7 @@ pub async fn search(
   if keyword.is_empty() {
     return Ok(SearchResponse {
       encryption_keys: Vec::new(),
+      key_providers: Vec::new(),
       environments: Vec::new(),
       secrets: Vec::new(),
       secret_providers: Vec::new(),
@@ -50,6 +51,7 @@ pub async fn search(
 
   let (
     encryption_keys,
+    key_providers,
     environments,
     secret_providers,
     filesystem_providers,
@@ -61,6 +63,15 @@ pub async fn search(
   ) = tokio::try_join!(
     query_dyn(format!(
       "SELECT * FROM encryption_keys
+         WHERE archived IS NULL
+           AND (name ILIKE $1 OR name % $2)
+         {RANKING}"
+    ))
+    .bind(pattern.clone())
+    .bind(keyword.clone())
+    .fetch_all(pool()),
+    query_dyn(format!(
+      "SELECT * FROM key_providers
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
@@ -167,6 +178,10 @@ pub async fn search(
       .into_iter()
       .map(crate::encryption::convert_encryption_key)
       .collect(),
+    key_providers: key_providers
+      .iter()
+      .map(key_provider_record)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
     environments: environments
       .iter()
       .map(environment_record)

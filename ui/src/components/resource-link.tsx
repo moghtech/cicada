@@ -7,6 +7,7 @@ import { Link } from "react-router-dom";
 
 export type ResourceType =
   | "EncryptionKey"
+  | "KeyProvider"
   | "Secret"
   | "SecretProvider"
   | "SecretMapping"
@@ -19,6 +20,7 @@ export type ResourceType =
 /** The list item / record shape ResourceLink renders. */
 type Resource =
   | Types.EncryptionKeyEntity
+  | Types.KeyProviderRecord
   | Types.SecretListItem
   | Types.SecretProviderRecord
   | Types.SecretMappingRecord
@@ -46,6 +48,7 @@ export interface ResourceLinkProps {
  */
 const GET = {
   EncryptionKey: "GetEncryptionKey",
+  KeyProvider: "GetKeyProvider",
   Secret: "GetSecretInfo",
   SecretProvider: "GetSecretProvider",
   SecretMapping: "GetSecretMapping",
@@ -60,6 +63,8 @@ function link(type: ResourceType, id: string) {
   switch (type) {
     case "EncryptionKey":
       return "/encryption-keys/" + id;
+    case "KeyProvider":
+      return "/key-providers/" + id;
     case "Secret":
       return "/secrets/" + id;
     case "SecretProvider":

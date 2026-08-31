@@ -1,6 +1,6 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, Page, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import CreateEncryptionKey from "@/create/encryption-key";
 import {
@@ -8,9 +8,9 @@ import {
   useListParams,
   useRead,
   useSetTitle,
+  useUser,
   useWrite,
 } from "@/lib/hooks";
-import { ICONS } from "@/lib/icons";
 import { Badge, Group, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
@@ -19,9 +19,10 @@ import { notifications } from "@mantine/notifications";
 import ConfirmDelete from "@/components/confirm-delete";
 
 const EncryptionKeysPage = () => {
-  useSetTitle("Encryption");
+  useSetTitle("Encryption Keys");
 
   const inv = useInvalidate();
+  const isAdmin = useUser().data?.admin ?? false;
 
   const { search, setSearch, page, setPage, params } = useListParams();
   const { data } = useRead("ListEncryptionKeys", params, {
@@ -84,6 +85,18 @@ const EncryptionKeysPage = () => {
             accessorKey: "kind",
           },
           {
+            header: "Provider",
+            accessorKey: "provider",
+            cell: ({ row }) =>
+              row.original.provider ? (
+                <ResourceLink type="KeyProvider" id={row.original.provider} />
+              ) : (
+                <Text size="sm" c="dimmed">
+                  Local
+                </Text>
+              ),
+          },
+          {
             header: ({ column }) => (
               <SortableHeader column={column} title="Status" />
             ),
@@ -132,12 +145,10 @@ const EncryptionKeysPage = () => {
   );
 
   return (
-    <Page
-      title="Encryption Keys"
-      icon={ICONS.EncryptionKey}
-      actions={
-        <>
-          <CreateEncryptionKey />
+    <>
+      <Group>
+        {isAdmin && <CreateEncryptionKey />}
+        {isAdmin && (
           <ConfirmDelete
             name=""
             entityType={
@@ -163,14 +174,13 @@ const EncryptionKeysPage = () => {
             }
             note="The keys move to the Archive, where they can be restored or permanently deleted."
           />
-          <SearchInput value={search} onSearch={setSearch} />
+        )}
+        <SearchInput value={search} onSearch={setSearch} />
 
-          <TablePagination page={page} setPage={setPage} count={data?.length} />
-        </>
-      }
-    >
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
       {Table}
-    </Page>
+    </>
   );
 };
 

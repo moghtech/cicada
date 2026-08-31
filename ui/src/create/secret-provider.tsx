@@ -26,7 +26,7 @@ import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus, X } from "lucide-react";
 import { useState } from "react";
-import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/encryption-key";
+import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/lib/kind-modules";
 
 const EMPTY_DRAFT: CreateSecretProviderValues = {
   name: "",

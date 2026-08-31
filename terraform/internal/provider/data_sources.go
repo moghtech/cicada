@@ -391,22 +391,16 @@ type encryptionKeyDataSource struct{ baseDataSource }
 func newEncryptionKeyDataSource() datasource.DataSource { return &encryptionKeyDataSource{} }
 
 type encryptionKeyDataSourceModel struct {
-	Id                      types.String `tfsdk:"id"`
-	Name                    types.String `tfsdk:"name"`
-	Kind                    types.String `tfsdk:"kind"`
-	Path                    types.String `tfsdk:"path"`
-	Endpoint                types.String `tfsdk:"endpoint"`
-	AuthEndpoint            types.String `tfsdk:"auth_endpoint"`
-	KmsId                   types.String `tfsdk:"kms_id"`
-	KeyId                   types.String `tfsdk:"key_id"`
-	TokenPath               types.String `tfsdk:"token_path"`
-	CertificatePath         types.String `tfsdk:"certificate_path"`
-	CertificateKeyPath      types.String `tfsdk:"certificate_key_path"`
-	CredentialSet           types.Bool   `tfsdk:"credential_set"`
-	CredentialEncryptionKey types.String `tfsdk:"credential_encryption_key"`
-	Initialized             types.Bool   `tfsdk:"initialized"`
-	CreatedAt               types.String `tfsdk:"created_at"`
-	UpdatedAt               types.String `tfsdk:"updated_at"`
+	Id          types.String `tfsdk:"id"`
+	Name        types.String `tfsdk:"name"`
+	Kind        types.String `tfsdk:"kind"`
+	Path        types.String `tfsdk:"path"`
+	Provider    types.String `tfsdk:"provider"`
+	KeyId       types.String `tfsdk:"key_id"`
+	Default     types.Bool   `tfsdk:"default"`
+	Initialized types.Bool   `tfsdk:"initialized"`
+	CreatedAt   types.String `tfsdk:"created_at"`
+	UpdatedAt   types.String `tfsdk:"updated_at"`
 }
 
 func (d *encryptionKeyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -417,22 +411,16 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up an encryption key by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":                        lookupString("The encryption key id (`enckey_...`)."),
-			"name":                      lookupString("The encryption key name."),
-			"kind":                      computedString("`Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`."),
-			"path":                      computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
-			"endpoint":                  computedString("`OvhKms` / `Barbican` / `Vault` kinds only: the remote KMS endpoint."),
-			"auth_endpoint":             computedString("`Barbican` kind only: the Keystone identity endpoint."),
-			"kms_id":                    computedString("`OvhKms` kind: the KMS (okms) domain id (UUID). `Vault` kind: the AppRole role id."),
-			"key_id":                    computedString("`OvhKms` kind only: the service key id (UUID) wrapping the master key."),
-			"token_path":                computedString("`OvhKms` / `Barbican` / `Vault` kinds only: path to the credential file on the Cicada Core host."),
-			"certificate_path":          computedString("`OvhKms` kind only: path to the mTLS access certificate PEM file on the Cicada Core host."),
-			"certificate_key_path":      computedString("`OvhKms` kind only: path to the mTLS access certificate's private key PEM file on the Cicada Core host."),
-			"credential_set":            computedBool("Whether an inline KMS credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
-			"credential_encryption_key": computedString("The local bootstrap key the inline credential is encrypted under, when one is stored."),
-			"initialized":               computedBool("Whether the key is currently usable."),
-			"created_at":                computedString("Creation time (ISO 8601)."),
-			"updated_at":                computedString("Last update time (ISO 8601)."),
+			"id":          lookupString("The encryption key id (`enckey_...`)."),
+			"name":        lookupString("The encryption key name."),
+			"kind":        computedString("`Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`."),
+			"path":        computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
+			"provider":    computedString("`OvhKms` / `Barbican` / `Vault` kinds only: the key provider (`keyprov_...`) holding the KMS connection and credential."),
+			"key_id":      computedString("`OvhKms` kind only: the service key id (UUID) wrapping the master key."),
+			"default":     computedBool("Whether the key is the explicit default for newly encrypted data."),
+			"initialized": computedBool("Whether the key is currently usable."),
+			"created_at":  computedString("Creation time (ISO 8601)."),
+			"updated_at":  computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -477,18 +465,115 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Name = types.StringValue(key.Name)
 	m.Kind = types.StringValue(key.Kind)
 	m.Path = types.StringPointerValue(key.Path)
-	m.Endpoint = types.StringPointerValue(key.Endpoint)
-	m.AuthEndpoint = types.StringPointerValue(key.AuthEndpoint)
-	m.KmsId = types.StringPointerValue(key.KmsId)
+	m.Provider = types.StringPointerValue(key.Provider)
 	m.KeyId = types.StringPointerValue(key.KeyId)
-	m.TokenPath = types.StringPointerValue(key.TokenPath)
-	m.CertificatePath = types.StringPointerValue(key.CertificatePath)
-	m.CertificateKeyPath = types.StringPointerValue(key.CertificateKeyPath)
-	m.CredentialSet = types.BoolValue(key.CredentialSet)
-	m.CredentialEncryptionKey = types.StringPointerValue(key.CredentialEncryptionKey)
+	m.Default = types.BoolValue(key.Default)
 	m.Initialized = initializedValue(&key)
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)
+	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
+}
+
+// ---------------------------------------------------------------------------
+// cicada_key_provider
+
+type keyProviderDataSource struct{ baseDataSource }
+
+func newKeyProviderDataSource() datasource.DataSource { return &keyProviderDataSource{} }
+
+type keyProviderDataSourceModel struct {
+	Id                 types.String `tfsdk:"id"`
+	Name               types.String `tfsdk:"name"`
+	Kind               types.String `tfsdk:"kind"`
+	Endpoint           types.String `tfsdk:"endpoint"`
+	AuthEndpoint       types.String `tfsdk:"auth_endpoint"`
+	KmsId              types.String `tfsdk:"kms_id"`
+	CredentialId       types.String `tfsdk:"credential_id"`
+	CredentialSet      types.Bool   `tfsdk:"credential_set"`
+	EncryptionKey      types.String `tfsdk:"encryption_key"`
+	TokenPath          types.String `tfsdk:"token_path"`
+	CertificatePath    types.String `tfsdk:"certificate_path"`
+	CertificateKeyPath types.String `tfsdk:"certificate_key_path"`
+	CreatedAt          types.String `tfsdk:"created_at"`
+	UpdatedAt          types.String `tfsdk:"updated_at"`
+}
+
+func (d *keyProviderDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
+	res.TypeName = req.ProviderTypeName + "_key_provider"
+}
+
+func (d *keyProviderDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
+	res.Schema = schema.Schema{
+		MarkdownDescription: "Look up a key provider by `id` or `name`.",
+		Attributes: map[string]schema.Attribute{
+			"id":                   lookupString("The key provider id (`keyprov_...`)."),
+			"name":                 lookupString("The key provider name."),
+			"kind":                 computedString("`OvhKms`, `Barbican` or `Vault` (also OpenBao)."),
+			"endpoint":             computedString("The KMS endpoint."),
+			"auth_endpoint":        computedString("`Barbican` kind only: the Keystone identity endpoint."),
+			"kms_id":               computedString("`OvhKms` kind only: the KMS (okms) domain id (UUID)."),
+			"credential_id":        computedString("`Barbican` kind: the Keystone application credential id (UUID). `Vault` kind: the AppRole role id (when AppRole auth is used)."),
+			"credential_set":       computedBool("Whether an inline KMS credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
+			"encryption_key":       computedString("The local bootstrap key the inline credential is encrypted under, when one is stored."),
+			"token_path":           computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
+			"certificate_path":     computedString("`OvhKms` kind only: path to the mTLS access certificate PEM file on the Cicada Core host."),
+			"certificate_key_path": computedString("`OvhKms` kind only: path to the mTLS access certificate's private key PEM file on the Cicada Core host."),
+			"created_at":           computedString("Creation time (ISO 8601)."),
+			"updated_at":           computedString("Last update time (ISO 8601)."),
+		},
+	}
+}
+
+func (d *keyProviderDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
+	return exactlyOneOf("id", "name")
+}
+
+func (d *keyProviderDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
+	var m keyProviderDataSourceModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	var provider client.KeyProvider
+	if !m.Id.IsNull() {
+		if err := d.client.Read(ctx, "GetKeyProvider", map[string]any{"id": m.Id.ValueString()}, &provider); err != nil {
+			res.Diagnostics.AddError("Failed to read key provider", err.Error())
+			return
+		}
+	} else {
+		// GetKeyProvider takes an id only; resolve the name through the list.
+		// limit 0 disables pagination: the lookup must scan every provider.
+		var providers []client.KeyProvider
+		if err := d.client.Read(ctx, "ListKeyProviders", map[string]any{"limit": 0}, &providers); err != nil {
+			res.Diagnostics.AddError("Failed to list key providers", err.Error())
+			return
+		}
+		found := false
+		for _, p := range providers {
+			if p.Name == m.Name.ValueString() {
+				provider, found = p, true
+				break
+			}
+		}
+		if !found {
+			res.Diagnostics.AddError("Key provider not found", "No key provider named "+m.Name.ValueString())
+			return
+		}
+	}
+	m.Id = types.StringValue(provider.Id)
+	m.Name = types.StringValue(provider.Name)
+	m.Kind = types.StringValue(provider.Kind)
+	m.Endpoint = types.StringValue(provider.Endpoint)
+	m.AuthEndpoint = types.StringPointerValue(provider.AuthEndpoint)
+	m.KmsId = types.StringPointerValue(provider.KmsId)
+	m.CredentialId = types.StringPointerValue(provider.CredentialId)
+	m.CredentialSet = types.BoolValue(provider.CredentialSet)
+	m.EncryptionKey = types.StringPointerValue(provider.EncryptionKey)
+	m.TokenPath = types.StringPointerValue(provider.TokenPath)
+	m.CertificatePath = types.StringPointerValue(provider.CertificatePath)
+	m.CertificateKeyPath = types.StringPointerValue(provider.CertificateKeyPath)
+	m.CreatedAt = types.StringValue(provider.CreatedAt)
+	m.UpdatedAt = types.StringValue(provider.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
 }
 

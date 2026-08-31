@@ -86,25 +86,36 @@ type Device struct {
 }
 
 type EncryptionKey struct {
-	Id                 string  `json:"id"`
-	Name               string  `json:"name"`
-	Kind               string  `json:"kind"`
-	Path               *string `json:"path"`
-	Endpoint           *string `json:"endpoint"`
-	AuthEndpoint       *string `json:"auth_endpoint"`
-	KmsId              *string `json:"kms_id"`
-	KeyId              *string `json:"key_id"`
+	Id   string  `json:"id"`
+	Name string  `json:"name"`
+	Kind string  `json:"kind"`
+	Path *string `json:"path"`
+	// Remote kinds: the key provider holding the KMS connection.
+	Provider    *string `json:"provider"`
+	KeyId       *string `json:"key_id"`
+	Initialized *bool   `json:"initialized"`
+	Default     bool    `json:"default"`
+	CreatedAt   string  `json:"created_at"`
+	UpdatedAt   string  `json:"updated_at"`
+}
+
+type KeyProvider struct {
+	Id           string  `json:"id"`
+	Name         string  `json:"name"`
+	Kind         string  `json:"kind"`
+	Endpoint     string  `json:"endpoint"`
+	AuthEndpoint *string `json:"auth_endpoint"`
+	KmsId        *string `json:"kms_id"`
+	CredentialId *string `json:"credential_id"`
+	// The inline credential is write-only: the API only reports
+	// whether one is stored, and the bootstrap key wrapping it.
+	CredentialSet      bool    `json:"credential_set"`
+	EncryptionKey      *string `json:"encryption_key"`
 	TokenPath          *string `json:"token_path"`
 	CertificatePath    *string `json:"certificate_path"`
 	CertificateKeyPath *string `json:"certificate_key_path"`
-	// The inline credential is write-only: the API only reports
-	// whether one is stored, and the bootstrap key wrapping it.
-	CredentialSet           bool    `json:"credential_set"`
-	CredentialEncryptionKey *string `json:"credential_encryption_key"`
-	Initialized             *bool   `json:"initialized"`
-	Default                 bool    `json:"default"`
-	CreatedAt               string  `json:"created_at"`
-	UpdatedAt               string  `json:"updated_at"`
+	CreatedAt          string  `json:"created_at"`
+	UpdatedAt          string  `json:"updated_at"`
 }
 
 type SecretProvider struct {

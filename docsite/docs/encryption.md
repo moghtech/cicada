@@ -24,18 +24,40 @@ Disk keys point at a base64-encoded key file on the **Core host's local disk**, 
 
 Because the key never touches the database, Disk keys avoid key / data colocation whenever Core runs on a different system than the database: a stolen database or backup alone is not enough to decrypt. Anyone with filesystem access to the Core host still gets the key, though — for stronger isolation use Memory keys.
 
+## Key providers
+
+The remote key kinds — OVH KMS, OpenStack Key Manager (Barbican), and Vault / OpenBao — keep the master key **outside Cicada**, in an external KMS. The connection to that KMS is a **Key Provider**: the endpoint and one credential, managed on the *Providers* tab of the Encryption page. Remote encryption keys are created *on* a provider of their kind and carry only their own location on it (the wrapped blob, the secret ref, or the KV path), so one credential serves any number of keys on the same KMS: rotating to a fresh key against the same KMS, or rotating the KMS credential itself, touches one record.
+
+A key provider is configured with the connection settings of its kind (listed under each kind below) and a credential, supplied exactly one of two ways:
+
+- **Encrypted on the database** (the default in the UI): the credential is envelope encrypted under a local **bootstrap key** of `Disk` or `Memory` kind and stored on the provider's row. It is write-only over the API — reads only report that a credential is stored, and which bootstrap key wraps it. The key provider's page moves a stored credential between bootstrap keys in place.
+- **Files on the Core host** (`token_path` / `certificate_path`): read on use, so they can be rotated externally — for example by a mounted Kubernetes secret — without touching the Cicada API.
+
+Database storage changes what a **host-only breach** yields. With credential files, a stolen Core host disk hands the attacker a live KMS credential — and for Vault providers, the master key material it can fetch, which revocation cannot un-leak. With database storage, the host disk holds only a bootstrap key with no ciphertext to apply it to, and the database holds only ciphertext: an attacker needs both, while the KMS-side credential stays revocable for damage control.
+
+The hierarchy is exactly two levels: bootstrap keys are self-loading local kinds and never go through a provider themselves (`Database` kind is rejected as a bootstrap — it would put the credential and its wrapping key in the same place; remote kinds are rejected because they would recurse). At startup, local keys load first, then remote keys resolve their provider's credential and load.
+
+A **Memory bootstrap key** gives an unseal posture: after every Core restart, the remote keys on the providers it bootstraps stay unloadable until the Memory key's material is submitted through **Initialize** — nothing on the Core host can decrypt anything on its own. A **Disk bootstrap key** trades that for fully automatic startup while still protecting against offline disk theft.
+
+Creating a Vault or Barbican provider verifies the credential against the KMS first, and the **Test Provider** action re-checks connectivity any time (for OVH KMS by unwrapping one of the provider's keys, so it needs a key on the provider). Provider changes apply the next time a key loads: keys already cached in Core memory keep working until Core restarts or they are **uninitialized**. A bootstrap key counts as in-use by the providers it wraps: it cannot be archived while they reference it, and bulk moves of a bootstrap key's items only accept another `Disk` / `Memory` key as the target when provider credentials are among them.
+
+Deleting a provider is refused while any encryption key — archived keys included — lives on it: delete (and purge) the keys first. Like the other entities, deleting an unreferenced provider moves it to the [archive](./checkpoints.md#archive), from which it can be restored or permanently deleted.
+
 ## OVH KMS keys
 
 OvhKms keys combine the automatic loading of Disk keys with the off-host security of Memory keys, by anchoring the key to a service key held in an [OVHcloud KMS](https://www.ovhcloud.com/en/identity-security-operations/key-management-service/). At creation, the 32-byte master key is generated inside the KMS and returned **wrapped** (encrypted) by your service key — Cicada stores only the wrapped blob in the database. On first use after each Core restart, the blob is unwrapped through the KMS REST API, checked against the verification blob, and cached in Core memory — no initialization step, and a stolen database or backup is useless without access to your KMS.
 
 Because the key is born inside the KMS, supplying a pre-existing key is not supported for this kind. To move existing data onto an OvhKms key, create it fresh and use [rotation](#rotation).
 
-An OvhKms key is configured with:
+An OvhKms **key provider** is configured with:
 
 - **Endpoint** — the regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`.
-- **KMS ID** — the KMS (okms) domain id (UUID).
-- **Service Key ID** — the id (UUID) of the service key that wraps the master key. Use a symmetric (AES 256) key with the **wrapKey / unwrapKey** operations enabled.
-- Credentials: a **bearer token** ([Personal Access Token or service account access token](https://help.ovhcloud.com/csm/en-kms-quick-start)), or a KMS **access certificate** and its **private key** (PEM) for mTLS — supplied inline (stored encrypted, see [KMS credential storage](#kms-credential-storage)) or as file paths on the **Core host**. One of token / certificate is required.
+- **KMS ID** — the KMS (okms) domain id (UUID). Fixed at creation: the wrapped keys are bound to the domain.
+- Credentials: a **bearer token** ([Personal Access Token or service account access token](https://help.ovhcloud.com/csm/en-kms-quick-start)), or a KMS **access certificate** and its **private key** (PEM) for mTLS — supplied inline (stored encrypted under a bootstrap key) or as file paths on the **Core host**. One of token / certificate is required. The credential needs no permission beyond the service keys' **wrapKey / unwrapKey**: creating the first key exercises the KMS, and **Test Provider** unwraps one of the provider's keys.
+
+An OvhKms **key** on it is configured with:
+
+- **Service Key ID** — the id (UUID) of the service key that wraps the master key. Use a symmetric (AES 256) key with the **wrapKey / unwrapKey** operations enabled. Several keys on one provider may use different service keys.
 
 The create response returns the raw key **once**, like a Memory key — save it as a disaster-recovery backup. If the KMS (or your access to it) ever goes away, submit that backup through the key's **Initialize** action: it is verified against the verification blob and loaded into Core memory, bringing the key online without the KMS. Creating the key also proves the KMS config and credentials work before anything is encrypted under it.
 
@@ -49,12 +71,14 @@ Deleting or deactivating the service key in the OVHcloud KMS makes the wrapped m
 
 Barbican keys store the master key as a secret in an [OpenStack Key Manager](https://docs.openstack.org/barbican/latest/) — no key material ever touches Cicada's database, which holds only the secret ref. On first use after each Core restart, the key is fetched through the Key Manager REST API, checked against the verification blob, and cached in Core memory — no initialization step, and a stolen database or backup is useless without access to your OpenStack project.
 
-A Barbican key is configured with:
+A Barbican **key provider** is configured with:
 
 - **Key Manager Endpoint** — eg. `https://keymanager.example.com:9311`.
 - **Keystone Auth Endpoint** — the identity endpoint used to authenticate, eg. `https://keystone.example.com:5000`.
 - **Application Credential ID** — the id (UUID) of a [Keystone application credential](https://docs.openstack.org/keystone/latest/user/application_credentials.html) with access to the Key Manager.
-- The **application credential secret** — supplied inline (stored encrypted, see [KMS credential storage](#kms-credential-storage)) or as a file path on the **Core host**.
+- The **application credential secret** — supplied inline (stored encrypted under a bootstrap key) or as a file path on the **Core host**.
+
+A Barbican key needs no configuration beyond its provider: the secret is created in the Key Manager under the key's name, and only its ref is stored.
 
 Unlike OvhKms keys, you may supply a pre-existing key at creation — Barbican stores whatever Cicada gives it. Either way the create response returns the raw key **once**; save it as a disaster-recovery backup, which can be submitted through the key's **Initialize** action if Key Manager access is ever lost. Creating the key stores the secret immediately, proving the config and credentials work before anything is encrypted under it.
 
@@ -68,11 +92,14 @@ Deleting the secret in the Key Manager (or losing the OpenStack project holding 
 
 Vault keys store the master key as a KV version 2 secret in a [HashiCorp Vault](https://www.vaultproject.io/) or [OpenBao](https://openbao.org/) (identical API) — no key material ever touches Cicada's database, which holds only the KV location. On first use after each Core restart, the key is fetched through the Vault REST API, checked against the verification blob, and cached in Core memory — no initialization step, and a stolen database or backup is useless without access to your Vault.
 
-A Vault key is configured with:
+A Vault **key provider** is configured with:
 
 - **Vault Address** — eg. `https://vault.example.com:8200`.
-- A **Vault token** permitted to read (and, at creation, write) the KV location — supplied inline (stored encrypted, see [KMS credential storage](#kms-credential-storage)) or as a file path on the **Core host**.
-- **AppRole Role ID** (optional) — set it to authenticate via [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) (`auth/approle/login`) instead of a static token; the token file then holds the **secret id**.
+- A **Vault token** permitted to read (and, at key creation, write) the keys' KV locations — supplied inline (stored encrypted under a bootstrap key) or as a file path on the **Core host**.
+- **AppRole Role ID** (optional) — set it to authenticate via [AppRole](https://developer.hashicorp.com/vault/docs/auth/approle) (`auth/approle/login`) instead of a static token; the credential then holds the **secret id**.
+
+A Vault **key** on it is configured with:
+
 - **KV Path** — the KV v2 location to hold the key, as `mount/sub/path`, eg. `secret/cicada/master-key`.
 
 Like Disk key files, an existing key secret at the location is the source of truth: if the KV path already holds a secret with a `key` field, that key is loaded (and checked against a supplied pre-existing key); otherwise the generated or supplied key is written there. Either way the create response returns the raw key **once**; save it as a disaster-recovery backup, which can be submitted through the key's **Initialize** action if Vault access is ever lost. Creating the key reads or stores the secret immediately, proving the config and credentials work before anything is encrypted under it.
@@ -91,29 +118,14 @@ Database keys store the base64-encoded master key in the database row itself and
 Database keys are an **unsafe development convenience, not for production**. The master key sits next to the data it encrypts, so database access means plaintext access.
 :::
 
-## KMS credential storage
-
-A remote kind's KMS credential — the OvhKms bearer token or mTLS certificate, the Barbican application credential secret, the Vault token — is supplied exactly one of two ways:
-
-- **Encrypted on the database** (the default in the UI): the credential is envelope encrypted under a local **bootstrap key** of `Disk` or `Memory` kind and stored on the key's row. It is write-only over the API — reads only report that a credential is stored, and which bootstrap key wraps it.
-- **Files on the Core host** (`token_path` / `certificate_path`): read on use, so they can be rotated externally — for example by a mounted Kubernetes secret — without touching the Cicada API.
-
-Database storage changes what a **host-only breach** yields. With credential files, a stolen Core host disk hands the attacker a live KMS credential — and for Vault keys, the master key material it can fetch, which revocation cannot un-leak. With database storage, the host disk holds only a bootstrap key with no ciphertext to apply it to, and the database holds only ciphertext: an attacker needs both, while the KMS-side credential stays revocable for damage control.
-
-The hierarchy is exactly two levels: bootstrap keys are self-loading local kinds and never carry a credential themselves (`Database` kind is rejected as a bootstrap — it would put the credential and its wrapping key in the same place). At startup, local keys load first, then remote keys decrypt their credentials and load.
-
-A **Memory bootstrap key** gives an unseal posture: after every Core restart, the remote keys it bootstraps stay unloadable until the Memory key's material is submitted through **Initialize** — nothing on the Core host can decrypt anything on its own. A **Disk bootstrap key** trades that for fully automatic startup while still protecting against offline disk theft.
-
-A bootstrap key counts as in-use by the keys it wraps: it cannot be archived while they reference it, and bulk moves of a bootstrap key's items only accept another `Disk` / `Memory` key as the target when key credentials are among them. The key page's credential row moves a stored credential between bootstrap keys in place.
-
 ## Rotation
 
 Rotating a resource to a different encryption key re-encrypts only the wrapped data keys, not the data itself, so rotation is cheap. A resource's checkpoints are rotated along with it, so history is never stranded on an old key. Both the old and new key must be initialized to rotate.
 
 Files rotate per filesystem: changing a filesystem's encryption key rotates every file on it (archived included, checkpoints too) onto the new key. A rotation that fails part way leaves the remaining files on their previous keys — the filesystem is flagged unhealthy with the count of unrotated files — and saving the filesystem's key again rotates the remainder (see [Filesystems](./filesystems.md#encryption-key)).
 
-An encryption key's page shows everything encrypted with it — filesystems using it as their key, files, secrets, checkpoints, secret provider credentials, and the KMS credentials of encryption keys it bootstraps, including archived items still holding ciphertext. From there admins can **bulk move** everything between keys (in either direction) in one operation, via the `RotateEncryptionKey` API. A bulk move that fails part way leaves already-moved items on the new key; re-running it moves the remainder.
+An encryption key's page shows everything encrypted with it — filesystems using it as their key, files, secrets, checkpoints, secret / filesystem provider credentials, and the KMS credentials of key providers it bootstraps, including archived items still holding ciphertext. From there admins can **bulk move** everything between keys (in either direction) in one operation, via the `RotateEncryptionKey` API. A bulk move that fails part way leaves already-moved items on the new key; re-running it moves the remainder.
 
 ## Deleting is archiving
 
-Deleting an encryption key is blocked while any resource still references it — bulk move everything onto another key first. Deleting an unreferenced key moves it to the [archive](./checkpoints.md#archive): the key record (including any KMS-wrapped blob or remote secret ref) is kept, but the key is hidden from listings, skipped at startup, and cannot be used or initialized until **restored**. This makes archiving a clean way to retire, say, an OvhKms key without Core contacting the KMS on every boot — restore it whenever it is needed again. Restoring initializes the key on the spot (except Memory kinds, which always need their key material submitted), so a restored key is immediately ready for use. Deleting an **archived** key removes it permanently.
+Deleting an encryption key is blocked while any resource still references it — bulk move everything onto another key first. Deleting an unreferenced key moves it to the [archive](./checkpoints.md#archive): the key record (including any KMS-wrapped blob or remote secret ref) is kept, but the key is hidden from listings, skipped at startup, and cannot be used or initialized until **restored**. This makes archiving a clean way to retire, say, an OvhKms key without Core contacting the KMS on every boot — restore it whenever it is needed again (an archived key still pins its key provider, which cannot be deleted until the key is purged). Restoring initializes the key on the spot (except Memory kinds, which always need their key material submitted), so a restored key is immediately ready for use. Deleting an **archived** key removes it permanently.

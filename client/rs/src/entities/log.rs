@@ -160,6 +160,7 @@ pub enum LogTargetKind {
   SecretProvider,
   SecretMapping,
   FilesystemProvider,
+  KeyProvider,
   EncryptionKey,
   Checkpoint,
   Policy,
@@ -176,7 +177,8 @@ impl LogTargetKind {
       api_key::ApiKeyId, checkpoint::CheckpointId, device::DeviceId,
       encryption_key::EncryptionKeyId, environment::EnvironmentId,
       filesystem::FilesystemId,
-      filesystem_provider::FilesystemProviderId, node::NodeId,
+      filesystem_provider::FilesystemProviderId,
+      key_provider::KeyProviderId, node::NodeId,
       onboarding_key::OnboardingKeyId, policy::PolicyId,
       secret::SecretId, secret_mapping::SecretMappingId,
       secret_provider::SecretProviderId, user::UserId,
@@ -191,6 +193,7 @@ impl LogTargetKind {
       LogTargetKind::FilesystemProvider => {
         Some(FilesystemProviderId::PREFIX)
       }
+      LogTargetKind::KeyProvider => Some(KeyProviderId::PREFIX),
       LogTargetKind::EncryptionKey => Some(EncryptionKeyId::PREFIX),
       LogTargetKind::Checkpoint => Some(CheckpointId::PREFIX),
       LogTargetKind::Policy => Some(PolicyId::PREFIX),

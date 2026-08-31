@@ -4,9 +4,12 @@ import {
   InfoRow,
   kindDescription,
   kindInitializable,
+  kindProviderKind,
 } from "@/encryption-key";
 import CheckpointLink from "@/components/checkpoint-link";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
+import KeyProviderSelector from "@/components/key-provider-selector";
+import ResourceLink from "@/components/resource-link";
 import {
   useInvalidate,
   useRead,
@@ -68,17 +71,6 @@ export default function EncryptionKeyPage() {
     },
   });
 
-  const { mutate: updateCredentialKey, isPending: updateCredentialKeyPending } =
-    useWrite("UpdateEncryptionKeyCredentialKey", {
-      onSuccess: () => {
-        inv(["GetEncryptionKey"], ["GetEncryptionKeyUsage"]);
-        notifications.show({
-          message: "Moved the KMS credential to the bootstrap key.",
-          color: "green",
-        });
-      },
-    });
-
   const { mutate: uninit, isPending: uninitPending } = useWrite(
     "UninitializeEncryptionKey",
     {
@@ -120,7 +112,7 @@ export default function EncryptionKeyPage() {
           : "Moved encryption key to the Archive.",
         color: "green",
       });
-      nav("/encryption-keys");
+      nav("/encryption-keys?tab=keys");
     },
   });
 
@@ -132,7 +124,10 @@ export default function EncryptionKeyPage() {
       error={!encryptionKey ? "Encryption Key could not be found." : undefined}
     >
       {encryptionKey && (
-        <EntityPage title={encryptionKey.name} backTo="/encryption-keys">
+        <EntityPage
+          title={encryptionKey.name}
+          backTo="/encryption-keys?tab=keys"
+        >
           <EntityHeader
             name={encryptionKey.name}
             state="Encryption Key"
@@ -256,34 +251,30 @@ export default function EncryptionKeyPage() {
                   <InfoRow label="Key File">{encryptionKey.path}</InfoRow>
                 )}
               <EncryptionKeyKindInfo encryptionKey={encryptionKey} />
-              {encryptionKey.credential_set && (
-                <InfoRow label="KMS Credential">
+              {encryptionKey.provider && (
+                <InfoRow label="Key Provider">
                   <Group gap="md" wrap="nowrap" align="center">
-                    <Text>Encrypted on database</Text>
-                    {isAdmin && !archived ? (
-                      <EncryptionKeySelector
-                        selected={
-                          encryptionKey.credential_encryption_key ?? undefined
-                        }
-                        onSelect={(credential_encryption_key) =>
-                          updateCredentialKey({
+                    <ResourceLink
+                      type="KeyProvider"
+                      id={encryptionKey.provider}
+                    />
+                    {isAdmin && !archived && (
+                      <KeyProviderSelector
+                        kind={kindProviderKind(encryptionKey.kind)}
+                        selected={encryptionKey.provider}
+                        onSelect={(provider) =>
+                          provider !== encryptionKey.provider &&
+                          updateEncryptionKey({
                             id: encryptionKey.id,
-                            credential_encryption_key,
+                            provider,
                           })
                         }
-                        kinds={[
-                          Types.EncryptionKeyKind.Disk,
-                          Types.EncryptionKeyKind.Memory,
-                        ]}
+                        placeholder="Move to another provider"
                         targetProps={{
                           w: { base: "100%", xs: 260 },
-                          loading: updateCredentialKeyPending,
+                          variant: "light",
                         }}
                       />
-                    ) : (
-                      <Text c="dimmed" size="sm">
-                        Bootstrap key: {encryptionKey.credential_encryption_key}
-                      </Text>
                     )}
                   </Group>
                 </InfoRow>
@@ -340,7 +331,8 @@ function usageTotal(usage: Types.GetEncryptionKeyUsageResponse) {
     usage.secrets.length +
     usage.checkpoints.length +
     usage.secret_providers.length +
-    usage.encryption_keys.length
+    usage.filesystem_providers.length +
+    usage.key_providers.length
   );
 }
 
@@ -422,7 +414,7 @@ function EncryptionKeyUsage({
         description={
           total === 0
             ? "Nothing uses this key yet. Assign it to a filesystem, file, or secret, or bulk move another key's items onto it."
-            : "Everything holding ciphertext under this key, including archived items, plus filesystems and environments using it as their entity-wide key."
+            : "Everything holding ciphertext under this key, including archived items, plus filesystems and environments using it as their entity-wide key, and key providers bootstrapped by it."
         }
       >
         <UsageTable
@@ -525,12 +517,12 @@ function EncryptionKeyUsage({
         )}
 
         <UsageTable
-          title="Encryption Key Credentials (bootstrapped)"
-          tableKey="enckey-usage-encryption-keys-v1"
-          data={usage.encryption_keys}
-          link={(key) => ({
-            to: `/encryption-keys/${key.id}`,
-            icon: <ICONS.EncryptionKey size="1rem" />,
+          title="Key Provider Credentials (bootstrapped)"
+          tableKey="enckey-usage-key-providers-v1"
+          data={usage.key_providers}
+          link={(provider) => ({
+            to: `/key-providers/${provider.id}`,
+            icon: <ICONS.KeyProvider size="1rem" />,
           })}
           extra={[{ header: "Kind", accessorKey: "kind" }]}
         />
@@ -579,7 +571,7 @@ function BulkMove({
           `Moved ${moved.filesystems} filesystems and environments, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
           `${moved.secret_providers + moved.filesystem_providers} provider credentials ` +
-          `and ${moved.encryption_keys} key credentials.`,
+          `and ${moved.key_providers} key provider credentials.`,
         color: "green",
       });
       inv(
@@ -592,6 +584,8 @@ function BulkMove({
         ["ListCheckpoints"],
         ["ListSecretProviders"],
         ["ListFilesystemProviders"],
+        ["ListKeyProviders"],
+        ["GetKeyProvider"],
         ["ListEncryptionKeys"],
         ["GetEncryptionKey"],
       );

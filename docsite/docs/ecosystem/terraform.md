@@ -58,7 +58,7 @@ A few things to know:
 
 - All resources support `import` by id (e.g. `tofu import cicada_filesystem.app fs_01m0...`).
 - `cicada_onboarding_key.private_key` is returned only at creation and kept (sensitive) in state; `expires` cannot be changed after creation.
-- `cicada_encryption_key` can only update its name in place, and Core refuses to delete a key still referenced by data — use `create_before_destroy` when rotating.
+- `cicada_encryption_key` can only update its name, `default` and (for remote kinds) `provider` in place, and Core refuses to delete a key still referenced by data — use `create_before_destroy` when rotating. Remote kinds are created on a `cicada_key_provider` of the matching kind, which holds the KMS connection and credential and cannot be destroyed while keys live on it.
 - `cicada_filesystem_provider` is the git host (base URL + token); a `cicada_filesystem` names its repository in its `source` block for git-backed sync. Destroying a provider archives it, and the sources pointing at it keep those filesystems locked until it is permanently deleted from the Archive page.
 - In `EnvVar` interpolation mode, write placeholders as `$${SECRET}` in HCL, since Terraform claims the `${...}` syntax for itself.
 
