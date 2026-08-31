@@ -72,7 +72,7 @@ pub struct CreateOnboardingKeyQuery {
   pub name: String,
   pub public_key: String,
   pub enabled: bool,
-  pub expires: Option<Iso8601Timestamp>,
+  pub expires_at: Option<Iso8601Timestamp>,
   pub groups: Option<Vec<String>>,
 }
 
@@ -84,7 +84,7 @@ pub async fn create_onboarding_key(
     name,
     public_key,
     enabled,
-    expires => query.expires,
+    expires_at => query.expires_at,
     groups => query.groups.unwrap_or_default(),
   });
   insert

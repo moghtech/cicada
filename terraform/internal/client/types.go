@@ -171,7 +171,7 @@ type OnboardingKey struct {
 	PublicKey string   `json:"public_key"`
 	Enabled   bool     `json:"enabled"`
 	Groups    []string `json:"groups"`
-	Expires   *string  `json:"expires"`
+	ExpiresAt *string  `json:"expires_at"`
 	CreatedAt string   `json:"created_at"`
 	UpdatedAt string   `json:"updated_at"`
 }

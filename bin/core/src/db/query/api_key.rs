@@ -65,7 +65,7 @@ pub struct CreateApiKeyQuery {
   pub key: String,
   pub secret: String,
   pub enabled: bool,
-  pub expires: Option<Iso8601Timestamp>,
+  pub expires_at: Option<Iso8601Timestamp>,
 }
 
 pub async fn create_api_key(
@@ -78,7 +78,7 @@ pub async fn create_api_key(
     key,
     secret,
     enabled,
-    expires => query.expires,
+    expires_at => query.expires_at,
   });
   insert
     .fetch_created(pool())

@@ -23,7 +23,7 @@ pub struct ApiKeyRecord {
   pub enabled: bool,
   /// Expiry timestamp, or null for no expiry.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
-  pub expires: Option<Iso8601Timestamp>,
+  pub expires_at: Option<Iso8601Timestamp>,
   // ===============
   // = TIMESTAMPS =
   // ===============

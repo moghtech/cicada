@@ -200,7 +200,7 @@ CREATE TABLE api_keys (
   key         TEXT NOT NULL UNIQUE,
   secret      TEXT NOT NULL,
   enabled     BOOLEAN NOT NULL DEFAULT TRUE,
-  expires     TIMESTAMPTZ,
+  expires_at  TIMESTAMPTZ,
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL,
   UNIQUE (user_id, name)
@@ -250,7 +250,7 @@ CREATE TABLE onboarding_keys (
   public_key  TEXT NOT NULL UNIQUE,
   enabled     BOOLEAN NOT NULL DEFAULT TRUE,
   groups      TEXT[] NOT NULL DEFAULT '{}',
-  expires     TIMESTAMPTZ,
+  expires_at  TIMESTAMPTZ,
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );

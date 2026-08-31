@@ -219,7 +219,7 @@ pub async fn get_client_from_auth(
             );
           }
 
-          if let Some(expires) = onboarding_key.expires
+          if let Some(expires) = onboarding_key.expires_at
             && expires < chrono::Utc::now()
           {
             return Err(
@@ -253,7 +253,7 @@ pub async fn verify_api_key(
     );
   }
 
-  if let Some(expires) = key.expires
+  if let Some(expires) = key.expires_at
     && expires < chrono::Utc::now()
   {
     return Err(

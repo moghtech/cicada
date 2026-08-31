@@ -150,7 +150,7 @@ pub fn api_key_record(r: &PgRow) -> mogh_error::Result<ApiKeyRecord> {
     key: r.try_get("key")?,
     secret: r.try_get("secret")?,
     enabled: r.try_get("enabled")?,
-    expires: get_opt_ts(r, "expires")?,
+    expires_at: get_opt_ts(r, "expires_at")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -187,7 +187,7 @@ pub fn onboarding_key_record(
     public_key: r.try_get("public_key")?,
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
-    expires: get_opt_ts(r, "expires")?,
+    expires_at: get_opt_ts(r, "expires_at")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })

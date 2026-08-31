@@ -76,7 +76,7 @@ pub async fn find_api_token(
       ),
     >(
       "SELECT t.id, t.user_id, t.expires_at, t.max_expires_at,
-              k.enabled, k.expires
+              k.enabled, k.expires_at
        FROM api_tokens t
        JOIN api_keys k ON k.id = t.api_key_id
        WHERE t.token_hash = $1",

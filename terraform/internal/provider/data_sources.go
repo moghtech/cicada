@@ -919,7 +919,7 @@ func (d *onboardingKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Name = types.StringValue(key.Name)
 	m.PublicKey = types.StringValue(key.PublicKey)
 	m.Enabled = types.BoolValue(key.Enabled)
-	m.ExpiresAt = stringPtrValue(key.Expires)
+	m.ExpiresAt = stringPtrValue(key.ExpiresAt)
 	m.Groups = stringSetValue(ctx, key.Groups, &res.Diagnostics)
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)

@@ -49,7 +49,7 @@ func (m *onboardingKeyModel) fromApi(ctx context.Context, k *client.OnboardingKe
 	m.Name = types.StringValue(k.Name)
 	m.PublicKey = types.StringValue(k.PublicKey)
 	m.Enabled = types.BoolValue(k.Enabled)
-	m.ExpiresAt = stringPtrValue(k.Expires)
+	m.ExpiresAt = stringPtrValue(k.ExpiresAt)
 	m.Groups = stringSetValue(ctx, k.Groups, diags)
 	m.CreatedAt = types.StringValue(k.CreatedAt)
 	m.UpdatedAt = types.StringValue(k.UpdatedAt)

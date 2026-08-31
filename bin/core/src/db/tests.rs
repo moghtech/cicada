@@ -4346,7 +4346,7 @@ async fn api_tokens_suite() {
       key: String::from("K_test_token_key_K"),
       secret: String::from("bcrypt-hash"),
       enabled: true,
-      expires: None,
+      expires_at: None,
     },
   )
   .await
@@ -4758,7 +4758,7 @@ async fn token_auth_suite() {
       // Low cost keeps the bcrypt verifications fast in tests.
       secret: bcrypt::hash(secret, 4).unwrap(),
       enabled: true,
-      expires: None,
+      expires_at: None,
     },
   )
   .await
@@ -4849,7 +4849,7 @@ async fn token_auth_suite() {
 
   // ...so does an expired parent key...
   sqlx::query(
-    "UPDATE api_keys SET expires = now() - interval '1 hour' \
+    "UPDATE api_keys SET expires_at = now() - interval '1 hour' \
      WHERE id = $1",
   )
   .bind(key_uuid)
@@ -4858,7 +4858,7 @@ async fn token_auth_suite() {
   .unwrap();
   let err = resolve_failure(&minted.token).await;
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-  sqlx::query("UPDATE api_keys SET expires = NULL WHERE id = $1")
+  sqlx::query("UPDATE api_keys SET expires_at = NULL WHERE id = $1")
     .bind(key_uuid)
     .execute(crate::db::pool())
     .await

@@ -645,7 +645,7 @@ impl AuthImpl for CicadaAuthImpl {
         key,
         secret: hashed_secret,
         enabled: true,
-        expires,
+        expires_at: expires,
       })
       .await
       .map(|_| ())

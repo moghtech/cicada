@@ -22,7 +22,7 @@ pub struct OnboardingKeyRecord {
   pub groups: Vec<String>,
   /// Expiry timestamp, or null for no expiry.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
-  pub expires: Option<Iso8601Timestamp>,
+  pub expires_at: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

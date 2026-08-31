@@ -111,10 +111,10 @@ export default function OnboardingKeysPage() {
             header: ({ column }) => (
               <SortableHeader column={column} title="Expires" />
             ),
-            accessorKey: "expires",
+            accessorKey: "expires_at",
             cell: ({ row }) =>
-              row.original.expires
-                ? new Date(row.original.expires).toLocaleString()
+              row.original.expires_at
+                ? new Date(row.original.expires_at).toLocaleString()
                 : "Never expires",
           },
           {

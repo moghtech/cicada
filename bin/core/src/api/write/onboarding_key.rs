@@ -49,7 +49,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
         enabled: self.enabled,
         groups: self.groups,
         public_key,
-        expires,
+        expires_at: expires,
       },
     )
     .await?;

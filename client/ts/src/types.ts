@@ -26,7 +26,7 @@ export interface ApiKeyRecord {
 	 */
 	enabled: boolean;
 	/** Expiry timestamp, or null for no expiry. */
-	expires?: Iso8601Timestamp;
+	expires_at?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -646,8 +646,9 @@ export interface KeyProviderRecord {
 	/**
 	 * When the key provider was archived (moved to the archive by
 	 * a delete), as ISO8601 timestamp. Null for active providers.
-	 * A provider can only be archived while no encryption key
-	 * references it.
+	 * A provider can only be archived while no active encryption
+	 * key lives on it; archived keys stay unrestorable until it is
+	 * restored, and block its permanent deletion.
 	 */
 	archived?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
@@ -759,7 +760,7 @@ export interface OnboardingKeyRecord {
 	 */
 	groups: string[];
 	/** Expiry timestamp, or null for no expiry. */
-	expires?: Iso8601Timestamp;
+	expires_at?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -2336,10 +2337,11 @@ export interface CreateFilesystemProvider {
 
 /**
  * Create a key provider: the connection (endpoint + credential)
- * remote encryption keys are reached through. The credentials
- * are verified against the KMS before the provider is created;
- * create keys on it afterwards with
- * [crate::api::write::CreateEncryptionKey].
+ * remote encryption keys are reached through. Vault / Barbican
+ * credentials are verified against the KMS before the provider
+ * is created (OvhKms has no permission-free probe: creating the
+ * first key exercises the KMS); create keys on it afterwards
+ * with [crate::api::write::CreateEncryptionKey].
  * Admin only. Response: [CreateKeyProviderResponse].
  */
 export interface CreateKeyProvider {
@@ -2785,9 +2787,10 @@ export interface DeleteFilesystemProvider {
  * can be restored ([RestoreKeyProvider]) or deleted again.
  * Deleting an already archived provider removes it permanently.
  * 
- * A provider can only be archived while no encryption key
- * (archived included) references it: delete the keys on it
- * first. Admin only.
+ * A provider can only be archived while no active encryption key
+ * lives on it (delete the keys first); archived keys keep pinning
+ * it, so the permanent delete is refused until they are purged
+ * too. Admin only.
  */
 export interface DeleteKeyProvider {
 	/** The key provider id */
@@ -3862,6 +3865,7 @@ export interface RenewApiTokenResponse {
  * If an active key took the name in the meantime, the restored key
  * is renamed with a ` (restored)` suffix.
  * 
+ * A remote key's provider must be active (restore it first).
  * Self-loading kinds (everything except Memory) are initialized
  * as part of the restore. If that fails (eg. unreachable KMS),
  * the restore still succeeds (check `initialized` on the
@@ -3909,9 +3913,9 @@ export interface RestoreFilesystemProvider {
 }
 
 /**
- * Restore an archived key provider. If an active provider took
- * the name, the restored provider is renamed with a
- * ` (restored)` suffix.
+ * Restore an archived key provider (archived keys on it can be
+ * restored afterwards). If an active provider took the name, the
+ * restored provider is renamed with a ` (restored)` suffix.
  * Admin only. Response: [RestoreKeyProviderResponse].
  */
 export interface RestoreKeyProvider {
@@ -4172,7 +4176,10 @@ export interface TestFilesystemProviderResponse {
 
 /**
  * Test a key provider against its KMS: verifies the endpoint and
- * credential authenticate (no key is read). Admin only.
+ * credential authenticate. Vault / Barbican probe the auth
+ * endpoint; OvhKms unwraps one of the provider's keys (the call
+ * key loading makes, needing only `unwrapKey`), so it requires a
+ * key on the provider. Admin only.
  * Response: [TestKeyProviderResponse].
  */
 export interface TestKeyProvider {
