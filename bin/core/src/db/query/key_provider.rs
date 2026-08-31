@@ -103,16 +103,21 @@ pub async fn get_key_provider(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// Whether any encryption key (archived included) lives on the
-/// provider. Archived keys count: restoring one needs its
-/// provider, and the database restricts the purge anyway.
+/// Whether encryption keys live on the provider: active keys only
+/// (`archived_keys = false`, gating the archive — an archived key
+/// is not loaded, so it does not need its provider until restored)
+/// or archived ones too (`archived_keys = true`, gating the purge,
+/// which the database restricts anyway).
 pub async fn key_provider_in_use(
   id: &KeyProviderId,
+  archived_keys: bool,
 ) -> mogh_error::Result<bool> {
   sqlx::query_scalar(
-    "SELECT EXISTS(SELECT 1 FROM encryption_keys WHERE provider = $1)",
+    "SELECT EXISTS(SELECT 1 FROM encryption_keys \
+    WHERE provider = $1 AND ($2 OR archived IS NULL))",
   )
   .bind(id_uuid(id)?)
+  .bind(archived_keys)
   .fetch_one(pool())
   .await
   .context("Failed to query key provider usage")
@@ -314,8 +319,9 @@ where
 
 /// Archive-before-delete: an already archived key provider is
 /// deleted for real (database-restricted while a key references
-/// it), an active one is archived. The handler refuses both while
-/// keys live on the provider.
+/// it), an active one is archived. The handler refuses the archive
+/// while active keys live on the provider, and the purge while any
+/// (archived included) do.
 pub async fn delete_key_provider(
   id: String,
 ) -> mogh_error::Result<KeyProviderRecord> {

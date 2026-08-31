@@ -39,13 +39,13 @@ type filesystemModel struct {
 	// The source mapping only: the sync status (synced commit /
 	// time / error) changes outside Terraform's control, so it is
 	// not part of the model.
-	SourceProvider types.String `tfsdk:"source_provider"`
-	Repo           types.String `tfsdk:"repo"`
-	Link           types.String `tfsdk:"link"`
-	GitRef         types.String `tfsdk:"git_ref"`
-	Subpath        types.String `tfsdk:"subpath"`
-	CreatedAt      types.String `tfsdk:"created_at"`
-	UpdatedAt      types.String `tfsdk:"updated_at"`
+	FilesystemProvider types.String `tfsdk:"filesystem_provider"`
+	Repo               types.String `tfsdk:"repo"`
+	Link               types.String `tfsdk:"link"`
+	GitRef             types.String `tfsdk:"git_ref"`
+	Subpath            types.String `tfsdk:"subpath"`
+	CreatedAt          types.String `tfsdk:"created_at"`
+	UpdatedAt          types.String `tfsdk:"updated_at"`
 }
 
 func (m *filesystemModel) fromApi(fs *client.Filesystem) {
@@ -55,7 +55,7 @@ func (m *filesystemModel) fromApi(fs *client.Filesystem) {
 	m.Interpolation = types.StringValue(fs.Interpolation)
 	m.EncryptionKey = stringPtrValue(fs.EncryptionKey)
 	m.UnrotatedNodes = types.Int64Value(fs.UnrotatedNodes)
-	m.SourceProvider = stringPtrValue(fs.Provider)
+	m.FilesystemProvider = stringPtrValue(fs.Provider)
 	m.Repo = stringPtrValue(fs.Repo)
 	m.Link = stringPtrValue(fs.Link)
 	m.GitRef = stringPtrValue(fs.GitRef)
@@ -71,7 +71,7 @@ func (r *filesystemResource) Metadata(_ context.Context, req resource.MetadataRe
 func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada filesystem. Files and folders (`cicada_node`) live inside a filesystem, " +
-			"and policies grant groups access to it. Set `source_provider` + `repo` to populate the filesystem " +
+			"and policies grant groups access to it. Set `filesystem_provider` + `repo` to populate the filesystem " +
 			"from a git repository instead of managing nodes by hand.\n\n~> Destroying a filesystem deletes every node on it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -113,7 +113,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					"by saving the filesystem's encryption key again.",
 				Computed: true,
 			},
-			"source_provider": schema.StringAttribute{
+			"filesystem_provider": schema.StringAttribute{
 				MarkdownDescription: "The filesystem provider (git host) this filesystem sources its content " +
 					"from; requires `repo`. While set, git is the source of truth: the files change " +
 					"through commits, not the API, and node-tree writes are rejected (filesystem-level " +
@@ -127,12 +127,12 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"repo": schema.StringAttribute{
 				MarkdownDescription: "The source repository path on the provider, appended to its endpoint " +
 					"to form the clone URL, without leading / trailing slashes. Eg. `org/configs` " +
-					"on `https://github.com`. Requires `source_provider`.",
+					"on `https://github.com`. Requires `filesystem_provider`.",
 				Optional: true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 					noSurroundingSlashOrSpace,
-					stringvalidator.AlsoRequires(path.MatchRoot("source_provider")),
+					stringvalidator.AlsoRequires(path.MatchRoot("filesystem_provider")),
 				},
 			},
 			"link": schema.StringAttribute{
@@ -146,7 +146,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Optional: true,
 				Validators: []validator.String{
 					noSurroundingSpace,
-					stringvalidator.AlsoRequires(path.MatchRoot("source_provider")),
+					stringvalidator.AlsoRequires(path.MatchRoot("filesystem_provider")),
 				},
 			},
 			"subpath": schema.StringAttribute{
@@ -157,7 +157,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Default:  stringdefault.StaticString(""),
 				Validators: []validator.String{
 					noSurroundingSlashOrSpace,
-					stringvalidator.AlsoRequires(path.MatchRoot("source_provider")),
+					stringvalidator.AlsoRequires(path.MatchRoot("filesystem_provider")),
 				},
 			},
 			"created_at": schema.StringAttribute{
@@ -190,8 +190,8 @@ func (r *filesystemResource) Create(ctx context.Context, req resource.CreateRequ
 		"interpolation":  optString(plan.Interpolation),
 		"encryption_key": optString(plan.EncryptionKey),
 	}
-	if !plan.SourceProvider.IsNull() {
-		body["provider"] = plan.SourceProvider.ValueString()
+	if !plan.FilesystemProvider.IsNull() {
+		body["provider"] = plan.FilesystemProvider.ValueString()
 		body["repo"] = plan.Repo.ValueString()
 		body["git_ref"] = optString(plan.GitRef)
 		body["subpath"] = plan.Subpath.ValueString()
@@ -251,11 +251,11 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 	// onto the current source, and (re)setting one verifies the
 	// repository against the remote and requires admin, which an
 	// unrelated update should not.
-	if plan.SourceProvider.IsNull() && !state.SourceProvider.IsNull() {
+	if plan.FilesystemProvider.IsNull() && !state.FilesystemProvider.IsNull() {
 		body["clear_source"] = true
-	} else if !plan.SourceProvider.IsNull() {
-		if !plan.SourceProvider.Equal(state.SourceProvider) {
-			body["provider"] = plan.SourceProvider.ValueString()
+	} else if !plan.FilesystemProvider.IsNull() {
+		if !plan.FilesystemProvider.Equal(state.FilesystemProvider) {
+			body["provider"] = plan.FilesystemProvider.ValueString()
 		}
 		if !plan.Repo.Equal(state.Repo) {
 			body["repo"] = plan.Repo.ValueString()

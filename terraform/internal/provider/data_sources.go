@@ -72,19 +72,19 @@ func (d *filesystemDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a filesystem by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":              lookupString("The filesystem id (`fs_...`)."),
-			"name":            lookupString("The filesystem name."),
-			"checkpointing":   computedString("Default checkpointing mode."),
-			"interpolation":   computedString("Default interpolation mode."),
-			"encryption_key":  computedString("Default encryption key id."),
-			"unrotated_nodes": computedInt64("The number of nodes (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
-			"source_provider": computedString("The filesystem provider (git host) this filesystem sources its content from, or null for a hand-managed one."),
-			"repo":            computedString("The source repository path on the provider, appended to its endpoint to form the clone URL, or null."),
-			"link":            computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or null for a hand-managed filesystem."),
-			"git_ref":         computedString("The branch / tag synced from, or null (the remote HEAD)."),
-			"subpath":         computedString("The repo subfolder — or single file — the filesystem materializes (empty: the repo root)."),
-			"created_at":      computedString("Creation time (ISO 8601)."),
-			"updated_at":      computedString("Last update time (ISO 8601)."),
+			"id":                  lookupString("The filesystem id (`fs_...`)."),
+			"name":                lookupString("The filesystem name."),
+			"checkpointing":       computedString("Default checkpointing mode."),
+			"interpolation":       computedString("Default interpolation mode."),
+			"encryption_key":      computedString("Default encryption key id."),
+			"unrotated_nodes":     computedInt64("The number of nodes (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
+			"filesystem_provider": computedString("The filesystem provider (git host) this filesystem sources its content from, or null for a hand-managed one."),
+			"repo":                computedString("The source repository path on the provider, appended to its endpoint to form the clone URL, or null."),
+			"link":                computedString("The full URL of the source repository (the provider's endpoint joined with `repo`), or null for a hand-managed filesystem."),
+			"git_ref":             computedString("The branch / tag synced from, or null (the remote HEAD)."),
+			"subpath":             computedString("The repo subfolder — or single file — the filesystem materializes (empty: the repo root)."),
+			"created_at":          computedString("Creation time (ISO 8601)."),
+			"updated_at":          computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -395,7 +395,7 @@ type encryptionKeyDataSourceModel struct {
 	Name        types.String `tfsdk:"name"`
 	Kind        types.String `tfsdk:"kind"`
 	Path        types.String `tfsdk:"path"`
-	Provider    types.String `tfsdk:"provider"`
+	KeyProvider types.String `tfsdk:"key_provider"`
 	KeyId       types.String `tfsdk:"key_id"`
 	Default     types.Bool   `tfsdk:"default"`
 	Initialized types.Bool   `tfsdk:"initialized"`
@@ -411,16 +411,16 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up an encryption key by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":          lookupString("The encryption key id (`enckey_...`)."),
-			"name":        lookupString("The encryption key name."),
-			"kind":        computedString("`Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`."),
-			"path":        computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
-			"provider":    computedString("`OvhKms` / `Barbican` / `Vault` kinds only: the key provider (`keyprov_...`) holding the KMS connection and credential."),
-			"key_id":      computedString("`OvhKms` kind only: the service key id (UUID) wrapping the master key."),
-			"default":     computedBool("Whether the key is the explicit default for newly encrypted data."),
-			"initialized": computedBool("Whether the key is currently usable."),
-			"created_at":  computedString("Creation time (ISO 8601)."),
-			"updated_at":  computedString("Last update time (ISO 8601)."),
+			"id":           lookupString("The encryption key id (`enckey_...`)."),
+			"name":         lookupString("The encryption key name."),
+			"kind":         computedString("`Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`."),
+			"path":         computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
+			"key_provider": computedString("`OvhKms` / `Barbican` / `Vault` kinds only: the key provider (`keyprov_...`) holding the KMS connection and credential."),
+			"key_id":       computedString("`OvhKms` kind only: the service key id (UUID) wrapping the master key."),
+			"default":      computedBool("Whether the key is the explicit default for newly encrypted data."),
+			"initialized":  computedBool("Whether the key is currently usable."),
+			"created_at":   computedString("Creation time (ISO 8601)."),
+			"updated_at":   computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -465,7 +465,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Name = types.StringValue(key.Name)
 	m.Kind = types.StringValue(key.Kind)
 	m.Path = types.StringPointerValue(key.Path)
-	m.Provider = types.StringPointerValue(key.Provider)
+	m.KeyProvider = types.StringPointerValue(key.Provider)
 	m.KeyId = types.StringPointerValue(key.KeyId)
 	m.Default = types.BoolValue(key.Default)
 	m.Initialized = initializedValue(&key)
@@ -686,7 +686,7 @@ type secretMappingDataSourceModel struct {
 	Name            types.String `tfsdk:"name"`
 	Environment     types.String `tfsdk:"environment"`
 	EnvironmentName types.String `tfsdk:"environment_name"`
-	ProviderId      types.String `tfsdk:"provider_id"`
+	SecretProvider  types.String `tfsdk:"secret_provider"`
 	Position        types.Int64  `tfsdk:"position"`
 	Mode            types.String `tfsdk:"mode"`
 	Path            types.String `tfsdk:"path"`
@@ -707,7 +707,7 @@ func (d *secretMappingDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"name":             lookupString("The secret mapping name."),
 			"environment":      computedString("The environment (`env_...`) the mapping serves."),
 			"environment_name": computedString("The name of the environment the mapping serves."),
-			"provider_id":      computedString("The secret provider (`secprov_...`) the mapping resolves through."),
+			"secret_provider":  computedString("The secret provider (`secprov_...`) the mapping resolves through."),
 			"position": schema.Int64Attribute{
 				MarkdownDescription: "The mapping's place in the environment's fallback chain.",
 				Computed:            true,
@@ -762,7 +762,7 @@ func (d *secretMappingDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Name = types.StringValue(mapping.Name)
 	m.Environment = types.StringValue(mapping.Environment)
 	m.EnvironmentName = types.StringValue(mapping.EnvironmentName)
-	m.ProviderId = types.StringValue(mapping.Provider)
+	m.SecretProvider = types.StringValue(mapping.Provider)
 	m.Position = types.Int64Value(mapping.Position)
 	m.Mode = types.StringValue(mapping.Mode)
 	m.Path = types.StringValue(mapping.Path)

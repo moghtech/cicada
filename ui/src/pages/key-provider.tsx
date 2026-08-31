@@ -254,7 +254,7 @@ export default function KeyProviderPage() {
             titleRight={
               !!keys?.length && <Badge variant="light">{keys.length}</Badge>
             }
-            description="The keys reached through this provider. A provider cannot be deleted while keys (archived included) live on it."
+            description="The keys reached through this provider. A provider cannot be deleted while active keys live on it; archived keys block its permanent deletion and cannot be restored while it is archived."
           >
             {keys?.length ? (
               <DataTable

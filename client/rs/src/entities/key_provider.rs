@@ -86,8 +86,9 @@ pub struct KeyProviderRecord {
   pub certificate_key_path: Option<String>,
   /// When the key provider was archived (moved to the archive by
   /// a delete), as ISO8601 timestamp. Null for active providers.
-  /// A provider can only be archived while no encryption key
-  /// references it.
+  /// A provider can only be archived while no active encryption
+  /// key lives on it; archived keys stay unrestorable until it is
+  /// restored, and block its permanent deletion.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.

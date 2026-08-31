@@ -35,7 +35,7 @@ type encryptionKeyModel struct {
 	Kind        types.String `tfsdk:"kind"`
 	Key         types.String `tfsdk:"key"`
 	Path        types.String `tfsdk:"path"`
-	Provider    types.String `tfsdk:"provider"`
+	KeyProvider types.String `tfsdk:"key_provider"`
 	KeyId       types.String `tfsdk:"key_id"`
 	Default     types.Bool   `tfsdk:"default"`
 	Initialized types.Bool   `tfsdk:"initialized"`
@@ -54,7 +54,7 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	if k.Kind != "Vault" {
 		m.Path = types.StringPointerValue(k.Path)
 	}
-	m.Provider = types.StringPointerValue(k.Provider)
+	m.KeyProvider = types.StringPointerValue(k.Provider)
 	m.KeyId = types.StringPointerValue(k.KeyId)
 	m.Default = types.BoolValue(k.Default)
 	m.Initialized = initializedValue(k)
@@ -96,9 +96,9 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"`cicada_key_provider`, keeping only the secret ref on the database row.\n" +
 			"- `Vault` keys are stored as a KV v2 secret (at `path`) in the HashiCorp Vault or OpenBao of a " +
 			"`Vault` `cicada_key_provider`, keeping only the KV location on the database row.\n\n" +
-			"Remote kinds set `provider` to a key provider of the matching kind; the provider holds the KMS " +
+			"Remote kinds set `key_provider` to a key provider of the matching kind; the provider holds the KMS " +
 			"connection and credential (see `cicada_key_provider`).\n\n" +
-			"Only `name`, `path` (on `Disk` keys), `provider` and `default` can be changed in place; changing " +
+			"Only `name`, `path` (on `Disk` keys), `key_provider` and `default` can be changed in place; changing " +
 			"`kind`, `key` or `key_id` (or `path` on a `Vault` key, whose KV location is fixed at creation) " +
 			"replaces the key.\n\n" +
 			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
@@ -154,7 +154,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					),
 				},
 			},
-			"provider": schema.StringAttribute{
+			"key_provider": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` / `Barbican` / `Vault` kinds (required): the `cicada_key_provider` " +
 					"(`keyprov_...`) of the matching kind holding the KMS connection and credential. Can be " +
 					"changed in place to another provider of the same kind (eg. the same Vault reached " +
@@ -227,13 +227,13 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	if isRemoteKeyKind(kind) {
-		if plan.Provider.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("provider"), "Provider is required for remote encryption keys",
+		if plan.KeyProvider.IsNull() {
+			res.Diagnostics.AddAttributeError(path.Root("key_provider"), "Key provider is required for remote encryption keys",
 				"`OvhKms` / `Barbican` / `Vault` keys are created on a `cicada_key_provider` of the matching kind.")
 			return
 		}
-	} else if !plan.Provider.IsNull() {
-		res.Diagnostics.AddAttributeError(path.Root("provider"), "Provider is only valid for remote encryption keys",
+	} else if !plan.KeyProvider.IsNull() {
+		res.Diagnostics.AddAttributeError(path.Root("key_provider"), "Key provider is only valid for remote encryption keys",
 			"Only `OvhKms` / `Barbican` / `Vault` keys live on a key provider.")
 		return
 	}
@@ -252,7 +252,7 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		"kind":     kind,
 		"key":      optString(plan.Key),
 		"path":     optString(plan.Path),
-		"provider": optString(plan.Provider),
+		"provider": optString(plan.KeyProvider),
 		"key_id":   optString(plan.KeyId),
 		"default":  plan.Default.ValueBool(),
 	}
@@ -310,7 +310,7 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 	}
 	// `provider` can only be sent for remote kind keys.
 	if isRemoteKeyKind(kind) {
-		body["provider"] = optString(plan.Provider)
+		body["provider"] = optString(plan.KeyProvider)
 	}
 	var key client.EncryptionKey
 	if err := r.client.Write(ctx, "UpdateEncryptionKey", body, &key); err != nil {

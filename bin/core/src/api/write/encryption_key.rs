@@ -720,6 +720,24 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    // A remote key loads through its provider: restoring it while
+    // the provider sits in the archive would only yield an
+    // unloadable key.
+    let key =
+      query::encryption_key::get_encryption_key(&self.id.0).await?;
+    if let Some(provider) = &key.provider {
+      let provider =
+        query::key_provider::get_key_provider(&provider.0).await?;
+      if provider.archived.is_some() {
+        return Err(
+          anyhow!(
+            "Key provider '{}' is archived. Restore it before restoring the key.",
+            provider.name
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+    }
     let restored =
       query::encryption_key::restore_encryption_key(self.id).await?;
     // Nothing references a restored key yet, so no use would

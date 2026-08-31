@@ -89,8 +89,9 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"reachable from Cicada Core at apply time (`OvhKms` is exercised when its first key is created). " +
 			"Only `kind` and `kms_id` force a replacement; everything else " +
 			"updates in place (keys already loaded stay cached until Core restarts or they are " +
-			"uninitialized). A destroy archives the provider, and is refused while any encryption key " +
-			"(archived included) lives on it: destroy the keys first.",
+			"uninitialized). A destroy archives the provider, and is refused while an active encryption key " +
+			"lives on it (destroy the keys first — their archived records keep pinning the provider until " +
+			"both are permanently deleted from the Archive page).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The key provider id (`keyprov_...`).",

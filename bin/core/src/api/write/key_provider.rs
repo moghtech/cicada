@@ -578,19 +578,22 @@ impl Resolve<WriteArgs> for TestKeyProvider {
 
 //
 
-/// A key provider can only be archived or purged while no
-/// encryption key (archived included) lives on it: a suspended
-/// provider would leave its keys unloadable, and restoring an
-/// archived key needs its provider back.
+/// An active key provider can only be archived while no active
+/// encryption key lives on it (an archived provider would leave
+/// them unloadable); archived keys keep pinning it, so the purge
+/// is refused while any key (archived included) references it,
+/// and restoring such a key requires the provider back first.
 async fn ensure_not_in_use(
   id: &KeyProviderId,
 ) -> mogh_error::Result<()> {
   let provider = query::key_provider::get_key_provider(&id.0).await?;
-  if query::key_provider::key_provider_in_use(id).await? {
+  let purging = provider.archived.is_some();
+  if query::key_provider::key_provider_in_use(id, purging).await? {
     return Err(
       anyhow!(
-        "Key provider '{}' still has encryption keys on it (archived keys included). Delete them first.",
-        provider.name
+        "Key provider '{}' still has {}encryption keys on it. Delete them first.",
+        provider.name,
+        if purging { "(archived) " } else { "" }
       )
       .status_code(StatusCode::BAD_REQUEST),
     );

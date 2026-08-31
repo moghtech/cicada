@@ -393,7 +393,11 @@ async fn encryption_keys_suite()
   .unwrap();
   assert_eq!(on_vault.len(), 1);
   assert_eq!(on_vault[0].id.0, vault.id.0);
-  assert!(kp::key_provider_in_use(&vault_provider.id).await.unwrap());
+  assert!(
+    kp::key_provider_in_use(&vault_provider.id, false)
+      .await
+      .unwrap()
+  );
 
   ek::create_encryption_key(key_query(
     "main-key",
@@ -2162,10 +2166,12 @@ async fn key_providers_suite() {
     bootstrap.id.0
   );
 
-  // A remote key on the provider pins it, archived or not: the
-  // archive is refused by the handler (in_use), the purge by the
-  // database.
-  assert!(!kp::key_provider_in_use(&provider.id).await.unwrap());
+  // A remote key on the provider pins it: an active key blocks the
+  // archive (handler, in_use), an archived one only the purge
+  // (handler + database FK).
+  assert!(
+    !kp::key_provider_in_use(&provider.id, true).await.unwrap()
+  );
   let mut remote_query = disk_key_query("remote-vault");
   remote_query.kind = EncryptionKeyKind::Vault;
   remote_query.path = None;
@@ -2173,7 +2179,9 @@ async fn key_providers_suite() {
   remote_query.provider = Some(id_uuid(&provider.id).unwrap());
   let remote = ek::create_encryption_key(remote_query).await.unwrap();
   assert_eq!(remote.provider.as_ref().unwrap().0, provider.id.0);
-  assert!(kp::key_provider_in_use(&provider.id).await.unwrap());
+  assert!(
+    kp::key_provider_in_use(&provider.id, false).await.unwrap()
+  );
   kp::delete_key_provider(provider.id.0.clone())
     .await
     .unwrap();
@@ -2188,11 +2196,110 @@ async fn key_providers_suite() {
   ek::delete_encryption_key(remote.id.0.clone())
     .await
     .unwrap();
-  assert!(kp::key_provider_in_use(&provider.id).await.unwrap());
+  assert!(
+    !kp::key_provider_in_use(&provider.id, false).await.unwrap()
+  );
+  assert!(kp::key_provider_in_use(&provider.id, true).await.unwrap());
   ek::delete_encryption_key(remote.id.0.clone())
     .await
     .unwrap();
-  assert!(!kp::key_provider_in_use(&provider.id).await.unwrap());
+  assert!(
+    !kp::key_provider_in_use(&provider.id, true).await.unwrap()
+  );
+
+  // A key moves between providers of its kind (the KMS location
+  // stays); the listing filter follows it.
+  let before = kp::count_key_providers().await.unwrap();
+  let provider2 = kp::create_key_provider(provider_query(
+    "vault-prov-2",
+    None,
+    None,
+  ))
+  .await
+  .unwrap();
+  assert_eq!(kp::count_key_providers().await.unwrap(), before + 1);
+  let mut remote_query = disk_key_query("remote-vault-2");
+  remote_query.kind = EncryptionKeyKind::Vault;
+  remote_query.path = None;
+  remote_query.key = Some(String::from("secret/cicada/master-2"));
+  remote_query.provider = Some(id_uuid(&provider.id).unwrap());
+  let remote = ek::create_encryption_key(remote_query).await.unwrap();
+  let moved = ek::update_encryption_key(
+    cicada_client::api::write::UpdateEncryptionKey {
+      id: remote.id.clone(),
+      name: None,
+      path: None,
+      provider: Some(provider2.id.clone()),
+      default: None,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(moved.provider.as_ref().unwrap().0, provider2.id.0);
+  assert_eq!(moved.key.as_deref(), Some("secret/cicada/master-2"));
+  assert!(
+    ek::list_all_encryption_keys(&[], Page::ALL, Some(&provider.id))
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  assert_eq!(
+    ek::list_all_encryption_keys(&[], Page::ALL, Some(&provider2.id))
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+  assert!(
+    !kp::key_provider_in_use(&provider.id, true).await.unwrap()
+  );
+  assert!(
+    kp::key_provider_in_use(&provider2.id, true).await.unwrap()
+  );
+
+  // Providers turn up in search by name; archived ones do not.
+  let found =
+    query::search::search(String::from("vault-prov"), None, true)
+      .await
+      .unwrap()
+      .key_providers;
+  assert!(found.iter().any(|p| p.id.0 == provider.id.0));
+  assert!(found.iter().any(|p| p.id.0 == provider2.id.0));
+
+  // Batch delete: archive, then purge, once the key is gone.
+  ek::delete_encryption_key(remote.id.0.clone())
+    .await
+    .unwrap();
+  ek::delete_encryption_key(remote.id.0.clone())
+    .await
+    .unwrap();
+  let archived =
+    kp::batch_delete_key_providers(vec![provider2.id.clone()])
+      .await
+      .unwrap();
+  assert!(archived[0].archived.is_some());
+  assert!(
+    !query::search::search(String::from("vault-prov-2"), None, true)
+      .await
+      .unwrap()
+      .key_providers
+      .iter()
+      .any(|p| p.id.0 == provider2.id.0)
+  );
+  assert_eq!(
+    kp::list_archived_key_providers(&[], Page::ALL)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+  kp::batch_delete_key_providers(vec![provider2.id.clone()])
+    .await
+    .unwrap();
+  kp::get_key_provider(&provider2.id.0)
+    .await
+    .expect_err("purged key provider should be gone");
+  assert_eq!(kp::count_key_providers().await.unwrap(), before);
 
   // Purging a bootstrap key is database-restricted (FK) while a
   // provider's credential still references it.

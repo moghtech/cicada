@@ -232,6 +232,9 @@ function CreateEncryptionKeyForm({
           if (value) {
             form.setFieldValue("kind", value as Types.EncryptionKeyKind);
             setKind(value as Types.EncryptionKeyKind);
+            // Providers are kind specific: a provider picked under
+            // the previous kind would fail the server's kind check.
+            form.setFieldValue("provider", "");
           }
         }}
         label="Kind"

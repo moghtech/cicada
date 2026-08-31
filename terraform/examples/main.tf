@@ -92,14 +92,14 @@ resource "cicada_environment_env_file" "prod" {
 # resource "cicada_secret_mapping" "vault_prod" {
 #   name        = "tf-vault-prod"
 #   environment = cicada_environment.prod.id
-#   provider_id = cicada_secret_provider.vault.id
+#   secret_provider = cicada_secret_provider.vault.id
 #   mode        = "Map" # the KV secret at `path` holds every name
 #   path        = "secret/cicada"
 # }
 
 # Sync filesystems from git. The provider is the git host (base
 # URL + credential); each filesystem names its repository with
-# `source_provider` + `repo`. Commented out because setting a
+# `filesystem_provider` + `repo`. Commented out because setting a
 # source verifies the repository is reachable from Cicada Core,
 # then runs the first sync.
 # resource "cicada_filesystem_provider" "github" {
@@ -117,7 +117,7 @@ resource "cicada_environment_env_file" "prod" {
 #   # Materializes one repo subfolder into the filesystem. While
 #   # sourced, the filesystem's files change through commits, not
 #   # the API.
-#   source_provider = cicada_filesystem_provider.github.id
+#   filesystem_provider = cicada_filesystem_provider.github.id
 #   repo            = "org/configs"
 #   git_ref         = "main"     # optional, defaults to the remote HEAD
 #   subpath         = "apps/web" # optional, defaults to the repo root

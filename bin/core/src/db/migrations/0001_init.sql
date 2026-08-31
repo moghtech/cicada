@@ -139,8 +139,10 @@ CREATE TABLE key_providers (
     )
   ),
   -- Archive-before-delete. A provider can only be archived while
-  -- no encryption key (archived included) references it: a
-  -- suspended provider would leave its keys unloadable.
+  -- no active encryption key lives on it (an archived provider
+  -- would leave them unloadable); archived keys keep referencing
+  -- it (FK RESTRICT on the purge) and cannot be restored until
+  -- the provider is.
   archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
   updated_at      TIMESTAMPTZ NOT NULL

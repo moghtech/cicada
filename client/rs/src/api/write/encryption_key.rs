@@ -372,6 +372,7 @@ pub fn restore_encryption_key() {}
 /// If an active key took the name in the meantime, the restored key
 /// is renamed with a ` (restored)` suffix.
 ///
+/// A remote key's provider must be active (restore it first).
 /// Self-loading kinds (everything except Memory) are initialized
 /// as part of the restore. If that fails (eg. unreachable KMS),
 /// the restore still succeeds (check `initialized` on the

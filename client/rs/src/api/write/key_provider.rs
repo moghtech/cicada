@@ -328,9 +328,10 @@ pub fn delete_key_provider() {}
 /// can be restored ([RestoreKeyProvider]) or deleted again.
 /// Deleting an already archived provider removes it permanently.
 ///
-/// A provider can only be archived while no encryption key
-/// (archived included) references it: delete the keys on it
-/// first. Admin only.
+/// A provider can only be archived while no active encryption key
+/// lives on it (delete the keys first); archived keys keep pinning
+/// it, so the permanent delete is refused until they are purged
+/// too. Admin only.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -396,9 +397,9 @@ pub type BatchDeleteKeyProvidersResponse = Vec<KeyProviderRecord>;
 )]
 pub fn restore_key_provider() {}
 
-/// Restore an archived key provider. If an active provider took
-/// the name, the restored provider is renamed with a
-/// ` (restored)` suffix.
+/// Restore an archived key provider (archived keys on it can be
+/// restored afterwards). If an active provider took the name, the
+/// restored provider is renamed with a ` (restored)` suffix.
 /// Admin only. Response: [RestoreKeyProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
