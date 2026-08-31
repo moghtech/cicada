@@ -521,27 +521,6 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ee6dbc46ffc916894cf9a45e18f0e62c1c2dc64cb3654d7be6c782dde2ddfd2"
-dependencies = [
- "async_timing_util",
- "chrono",
- "http",
- "mogh_auth_client",
- "mogh_error",
- "mogh_pki",
- "mogh_resolver",
- "reqwest 0.13.4",
- "serde",
- "serde_json",
- "strum",
- "tracing",
- "typeshare",
-]
-
-[[package]]
-name = "cicada_client"
 version = "0.12.0"
 dependencies = [
  "async_timing_util",
@@ -571,7 +550,7 @@ dependencies = [
  "axum",
  "bcrypt",
  "chrono",
- "cicada_client 0.12.0",
+ "cicada_client",
  "colored",
  "dashmap",
  "data-encoding",
@@ -610,24 +589,10 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42fc6d71aea2c8498ecd4a819449fb96a07609b7c78db5c2fc1eed95a8482510"
-dependencies = [
- "anyhow",
- "cicada_client 0.11.0",
- "envy",
- "mogh_pki",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "cicada_loader"
 version = "0.12.0"
 dependencies = [
  "anyhow",
- "cicada_client 0.12.0",
+ "cicada_client",
  "envy",
  "mogh_pki",
  "serde",
@@ -639,7 +604,7 @@ name = "cicada_periphery"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "cicada_client 0.12.0",
+ "cicada_client",
  "colored",
  "dotenvy",
  "envy",
@@ -1968,7 +1933,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c91d8cffac8849493a82233811bd02b2b183b8cf39bf704de0fa0841b737595"
 dependencies = [
  "bstr",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -3400,11 +3365,11 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "1.4.1"
+version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "454159d76fbc673c9d8b307f038d236acc9ddcbc3bb2629d796695c668e7e865"
+checksum = "757a0c92caf3010b750bfff052b99cc59e00cb81385bbc38c7f6cf87d4201ab1"
 dependencies = [
- "cicada_loader 0.11.0",
+ "cicada_loader",
  "colored",
  "indexmap 2.14.1",
  "regex",
