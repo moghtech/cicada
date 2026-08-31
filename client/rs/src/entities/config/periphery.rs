@@ -385,7 +385,7 @@ fn default_core_request_timeout_secs() -> u64 {
 }
 
 fn default_private_key() -> String {
-  String::from("file:/config/keys/cperiphery.key")
+  String::from("file:/etc/cicada/keys/cperiphery.key")
 }
 
 fn default_mount_root() -> PathBuf {

@@ -30,7 +30,7 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # Can mount config file to /config/*config*.toml and it will be picked up.
 ENV CICADA_CONFIG_PATHS="/config"
 # Change the default in container to /config/keys to match Core
-ENV CICADA_PRIVATE_KEY="file:/config/keys/periphery.key"
+ENV CICADA_PRIVATE_KEY="file:/config/keys/cperiphery.key"
 
 # Healthy once every configured filesystem / environment file mount has
 # completed its first sync (periphery then writes the marker file), so
