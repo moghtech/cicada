@@ -2,10 +2,10 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -35,10 +35,13 @@ type environmentEnvFileModel struct {
 	DeleteUnlisted types.Bool   `tfsdk:"delete_unlisted"`
 }
 
-// The private state key holding the server's normalized rendering of
-// the environment's env file after the last apply / refresh. Read
-// compares the live rendering against it to detect out-of-band
-// changes without having to parse .env syntax in the provider.
+// A private state key earlier versions used to hold the server's
+// rendering of the env file at the last apply, which Read compared
+// against to detect drift. That could only ever see changes made
+// after the apply: an environment already diverging when the
+// snapshot was taken (a secret deleted concurrently with the apply
+// that wrote it) stayed invisible for good. Read now compares the
+// entries themselves; the key is cleared where it is still around.
 const envFileSnapshotKey = "remote_env_file"
 
 func (r *environmentEnvFileResource) Metadata(_ context.Context, req resource.MetadataRequest, res *resource.MetadataResponse) {
@@ -56,7 +59,12 @@ func (r *environmentEnvFileResource) Schema(_ context.Context, _ resource.Schema
 			"first delete).\n\n" +
 			"The secret values end up in the Terraform state, like any secret-holding resource: protect the " +
 			"state accordingly. Don't manage the same secret name with both this resource and a " +
-			"`cicada_secret` resource — they will fight over the value.",
+			"`cicada_secret` resource — they will fight over the value.\n\n" +
+			"When replacing existing `cicada_secret` resources with this one, drop them from state rather " +
+			"than letting Terraform destroy them — a `removed` block with `destroy = false`, or " +
+			"`terraform state rm`. Terraform orders an unrelated destroy against this resource's create " +
+			"however it likes, so a destroy landing after the file is written deletes the very secret the " +
+			"file just wrote.",
 		Attributes: map[string]schema.Attribute{
 			"environment": schema.StringAttribute{
 				MarkdownDescription: "The environment (`env_...`) the file manages. Reference a " +
@@ -88,11 +96,16 @@ func (r *environmentEnvFileResource) Configure(_ context.Context, req resource.C
 	r.client = configureResource(req, &res.Diagnostics)
 }
 
-// apply pushes the model's env file to the API, then reads back the
-// server's normalized rendering as the snapshot for Read's drift
-// comparison. A partial server-side failure is safe to retry: the
-// next apply diffs again and only re-writes what is still missing.
-func (r *environmentEnvFileResource) apply(ctx context.Context, m *environmentEnvFileModel) ([]byte, error) {
+// apply pushes the model's env file to the API, then reads the
+// environment back to confirm it really holds what was written.
+// The read back catches a concurrent change — classically a
+// `cicada_secret` resource for one of these names being destroyed
+// in the same apply, which Terraform is free to order after this
+// write — that would otherwise leave the environment quietly
+// missing secrets until the next plan. A partial server side
+// failure is safe to retry: the next apply diffs again and only
+// re-writes what is still missing.
+func (r *environmentEnvFileResource) apply(ctx context.Context, m *environmentEnvFileModel, diags *diag.Diagnostics) error {
 	body := map[string]any{
 		"environment":     m.Environment.ValueString(),
 		"env_file":        m.EnvFile.ValueString(),
@@ -100,23 +113,44 @@ func (r *environmentEnvFileResource) apply(ctx context.Context, m *environmentEn
 	}
 	var changes client.EnvFileChanges
 	if err := r.client.Write(ctx, "UpdateEnvironmentEnvFile", body, &changes); err != nil {
-		return nil, fmt.Errorf("failed to apply env file: %w", err)
+		return fmt.Errorf("failed to apply env file: %w", err)
 	}
-	return r.snapshot(ctx, m.Environment.ValueString())
+
+	written, err := parseEnvFile(m.EnvFile.ValueString())
+	if err != nil {
+		// The server just accepted the same file, so this cannot
+		// normally happen; nothing to verify against.
+		return nil
+	}
+	remote, err := r.read(ctx, m.Environment.ValueString())
+	if err != nil {
+		return err
+	}
+	if missed := envFileMissed(written, remote); len(missed) > 0 {
+		diags.AddWarning("Environment env file did not stick",
+			"After writing the env file, the environment does not hold the written value for: "+
+				summarizeNames(missed, 10)+".\n\n"+
+				"Something changed these secrets while this apply was writing them — most often "+
+				"`cicada_secret` resources for the same names being destroyed in the same apply, which "+
+				"Terraform may order after this write. Drop such resources from state instead "+
+				"(a `removed` block with `destroy = false`, or `terraform state rm`), then apply again "+
+				"to restore the secrets.")
+	}
+	return nil
 }
 
-// snapshot reads the server's current rendering of the environment's
-// env file, JSON encoded for the private state.
-func (r *environmentEnvFileResource) snapshot(ctx context.Context, environment string) ([]byte, error) {
+// read fetches the environment's local secrets as the server renders
+// them, parsed into entries.
+func (r *environmentEnvFileResource) read(ctx context.Context, environment string) ([]envFileEntry, error) {
 	var remote client.EnvFile
 	if err := r.client.Read(ctx, "GetEnvironmentEnvFile", map[string]any{"environments": []string{environment}}, &remote); err != nil {
-		return nil, fmt.Errorf("failed to read back env file: %w", err)
-	}
-	snapshot, err := json.Marshal(remote.EnvFile)
-	if err != nil {
 		return nil, err
 	}
-	return snapshot, nil
+	entries, err := parseEnvFile(remote.EnvFile)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse the environment's env file: %w", err)
+	}
+	return entries, nil
 }
 
 func (r *environmentEnvFileResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -125,15 +159,21 @@ func (r *environmentEnvFileResource) Create(ctx context.Context, req resource.Cr
 	if res.Diagnostics.HasError() {
 		return
 	}
-	snapshot, err := r.apply(ctx, &plan)
-	if err != nil {
+	if err := r.apply(ctx, &plan, &res.Diagnostics); err != nil {
 		res.Diagnostics.AddError("Failed to create environment env file", err.Error())
 		return
 	}
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
-	res.Diagnostics.Append(res.Private.SetKey(ctx, envFileSnapshotKey, snapshot)...)
 }
 
+// Read compares the environment's live secrets against the entries
+// the state's file holds. An entry that still matches keeps the
+// state's own text: the server's rendering normalizes quoting,
+// entry order and comment spacing, so adopting it wholesale would
+// diff against the user's file forever. Anything changed, deleted
+// or — with delete_unlisted — left over in the environment is
+// surfaced as the server's rendering, so the plan diffs the config
+// against what is really there.
 func (r *environmentEnvFileResource) Read(ctx context.Context, req resource.ReadRequest, res *resource.ReadResponse) {
 	var state environmentEnvFileModel
 	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
@@ -141,9 +181,8 @@ func (r *environmentEnvFileResource) Read(ctx context.Context, req resource.Read
 		return
 	}
 
-	var remote client.EnvFile
-	if err := r.client.Read(ctx, "GetEnvironmentEnvFile",
-		map[string]any{"environments": []string{state.Environment.ValueString()}}, &remote); err != nil {
+	remote, err := r.read(ctx, state.Environment.ValueString())
+	if err != nil {
 		if client.IsNotFound(err) {
 			res.State.RemoveResource(ctx)
 			return
@@ -152,34 +191,50 @@ func (r *environmentEnvFileResource) Read(ctx context.Context, req resource.Read
 		return
 	}
 
-	prior, diags := req.Private.GetKey(ctx, envFileSnapshotKey)
-	res.Diagnostics.Append(diags...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	var priorRendering string
-	if prior != nil {
-		if err := json.Unmarshal(prior, &priorRendering); err != nil {
-			prior = nil
-		}
-	}
-	// The environment's secrets changed since the last apply (or the
-	// resource was just imported): surface the server's rendering as
-	// the current file, so the plan diffs the config against it. The
-	// stored env_file otherwise keeps the user's own formatting.
-	if prior == nil || priorRendering != remote.EnvFile {
-		state.EnvFile = types.StringValue(remote.EnvFile)
-		snapshot, err := json.Marshal(remote.EnvFile)
-		if err != nil {
-			res.Diagnostics.AddError("Failed to encode env file snapshot", err.Error())
-			return
-		}
-		res.Diagnostics.Append(res.Private.SetKey(ctx, envFileSnapshotKey, snapshot)...)
-	}
 	// Null after an import; the attribute default only applies to plans.
 	if state.DeleteUnlisted.IsNull() {
 		state.DeleteUnlisted = types.BoolValue(false)
 	}
+
+	managed, err := parseEnvFile(state.EnvFile.ValueString())
+	switch {
+	case state.EnvFile.IsNull() || state.EnvFile.IsUnknown():
+		// Imported: the resource adopts whatever the environment holds.
+		state.EnvFile = types.StringValue(renderEnvFile(remote))
+	case err != nil:
+		// The state holds a file the server accepted, so this should
+		// not happen — surface the environment rather than hide drift.
+		state.EnvFile = types.StringValue(renderEnvFile(remote))
+	default:
+		byName := envFileByName(remote)
+		drifted := false
+		// In the file's own order, so a diff reads like the file.
+		live := make([]envFileEntry, 0, len(managed))
+		for _, entry := range managed {
+			remoteEntry, ok := byName[entry.name]
+			if !ok {
+				// Deleted outside Terraform: leaving it out of state
+				// makes the next plan write it back.
+				drifted = true
+				continue
+			}
+			if remoteEntry.value != entry.value || remoteEntry.description != entry.description {
+				drifted = true
+			}
+			live = append(live, remoteEntry)
+		}
+		// With the file authoritative, a secret it does not list is
+		// drift too: the next apply deletes it.
+		if state.DeleteUnlisted.ValueBool() && len(remote) > len(live) {
+			drifted = true
+			live = remote
+		}
+		if drifted {
+			state.EnvFile = types.StringValue(renderEnvFile(live))
+		}
+	}
+
+	res.Diagnostics.Append(res.Private.SetKey(ctx, envFileSnapshotKey, nil)...)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -189,13 +244,12 @@ func (r *environmentEnvFileResource) Update(ctx context.Context, req resource.Up
 	if res.Diagnostics.HasError() {
 		return
 	}
-	snapshot, err := r.apply(ctx, &plan)
-	if err != nil {
+	if err := r.apply(ctx, &plan, &res.Diagnostics); err != nil {
 		res.Diagnostics.AddError("Failed to update environment env file", err.Error())
 		return
 	}
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
-	res.Diagnostics.Append(res.Private.SetKey(ctx, envFileSnapshotKey, snapshot)...)
+	res.Diagnostics.Append(res.Private.SetKey(ctx, envFileSnapshotKey, nil)...)
 }
 
 // Delete removes the secrets named in the state's file — what the
@@ -208,8 +262,12 @@ func (r *environmentEnvFileResource) Delete(ctx context.Context, req resource.De
 	if res.Diagnostics.HasError() {
 		return
 	}
-	names := envFileNames(state.EnvFile.ValueString())
-	if len(names) == 0 {
+	entries, err := parseEnvFile(state.EnvFile.ValueString())
+	if err != nil {
+		res.Diagnostics.AddError("Failed to parse the env file to delete", err.Error())
+		return
+	}
+	if len(entries) == 0 {
 		return
 	}
 	// Resolve names to ids. An archived / deleted environment lists
@@ -225,9 +283,9 @@ func (r *environmentEnvFileResource) Delete(ctx context.Context, req resource.De
 		res.Diagnostics.AddError("Failed to list environment secrets", err.Error())
 		return
 	}
-	managed := make(map[string]bool, len(names))
-	for _, name := range names {
-		managed[name] = true
+	managed := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		managed[entry.name] = true
 	}
 	var ids []string
 	for _, secret := range secrets {
@@ -247,24 +305,180 @@ func (r *environmentEnvFileResource) ImportState(ctx context.Context, req resour
 	resource.ImportStatePassthroughID(ctx, path.Root("environment"), req, res)
 }
 
-// envFileNames extracts the secret names from an env file, mirroring
-// the server's parser far enough to know which entries a file holds
-// (Delete resolves them to the secrets to remove).
-func envFileNames(content string) []string {
-	var names []string
-	for line := range strings.Lines(content) {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		line = strings.TrimPrefix(line, "export ")
-		name, _, found := strings.Cut(line, "=")
-		if !found {
-			continue
-		}
-		if name = strings.TrimSpace(name); name != "" {
-			names = append(names, name)
+// envFileEntry is one `NAME=value` entry of an env file: the secret
+// it names, plus the raw text it was parsed from. Re-emitting that
+// text keeps a subset of the server's rendering byte exact, without
+// a second implementation of its quoting rules.
+type envFileEntry struct {
+	name        string
+	value       string
+	description string
+	text        string
+}
+
+func envFileByName(entries []envFileEntry) map[string]envFileEntry {
+	byName := make(map[string]envFileEntry, len(entries))
+	for _, entry := range entries {
+		byName[entry.name] = entry
+	}
+	return byName
+}
+
+// envFileMissed names the written entries the environment does not
+// hold the value of — what a write racing another writer looks like
+// from here. Only the written names are checked: secrets the file
+// does not list are somebody else's business (delete_unlisted aside,
+// which the server applies within the same request).
+func envFileMissed(written []envFileEntry, remote []envFileEntry) []string {
+	byName := envFileByName(remote)
+	var missed []string
+	for _, entry := range written {
+		if live, ok := byName[entry.name]; !ok || live.value != entry.value {
+			missed = append(missed, entry.name)
 		}
 	}
-	return names
+	return missed
+}
+
+// summarizeNames renders names for a diagnostic, listing at most
+// limit of them: an env file can hold hundreds.
+func summarizeNames(names []string, limit int) string {
+	if len(names) <= limit {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:limit], ", "), len(names)-limit)
+}
+
+// parseEnvFile parses an env file into its entries, mirroring the
+// server's parser (`bin/core/src/env_file.rs`): `#` comment lines
+// directly above an entry are its description, a blank line
+// detaches them, an `export ` prefix is accepted, and values are
+// unquoted, single quoted (literal) or double quoted with `\n`
+// style escapes. Read compares the parsed entries rather than the
+// text, so the same secrets written two ways are not drift.
+func parseEnvFile(content string) ([]envFileEntry, error) {
+	var entries []envFileEntry
+	var comments []string
+	var text strings.Builder
+	names := make(map[string]bool)
+	number := 0
+	for raw := range strings.Lines(content) {
+		number++
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			comments = nil
+			text.Reset()
+			continue
+		}
+		// Normalize the line ending: entries only ever get re-emitted
+		// as part of a file the provider renders itself.
+		normalized := strings.TrimRight(raw, "\r\n") + "\n"
+		if comment, found := strings.CutPrefix(line, "#"); found {
+			// A serialized description line is `# <line>`: strip the
+			// single separating space, keeping any further indentation.
+			comments = append(comments, strings.TrimPrefix(comment, " "))
+			text.WriteString(normalized)
+			continue
+		}
+		// Real env files often carry `export NAME=value`.
+		if rest, found := strings.CutPrefix(line, "export "); found {
+			line = strings.TrimLeft(rest, " \t")
+		}
+		name, value, found := strings.Cut(line, "=")
+		if !found {
+			return nil, fmt.Errorf("invalid env file on line %d: expected `NAME=value`, a `#` comment, or a blank line", number)
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("invalid env file on line %d: missing name before `=`", number)
+		}
+		if names[name] {
+			return nil, fmt.Errorf("invalid env file on line %d: duplicate entry for `%s`", number, name)
+		}
+		parsed, err := parseEnvValue(strings.TrimSpace(value), number)
+		if err != nil {
+			return nil, err
+		}
+		text.WriteString(normalized)
+		names[name] = true
+		entries = append(entries, envFileEntry{
+			name:        name,
+			value:       parsed,
+			description: strings.Join(comments, "\n"),
+			text:        text.String(),
+		})
+		comments = nil
+		text.Reset()
+	}
+	return entries, nil
+}
+
+// parseEnvValue parses the value after `=`, already trimmed: double
+// quoted with escapes, single quoted (taken literally), or unquoted
+// to the end of the line.
+func parseEnvValue(value string, number int) (string, error) {
+	invalid := func(message string) error {
+		return fmt.Errorf("invalid env file on line %d: %s", number, message)
+	}
+	switch {
+	case strings.HasPrefix(value, `"`):
+		var out strings.Builder
+		rest := []rune(value[1:])
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case '\\':
+				i++
+				if i == len(rest) {
+					return "", invalid("unterminated double quoted value")
+				}
+				switch escaped := rest[i]; escaped {
+				case 'n':
+					out.WriteRune('\n')
+				case 'r':
+					out.WriteRune('\r')
+				case 't':
+					out.WriteRune('\t')
+				case '"', '\\':
+					out.WriteRune(escaped)
+				default:
+					return "", invalid(fmt.Sprintf("unsupported escape `\\%c`", escaped))
+				}
+			case '"':
+				if strings.TrimSpace(string(rest[i+1:])) != "" {
+					return "", invalid("unexpected content after closing quote")
+				}
+				return out.String(), nil
+			default:
+				out.WriteRune(rest[i])
+			}
+		}
+		return "", invalid("unterminated double quoted value")
+	case strings.HasPrefix(value, "'"):
+		rest := value[1:]
+		end := strings.LastIndex(rest, "'")
+		if end < 0 {
+			return "", invalid("unterminated single quoted value")
+		}
+		if strings.TrimSpace(rest[end+1:]) != "" {
+			return "", invalid("unexpected content after closing quote")
+		}
+		return rest[:end], nil
+	default:
+		return value, nil
+	}
+}
+
+// renderEnvFile re-emits entries as an env file, reproducing the
+// server's serializer: an entry carrying a description is separated
+// from the one above by a blank line, so its comment lines attach
+// to it unambiguously.
+func renderEnvFile(entries []envFileEntry) string {
+	var out strings.Builder
+	for _, entry := range entries {
+		if entry.description != "" && out.Len() > 0 {
+			out.WriteString("\n")
+		}
+		out.WriteString(entry.text)
+	}
+	return out.String()
 }

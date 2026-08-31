@@ -59,6 +59,16 @@ resource "cicada_secret" "db_password" {
 #   env_file = file("${path.module}/.env")
 # Comment lines directly above an entry are its description. Only
 # secrets whose value or description actually changed are written.
+#
+# Replacing existing cicada_secret resources with one of these: drop
+# them from state instead of letting Terraform destroy them, or the
+# destroys may land after the file is written and delete the secrets
+# it just wrote.
+#
+#   removed {
+#     from = cicada_secret.api_url
+#     lifecycle { destroy = false }
+#   }
 resource "cicada_environment_env_file" "prod" {
   environment = cicada_environment.prod.id
   env_file    = <<-EOT
