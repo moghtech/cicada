@@ -66,7 +66,7 @@ export default function CreateKeyProvider() {
       trapFocus
     >
       <Popover.Target>
-        <Button onClick={toggle} rightSection={<Plus size="1rem" />}>
+        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
           Create Provider
         </Button>
       </Popover.Target>
@@ -75,7 +75,11 @@ export default function CreateKeyProvider() {
         mah="calc(100vh - 300px)"
         style={{ overflowY: "auto" }}
       >
-        <CreateKeyProviderForm close={close} draft={draft} setDraft={setDraft} />
+        <CreateKeyProviderForm
+          close={close}
+          draft={draft}
+          setDraft={setDraft}
+        />
       </Popover.Dropdown>
     </Popover>
   );
@@ -167,7 +171,9 @@ function CreateKeyProviderForm({
               certificate_key: inline ? or(values.certificate_key) : undefined,
               encryption_key: inline ? or(values.encryption_key) : undefined,
               token_path: inline ? undefined : or(values.token_path),
-              certificate_path: inline ? undefined : or(values.certificate_path),
+              certificate_path: inline
+                ? undefined
+                : or(values.certificate_path),
               certificate_key_path: inline
                 ? undefined
                 : or(values.certificate_key_path),

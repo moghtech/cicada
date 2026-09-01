@@ -28,7 +28,7 @@ const InitializeEncryptionKey = ({
       {Target ? (
         <Target onClick={open} />
       ) : (
-        <Button onClick={open} rightSection={<Plus size="1rem" />}>
+        <Button onClick={open} leftSection={<Plus size="1rem" />}>
           Initialize Encryption Key
         </Button>
       )}

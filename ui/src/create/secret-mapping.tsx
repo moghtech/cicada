@@ -72,7 +72,7 @@ export default function CreateSecretMapping({
       trapFocus
     >
       <Popover.Target>
-        <Button onClick={toggle} rightSection={<Plus size="1rem" />}>
+        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
           Create Mapping
         </Button>
       </Popover.Target>

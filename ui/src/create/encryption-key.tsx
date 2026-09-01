@@ -55,7 +55,7 @@ export default function CreateEncryptionKey() {
       trapFocus
     >
       <Popover.Target>
-        <Button onClick={toggle} rightSection={<Plus size="1rem" />}>
+        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
           Create Key
         </Button>
       </Popover.Target>

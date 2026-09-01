@@ -71,7 +71,7 @@ export default function CreateFilesystemProvider() {
       trapFocus
     >
       <Popover.Target>
-        <Button onClick={toggle} rightSection={<Plus size="1rem" />}>
+        <Button onClick={toggle} leftSection={<Plus size="1rem" />}>
           Create Provider
         </Button>
       </Popover.Target>
