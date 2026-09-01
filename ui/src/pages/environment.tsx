@@ -149,7 +149,6 @@ function Config({
   }) => Promise<unknown>;
   saving: boolean;
 }) {
-  // const [description, setDescription] = useState<string | undefined>(undefined);
   const [newKey, setNewKey] = useState<string>();
   const unrotated = Number(environment.unrotated_secrets ?? 0);
   return (
@@ -212,36 +211,6 @@ function Config({
             )}
           </Group>
         )}
-      </Group>
-      {/* {editable ? (
-        <Group align="end" gap="md" maw={{ base: "100%", sm: 600 }}>
-          <TextInput
-            label="Description"
-            placeholder="Enter description"
-            value={description ?? environment.description}
-            onChange={(e) => setDescription(e.currentTarget.value)}
-            style={{ flex: 1 }}
-          />
-          <Button
-            leftSection={<ICONS.Save size="1rem" />}
-            disabled={
-              description === undefined ||
-              description === environment.description
-            }
-            loading={saving}
-            onClick={async () => {
-              await onSave({ description });
-              setDescription(undefined);
-            }}
-          >
-            Save
-          </Button>
-        </Group>
-      ) : (
-        environment.description && (
-          <Text c="dimmed">{environment.description}</Text>
-        )
-      )} */}
-    </Section>
+      </Group>    </Section>
   );
 }

@@ -64,6 +64,11 @@ async fn resolve_credential(
 pub struct ProviderCache {
   maps: DashMap<String, (HashMap<String, String>, Instant)>,
   values: DashMap<(String, String), (Option<String>, Instant)>,
+  /// Path mode name enumerations (env file export).
+  listings: DashMap<String, (Vec<String>, Instant)>,
+  /// Remote state descriptions (change detection), see
+  /// [mapping_remote_state].
+  remote_states: DashMap<String, (Vec<(String, String)>, Instant)>,
   /// Bumped by [ProviderCache::invalidate]. A fetch started under
   /// the old config checks its generation before caching, so an
   /// in-flight result cannot repopulate the cache with values the
@@ -79,6 +84,8 @@ impl ProviderCache {
     *self.generations.entry(mapping_id.to_string()).or_insert(0) += 1;
     self.maps.remove(mapping_id);
     self.values.retain(|(id, _), _| id != mapping_id);
+    self.listings.remove(mapping_id);
+    self.remote_states.remove(mapping_id);
   }
 
   fn generation(&self, mapping_id: &str) -> u64 {
@@ -184,6 +191,174 @@ pub async fn resolve_mapping_names(
       Ok(resolved)
     }
   }
+}
+
+/// Every name -> value pair the mapping holds, for the env file
+/// export: the whole map for Map mode; for Path mode the
+/// enumerated names (a KV v2 metadata LIST for Vault, a prefix
+/// filtered listing for Barbican), resolved like interpolation
+/// resolves them. Enumeration is TTL cached like values.
+pub async fn fetch_mapping_entries(
+  mapping: &SecretMappingRecord,
+  provider: &SecretProviderRecord,
+) -> mogh_error::Result<HashMap<String, String>> {
+  let ttl = Duration::from_secs(provider.cache_ttl_secs);
+  match mapping.mode {
+    SecretMappingMode::Map => {
+      cached_map(mapping, provider, ttl).await
+    }
+    SecretMappingMode::Path => {
+      let names = cached_names(mapping, provider, ttl).await?;
+      resolve_mapping_names(mapping, provider, &names).await
+    }
+  }
+}
+
+/// The mapping's Path mode name enumeration, from cache or listed
+/// fresh.
+async fn cached_names(
+  mapping: &SecretMappingRecord,
+  provider: &SecretProviderRecord,
+  ttl: Duration,
+) -> mogh_error::Result<Vec<String>> {
+  let cache = provider_cache();
+  if let Some(entry) = cache.listings.get(&mapping.id.0)
+    && entry.value().1.elapsed() < ttl
+  {
+    return Ok(entry.value().0.clone());
+  }
+  let generation = cache.generation(&mapping.id.0);
+  let credential = resolve_credential(provider).await?;
+  let names = match provider.kind {
+    SecretProviderKind::Vault => {
+      vault::Vault::from_provider(
+        provider,
+        &mapping.path,
+        credential,
+      )?
+      .list_names()
+      .await?
+    }
+    SecretProviderKind::Barbican => {
+      Barbican::from_provider(provider, credential)?
+        .session()
+        .await?
+        .list_secret_names(&mapping.path)
+        .await?
+    }
+  };
+  // A concurrent invalidate means this listing ran under the old
+  // config: serve the names but do not cache them.
+  if generation == cache.generation(&mapping.id.0) {
+    cache
+      .listings
+      .insert(mapping.id.0.clone(), (names.clone(), Instant::now()));
+  }
+  Ok(names)
+}
+
+/// A stable description of the mapping's remote state, metadata
+/// only (no secret values are read): (key, state) pairs that
+/// change whenever a value the mapping can serve changes. Vault
+/// reports KV v2 metadata (updated time + version), Barbican the
+/// secret hrefs (every stored version is a new secret). TTL
+/// cached like values, so the state moves at most one TTL after
+/// the store does — the freshness served reads have anyway.
+pub async fn mapping_remote_state(
+  mapping: &SecretMappingRecord,
+  provider: &SecretProviderRecord,
+) -> mogh_error::Result<Vec<(String, String)>> {
+  let ttl = Duration::from_secs(provider.cache_ttl_secs);
+  let cache = provider_cache();
+  if let Some(entry) = cache.remote_states.get(&mapping.id.0)
+    && entry.value().1.elapsed() < ttl
+  {
+    return Ok(entry.value().0.clone());
+  }
+  let generation = cache.generation(&mapping.id.0);
+  let credential = resolve_credential(provider).await?;
+  let mut state = match provider.kind {
+    SecretProviderKind::Vault => {
+      let vault = vault::Vault::from_provider(
+        provider,
+        &mapping.path,
+        credential,
+      )?;
+      match mapping.mode {
+        SecretMappingMode::Map => vault
+          .read_kv_metadata(None)
+          .await?
+          .map(|state| vec![(mapping.path.clone(), state)])
+          .unwrap_or_default(),
+        SecretMappingMode::Path => {
+          let names = vault.list_names().await?;
+          names
+            .iter()
+            .map(|name| {
+              let vault = &vault;
+              async move {
+                let state =
+                  vault.read_kv_metadata(Some(name)).await?;
+                Ok::<_, mogh_error::anyhow::Error>(
+                  state.map(|state| (name.clone(), state)),
+                )
+              }
+            })
+            .collect::<FuturesUnordered<_>>()
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(mogh_error::Error::from)?
+            .into_iter()
+            .flatten()
+            .collect()
+        }
+      }
+    }
+    SecretProviderKind::Barbican => {
+      let session = Barbican::from_provider(provider, credential)?
+        .session()
+        .await?;
+      let meta = session.list_meta(Some(&mapping.path)).await?;
+      match mapping.mode {
+        // The newest secret with the exact name is the one served.
+        SecretMappingMode::Map => meta
+          .into_iter()
+          .find(|(name, _)| *name == mapping.path)
+          .map(|(name, secret_ref)| vec![(name, secret_ref)])
+          .unwrap_or_default(),
+        SecretMappingMode::Path => meta
+          .into_iter()
+          .filter(|(name, _)| name.starts_with(&mapping.path))
+          .collect(),
+      }
+    }
+  };
+  state.sort();
+  // The content caches (maps / values / listings) expire on their
+  // own clocks. When the remote state moved, they can still be
+  // serving pre-change values — and the refetch a moved
+  // fingerprint triggers would then cache-hit that stale content
+  // and pin it under the new fingerprint, until the next remote
+  // change. Drop them, so a moved state guarantees the next
+  // content read is fresh.
+  let changed = cache
+    .remote_states
+    .get(&mapping.id.0)
+    .map(|entry| entry.value().0 != state)
+    .unwrap_or(true);
+  if changed {
+    cache.maps.remove(&mapping.id.0);
+    cache.listings.remove(&mapping.id.0);
+    cache.values.retain(|(id, _), _| *id != mapping.id.0);
+  }
+  // A concurrent invalidate means this ran under the old config:
+  // serve the state but do not cache it.
+  if generation == cache.generation(&mapping.id.0) {
+    cache
+      .remote_states
+      .insert(mapping.id.0.clone(), (state.clone(), Instant::now()));
+  }
+  Ok(state)
 }
 
 /// The mapping's Map mode map, from cache or fetched fresh.
@@ -395,6 +570,32 @@ fn parse_map(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn invalidate_clears_all_caches_and_bumps_generation() {
+    let cache = ProviderCache::default();
+    cache
+      .maps
+      .insert("m".into(), (HashMap::new(), Instant::now()));
+    cache
+      .values
+      .insert(("m".into(), "a".into()), (None, Instant::now()));
+    cache
+      .listings
+      .insert("m".into(), (Vec::new(), Instant::now()));
+    cache
+      .remote_states
+      .insert("m".into(), (Vec::new(), Instant::now()));
+    let generation = cache.generation("m");
+
+    cache.invalidate("m");
+
+    assert!(cache.maps.get("m").is_none());
+    assert!(cache.values.get(&("m".into(), "a".into())).is_none());
+    assert!(cache.listings.get("m").is_none());
+    assert!(cache.remote_states.get("m").is_none());
+    assert_eq!(cache.generation("m"), generation + 1);
+  }
 
   #[test]
   fn map_payloads_parse_json_and_env_lines() {

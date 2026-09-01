@@ -74,16 +74,50 @@ fn parse_duration(input: &str) -> anyhow::Result<Duration> {
 }
 
 /// Splits a spec's parameters (everything after the first `|`) into
-/// a `key -> value` map. Entries without a `=` are dropped.
+/// a `key -> value` map. Entries without a `=` are dropped with a
+/// warning: `app|rw` silently meaning something other than
+/// `app|rw=true` would be a trap.
 fn parse_kv_map(rest: &str) -> HashMap<&str, &str> {
   rest
     .split('|')
     .flat_map(|kv_pair| {
       let kv_pair = kv_pair.trim();
-      let (k, v) = kv_pair.split_once('=')?;
-      Some((k.trim(), v.trim()))
+      match kv_pair.split_once('=') {
+        Some((k, v)) => Some((k.trim(), v.trim())),
+        None => {
+          if !kv_pair.is_empty() {
+            warn!(
+              "Ignoring mount spec parameter '{kv_pair}' without a value | write '{kv_pair}=true'"
+            );
+          }
+          None
+        }
+      }
     })
     .collect()
+}
+
+/// A boolean parameter: `true` / `false` (case insensitive).
+/// Anything else warns and falls back to the default, so a typo
+/// never silently flips a mount's behavior.
+fn parse_bool(
+  kv_map: &HashMap<&str, &str>,
+  key: &str,
+  default: bool,
+) -> bool {
+  match kv_map.get(key) {
+    None => default,
+    Some(value) => match value.to_ascii_lowercase().as_str() {
+      "true" => true,
+      "false" => false,
+      _ => {
+        warn!(
+          "Invalid mount spec parameter {key}={value} (expected true or false) | using {default}"
+        );
+        default
+      }
+    },
+  }
 }
 
 /// The `uid=` / `gid=` parameters. An omitted gid inherits the uid.
@@ -130,11 +164,13 @@ fn parse_sync_interval(kv_map: &HashMap<&str, &str>) -> Duration {
         .ok()
     })
     .unwrap_or_else(default_sync_interval)
+    // A zero interval would hot loop against Core.
+    .max(Duration::from_secs(1))
 }
 
-/// The `clear=` parameter: anything but `false` clears on shutdown.
+/// The `clear=` parameter: clear on shutdown unless `clear=false`.
 fn parse_clear_on_shutdown(kv_map: &HashMap<&str, &str>) -> bool {
-  *kv_map.get("clear").unwrap_or(&"true") != "false"
+  parse_bool(kv_map, "clear", true)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -231,13 +267,11 @@ impl FilesystemMountOptions {
       },
     };
 
-    let rw = *kv_map.get("rw").unwrap_or(&"false") == "true";
+    let rw = parse_bool(&kv_map, "rw", false);
 
-    let interpolated = kv_map
-      .get("interpolated")
-      .map(|v| v == &"true")
-      // Otherwise the default is opposite of rw
-      .unwrap_or(!rw);
+    // The default is the opposite of rw: an editing surface works
+    // on the raw templates, a read only mount gets resolved files.
+    let interpolated = parse_bool(&kv_map, "interpolated", !rw);
 
     // Pushing interpolated contents back would overwrite the secret
     // templates in Cicada with the resolved secret values.
@@ -310,7 +344,7 @@ impl FilesystemMountOptions {
   }
 }
 
-/// An environment file mount: the merged local secrets of one or
+/// An environment file mount: the merged secrets of one or
 /// more environments, kept written to a file in `.env` syntax.
 /// See the `environments` field of the periphery config.
 #[derive(Debug, Clone)]

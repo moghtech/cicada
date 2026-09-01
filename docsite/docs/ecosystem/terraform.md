@@ -1,6 +1,6 @@
 # Terraform Provider
 
-The Cicada Terraform/OpenTofu provider manages your Cicada resources as code — filesystems, files, secrets, policies, devices, encryption keys, onboarding keys, and users. It lives in the [`terraform/` directory of the repo](https://github.com/moghtech/cicada/tree/main/terraform).
+The Cicada Terraform/OpenTofu provider manages your Cicada resources as code — filesystems, files, secret environments and secrets, environment env files, secret providers and mappings, policies, devices, encryption keys, key providers, onboarding keys, and users. It lives in the [`terraform/` directory of the repo](https://github.com/moghtech/cicada/tree/main/terraform).
 
 ```hcl
 provider "cicada" {

@@ -68,7 +68,7 @@ const FolderPage = ({
       // A key change rotates every node, so node reads refresh too.
       inv(
         ["ListFilesystems"],
-        ["GetFilesystem", { id: updated.id }],
+        ["GetFilesystem"],
         ["ListNodes"],
         ["FindNode"],
       );

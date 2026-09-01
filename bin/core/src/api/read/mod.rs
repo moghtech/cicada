@@ -109,6 +109,7 @@ enum ReadRequest {
   GetSecretInfo(GetSecretInfo),
   FindSecret(FindSecret),
   GetEnvironmentEnvFile(GetEnvironmentEnvFile),
+  GetEnvironmentsFingerprint(GetEnvironmentsFingerprint),
   ListArchivedSecrets(ListArchivedSecrets),
 
   // ==== SECRET MAPPING ====
@@ -208,6 +209,7 @@ impl ReadRequest {
       | GetEncryptionKeyUsage(_)
       | ListApiKeys(_)
       | GetApiTokenInfo(_)
+      | GetEnvironmentsFingerprint(_)
       | ListLogs(_) => return None,
 
       // Content reads: the response carries decrypted secret

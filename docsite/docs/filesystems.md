@@ -42,4 +42,4 @@ Deleting a file, folder, or filesystem moves it to the **archive** rather than d
 
 ## Delivery
 
-Filesystems don't do anything by themselves — they are delivered to devices by the Periphery agent, which mounts them into RAM-backed tmpfs directories (or serves them live over FUSE) and interpolates secrets into the files on the way. See [Mounting on Devices](./mounts.md).
+Filesystems don't do anything by themselves — they are delivered to devices by the Periphery agent, which mounts them into RAM-backed tmpfs directories (or serves them live over FUSE), fetching contents with secrets interpolated by Core on the way. See [Mounting on Devices](./mounts.md).

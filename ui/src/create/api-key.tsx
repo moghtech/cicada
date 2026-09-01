@@ -65,7 +65,7 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
   const { mutate, isPending } = useManageAuth("CreateApiKey", {
     onSuccess: (response) => {
       notifications.show({
-        message: "Created onboarding key.",
+        message: "Created api key.",
         color: "green",
       });
       inv(["ListApiKeys"]);

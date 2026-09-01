@@ -24,12 +24,9 @@ services:
       CICADA_FILESYSTEMS: "my-filesystem|kind=fuse|envs=base,prod|uid=1000"
       CICADA_ONBOARDING_KEY: my-onboarding-key
       CICADA_DEVICE_NAME: my-device-name
-    # Let containers know when filesystem is ready through health check
-    healthcheck:
-      test: ["CMD", "mountpoint", "-q", "/cicada/my-filesystem"]
-      start_period: 10s
-      start_interval: 1s
-      interval: 30s
+    # The image's built-in healthcheck reports healthy once every
+    # configured mount is served, so dependent containers can wait
+    # with `depends_on: condition: service_healthy`.
       timeout: 1s
       retries: 3
 

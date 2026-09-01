@@ -143,7 +143,10 @@ func (r *environmentEnvFileResource) apply(ctx context.Context, m *environmentEn
 // them, parsed into entries.
 func (r *environmentEnvFileResource) read(ctx context.Context, environment string) ([]envFileEntry, error) {
 	var remote client.EnvFile
-	if err := r.client.Read(ctx, "GetEnvironmentEnvFile", map[string]any{"environments": []string{environment}}, &remote); err != nil {
+	// local_only: the resource manages the environment's local
+	// secrets; entries resolved through secret mappings are not part
+	// of its state.
+	if err := r.client.Read(ctx, "GetEnvironmentEnvFile", map[string]any{"environments": []string{environment}, "local_only": true}, &remote); err != nil {
 		return nil, err
 	}
 	entries, err := parseEnvFile(remote.EnvFile)

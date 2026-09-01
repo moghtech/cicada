@@ -1,10 +1,12 @@
-//! Environment file mounts: the merged local secrets of one or
-//! more environments, kept written to a file in `.env` syntax
-//! (see the `environments` field of the periphery config).
+//! Environment file mounts: the merged secrets of one or more
+//! environments, kept written to a file in `.env` syntax (see the
+//! `environments` field of the periphery config).
 //!
 //! Core does the merging (GetEnvironmentEnvFile): the environments
 //! apply in order, later ones winning on secret name collisions,
-//! and secret descriptions become `#` comments above their entries.
+//! secret-mapping entries included with local secrets taking
+//! priority, and secret descriptions become `#` comments above
+//! their entries.
 
 use std::path::Path;
 
@@ -14,6 +16,26 @@ use cicada_client::api::read::GetEnvironmentEnvFile;
 use crate::{
   cicada, config::periphery_config, options::EnvironmentMountOptions,
 };
+
+/// The env file as last fetched, with the fingerprint it was
+/// fetched under. The fetch (GetEnvironmentEnvFile) returns every
+/// secret value of every environment — mapping-resolved entries
+/// included — and Core audits it as a content read, so it only
+/// runs when Core's environments fingerprint moved (see
+/// [crate::secrets::fingerprint]). Local drift (the file edited
+/// or truncated underneath the mount) is repaired from the copy
+/// held here, without a fetch. In memory only: the first sync of
+/// a process fetches.
+#[derive(Default)]
+struct Cache {
+  /// None until the first fetch — and with a volatile
+  /// fingerprint, which fetches every sync.
+  fingerprint: Option<String>,
+  env_file: String,
+  /// Whether the last sync saw a volatile fingerprint, to log
+  /// the fallback once.
+  volatile: bool,
+}
 
 /// Keeps the file at the mountpoint holding the environments'
 /// merged env file. Blocks until shutdown, re-fetching every
@@ -36,13 +58,14 @@ pub fn mount(
 
   ensure_target(&options.local_mountpoint)?;
 
+  let mut cache = Cache::default();
   let mut synced = false;
   loop {
     if crate::should_shutdown() {
       break;
     }
 
-    if let Err(e) = sync(options, uid, gid) {
+    if let Err(e) = sync(options, uid, gid, &mut cache) {
       // Until the first successful sync the file may be missing or
       // empty, so fail out to the caller's backoff loop instead of
       // exposing it for a full sync interval.
@@ -117,28 +140,48 @@ fn ensure_target(mountpoint: &Path) -> anyhow::Result<()> {
   Ok(())
 }
 
-/// One fetch + write pass: skips the write when the contents are
-/// already current, so an unchanged file keeps its mtime.
+/// One fetch + write pass: fetches only when the fingerprint
+/// moved, and skips the write when the contents are already
+/// current, so an unchanged file keeps its mtime.
 fn sync(
   options: &EnvironmentMountOptions,
   uid: u32,
   gid: u32,
+  cache: &mut Cache,
 ) -> anyhow::Result<()> {
-  let env_file = cicada()
-    .read(GetEnvironmentEnvFile {
-      environments: options.environments.clone(),
-    })
-    .with_context(|| {
-      format!(
-        "Failed to fetch env file for environments {}",
-        options.name
-      )
-    })?
-    .env_file;
+  // Read before any fetch, so a secret changing in between shows
+  // up as a changed fingerprint next sync.
+  let (fingerprint, volatile) =
+    crate::secrets::fingerprint(&options.environments)?;
+  if volatile && !cache.volatile {
+    info!(
+      "[ENV] Environment file {}: secret material cannot be fingerprinted (a mapping's remote state is unavailable), re-fetching every sync",
+      options.name
+    );
+  }
+  cache.volatile = volatile;
+
+  if volatile || cache.fingerprint.as_ref() != Some(&fingerprint) {
+    cache.env_file = cicada()
+      .read(GetEnvironmentEnvFile {
+        environments: options.environments.clone(),
+        // Mapping-resolved entries belong in the mounted file.
+        local_only: false,
+      })
+      .with_context(|| {
+        format!(
+          "Failed to fetch env file for environments {}",
+          options.name
+        )
+      })?
+      .env_file;
+    cache.fingerprint = (!volatile).then_some(fingerprint);
+  }
+  let env_file = &cache.env_file;
 
   let mountpoint = &options.local_mountpoint;
   if std::fs::read_to_string(mountpoint)
-    .is_ok_and(|current| current == env_file)
+    .is_ok_and(|current| current == *env_file)
   {
     return Ok(());
   }
@@ -153,7 +196,7 @@ fn sync(
     .to_string_lossy();
   let tmp =
     mountpoint.with_file_name(format!(".{file_name}.cicada-tmp"));
-  std::fs::write(&tmp, &env_file)
+  std::fs::write(&tmp, env_file)
     .with_context(|| format!("Failed to write {tmp:?}"))?;
   std::os::unix::fs::chown(&tmp, Some(uid), Some(gid)).with_context(
     || format!("Failed to set owner {uid}:{gid} on {tmp:?}"),

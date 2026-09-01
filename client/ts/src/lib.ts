@@ -72,7 +72,7 @@ export function CicadaClient(url: string, options: InitOptions) {
               status: response.status,
               result: {
                 error: "Failed to get response body",
-                trace: [JSON.stringify(error)],
+                trace: [String(error)],
               },
               error,
             });
@@ -83,7 +83,7 @@ export function CicadaClient(url: string, options: InitOptions) {
           status: 1,
           result: {
             error: "Request failed with error",
-            trace: [JSON.stringify(error)],
+            trace: [String(error)],
           },
           error,
         });
@@ -142,7 +142,7 @@ export function CicadaClient(url: string, options: InitOptions) {
       status: response.status,
       result: await response.json().catch((error) => ({
         error: "Failed to get response body",
-        trace: [JSON.stringify(error)],
+        trace: [String(error)],
       })),
     };
   };

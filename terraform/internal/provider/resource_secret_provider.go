@@ -76,6 +76,11 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"The provider credential is supplied exactly one of two ways: `credential` stores it on the " +
 			"Cicada database, envelope encrypted under an encryption key; `token_path` reads it from a " +
 			"file on the Cicada Core host on use, so it can be rotated externally.\n\n" +
+			"Beyond reading values, Vault credentials should be allowed `list` on `{mount}/metadata/...` " +
+			"of Path mode mappings (name enumeration for env file exports and mounts) and `read` on " +
+			"`{mount}/metadata/...` (change metadata, so periphery mounts only re-read contents when " +
+			"something changed) — see the Credential permissions section of the Secrets docs. Barbican " +
+			"needs nothing beyond its standard list + payload read access.\n\n" +
 			"Creating the provider verifies the credential against the remote store, so the store must be " +
 			"reachable from Cicada Core at apply time. Only `kind` forces a replacement; everything else " +
 			"updates in place (updates drop cached values). A destroy archives the provider: resolution " +

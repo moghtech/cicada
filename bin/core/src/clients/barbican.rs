@@ -186,6 +186,29 @@ impl Barbican {
 /// The secret id from a Barbican secret ref href. The stored ref
 /// may carry an internal host; only the id is used, against the
 /// configured endpoint.
+/// The prefix-stripped names in the listing metadata: entries not
+/// starting with the prefix (the server's `name` filter matches
+/// substrings) or equal to it are dropped, the rest sorted and
+/// deduplicated (every stored version of a Barbican secret is its
+/// own entry).
+fn prefix_names(
+  meta: Vec<(String, String)>,
+  prefix: &str,
+) -> Vec<String> {
+  let mut names = meta
+    .into_iter()
+    .filter_map(|(name, _)| {
+      name
+        .strip_prefix(prefix)
+        .filter(|stripped| !stripped.is_empty())
+        .map(str::to_string)
+    })
+    .collect::<Vec<_>>();
+  names.sort();
+  names.dedup();
+  names
+}
+
 fn secret_id(secret_ref: &str) -> mogh_error::anyhow::Result<&str> {
   secret_ref
     .trim_end_matches('/')
@@ -203,34 +226,26 @@ pub struct BarbicanSession {
 
 impl BarbicanSession {
   /// Payload of the newest secret with the exact name, or None
-  /// when the Key Manager holds no secret with the name.
+  /// when the Key Manager holds no secret with the name. The
+  /// listing's `name` filter matches substrings, so the exact
+  /// name is picked out client side — a newer secret whose name
+  /// merely contains the target must never be served in its
+  /// place.
   pub async fn fetch_secret_by_name(
     &self,
     name: &str,
   ) -> mogh_error::anyhow::Result<Option<String>> {
-    let response = self
-      .client
-      .get(format!("{}/v1/secrets", self.endpoint))
-      .query(&[
-        ("name", name),
-        ("limit", "1"),
-        ("sort", "created:desc"),
-      ])
-      .header("X-Auth-Token", &self.token)
-      .send()
-      .await
-      .context("Failed to reach Barbican endpoint")?;
-    let response =
-      ensure_success(response, "Barbican list secrets failed")
-        .await?;
-    let res: ListSecretsResponse = response
-      .json()
-      .await
-      .context("Failed to parse Barbican list secrets response")?;
-    let Some(secret) = res.secrets.first() else {
+    // list_meta returns newest first, so the first exact match is
+    // the served version.
+    let Some((_, secret_ref)) = self
+      .list_meta(Some(name))
+      .await?
+      .into_iter()
+      .find(|(candidate, _)| candidate == name)
+    else {
       return Ok(None);
     };
-    let id = secret_id(&secret.secret_ref)?;
+    let id = secret_id(&secret_ref)?;
     let response = self
       .client
       .get(format!("{}/v1/secrets/{id}/payload", self.endpoint))
@@ -249,6 +264,67 @@ impl BarbicanSession {
       .await
       .context("Failed to read Barbican secret payload")
       .map(Some)
+  }
+
+  /// (name, secret_ref) of every secret, paged through the full
+  /// listing, newest first per name ordering (`created:desc`). No
+  /// payloads are read. `name_filter` narrows the listing server
+  /// side (Barbican matches it as a substring), callers still
+  /// filter exactly.
+  pub async fn list_meta(
+    &self,
+    name_filter: Option<&str>,
+  ) -> mogh_error::anyhow::Result<Vec<(String, String)>> {
+    const LIMIT: usize = 100;
+    let mut meta = Vec::new();
+    let mut offset = 0usize;
+    loop {
+      let mut query = vec![
+        ("limit", LIMIT.to_string()),
+        ("offset", offset.to_string()),
+        ("sort", "created:desc".to_string()),
+      ];
+      if let Some(name) = name_filter
+        && !name.is_empty()
+      {
+        query.push(("name", name.to_string()));
+      }
+      let response = self
+        .client
+        .get(format!("{}/v1/secrets", self.endpoint))
+        .query(&query)
+        .header("X-Auth-Token", &self.token)
+        .send()
+        .await
+        .context("Failed to reach Barbican endpoint")?;
+      let response =
+        ensure_success(response, "Barbican list secrets failed")
+          .await?;
+      let res: ListSecretsResponse = response
+        .json()
+        .await
+        .context("Failed to parse Barbican list secrets response")?;
+      let count = res.secrets.len();
+      for secret in res.secrets {
+        if let Some(name) = secret.name {
+          meta.push((name, secret.secret_ref));
+        }
+      }
+      if count < LIMIT {
+        return Ok(meta);
+      }
+      offset += count;
+    }
+  }
+
+  /// Names of the secrets whose name starts with `prefix`, the
+  /// prefix stripped, sorted and deduplicated (every stored
+  /// version of a Barbican secret is its own entry).
+  pub async fn list_secret_names(
+    &self,
+    prefix: &str,
+  ) -> mogh_error::anyhow::Result<Vec<String>> {
+    Ok(prefix_names(self.list_meta(Some(prefix)).await?, prefix))
   }
 
   /// Cheap authenticated probe of the Key Manager.
@@ -275,6 +351,9 @@ struct ListSecretsResponse {
 #[derive(Deserialize)]
 struct ListSecretsEntry {
   secret_ref: String,
+  /// Present in listings; absent from creation responses.
+  #[serde(default)]
+  name: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -290,4 +369,32 @@ struct StoreSecretRequest<'a> {
 struct StoreSecretResponse {
   /// Href of the created secret.
   secret_ref: String,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn prefix_names_strip_sort_dedupe_and_drop_substring_hits() {
+    let meta = |name: &str| (name.to_string(), format!("ref-{name}"));
+    // The server name filter matches substrings: "other-app/B"
+    // contains "app/" but does not start with it.
+    let listed = vec![
+      meta("app/B"),
+      meta("app/A"),
+      // A newer stored version of the same name.
+      meta("app/A"),
+      meta("other-app/B"),
+      // The prefix itself strips to nothing.
+      meta("app/"),
+    ];
+    assert_eq!(prefix_names(listed.clone(), "app/"), ["A", "B"]);
+    // Empty prefix (path mode with names directly at the root)
+    // keeps every name.
+    assert_eq!(
+      prefix_names(listed, ""),
+      ["app/", "app/A", "app/B", "other-app/B"]
+    );
+  }
 }

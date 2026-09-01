@@ -23,7 +23,7 @@ Cicada is composed of two components: **Core** and **Periphery**.
 | Component | Role |
 |---|---|
 | **Core** | Web server hosting the API and browser UI, backed by Postgres. Stores all filesystems and secrets encrypted at rest. All user interaction flows through Core. |
-| **Periphery** | Small, stateless agent running on each connected device. Mounts filesystems locally, pulls contents from Core, and interpolates secrets into files at delivery time. |
+| **Periphery** | Small, stateless agent running on each connected device. Mounts filesystems locally, pulling contents — with secrets interpolated at delivery time — from Core. |
 
 Periphery authenticates to Core with an X25519 keypair over a Noise handshake. New devices can self-register using an **onboarding key**, so provisioning a fleet doesn't require touching the UI for every machine.
 

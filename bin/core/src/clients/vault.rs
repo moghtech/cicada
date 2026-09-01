@@ -134,6 +134,17 @@ impl Vault {
       })
   }
 
+  /// The location of a Path mode name's secret under the mount,
+  /// or the configured location itself with None (Map mode / key
+  /// storage).
+  fn value_path(&self, name: Option<&str>) -> String {
+    match name {
+      None => self.location.clone(),
+      Some(name) if self.location.is_empty() => name.to_string(),
+      Some(name) => format!("{}/{name}", self.location),
+    }
+  }
+
   /// The Path mode value for a name: the KV secret at
   /// `location/{name}`, reading `field`. None when the secret (or
   /// the field on it) does not exist.
@@ -142,14 +153,9 @@ impl Vault {
     name: &str,
     field: &str,
   ) -> mogh_error::anyhow::Result<Option<String>> {
-    let path = if self.location.is_empty() {
-      name.to_string()
-    } else {
-      format!("{}/{name}", self.location)
-    };
     Ok(
       self
-        .read_kv(&path)
+        .read_kv(&self.value_path(Some(name)))
         .await?
         .and_then(|mut data| data.remove(field))
         .map(json_value),
@@ -196,6 +202,94 @@ impl Vault {
         .and_then(|mut data| data.remove(KEY_FIELD))
         .map(json_value),
     )
+  }
+
+  /// The names directly under the configured location, from a KV
+  /// v2 metadata LIST (no secret data is read). Folder entries
+  /// (trailing `/`) are skipped: Path mode names never nest.
+  /// Empty when the location does not exist. The token needs the
+  /// `list` capability on `{mount}/metadata/...`.
+  pub async fn list_names(
+    &self,
+  ) -> mogh_error::anyhow::Result<Vec<String>> {
+    let client = http_client("Vault")?;
+    let token = self.token().await?;
+    let response = client
+      .get(format!(
+        "{}/v1/{}/metadata/{}?list=true",
+        self.endpoint, self.mount, self.location
+      ))
+      .header("X-Vault-Token", token)
+      .send()
+      .await
+      .context("Failed to reach Vault endpoint")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+      return Ok(Vec::new());
+    }
+    let response =
+      ensure_success(response, "Vault list KV names failed").await?;
+    let res: ListKvResponse = response
+      .json()
+      .await
+      .context("Failed to parse Vault KV list response")?;
+    Ok(
+      res
+        .data
+        .keys
+        .into_iter()
+        .filter(|key| !key.ends_with('/'))
+        .collect(),
+    )
+  }
+
+  /// The KV v2 metadata of a Path mode name's secret (or, with
+  /// None, the secret at the configured location), as an opaque
+  /// state string over the updated time, the current version and
+  /// that version's soft-deletion / destruction state — deleting
+  /// or destroying the served version changes what a data read
+  /// returns without moving `updated_time`, so the state must
+  /// cover it. No secret data is read. None when no secret
+  /// exists there.
+  pub async fn read_kv_metadata(
+    &self,
+    name: Option<&str>,
+  ) -> mogh_error::anyhow::Result<Option<String>> {
+    let client = http_client("Vault")?;
+    let token = self.token().await?;
+    let response = client
+      .get(format!(
+        "{}/v1/{}/metadata/{}",
+        self.endpoint,
+        self.mount,
+        self.value_path(name)
+      ))
+      .header("X-Vault-Token", token)
+      .send()
+      .await
+      .context("Failed to reach Vault endpoint")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+      return Ok(None);
+    }
+    let response =
+      ensure_success(response, "Vault read KV metadata failed")
+        .await?;
+    let res: ReadKvMetadataResponse = response
+      .json()
+      .await
+      .context("Failed to parse Vault KV metadata response")?;
+    let meta = res.data;
+    let version = meta
+      .versions
+      .get(&meta.current_version.to_string())
+      .cloned()
+      .unwrap_or_default();
+    Ok(Some(format!(
+      "{}@{}@{}@{}",
+      meta.updated_time,
+      meta.current_version,
+      version.deletion_time,
+      version.destroyed
+    )))
   }
 
   /// Verify the endpoint / token without reading any secret.
@@ -311,7 +405,65 @@ struct ReadKvResponse {
 }
 
 #[derive(Deserialize)]
+struct ListKvResponse {
+  data: ListKvData,
+}
+
+#[derive(Deserialize)]
+struct ListKvData {
+  #[serde(default)]
+  keys: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ReadKvMetadataResponse {
+  data: ReadKvMetadata,
+}
+
+#[derive(Deserialize)]
+struct ReadKvMetadata {
+  #[serde(default)]
+  updated_time: String,
+  #[serde(default)]
+  current_version: u64,
+  /// Per version metadata, keyed by version number.
+  #[serde(default)]
+  versions: HashMap<String, KvVersionMetadata>,
+}
+
+#[derive(Deserialize, Default, Clone)]
+struct KvVersionMetadata {
+  #[serde(default)]
+  deletion_time: String,
+  #[serde(default)]
+  destroyed: bool,
+}
+
+#[derive(Deserialize)]
 struct ReadKvData {
   #[serde(default)]
   data: HashMap<String, serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn value_paths_mirror_data_reads() {
+    let vault = |location: &str| Vault {
+      endpoint: String::new(),
+      mount: "secret".into(),
+      location: location.into(),
+      credential: ProviderCredential::Inline("token".into()),
+      role_id: None,
+      token: Default::default(),
+    };
+    // Map mode / key storage: the configured location itself.
+    assert_eq!(vault("sub/path").value_path(None), "sub/path");
+    // Path mode: names under the location, or directly under the
+    // mount when the location is empty.
+    assert_eq!(vault("sub").value_path(Some("NAME")), "sub/NAME");
+    assert_eq!(vault("").value_path(Some("NAME")), "NAME");
+  }
 }

@@ -3079,15 +3079,20 @@ export interface GetEnvironment {
 }
 
 /**
- * Export the local secrets of one or more environments as a
- * merged `.env` file, one `NAME=value` line per secret, ordered
- * by name. The environments are applied in order: when several
- * hold the same secret name, the later environment's entry (value
- * and description) wins. A secret's description is written as `#`
- * comment lines directly above its entry (one line per
- * description line). Values needing it are double quoted, with
- * `\n` style escapes. A single environment's file round trips
- * through [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
+ * Export the secrets of one or more environments as a merged
+ * `.env` file, one `NAME=value` line per secret, ordered by
+ * name. Entries resolved through the environments' secret
+ * mappings are included (see `local_only`), with interpolation's
+ * priority: within an environment local secrets outrank the
+ * mapping chain (in position order), and the environments are
+ * applied in order — when several hold the same secret name, the
+ * later environment's entry (value and description) wins. A
+ * secret's description is written as `#` comment lines directly
+ * above its entry (one line per description line); mapping
+ * entries carry the mapping's name as description. Values
+ * needing it are double quoted, with `\n` style escapes. A
+ * single environment's `local_only` file round trips through
+ * [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
  * without changes. Response: [GetEnvironmentEnvFileResponse].
  */
 export interface GetEnvironmentEnvFile {
@@ -3097,12 +3102,58 @@ export interface GetEnvironmentEnvFile {
 	 * Must not be empty.
 	 */
 	environments: string[];
+	/**
+	 * Only export the environments' local secrets, leaving out
+	 * entries resolved through their secret mappings. For flows
+	 * that edit local secrets and round trip through
+	 * UpdateEnvironmentEnvFile (the API env editor, the terraform
+	 * environment env file resource). Default: `false`.
+	 */
+	local_only?: boolean;
 }
 
 /** Response for [GetEnvironmentEnvFile]. */
 export interface GetEnvironmentEnvFileResponse {
-	/** The environments' local secrets in .env syntax. */
+	/** The environments' secrets in .env syntax. */
 	env_file: string;
+}
+
+/**
+ * An opaque fingerprint over everything the environments' secret
+ * material depends on: the resolved environment ids (in order),
+ * every active local secret, the secret mapping chains, and the
+ * mappings' remote store state (metadata only — no secret value
+ * is read, and the read is not audited as a content read). Any
+ * change that can alter what GetEnvironmentEnvFile or
+ * interpolation would serve moves the fingerprint, so pollers
+ * (periphery mounts) skip content reads while it holds still.
+ * Remote state is cached per mapping for the provider's
+ * `cache_ttl_secs`, the same freshness content reads have.
+ * Response: [GetEnvironmentsFingerprintResponse].
+ */
+export interface GetEnvironmentsFingerprint {
+	/**
+	 * The environments, each by id or name, in the order the
+	 * consumer applies them. May be empty.
+	 */
+	environments?: string[];
+}
+
+/** Response for [GetEnvironmentsFingerprint]. */
+export interface GetEnvironmentsFingerprintResponse {
+	/**
+	 * Opaque hash of the environments' secret material. Compare
+	 * for equality only.
+	 */
+	fingerprint: string;
+	/**
+	 * True when some mapping's remote state could not be
+	 * fingerprinted (the store does not expose metadata to the
+	 * configured credential, or the call failed): served values
+	 * may then change without the fingerprint moving, so pollers
+	 * must fall back to full reads.
+	 */
+	volatile: boolean;
 }
 
 /** Get a specific filesystem by id or name. Response: [GetFilesystemResponse]. */
@@ -4903,6 +4954,7 @@ export type ReadRequest =
 	| { type: "GetSecretInfo", params: GetSecretInfo }
 	| { type: "FindSecret", params: FindSecret }
 	| { type: "GetEnvironmentEnvFile", params: GetEnvironmentEnvFile }
+	| { type: "GetEnvironmentsFingerprint", params: GetEnvironmentsFingerprint }
 	| { type: "ListArchivedSecrets", params: ListArchivedSecrets }
 	| { type: "ListSecretMappings", params: ListSecretMappings }
 	| { type: "GetSecretMapping", params: GetSecretMapping }

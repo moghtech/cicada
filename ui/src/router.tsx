@@ -110,11 +110,9 @@ const RequireAuth = () => {
   const { data: user, error } = useUser();
   const location = useLocation();
 
-  if (
-    (error as { error?: TypeError } | undefined)?.error?.message?.startsWith(
-      "NetworkError",
-    )
-  ) {
+  // Transport failures are marked status 1 by the client (the
+  // browser's fetch error message is not portable).
+  if ((error as { status?: number } | undefined)?.status === 1) {
     // Will just show the spinner without navigate to login,
     // which won't help because its not a login issue.
     return (

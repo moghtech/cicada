@@ -84,6 +84,7 @@ async fn full_db_suite(pool: PgPool) {
   token_auth_suite().await;
   encryption_suite().await;
   secret_move_rotation_suite().await;
+  fingerprint_suite(&encryption_key).await;
   crate::api::vault_kv_suite().await;
 }
 
@@ -5270,4 +5271,80 @@ async fn secret_move_rotation_suite() {
       .unwrap();
     crate::encryption::encryption_keys().remove(&key.0);
   }
+}
+
+/// GetEnvironmentsFingerprint must move exactly when the served
+/// secret material can have changed, and hold still otherwise —
+/// peripheries skip audited content reads while it holds.
+/// Mapping / remote-store coverage needs a live store and lives in
+/// the acceptance recipe; this covers the local inputs.
+async fn fingerprint_suite(
+  encryption_key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+) {
+  use crate::api::environments_fingerprint;
+
+  let a_id = environment("fp-a").await;
+  let b_id = environment("fp-b").await;
+  let a = query::environment::get_environment(&a_id.0).await.unwrap();
+  let b = query::environment::get_environment(&b_id.0).await.unwrap();
+
+  let fp = |environments: Vec<_>| async move {
+    let response =
+      environments_fingerprint(&environments).await.unwrap();
+    // No mappings anywhere in this suite: never volatile.
+    assert!(!response.volatile);
+    response.fingerprint
+  };
+
+  // Stable across calls, including for no environments.
+  assert_eq!(fp(vec![]).await, fp(vec![]).await);
+  let base = fp(vec![a.clone()]).await;
+  assert_eq!(base, fp(vec![a.clone()]).await);
+  assert_ne!(base, fp(vec![]).await);
+
+  // The environment order is part of the material (later wins).
+  assert_ne!(
+    fp(vec![a.clone(), b.clone()]).await,
+    fp(vec![b.clone(), a.clone()]).await
+  );
+
+  // Creating a secret moves it.
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("FP_SECRET"),
+      environment: a_id.clone(),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  let with_secret = fp(vec![a.clone()]).await;
+  assert_ne!(with_secret, base);
+
+  // Updating its data moves it (updated_at trigger).
+  query::secret::update_secret_data(
+    secret.id.clone(),
+    encryption_key.id.clone(),
+    encrypted_data("fp"),
+  )
+  .await
+  .unwrap();
+  let with_data = fp(vec![a.clone()]).await;
+  assert_ne!(with_data, with_secret);
+
+  // A secret in another environment does not move it.
+  query::secret::create_secret(query::secret::CreateSecretQuery {
+    name: String::from("FP_OTHER"),
+    environment: b_id.clone(),
+    description: String::new(),
+  })
+  .await
+  .unwrap();
+  assert_eq!(with_data, fp(vec![a.clone()]).await);
+
+  // Archiving the secret moves it (drops out of the material).
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  let archived = fp(vec![a.clone()]).await;
+  assert_ne!(archived, with_data);
 }

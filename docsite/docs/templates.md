@@ -1,6 +1,6 @@
 # Templates
 
-Any file in a [filesystem](./filesystems.md) can reference [secrets](./secrets.md) by name. When the file is delivered to a device, Periphery **interpolates** the references — replacing each one with the secret's value from the environments selected on the [mount](./mounts.md). The stored file keeps only the reference; the resolved value exists solely in memory on the device.
+Any file in a [filesystem](./filesystems.md) can reference [secrets](./secrets.md) by name. When the file is delivered to a device, the references are **interpolated** — Core resolves each one to the secret's value from the environments selected on the [mount](./mounts.md) as Periphery fetches the file. The stored file keeps only the reference; the resolved value exists solely in memory on the device.
 
 ```yaml
 database:

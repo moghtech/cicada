@@ -51,7 +51,7 @@ sudo apparmor_parser -r -W /etc/apparmor.d/docker-cicada
 />
 ```
 
-The compose file includes a `mountpoint -q` healthcheck — point dependent containers at it with `depends_on: condition: service_healthy` so they only start once their config files exist.
+The Periphery images ship a built-in healthcheck: the container reports healthy once **every** configured mount — tmpfs, FUSE, and [environment file](../mounts.md#environment-file-mounts) — has completed its first successful sync. Point dependent containers at it with `depends_on: condition: service_healthy` so they only start once all their config files exist.
 
 ## Run the binary directly
 

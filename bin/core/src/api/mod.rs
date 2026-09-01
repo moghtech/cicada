@@ -24,6 +24,8 @@ mod write;
 #[cfg(test)]
 pub(crate) use read::ReadArgs;
 #[cfg(test)]
+pub(crate) use read::secret::environments_fingerprint;
+#[cfg(test)]
 pub(crate) use vault::vault_kv_suite;
 #[cfg(test)]
 pub(crate) use write::WriteArgs;

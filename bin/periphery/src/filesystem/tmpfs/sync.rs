@@ -13,14 +13,11 @@ const BASE_FILE_SUFFIX: &str = ".cicada-base";
 use anyhow::Context as _;
 use cicada_client::{
   api::{
-    read::{
-      FindNodeWithPath, GetEnvironment, GetFilesystem, GetNode,
-      ListNodes, ListSecretMappings, ListSecrets,
-    },
+    read::{FindNodeWithPath, GetFilesystem, GetNode, ListNodes},
     write::{CreateNode, DeleteNode, UpdateNode, UpdateNodeData},
   },
   entities::{
-    Iso8601Timestamp,
+    InterpolationMode, Iso8601Timestamp,
     node::{NodeId, NodeKind, NodeListItem},
   },
 };
@@ -515,22 +512,28 @@ enum Scope {
   /// Not interpolated: nothing else.
   Static,
   /// Interpolated: the contents also change when the secrets do,
-  /// which leaves the node's `updated_at` alone. Metadata of the
-  /// interpolation inputs, as of the fetch.
+  /// which leaves the node's `updated_at` alone. The interpolation
+  /// inputs as of the fetch — only what the contents depend on:
+  /// the filesystem / environment rows' own `updated_at`s move for
+  /// unrelated reasons too (a provider sync stamp every poll, a
+  /// key rotation bumping the row), and must not drop the cache.
+  /// (An environment-wide key rotation still re-encrypts every
+  /// secret row and so re-reads once — rare and harmless.)
   Interpolated {
-    /// The filesystem's `updated_at`: nodes on `Inherit` take the
-    /// filesystem's interpolation mode.
-    filesystem: Iso8601Timestamp,
-    /// The environments in order: id and `updated_at`.
-    environments: Vec<(String, Iso8601Timestamp)>,
-    /// Every active secret in those environments, by id, with its
-    /// `updated_at`. Creates, updates and archives all show here.
-    secrets: Vec<(String, Iso8601Timestamp)>,
+    /// The filesystem's interpolation mode: nodes on `Inherit`
+    /// take it.
+    mode: InterpolationMode,
+    /// Core's fingerprint over the environments' secret material:
+    /// resolved environment ids, local secrets, mapping chains
+    /// and the mappings' remote store state (metadata only), see
+    /// [crate::secrets::fingerprint].
+    fingerprint: String,
   },
-  /// Interpolated, and an environment has secret mappings: names
-  /// resolve through an external store, whose values can change
-  /// without anything in Cicada moving. Contents are re-read every
-  /// sync.
+  /// Interpolated, and the environments' secret material cannot
+  /// be fingerprinted (some mapping's remote store exposes no
+  /// metadata to the configured credential): values can change
+  /// without anything observable moving, so contents are re-read
+  /// every sync.
   Live,
 }
 
@@ -544,7 +547,7 @@ impl ContentCache {
     }
     match (&self.scope, &scope) {
       (_, Scope::Live) => info!(
-        "Filesystem {name}: an environment has secret mappings, file contents are re-read every sync"
+        "Filesystem {name}: secret material cannot be fingerprinted (a mapping's remote state is unavailable), file contents are re-read every sync"
       ),
       (Some(_), _) => debug!(
         "Filesystem {name}: interpolation inputs changed, re-reading file contents"
@@ -591,62 +594,14 @@ fn scope(options: &FilesystemMountOptions) -> anyhow::Result<Scope> {
       id: options.filesystem.0.clone(),
     })
     .context("Failed to get filesystem")?;
-  let mut environments =
-    Vec::with_capacity(options.environments.len());
-  for name in &options.environments {
-    let environment = cicada()
-      .read(GetEnvironment {
-        environment: name.clone(),
-      })
-      .with_context(|| format!("Failed to get environment {name}"))?;
-    environments.push((environment.id, environment.updated_at));
-  }
-  let ids = environments
-    .iter()
-    .map(|(id, _)| id.clone())
-    .collect::<Vec<_>>();
-  if ids.is_empty() {
-    return Ok(Scope::Interpolated {
-      filesystem: filesystem.updated_at,
-      environments: Vec::new(),
-      secrets: Vec::new(),
-    });
-  }
-  let mappings = cicada()
-    .read(ListSecretMappings {
-      terms: Vec::new(),
-      // limit 0 ensures the full list
-      limit: Some(0),
-      page: None,
-      provider: None,
-      environment: None,
-    })
-    .context("Failed to list secret mappings")?;
-  if mappings
-    .iter()
-    .any(|mapping| ids.contains(&mapping.environment))
-  {
+  let (fingerprint, volatile) =
+    crate::secrets::fingerprint(&options.environments)?;
+  if volatile {
     return Ok(Scope::Live);
   }
-  let mut secrets = cicada()
-    .read(ListSecrets {
-      environments: ids,
-      terms: Vec::new(),
-      limit: Some(0),
-      page: None,
-    })
-    .context("Failed to list secrets")?
-    .into_iter()
-    .map(|secret| (secret.id.0, secret.updated_at))
-    .collect::<Vec<_>>();
-  secrets.sort();
   Ok(Scope::Interpolated {
-    filesystem: filesystem.updated_at,
-    environments: environments
-      .into_iter()
-      .map(|(id, updated_at)| (id.0, updated_at))
-      .collect(),
-    secrets,
+    mode: filesystem.interpolation,
+    fingerprint,
   })
 }
 
@@ -1502,20 +1457,29 @@ mod tests {
     cache.insert(&item("a", t1), &a);
     cache.enter("test", Scope::Static);
     assert_eq!(cache.get(&item("a", t1)), Some(a.clone()));
-    let secrets = |updated_at: &str| Scope::Interpolated {
-      filesystem: t1.parse().unwrap(),
-      environments: vec![("env".into(), t1.parse().unwrap())],
-      secrets: vec![("s".into(), updated_at.parse().unwrap())],
+    let secrets = |fingerprint: &str| Scope::Interpolated {
+      mode: Default::default(),
+      fingerprint: fingerprint.into(),
     };
-    cache.enter("test", secrets(t1));
+    cache.enter("test", secrets("fp1"));
     assert_eq!(cache.get(&item("a", t1)), None);
     cache.insert(&item("a", t1), &a);
-    cache.enter("test", secrets(t1));
+    cache.enter("test", secrets("fp1"));
     assert_eq!(cache.get(&item("a", t1)), Some(a.clone()));
-    cache.enter("test", secrets(t2));
+    cache.enter("test", secrets("fp2"));
+    assert_eq!(cache.get(&item("a", t1)), None);
+    // A filesystem interpolation mode change alone drops it too.
+    cache.insert(&item("a", t1), &a);
+    cache.enter(
+      "test",
+      Scope::Interpolated {
+        mode: InterpolationMode::EnvVar,
+        fingerprint: "fp2".into(),
+      },
+    );
     assert_eq!(cache.get(&item("a", t1)), None);
 
-    // Live (secret mappings) never caches.
+    // Live (unfingerprintable secret material) never caches.
     cache.enter("test", Scope::Live);
     cache.insert(&item("a", t1), &a);
     assert_eq!(cache.get(&item("a", t1)), None);

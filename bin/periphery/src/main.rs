@@ -18,6 +18,7 @@ mod mount;
 mod onboard;
 mod options;
 mod ready;
+mod secrets;
 
 static CICADA: OnceLock<CicadaClient> = OnceLock::new();
 

@@ -44,6 +44,7 @@ use crate::api::read;
     read::get_secret_info,
     read::find_secret,
     read::get_environment_env_file,
+    read::get_environments_fingerprint,
     read::list_archived_secrets,
     // SECRET MAPPING
     read::list_secret_mappings,

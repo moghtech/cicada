@@ -116,15 +116,17 @@ private_key = "file:/config/keys/periphery.key"
 ## Default: []
 filesystems = []
 
-## Specify environment file mounts: the local secrets of one or more
+## Specify environment file mounts: the secrets of one or more
 ## environments written to a file in `.env` syntax, using
 ## `environment_names|mount=/path/to/file|uid=$UID|sync=60` syntax.
 ##
 ## Before the first `|`, one or more environments (by name or id)
 ## separated by `,`. They are merged by Core in order, so when several
-## hold the same secret name, the later environment wins. Secret
-## descriptions are written as `#` comments above their entries. The
-## device must be granted read on every listed environment by a policy.
+## hold the same secret name, the later environment wins. Entries
+## resolved through the environments' secret mappings are included,
+## local secrets taking priority. Secret descriptions are written as
+## `#` comments above their entries. The device must be granted read
+## on every listed environment by a policy.
 ##
 ## After the environments, the order of the parameters does not matter:
 ## - `mount` (or `local`): the file to write. Relative paths are relative

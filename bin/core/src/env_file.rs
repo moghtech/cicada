@@ -155,20 +155,24 @@ fn parse_value(
 /// gets its comment lines directly above it, separated from the
 /// previous entry by a blank line so the comments unambiguously
 /// attach to it. Errors on a name the syntax cannot represent.
+/// Whether a name can be written to an env file and parsed back:
+/// parse() trims names, splits on the first `=`, and treats `#`
+/// lines as comments, so an unrepresentable name would not round
+/// trip.
+pub fn representable_name(name: &str) -> bool {
+  name.trim() == name
+    && !name.is_empty()
+    && !name.starts_with('#')
+    && !name.starts_with("export ")
+    && !name.contains(['=', '\n', '\r'])
+}
+
 pub fn serialize(
   entries: impl IntoIterator<Item = EnvFileEntry>,
 ) -> mogh_error::Result<String> {
   let mut out = String::new();
   for entry in entries {
-    // A name the parser could never yield back: parse() trims
-    // names, splits on the first `=`, and treats `#` lines as
-    // comments — such a file would not round trip.
-    if entry.name.trim() != entry.name
-      || entry.name.is_empty()
-      || entry.name.starts_with('#')
-      || entry.name.starts_with("export ")
-      || entry.name.contains(['=', '\n', '\r'])
-    {
+    if !representable_name(&entry.name) {
       return Err(
         anyhow!(
           "Secret name {:?} cannot be represented in env file \

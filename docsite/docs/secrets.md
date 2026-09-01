@@ -50,9 +50,54 @@ The provider credential — a Vault token (or an AppRole secret id, with the rol
 - **Encrypted on the database** (the default): the credential is envelope encrypted under one of your encryption keys, just like secrets and file data, and managed entirely through the API / UI. It is write-only: reads never return it. Key providers (the KMS connections of remote encryption keys) are the root of trust: their credentials are encrypted only under local Disk / Memory bootstrap keys, or kept on the Core host (see [Encryption](./encryption.md#key-providers)).
 - **A file on the Core host** (`token_path`): the credential is read from the file on use, so it can be rotated externally — for example by a Vault agent sidecar or a mounted Kubernetes secret — without touching the Cicada API.
 
-Creating a provider verifies the credentials against the remote store first, and the **Test Provider** action re-checks connectivity any time; creating a mapping verifies its remote location, and **Test Mapping** re-checks it (listing the map's names in Map mode).
+### Credential permissions
+
+What the credential must be allowed to do on the remote store depends on how its mappings are used. Reading values is the baseline. Two things ask for slightly more: **enumerating names** — environment file exports and mounts include mapping entries by default, so Path mode mappings must be listable — and **reading change metadata** — the fingerprint Core computes so periphery mounts only re-read contents when something actually changed. Metadata reads and listings return no secret values.
+
+**Vault / OpenBao** (per mapping, with `path` = `mount/sub/path`):
+
+| Purpose | Capability |
+| --- | --- |
+| Values — Map mode | `read` on `{mount}/data/{sub/path}` |
+| Values — Path mode | `read` on `{mount}/data/{sub/path}/*` |
+| Name enumeration — Path mode | `list` on `{mount}/metadata/{sub/path}` |
+| Change metadata — Map mode | `read` on `{mount}/metadata/{sub/path}` |
+| Change metadata — Path mode | `list` on `{mount}/metadata/{sub/path}` and `read` on `{mount}/metadata/{sub/path}/*` |
+
+A complete policy for a Path mode mapping at `secret/app`:
+
+```hcl
+path "secret/data/app/*"     { capabilities = ["read"] }
+path "secret/metadata/app"   { capabilities = ["list"] }
+path "secret/metadata/app/*" { capabilities = ["read"] }
+```
+
+and for a Map mode mapping at `secret/app`:
+
+```hcl
+path "secret/data/app"     { capabilities = ["read"] }
+path "secret/metadata/app" { capabilities = ["read"] }
+```
+
+The connectivity probe (provider create, **Test Provider**) only calls `auth/token/lookup-self`, which every token may do.
+
+**Barbican**: the Keystone application credential needs the standard secret read access its interpolation use already required — listing secrets (`GET /v1/secrets`, which also backs the by-name lookup) and reading payloads (`GET /v1/secrets/{id}/payload`). Name enumeration and change metadata reuse the listing, so Barbican needs nothing extra.
+
+Missing capabilities degrade predictably:
+
+- Interpolation and Map mode value reads work with the value capabilities alone.
+- A Path mode mapping without `list` fails environment file exports — and environment file mounts — on its environment, with an error naming the mapping.
+- Without the change-metadata capabilities, mounts still work but Core reports the environments' fingerprint as volatile: periphery falls back to re-reading contents every sync interval (each read audited as a content read), instead of only when something changed.
+
+Creating a provider verifies the credentials against the remote store first, and the **Test Provider** action re-checks connectivity any time. Creating a mapping (and **Test Mapping**) verifies the remote location in Map mode by fetching the map and listing its names; in Path mode only authentication is verified — a wrong `path` simply resolves no names.
 
 Access control is unchanged: environments are the permission unit, so a policy granting an environment grants the mapping-backed values in it too.
+
+## Environment files
+
+An environment's secrets can be consumed as one `.env` file: exported over the API (`GetEnvironmentEnvFile`), edited in the UI env file editor, managed as code with the terraform `cicada_environment_env_file` resource, or kept written to a file on devices by [environment file mounts](./mounts.md#environment-file-mounts). The export merges the requested environments with interpolation's priority — later environments win, local secrets outrank the mapping chain — and **includes mapping-resolved entries by default**, each annotated with a `# via secret mapping '<name>'` comment. Flows that edit local secrets and import the result back (the UI editor, the terraform resource) request `local_only`, which leaves mapping entries out.
+
+Periphery only re-fetches secret contents when something changed: Core exposes a cheap fingerprint over an environment set's secret material — local secrets, mapping configuration, and the remote stores' change metadata — that mounts poll instead of re-reading values every sync. See [Credential permissions](#credential-permissions) for what the provider credential needs to grant for that, and what happens when it can't.
 
 ## Rotation
 

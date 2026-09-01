@@ -47,7 +47,9 @@ export default function EnvFileModal({
 
   const { data, isPending } = useRead(
     "GetEnvironmentEnvFile",
-    { environments: [environment] },
+    // The editor edits local secrets and imports the result back:
+    // mapping entries stay out.
+    { environments: [environment], local_only: true },
     { enabled: opened },
   );
 
@@ -68,7 +70,7 @@ export default function EnvFileModal({
           ["ListSecrets"],
           ["GetSecret"],
           ["GetEnvironment"],
-          ["GetEnvironmentEnvFile", { environment }],
+          ["GetEnvironmentEnvFile"],
         );
         reset();
         close();
