@@ -197,62 +197,60 @@ export default function FilePage({
             <ConfirmFileSave node={node} data={data} setEdit={setEdit} />
           </>
         )}
-        <Group gap="xs">
-          <EnvironmentNameMultiSelector
-            value={environments}
-            onChange={setEnvironments}
-            placeholder="Secret Envs"
-            leftSection={
-              <HoverCard position="bottom-start" offset={12}>
-                <HoverCard.Target>
-                  <Badge px="0.15rem" py="0.1rem">
-                    <Center>
-                      <ICONS.Interpolation size="0.9rem" />
-                    </Center>
-                  </Badge>
-                </HoverCard.Target>
-                <HoverCard.Dropdown>
-                  <Text>Select the secret environments for interpolations</Text>
-                </HoverCard.Dropdown>
-              </HoverCard>
-            }
-          />
+        <EnvironmentNameMultiSelector
+          value={environments}
+          onChange={setEnvironments}
+          placeholder="Secret Envs"
+          leftSection={
+            <HoverCard position="bottom-start" offset={12}>
+              <HoverCard.Target>
+                <Badge px="0.15rem" py="0.1rem">
+                  <Center>
+                    <ICONS.Environment size="0.9rem" />
+                  </Center>
+                </Badge>
+              </HoverCard.Target>
+              <HoverCard.Dropdown>
+                <Text>Select the secret environments for interpolations</Text>
+              </HoverCard.Dropdown>
+            </HoverCard>
+          }
+        />
 
-          <Tabs
-            value={interpolated ? "Interpolated" : "Raw"}
-            onChange={(value) =>
-              (value === "Interpolated" ? !interpolated : interpolated) &&
-              toggleInterpolated()
-            }
-            w="fit-content"
-            color="orange"
-          >
-            <Tabs.List>
-              <Tabs.Tab value="Raw" w="110">
-                Before
-              </Tabs.Tab>
-              <Tabs.Tab value="Interpolated" w="110">
-                After
-              </Tabs.Tab>
-            </Tabs.List>
-          </Tabs>
-          <HoverCard position="bottom-end" offset={12}>
-            <HoverCard.Target>
-              <Badge px="0.25rem" py="0.8rem">
-                <Center>
-                  <ICONS.Info size="1rem" />
-                </Center>
-              </Badge>
-            </HoverCard.Target>
-            <HoverCard.Dropdown>
-              <Text>Show before or after secret interpolation.</Text>
-              <Text>
-                Environments are applied in order: on secret name collisions,
-                later environments win.
-              </Text>
-            </HoverCard.Dropdown>
-          </HoverCard>
-        </Group>
+        <Tabs
+          value={interpolated ? "Interpolated" : "Raw"}
+          onChange={(value) =>
+            (value === "Interpolated" ? !interpolated : interpolated) &&
+            toggleInterpolated()
+          }
+          w="fit-content"
+          color="orange"
+        >
+          <Tabs.List>
+            <Tabs.Tab value="Raw" w="110">
+              Before
+            </Tabs.Tab>
+            <Tabs.Tab value="Interpolated" w="110">
+              After
+            </Tabs.Tab>
+          </Tabs.List>
+        </Tabs>
+        <HoverCard position="bottom-end" offset={12}>
+          <HoverCard.Target>
+            <Badge px="0.25rem" py="0.8rem">
+              <Center>
+                <ICONS.Info size="1rem" />
+              </Center>
+            </Badge>
+          </HoverCard.Target>
+          <HoverCard.Dropdown>
+            <Text>Show before or after secret interpolation.</Text>
+            <Text>
+              Environments are applied in order: on secret name collisions,
+              later environments win.
+            </Text>
+          </HoverCard.Dropdown>
+        </HoverCard>
       </Group>
 
       {nodeError ? (

@@ -256,6 +256,7 @@ export function EnvironmentNameMultiSelector(
       // Options are already narrowed by the server; filtering them
       // again against the un-debounced input would flash empty.
       filter={({ options }) => options}
+      maw={400}
       styles={{
         pillsList: {
           flexWrap: "nowrap",
@@ -263,7 +264,7 @@ export function EnvironmentNameMultiSelector(
           scrollbarWidth: "none",
         },
         pill: { flexShrink: 0 },
-        inputField: { width: 120 },
+        inputField: { maxWidth: 120 },
       }}
       searchValue={search}
       onSearchChange={(search) => setSearch(search)}

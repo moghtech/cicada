@@ -33,11 +33,7 @@ export default function CreateApiKey() {
           Create Api Key
         </Button>
       </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
+      <Popover.Dropdown p="1rem" mah="calc(100vh - 300px)">
         <CreateApiKeyForm close={close} />
       </Popover.Dropdown>
     </Popover>
@@ -90,7 +86,10 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
   if (created) {
     return (
       <Stack>
-        <Text>Save the api key and secret. The secret cannot be retrieved again later.</Text>
+        <Text>
+          Save the api key and secret. The secret cannot be retrieved again
+          later.
+        </Text>
         <Group gap="sm" wrap="nowrap">
           <Text w="100">Key</Text>
           <TextInput value={created.key} w="100%" contentEditable={false} />

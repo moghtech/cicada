@@ -1,6 +1,11 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
+import {
+  DataTable,
+  fmtUpperCamelcase,
+  SearchInput,
+  SortableHeader,
+} from "mogh_ui";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import CreateEncryptionKey from "@/create/encryption-key";
 import {
@@ -72,9 +77,7 @@ const EncryptionKeysPage = () => {
                   id={row.original.id}
                   resource={row.original}
                 />
-                {row.original.default && (
-                  <Badge variant="light">Default</Badge>
-                )}
+                {row.original.default && <Badge variant="light">Default</Badge>}
               </Group>
             ),
           },
@@ -83,6 +86,7 @@ const EncryptionKeysPage = () => {
               <SortableHeader column={column} title="Kind" />
             ),
             accessorKey: "kind",
+            cell: ({ row }) => fmtUpperCamelcase(row.original.kind),
           },
           {
             header: "Provider",

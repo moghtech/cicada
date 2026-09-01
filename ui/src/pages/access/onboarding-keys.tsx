@@ -16,6 +16,7 @@ import { RowSelectionState } from "@tanstack/react-table";
 import { useMemo, useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
+import ExpiresIn from "@/components/expires-in";
 
 export default function OnboardingKeysPage() {
   useSetTitle("Onboarding");
@@ -109,13 +110,12 @@ export default function OnboardingKeysPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Expires" />
+              <SortableHeader column={column} title="Expires In" />
             ),
             accessorKey: "expires_at",
-            cell: ({ row }) =>
-              row.original.expires_at
-                ? new Date(row.original.expires_at).toLocaleString()
-                : "Never expires",
+            cell: ({ row }) => (
+              <ExpiresIn expires_at={row.original.expires_at} />
+            ),
           },
           {
             header: ({ column }) => (

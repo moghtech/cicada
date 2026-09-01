@@ -1,5 +1,6 @@
-import { Anchor, Text } from "@mantine/core";
+import { Text } from "@mantine/core";
 import { Types } from "cicada_client";
+import { Link } from "react-router-dom";
 
 /** "Local" for a hand-managed filesystem, or a link to the
  * source repository root (the record's server-derived `link`).
@@ -11,22 +12,28 @@ export default function FilesystemSourceLink({
   filesystem: Types.FilesystemRecord | undefined;
 }) {
   if (!filesystem) return null;
-  if (!filesystem.provider) return <Text tt="none">Local</Text>;
+  if (!filesystem.provider)
+    return (
+      <Text component="div" tt="none">
+        Local
+      </Text>
+    );
   const repo = filesystem.repo ?? "";
   if (!/^https:\/\//i.test(filesystem.link ?? "")) {
     return <>{repo}</>;
   }
   const link = filesystem.link!.replace(/\.git$/, "");
   return (
-    <Anchor
-      href={link}
+    <Text
+      component={Link}
+      to={link}
       target="_blank"
       rel="noreferrer"
       c="dimmed"
-      underline="always"
+      td="underline"
       tt="none"
     >
       {link}
-    </Anchor>
+    </Text>
   );
 }

@@ -8,6 +8,7 @@ import { notifications } from "@mantine/notifications";
 import { Group, List, Stack, Text } from "@mantine/core";
 import CreateApiKey from "@/create/api-key";
 import ConfirmDelete from "./confirm-delete";
+import ExpiresIn from "./expires-in";
 
 export interface ApiKeyTableProps {}
 
@@ -80,6 +81,15 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
                   update({ id: row.original.id, enabled })
                 }
               />
+            ),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Expires In" />
+            ),
+            accessorKey: "expires_at",
+            cell: ({ row }) => (
+              <ExpiresIn expires_at={row.original.expires_at} />
             ),
           },
           {
