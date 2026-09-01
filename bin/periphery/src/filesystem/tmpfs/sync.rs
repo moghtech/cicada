@@ -1,8 +1,8 @@
 use std::{
-  collections::{BTreeSet, HashMap},
+  collections::{BTreeSet, HashMap, HashSet},
   ffi::OsStr,
   os::unix::fs::{PermissionsExt as _, chown},
-  path::{Path, PathBuf},
+  path::{Component, Path, PathBuf},
 };
 
 /// Prefix of the temporary names used while moving entries.
@@ -13,10 +13,16 @@ const BASE_FILE_SUFFIX: &str = ".cicada-base";
 use anyhow::Context as _;
 use cicada_client::{
   api::{
-    read::{FindNodeWithPath, GetNode, ListNodes},
+    read::{
+      FindNodeWithPath, GetEnvironment, GetFilesystem, GetNode,
+      ListNodes, ListSecretMappings, ListSecrets,
+    },
     write::{CreateNode, DeleteNode, UpdateNode, UpdateNodeData},
   },
-  entities::node::{NodeId, NodeKind},
+  entities::{
+    Iso8601Timestamp,
+    node::{NodeId, NodeKind, NodeListItem},
+  },
 };
 
 use crate::{cicada, options::FilesystemMountOptions};
@@ -104,6 +110,10 @@ enum Remote {
 /// (in place writes, renames for nodes moved in Cicada) so their
 /// kernel inodes stay stable, keeping bind mounts of sub paths into
 /// containers valid across syncs and restarts.
+///
+/// Each sync lists the remote tree (metadata only) and re-reads the
+/// contents of a file only when its `updated_at` moved since they
+/// were last read, see [ContentCache].
 pub struct Syncer<'a> {
   options: &'a FilesystemMountOptions,
   uid: u32,
@@ -113,6 +123,7 @@ pub struct Syncer<'a> {
   /// (and after a fresh mount), which makes that sync pull only:
   /// there is no base to diff local against.
   base: Option<Remote>,
+  cache: ContentCache,
 }
 
 impl<'a> Syncer<'a> {
@@ -133,11 +144,12 @@ impl<'a> Syncer<'a> {
       uid,
       gid,
       base,
+      cache: ContentCache::default(),
     }
   }
 
   pub fn sync(&mut self) -> anyhow::Result<()> {
-    let remote = fetch(self.options)?;
+    let remote = fetch(self.options, &mut self.cache)?;
 
     // The kind of target (directory or file) is only known from the
     // source, so the target is ensured here, after fetching. A fresh
@@ -164,7 +176,7 @@ impl<'a> Syncer<'a> {
         if self.push_tree(base, &tree)? {
           // Re-fetch so server assigned ids / inodes
           // of pushed nodes are reflected.
-          tree = match fetch(self.options)? {
+          tree = match fetch(self.options, &mut self.cache)? {
             Remote::Tree(tree) => tree,
             Remote::File(_) => {
               return Err(anyhow::anyhow!(
@@ -194,7 +206,7 @@ impl<'a> Syncer<'a> {
         };
 
         if self.push_file(base, &node)? {
-          node = match fetch(self.options)? {
+          node = match fetch(self.options, &mut self.cache)? {
             Remote::File(node) => node,
             Remote::Tree(_) => {
               return Err(anyhow::anyhow!(
@@ -231,7 +243,7 @@ impl<'a> Syncer<'a> {
     if !self.options.rw {
       return Ok(());
     }
-    match (&self.base, fetch(self.options)?) {
+    match (&self.base, fetch(self.options, &mut self.cache)?) {
       (Some(Remote::Tree(base)), Remote::Tree(remote)) => {
         self.push_tree(Some(&base.nodes), &remote)?;
       }
@@ -474,30 +486,270 @@ fn unhex(hex: &str) -> Option<[u8; 32]> {
   Some(out)
 }
 
-fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
-  let root_inode = if let Some(path) = &options.remote_path
-    && path.components().count() > 0
-  {
-    let node = cicada()
-      .read(FindNodeWithPath {
-        filesystem: options.filesystem.clone(),
-        path: path.clone(),
-        interpolated: options.interpolated,
-        environments: options.environments.clone(),
+/// File contents already read from Cicada, keyed by node id.
+///
+/// Reading contents (`GetNode`) is the expensive part of a sync, and
+/// the one Core audits as a content read. `ListNodes` carries every
+/// file's `updated_at`, which Core bumps on any change to the node,
+/// so a sync only reads the contents of files whose `updated_at`
+/// moved since they were last read. In memory only: the first sync
+/// of a process reads everything.
+#[derive(Default)]
+struct ContentCache {
+  /// What the cached contents were read under. None until the first
+  /// fetch. A change drops everything, see [Scope].
+  scope: Option<Scope>,
+  files: HashMap<String, CachedFile>,
+}
+
+struct CachedFile {
+  /// The node's `updated_at` when its contents were read.
+  updated_at: Iso8601Timestamp,
+  node: Node,
+}
+
+/// What a file's contents depend on besides the node itself. The
+/// node's `updated_at` covers the node, this covers the rest.
+#[derive(Debug, PartialEq, Eq)]
+enum Scope {
+  /// Not interpolated: nothing else.
+  Static,
+  /// Interpolated: the contents also change when the secrets do,
+  /// which leaves the node's `updated_at` alone. Metadata of the
+  /// interpolation inputs, as of the fetch.
+  Interpolated {
+    /// The filesystem's `updated_at`: nodes on `Inherit` take the
+    /// filesystem's interpolation mode.
+    filesystem: Iso8601Timestamp,
+    /// The environments in order: id and `updated_at`.
+    environments: Vec<(String, Iso8601Timestamp)>,
+    /// Every active secret in those environments, by id, with its
+    /// `updated_at`. Creates, updates and archives all show here.
+    secrets: Vec<(String, Iso8601Timestamp)>,
+  },
+  /// Interpolated, and an environment has secret mappings: names
+  /// resolve through an external store, whose values can change
+  /// without anything in Cicada moving. Contents are re-read every
+  /// sync.
+  Live,
+}
+
+impl ContentCache {
+  /// Moves the cache to the scope of the current fetch, dropping the
+  /// cached contents when it changed: they may have been read under
+  /// different secrets.
+  fn enter(&mut self, name: &str, scope: Scope) {
+    if self.scope.as_ref() == Some(&scope) {
+      return;
+    }
+    match (&self.scope, &scope) {
+      (_, Scope::Live) => info!(
+        "Filesystem {name}: an environment has secret mappings, file contents are re-read every sync"
+      ),
+      (Some(_), _) => debug!(
+        "Filesystem {name}: interpolation inputs changed, re-reading file contents"
+      ),
+      (None, _) => {}
+    }
+    self.files.clear();
+    self.scope = Some(scope);
+  }
+
+  /// The cached contents of a listed file, if they are current.
+  fn get(&self, item: &NodeListItem) -> Option<Node> {
+    let cached = self.files.get(&item.id.0)?;
+    (cached.updated_at == item.updated_at)
+      .then(|| cached.node.clone())
+  }
+
+  fn insert(&mut self, item: &NodeListItem, node: &Node) {
+    if matches!(self.scope, Some(Scope::Live)) {
+      return;
+    }
+    self.files.insert(
+      item.id.0.clone(),
+      CachedFile {
+        updated_at: item.updated_at,
+        node: node.clone(),
+      },
+    );
+  }
+
+  /// Forgets files no longer in the fetched tree.
+  fn retain(&mut self, seen: &HashSet<String>) {
+    self.files.retain(|id, _| seen.contains(id));
+  }
+}
+
+/// Reads the interpolation inputs of the mount, metadata only.
+fn scope(options: &FilesystemMountOptions) -> anyhow::Result<Scope> {
+  if !options.interpolated {
+    return Ok(Scope::Static);
+  }
+  let filesystem = cicada()
+    .read(GetFilesystem {
+      id: options.filesystem.0.clone(),
+    })
+    .context("Failed to get filesystem")?;
+  let mut environments =
+    Vec::with_capacity(options.environments.len());
+  for name in &options.environments {
+    let environment = cicada()
+      .read(GetEnvironment {
+        environment: name.clone(),
       })
-      .with_context(|| format!("Failed to find node at {path:?}"))?;
-    if matches!(node.kind, NodeKind::File) {
-      check_decrypted(&node.data, &node.encryption_key, path)?;
+      .with_context(|| format!("Failed to get environment {name}"))?;
+    environments.push((environment.id, environment.updated_at));
+  }
+  let ids = environments
+    .iter()
+    .map(|(id, _)| id.clone())
+    .collect::<Vec<_>>();
+  if ids.is_empty() {
+    return Ok(Scope::Interpolated {
+      filesystem: filesystem.updated_at,
+      environments: Vec::new(),
+      secrets: Vec::new(),
+    });
+  }
+  let mappings = cicada()
+    .read(ListSecretMappings {
+      terms: Vec::new(),
+      // limit 0 ensures the full list
+      limit: Some(0),
+      page: None,
+      provider: None,
+      environment: None,
+    })
+    .context("Failed to list secret mappings")?;
+  if mappings
+    .iter()
+    .any(|mapping| ids.contains(&mapping.environment))
+  {
+    return Ok(Scope::Live);
+  }
+  let mut secrets = cicada()
+    .read(ListSecrets {
+      environments: ids,
+      terms: Vec::new(),
+      limit: Some(0),
+      page: None,
+    })
+    .context("Failed to list secrets")?
+    .into_iter()
+    .map(|secret| (secret.id.0, secret.updated_at))
+    .collect::<Vec<_>>();
+  secrets.sort();
+  Ok(Scope::Interpolated {
+    filesystem: filesystem.updated_at,
+    environments: environments
+      .into_iter()
+      .map(|(id, updated_at)| (id.0, updated_at))
+      .collect(),
+    secrets,
+  })
+}
+
+fn has_components(path: &Path) -> bool {
+  path
+    .components()
+    .any(|component| matches!(component, Component::Normal(_)))
+}
+
+/// Locates the node at `path` without reading its contents (every
+/// direct node lookup returns file contents): the parent folder is
+/// looked up, and the node picked out of its listing.
+fn find_item(
+  options: &FilesystemMountOptions,
+  path: &Path,
+) -> anyhow::Result<NodeListItem> {
+  let name = path
+    .file_name()
+    .and_then(OsStr::to_str)
+    .with_context(|| format!("Invalid path {path:?}"))?;
+  let parent = match path.parent() {
+    Some(parent) if has_components(parent) => {
+      cicada()
+        .read(FindNodeWithPath {
+          filesystem: options.filesystem.clone(),
+          path: parent.to_path_buf(),
+          interpolated: false,
+          environments: Vec::new(),
+        })
+        .with_context(|| {
+          format!("Failed to find node at {parent:?}")
+        })?
+        .inode
+    }
+    _ => 1,
+  };
+  cicada()
+    .read(ListNodes {
+      filesystem: options.filesystem.clone(),
+      parent,
+      terms: vec![name.to_string()],
+      limit: Some(0),
+      page: None,
+    })
+    .with_context(|| format!("Failed to find node at {path:?}"))?
+    .into_iter()
+    .find(|item| item.name == name)
+    .with_context(|| format!("Failed to find node at {path:?}"))
+}
+
+/// The contents of a listed file: from the cache when current,
+/// read from Cicada (and cached) otherwise.
+fn fetch_file(
+  options: &FilesystemMountOptions,
+  cache: &mut ContentCache,
+  item: &NodeListItem,
+  rel: &Path,
+) -> anyhow::Result<Node> {
+  if let Some(node) = cache.get(item) {
+    return Ok(node);
+  }
+  let entity = cicada()
+    .read(GetNode {
+      id: item.id.clone(),
+      interpolated: options.interpolated,
+      environments: options.environments.clone(),
+    })
+    .with_context(|| {
+      format!("Failed to get node data for {rel:?}")
+    })?;
+  check_decrypted(&entity.data, &entity.encryption_key, rel)?;
+  let node = Node::file(
+    item.perm.unwrap_or(0o644) as u32,
+    entity.data.map(String::into_bytes).unwrap_or_default(),
+  );
+  cache.insert(item, &node);
+  Ok(node)
+}
+
+fn fetch(
+  options: &FilesystemMountOptions,
+  cache: &mut ContentCache,
+) -> anyhow::Result<Remote> {
+  // Before any contents are read, so a secret changing in between
+  // shows up as a scope change next fetch.
+  cache.enter(&options.name, scope(options)?);
+  let mut seen = HashSet::new();
+
+  let root_inode = if let Some(path) = &options.remote_path
+    && has_components(path)
+  {
+    let item = find_item(options, path)?;
+    if matches!(item.kind, NodeKind::File) {
+      let node = fetch_file(options, cache, &item, path)?;
+      seen.insert(item.id.0.clone());
+      cache.retain(&seen);
       return Ok(Remote::File(RemoteNode {
-        id: node.id,
-        inode: node.inode,
-        node: Node::file(
-          node.perm.unwrap_or(0o644) as u32,
-          node.data.map(String::into_bytes).unwrap_or_default(),
-        ),
+        id: item.id,
+        inode: item.inode,
+        node,
       }));
     }
-    node.inode
+    item.inode
   } else {
     1
   };
@@ -547,24 +799,8 @@ fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
           Node::folder(item.perm.unwrap_or(0o755) as u32)
         }
         NodeKind::File => {
-          let entity = cicada()
-            .read(GetNode {
-              id: item.id.clone(),
-              interpolated: options.interpolated,
-              environments: options.environments.clone(),
-            })
-            .with_context(|| {
-              format!("Failed to get node data for {rel:?}")
-            })?;
-          check_decrypted(
-            &entity.data,
-            &entity.encryption_key,
-            &rel,
-          )?;
-          Node::file(
-            item.perm.unwrap_or(0o644) as u32,
-            entity.data.map(String::into_bytes).unwrap_or_default(),
-          )
+          seen.insert(item.id.0.clone());
+          fetch_file(options, cache, &item, &rel)?
         }
       };
       nodes.insert(
@@ -578,6 +814,7 @@ fn fetch(options: &FilesystemMountOptions) -> anyhow::Result<Remote> {
     }
   }
 
+  cache.retain(&seen);
   Ok(Remote::Tree(RemoteTree { root_inode, nodes }))
 }
 
@@ -1222,6 +1459,66 @@ mod tests {
 
   fn ino(path: &Path) -> u64 {
     path.metadata().unwrap().ino()
+  }
+
+  fn item(id: &str, updated_at: &str) -> NodeListItem {
+    NodeListItem {
+      id: NodeId(id.into()),
+      filesystem: FilesystemId("test".into()),
+      inode: 2,
+      parent: 1,
+      name: id.into(),
+      perm: None,
+      kind: NodeKind::File,
+      checkpointing: Default::default(),
+      interpolation: Default::default(),
+      encryption_key: None,
+      synced_oid: None,
+      archived: None,
+      created_at: Default::default(),
+      updated_at: updated_at.parse().unwrap(),
+    }
+  }
+
+  #[test]
+  fn content_cache_reuses_until_updated_at_or_scope_moves() {
+    let t1 = "2026-01-01T00:00:00Z";
+    let t2 = "2026-01-01T00:00:01Z";
+    let mut cache = ContentCache::default();
+    cache.enter("test", Scope::Static);
+
+    let a = file(0o644, "a");
+    cache.insert(&item("a", t1), &a);
+    assert_eq!(cache.get(&item("a", t1)), Some(a.clone()));
+    // Any change to the node bumps updated_at: re-read.
+    assert_eq!(cache.get(&item("a", t2)), None);
+    assert_eq!(cache.get(&item("b", t1)), None);
+
+    // Files gone from the tree are forgotten.
+    cache.retain(&HashSet::from(["b".to_string()]));
+    assert_eq!(cache.get(&item("a", t1)), None);
+
+    // Same scope keeps the cache, a changed one drops it.
+    cache.insert(&item("a", t1), &a);
+    cache.enter("test", Scope::Static);
+    assert_eq!(cache.get(&item("a", t1)), Some(a.clone()));
+    let secrets = |updated_at: &str| Scope::Interpolated {
+      filesystem: t1.parse().unwrap(),
+      environments: vec![("env".into(), t1.parse().unwrap())],
+      secrets: vec![("s".into(), updated_at.parse().unwrap())],
+    };
+    cache.enter("test", secrets(t1));
+    assert_eq!(cache.get(&item("a", t1)), None);
+    cache.insert(&item("a", t1), &a);
+    cache.enter("test", secrets(t1));
+    assert_eq!(cache.get(&item("a", t1)), Some(a.clone()));
+    cache.enter("test", secrets(t2));
+    assert_eq!(cache.get(&item("a", t1)), None);
+
+    // Live (secret mappings) never caches.
+    cache.enter("test", Scope::Live);
+    cache.insert(&item("a", t1), &a);
+    assert_eq!(cache.get(&item("a", t1)), None);
   }
 
   #[test]
