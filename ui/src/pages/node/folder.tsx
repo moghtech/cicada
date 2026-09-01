@@ -460,6 +460,24 @@ const FolderPage = ({
                 },
               },
               {
+                label: "Encryption Key",
+                labelHidden: true,
+                fields: {
+                  encryption_key: (encryption_key, set) => (
+                    <ConfigItem
+                      label="Encryption Key"
+                      description="The filesystem-wide encryption key. Every file encrypts under this key; saving a change rotates all files (and their checkpoints) onto it."
+                    >
+                      <EncryptionKeySelector
+                        selected={encryption_key || undefined}
+                        onSelect={(encryption_key) => set({ encryption_key })}
+                        targetProps={{ w: { base: "100%", sm: "400" } }}
+                      />
+                    </ConfigItem>
+                  ),
+                },
+              },
+              {
                 label: "Checkpointing",
                 labelHidden: true,
                 fields: {
@@ -492,24 +510,6 @@ const FolderPage = ({
                         onChange={(interpolation) => set({ interpolation })}
                         excludeInherit
                         w={{ base: "100%", sm: "400" }}
-                      />
-                    </ConfigItem>
-                  ),
-                },
-              },
-              {
-                label: "Encryption Key",
-                labelHidden: true,
-                fields: {
-                  encryption_key: (encryption_key, set) => (
-                    <ConfigItem
-                      label="Encryption Key"
-                      description="The filesystem-wide encryption key. Every file encrypts under this key; saving a change rotates all files (and their checkpoints) onto it."
-                    >
-                      <EncryptionKeySelector
-                        selected={encryption_key || undefined}
-                        onSelect={(encryption_key) => set({ encryption_key })}
-                        targetProps={{ w: { base: "100%", sm: "400" } }}
                       />
                     </ConfigItem>
                   ),
