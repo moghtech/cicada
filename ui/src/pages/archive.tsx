@@ -9,13 +9,13 @@ import {
   useInvalidate,
   useRead,
   useSetTitle,
-  useUser,
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import ConfirmDelete from "@/components/confirm-delete";
-import { Box, Button, Group, Menu, Text } from "@mantine/core";
+import { Box, Button, Group, List, Menu, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
+import { RowSelectionState } from "@tanstack/react-table";
 import { Types } from "cicada_client";
 import { ReactNode, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
@@ -132,130 +132,102 @@ export default function ArchivePage() {
 
   const inv = useInvalidate();
 
-  const { data: archivedFilesystems } = useRead("ListArchivedFilesystems", { limit: 0 });
-  const { data: archivedNodes } = useRead("ListArchivedNodes", { limit: 0 });
-  const { data: archivedEnvironments } = useRead("ListArchivedEnvironments", { limit: 0 });
-  const { data: archivedSecrets } = useRead("ListArchivedSecrets", { limit: 0 });
-  const isAdmin = useUser().data?.admin ?? false;
-  const { data: archivedEncryptionKeys } = useRead(
-    "ListArchivedEncryptionKeys",
-    { limit: 0 },
-    { enabled: isAdmin },
-  );
-  const { data: archivedSecretProviders } = useRead(
-    "ListArchivedSecretProviders",
-    { limit: 0 },
-    { enabled: isAdmin },
-  );
-  const { data: archivedFilesystemProviders } = useRead(
-    "ListArchivedFilesystemProviders",
-    { limit: 0 },
-    { enabled: isAdmin },
-  );
-  const { data: archivedKeyProviders } = useRead(
-    "ListArchivedKeyProviders",
-    { limit: 0 },
-    { enabled: isAdmin },
-  );
-  const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
-  const filesystemName = useMemo(
-    () =>
-      filesystems && Object.fromEntries(filesystems.map((f) => [f.id, f.name])),
-    [filesystems],
-  );
+  // One request for the whole archive: names, locations and
+  // counts resolve server side, the admin-only sections are
+  // included only for admins, and the listing arrives sorted
+  // most recently archived first.
+  const { data: archive } = useRead("ListArchive", {});
 
-  const rows: ArchivedRow[] = useMemo(() => {
-    const rows: ArchivedRow[] = [
-      ...(archivedFilesystems?.map(({ filesystem, folders, files }) => ({
-        type: "Filesystem" as const,
-        id: filesystem.id,
-        name: filesystem.name,
-        location: "",
-        archived: filesystem.archived,
-        folders,
-        files,
-      })) ?? []),
-      ...(archivedNodes?.map(({ node, parent_name, folders, files }) => ({
-        type: node.kind,
-        id: node.id,
-        name: node.name,
-        location: filesystemName?.[node.filesystem] ?? "",
-        node,
-        parentName: parent_name,
-        archived: node.archived,
-        folders,
-        files,
-      })) ?? []),
-      ...(archivedEnvironments?.map(({ environment, secrets }) => ({
-        type: "Environment" as const,
-        id: environment.id,
-        name: environment.name,
-        location: "",
-        archived: environment.archived,
-        secrets: Number(secrets),
-      })) ?? []),
-      ...(archivedSecrets?.map((secret) => ({
-        type: "Secret" as const,
-        id: secret.id,
-        name: secret.name,
-        location: secret.environment_name ?? "",
-        archived: secret.archived,
-      })) ?? []),
-      ...(archivedSecretProviders?.map((provider) => ({
-        type: "Secret Provider" as const,
-        id: provider.id,
-        name: provider.name,
-        location: provider.kind,
-        archived: provider.archived,
-      })) ?? []),
-      ...(archivedFilesystemProviders?.map((provider) => ({
-        type: "Filesystem Provider" as const,
-        id: provider.id,
-        name: provider.name,
-        location: provider.kind,
-        archived: provider.archived,
-      })) ?? []),
-      ...(archivedKeyProviders?.map((provider) => ({
-        type: "Key Provider" as const,
-        id: provider.id,
-        name: provider.name,
-        location: provider.kind,
-        archived: provider.archived,
-      })) ?? []),
-      ...(archivedEncryptionKeys?.map((key) => ({
-        type: "Encryption Key" as const,
-        id: key.id,
-        name: key.name,
-        location: key.kind,
-        archived: key.archived,
-      })) ?? []),
-    ];
-    // Most recently archived first
-    return rows.sort((a, b) =>
-      (b.archived ?? "").localeCompare(a.archived ?? ""),
-    );
-  }, [
-    archivedFilesystems,
-    archivedNodes,
-    archivedEnvironments,
-    archivedSecrets,
-    archivedSecretProviders,
-    archivedFilesystemProviders,
-    archivedKeyProviders,
-    archivedEncryptionKeys,
-    filesystemName,
-  ]);
+  const rows: ArchivedRow[] = useMemo(
+    () =>
+      archive?.map((entry): ArchivedRow => {
+        switch (entry.type) {
+          case "Filesystem": {
+            const { filesystem, folders, files } = entry.item;
+            return {
+              type: "Filesystem",
+              id: filesystem.id,
+              name: filesystem.name,
+              location: "",
+              archived: filesystem.archived,
+              folders,
+              files,
+            };
+          }
+          case "Node": {
+            const { node, filesystem_name, parent_name, folders, files } =
+              entry.item;
+            return {
+              type: node.kind,
+              id: node.id,
+              name: node.name,
+              location: filesystem_name,
+              node,
+              parentName: parent_name,
+              archived: node.archived,
+              folders,
+              files,
+            };
+          }
+          case "Environment": {
+            const { environment, secrets } = entry.item;
+            return {
+              type: "Environment",
+              id: environment.id,
+              name: environment.name,
+              location: "",
+              archived: environment.archived,
+              secrets: Number(secrets),
+            };
+          }
+          case "Secret":
+            return {
+              type: "Secret",
+              id: entry.item.id,
+              name: entry.item.name,
+              location: entry.item.environment_name ?? "",
+              archived: entry.item.archived,
+            };
+          case "SecretProvider":
+            return {
+              type: "Secret Provider",
+              id: entry.item.id,
+              name: entry.item.name,
+              location: entry.item.kind,
+              archived: entry.item.archived,
+            };
+          case "FilesystemProvider":
+            return {
+              type: "Filesystem Provider",
+              id: entry.item.id,
+              name: entry.item.name,
+              location: entry.item.kind,
+              archived: entry.item.archived,
+            };
+          case "KeyProvider":
+            return {
+              type: "Key Provider",
+              id: entry.item.id,
+              name: entry.item.name,
+              location: entry.item.kind,
+              archived: entry.item.archived,
+            };
+          case "EncryptionKey":
+            return {
+              type: "Encryption Key",
+              id: entry.item.id,
+              name: entry.item.name,
+              location: entry.item.kind,
+              archived: entry.item.archived,
+            };
+        }
+      }) ?? [],
+    [archive],
+  );
 
   const invalidateArchive = () =>
     inv(
-      ["ListArchivedFilesystems"],
-      ["ListArchivedNodes"],
-      ["ListArchivedEnvironments"],
-      ["ListArchivedSecrets"],
-      ["ListArchivedEncryptionKeys"],
-      ["ListArchivedSecretProviders"],
-      ["ListArchivedFilesystemProviders"],
-      ["ListArchivedKeyProviders"],
+      ["ListArchive"],
       ["ListFilesystems"],
       ["ListNodes"],
       ["ListSecrets"],
@@ -531,6 +503,97 @@ export default function ArchivePage() {
     }
   };
 
+  // Bulk actions on the selected rows: the batch endpoint for each
+  // archived type, hit once per type present in the selection.
+  const bulkRestoreNodes = useWrite("BatchRestoreNodes").mutateAsync;
+  const bulkRestores: Record<
+    ArchivedType,
+    (params: { ids: string[] }) => Promise<unknown>
+  > = {
+    Filesystem: useWrite("BatchRestoreFilesystems").mutateAsync,
+    Folder: bulkRestoreNodes,
+    File: bulkRestoreNodes,
+    Environment: useWrite("BatchRestoreEnvironments").mutateAsync,
+    Secret: useWrite("BatchRestoreSecrets").mutateAsync,
+    "Secret Provider": useWrite("BatchRestoreSecretProviders").mutateAsync,
+    "Filesystem Provider": useWrite("BatchRestoreFilesystemProviders")
+      .mutateAsync,
+    "Key Provider": useWrite("BatchRestoreKeyProviders").mutateAsync,
+    "Encryption Key": useWrite("BatchRestoreEncryptionKeys").mutateAsync,
+  };
+  const bulkPurgeNodes = useWrite("BatchDeleteNodes").mutateAsync;
+  const bulkPurges: typeof bulkRestores = {
+    Filesystem: useWrite("BatchDeleteFilesystems").mutateAsync,
+    Folder: bulkPurgeNodes,
+    File: bulkPurgeNodes,
+    Environment: useWrite("BatchDeleteEnvironments").mutateAsync,
+    Secret: useWrite("BatchDeleteSecrets").mutateAsync,
+    "Secret Provider": useWrite("BatchDeleteSecretProviders").mutateAsync,
+    "Filesystem Provider": useWrite("BatchDeleteFilesystemProviders")
+      .mutateAsync,
+    "Key Provider": useWrite("BatchDeleteKeyProviders").mutateAsync,
+    "Encryption Key": useWrite("BatchDeleteEncryptionKeys").mutateAsync,
+  };
+
+  /** Cross-type order for bulk actions: providers restore before
+   * their dependents (an encryption key restore requires its key
+   * provider active). Purges reuse the order, though theirs is
+   * order-independent (already-cascaded ids are tolerated).
+   * MUST list every ArchivedType — the compiler does not enforce
+   * completeness, and a missing type's ids are silently never
+   * sent. */
+  const TYPE_ORDER: ArchivedType[] = [
+    "Filesystem Provider",
+    "Key Provider",
+    "Secret Provider",
+    "Encryption Key",
+    "Filesystem",
+    "Environment",
+    "Folder",
+    "File",
+    "Secret",
+  ];
+
+  const [selected, setSelected] = useState<RowSelectionState>({});
+  const selectedRows = useMemo(
+    () => rows.filter((row) => selected[row.id]),
+    [rows, selected],
+  );
+  const [bulkPending, setBulkPending] = useState(false);
+  const bulk = async (
+    endpoints: typeof bulkRestores,
+    message: (count: number) => string,
+  ) => {
+    const byType = new Map<ArchivedType, string[]>();
+    for (const row of selectedRows) {
+      byType.set(row.type, [...(byType.get(row.type) ?? []), row.id]);
+    }
+    setBulkPending(true);
+    try {
+      for (const type of TYPE_ORDER) {
+        const ids = byType.get(type);
+        if (ids) {
+          await endpoints[type]({ ids });
+        }
+      }
+      // The count is the selection size: for non-admins the batch
+      // endpoints silently filter unauthorized ids, so this can
+      // overstate what actually happened. Exact counting is not
+      // possible anyway — node restores return whole subtrees.
+      notifications.show({
+        message: message(selectedRows.length),
+        color: "green",
+      });
+      setSelected({});
+    } catch {
+      // The failing request already raised its own notification;
+      // the invalidation below picks up whatever went through.
+    } finally {
+      setBulkPending(false);
+      invalidateArchive();
+    }
+  };
+
   const [search, setSearch] = useState("");
   const filtered = filterBySplit(
     rows,
@@ -550,11 +613,61 @@ export default function ArchivePage() {
     <Page
       title="Archive"
       icon={ICONS.Archive}
-      actions={<SearchInput value={search} onSearch={setSearch} />}
+      actions={
+        <Group>
+          <Button
+            onClick={() =>
+              bulk(
+                bulkRestores,
+                (count) => `Restored ${count} item${count === 1 ? "" : "s"}.`,
+              )
+            }
+            loading={bulkPending}
+            disabled={!selectedRows.length}
+            leftSection={<ICONS.Restore size="1rem" />}
+            variant="light"
+          >
+            Restore
+          </Button>
+          <ConfirmDelete
+            action="Permanently Delete"
+            entityType={selectedRows.length === 1 ? "Item" : "Items"}
+            name=""
+            info={
+              <>
+                <Text fw="bold" fz="lg">
+                  To Delete:
+                </Text>
+                <List>
+                  {selectedRows.map((row) => (
+                    <List.Item key={row.id}>
+                      {row.type}: {row.name}
+                    </List.Item>
+                  ))}
+                </List>
+              </>
+            }
+            onConfirm={() =>
+              bulk(
+                bulkPurges,
+                (count) =>
+                  `Permanently deleted ${count} item${count === 1 ? "" : "s"}.`,
+              )
+            }
+            loading={bulkPending}
+            disabled={!selectedRows.length}
+          />
+          <SearchInput value={search} onSearch={setSearch} />
+        </Group>
+      }
     >
       <DataTable
         tableKey="archive-table-v1"
         data={filtered}
+        selectOptions={{
+          selectKey: (row) => row.id,
+          state: [selected, setSelected],
+        }}
         onRowContextMenu={(row, e) => {
           e.preventDefault();
           setContextMenu({ row, x: e.clientX, y: e.clientY });

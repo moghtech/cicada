@@ -447,6 +447,7 @@ async fn full_db_suite(pool: PgPool) {
   key_providers_suite().await;
   filesystem_providers_suite().await;
   managed_archive_purge_suite().await;
+  batch_restore_suite().await;
   inode_allocation_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
   filesystem_key_rotation_suite(&encryption_key).await;
@@ -3374,9 +3375,22 @@ async fn managed_archive_purge_suite() {
     "{err:?}"
   );
 
-  // A restore would push a node back into the synced tree: blocked.
+  // A restore would push a node back into the synced tree: blocked,
+  // single and batch.
   let err = RestoreNode {
     id: NodeId(stray.id.0.clone()),
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  assert!(
+    format!("{err:?}").contains("sourced from filesystem provider"),
+    "{err:?}"
+  );
+  let err = cicada_client::api::write::BatchRestoreNodes {
+    ids: vec![NodeId(stray.id.0.clone())],
     interpolated: false,
     environments: Vec::new(),
   }
@@ -3452,6 +3466,220 @@ async fn managed_archive_purge_suite() {
     .await
     .unwrap();
   fp::delete_filesystem_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id).await.unwrap();
+}
+
+/// The batch restore APIs: per-id restores under the batch
+/// permission conventions, and overlap tolerance for node
+/// subtrees (a child restored along with its folder is skipped
+/// when its own id comes up).
+async fn batch_restore_suite() {
+  use cicada_client::{
+    api::write::{
+      BatchRestoreEnvironments, BatchRestoreFilesystems,
+      BatchRestoreNodes, CreateEnvironment, CreateFilesystem,
+    },
+    entities::node::{NodeId, NodeKind},
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::api::write::WriteArgs;
+
+  let admin_args = WriteArgs {
+    client: user_client("batch-restore-admin", true, Vec::new())
+      .await,
+    api_key: None,
+    token: None,
+  };
+  let user_args = WriteArgs {
+    client: user_client("batch-restore-user", false, Vec::new())
+      .await,
+    api_key: None,
+    token: None,
+  };
+
+  let fs = query::filesystem::create_filesystem(CreateFilesystem {
+    name: String::from("batch-restore-fs"),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+    provider: None,
+    repo: None,
+    git_ref: None,
+    subpath: None,
+  })
+  .await
+  .unwrap();
+  let create = |parent: u64, name: &str, kind: NodeKind| {
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent,
+      name: String::from(name),
+      kind,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+  };
+  let folder = create(1, "folder", NodeKind::Folder).await.unwrap();
+  let file = create(folder.inode, "file.txt", NodeKind::File)
+    .await
+    .unwrap();
+  let stray = create(1, "stray.txt", NodeKind::File).await.unwrap();
+  query::node::delete_node(NodeId(folder.id.0.clone()), None)
+    .await
+    .unwrap();
+  query::node::delete_node(NodeId(stray.id.0.clone()), None)
+    .await
+    .unwrap();
+
+  // The unified archive listing: one request, sorted most
+  // recently archived first, per-kind permissions intact.
+  {
+    use cicada_client::api::read::{ArchiveItem, ListArchive};
+
+    use crate::api::ReadArgs;
+
+    let read = |client: crate::auth::middleware::Client| async {
+      ListArchive {}
+        .resolve(&ReadArgs {
+          client,
+          token: None,
+        })
+        .await
+        .unwrap()
+    };
+    let items = read(admin_args.client.clone()).await;
+    // The archived folder is a subtree root; the file inside it
+    // is a descendant, not its own row. The owning filesystem's
+    // name resolves server side.
+    let root = items
+      .iter()
+      .find_map(|item| match item {
+        ArchiveItem::Node(node) if node.node.id.0 == folder.id.0 => {
+          Some(node)
+        }
+        _ => None,
+      })
+      .expect("archived folder listed");
+    assert_eq!(root.filesystem_name, "batch-restore-fs");
+    assert!(items.iter().all(|item| !matches!(
+      item,
+      ArchiveItem::Node(node) if node.node.id.0 == file.id.0
+    )));
+    let stamps = items
+      .iter()
+      .map(crate::api::read::archive::archived)
+      .collect::<Vec<_>>();
+    assert!(stamps.windows(2).all(|pair| pair[0] >= pair[1]));
+    // A non-admin without policies sees none of these nodes.
+    let items = read(user_args.client.clone()).await;
+    assert!(items.iter().all(|item| !matches!(
+      item,
+      ArchiveItem::Node(node) if node.node.filesystem.0 == fs.id.0
+    )));
+    // Devices are rejected outright, like Search / GetCounts.
+    let device = crate::auth::middleware::Client::Device(
+      query::device::create_device(
+        cicada_client::api::write::CreateDevice {
+          name: String::from("batch-restore-device"),
+          public_key: String::from("batch-restore-device-pk"),
+          enabled: true,
+          groups: Vec::new(),
+        },
+      )
+      .await
+      .unwrap(),
+    );
+    let err = ListArchive {}
+      .resolve(&ReadArgs {
+        client: device,
+        token: None,
+      })
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::FORBIDDEN);
+  }
+
+  // Overlapping selection: the file comes back with its folder's
+  // subtree and its own id is then skipped, not an error.
+  let restored = BatchRestoreNodes {
+    ids: vec![
+      NodeId(folder.id.0.clone()),
+      NodeId(file.id.0.clone()),
+      NodeId(stray.id.0.clone()),
+    ],
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin_args)
+  .await
+  .unwrap();
+  assert_eq!(restored.len(), 3);
+  for id in [&folder.id.0, &file.id.0, &stray.id.0] {
+    assert!(
+      query::node::get_node(id).await.unwrap().archived.is_none()
+    );
+  }
+
+  // Filesystems: a non-admin's unauthorized ids are filtered out
+  // (no restore, no error); the admin restores.
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  let restored = BatchRestoreFilesystems {
+    ids: vec![fs.id.clone()],
+  }
+  .resolve(&user_args)
+  .await
+  .unwrap();
+  assert!(restored.is_empty());
+  let restored = BatchRestoreFilesystems {
+    ids: vec![fs.id.clone()],
+  }
+  .resolve(&admin_args)
+  .await
+  .unwrap();
+  assert_eq!(restored.len(), 1);
+  assert!(restored[0].archived.is_none());
+
+  // Environments: admin only.
+  let env =
+    query::environment::create_environment(CreateEnvironment {
+      name: String::from("batch-restore-env"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  query::environment::delete_environment(env.id.clone())
+    .await
+    .unwrap();
+  BatchRestoreEnvironments {
+    ids: vec![env.id.clone()],
+  }
+  .resolve(&user_args)
+  .await
+  .unwrap_err();
+  let restored = BatchRestoreEnvironments {
+    ids: vec![env.id.clone()],
+  }
+  .resolve(&admin_args)
+  .await
+  .unwrap();
+  assert_eq!(restored.len(), 1);
+  assert!(restored[0].archived.is_none());
+
+  // Cleanup.
+  query::environment::delete_environment(env.id.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(env.id)
     .await
     .unwrap();
   query::filesystem::delete_filesystem(fs.id.clone())

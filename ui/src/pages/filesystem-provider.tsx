@@ -99,7 +99,7 @@ export default function FilesystemProviderPage() {
     {
       onSuccess: () => {
         invalidate();
-        inv(["ListArchivedFilesystemProviders"]);
+        inv(["ListArchive"]);
         notifications.show({
           message: "Restored filesystem provider.",
           color: "green",
@@ -113,7 +113,7 @@ export default function FilesystemProviderPage() {
     {
       onSuccess: () => {
         invalidate();
-        inv(["ListArchivedFilesystemProviders"]);
+        inv(["ListArchive"]);
         notifications.show({
           message: archived
             ? "Permanently deleted filesystem provider."

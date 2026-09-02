@@ -292,3 +292,41 @@ pub struct RestoreFilesystem {
 /// Response for [RestoreFilesystem].
 #[typeshare]
 pub type RestoreFilesystemResponse = FilesystemRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/BatchRestoreFilesystems",
+  description = "Batch restore many archived filesystems.",
+  request_body(content = BatchRestoreFilesystems),
+  responses(
+    (status = 200, description = "The restored filesystems", body = BatchRestoreFilesystemsResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn batch_restore_filesystems() {}
+
+/// Batch restore archived filesystems.
+/// Response: [BatchRestoreFilesystemsResponse].
+///
+/// Restores apply per id in order (see [RestoreFilesystem]); a
+/// failure leaves the earlier restores in place. For non-admin
+/// clients, ids without filesystem write permission are silently
+/// filtered out (check the response for what actually restored),
+/// and the surviving ids may restore in a different order.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(BatchRestoreFilesystemsResponse)]
+#[error(mogh_error::Error)]
+pub struct BatchRestoreFilesystems {
+  /// The filesystem IDs
+  pub ids: Vec<FilesystemId>,
+}
+
+/// Response for [BatchRestoreFilesystems].
+#[typeshare]
+pub type BatchRestoreFilesystemsResponse = Vec<FilesystemRecord>;

@@ -574,40 +574,68 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    // A remote key loads through its provider: restoring it while
-    // the provider sits in the archive would only yield an
-    // unloadable key.
-    let key =
-      query::encryption_key::get_encryption_key(&self.id.0).await?;
-    if let Some(provider) = &key.provider {
-      let provider =
-        query::key_provider::get_key_provider(&provider.0).await?;
-      if provider.archived.is_some() {
-        return Err(
-          anyhow!(
-            "Key provider '{}' is archived. Restore it before restoring the key.",
-            provider.name
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
-    }
-    let restored =
-      query::encryption_key::restore_encryption_key(self.id).await?;
-    // Nothing references a restored key yet, so no use would
-    // trigger the lazy load; initialize it right away instead
-    // (Memory kinds can't be). Failure does not block the
-    // restore: the key retries on first use, or can be manually
-    // initialized with the backed up key.
-    if !matches!(restored.kind, EncryptionKeyKind::Memory)
-      && let Err(e) =
-        encryption_keys().get_or_insert(&restored.id.0).await
-    {
-      warn!(
-        "Failed to initialize restored encryption key '{}' (kind: {}) | {:#}",
-        restored.name, restored.kind, e.error
+    restore_key(self.id).await
+  }
+}
+
+/// See [RestoreEncryptionKey]: the provider-must-be-active check,
+/// the restore itself, and the best-effort initialization for one
+/// key. Shared with the batch restore.
+async fn restore_key(
+  id: cicada_client::entities::encryption_key::EncryptionKeyId,
+) -> mogh_error::Result<
+  cicada_client::entities::encryption_key::EncryptionKeyEntity,
+> {
+  // A remote key loads through its provider: restoring it while
+  // the provider sits in the archive would only yield an
+  // unloadable key.
+  let key = query::encryption_key::get_encryption_key(&id.0).await?;
+  if let Some(provider) = &key.provider {
+    let provider =
+      query::key_provider::get_key_provider(&provider.0).await?;
+    if provider.archived.is_some() {
+      return Err(
+        anyhow!(
+          "Key provider '{}' is archived. Restore it before restoring the key.",
+          provider.name
+        )
+        .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    Ok(convert_encryption_key(restored))
+  }
+  let restored =
+    query::encryption_key::restore_encryption_key(id).await?;
+  // Nothing references a restored key yet, so no use would
+  // trigger the lazy load; initialize it right away instead
+  // (Memory kinds can't be). Failure does not block the
+  // restore: the key retries on first use, or can be manually
+  // initialized with the backed up key.
+  if !matches!(restored.kind, EncryptionKeyKind::Memory)
+    && let Err(e) =
+      encryption_keys().get_or_insert(&restored.id.0).await
+  {
+    warn!(
+      "Failed to initialize restored encryption key '{}' (kind: {}) | {:#}",
+      restored.name, restored.kind, e.error
+    );
+  }
+  Ok(convert_encryption_key(restored))
+}
+
+//
+
+impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    // Restores apply per id in order; a failure leaves the earlier
+    // restores in place.
+    let mut restored = Vec::with_capacity(self.ids.len());
+    for id in self.ids {
+      restored.push(restore_key(id).await?);
+    }
+    Ok(restored)
   }
 }

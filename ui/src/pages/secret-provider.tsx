@@ -94,7 +94,7 @@ export default function SecretProviderPage() {
     {
       onSuccess: () => {
         invalidate();
-        inv(["ListArchivedSecretProviders"]);
+        inv(["ListArchive"]);
         notifications.show({
           message: "Restored secret provider.",
           color: "green",

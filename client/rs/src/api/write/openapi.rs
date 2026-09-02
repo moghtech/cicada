@@ -27,6 +27,7 @@ use crate::api::write;
     write::delete_filesystem,
     write::batch_delete_filesystems,
     write::restore_filesystem,
+    write::batch_restore_filesystems,
     write::refresh_filesystem,
     // NODE
     write::create_node,
@@ -39,6 +40,7 @@ use crate::api::write;
     write::delete_node,
     write::batch_delete_nodes,
     write::restore_node,
+    write::batch_restore_nodes,
     // CHECKPOINT
     write::update_checkpoint,
     write::update_checkpoint_encryption_key,
@@ -51,6 +53,7 @@ use crate::api::write;
     write::delete_environment,
     write::batch_delete_environments,
     write::restore_environment,
+    write::batch_restore_environments,
     // SECRET
     write::create_secret,
     write::update_secret,
@@ -60,6 +63,7 @@ use crate::api::write;
     write::delete_secret,
     write::batch_delete_secrets,
     write::restore_secret,
+    write::batch_restore_secrets,
     // FILESYSTEM PROVIDER
     write::create_filesystem_provider,
     write::update_filesystem_provider,
@@ -70,6 +74,7 @@ use crate::api::write;
     write::delete_filesystem_provider,
     write::batch_delete_filesystem_providers,
     write::restore_filesystem_provider,
+    write::batch_restore_filesystem_providers,
     // SECRET PROVIDER
     write::create_secret_mapping,
     write::update_secret_mapping,
@@ -84,6 +89,7 @@ use crate::api::write;
     write::delete_secret_provider,
     write::batch_delete_secret_providers,
     write::restore_secret_provider,
+    write::batch_restore_secret_providers,
     // KEY PROVIDER
     write::create_key_provider,
     write::update_key_provider,
@@ -93,6 +99,7 @@ use crate::api::write;
     write::delete_key_provider,
     write::batch_delete_key_providers,
     write::restore_key_provider,
+    write::batch_restore_key_providers,
     // ENCRYPTION KEY
     write::create_encryption_key,
     write::update_encryption_key,
@@ -102,6 +109,7 @@ use crate::api::write;
     write::delete_encryption_key,
     write::batch_delete_encryption_keys,
     write::restore_encryption_key,
+    write::batch_restore_encryption_keys,
     // POLICY
     write::create_policy,
     write::update_policy,

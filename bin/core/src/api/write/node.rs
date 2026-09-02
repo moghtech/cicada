@@ -3,9 +3,9 @@ use cicada_client::{
   api::{
     read::FindNode,
     write::{
-      BatchDeleteNodes, CopyNode, CreateNode, DeleteNode, MoveNode,
-      RestoreNode, RotateNodeEnvelopeKey, UpdateNode, UpdateNodeData,
-      UpdateNodeDataBytes,
+      BatchDeleteNodes, BatchRestoreNodes, CopyNode, CreateNode,
+      DeleteNode, MoveNode, RestoreNode, RotateNodeEnvelopeKey,
+      UpdateNode, UpdateNodeData, UpdateNodeDataBytes,
     },
   },
   entities::{
@@ -543,6 +543,69 @@ impl Resolve<WriteArgs> for RestoreNode {
     .await?;
     ensure_filesystem_not_managed(&node.filesystem).await?;
     let restored = query::node::restore_node(self.id).await?;
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
+    Ok(decrypt_nodes_lossy(restored, &interpolation).await)
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for BatchRestoreNodes {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let ids = if client.is_admin_user() {
+      for id in &self.ids {
+        let node =
+          query::node::get_node_list_item(id.clone()).await?;
+        ensure_filesystem_not_managed(&node.filesystem).await?;
+      }
+      self.ids
+    } else {
+      // filter out any ids client doesn't
+      // have necessary access to
+      self
+        .ids
+        .into_iter()
+        .map(|id| async {
+          let node =
+            query::node::get_node_list_item(id.clone()).await?;
+          ensure_client_filesystem_permission(
+            client,
+            node.filesystem.clone(),
+            true,
+          )
+          .await?;
+          ensure_filesystem_not_managed(&node.filesystem).await?;
+          Result::<_, mogh_error::Error>::Ok(id)
+        })
+        .collect::<FuturesUnordered<_>>()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+    };
+    if ids.is_empty() {
+      return Ok(Vec::new());
+    }
+    // Restores apply per id in order; a failure leaves the earlier
+    // restores in place. An id already restored along with an
+    // earlier id's subtree (overlapping selection) is skipped.
+    let mut restored = Vec::new();
+    for id in ids {
+      let node = query::node::get_node_list_item(id.clone()).await?;
+      if node.archived.is_none() {
+        continue;
+      }
+      restored.extend(query::node::restore_node(id).await?);
+    }
     let interpolation = client_interpolation(
       client,
       self.interpolated,

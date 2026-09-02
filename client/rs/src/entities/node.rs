@@ -203,6 +203,8 @@ impl NodeRecord {
 pub struct ArchivedNodeListItem {
   /// The root node of the archived subtree.
   pub node: NodeListItem,
+  /// The name of the owning filesystem.
+  pub filesystem_name: String,
   /// The name of the folder containing the root,
   /// or None when it sits at the filesystem root.
   pub parent_name: Option<String>,

@@ -141,6 +141,7 @@ pub enum WriteRequest {
   DeleteFilesystem(DeleteFilesystem),
   BatchDeleteFilesystems(BatchDeleteFilesystems),
   RestoreFilesystem(RestoreFilesystem),
+  BatchRestoreFilesystems(BatchRestoreFilesystems),
   RefreshFilesystem(RefreshFilesystem),
 
   // ==== NODE ====
@@ -154,6 +155,7 @@ pub enum WriteRequest {
   DeleteNode(DeleteNode),
   BatchDeleteNodes(BatchDeleteNodes),
   RestoreNode(RestoreNode),
+  BatchRestoreNodes(BatchRestoreNodes),
 
   // ==== CHECKPOINT ====
   UpdateCheckpoint(UpdateCheckpoint),
@@ -168,6 +170,7 @@ pub enum WriteRequest {
   DeleteEnvironment(DeleteEnvironment),
   BatchDeleteEnvironments(BatchDeleteEnvironments),
   RestoreEnvironment(RestoreEnvironment),
+  BatchRestoreEnvironments(BatchRestoreEnvironments),
 
   // ==== SECRET ====
   CreateSecret(CreateSecret),
@@ -178,6 +181,7 @@ pub enum WriteRequest {
   DeleteSecret(DeleteSecret),
   BatchDeleteSecrets(BatchDeleteSecrets),
   RestoreSecret(RestoreSecret),
+  BatchRestoreSecrets(BatchRestoreSecrets),
 
   // ==== FILESYSTEM PROVIDER ====
   CreateFilesystemProvider(CreateFilesystemProvider),
@@ -193,6 +197,7 @@ pub enum WriteRequest {
   DeleteFilesystemProvider(DeleteFilesystemProvider),
   BatchDeleteFilesystemProviders(BatchDeleteFilesystemProviders),
   RestoreFilesystemProvider(RestoreFilesystemProvider),
+  BatchRestoreFilesystemProviders(BatchRestoreFilesystemProviders),
 
   // ==== SECRET MAPPING ====
   CreateSecretMapping(CreateSecretMapping),
@@ -212,6 +217,7 @@ pub enum WriteRequest {
   DeleteSecretProvider(DeleteSecretProvider),
   BatchDeleteSecretProviders(BatchDeleteSecretProviders),
   RestoreSecretProvider(RestoreSecretProvider),
+  BatchRestoreSecretProviders(BatchRestoreSecretProviders),
 
   // ==== KEY PROVIDER ====
   CreateKeyProvider(CreateKeyProvider),
@@ -222,6 +228,7 @@ pub enum WriteRequest {
   DeleteKeyProvider(DeleteKeyProvider),
   BatchDeleteKeyProviders(BatchDeleteKeyProviders),
   RestoreKeyProvider(RestoreKeyProvider),
+  BatchRestoreKeyProviders(BatchRestoreKeyProviders),
 
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey(CreateEncryptionKey),
@@ -232,6 +239,7 @@ pub enum WriteRequest {
   DeleteEncryptionKey(DeleteEncryptionKey),
   BatchDeleteEncryptionKeys(BatchDeleteEncryptionKeys),
   RestoreEncryptionKey(RestoreEncryptionKey),
+  BatchRestoreEncryptionKeys(BatchRestoreEncryptionKeys),
 
   // ==== POLICY ====
   CreatePolicy(CreatePolicy),
@@ -292,6 +300,9 @@ impl WriteRequest {
         return AuditTarget::ids(Filesystem, &r.ids);
       }
       RestoreFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
+      BatchRestoreFilesystems(r) => {
+        return AuditTarget::ids(Filesystem, &r.ids);
+      }
       RefreshFilesystem(r) => AuditTarget::id(Filesystem, &r.id),
 
       // ==== NODE ====
@@ -311,6 +322,9 @@ impl WriteRequest {
         return AuditTarget::ids(Node, &r.ids);
       }
       RestoreNode(r) => AuditTarget::id(Node, &r.id),
+      BatchRestoreNodes(r) => {
+        return AuditTarget::ids(Node, &r.ids);
+      }
 
       // ==== CHECKPOINT ====
       UpdateCheckpoint(r) => AuditTarget::id(Checkpoint, &r.id),
@@ -333,6 +347,9 @@ impl WriteRequest {
         return AuditTarget::ids(Environment, &r.ids);
       }
       RestoreEnvironment(r) => AuditTarget::id(Environment, &r.id),
+      BatchRestoreEnvironments(r) => {
+        return AuditTarget::ids(Environment, &r.ids);
+      }
 
       // ==== SECRET ====
       CreateSecret(r) => {
@@ -357,6 +374,9 @@ impl WriteRequest {
         return AuditTarget::ids(Secret, &r.ids);
       }
       RestoreSecret(r) => AuditTarget::id(Secret, &r.id),
+      BatchRestoreSecrets(r) => {
+        return AuditTarget::ids(Secret, &r.ids);
+      }
 
       // ==== FILESYSTEM PROVIDER ====
       CreateFilesystemProvider(r) => {
@@ -385,6 +405,9 @@ impl WriteRequest {
       }
       RestoreFilesystemProvider(r) => {
         AuditTarget::id(FilesystemProvider, &r.id)
+      }
+      BatchRestoreFilesystemProviders(r) => {
+        return AuditTarget::ids(FilesystemProvider, &r.ids);
       }
 
       // ==== SECRET MAPPING ====
@@ -421,6 +444,9 @@ impl WriteRequest {
       RestoreSecretProvider(r) => {
         AuditTarget::id(SecretProvider, &r.id)
       }
+      BatchRestoreSecretProviders(r) => {
+        return AuditTarget::ids(SecretProvider, &r.ids);
+      }
 
       // ==== KEY PROVIDER ====
       CreateKeyProvider(r) => AuditTarget::name(KeyProvider, &r.name),
@@ -437,6 +463,9 @@ impl WriteRequest {
         return AuditTarget::ids(KeyProvider, &r.ids);
       }
       RestoreKeyProvider(r) => AuditTarget::id(KeyProvider, &r.id),
+      BatchRestoreKeyProviders(r) => {
+        return AuditTarget::ids(KeyProvider, &r.ids);
+      }
 
       // ==== ENCRYPTION KEY ====
       CreateEncryptionKey(r) => {
@@ -464,6 +493,9 @@ impl WriteRequest {
       }
       RestoreEncryptionKey(r) => {
         AuditTarget::id(EncryptionKey, &r.id)
+      }
+      BatchRestoreEncryptionKeys(r) => {
+        return AuditTarget::ids(EncryptionKey, &r.ids);
       }
 
       // ==== POLICY ====
@@ -556,6 +588,7 @@ impl WriteRequest {
       | UpdateOnboardingKey
       | UpdateFilesystem
       | RestoreFilesystem
+      | BatchRestoreFilesystems
       | RefreshFilesystem
       | UpdateNode
       | UpdateNodeData
@@ -563,22 +596,26 @@ impl WriteRequest {
       | RotateNodeEnvelopeKey
       | MoveNode
       | RestoreNode
+      | BatchRestoreNodes
       | UpdateCheckpoint
       | UpdateCheckpointEncryptionKey
       | RotateCheckpointEnvelopeKey
       | UpdateEnvironment
       | RestoreEnvironment
+      | BatchRestoreEnvironments
       | UpdateSecret
       | UpdateSecretData
       | UpdateEnvironmentEnvFile
       | RotateSecretEnvelopeKey
       | RestoreSecret
+      | BatchRestoreSecrets
       | UpdateFilesystemProvider
       | UpdateFilesystemProviderEncryptionKey
       | RotateFilesystemProviderEnvelopeKey
       | RefreshFilesystemProvider
       | TestFilesystemProvider
       | RestoreFilesystemProvider
+      | BatchRestoreFilesystemProviders
       | UpdateSecretMapping
       | TestSecretMapping
       | UpdateSecretProvider
@@ -586,16 +623,19 @@ impl WriteRequest {
       | RotateSecretProviderEnvelopeKey
       | TestSecretProvider
       | RestoreSecretProvider
+      | BatchRestoreSecretProviders
       | UpdateKeyProvider
       | UpdateKeyProviderEncryptionKey
       | RotateKeyProviderEnvelopeKey
       | TestKeyProvider
       | RestoreKeyProvider
+      | BatchRestoreKeyProviders
       | UpdateEncryptionKey
       | InitializeEncryptionKey
       | UninitializeEncryptionKey
       | RotateEncryptionKey
       | RestoreEncryptionKey
+      | BatchRestoreEncryptionKeys
       | UpdatePolicy
       | UpdateApiKey
       | RenewApiToken => LogOperation::Update,

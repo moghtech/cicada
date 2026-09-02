@@ -10,6 +10,8 @@ use crate::api::read;
     read::get_username,
     read::search,
     read::get_counts,
+    // ARCHIVE
+    read::list_archive,
     // DEVICE
     read::list_devices,
     read::get_device,

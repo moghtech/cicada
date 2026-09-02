@@ -638,3 +638,22 @@ impl Resolve<WriteArgs> for RestoreKeyProvider {
     query::key_provider::restore_key_provider(self.id).await
   }
 }
+
+//
+
+impl Resolve<WriteArgs> for BatchRestoreKeyProviders {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    // Restores apply per id in order; a failure leaves the earlier
+    // restores in place.
+    let mut restored = Vec::with_capacity(self.ids.len());
+    for id in self.ids {
+      restored
+        .push(query::key_provider::restore_key_provider(id).await?);
+    }
+    Ok(restored)
+  }
+}

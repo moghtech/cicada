@@ -99,7 +99,7 @@ export default function KeyProviderPage() {
     {
       onSuccess: () => {
         invalidate();
-        inv(["ListArchivedKeyProviders"]);
+        inv(["ListArchive"]);
         notifications.show({
           message: "Restored key provider.",
           color: "green",
@@ -113,7 +113,7 @@ export default function KeyProviderPage() {
     {
       onSuccess: () => {
         invalidate();
-        inv(["ListArchivedKeyProviders"]);
+        inv(["ListArchive"]);
         notifications.show({
           message: archived
             ? "Permanently deleted key provider."

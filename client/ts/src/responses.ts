@@ -6,6 +6,7 @@ export type ReadResponses = {
   GetUsername: Types.GetUsernameResponse;
   Search: Types.SearchResponse;
   GetCounts: Types.GetCountsResponse;
+  ListArchive: Types.ListArchiveResponse;
 
   // ==== GROUP ====
   ListGroups: Types.ListGroupsResponse;
@@ -118,6 +119,7 @@ export type WriteResponses = {
   DeleteFilesystem: Types.DeleteFilesystemResponse;
   BatchDeleteFilesystems: Types.BatchDeleteFilesystemsResponse;
   RestoreFilesystem: Types.RestoreFilesystemResponse;
+  BatchRestoreFilesystems: Types.BatchRestoreFilesystemsResponse;
   RefreshFilesystem: Types.RefreshFilesystemResponse;
 
   // ==== NODE ====
@@ -131,6 +133,7 @@ export type WriteResponses = {
   DeleteNode: Types.DeleteNodeResponse;
   BatchDeleteNodes: Types.BatchDeleteNodesResponse;
   RestoreNode: Types.RestoreNodeResponse;
+  BatchRestoreNodes: Types.BatchRestoreNodesResponse;
 
   // ==== CHECKPOINT ====
   UpdateCheckpoint: Types.UpdateCheckpointResponse;
@@ -145,6 +148,7 @@ export type WriteResponses = {
   DeleteEnvironment: Types.DeleteEnvironmentResponse;
   BatchDeleteEnvironments: Types.BatchDeleteEnvironmentsResponse;
   RestoreEnvironment: Types.RestoreEnvironmentResponse;
+  BatchRestoreEnvironments: Types.BatchRestoreEnvironmentsResponse;
 
   CreateSecret: Types.CreateSecretResponse;
   UpdateSecret: Types.UpdateSecretResponse;
@@ -154,6 +158,7 @@ export type WriteResponses = {
   DeleteSecret: Types.DeleteSecretResponse;
   BatchDeleteSecrets: Types.BatchDeleteSecretsResponse;
   RestoreSecret: Types.RestoreSecretResponse;
+  BatchRestoreSecrets: Types.BatchRestoreSecretsResponse;
 
   // ==== SECRET MAPPING ====
   CreateSecretMapping: Types.CreateSecretMappingResponse;
@@ -171,6 +176,7 @@ export type WriteResponses = {
   DeleteSecretProvider: Types.DeleteSecretProviderResponse;
   BatchDeleteSecretProviders: Types.BatchDeleteSecretProvidersResponse;
   RestoreSecretProvider: Types.RestoreSecretProviderResponse;
+  BatchRestoreSecretProviders: Types.BatchRestoreSecretProvidersResponse;
 
   // ==== FILESYSTEM PROVIDER ====
   CreateFilesystemProvider: Types.CreateFilesystemProviderResponse;
@@ -182,6 +188,7 @@ export type WriteResponses = {
   DeleteFilesystemProvider: Types.DeleteFilesystemProviderResponse;
   BatchDeleteFilesystemProviders: Types.BatchDeleteFilesystemProvidersResponse;
   RestoreFilesystemProvider: Types.RestoreFilesystemProviderResponse;
+  BatchRestoreFilesystemProviders: Types.BatchRestoreFilesystemProvidersResponse;
 
   // ==== KEY PROVIDER ====
   CreateKeyProvider: Types.CreateKeyProviderResponse;
@@ -192,6 +199,7 @@ export type WriteResponses = {
   DeleteKeyProvider: Types.DeleteKeyProviderResponse;
   BatchDeleteKeyProviders: Types.BatchDeleteKeyProvidersResponse;
   RestoreKeyProvider: Types.RestoreKeyProviderResponse;
+  BatchRestoreKeyProviders: Types.BatchRestoreKeyProvidersResponse;
 
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey: Types.CreateEncryptionKeyResponse;
@@ -202,6 +210,7 @@ export type WriteResponses = {
   DeleteEncryptionKey: Types.DeleteEncryptionKeyResponse;
   BatchDeleteEncryptionKeys: Types.BatchDeleteEncryptionKeysResponse;
   RestoreEncryptionKey: Types.RestoreEncryptionKeyResponse;
+  BatchRestoreEncryptionKeys: Types.BatchRestoreEncryptionKeysResponse;
 
   // ==== POLICY ====
   CreatePolicy: Types.CreatePolicyResponse;

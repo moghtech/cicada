@@ -401,3 +401,40 @@ pub struct RestoreFilesystemProvider {
 /// Response for [RestoreFilesystemProvider].
 #[typeshare]
 pub type RestoreFilesystemProviderResponse = FilesystemProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/BatchRestoreFilesystemProviders",
+  description = "Batch restore many archived filesystem providers.",
+  request_body(content = BatchRestoreFilesystemProviders),
+  responses(
+    (status = 200, description = "The restored filesystem providers", body = BatchRestoreFilesystemProvidersResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn batch_restore_filesystem_providers() {}
+
+/// Batch restore archived filesystem providers. Admin only.
+/// Response: [BatchRestoreFilesystemProvidersResponse].
+///
+/// Restores apply per id in order (see
+/// [RestoreFilesystemProvider]); a failure leaves the earlier
+/// restores in place.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(BatchRestoreFilesystemProvidersResponse)]
+#[error(mogh_error::Error)]
+pub struct BatchRestoreFilesystemProviders {
+  /// The filesystem provider IDs
+  pub ids: Vec<FilesystemProviderId>,
+}
+
+/// Response for [BatchRestoreFilesystemProviders].
+#[typeshare]
+pub type BatchRestoreFilesystemProvidersResponse =
+  Vec<FilesystemProviderRecord>;

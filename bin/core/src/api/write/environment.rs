@@ -1,6 +1,7 @@
 use cicada_client::api::write::{
-  BatchDeleteEnvironments, CreateEnvironment, DeleteEnvironment,
-  RestoreEnvironment, UpdateEnvironment,
+  BatchDeleteEnvironments, BatchRestoreEnvironments,
+  CreateEnvironment, DeleteEnvironment, RestoreEnvironment,
+  UpdateEnvironment,
 };
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
@@ -144,5 +145,24 @@ impl Resolve<WriteArgs> for RestoreEnvironment {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     query::environment::restore_environment(self.id).await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for BatchRestoreEnvironments {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    // Restores apply per id in order; a failure leaves the earlier
+    // restores in place.
+    let mut restored = Vec::with_capacity(self.ids.len());
+    for id in self.ids {
+      restored
+        .push(query::environment::restore_environment(id).await?);
+    }
+    Ok(restored)
   }
 }

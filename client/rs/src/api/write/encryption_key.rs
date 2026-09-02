@@ -392,3 +392,41 @@ pub struct RestoreEncryptionKey {
 /// Response for [RestoreEncryptionKey].
 #[typeshare]
 pub type RestoreEncryptionKeyResponse = EncryptionKeyEntity;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/BatchRestoreEncryptionKeys",
+  description = "Batch restore many archived encryption keys.",
+  request_body(content = BatchRestoreEncryptionKeys),
+  responses(
+    (status = 200, description = "The restored encryption keys", body = BatchRestoreEncryptionKeysResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn batch_restore_encryption_keys() {}
+
+/// Batch restore archived encryption keys. Admin only.
+/// Response: [BatchRestoreEncryptionKeysResponse].
+///
+/// Restores apply per id in order (see [RestoreEncryptionKey],
+/// including the provider-must-be-active rule and best-effort
+/// initialization); a failure leaves the earlier restores in
+/// place.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(BatchRestoreEncryptionKeysResponse)]
+#[error(mogh_error::Error)]
+pub struct BatchRestoreEncryptionKeys {
+  /// The encryption key IDs
+  pub ids: Vec<EncryptionKeyId>,
+}
+
+/// Response for [BatchRestoreEncryptionKeys].
+#[typeshare]
+pub type BatchRestoreEncryptionKeysResponse =
+  Vec<EncryptionKeyEntity>;

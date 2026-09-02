@@ -420,3 +420,25 @@ impl Resolve<WriteArgs> for RestoreSecretProvider {
     Ok(restored)
   }
 }
+
+//
+
+impl Resolve<WriteArgs> for BatchRestoreSecretProviders {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    // Restores apply per id in order; a failure leaves the earlier
+    // restores in place.
+    let mut restored = Vec::with_capacity(self.ids.len());
+    for id in self.ids {
+      let provider =
+        query::secret_provider::restore_secret_provider(id).await?;
+      // The config may have been edited while archived.
+      invalidate_provider_mappings(&provider.id).await;
+      restored.push(provider);
+    }
+    Ok(restored)
+  }
+}

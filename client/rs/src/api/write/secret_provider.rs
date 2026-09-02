@@ -370,3 +370,39 @@ pub struct RestoreSecretProvider {
 /// Response for [RestoreSecretProvider].
 #[typeshare]
 pub type RestoreSecretProviderResponse = SecretProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/BatchRestoreSecretProviders",
+  description = "Batch restore many archived secret providers.",
+  request_body(content = BatchRestoreSecretProviders),
+  responses(
+    (status = 200, description = "The restored secret providers", body = BatchRestoreSecretProvidersResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn batch_restore_secret_providers() {}
+
+/// Batch restore archived secret providers. Admin only.
+/// Response: [BatchRestoreSecretProvidersResponse].
+///
+/// Restores apply per id in order (see [RestoreSecretProvider]); a
+/// failure leaves the earlier restores in place.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(BatchRestoreSecretProvidersResponse)]
+#[error(mogh_error::Error)]
+pub struct BatchRestoreSecretProviders {
+  /// The secret provider IDs
+  pub ids: Vec<SecretProviderId>,
+}
+
+/// Response for [BatchRestoreSecretProviders].
+#[typeshare]
+pub type BatchRestoreSecretProvidersResponse =
+  Vec<SecretProviderRecord>;

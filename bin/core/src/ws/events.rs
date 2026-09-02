@@ -93,6 +93,9 @@ pub async fn change_events(
     BatchDeleteFilesystems(r) => {
       r.ids.iter().flat_map(filesystem_event).collect()
     }
+    BatchRestoreFilesystems(r) => {
+      r.ids.iter().flat_map(filesystem_event).collect()
+    }
 
     // ==== NODE ====
     CreateNode(r) => {
@@ -107,6 +110,7 @@ pub async fn change_events(
     RestoreNode(r) => node_events(std::slice::from_ref(&r.id)).await,
     CopyNode(r) => node_events(std::slice::from_ref(&r.id)).await,
     BatchDeleteNodes(r) => node_events(&r.ids).await,
+    BatchRestoreNodes(r) => node_events(&r.ids).await,
     MoveNode(r) => {
       // Source filesystem, plus the destination when the move
       // crosses filesystems.
@@ -130,6 +134,7 @@ pub async fn change_events(
     DeleteEnvironment(r) => environment_events(vec![r.id.clone()]),
     RestoreEnvironment(r) => environment_events(vec![r.id.clone()]),
     BatchDeleteEnvironments(r) => environment_events(r.ids.clone()),
+    BatchRestoreEnvironments(r) => environment_events(r.ids.clone()),
 
     // ==== SECRET ====
     CreateSecret(r) => {
@@ -143,6 +148,7 @@ pub async fn change_events(
     DeleteSecret(r) => secret_events(std::slice::from_ref(&r.id)).await,
     RestoreSecret(r) => secret_events(std::slice::from_ref(&r.id)).await,
     BatchDeleteSecrets(r) => secret_events(&r.ids).await,
+    BatchRestoreSecrets(r) => secret_events(&r.ids).await,
 
     // ==== SECRET MAPPING / PROVIDER ====
     // Mappings and provider connection / credential changes can
@@ -155,6 +161,7 @@ pub async fn change_events(
     | UpdateSecretProvider(_)
     | DeleteSecretProvider(_)
     | BatchDeleteSecretProviders(_)
+    | BatchRestoreSecretProviders(_)
     | RestoreSecretProvider(_) => coarse_environments(),
 
     // ==== POLICY ====
@@ -180,7 +187,9 @@ pub async fn change_events(
     | RefreshFilesystemProvider(_) | TestFilesystemProvider(_)
     | DeleteFilesystemProvider(_)
     | BatchDeleteFilesystemProviders(_)
-    | RestoreFilesystemProvider(_) | TestSecretMapping(_)
+    | RestoreFilesystemProvider(_)
+    | BatchRestoreFilesystemProviders(_)
+    | TestSecretMapping(_)
     | CreateSecretProvider(_)
     | UpdateSecretProviderEncryptionKey(_)
     | RotateSecretProviderEnvelopeKey(_) | TestSecretProvider(_)
@@ -188,11 +197,13 @@ pub async fn change_events(
     | UpdateKeyProviderEncryptionKey(_)
     | RotateKeyProviderEnvelopeKey(_) | TestKeyProvider(_)
     | DeleteKeyProvider(_) | BatchDeleteKeyProviders(_)
-    | RestoreKeyProvider(_) | CreateEncryptionKey(_)
+    | RestoreKeyProvider(_) | BatchRestoreKeyProviders(_)
+    | CreateEncryptionKey(_)
     | UpdateEncryptionKey(_) | InitializeEncryptionKey(_)
     | UninitializeEncryptionKey(_) | RotateEncryptionKey(_)
     | DeleteEncryptionKey(_) | BatchDeleteEncryptionKeys(_)
-    | RestoreEncryptionKey(_) | UpdateApiKey(_)
+    | RestoreEncryptionKey(_) | BatchRestoreEncryptionKeys(_)
+    | UpdateApiKey(_)
     | BatchDeleteApiKeys(_) | CreateApiToken(_)
     | RenewApiToken(_) | RevokeApiToken(_) => Vec::new(),
   }

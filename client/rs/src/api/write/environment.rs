@@ -206,3 +206,38 @@ pub struct RestoreEnvironment {
 /// Response for [RestoreEnvironment].
 #[typeshare]
 pub type RestoreEnvironmentResponse = EnvironmentRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/BatchRestoreEnvironments",
+  description = "Batch restore many archived environments.",
+  request_body(content = BatchRestoreEnvironments),
+  responses(
+    (status = 200, description = "The restored environments", body = BatchRestoreEnvironmentsResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn batch_restore_environments() {}
+
+/// Batch restore archived environments. Admin only.
+/// Response: [BatchRestoreEnvironmentsResponse].
+///
+/// Restores apply per id in order (see [RestoreEnvironment]); a
+/// failure leaves the earlier restores in place.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(BatchRestoreEnvironmentsResponse)]
+#[error(mogh_error::Error)]
+pub struct BatchRestoreEnvironments {
+  /// The environment IDs
+  pub ids: Vec<EnvironmentId>,
+}
+
+/// Response for [BatchRestoreEnvironments].
+#[typeshare]
+pub type BatchRestoreEnvironmentsResponse = Vec<EnvironmentRecord>;

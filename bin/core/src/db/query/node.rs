@@ -879,7 +879,7 @@ pub async fn list_archived_nodes(
   bind_terms(
     query_dyn(format!(
       "WITH RECURSIVE roots AS (
-       SELECT n.* FROM nodes n
+       SELECT n.*, f.name AS filesystem_name FROM nodes n
        JOIN filesystems f ON f.id = n.filesystem
        WHERE n.archived IS NOT NULL
          AND f.archived IS NULL
@@ -911,6 +911,7 @@ pub async fn list_archived_nodes(
        GROUP BY root_id
      )
      SELECT {cols},
+       r.filesystem_name,
        p.name AS parent_name,
        COALESCE(c.folders, 0) AS folders,
        COALESCE(c.files, 0) AS files

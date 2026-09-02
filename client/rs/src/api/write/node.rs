@@ -531,3 +531,53 @@ pub struct RestoreNode {
 /// Response for [RestoreNode].
 #[typeshare]
 pub type RestoreNodeResponse = Vec<NodeEntity>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/BatchRestoreNodes",
+  description = "Batch restore many archived nodes.",
+  request_body(content = BatchRestoreNodes),
+  responses(
+    (status = 200, description = "The restored nodes", body = BatchRestoreNodesResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn batch_restore_nodes() {}
+
+/// Batch restore archived nodes, each along with all its archived
+/// descendants. Response: [BatchRestoreNodesResponse].
+///
+/// Restores apply per id in order (see [RestoreNode]); a failure
+/// leaves the earlier restores in place. Unlike [RestoreNode], an
+/// id that is not archived is skipped instead of an error — that
+/// covers overlapping selections (a child restored along with an
+/// earlier id's subtree) but also plain active nodes. For
+/// non-admin clients, ids without filesystem write permission are
+/// silently filtered out (check the response for what actually
+/// restored), and the surviving ids may restore in a different
+/// order.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(BatchRestoreNodesResponse)]
+#[error(mogh_error::Error)]
+pub struct BatchRestoreNodes {
+  /// The node IDs
+  pub ids: Vec<NodeId>,
+  /// Whether to interpolate secrets into returned file contents
+  #[serde(default)]
+  pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
+}
+
+/// Response for [BatchRestoreNodes].
+#[typeshare]
+pub type BatchRestoreNodesResponse = Vec<NodeEntity>;

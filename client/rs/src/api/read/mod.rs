@@ -7,6 +7,7 @@ pub mod openapi;
 
 mod api_key;
 mod api_token;
+mod archive;
 mod checkpoint;
 mod counts;
 mod device;
@@ -28,6 +29,7 @@ mod user;
 
 pub use api_key::*;
 pub use api_token::*;
+pub use archive::*;
 pub use checkpoint::*;
 pub use counts::*;
 pub use device::*;

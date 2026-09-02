@@ -415,3 +415,38 @@ pub struct RestoreKeyProvider {
 /// Response for [RestoreKeyProvider].
 #[typeshare]
 pub type RestoreKeyProviderResponse = KeyProviderRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/BatchRestoreKeyProviders",
+  description = "Batch restore many archived key providers.",
+  request_body(content = BatchRestoreKeyProviders),
+  responses(
+    (status = 200, description = "The restored key providers", body = BatchRestoreKeyProvidersResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn batch_restore_key_providers() {}
+
+/// Batch restore archived key providers. Admin only.
+/// Response: [BatchRestoreKeyProvidersResponse].
+///
+/// Restores apply per id in order (see [RestoreKeyProvider]); a
+/// failure leaves the earlier restores in place.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(BatchRestoreKeyProvidersResponse)]
+#[error(mogh_error::Error)]
+pub struct BatchRestoreKeyProviders {
+  /// The key provider IDs
+  pub ids: Vec<KeyProviderId>,
+}
+
+/// Response for [BatchRestoreKeyProviders].
+#[typeshare]
+pub type BatchRestoreKeyProvidersResponse = Vec<KeyProviderRecord>;

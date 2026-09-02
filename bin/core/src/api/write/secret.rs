@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use cicada_client::{
   api::write::{
-    BatchDeleteSecrets, CreateSecret, DeleteSecret, RestoreSecret,
-    RotateSecretEnvelopeKey, UpdateEnvironmentEnvFile,
-    UpdateEnvironmentEnvFileResponse, UpdateSecret, UpdateSecretData,
+    BatchDeleteSecrets, BatchRestoreSecrets, CreateSecret,
+    DeleteSecret, RestoreSecret, RotateSecretEnvelopeKey,
+    UpdateEnvironmentEnvFile, UpdateEnvironmentEnvFileResponse,
+    UpdateSecret, UpdateSecretData,
   },
   entities::{
     checkpoint::CheckpointTarget,
@@ -575,5 +576,32 @@ impl Resolve<WriteArgs> for RestoreSecret {
     .await?;
     let restored = query::secret::restore_secret(self.id).await?;
     decrypt_secret(restored).await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for BatchRestoreSecrets {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let secrets =
+      query::secret::list_secrets_by_ids(&self.ids).await?;
+    let environments = secrets
+      .iter()
+      .map(|s| s.environment.clone())
+      .collect::<std::collections::HashSet<EnvironmentId>>()
+      .into_iter()
+      .collect::<Vec<_>>();
+    ensure_client_secret_permissions(client, &environments, true)
+      .await?;
+    // Restores apply per id in order; a failure leaves the earlier
+    // restores in place.
+    let mut restored = Vec::with_capacity(self.ids.len());
+    for id in self.ids {
+      restored.push(query::secret::restore_secret(id).await?);
+    }
+    Ok(decrypt_secrets_lossy(restored).await)
   }
 }

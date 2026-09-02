@@ -93,7 +93,7 @@ export default function EncryptionKeyPage() {
         inv(
           ["GetEncryptionKey"],
           ["ListEncryptionKeys"],
-          ["ListArchivedEncryptionKeys"],
+          ["ListArchive"],
         );
         notifications.show({
           message: "Restored encryption key.",

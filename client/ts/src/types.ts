@@ -1149,6 +1149,30 @@ export interface UserRecord {
 /** Response for [BatchDeleteUsers]. */
 export type BatchDeleteUsersResponse = UserRecord[];
 
+/** Response for [BatchRestoreEncryptionKeys]. */
+export type BatchRestoreEncryptionKeysResponse = EncryptionKeyEntity[];
+
+/** Response for [BatchRestoreEnvironments]. */
+export type BatchRestoreEnvironmentsResponse = EnvironmentRecord[];
+
+/** Response for [BatchRestoreFilesystemProviders]. */
+export type BatchRestoreFilesystemProvidersResponse = FilesystemProviderRecord[];
+
+/** Response for [BatchRestoreFilesystems]. */
+export type BatchRestoreFilesystemsResponse = FilesystemRecord[];
+
+/** Response for [BatchRestoreKeyProviders]. */
+export type BatchRestoreKeyProvidersResponse = KeyProviderRecord[];
+
+/** Response for [BatchRestoreNodes]. */
+export type BatchRestoreNodesResponse = NodeEntity[];
+
+/** Response for [BatchRestoreSecretProviders]. */
+export type BatchRestoreSecretProvidersResponse = SecretProviderRecord[];
+
+/** Response for [BatchRestoreSecrets]. */
+export type BatchRestoreSecretsResponse = SecretEntity[];
+
 /** Response for [CopyNode]. */
 export type CopyNodeResponse = NodeEntity;
 
@@ -1500,6 +1524,20 @@ export type InitializeEncryptionKeyResponse = NoData;
 /** Response for [ListApiKeys]. */
 export type ListApiKeysResponse = ApiKeyRecord[];
 
+/** One row of the unified archive listing, tagged by kind. */
+export type ArchiveItem = 
+	| { type: "Filesystem", item: ArchivedFilesystemListItem }
+	| { type: "Node", item: ArchivedNodeListItem }
+	| { type: "Environment", item: ArchivedEnvironmentListItem }
+	| { type: "Secret", item: SecretListItem }
+	| { type: "SecretProvider", item: SecretProviderRecord }
+	| { type: "FilesystemProvider", item: FilesystemProviderRecord }
+	| { type: "KeyProvider", item: KeyProviderRecord }
+	| { type: "EncryptionKey", item: EncryptionKeyEntity };
+
+/** Response for [ListArchive]. */
+export type ListArchiveResponse = ArchiveItem[];
+
 /** Response for [ListArchivedEncryptionKeys]. */
 export type ListArchivedEncryptionKeysResponse = EncryptionKeyEntity[];
 
@@ -1610,6 +1648,8 @@ export interface NodeListItem {
 export interface ArchivedNodeListItem {
 	/** The root node of the archived subtree. */
 	node: NodeListItem;
+	/** The name of the owning filesystem. */
+	filesystem_name: string;
 	/**
 	 * The name of the folder containing the root,
 	 * or None when it sits at the filesystem root.
@@ -2108,6 +2148,123 @@ export interface BatchDeleteUsers {
 }
 
 /**
+ * Batch restore archived encryption keys. Admin only.
+ * Response: [BatchRestoreEncryptionKeysResponse].
+ * 
+ * Restores apply per id in order (see [RestoreEncryptionKey],
+ * including the provider-must-be-active rule and best-effort
+ * initialization); a failure leaves the earlier restores in
+ * place.
+ */
+export interface BatchRestoreEncryptionKeys {
+	/** The encryption key IDs */
+	ids: EncryptionKeyId[];
+}
+
+/**
+ * Batch restore archived environments. Admin only.
+ * Response: [BatchRestoreEnvironmentsResponse].
+ * 
+ * Restores apply per id in order (see [RestoreEnvironment]); a
+ * failure leaves the earlier restores in place.
+ */
+export interface BatchRestoreEnvironments {
+	/** The environment IDs */
+	ids: EnvironmentId[];
+}
+
+/**
+ * Batch restore archived filesystem providers. Admin only.
+ * Response: [BatchRestoreFilesystemProvidersResponse].
+ * 
+ * Restores apply per id in order (see
+ * [RestoreFilesystemProvider]); a failure leaves the earlier
+ * restores in place.
+ */
+export interface BatchRestoreFilesystemProviders {
+	/** The filesystem provider IDs */
+	ids: FilesystemProviderId[];
+}
+
+/**
+ * Batch restore archived filesystems.
+ * Response: [BatchRestoreFilesystemsResponse].
+ * 
+ * Restores apply per id in order (see [RestoreFilesystem]); a
+ * failure leaves the earlier restores in place. For non-admin
+ * clients, ids without filesystem write permission are silently
+ * filtered out (check the response for what actually restored),
+ * and the surviving ids may restore in a different order.
+ */
+export interface BatchRestoreFilesystems {
+	/** The filesystem IDs */
+	ids: FilesystemId[];
+}
+
+/**
+ * Batch restore archived key providers. Admin only.
+ * Response: [BatchRestoreKeyProvidersResponse].
+ * 
+ * Restores apply per id in order (see [RestoreKeyProvider]); a
+ * failure leaves the earlier restores in place.
+ */
+export interface BatchRestoreKeyProviders {
+	/** The key provider IDs */
+	ids: KeyProviderId[];
+}
+
+/**
+ * Batch restore archived nodes, each along with all its archived
+ * descendants. Response: [BatchRestoreNodesResponse].
+ * 
+ * Restores apply per id in order (see [RestoreNode]); a failure
+ * leaves the earlier restores in place. Unlike [RestoreNode], an
+ * id that is not archived is skipped instead of an error — that
+ * covers overlapping selections (a child restored along with an
+ * earlier id's subtree) but also plain active nodes. For
+ * non-admin clients, ids without filesystem write permission are
+ * silently filtered out (check the response for what actually
+ * restored), and the surviving ids may restore in a different
+ * order.
+ */
+export interface BatchRestoreNodes {
+	/** The node IDs */
+	ids: NodeId[];
+	/** Whether to interpolate secrets into returned file contents */
+	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
+}
+
+/**
+ * Batch restore archived secret providers. Admin only.
+ * Response: [BatchRestoreSecretProvidersResponse].
+ * 
+ * Restores apply per id in order (see [RestoreSecretProvider]); a
+ * failure leaves the earlier restores in place.
+ */
+export interface BatchRestoreSecretProviders {
+	/** The secret provider IDs */
+	ids: SecretProviderId[];
+}
+
+/**
+ * Batch restore archived secrets.
+ * Response: [BatchRestoreSecretsResponse].
+ * 
+ * Restores apply per id in order (see [RestoreSecret]); a failure
+ * leaves the earlier restores in place.
+ */
+export interface BatchRestoreSecrets {
+	/** The secret IDs */
+	ids: SecretId[];
+}
+
+/**
  * Stored as nested record field for data that requires application level encryption.
  * Implements envelope encryption, ensuring encryption master key rotation
  * doesn't require re-encrypting the data itself.
@@ -2118,6 +2275,11 @@ export interface EncryptedData {
 	 * and base64 encoded.
 	 */
 	key: string;
+	/**
+	 * Unencrypted, base64 encoded random nonce used to
+	 * encrypt the 'key' with the encryption key.
+	 * May be empty string when using external KMS.
+	 */
 	key_nonce: string;
 	/**
 	 * Encrypted using the (decrypted) field key + data_nonce,
@@ -3345,12 +3507,27 @@ export interface ListApiKeys {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+}
+
+/**
+ * List the whole archive in one request: every archived resource
+ * the client may see, across kinds, most recently archived first.
+ * Response: [ListArchiveResponse].
+ * 
+ * User clients only — devices are rejected, like the other
+ * cross-kind aggregate reads (Search, GetCounts). Each kind keeps
+ * the permission rules of its ListArchived* request: filesystems /
+ * nodes / environments / secrets narrow to the client's policies,
+ * while the provider and encryption key sections are included only
+ * for admins (omitted for everyone else, not an error).
+ */
+export interface ListArchive {
 }
 
 /**
@@ -3365,7 +3542,7 @@ export interface ListArchivedEncryptionKeys {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3385,7 +3562,7 @@ export interface ListArchivedEnvironments {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3405,7 +3582,7 @@ export interface ListArchivedFilesystemProviders {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3424,7 +3601,7 @@ export interface ListArchivedFilesystems {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3444,7 +3621,7 @@ export interface ListArchivedKeyProviders {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3469,7 +3646,7 @@ export interface ListArchivedNodes {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3489,7 +3666,7 @@ export interface ListArchivedSecretProviders {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3508,7 +3685,7 @@ export interface ListArchivedSecrets {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3526,7 +3703,7 @@ export interface ListCheckpoints {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3542,7 +3719,7 @@ export interface ListDevices {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3563,7 +3740,7 @@ export interface ListEncryptionKeys {
 	 */
 	provider?: KeyProviderId;
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3582,7 +3759,7 @@ export interface ListEnvironments {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3601,7 +3778,7 @@ export interface ListFilesystemProviders {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3617,7 +3794,7 @@ export interface ListFilesystems {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3638,7 +3815,7 @@ export interface ListGroups {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3654,7 +3831,7 @@ export interface ListKeyProviders {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3696,7 +3873,7 @@ export interface ListLogs {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3716,7 +3893,7 @@ export interface ListNodes {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3732,7 +3909,7 @@ export interface ListOnboardingKeys {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3748,7 +3925,7 @@ export interface ListPolicies {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3767,7 +3944,7 @@ export interface ListSecretMappings {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3793,7 +3970,7 @@ export interface ListSecretProviders {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3814,7 +3991,7 @@ export interface ListSecrets {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -3830,7 +4007,7 @@ export interface ListUsers {
 	 */
 	terms?: string[];
 	/**
-	 * Paginate, with `limit` items per page. Default: `50`.
+	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
@@ -5038,6 +5215,7 @@ export type ReadRequest =
 	| { type: "GetUsername", params: GetUsername }
 	| { type: "Search", params: Search }
 	| { type: "GetCounts", params: GetCounts }
+	| { type: "ListArchive", params: ListArchive }
 	| { type: "ListGroups", params: ListGroups }
 	| { type: "ListUsers", params: ListUsers }
 	| { type: "GetUser", params: GetUser }
@@ -5161,6 +5339,7 @@ export type WriteRequest =
 	| { type: "DeleteFilesystem", params: DeleteFilesystem }
 	| { type: "BatchDeleteFilesystems", params: BatchDeleteFilesystems }
 	| { type: "RestoreFilesystem", params: RestoreFilesystem }
+	| { type: "BatchRestoreFilesystems", params: BatchRestoreFilesystems }
 	| { type: "RefreshFilesystem", params: RefreshFilesystem }
 	| { type: "CreateNode", params: CreateNode }
 	| { type: "UpdateNode", params: UpdateNode }
@@ -5172,6 +5351,7 @@ export type WriteRequest =
 	| { type: "DeleteNode", params: DeleteNode }
 	| { type: "BatchDeleteNodes", params: BatchDeleteNodes }
 	| { type: "RestoreNode", params: RestoreNode }
+	| { type: "BatchRestoreNodes", params: BatchRestoreNodes }
 	| { type: "UpdateCheckpoint", params: UpdateCheckpoint }
 	| { type: "UpdateCheckpointEncryptionKey", params: UpdateCheckpointEncryptionKey }
 	| { type: "RotateCheckpointEnvelopeKey", params: RotateCheckpointEnvelopeKey }
@@ -5182,6 +5362,7 @@ export type WriteRequest =
 	| { type: "DeleteEnvironment", params: DeleteEnvironment }
 	| { type: "BatchDeleteEnvironments", params: BatchDeleteEnvironments }
 	| { type: "RestoreEnvironment", params: RestoreEnvironment }
+	| { type: "BatchRestoreEnvironments", params: BatchRestoreEnvironments }
 	| { type: "CreateSecret", params: CreateSecret }
 	| { type: "UpdateSecret", params: UpdateSecret }
 	| { type: "UpdateSecretData", params: UpdateSecretData }
@@ -5190,6 +5371,7 @@ export type WriteRequest =
 	| { type: "DeleteSecret", params: DeleteSecret }
 	| { type: "BatchDeleteSecrets", params: BatchDeleteSecrets }
 	| { type: "RestoreSecret", params: RestoreSecret }
+	| { type: "BatchRestoreSecrets", params: BatchRestoreSecrets }
 	| { type: "CreateFilesystemProvider", params: CreateFilesystemProvider }
 	| { type: "UpdateFilesystemProvider", params: UpdateFilesystemProvider }
 	| { type: "UpdateFilesystemProviderEncryptionKey", params: UpdateFilesystemProviderEncryptionKey }
@@ -5199,6 +5381,7 @@ export type WriteRequest =
 	| { type: "DeleteFilesystemProvider", params: DeleteFilesystemProvider }
 	| { type: "BatchDeleteFilesystemProviders", params: BatchDeleteFilesystemProviders }
 	| { type: "RestoreFilesystemProvider", params: RestoreFilesystemProvider }
+	| { type: "BatchRestoreFilesystemProviders", params: BatchRestoreFilesystemProviders }
 	| { type: "CreateSecretMapping", params: CreateSecretMapping }
 	| { type: "UpdateSecretMapping", params: UpdateSecretMapping }
 	| { type: "TestSecretMapping", params: TestSecretMapping }
@@ -5212,6 +5395,7 @@ export type WriteRequest =
 	| { type: "DeleteSecretProvider", params: DeleteSecretProvider }
 	| { type: "BatchDeleteSecretProviders", params: BatchDeleteSecretProviders }
 	| { type: "RestoreSecretProvider", params: RestoreSecretProvider }
+	| { type: "BatchRestoreSecretProviders", params: BatchRestoreSecretProviders }
 	| { type: "CreateKeyProvider", params: CreateKeyProvider }
 	| { type: "UpdateKeyProvider", params: UpdateKeyProvider }
 	| { type: "UpdateKeyProviderEncryptionKey", params: UpdateKeyProviderEncryptionKey }
@@ -5220,6 +5404,7 @@ export type WriteRequest =
 	| { type: "DeleteKeyProvider", params: DeleteKeyProvider }
 	| { type: "BatchDeleteKeyProviders", params: BatchDeleteKeyProviders }
 	| { type: "RestoreKeyProvider", params: RestoreKeyProvider }
+	| { type: "BatchRestoreKeyProviders", params: BatchRestoreKeyProviders }
 	| { type: "CreateEncryptionKey", params: CreateEncryptionKey }
 	| { type: "UpdateEncryptionKey", params: UpdateEncryptionKey }
 	| { type: "InitializeEncryptionKey", params: InitializeEncryptionKey }
@@ -5228,6 +5413,7 @@ export type WriteRequest =
 	| { type: "DeleteEncryptionKey", params: DeleteEncryptionKey }
 	| { type: "BatchDeleteEncryptionKeys", params: BatchDeleteEncryptionKeys }
 	| { type: "RestoreEncryptionKey", params: RestoreEncryptionKey }
+	| { type: "BatchRestoreEncryptionKeys", params: BatchRestoreEncryptionKeys }
 	| { type: "CreatePolicy", params: CreatePolicy }
 	| { type: "UpdatePolicy", params: UpdatePolicy }
 	| { type: "DeletePolicy", params: DeletePolicy }

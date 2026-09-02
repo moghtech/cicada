@@ -345,6 +345,7 @@ pub fn archived_node_list_item(
 ) -> mogh_error::Result<ArchivedNodeListItem> {
   Ok(ArchivedNodeListItem {
     node: node_list_item(r)?,
+    filesystem_name: r.try_get("filesystem_name")?,
     parent_name: r.try_get::<Option<String>, _>("parent_name")?,
     folders: r.try_get::<i64, _>("folders")? as u64,
     files: r.try_get::<i64, _>("files")? as u64,

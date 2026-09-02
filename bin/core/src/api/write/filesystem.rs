@@ -1,8 +1,9 @@
 use axum::http::StatusCode;
 use cicada_client::{
   api::write::{
-    BatchDeleteFilesystems, CreateFilesystem, DeleteFilesystem,
-    RefreshFilesystem, RestoreFilesystem, UpdateFilesystem,
+    BatchDeleteFilesystems, BatchRestoreFilesystems,
+    CreateFilesystem, DeleteFilesystem, RefreshFilesystem,
+    RestoreFilesystem, UpdateFilesystem,
   },
   entities::filesystem_provider::FilesystemProviderId,
 };
@@ -410,5 +411,46 @@ impl Resolve<WriteArgs> for RestoreFilesystem {
     )
     .await?;
     query::filesystem::restore_filesystem(self.id).await
+  }
+}
+
+//
+
+impl Resolve<WriteArgs> for BatchRestoreFilesystems {
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let ids = if client.is_admin_user() {
+      self.ids
+    } else {
+      // filter out any ids client doesn't
+      // have necessary access to
+      self
+        .ids
+        .into_iter()
+        .map(|id| async {
+          ensure_client_filesystem_permission(
+            client,
+            id.clone(),
+            true,
+          )
+          .await?;
+          Result::<_, mogh_error::Error>::Ok(id)
+        })
+        .collect::<FuturesUnordered<_>>()
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+    };
+    // Restores apply per id in order; a failure leaves the earlier
+    // restores in place.
+    let mut restored = Vec::with_capacity(ids.len());
+    for id in ids {
+      restored.push(query::filesystem::restore_filesystem(id).await?);
+    }
+    Ok(restored)
   }
 }

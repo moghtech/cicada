@@ -20,6 +20,7 @@ use crate::{
 
 pub mod api_key;
 pub mod api_token;
+pub mod archive;
 pub mod checkpoint;
 pub mod counts;
 pub mod device;
@@ -61,6 +62,7 @@ pub(crate) enum ReadRequest {
   GetUsername(GetUsername),
   Search(Search),
   GetCounts(GetCounts),
+  ListArchive(ListArchive),
 
   // ==== GROUP ====
   ListGroups(ListGroups),
@@ -170,6 +172,7 @@ impl ReadRequest {
       | GetUsername(_)
       | Search(_)
       | GetCounts(_)
+      | ListArchive(_)
       | ListGroups(_)
       | ListUsers(_)
       | GetUser(_)
