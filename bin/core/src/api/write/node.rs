@@ -446,7 +446,13 @@ impl Resolve<WriteArgs> for DeleteNode {
       true,
     )
     .await?;
-    ensure_filesystem_not_managed(&node.filesystem).await?;
+    // Purging an already archived node (the second-stage delete)
+    // never touches the active tree, so it stays allowed on a
+    // managed filesystem: converting a filesystem to a source
+    // archives its local nodes, which must remain deletable.
+    if node.archived.is_none() {
+      ensure_filesystem_not_managed(&node.filesystem).await?;
+    }
     let deleted =
       query::node::delete_node(self.id, self.move_children).await?;
     let interpolation = client_interpolation(
@@ -470,7 +476,11 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
       for id in &self.ids {
         let node =
           query::node::get_node_list_item(id.clone()).await?;
-        ensure_filesystem_not_managed(&node.filesystem).await?;
+        // See DeleteNode: archived nodes purge without touching
+        // the active tree, so the managed guard does not apply.
+        if node.archived.is_none() {
+          ensure_filesystem_not_managed(&node.filesystem).await?;
+        }
       }
       self.ids
     } else {
@@ -488,7 +498,11 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
             true,
           )
           .await?;
-          ensure_filesystem_not_managed(&node.filesystem).await?;
+          // See DeleteNode: archived nodes purge without touching
+          // the active tree, so the managed guard does not apply.
+          if node.archived.is_none() {
+            ensure_filesystem_not_managed(&node.filesystem).await?;
+          }
           Result::<_, mogh_error::Error>::Ok(id)
         })
         .collect::<FuturesUnordered<_>>()

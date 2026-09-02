@@ -446,6 +446,7 @@ async fn full_db_suite(pool: PgPool) {
   secret_providers_suite().await;
   key_providers_suite().await;
   filesystem_providers_suite().await;
+  managed_archive_purge_suite().await;
   inode_allocation_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
   filesystem_key_rotation_suite(&encryption_key).await;
@@ -3233,6 +3234,230 @@ async fn filesystem_providers_suite() {
   query::encryption_key::delete_encryption_key(key_id.0)
     .await
     .unwrap();
+}
+
+/// Converting a hand-managed filesystem to a provider source
+/// archives its local nodes (the reconciler frees anything not in
+/// git). Purging those nodes from the archive must stay possible
+/// while the filesystem is managed — the not-managed guard only
+/// locks the active tree. Restores and first-stage deletes stay
+/// blocked: they mutate the synced tree.
+async fn managed_archive_purge_suite() {
+  use cicada_client::{
+    api::write::{
+      BatchDeleteNodes, CreateFilesystem, CreateNode, DeleteNode,
+      RestoreNode,
+    },
+    entities::node::{NodeId, NodeKind},
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::api::write::WriteArgs;
+  use crate::db::query::filesystem::SourceChange;
+  use crate::db::query::filesystem_provider as fp;
+  use crate::db::query::filesystem_source as fs_source;
+  use crate::db::sql::new_id;
+
+  let args = WriteArgs {
+    client: user_client("managed-archive-admin", true, Vec::new())
+      .await,
+    api_key: None,
+    token: None,
+  };
+
+  let fs = query::filesystem::create_filesystem(CreateFilesystem {
+    name: String::from("managed-archive-fs"),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+    provider: None,
+    repo: None,
+    git_ref: None,
+    subpath: None,
+  })
+  .await
+  .unwrap();
+
+  // Local nodes from before the conversion: a folder holding a
+  // file, plus two loose files.
+  let create = |parent: u64, name: &str, kind: NodeKind| {
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent,
+      name: String::from(name),
+      kind,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+  };
+  let folder = create(1, "local", NodeKind::Folder).await.unwrap();
+  let file = create(folder.inode, "config.txt", NodeKind::File)
+    .await
+    .unwrap();
+  let stray = create(1, "stray.txt", NodeKind::File).await.unwrap();
+  let stray2 = create(1, "stray2.txt", NodeKind::File).await.unwrap();
+
+  // The conversion's reconcile archives them (query layer, as the
+  // reconciler writes underneath the guard).
+  query::node::delete_node(NodeId(folder.id.0.clone()), None)
+    .await
+    .unwrap();
+  query::node::delete_node(NodeId(stray.id.0.clone()), None)
+    .await
+    .unwrap();
+  query::node::delete_node(NodeId(stray2.id.0.clone()), None)
+    .await
+    .unwrap();
+
+  // Convert to a provider source: the filesystem is now managed.
+  let provider = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      id: new_id(),
+      name: String::from("managed-archive-host"),
+      kind: cicada_client::entities::filesystem_provider::FilesystemProviderKind::Git,
+      endpoint: String::from("https://example.com"),
+      poll_interval_secs: 300,
+      token_path: None,
+      encryption_key: None,
+      credential: None,
+    },
+  )
+  .await
+  .unwrap();
+  query::filesystem::update_filesystem(
+    &cicada_client::api::write::UpdateFilesystem {
+      id: fs.id.clone(),
+      name: None,
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+      clear_source: None,
+    },
+    SourceChange::Set(fs_source::Source {
+      filesystem: fs.id.clone(),
+      provider: provider.id.clone(),
+      repo: String::from("org/managed"),
+      git_ref: None,
+      subpath: String::new(),
+      synced_commit: None,
+    }),
+  )
+  .await
+  .unwrap();
+
+  // Active-tree mutations are locked.
+  let err = CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("new-folder"),
+    perm: None,
+    kind: NodeKind::Folder,
+    checkpointing: None,
+    interpolation: None,
+    data: None,
+    checkpoint: None,
+    checkpoint_name: None,
+    checkpoint_description: None,
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  assert!(
+    format!("{err:?}").contains("sourced from filesystem provider"),
+    "{err:?}"
+  );
+
+  // A restore would push a node back into the synced tree: blocked.
+  let err = RestoreNode {
+    id: NodeId(stray.id.0.clone()),
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  assert!(
+    format!("{err:?}").contains("sourced from filesystem provider"),
+    "{err:?}"
+  );
+
+  // Purging the archived subtree never touches the synced tree:
+  // it must work on the managed filesystem.
+  let deleted = DeleteNode {
+    id: NodeId(folder.id.0.clone()),
+    move_children: None,
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(deleted.len(), 2);
+  assert!(query::node::get_node(&folder.id.0).await.is_err());
+  assert!(query::node::get_node(&file.id.0).await.is_err());
+
+  // Batch purge of archived nodes works the same way.
+  let deleted = BatchDeleteNodes {
+    ids: vec![
+      NodeId(stray.id.0.clone()),
+      NodeId(stray2.id.0.clone()),
+    ],
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(deleted.len(), 2);
+
+  // A first-stage delete (archiving an active node) still counts
+  // as a tree mutation: blocked, single and batch.
+  let active = create(1, "active.txt", NodeKind::File).await.unwrap();
+  let err = DeleteNode {
+    id: NodeId(active.id.0.clone()),
+    move_children: None,
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  assert!(
+    format!("{err:?}").contains("sourced from filesystem provider"),
+    "{err:?}"
+  );
+  let err = BatchDeleteNodes {
+    ids: vec![NodeId(active.id.0.clone())],
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  assert!(
+    format!("{err:?}").contains("sourced from filesystem provider"),
+    "{err:?}"
+  );
+
+  // Cleanup: purge the provider (releases the source), then the
+  // filesystem.
+  fp::delete_filesystem_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+  fp::delete_filesystem_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id).await.unwrap();
 }
 
 async fn inode_allocation_suite() {
