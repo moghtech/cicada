@@ -79,6 +79,9 @@ or a JWT. Every provider attribute falls back to an environment variable:
 | `jwt`        | `CICADA_JWT`         | `Authorization`, alternative to a key  |
 
 Most resources require an **admin** user. The credentials are verified at plan time.
+Provider and encryption-key reads redact connection config for non-admin users, so
+managing (or even refreshing) those resources with a non-admin key produces
+spurious diffs — use an admin key.
 
 ## Resources
 

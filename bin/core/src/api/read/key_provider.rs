@@ -9,13 +9,21 @@ use crate::{
 impl Resolve<ReadArgs> for ListKeyProviders {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    query::key_provider::list_all_key_providers(
-      &self.terms,
-      Page::api(self.limit, self.page),
-    )
-    .await
+    client.users_only()?;
+    let mut providers =
+      query::key_provider::list_all_key_providers(
+        &self.terms,
+        Page::api(self.limit, self.page),
+      )
+      .await?;
+    if !client.is_admin_user() {
+      for provider in &mut providers {
+        provider.redact_config();
+      }
+    }
+    Ok(providers)
   }
 }
 
@@ -36,8 +44,14 @@ impl Resolve<ReadArgs> for ListArchivedKeyProviders {
 impl Resolve<ReadArgs> for GetKeyProvider {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    query::key_provider::get_key_provider(&self.id.0).await
+    client.users_only()?;
+    let mut provider =
+      query::key_provider::get_key_provider(&self.id.0).await?;
+    if !client.is_admin_user() {
+      provider.redact_config();
+    }
+    Ok(provider)
   }
 }

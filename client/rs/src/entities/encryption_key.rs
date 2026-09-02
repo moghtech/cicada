@@ -59,6 +59,18 @@ pub struct EncryptionKeyEntity {
   pub updated_at: Iso8601Timestamp,
 }
 
+impl EncryptionKeyEntity {
+  /// Strip the connection config for non-admin readers, keeping
+  /// identity and status (id, name, kind, provider linkage,
+  /// initialized / default / archived): everything the UI needs
+  /// to resolve references and render selectors. Full records are
+  /// admin-only. New fields must be classified here deliberately.
+  pub fn redact_config(&mut self) {
+    self.path = None;
+    self.key_id = None;
+  }
+}
+
 /// Record fields are encrypted by storing them as [EncryptedData] type.
 /// These keys are themselves encrypted using an [EncryptionKeyRecord],
 /// which can point to an in-memory key or a remote KMS.

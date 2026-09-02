@@ -45,6 +45,8 @@ Policies are additive — a client's effective access is the union of all enable
 
 Everything *not* covered by policies — managing users, devices, policies themselves, onboarding keys, [encryption keys](./encryption.md), and [checkpoints](./checkpoints.md) — is reserved for admins.
 
+Instance metadata — encryption keys, key providers, secret providers, and filesystem providers — sits in a middle read tier. Any **user** can list them and resolve their names (a filesystem's key selector, a mapping's provider link), but non-admins see identity and status only: connection config (endpoints, credential references, key file paths) comes back blank, and the full records are admin-only. [Secret mappings](./secrets.md) instead follow their environment: a user sees exactly the mappings of environments their policies grant. Devices and onboarding keys can read none of this — periphery consumes rendered content, never provider topology. The one deliberate exception: a *granted* sourced filesystem's record carries its repo link (provider endpoint + repo path) — metadata of an entity the client was explicitly granted, and never a credential.
+
 ## Example: separating duties
 
 ```

@@ -28,8 +28,10 @@ impl Resolve<ReadArgs> for ListArchivedEncryptionKeys {
 impl Resolve<ReadArgs> for ListEncryptionKeys {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    client.users_only()?;
+    let redact = !client.is_admin_user();
     let keys = query::encryption_key::list_all_encryption_keys(
       &self.terms,
       Page::api(self.limit, self.page),
@@ -37,7 +39,13 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
     )
     .await?
     .into_iter()
-    .map(convert_encryption_key)
+    .map(|key| {
+      let mut key = convert_encryption_key(key);
+      if redact {
+        key.redact_config();
+      }
+      key
+    })
     .collect();
     Ok(keys)
   }
@@ -48,11 +56,16 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
 impl Resolve<ReadArgs> for GetEncryptionKey {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    client.users_only()?;
     let key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
-    Ok(convert_encryption_key(key))
+    let mut key = convert_encryption_key(key);
+    if !client.is_admin_user() {
+      key.redact_config();
+    }
+    Ok(key)
   }
 }
 

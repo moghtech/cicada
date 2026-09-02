@@ -14,6 +14,9 @@ impl Resolve<ReadArgs> for Search {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // Search spans every category, including the instance
+    // metadata devices are refused on — a UI surface, users only.
+    client.users_only()?;
     // Admins search everything. Others only see filesystems /
     // nodes their policies grant, and no policies at all. The
     // narrowing happens inside the search queries, before the per
@@ -40,6 +43,27 @@ impl Resolve<ReadArgs> for Search {
     for environment in &mut response.environments {
       environment.read = access.can_read(&environment.id);
       environment.write = access.can_write(&environment.id);
+    }
+    // The same tier the direct reads apply: non-admins get the
+    // metadata families with connection config redacted, and only
+    // the mappings of their granted environments. Search results
+    // must never serve more than the list endpoints do.
+    if !client.is_admin_user() {
+      for key in &mut response.encryption_keys {
+        key.redact_config();
+      }
+      for provider in &mut response.key_providers {
+        provider.redact_config();
+      }
+      for provider in &mut response.secret_providers {
+        provider.redact_config();
+      }
+      for provider in &mut response.filesystem_providers {
+        provider.redact_config();
+      }
+      response
+        .secret_mappings
+        .retain(|mapping| access.can_read(&mapping.environment));
     }
     Ok(response)
   }

@@ -41,20 +41,28 @@ pub(crate) fn environment_name_col(table: &str) -> String {
   )
 }
 
+/// `granted` scopes the listing to those environments (a
+/// non-admin's policy grants) — applied in SQL, before paging and
+/// terms, so a permission filter can neither underfill pages nor
+/// leak the existence of ungranted rows through paging gaps.
+/// None: no scoping (admin).
 pub async fn list_all_secret_mappings(
   terms: &[String],
   page: Page,
   provider: Option<&SecretProviderId>,
   environment: Option<&EnvironmentId>,
+  granted: Option<Vec<Uuid>>,
 ) -> mogh_error::Result<Vec<SecretMappingRecord>> {
   let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("name", 5, terms);
+  let terms_sql = terms_clause("name", 6, terms);
   let environment_name = environment_name_col("secret_mappings");
   bind_terms(
     query_dyn(format!(
       "SELECT *, {environment_name} FROM secret_mappings \
       WHERE ($3::uuid IS NULL OR provider_id = $3) \
-        AND ($4::uuid IS NULL OR environment_id = $4){terms_sql} \
+        AND ($4::uuid IS NULL OR environment_id = $4) \
+        AND ($5::uuid[] IS NULL OR environment_id = ANY($5))\
+        {terms_sql} \
       ORDER BY environment_id, position ASC, created_at ASC, \
         LOWER(name), name \
       LIMIT NULLIF($1, 0) OFFSET $2"
@@ -62,7 +70,8 @@ pub async fn list_all_secret_mappings(
     .bind(limit)
     .bind(offset)
     .bind(provider.map(id_uuid).transpose()?)
-    .bind(environment.map(id_uuid).transpose()?),
+    .bind(environment.map(id_uuid).transpose()?)
+    .bind(granted),
     terms,
   )
   .fetch_all(pool())
@@ -73,12 +82,18 @@ pub async fn list_all_secret_mappings(
   .collect()
 }
 
-/// Secret mapping count.
-pub async fn count_secret_mappings() -> mogh_error::Result<i64> {
+/// Secret mapping count, scoped to `environments` when given (a
+/// non-admin's policy grants — a global count would be an oracle
+/// against the scoped listing).
+pub async fn count_secret_mappings(
+  environments: Option<Vec<Uuid>>,
+) -> mogh_error::Result<i64> {
   Ok(
     sqlx::query_scalar::<_, i64>(
-      "SELECT COUNT(*) FROM secret_mappings",
+      "SELECT COUNT(*) FROM secret_mappings
+       WHERE ($1::uuid[] IS NULL OR environment_id = ANY($1))",
     )
+    .bind(environments)
     .fetch_one(pool())
     .await
     .context("Failed to count secret mappings")?,

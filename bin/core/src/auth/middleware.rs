@@ -72,6 +72,16 @@ impl Client {
     }
   }
 
+  /// Only user clients (admin or not): devices and onboarding
+  /// keys are refused. Guards the instance-metadata reads
+  /// (providers, encryption keys, secret mappings) that devices
+  /// have no business enumerating — periphery consumes rendered
+  /// content, never provider topology.
+  pub fn users_only(&self) -> mogh_error::Result<()> {
+    self.not_device()?;
+    self.not_onboarding_key()
+  }
+
   pub fn into_user(self) -> mogh_error::Result<UserEntity> {
     if let Client::User(user) = self {
       Ok(user)

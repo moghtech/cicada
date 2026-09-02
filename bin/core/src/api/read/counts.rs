@@ -16,8 +16,15 @@ impl Resolve<ReadArgs> for GetCounts {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // A dashboard surface: devices and onboarding keys have no
+    // use for instance-wide counts (and count families their
+    // reads are refused on).
+    client.users_only()?;
     // Non admin clients only count the filesystems their policies
-    // grant, matching what ListFilesystems shows them.
+    // grant, matching what ListFilesystems shows them — and only
+    // the secret mappings of their granted environments, matching
+    // ListSecretMappings (a global count would be an oracle
+    // against the scoped listing).
     let filesystems = if client.is_admin_user() {
       None
     } else {
@@ -28,6 +35,9 @@ impl Resolve<ReadArgs> for GetCounts {
         .collect::<HashSet<_>>();
       Some(ids_uuid(&ids.into_iter().collect::<Vec<_>>())?)
     };
+    let granted_environments =
+      crate::api::read::secret_mapping::granted_environments(client)
+        .await?;
     let (
       filesystems,
       environments,
@@ -43,7 +53,9 @@ impl Resolve<ReadArgs> for GetCounts {
       query::secret::count_secrets(),
       query::secret_provider::count_secret_providers(),
       query::filesystem_provider::count_filesystem_providers(),
-      query::secret_mapping::count_secret_mappings(),
+      query::secret_mapping::count_secret_mappings(
+        granted_environments
+      ),
       query::encryption_key::count_encryption_keys(),
       query::key_provider::count_key_providers(),
     )?;

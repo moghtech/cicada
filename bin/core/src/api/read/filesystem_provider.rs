@@ -9,13 +9,21 @@ use crate::{
 impl Resolve<ReadArgs> for ListFilesystemProviders {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    query::filesystem_provider::list_all_filesystem_providers(
-      &self.terms,
-      Page::api(self.limit, self.page),
-    )
-    .await
+    client.users_only()?;
+    let mut providers =
+      query::filesystem_provider::list_all_filesystem_providers(
+        &self.terms,
+        Page::api(self.limit, self.page),
+      )
+      .await?;
+    if !client.is_admin_user() {
+      for provider in &mut providers {
+        provider.redact_config();
+      }
+    }
+    Ok(providers)
   }
 }
 
@@ -36,9 +44,17 @@ impl Resolve<ReadArgs> for ListArchivedFilesystemProviders {
 impl Resolve<ReadArgs> for GetFilesystemProvider {
   async fn resolve(
     self,
-    _: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    query::filesystem_provider::get_filesystem_provider(&self.id.0)
-      .await
+    client.users_only()?;
+    let mut provider =
+      query::filesystem_provider::get_filesystem_provider(
+        &self.id.0,
+      )
+      .await?;
+    if !client.is_admin_user() {
+      provider.redact_config();
+    }
+    Ok(provider)
   }
 }

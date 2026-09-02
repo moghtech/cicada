@@ -76,6 +76,20 @@ pub struct FilesystemProviderRecord {
   pub updated_at: Iso8601Timestamp,
 }
 
+impl FilesystemProviderRecord {
+  /// Strip the connection config for non-admin readers, keeping
+  /// identity and status (id, name, kind, credential_set,
+  /// encryption key linkage, last_sync): everything the UI needs
+  /// to resolve references and render selectors. `endpoint`
+  /// becomes an empty string (kept a plain String for a stable
+  /// wire shape). Full records are admin-only. New fields must be
+  /// classified here deliberately.
+  pub fn redact_config(&mut self) {
+    self.endpoint = String::new();
+    self.token_path = None;
+  }
+}
+
 #[typeshare(serialized_as = "string")]
 #[derive(
   Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize,
