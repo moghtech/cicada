@@ -292,8 +292,7 @@ async fn handler(
   token: Option<Extension<TokenSession>>,
   Json(request): Json<ReadRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
-  dispatch(request, client, token.map(|Extension(token)| token))
-    .await
+  dispatch(request, client, token.map(|Extension(token)| token)).await
 }
 
 /// Transport-agnostic read dispatch: auditing and resolution for

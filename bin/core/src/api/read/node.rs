@@ -5,7 +5,10 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page},
+  db::{
+    query,
+    sql::{Page, Sort},
+  },
   encryption::decrypt_node,
   permission::{
     client_interpolation, ensure_client_filesystem_permission,
@@ -28,6 +31,7 @@ impl Resolve<ReadArgs> for ListNodes {
       self.parent,
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
     )
     .await
   }

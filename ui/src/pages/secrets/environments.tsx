@@ -11,6 +11,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { Badge, Group, List, Text } from "@mantine/core";
+import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -23,7 +24,10 @@ const EnvironmentsPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.EnvironmentSortBy),
+    });
   const { data } = useRead("ListEnvironments", params, {
     placeholderData: keepPreviousData,
   });
@@ -52,8 +56,9 @@ const EnvironmentsPage = () => {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="environments-table-v1"
+        tableKey="environments-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -63,6 +68,7 @@ const EnvironmentsPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.EnvironmentSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <EnvironmentLink
@@ -72,10 +78,13 @@ const EnvironmentsPage = () => {
             ),
           },
           {
+            // The key column shows the key's name, which lives on
+            // another table: no server sort key, so not sortable.
             header: ({ column }) => (
               <SortableHeader column={column} title="Encryption Key" />
             ),
             accessorKey: "encryption_key",
+            enableSorting: false,
             cell: ({ row }) => (
               <Group gap="xs" wrap="nowrap">
                 {row.original.encryption_key && (
@@ -126,16 +135,22 @@ const EnvironmentsPage = () => {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.EnvironmentSortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
     ),
-    [data, selected],
+    [data, selected, tableSortProps],
   );
 
   return (

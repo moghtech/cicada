@@ -87,6 +87,8 @@ pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
             terms: Vec::new(),
             limit: Some(0),
             page: None,
+            sort_by: Default::default(),
+            sort_desc: None,
             provider: None,
           }) {
           Ok(filesystems) => break filesystems,

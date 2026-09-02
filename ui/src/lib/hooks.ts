@@ -13,9 +13,16 @@ import {
   type ReadResponses,
   type WriteResponses,
 } from "cicada_client";
-import { useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useDebouncedValue } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
+import type { SortingState } from "@tanstack/react-table";
 
 export function cicada_client() {
   return CicadaClient(CICADA_BASE_URL, {
@@ -153,35 +160,99 @@ export function useSetTitle(more?: string) {
 export const PAGE_SIZE = 30;
 
 /**
- * Page state for a paginated `List*` table. Spread `params` into
- * the request. `deps` are filters feeding the same query; when one
- * changes, the page resets to the first.
+ * Page + server-side sort state for a paginated `List*` table.
+ * Spread `params` into the request and `tableSortProps` into the
+ * `DataTable`. `sortKeys` are the request's sortable column ids
+ * (`Object.values(Types.XSortBy)`, which the table's sortable
+ * column ids match — a client-only column never reaches the
+ * server); they must be a per-page constant. `deps` are filters
+ * feeding the same query; when one changes, the page resets to
+ * the first. A sort change resets it in the same render, so no
+ * request goes out for a stale page of the new ordering. No
+ * sorted column means the server default order, so the table's
+ * asc -> desc -> unsorted cycle round-trips cleanly.
  */
-export function usePagination(deps: unknown[] = []) {
+export function usePagination<S extends string>({
+  sortKeys,
+  deps = [],
+}: { sortKeys?: S[]; deps?: unknown[] } = {}) {
   const [page, setPage] = useState(0);
   useEffect(() => {
     setPage(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
-  return { page, setPage, params: { limit: PAGE_SIZE, page } };
+
+  const [sort, setSort] = useState<{
+    sort_by?: S;
+    sort_desc?: boolean;
+  }>({});
+  const sortRef = useRef(sort);
+  const onSortingStateChange = useCallback(
+    (sorting: SortingState) => {
+      const s = sorting.find((s) => sortKeys?.includes(s.id as S));
+      const next = s
+        ? { sort_by: s.id as S, sort_desc: s.desc }
+        : {};
+      const prev = sortRef.current;
+      if (
+        prev.sort_by === next.sort_by &&
+        prev.sort_desc === next.sort_desc
+      ) {
+        return;
+      }
+      sortRef.current = next;
+      setSort(next);
+      setPage(0);
+    },
+    // The sort keys are a per-page constant (enum values).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+  // Stable identity, so pages can list it in the deps of a
+  // memoized table without re-rendering on every keystroke.
+  const tableSortProps = useMemo(
+    () =>
+      sortKeys ? { manualSorting: true, onSortingStateChange } : {},
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [onSortingStateChange],
+  );
+
+  return {
+    page,
+    setPage,
+    tableSortProps,
+    params: { limit: PAGE_SIZE, page, ...sort },
+  };
 }
 
 /**
- * Search + page state for a server-side `List*` table. `terms` are
- * the debounced search split on whitespace (the server matches
- * names containing every term, like `filterBySplit` did client
- * side), and the page resets when the search or a `deps` filter
- * changes. Spread `params` into the request.
+ * [usePagination] plus server-side search: `terms` are the
+ * debounced search split on whitespace (the server matches names
+ * containing every term, like `filterBySplit` did client side),
+ * and the page resets when the search changes too.
  */
-export function useListParams(deps: unknown[] = []) {
+export function useListParams<S extends string>({
+  sortKeys,
+  deps = [],
+}: { sortKeys?: S[]; deps?: unknown[] } = {}) {
   const [search, setSearch] = useState("");
   const [debounced] = useDebouncedValue(search, 200);
   const terms = useMemo(
     () => debounced.split(" ").filter(Boolean),
     [debounced],
   );
-  const { page, setPage, params } = usePagination([debounced, ...deps]);
-  return { search, setSearch, page, setPage, params: { terms, ...params } };
+  const { page, setPage, params, tableSortProps } = usePagination({
+    sortKeys,
+    deps: [debounced, ...deps],
+  });
+  return {
+    search,
+    setSearch,
+    page,
+    setPage,
+    tableSortProps,
+    params: { terms, ...params },
+  };
 }
 
 /** The option page size for search driven selector dropdowns. */

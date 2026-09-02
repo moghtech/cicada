@@ -4,6 +4,7 @@ use cicada_client::{
     encryption_key::EncryptionKeyId,
     environment::{
       ArchivedEnvironmentListItem, EnvironmentId, EnvironmentRecord,
+      EnvironmentSortBy,
     },
   },
 };
@@ -20,8 +21,9 @@ use crate::db::{
   pool,
   row::{archived_environment_list_item, environment_record},
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
-    set_fields, set_opt_fields, terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
 
@@ -40,18 +42,37 @@ pub(crate) fn unrotated_secrets_col(table: &str) -> String {
   )
 }
 
+impl SortWhitelist for EnvironmentSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      EnvironmentSortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      EnvironmentSortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
+
 pub async fn list_all_environments(
   terms: &[String],
   page: Page,
+  sort: Sort<EnvironmentSortBy>,
 ) -> mogh_error::Result<Vec<EnvironmentRecord>> {
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let terms_sql = terms_clause("name", 3, terms);
   let unrotated = unrotated_secrets_col("environments");
   bind_terms(
     query_dyn(format!(
       "SELECT *, {unrotated} FROM environments
        WHERE archived IS NULL{terms_sql}
-       ORDER BY LOWER(name), name
+       ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)

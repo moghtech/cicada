@@ -105,6 +105,26 @@ pub struct ArchivedFilesystemListItem {
   pub files: U64,
 }
 
+/// The sortable [crate::api::read::ListFilesystems] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum FilesystemSortBy {
+  /// Sort by name (case insensitive), A to Z. Default.
+  #[default]
+  Name,
+  /// Sort by source repository, A to Z with local (sourceless)
+  /// filesystems last.
+  Repo,
+  /// Sort by creation time, newest first.
+  CreatedAt,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}
+
 #[typeshare(serialized_as = "string")]
 #[derive(
   Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize,

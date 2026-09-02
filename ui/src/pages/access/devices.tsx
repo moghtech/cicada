@@ -10,6 +10,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { Badge, Group, List, Text } from "@mantine/core";
+import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
 import { useMemo, useState } from "react";
@@ -21,7 +22,10 @@ export default function DevicesPage() {
   useSetTitle("Devices");
 
   const inv = useInvalidate();
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.DeviceSortBy),
+    });
   const { data } = useRead("ListDevices", params, {
     placeholderData: keepPreviousData,
   });
@@ -58,8 +62,9 @@ export default function DevicesPage() {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="devices-table-v1"
+        tableKey="devices-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -69,6 +74,7 @@ export default function DevicesPage() {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.DeviceSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <ResourceLink
@@ -79,10 +85,13 @@ export default function DevicesPage() {
             ),
           },
           {
+            // Live websocket state, not a database column: no
+            // server sort key, so not sortable.
             header: ({ column }) => (
               <SortableHeader column={column} title="Connection" />
             ),
             accessorKey: "connected",
+            enableSorting: false,
             cell: ({ row }) =>
               row.original.connected ? (
                 <Badge variant="light" color="green" size="sm" tt="none">
@@ -100,9 +109,11 @@ export default function DevicesPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Enabled" />
+              <SortableHeader column={column} title="Enabled" sortDescFirst />
             ),
+            id: Types.DeviceSortBy.Enabled,
             accessorKey: "enabled",
+            sortDescFirst: true,
             cell: ({ row }) => (
               <EnableSwitch
                 checked={row.original.enabled}
@@ -128,24 +139,36 @@ export default function DevicesPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
+              <SortableHeader
+                column={column}
+                title="Created At"
+                sortDescFirst
+              />
             ),
+            id: Types.DeviceSortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.DeviceSortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
     ),
-    [data, selected],
+    [data, selected, tableSortProps],
   );
   return (
     <>

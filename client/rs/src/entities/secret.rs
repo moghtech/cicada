@@ -133,3 +133,22 @@ impl SecretRecord {
 pub struct SecretId(pub String);
 
 crate::resource_id!(SecretId, "secret");
+
+/// The sortable [crate::api::read::ListSecrets] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum SecretSortBy {
+  /// Sort by name (case insensitive), A to Z. Default.
+  #[default]
+  Name,
+  /// Sort by environment name, A to Z.
+  Environment,
+  /// Sort by creation time, newest first.
+  CreatedAt,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}

@@ -10,6 +10,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { Types } from "cicada_client";
 import { Badge, Group, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
@@ -24,7 +25,10 @@ const KeyProvidersPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.KeyProviderSortBy),
+    });
   const { data } = useRead("ListKeyProviders", params, {
     placeholderData: keepPreviousData,
   });
@@ -53,8 +57,9 @@ const KeyProvidersPage = () => {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="key-providers-table-v1"
+        tableKey="key-providers-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -64,6 +69,7 @@ const KeyProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.KeyProviderSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <ResourceLink
@@ -77,6 +83,7 @@ const KeyProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Kind" />
             ),
+            id: Types.KeyProviderSortBy.Kind,
             accessorKey: "kind",
             cell: ({ row }) => kindLabel(row.original.kind),
           },
@@ -84,6 +91,7 @@ const KeyProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Endpoint" />
             ),
+            id: Types.KeyProviderSortBy.Endpoint,
             accessorKey: "endpoint",
             cell: ({ row }) => (
               <Text size="sm" className="text-ellipsis" maw={340}>
@@ -107,6 +115,7 @@ const KeyProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Created At" />
             ),
+            id: Types.KeyProviderSortBy.CreatedAt,
             accessorKey: "created_at",
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
@@ -114,7 +123,7 @@ const KeyProvidersPage = () => {
         ]}
       />
     ),
-    [data, selected],
+    [data, selected, tableSortProps],
   );
 
   return (

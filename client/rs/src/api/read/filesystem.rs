@@ -5,7 +5,9 @@ use typeshare::typeshare;
 use crate::{
   api::read::CicadaReadRequest,
   entities::{
-    filesystem::{ArchivedFilesystemListItem, FilesystemRecord},
+    filesystem::{
+      ArchivedFilesystemListItem, FilesystemRecord, FilesystemSortBy,
+    },
     filesystem_provider::FilesystemProviderId,
   },
 };
@@ -42,6 +44,14 @@ pub struct ListFilesystems {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [FilesystemSortBy::Name].
+  #[serde(default)]
+  pub sort_by: FilesystemSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [FilesystemSortBy]).
+  pub sort_desc: Option<bool>,
   /// Only list filesystems sourced from this filesystem
   /// provider. Default: no source filter.
   #[serde(skip_serializing_if = "Option::is_none")]

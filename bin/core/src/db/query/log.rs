@@ -1,6 +1,6 @@
 use cicada_client::entities::{
   ClientType,
-  log::{LogOperation, LogRecord, LogTargetKind},
+  log::{LogOperation, LogRecord, LogSortBy, LogTargetKind},
 };
 use mogh_error::anyhow::Context as _;
 use uuid::Uuid;
@@ -8,7 +8,10 @@ use uuid::Uuid;
 use crate::db::{
   pool,
   row::log_record,
-  sql::{InsertBuilder, Page, bind_terms, query_dyn, terms_clause},
+  sql::{
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist, bind_terms,
+    query_dyn, terms_clause,
+  },
 };
 
 /// The audit log filters, already converted to database values
@@ -25,12 +28,31 @@ pub struct LogFilters {
   pub target_kinds: Vec<LogTargetKind>,
 }
 
+impl SortWhitelist for LogSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      LogSortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+      LogSortBy::Method => SortKeys {
+        keys: &["method"],
+        tiebreak: &["created_at DESC", "id DESC"],
+        natural_desc: false,
+      },
+    }
+  }
+}
+
 pub async fn list_logs(
   filters: LogFilters,
   terms: &[String],
   page: Page,
+  sort: Sort<LogSortBy>,
 ) -> mogh_error::Result<Vec<LogRecord>> {
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let operations = filters
     .operations
     .iter()
@@ -71,7 +93,7 @@ pub async fn list_logs(
   let mut query = query_dyn(format!(
     "SELECT * FROM logs \
     WHERE TRUE{clauses}{terms_sql} \
-    ORDER BY created_at DESC \
+    ORDER BY {order} \
     LIMIT NULLIF($1, 0) OFFSET $2"
   ))
   .bind(limit)

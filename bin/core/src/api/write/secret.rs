@@ -31,8 +31,8 @@ use crate::{
     secret::CreateSecretQuery,
   },
   encryption::{
-    decrypt_secret, decrypt_secrets_lossy, encrypt_data, encryption_keys,
-    rotate_envelope_key, rotate_secret_onto_key,
+    decrypt_secret, decrypt_secrets_lossy, encrypt_data,
+    encryption_keys, rotate_envelope_key, rotate_secret_onto_key,
   },
   env_file,
   permission::{

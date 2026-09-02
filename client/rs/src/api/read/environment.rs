@@ -5,7 +5,7 @@ use typeshare::typeshare;
 use crate::{
   api::read::CicadaReadRequest,
   entities::environment::{
-    ArchivedEnvironmentListItem, EnvironmentRecord,
+    ArchivedEnvironmentListItem, EnvironmentRecord, EnvironmentSortBy,
   },
 };
 
@@ -42,6 +42,14 @@ pub struct ListEnvironments {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [EnvironmentSortBy::Name].
+  #[serde(default)]
+  pub sort_by: EnvironmentSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [EnvironmentSortBy]).
+  pub sort_desc: Option<bool>,
 }
 
 /// Response for [ListEnvironments].

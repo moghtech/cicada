@@ -4,7 +4,7 @@ use cicada_client::{
     EncryptedData,
     encryption_key::EncryptionKeyId,
     environment::EnvironmentId,
-    secret::{SecretId, SecretListItem, SecretRecord},
+    secret::{SecretId, SecretListItem, SecretRecord, SecretSortBy},
   },
 };
 use mogh_error::{
@@ -21,9 +21,9 @@ use crate::db::{
   pool,
   row::{SECRET_LIST_COLS, secret_list_item, secret_record},
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms,
-    encrypted_data_update, query_dyn, set_fields, set_opt_fields,
-    terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, encrypted_data_update, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
   },
 };
 
@@ -39,25 +39,58 @@ pub(crate) fn environment_name_col(table: &str) -> String {
   )
 }
 
+impl SortWhitelist for SecretSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      SecretSortBy::Name => SortKeys {
+        keys: &["LOWER(secrets.name)", "secrets.name"],
+        tiebreak: &["secrets.environment"],
+        natural_desc: false,
+      },
+      SecretSortBy::Environment => SortKeys {
+        keys: &["LOWER(e.name)", "e.name"],
+        tiebreak: &["LOWER(secrets.name)", "secrets.name"],
+        natural_desc: false,
+      },
+      SecretSortBy::CreatedAt => SortKeys {
+        keys: &["secrets.created_at", "secrets.id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+      SecretSortBy::UpdatedAt => SortKeys {
+        keys: &["secrets.updated_at", "secrets.id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
+
 /// Secrets in the given environments, or all (in active
-/// environments) when empty.
+/// environments) when empty. Environments come in via JOIN (not
+/// the [environment_name_col] subquery) so the environment-name
+/// sort orders on the joined column instead of running the
+/// subplan once per candidate row.
 pub async fn list_secrets(
   environments: &[EnvironmentId],
   terms: &[String],
   page: Page,
+  sort: Sort<SecretSortBy>,
 ) -> mogh_error::Result<Vec<SecretListItem>> {
   let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("name", 4, terms);
-  let environment_name = environment_name_col("secrets");
+  let order = sort.order();
+  let terms_sql = terms_clause("secrets.name", 4, terms);
   bind_terms(
     query_dyn(format!(
-      "SELECT {SECRET_LIST_COLS}, {environment_name} FROM secrets
-       WHERE (cardinality($1::uuid[]) = 0 OR environment = ANY($1))
-         AND archived IS NULL
-         AND EXISTS(SELECT 1 FROM environments e
-           WHERE e.id = environment AND e.archived IS NULL)
+      "SELECT {SECRET_LIST_COLS}, e.name AS environment_name
+       FROM secrets
+       JOIN environments e ON e.id = secrets.environment
+       WHERE (cardinality($1::uuid[]) = 0
+           OR secrets.environment = ANY($1))
+         AND secrets.archived IS NULL
+         AND e.archived IS NULL
          {terms_sql}
-       ORDER BY LOWER(name), name, environment
+       ORDER BY {order}
        LIMIT NULLIF($2, 0) OFFSET $3"
     ))
     .bind(ids_uuid(environments)?)

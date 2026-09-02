@@ -3,7 +3,10 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page},
+  db::{
+    query,
+    sql::{Page, Sort},
+  },
   ws::registry,
 };
 
@@ -16,6 +19,7 @@ impl Resolve<ReadArgs> for ListDevices {
     let mut devices = query::device::list_all_devices(
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
     )
     .await?;
     for device in &mut devices {

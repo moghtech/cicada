@@ -242,3 +242,25 @@ pub enum NodeKind {
 pub struct NodeId(pub String);
 
 crate::resource_id!(NodeId, "node");
+
+/// The sortable [crate::api::read::ListNodes] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum NodeSortBy {
+  /// Sort by name (case insensitive), A to Z. Default.
+  /// Folders group before files, as with every other sort.
+  #[default]
+  Name,
+  /// Sort by kind. This is the one sort controlling the
+  /// folders-before-files grouping: descending (the
+  /// default) groups folders first, ascending files first.
+  Kind,
+  /// Sort by creation time, newest first.
+  CreatedAt,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}

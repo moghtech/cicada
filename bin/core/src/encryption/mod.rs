@@ -229,6 +229,7 @@ pub async fn initialize_encryption_keys() {
   let keys = match query::encryption_key::list_all_encryption_keys(
     &[],
     Page::ALL,
+    Default::default(),
     None,
   )
   .await
@@ -798,10 +799,7 @@ impl RotationTally {
     match result {
       Ok(()) => *moved += 1,
       Err(e) => {
-        warn!(
-          "Failed to rotate {noun} '{name}' | {:#}",
-          e.error
-        );
+        warn!("Failed to rotate {noun} '{name}' | {:#}", e.error);
         self.failed += 1;
         if self.first_error.is_none() {
           self.first_error = Some(
@@ -872,10 +870,8 @@ pub async fn rotate_key_contents(
   }
 
   for secret in
-    query::encryption_key::list_secret_records_by_encryption_key(
-      from,
-    )
-    .await?
+    query::encryption_key::list_secret_records_by_encryption_key(from)
+      .await?
   {
     let Some(data) = secret.data else { continue };
     let result = async {

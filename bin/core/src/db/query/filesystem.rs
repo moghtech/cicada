@@ -3,6 +3,7 @@ use cicada_client::{
   entities::{
     filesystem::{
       ArchivedFilesystemListItem, FilesystemId, FilesystemRecord,
+      FilesystemSortBy,
     },
     filesystem_provider::FilesystemProviderId,
   },
@@ -23,8 +24,9 @@ use crate::db::{
   pool,
   row::{archived_filesystem_list_item, filesystem_record},
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
-    set_fields, set_opt_fields, terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
 
@@ -55,21 +57,50 @@ pub(crate) fn unrotated_nodes_col(table: &str) -> String {
   )
 }
 
+impl SortWhitelist for FilesystemSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      FilesystemSortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      FilesystemSortBy::Repo => SortKeys {
+        keys: &["repo"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: false,
+      },
+      FilesystemSortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+      FilesystemSortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
+
 pub async fn list_all_filesystems(
   terms: &[String],
   page: Page,
+  sort: Sort<FilesystemSortBy>,
   provider: Option<&FilesystemProviderId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("name", 4, terms);
   let endpoint = provider_endpoint_col("filesystems");
   let unrotated = unrotated_nodes_col("filesystems");
+  let order = sort.order();
   bind_terms(
     query_dyn(format!(
       "SELECT *, {endpoint}, {unrotated} FROM filesystems
        WHERE archived IS NULL
          AND ($3::uuid IS NULL OR provider = $3){terms_sql}
-       ORDER BY LOWER(name), name
+       ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)

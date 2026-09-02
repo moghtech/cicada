@@ -5,10 +5,7 @@
 //! back. See [cicada_client::api::ws] for the wire protocol.
 
 use std::{
-  collections::HashSet,
-  net::SocketAddr,
-  sync::Arc,
-  time::Duration,
+  collections::HashSet, net::SocketAddr, sync::Arc, time::Duration,
 };
 
 use axum::{
@@ -23,9 +20,7 @@ use cicada_client::api::ws::{
   CoreWsFrame, DeviceWsFrame, MountInfo, WS_CLOSE_PROTOCOL_MISMATCH,
   WS_PROTOCOL, WsHello, WsRequest, WsResponse, WsWelcome,
 };
-use futures_util::{
-  SinkExt as _, StreamExt as _, stream::SplitSink,
-};
+use futures_util::{SinkExt as _, StreamExt as _, stream::SplitSink};
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
@@ -90,15 +85,12 @@ async fn handler(
         .status_code(StatusCode::FORBIDDEN),
     );
   };
-  let remote_addr = connect_info
-    .map(|Extension(ConnectInfo(addr))| addr);
+  let remote_addr =
+    connect_info.map(|Extension(ConnectInfo(addr))| addr);
   Ok(ws.on_upgrade(move |socket| async move {
     let device_repr = format!("{} ({})", device.name, device.id.0);
     if let Err(e) = connection(socket, device, remote_addr).await {
-      debug!(
-        "DEVICE WS | {device_repr} | closed: {:#}",
-        e.error
-      );
+      debug!("DEVICE WS | {device_repr} | closed: {:#}", e.error);
     }
   }))
 }
@@ -111,24 +103,22 @@ async fn connection(
   let (mut sink, mut stream) = socket.split();
 
   // The handshake: Hello (with protocol check) then Welcome.
-  let hello =
-    match tokio::time::timeout(
-      HELLO_TIMEOUT,
-      read_hello(&mut stream),
-    )
-    .await
-    {
-      Ok(Ok(hello)) => hello,
-      Ok(Err(e)) => return Err(e),
-      Err(_) => {
-        // Bounded like every other sink await: a peer that stops
-        // reading right after the upgrade must not pin this task
-        // (nothing is registered yet, so nothing could kick it).
-        let _ =
-          tokio::time::timeout(SEND_TIMEOUT, sink.close()).await;
-        return Err(anyhow!("No Hello within timeout").into());
-      }
-    };
+  let hello = match tokio::time::timeout(
+    HELLO_TIMEOUT,
+    read_hello(&mut stream),
+  )
+  .await
+  {
+    Ok(Ok(hello)) => hello,
+    Ok(Err(e)) => return Err(e),
+    Err(_) => {
+      // Bounded like every other sink await: a peer that stops
+      // reading right after the upgrade must not pin this task
+      // (nothing is registered yet, so nothing could kick it).
+      let _ = tokio::time::timeout(SEND_TIMEOUT, sink.close()).await;
+      return Err(anyhow!("No Hello within timeout").into());
+    }
+  };
   if hello.protocol != WS_PROTOCOL {
     let _ = send_message(
       &mut sink,
@@ -215,18 +205,17 @@ async fn connection(
 /// The first application frame must be Hello. Control frames
 /// (ping / pong) may interleave.
 async fn read_hello(
-  stream: &mut (impl futures_util::Stream<
-    Item = Result<Message, axum::Error>,
-  > + Unpin),
+  stream: &mut (
+         impl futures_util::Stream<Item = Result<Message, axum::Error>>
+         + Unpin
+       ),
 ) -> mogh_error::Result<WsHello> {
   loop {
     match stream.next().await {
       Some(Ok(Message::Text(text))) => {
         return match serde_json::from_str::<DeviceWsFrame>(&text) {
           Ok(DeviceWsFrame::Hello(hello)) => Ok(hello),
-          Ok(_) => {
-            Err(anyhow!("First frame must be Hello").into())
-          }
+          Ok(_) => Err(anyhow!("First frame must be Hello").into()),
           Err(e) => {
             Err(anyhow!("Unparseable first frame: {e}").into())
           }
@@ -238,9 +227,7 @@ async fn read_hello(
       }
       Some(Err(e)) => return Err(anyhow!(e).into()),
       None => {
-        return Err(
-          anyhow!("Connection closed before Hello").into(),
-        );
+        return Err(anyhow!("Connection closed before Hello").into());
       }
     }
   }
@@ -251,14 +238,12 @@ async fn reader(
   conn: &Arc<DeviceConnection>,
   device: &cicada_client::entities::device::DeviceRecord,
 ) {
-  let semaphore =
-    Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+  let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
   let mut recheck = tokio::time::interval(RECHECK_INTERVAL);
   recheck
     .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
   recheck.tick().await; // the immediate first tick
-  let mut deadline =
-    tokio::time::Instant::now() + LIVENESS_TIMEOUT;
+  let mut deadline = tokio::time::Instant::now() + LIVENESS_TIMEOUT;
   // When the last (repeat) Hello was accepted, for throttling.
   let mut last_hello: Option<tokio::time::Instant> = None;
   loop {
@@ -476,8 +461,8 @@ async fn response_frame(
         };
       }
     };
-  let body = serde_json::from_slice::<Value>(&bytes)
-    .unwrap_or_else(|_| {
+  let body =
+    serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
       Value::String(String::from_utf8_lossy(&bytes).into_owned())
     });
   WsResponse {
@@ -617,8 +602,7 @@ async fn send_message(
   sink: &mut SplitSink<WebSocket, Message>,
   message: Message,
 ) -> Result<(), ()> {
-  match tokio::time::timeout(SEND_TIMEOUT, sink.send(message)).await
-  {
+  match tokio::time::timeout(SEND_TIMEOUT, sink.send(message)).await {
     Ok(Ok(())) => Ok(()),
     Ok(Err(_)) => Err(()),
     Err(_) => {
@@ -706,9 +690,7 @@ mod tests {
   use super::*;
 
   fn text(frame: &DeviceWsFrame) -> Result<Message, axum::Error> {
-    Ok(Message::Text(
-      serde_json::to_string(frame).unwrap().into(),
-    ))
+    Ok(Message::Text(serde_json::to_string(frame).unwrap().into()))
   }
 
   fn hello_frame() -> DeviceWsFrame {

@@ -6,7 +6,9 @@ use crate::{
   api::read::CicadaReadRequest,
   entities::{
     environment::EnvironmentId,
-    secret_mapping::{SecretMappingId, SecretMappingRecord},
+    secret_mapping::{
+      SecretMappingId, SecretMappingRecord, SecretMappingSortBy,
+    },
     secret_provider::SecretProviderId,
   },
 };
@@ -44,6 +46,14 @@ pub struct ListSecretMappings {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [SecretMappingSortBy::Position].
+  #[serde(default)]
+  pub sort_by: SecretMappingSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [SecretMappingSortBy]).
+  pub sort_desc: Option<bool>,
   /// Only list mappings on this secret provider.
   /// Default: no provider filter.
   #[serde(skip_serializing_if = "Option::is_none")]

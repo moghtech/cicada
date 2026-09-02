@@ -428,8 +428,9 @@ pub fn archived_environment_list_item(
 
 /// Columns for [secret_list_item] selects, excluding the
 /// data envelope (the old `OMIT data`).
-pub const SECRET_LIST_COLS: &str = "id, name, environment, description, \
-  encryption_key, archived, created_at, updated_at";
+pub const SECRET_LIST_COLS: &str = "secrets.id, secrets.name, \
+  secrets.environment, secrets.description, secrets.encryption_key, \
+  secrets.archived, secrets.created_at, secrets.updated_at";
 
 pub fn secret_list_item(
   r: &PgRow,

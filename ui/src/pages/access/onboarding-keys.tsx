@@ -11,6 +11,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { Group, List, Text } from "@mantine/core";
+import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
 import { useMemo, useState } from "react";
@@ -22,7 +23,9 @@ export default function OnboardingKeysPage() {
   useSetTitle("Onboarding");
 
   const inv = useInvalidate();
-  const { page, setPage, params } = usePagination();
+  const { page, setPage, params, tableSortProps } = usePagination({
+    sortKeys: Object.values(Types.OnboardingKeySortBy),
+  });
   const { data } = useRead("ListOnboardingKeys", params, {
     placeholderData: keepPreviousData,
   });
@@ -75,8 +78,9 @@ export default function OnboardingKeysPage() {
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       <DataTable
-        tableKey="onboarding-keys-table-v1"
+        tableKey="onboarding-keys-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -86,6 +90,7 @@ export default function OnboardingKeysPage() {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.OnboardingKeySortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <ResourceLink
@@ -112,6 +117,7 @@ export default function OnboardingKeysPage() {
             header: ({ column }) => (
               <SortableHeader column={column} title="Expires In" />
             ),
+            id: Types.OnboardingKeySortBy.ExpiresAt,
             accessorKey: "expires_at",
             cell: ({ row }) => (
               <ExpiresIn expires_at={row.original.expires_at} />
@@ -119,17 +125,29 @@ export default function OnboardingKeysPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
+              <SortableHeader
+                column={column}
+                title="Created At"
+                sortDescFirst
+              />
             ),
+            id: Types.OnboardingKeySortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.OnboardingKeySortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },

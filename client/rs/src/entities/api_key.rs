@@ -41,3 +41,27 @@ pub struct ApiKeyRecord {
 pub struct ApiKeyId(pub String);
 
 crate::resource_id!(ApiKeyId, "apikey");
+
+/// The sortable [crate::api::read::ListApiKeys] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum ApiKeySortBy {
+  /// Sort by name (case insensitive), A to Z. Default.
+  #[default]
+  Name,
+  /// Sort by the key string, A to Z.
+  Key,
+  /// Sort by enabled, enabled keys first.
+  Enabled,
+  /// Sort by expiry, soonest first with never-expiring
+  /// keys last.
+  ExpiresAt,
+  /// Sort by creation time, newest first.
+  CreatedAt,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}

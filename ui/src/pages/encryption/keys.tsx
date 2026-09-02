@@ -16,6 +16,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { Types } from "cicada_client";
 import { Badge, Group, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
@@ -29,7 +30,10 @@ const EncryptionKeysPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.EncryptionKeySortBy),
+    });
   const { data } = useRead("ListEncryptionKeys", params, {
     placeholderData: keepPreviousData,
   });
@@ -58,8 +62,9 @@ const EncryptionKeysPage = () => {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="encryption-keys-table-v1"
+        tableKey="encryption-keys-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -69,6 +74,7 @@ const EncryptionKeysPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.EncryptionKeySortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <Group gap="xs" wrap="nowrap">
@@ -85,6 +91,7 @@ const EncryptionKeysPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Kind" />
             ),
+            id: Types.EncryptionKeySortBy.Kind,
             accessorKey: "kind",
             cell: ({ row }) => fmtUpperCamelcase(row.original.kind),
           },
@@ -101,10 +108,13 @@ const EncryptionKeysPage = () => {
               ),
           },
           {
+            // Initialized comes from Core's in-memory key cache,
+            // not a database column: no server sort key.
             header: ({ column }) => (
               <SortableHeader column={column} title="Status" />
             ),
             accessorKey: "initialized",
+            enableSorting: false,
             cell: ({ row }) =>
               row.original.initialized ? (
                 <Badge color="green.8">Ready</Badge>
@@ -130,22 +140,29 @@ const EncryptionKeysPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Created At" />
             ),
+            id: Types.EncryptionKeySortBy.CreatedAt,
             accessorKey: "created_at",
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.EncryptionKeySortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
     ),
-    [data, selected],
+    [data, selected, tableSortProps],
   );
 
   return (

@@ -6,6 +6,7 @@ use crate::{
   api::read::CicadaReadRequest,
   entities::filesystem_provider::{
     FilesystemProviderId, FilesystemProviderRecord,
+    FilesystemProviderSortBy,
   },
 };
 
@@ -42,6 +43,14 @@ pub struct ListFilesystemProviders {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [FilesystemProviderSortBy::CreatedAt].
+  #[serde(default)]
+  pub sort_by: FilesystemProviderSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [FilesystemProviderSortBy]).
+  pub sort_desc: Option<bool>,
 }
 
 /// Response for [ListFilesystemProviders].

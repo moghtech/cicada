@@ -11,6 +11,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { Group, List, Text } from "@mantine/core";
+import { Types } from "cicada_client";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -23,7 +24,10 @@ const SecretProvidersPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.SecretProviderSortBy),
+    });
   const { data } = useRead("ListSecretProviders", params, {
     placeholderData: keepPreviousData,
   });
@@ -56,8 +60,9 @@ const SecretProvidersPage = () => {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="secret-providers-table-v1"
+        tableKey="secret-providers-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -67,6 +72,7 @@ const SecretProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.SecretProviderSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <ResourceLink
@@ -80,12 +86,14 @@ const SecretProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Kind" />
             ),
+            id: Types.SecretProviderSortBy.Kind,
             accessorKey: "kind",
           },
           {
             header: ({ column }) => (
               <SortableHeader column={column} title="Endpoint" />
             ),
+            id: Types.SecretProviderSortBy.Endpoint,
             accessorKey: "endpoint",
             cell: ({ row }) => (
               <Text size="sm" className="text-ellipsis" maw={340}>
@@ -97,6 +105,7 @@ const SecretProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Created At" />
             ),
+            id: Types.SecretProviderSortBy.CreatedAt,
             accessorKey: "created_at",
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
@@ -104,7 +113,7 @@ const SecretProvidersPage = () => {
         ]}
       />
     ),
-    [data, selected],
+    [data, selected, tableSortProps],
   );
 
   return (

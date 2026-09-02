@@ -9,7 +9,10 @@ use crate::{
   entities::{
     U64,
     filesystem::FilesystemId,
-    node::{ArchivedNodeListItem, NodeEntity, NodeId, NodeListItem},
+    node::{
+      ArchivedNodeListItem, NodeEntity, NodeId, NodeListItem,
+      NodeSortBy,
+    },
   },
 };
 
@@ -51,6 +54,14 @@ pub struct ListNodes {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [NodeSortBy::Name].
+  #[serde(default)]
+  pub sort_by: NodeSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [NodeSortBy]).
+  pub sort_desc: Option<bool>,
 }
 
 fn default_parent() -> u64 {

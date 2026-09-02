@@ -15,6 +15,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { Types } from "cicada_client";
 import { RowSelectionState } from "@tanstack/react-table";
 import { useMemo, useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
@@ -29,7 +30,10 @@ export default function UsersPage() {
   const client = useUser().data;
   const loginOptions = useLoginOptions().data;
   const inv = useInvalidate();
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.UserSortBy),
+    });
   const { data } = useRead("ListUsers", params, {
     placeholderData: keepPreviousData,
   });
@@ -59,8 +63,9 @@ export default function UsersPage() {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="users-table-v1"
+        tableKey="users-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -70,13 +75,16 @@ export default function UsersPage() {
             header: ({ column }) => (
               <SortableHeader column={column} title="Username" />
             ),
+            id: Types.UserSortBy.Username,
             accessorKey: "username",
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Enabled" />
+              <SortableHeader column={column} title="Enabled" sortDescFirst />
             ),
+            id: Types.UserSortBy.Enabled,
             accessorKey: "enabled",
+            sortDescFirst: true,
             cell: ({ row }) => (
               <EnableSwitch
                 checked={row.original.enabled}
@@ -89,9 +97,11 @@ export default function UsersPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Admin" />
+              <SortableHeader column={column} title="Admin" sortDescFirst />
             ),
+            id: Types.UserSortBy.Admin,
             accessorKey: "admin",
+            sortDescFirst: true,
             cell: ({ row }) => (
               <EnableSwitch
                 checked={row.original.admin}
@@ -104,9 +114,15 @@ export default function UsersPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Super Admin" />
+              <SortableHeader
+                column={column}
+                title="Super Admin"
+                sortDescFirst
+              />
             ),
+            id: Types.UserSortBy.SuperAdmin,
             accessorKey: "super_admin",
+            sortDescFirst: true,
             cell: ({ row }) => (
               <EnableSwitch
                 checked={row.original.super_admin}
@@ -133,24 +149,36 @@ export default function UsersPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
+              <SortableHeader
+                column={column}
+                title="Created At"
+                sortDescFirst
+              />
             ),
+            id: Types.UserSortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.UserSortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
     ),
-    [data, selected, client?.super_admin],
+    [data, selected, client?.super_admin, tableSortProps],
   );
   return (
     <>

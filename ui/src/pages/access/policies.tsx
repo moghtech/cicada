@@ -13,6 +13,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { Group, List, Text, TextInput } from "@mantine/core";
+import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
 import { useEffect, useMemo, useState } from "react";
@@ -22,7 +23,10 @@ export default function PoliciesPage() {
   useSetTitle("Policies");
 
   const inv = useInvalidate();
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.PolicySortBy),
+    });
   const { data } = useRead("ListPolicies", params, {
     placeholderData: keepPreviousData,
   });
@@ -57,8 +61,9 @@ export default function PoliciesPage() {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="policies-table-v1"
+        tableKey="policies-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -68,6 +73,7 @@ export default function PoliciesPage() {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.PolicySortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => {
               const [name, setName] = useState(row.original.name);
@@ -93,9 +99,11 @@ export default function PoliciesPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Enabled" />
+              <SortableHeader column={column} title="Enabled" sortDescFirst />
             ),
+            id: Types.PolicySortBy.Enabled,
             accessorKey: "enabled",
+            sortDescFirst: true,
             cell: ({ row }) => (
               <EnableSwitch
                 checked={row.original.enabled}
@@ -134,9 +142,15 @@ export default function PoliciesPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Filesystem Write" />
+              <SortableHeader
+                column={column}
+                title="Filesystem Write"
+                sortDescFirst
+              />
             ),
+            id: Types.PolicySortBy.FilesystemWrite,
             accessorKey: "filesystem_write",
+            sortDescFirst: true,
             cell: ({ row }) => (
               <EnableSwitch
                 checked={row.original.filesystem_write}
@@ -162,9 +176,15 @@ export default function PoliciesPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Secret Write" />
+              <SortableHeader
+                column={column}
+                title="Secret Write"
+                sortDescFirst
+              />
             ),
+            id: Types.PolicySortBy.SecretWrite,
             accessorKey: "secret_write",
+            sortDescFirst: true,
             cell: ({ row }) => (
               <EnableSwitch
                 checked={row.original.secret_write}
@@ -177,24 +197,36 @@ export default function PoliciesPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
+              <SortableHeader
+                column={column}
+                title="Created At"
+                sortDescFirst
+              />
             ),
+            id: Types.PolicySortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.PolicySortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
     ),
-    [data, selected],
+    [data, selected, tableSortProps],
   );
   return (
     <>

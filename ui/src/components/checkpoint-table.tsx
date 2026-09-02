@@ -22,9 +22,11 @@ export default function CheckpointTable({
   target,
   ...props
 }: CheckpointTableProps) {
-  const { search, setSearch, page, setPage, params } = useListParams([
-    JSON.stringify(target),
-  ]);
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.CheckpointSortBy),
+      deps: [JSON.stringify(target)],
+    });
   const { data } = useRead(
     "ListCheckpoints",
     { target: target!, ...params },
@@ -37,14 +39,16 @@ export default function CheckpointTable({
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="checkpoints-table-v1"
+        tableKey="checkpoints-table-v2"
         mah="max(250px, calc(100vh - 880px))"
         data={data ?? []}
+        {...tableSortProps}
         columns={[
           {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.CheckpointSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <CheckpointLink id={row.original.id} checkpoint={row.original} />
@@ -54,28 +58,41 @@ export default function CheckpointTable({
             header: ({ column }) => (
               <SortableHeader column={column} title="Description" />
             ),
+            id: Types.CheckpointSortBy.Description,
             accessorKey: "description",
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
+              <SortableHeader
+                column={column}
+                title="Created At"
+                sortDescFirst
+              />
             ),
+            id: Types.CheckpointSortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.CheckpointSortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
     ),
-    [data],
+    [data, tableSortProps],
   );
 
   if (!search && !page && !data?.length) return null;

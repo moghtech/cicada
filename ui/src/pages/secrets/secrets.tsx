@@ -17,6 +17,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { Button, Group, List, Text } from "@mantine/core";
+import { Types } from "cicada_client";
 import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -62,9 +63,11 @@ export default function SecretsPage({
       },
       { replace: true },
     );
-  const { search, setSearch, page, setPage, params } = useListParams([
-    environments,
-  ]);
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.SecretSortBy),
+      deps: [environments],
+    });
   const { data } = useRead(
     "ListSecrets",
     { environments, ...params },
@@ -113,9 +116,10 @@ export default function SecretsPage({
     () => (
       <DataTable
         tableKey={
-          environment ? "environment-secrets-table-v1" : "secrets-table-v1"
+          environment ? "environment-secrets-table-v2" : "secrets-table-v2"
         }
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -128,6 +132,7 @@ export default function SecretsPage({
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.SecretSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <Group gap="xs" wrap="nowrap" justify="space-between">
@@ -149,6 +154,7 @@ export default function SecretsPage({
                   header: ({ column }: any) => (
                     <SortableHeader column={column} title="Environment" />
                   ),
+                  id: Types.SecretSortBy.Environment,
                   accessorKey: "environment_name",
                   cell: ({ row }: any) => (
                     <ResourceLink
@@ -172,10 +178,13 @@ export default function SecretsPage({
             ),
           },
           {
+            // The key column shows the key's name, which lives on
+            // another table: no server sort key, so not sortable.
             header: ({ column }) => (
               <SortableHeader column={column} title="Encryption Key" />
             ),
             accessorKey: "encryption_key",
+            enableSorting: false,
             cell: ({ row }) =>
               row.original.encryption_key ? (
                 <ResourceLink
@@ -232,17 +241,29 @@ export default function SecretsPage({
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
+              <SortableHeader
+                column={column}
+                title="Created At"
+                sortDescFirst
+              />
             ),
+            id: Types.SecretSortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.SecretSortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
@@ -250,7 +271,7 @@ export default function SecretsPage({
       />
     ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [data, selected, environmentAccess],
+    [data, selected, environmentAccess, tableSortProps],
   );
 
   return (

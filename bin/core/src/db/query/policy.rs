@@ -5,7 +5,7 @@ use cicada_client::{
   entities::{
     environment::EnvironmentId,
     filesystem::FilesystemId,
-    policy::{PolicyId, PolicyRecord},
+    policy::{PolicyId, PolicyRecord, PolicySortBy},
   },
 };
 use mogh_error::{
@@ -21,8 +21,9 @@ use crate::{
     pool,
     row::policy_record,
     sql::{
-      InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
-      set_fields, set_opt_fields, terms_clause,
+      InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+      UpdateBuilder, bind_terms, query_dyn, set_fields,
+      set_opt_fields, terms_clause,
     },
   },
 };
@@ -148,20 +149,59 @@ async fn replace_environments(
   Ok(())
 }
 
+impl SortWhitelist for PolicySortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      PolicySortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      PolicySortBy::Enabled => SortKeys {
+        keys: &["enabled"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: true,
+      },
+      PolicySortBy::FilesystemWrite => SortKeys {
+        keys: &["filesystem_write"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: true,
+      },
+      PolicySortBy::SecretWrite => SortKeys {
+        keys: &["secret_write"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: true,
+      },
+      PolicySortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+      PolicySortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
+
 pub async fn list_all_policies(
   terms: &[String],
   page: Page,
+  sort: Sort<PolicySortBy>,
 ) -> mogh_error::Result<Vec<PolicyRecord>> {
   let mut conn = pool()
     .acquire()
     .await
     .context("Failed to acquire database connection")?;
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let terms_sql = terms_clause("name", 3, terms);
   let rows = bind_terms(
     query_dyn(format!(
       "SELECT * FROM policies WHERE TRUE{terms_sql}
-       ORDER BY LOWER(name), name
+       ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)

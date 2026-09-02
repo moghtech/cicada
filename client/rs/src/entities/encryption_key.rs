@@ -231,3 +231,24 @@ impl EncryptionKeyKind {
     }
   }
 }
+
+/// The sortable [crate::api::read::ListEncryptionKeys] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum EncryptionKeySortBy {
+  /// Sort by creation time, oldest first. Default
+  /// (the previous fixed ordering of this listing).
+  #[default]
+  CreatedAt,
+  /// Sort by name (case insensitive), A to Z.
+  Name,
+  /// Sort by kind (Memory / Disk / Database / OvhKms /
+  /// Barbican / Vault).
+  Kind,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}

@@ -158,3 +158,23 @@ pub enum KeyProviderKind {
   /// when a role id is configured.
   Vault,
 }
+
+/// The sortable [crate::api::read::ListKeyProviders] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum KeyProviderSortBy {
+  /// Sort by creation time, oldest first. Default
+  /// (the previous fixed ordering of this listing).
+  #[default]
+  CreatedAt,
+  /// Sort by name (case insensitive), A to Z.
+  Name,
+  /// Sort by kind (OvhKms / Barbican / Vault).
+  Kind,
+  /// Sort by endpoint, A to Z.
+  Endpoint,
+}

@@ -101,9 +101,7 @@ impl PendingEvents {
         if ids.is_empty() {
           self.coarse_environments = true;
         } else {
-          self
-            .environments
-            .extend(ids.iter().map(|id| id.0.clone()));
+          self.environments.extend(ids.iter().map(|id| id.0.clone()));
         }
       }
       ChangeEvent::AllChanged => self.all = true,
@@ -131,9 +129,8 @@ impl PendingEvents {
     }
     if std::mem::take(&mut self.coarse_environments) {
       self.environments.clear();
-      events.push(ChangeEvent::EnvironmentsChanged {
-        ids: Vec::new(),
-      });
+      events
+        .push(ChangeEvent::EnvironmentsChanged { ids: Vec::new() });
     } else if !self.environments.is_empty() {
       events.push(ChangeEvent::EnvironmentsChanged {
         ids: self.environments.drain().map(EnvironmentId).collect(),
@@ -241,9 +238,7 @@ impl DeviceConnection {
 /// the same device (newest wins: a restarted periphery must get in
 /// past its own half-dead old session).
 pub fn insert(conn: Arc<DeviceConnection>) {
-  if let Some(old) =
-    REGISTRY.insert(conn.device.id.0.clone(), conn)
-  {
+  if let Some(old) = REGISTRY.insert(conn.device.id.0.clone(), conn) {
     old.cancel(Some("superseded by a newer connection"));
   }
 }
@@ -357,8 +352,7 @@ pub fn note_device_seen(device: &DeviceRecord) -> bool {
     let id = device.id.clone();
     tokio::spawn(async move {
       if let Err(e) =
-        crate::db::query::device::set_device_last_seen(&id, now)
-          .await
+        crate::db::query::device::set_device_last_seen(&id, now).await
       {
         warn!(
           "Failed to persist last_seen for device {}: {:#}",
@@ -408,7 +402,10 @@ mod tests {
     permitted_environments: &[&str],
   ) -> Interest {
     Interest {
-      filesystems: filesystems.iter().map(|s| s.to_string()).collect(),
+      filesystems: filesystems
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
       environments: environments
         .iter()
         .map(|s| s.to_string())
@@ -429,7 +426,10 @@ mod tests {
 
   fn env_event(ids: &[&str]) -> ChangeEvent {
     ChangeEvent::EnvironmentsChanged {
-      ids: ids.iter().map(|id| EnvironmentId(id.to_string())).collect(),
+      ids: ids
+        .iter()
+        .map(|id| EnvironmentId(id.to_string()))
+        .collect(),
     }
   }
 

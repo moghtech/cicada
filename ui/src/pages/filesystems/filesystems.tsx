@@ -23,7 +23,10 @@ export default function FilesystemsPage() {
 
   const inv = useInvalidate();
 
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.FilesystemSortBy),
+    });
   const { data } = useRead("ListFilesystems", params, {
     placeholderData: keepPreviousData,
   });
@@ -52,8 +55,9 @@ export default function FilesystemsPage() {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="filesystems-table-v1"
+        tableKey="filesystems-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -63,6 +67,7 @@ export default function FilesystemsPage() {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.FilesystemSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <ResourceLink
@@ -76,15 +81,21 @@ export default function FilesystemsPage() {
             header: ({ column }) => (
               <SortableHeader column={column} title="Source" />
             ),
-            id: "source",
+            id: Types.FilesystemSortBy.Repo,
+            // The accessor's value is unused under manualSorting,
+            // but getCanSort() requires one: without it the header
+            // renders unsortable.
             accessorFn: (row) => row.repo ?? "",
             cell: ({ row }) => <SourceCell filesystem={row.original} />,
           },
           {
+            // The key column shows the key's name, which lives on
+            // another table: no server sort key, so not sortable.
             header: ({ column }) => (
               <SortableHeader column={column} title="Encryption Key" />
             ),
             accessorKey: "encryption_key",
+            enableSorting: false,
             cell: ({ row }) => (
               <Group gap="xs" wrap="nowrap">
                 {row.original.encryption_key && (
@@ -103,24 +114,36 @@ export default function FilesystemsPage() {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
+              <SortableHeader
+                column={column}
+                title="Created At"
+                sortDescFirst
+              />
             ),
+            id: Types.FilesystemSortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.FilesystemSortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
     ),
-    [data, selected],
+    [data, selected, tableSortProps],
   );
 
   return (

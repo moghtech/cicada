@@ -8,7 +8,7 @@ use crate::{
   api::read::ReadArgs,
   db::{
     query::{self, log::LogFilters},
-    sql::Page,
+    sql::{Page, Sort},
   },
 };
 
@@ -43,6 +43,7 @@ impl Resolve<ReadArgs> for ListLogs {
       },
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
     )
     .await
   }

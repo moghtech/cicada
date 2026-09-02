@@ -44,3 +44,26 @@ pub struct PolicyRecord {
 pub struct PolicyId(pub String);
 
 crate::resource_id!(PolicyId, "policy");
+
+/// The sortable [crate::api::read::ListPolicies] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum PolicySortBy {
+  /// Sort by name (case insensitive), A to Z. Default.
+  #[default]
+  Name,
+  /// Sort by enabled, enabled policies first.
+  Enabled,
+  /// Sort by filesystem write access, writers first.
+  FilesystemWrite,
+  /// Sort by secret write access, writers first.
+  SecretWrite,
+  /// Sort by creation time, newest first.
+  CreatedAt,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}

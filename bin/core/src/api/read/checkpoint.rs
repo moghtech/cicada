@@ -5,7 +5,10 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page},
+  db::{
+    query,
+    sql::{Page, Sort},
+  },
   encryption::decrypt_checkpoint,
   permission::ensure_client_checkpoint_target_permission,
 };
@@ -21,6 +24,7 @@ impl Resolve<ReadArgs> for ListCheckpoints {
       self.target,
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
     )
     .await
   }

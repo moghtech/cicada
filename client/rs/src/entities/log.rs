@@ -216,3 +216,18 @@ pub fn actor_id_prefix(kind: ClientType) -> &'static str {
     ClientType::OnboardingKey => OnboardingKeyId::PREFIX,
   }
 }
+
+/// The sortable [crate::api::read::ListLogs] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum LogSortBy {
+  /// Sort by record time, most recent first. Default.
+  #[default]
+  CreatedAt,
+  /// Sort by api method, A to Z.
+  Method,
+}

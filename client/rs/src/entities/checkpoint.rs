@@ -107,3 +107,22 @@ impl CheckpointTarget {
     }
   }
 }
+
+/// The sortable [crate::api::read::ListCheckpoints] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum CheckpointSortBy {
+  /// Sort by creation time, newest first. Default.
+  #[default]
+  CreatedAt,
+  /// Sort by name (case insensitive), A to Z.
+  Name,
+  /// Sort by description (case insensitive), A to Z.
+  Description,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}

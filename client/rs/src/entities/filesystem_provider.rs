@@ -120,3 +120,23 @@ pub enum FilesystemProviderKind {
   /// optional token) or from a local path.
   Git,
 }
+
+/// The sortable [crate::api::read::ListFilesystemProviders] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum FilesystemProviderSortBy {
+  /// Sort by creation time, oldest first. Default
+  /// (the previous fixed ordering of this listing).
+  #[default]
+  CreatedAt,
+  /// Sort by name (case insensitive), A to Z.
+  Name,
+  /// Sort by endpoint, A to Z.
+  Endpoint,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}

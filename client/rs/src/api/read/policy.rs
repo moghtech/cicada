@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-  api::read::CicadaReadRequest, entities::policy::PolicyRecord,
+  api::read::CicadaReadRequest,
+  entities::policy::{PolicyRecord, PolicySortBy},
 };
 
 //
@@ -38,6 +39,14 @@ pub struct ListPolicies {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [PolicySortBy::Name].
+  #[serde(default)]
+  pub sort_by: PolicySortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [PolicySortBy]).
+  pub sort_desc: Option<bool>,
 }
 
 /// Response for [ListPolicies].

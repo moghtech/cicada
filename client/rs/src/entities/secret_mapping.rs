@@ -106,3 +106,26 @@ pub enum SecretMappingMode {
   /// payload of the secret named `{path}{name}`).
   Path,
 }
+
+/// The sortable [crate::api::read::ListSecretMappings] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum SecretMappingSortBy {
+  /// Sort by the interpolation precedence: grouped by
+  /// environment, position chain order within it. Default
+  /// (the previous fixed ordering of this listing).
+  #[default]
+  Position,
+  /// Sort by name (case insensitive), A to Z.
+  Name,
+  /// Sort by mode (Map / Path).
+  Mode,
+  /// Sort by provider path, A to Z.
+  Path,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}

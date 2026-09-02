@@ -2,7 +2,7 @@ use cicada_client::{
   api::write::UpdateApiKey,
   entities::{
     Iso8601Timestamp,
-    api_key::{ApiKeyId, ApiKeyRecord},
+    api_key::{ApiKeyId, ApiKeyRecord, ApiKeySortBy},
     user::UserId,
   },
 };
@@ -13,23 +13,63 @@ use crate::db::{
   pool,
   row::{api_key_record, api_key_record_no_secret},
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
-    set_fields, set_opt_fields, terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
+
+impl SortWhitelist for ApiKeySortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      ApiKeySortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &["key"],
+        natural_desc: false,
+      },
+      ApiKeySortBy::Key => SortKeys {
+        keys: &["key"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      ApiKeySortBy::Enabled => SortKeys {
+        keys: &["enabled"],
+        tiebreak: &["LOWER(name)", "name", "key"],
+        natural_desc: true,
+      },
+      ApiKeySortBy::ExpiresAt => SortKeys {
+        keys: &["expires_at"],
+        tiebreak: &["LOWER(name)", "name", "key"],
+        natural_desc: false,
+      },
+      ApiKeySortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+      ApiKeySortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
 
 pub async fn list_api_keys(
   user: UserId,
   terms: &[String],
   page: Page,
+  sort: Sort<ApiKeySortBy>,
 ) -> mogh_error::Result<Vec<ApiKeyRecord>> {
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let terms_sql = terms_clause("name", 4, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT * FROM api_keys
        WHERE user_id = $1{terms_sql}
-       ORDER BY LOWER(name), name
+       ORDER BY {order}
        LIMIT NULLIF($2, 0) OFFSET $3"
     ))
     .bind(id_uuid(&user)?)

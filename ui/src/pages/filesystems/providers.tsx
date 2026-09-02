@@ -11,6 +11,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { Group, List, Text } from "@mantine/core";
+import { Types } from "cicada_client";
 import ResourceLink from "@/components/resource-link";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -23,7 +24,10 @@ const FilesystemProvidersPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.FilesystemProviderSortBy),
+    });
   const { data } = useRead("ListFilesystemProviders", params, {
     placeholderData: keepPreviousData,
   });
@@ -55,8 +59,9 @@ const FilesystemProvidersPage = () => {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="filesystem-providers-table-v1"
+        tableKey="filesystem-providers-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -66,6 +71,7 @@ const FilesystemProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.FilesystemProviderSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <ResourceLink
@@ -79,6 +85,7 @@ const FilesystemProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Endpoint" />
             ),
+            id: Types.FilesystemProviderSortBy.Endpoint,
             accessorKey: "endpoint",
             cell: ({ row }) => (
               <Text size="sm" className="text-ellipsis" maw={340}>
@@ -90,22 +97,29 @@ const FilesystemProvidersPage = () => {
             header: ({ column }) => (
               <SortableHeader column={column} title="Created At" />
             ),
+            id: Types.FilesystemProviderSortBy.CreatedAt,
             accessorKey: "created_at",
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.FilesystemProviderSortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
     ),
-    [data, selected],
+    [data, selected, tableSortProps],
   );
 
   return (

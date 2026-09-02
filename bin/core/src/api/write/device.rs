@@ -1,6 +1,6 @@
 use cicada_client::api::write::{
-  BatchDeleteDevices, CreateDevice, DeleteDevice,
-  SendDeviceCommand, SendDeviceCommandResponse, UpdateDevice,
+  BatchDeleteDevices, CreateDevice, DeleteDevice, SendDeviceCommand,
+  SendDeviceCommandResponse, UpdateDevice,
 };
 use cicada_client::api::ws::{CoreWsFrame, WsCommand};
 use mogh_resolver::Resolve;

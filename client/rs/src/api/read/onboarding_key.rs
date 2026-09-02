@@ -4,7 +4,9 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
+  entities::onboarding_key::{
+    OnboardingKeyId, OnboardingKeyRecord, OnboardingKeySortBy,
+  },
 };
 
 //
@@ -39,6 +41,14 @@ pub struct ListOnboardingKeys {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [OnboardingKeySortBy::Name].
+  #[serde(default)]
+  pub sort_by: OnboardingKeySortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [OnboardingKeySortBy]).
+  pub sort_desc: Option<bool>,
 }
 
 /// Response for [ListOnboardingKeys].

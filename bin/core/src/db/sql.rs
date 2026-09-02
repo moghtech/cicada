@@ -358,6 +358,66 @@ impl Page {
   }
 }
 
+/// The sort params shared by the `List*` apis, riding alongside
+/// [Page]: the requested column and an optional direction
+/// override (`desc: None` = the column's natural direction).
+/// [Sort::default] is the listing's previous fixed ordering, for
+/// internal callers which don't care about order.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Sort<T> {
+  pub by: T,
+  pub desc: Option<bool>,
+}
+
+impl<T: SortWhitelist> Sort<T> {
+  /// From the wire params on a `List*` request.
+  pub fn api(by: T, desc: Option<bool>) -> Sort<T> {
+    Sort { by, desc }
+  }
+
+  /// The rendered `ORDER BY` key list for this sort.
+  pub fn order(self) -> String {
+    let keys = self.by.sort_keys();
+    let dir = if self.desc.unwrap_or(keys.natural_desc) {
+      " DESC"
+    } else {
+      ""
+    };
+    keys
+      .keys
+      .iter()
+      .map(|key| format!("{key}{dir}"))
+      .chain(keys.tiebreak.iter().map(|key| key.to_string()))
+      .collect::<Vec<_>>()
+      .join(", ")
+  }
+}
+
+/// A `List*` api's `sort_by` enum, mapped to its whitelisted
+/// `ORDER BY` shape. Implemented in each query module (the SQL
+/// knowledge stays out of the client crate), honoring the
+/// [query_dyn] safety contract: user input only ever picks an
+/// enum variant, which resolves to compile-time constant column
+/// expressions here — never raw SQL.
+pub trait SortWhitelist: Copy {
+  fn sort_keys(self) -> SortKeys;
+}
+
+/// One sortable column's `ORDER BY` shape.
+pub struct SortKeys {
+  /// The sorted expressions; the requested direction applies to
+  /// each. A multi-expression sort (eg. `LOWER(name), name`)
+  /// flips as a whole.
+  pub keys: &'static [&'static str],
+  /// Direction-independent tiebreak appended as written, so equal
+  /// sort keys keep one deterministic order (names A to Z) in
+  /// both directions. Nullable sorted keys follow Postgres
+  /// defaults: NULLS LAST ascending, first descending.
+  pub tiebreak: &'static [&'static str],
+  /// The direction when the request omits `sort_desc`.
+  pub natural_desc: bool,
+}
+
 /// `ILIKE` pattern matching names which contain `term` as a
 /// (case insensitive) substring: LIKE wildcards escaped, wrapped
 /// in `%`.

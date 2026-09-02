@@ -4,7 +4,7 @@ use cicada_client::{
     EncryptedData, Iso8601Timestamp,
     checkpoint::{
       CheckpointId, CheckpointListItem, CheckpointRecord,
-      CheckpointTarget,
+      CheckpointSortBy, CheckpointTarget,
     },
     encryption_key::EncryptionKeyId,
     typeid::ResourceId as _,
@@ -19,28 +19,57 @@ use crate::db::{
     CHECKPOINT_LIST_COLS, checkpoint_list_item, checkpoint_record,
   },
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms,
-    encrypted_data_update, query_dyn, set_fields, set_opt_fields,
-    terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, encrypted_data_update, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
   },
 };
+
+impl SortWhitelist for CheckpointSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      CheckpointSortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+      CheckpointSortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &["id"],
+        natural_desc: false,
+      },
+      CheckpointSortBy::Description => SortKeys {
+        keys: &["LOWER(description)", "description"],
+        tiebreak: &["id"],
+        natural_desc: false,
+      },
+      CheckpointSortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
 
 pub async fn list_checkpoints(
   target: CheckpointTarget,
   terms: &[String],
   page: Page,
+  sort: Sort<CheckpointSortBy>,
 ) -> mogh_error::Result<Vec<CheckpointListItem>> {
   let (target_column, id) = match &target {
     CheckpointTarget::Node(id) => ("node_id", id_uuid(id)?),
     CheckpointTarget::Secret(id) => ("secret_id", id_uuid(id)?),
   };
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let terms_sql = terms_clause("name", 4, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT {CHECKPOINT_LIST_COLS} FROM checkpoints
        WHERE {target_column} = $1{terms_sql}
-       ORDER BY created_at DESC
+       ORDER BY {order}
        LIMIT NULLIF($2, 0) OFFSET $3"
     ))
     .bind(id)

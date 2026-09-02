@@ -55,3 +55,22 @@ impl DeviceRecord {
 pub struct DeviceId(pub String);
 
 crate::resource_id!(DeviceId, "dev");
+
+/// The sortable [crate::api::read::ListDevices] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum DeviceSortBy {
+  /// Sort by name (case insensitive), A to Z. Default.
+  #[default]
+  Name,
+  /// Sort by enabled, enabled devices first.
+  Enabled,
+  /// Sort by creation time, newest first.
+  CreatedAt,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}

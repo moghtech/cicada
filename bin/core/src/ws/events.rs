@@ -105,7 +105,9 @@ pub async fn change_events(
       filesystem_ref_event(r.filesystem.to_string()).await
     }
     UpdateNode(r) => node_events(std::slice::from_ref(&r.id)).await,
-    UpdateNodeData(r) => node_events(std::slice::from_ref(&r.id)).await,
+    UpdateNodeData(r) => {
+      node_events(std::slice::from_ref(&r.id)).await
+    }
     DeleteNode(r) => node_events(std::slice::from_ref(&r.id)).await,
     RestoreNode(r) => node_events(std::slice::from_ref(&r.id)).await,
     CopyNode(r) => node_events(std::slice::from_ref(&r.id)).await,
@@ -143,10 +145,18 @@ pub async fn change_events(
     UpdateEnvironmentEnvFile(r) => {
       environment_ref_event(r.environment.to_string()).await
     }
-    UpdateSecret(r) => secret_events(std::slice::from_ref(&r.id)).await,
-    UpdateSecretData(r) => secret_events(std::slice::from_ref(&r.id)).await,
-    DeleteSecret(r) => secret_events(std::slice::from_ref(&r.id)).await,
-    RestoreSecret(r) => secret_events(std::slice::from_ref(&r.id)).await,
+    UpdateSecret(r) => {
+      secret_events(std::slice::from_ref(&r.id)).await
+    }
+    UpdateSecretData(r) => {
+      secret_events(std::slice::from_ref(&r.id)).await
+    }
+    DeleteSecret(r) => {
+      secret_events(std::slice::from_ref(&r.id)).await
+    }
+    RestoreSecret(r) => {
+      secret_events(std::slice::from_ref(&r.id)).await
+    }
     BatchDeleteSecrets(r) => secret_events(&r.ids).await,
     BatchRestoreSecrets(r) => secret_events(&r.ids).await,
 
@@ -166,25 +176,40 @@ pub async fn change_events(
 
     // ==== POLICY ====
     // Permission changes can alter what a device sees anywhere.
-    CreatePolicy(_) | UpdatePolicy(_) | DeletePolicy(_)
+    CreatePolicy(_)
+    | UpdatePolicy(_)
+    | DeletePolicy(_)
     | BatchDeletePolicies(_) => vec![ChangeEvent::AllChanged],
 
     // Explicitly no event — see the doc comment for why each
     // class is skipped.
-    CreateUser(_) | UpdateUser(_) | DeleteUser(_)
-    | BatchDeleteUsers(_) | CreateDevice(_) | UpdateDevice(_)
-    | DeleteDevice(_) | BatchDeleteDevices(_)
-    | SendDeviceCommand(_) | CreateOnboardingKey(_)
-    | UpdateOnboardingKey(_) | DeleteOnboardingKey(_)
-    | BatchDeleteOnboardingKeys(_) | CreateFilesystem(_)
-    | RotateNodeEnvelopeKey(_) | UpdateCheckpoint(_)
+    CreateUser(_)
+    | UpdateUser(_)
+    | DeleteUser(_)
+    | BatchDeleteUsers(_)
+    | CreateDevice(_)
+    | UpdateDevice(_)
+    | DeleteDevice(_)
+    | BatchDeleteDevices(_)
+    | SendDeviceCommand(_)
+    | CreateOnboardingKey(_)
+    | UpdateOnboardingKey(_)
+    | DeleteOnboardingKey(_)
+    | BatchDeleteOnboardingKeys(_)
+    | CreateFilesystem(_)
+    | RotateNodeEnvelopeKey(_)
+    | UpdateCheckpoint(_)
     | UpdateCheckpointEncryptionKey(_)
-    | RotateCheckpointEnvelopeKey(_) | DeleteCheckpoint(_)
-    | BatchDeleteCheckpoints(_) | RotateSecretEnvelopeKey(_)
-    | CreateFilesystemProvider(_) | UpdateFilesystemProvider(_)
+    | RotateCheckpointEnvelopeKey(_)
+    | DeleteCheckpoint(_)
+    | BatchDeleteCheckpoints(_)
+    | RotateSecretEnvelopeKey(_)
+    | CreateFilesystemProvider(_)
+    | UpdateFilesystemProvider(_)
     | UpdateFilesystemProviderEncryptionKey(_)
     | RotateFilesystemProviderEnvelopeKey(_)
-    | RefreshFilesystemProvider(_) | TestFilesystemProvider(_)
+    | RefreshFilesystemProvider(_)
+    | TestFilesystemProvider(_)
     | DeleteFilesystemProvider(_)
     | BatchDeleteFilesystemProviders(_)
     | RestoreFilesystemProvider(_)
@@ -192,20 +217,31 @@ pub async fn change_events(
     | TestSecretMapping(_)
     | CreateSecretProvider(_)
     | UpdateSecretProviderEncryptionKey(_)
-    | RotateSecretProviderEnvelopeKey(_) | TestSecretProvider(_)
-    | CreateKeyProvider(_) | UpdateKeyProvider(_)
+    | RotateSecretProviderEnvelopeKey(_)
+    | TestSecretProvider(_)
+    | CreateKeyProvider(_)
+    | UpdateKeyProvider(_)
     | UpdateKeyProviderEncryptionKey(_)
-    | RotateKeyProviderEnvelopeKey(_) | TestKeyProvider(_)
-    | DeleteKeyProvider(_) | BatchDeleteKeyProviders(_)
-    | RestoreKeyProvider(_) | BatchRestoreKeyProviders(_)
+    | RotateKeyProviderEnvelopeKey(_)
+    | TestKeyProvider(_)
+    | DeleteKeyProvider(_)
+    | BatchDeleteKeyProviders(_)
+    | RestoreKeyProvider(_)
+    | BatchRestoreKeyProviders(_)
     | CreateEncryptionKey(_)
-    | UpdateEncryptionKey(_) | InitializeEncryptionKey(_)
-    | UninitializeEncryptionKey(_) | RotateEncryptionKey(_)
-    | DeleteEncryptionKey(_) | BatchDeleteEncryptionKeys(_)
-    | RestoreEncryptionKey(_) | BatchRestoreEncryptionKeys(_)
+    | UpdateEncryptionKey(_)
+    | InitializeEncryptionKey(_)
+    | UninitializeEncryptionKey(_)
+    | RotateEncryptionKey(_)
+    | DeleteEncryptionKey(_)
+    | BatchDeleteEncryptionKeys(_)
+    | RestoreEncryptionKey(_)
+    | BatchRestoreEncryptionKeys(_)
     | UpdateApiKey(_)
-    | BatchDeleteApiKeys(_) | CreateApiToken(_)
-    | RenewApiToken(_) | RevokeApiToken(_) => Vec::new(),
+    | BatchDeleteApiKeys(_)
+    | CreateApiToken(_)
+    | RenewApiToken(_)
+    | RevokeApiToken(_) => Vec::new(),
   }
 }
 
@@ -228,9 +264,7 @@ fn filesystem_event(id: &FilesystemId) -> Vec<ChangeEvent> {
 /// See [filesystem_event] on canonicalization. All-undecodable
 /// ids produce nothing — an empty id list would read as a coarse
 /// "every environment" event.
-fn environment_events(
-  ids: Vec<EnvironmentId>,
-) -> Vec<ChangeEvent> {
+fn environment_events(ids: Vec<EnvironmentId>) -> Vec<ChangeEvent> {
   let ids: Vec<EnvironmentId> = ids
     .iter()
     .filter_map(|id| id.to_u128().ok())
@@ -254,8 +288,7 @@ fn coarse_environments() -> Vec<ChangeEvent> {
 async fn filesystem_ref_event(
   id_or_name: String,
 ) -> Vec<ChangeEvent> {
-  match crate::db::query::filesystem::get_filesystem(id_or_name)
-    .await
+  match crate::db::query::filesystem::get_filesystem(id_or_name).await
   {
     Ok(filesystem) => filesystem_event(&filesystem.id),
     Err(e) if e.status == StatusCode::NOT_FOUND => Vec::new(),

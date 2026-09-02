@@ -146,8 +146,7 @@ impl CicadaClient {
     .map_err(ws_connect_error)?;
 
     // Handshake: Hello out, Welcome back.
-    let hello =
-      serde_json::to_string(&DeviceWsFrame::Hello(hello))?;
+    let hello = serde_json::to_string(&DeviceWsFrame::Hello(hello))?;
     socket
       .send(Message::text(hello))
       .await
@@ -198,9 +197,7 @@ impl CicadaClient {
   }
 
   /// The signed upgrade request for `GET /ws`.
-  fn ws_request(
-    &self,
-  ) -> anyhow::Result<http::Request<()>> {
+  fn ws_request(&self) -> anyhow::Result<http::Request<()>> {
     let url = ws_url(&self.address)?;
     let timestamp = SystemTime::now()
       .duration_since(UNIX_EPOCH)?
@@ -222,34 +219,29 @@ impl CicadaClient {
       .into_client_request()
       .context("Invalid Core websocket url")?;
     let headers = request.headers_mut();
-    headers.insert(
-      "x-api-type",
-      self.client_type.as_ref().parse()?,
-    );
+    headers.insert("x-api-type", self.client_type.as_ref().parse()?);
     headers.insert("x-api-signature", signature.parse()?);
-    headers
-      .insert("x-api-timestamp", timestamp.to_string().parse()?);
+    headers.insert("x-api-timestamp", timestamp.to_string().parse()?);
     Ok(request)
   }
 }
 
 /// `http(s)://host` core address → `ws(s)://host/ws`.
 fn ws_url(address: &str) -> anyhow::Result<String> {
-  let (scheme, rest) = if let Some(rest) =
-    address.strip_prefix("https://")
-  {
-    ("wss", rest)
-  } else if let Some(rest) = address.strip_prefix("http://") {
-    ("ws", rest)
-  } else if let Some(rest) = address.strip_prefix("wss://") {
-    ("wss", rest)
-  } else if let Some(rest) = address.strip_prefix("ws://") {
-    ("ws", rest)
-  } else {
-    return Err(anyhow!(
-      "Core address '{address}' must start with http:// or https://"
-    ));
-  };
+  let (scheme, rest) =
+    if let Some(rest) = address.strip_prefix("https://") {
+      ("wss", rest)
+    } else if let Some(rest) = address.strip_prefix("http://") {
+      ("ws", rest)
+    } else if let Some(rest) = address.strip_prefix("wss://") {
+      ("wss", rest)
+    } else if let Some(rest) = address.strip_prefix("ws://") {
+      ("ws", rest)
+    } else {
+      return Err(anyhow!(
+        "Core address '{address}' must start with http:// or https://"
+      ));
+    };
   Ok(format!("{scheme}://{}/ws", rest.trim_end_matches('/')))
 }
 
@@ -267,8 +259,7 @@ fn ws_connect_error(
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .unwrap_or_default();
       if body.is_empty() {
-        anyhow!("Core rejected the websocket upgrade")
-          .context(status)
+        anyhow!("Core rejected the websocket upgrade").context(status)
       } else {
         deserialize_error(body).context(status)
       }
@@ -282,10 +273,7 @@ fn ws_connect_error(
 async fn welcome<S>(socket: &mut S) -> anyhow::Result<WsWelcome>
 where
   S: futures_util::Stream<
-      Item = Result<
-        Message,
-        tokio_tungstenite::tungstenite::Error,
-      >,
+      Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
     > + Unpin,
 {
   loop {
@@ -297,9 +285,7 @@ where
             Err(anyhow!("Kicked by Core: {}", kick.reason))
           }
           Ok(_) => Err(anyhow!("First frame was not Welcome")),
-          Err(e) => {
-            Err(anyhow!("Unparseable first frame: {e}"))
-          }
+          Err(e) => Err(anyhow!("Unparseable first frame: {e}")),
         };
       }
       Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
@@ -330,9 +316,7 @@ where
         );
       }
       None => {
-        return Err(anyhow!(
-          "Connection closed before Welcome"
-        ));
+        return Err(anyhow!("Connection closed before Welcome"));
       }
     }
   }
@@ -388,9 +372,7 @@ impl WsConnection {
     T: Serialize + CicadaReadRequest,
     T::Response: DeserializeOwned,
   {
-    self
-      .request(false, T::req_type(), request)
-      .await
+    self.request(false, T::req_type(), request).await
   }
 
   /// A typed write over the socket, mirroring
@@ -449,9 +431,8 @@ impl WsConnection {
       Err(_) => return Err(WsDisconnected.into()),
     };
     if status.is_success() {
-      serde_json::from_value(body).map_err(|e| {
-        anyhow!("{e:#?}").context(status)
-      })
+      serde_json::from_value(body)
+        .map_err(|e| anyhow!("{e:#?}").context(status))
     } else {
       Err(
         deserialize_error(
@@ -505,29 +486,25 @@ async fn read_loop(
         match serde_json::from_str::<CoreWsFrame>(&text) {
           Ok(CoreWsFrame::Response(response)) => {
             let tx = {
-              let mut pending = pending
-                .lock()
-                .expect("ws pending lock poisoned");
+              let mut pending =
+                pending.lock().expect("ws pending lock poisoned");
               // Entries whose caller gave up (request timeout)
               // would otherwise linger until the connection dies.
               pending.retain(|_, tx| !tx.is_closed());
               pending.remove(&response.id)
             };
             if let Some(tx) = tx {
-              let status =
-                StatusCode::from_u16(response.status)
-                  .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+              let status = StatusCode::from_u16(response.status)
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
               // Receiver may have been dropped (caller timeout).
               let _ = tx.send((status, response.body));
             }
           }
           Ok(CoreWsFrame::Event(events)) => {
-            let _ =
-              push.send(WsPush::Events(events.events)).await;
+            let _ = push.send(WsPush::Events(events.events)).await;
           }
           Ok(CoreWsFrame::Command(command)) => {
-            let _ =
-              push.send(WsPush::Command(command.command)).await;
+            let _ = push.send(WsPush::Command(command.command)).await;
           }
           Ok(CoreWsFrame::Kick(kick)) => {
             let _ = push.send(WsPush::Kick(kick.reason)).await;
@@ -655,9 +632,7 @@ fn insecure_connector() -> tokio_tungstenite::Connector {
     });
   let config = rustls::ClientConfig::builder()
     .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoVerify(
-      provider,
-    )))
+    .with_custom_certificate_verifier(Arc::new(NoVerify(provider)))
     .with_no_client_auth();
   tokio_tungstenite::Connector::Rustls(Arc::new(config))
 }
@@ -695,9 +670,8 @@ mod connection_tests {
   };
   use crate::entities::{ClientType, device::DeviceId};
 
-  type ServerSocket = tokio_tungstenite::WebSocketStream<
-    tokio::net::TcpStream,
-  >;
+  type ServerSocket =
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
   /// Accepts one connection, answers the Hello with a Welcome,
   /// and hands the socket to the scenario.
@@ -726,9 +700,7 @@ mod connection_tests {
         device_id: DeviceId("dev_test".into()),
       });
       socket
-        .send(Message::text(
-          serde_json::to_string(&welcome).unwrap(),
-        ))
+        .send(Message::text(serde_json::to_string(&welcome).unwrap()))
         .await
         .unwrap();
       scenario(socket).await;
@@ -863,9 +835,7 @@ mod connection_tests {
         events: vec![ChangeEvent::AllChanged],
       });
       socket
-        .send(Message::text(
-          serde_json::to_string(&frame).unwrap(),
-        ))
+        .send(Message::text(serde_json::to_string(&frame).unwrap()))
         .await
         .unwrap();
       // Keep the connection open until the client is done.

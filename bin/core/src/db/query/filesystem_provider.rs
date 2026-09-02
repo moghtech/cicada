@@ -3,7 +3,7 @@ use cicada_client::entities::{
   encryption_key::EncryptionKeyId,
   filesystem_provider::{
     FilesystemProviderId, FilesystemProviderKind,
-    FilesystemProviderRecord,
+    FilesystemProviderRecord, FilesystemProviderSortBy,
   },
   typeid::ResourceId as _,
 };
@@ -17,24 +17,54 @@ use crate::db::{
   pool,
   row::filesystem_provider_record,
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms, id_uuid,
-    ids_uuid, parse_id, query_dyn, restored_name_candidates,
-    restored_names_exhausted, set_credential_envelope, set_fields,
-    set_opt_fields, terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, id_uuid, ids_uuid, parse_id,
+    query_dyn, restored_name_candidates, restored_names_exhausted,
+    set_credential_envelope, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
+
+impl SortWhitelist for FilesystemProviderSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      FilesystemProviderSortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      FilesystemProviderSortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      FilesystemProviderSortBy::Endpoint => SortKeys {
+        keys: &["endpoint"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: false,
+      },
+      FilesystemProviderSortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
 
 pub async fn list_all_filesystem_providers(
   terms: &[String],
   page: Page,
+  sort: Sort<FilesystemProviderSortBy>,
 ) -> mogh_error::Result<Vec<FilesystemProviderRecord>> {
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let terms_sql = terms_clause("name", 3, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT * FROM filesystem_providers \
       WHERE archived IS NULL{terms_sql} \
-      ORDER BY created_at ASC \
+      ORDER BY {order} \
       LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)

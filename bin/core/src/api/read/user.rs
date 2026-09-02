@@ -5,7 +5,7 @@ use crate::{
   api::read::ReadArgs,
   db::{
     query::user::{find_user_entity, list_all_users},
-    sql::Page,
+    sql::{Page, Sort},
   },
 };
 
@@ -15,8 +15,12 @@ impl Resolve<ReadArgs> for ListUsers {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    list_all_users(&self.terms, Page::api(self.limit, self.page))
-      .await
+    list_all_users(
+      &self.terms,
+      Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
+    )
+    .await
   }
 }
 

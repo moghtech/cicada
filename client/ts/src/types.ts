@@ -3499,6 +3499,28 @@ export interface InitializeEncryptionKey {
 	key: string;
 }
 
+/**
+ * The sortable [crate::api::read::ListApiKeys] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum ApiKeySortBy {
+	/** Sort by name (case insensitive), A to Z. Default. */
+	Name = "Name",
+	/** Sort by the key string, A to Z. */
+	Key = "Key",
+	/** Sort by enabled, enabled keys first. */
+	Enabled = "Enabled",
+	/**
+	 * Sort by expiry, soonest first with never-expiring
+	 * keys last.
+	 */
+	ExpiresAt = "ExpiresAt",
+	/** Sort by creation time, newest first. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
+}
+
 /** List api keys. Response: [ListApiKeysResponse]. */
 export interface ListApiKeys {
 	/**
@@ -3513,6 +3535,17 @@ export interface ListApiKeys {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [ApiKeySortBy::Name].
+	 */
+	sort_by?: ApiKeySortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [ApiKeySortBy]).
+	 */
+	sort_desc?: boolean;
 }
 
 /**
@@ -3693,6 +3726,21 @@ export interface ListArchivedSecrets {
 	page?: number;
 }
 
+/**
+ * The sortable [crate::api::read::ListCheckpoints] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum CheckpointSortBy {
+	/** Sort by creation time, newest first. Default. */
+	CreatedAt = "CreatedAt",
+	/** Sort by name (case insensitive), A to Z. */
+	Name = "Name",
+	/** Sort by description (case insensitive), A to Z. */
+	Description = "Description",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
+}
+
 /** List checkpoints. Response: [ListCheckpointsResponse]. */
 export interface ListCheckpoints {
 	/** Get checkpoints for this node (file) or secret */
@@ -3709,6 +3757,32 @@ export interface ListCheckpoints {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [CheckpointSortBy::CreatedAt].
+	 */
+	sort_by?: CheckpointSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [CheckpointSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListDevices] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum DeviceSortBy {
+	/** Sort by name (case insensitive), A to Z. Default. */
+	Name = "Name",
+	/** Sort by enabled, enabled devices first. */
+	Enabled = "Enabled",
+	/** Sort by creation time, newest first. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List devices. Response: [ListDevicesResponse]. */
@@ -3725,6 +3799,38 @@ export interface ListDevices {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [DeviceSortBy::Name].
+	 */
+	sort_by?: DeviceSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [DeviceSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListEncryptionKeys] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum EncryptionKeySortBy {
+	/**
+	 * Sort by creation time, oldest first. Default
+	 * (the previous fixed ordering of this listing).
+	 */
+	CreatedAt = "CreatedAt",
+	/** Sort by name (case insensitive), A to Z. */
+	Name = "Name",
+	/**
+	 * Sort by kind (Memory / Disk / Database / OvhKms /
+	 * Barbican / Vault).
+	 */
+	Kind = "Kind",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List encryption keys. Response: [ListEncryptionKeysResponse]. */
@@ -3746,6 +3852,28 @@ export interface ListEncryptionKeys {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [EncryptionKeySortBy::CreatedAt].
+	 */
+	sort_by?: EncryptionKeySortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [EncryptionKeySortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListEnvironments] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum EnvironmentSortBy {
+	/** Sort by name (case insensitive), A to Z. Default. */
+	Name = "Name",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /**
@@ -3765,6 +3893,35 @@ export interface ListEnvironments {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [EnvironmentSortBy::Name].
+	 */
+	sort_by?: EnvironmentSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [EnvironmentSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListFilesystemProviders] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum FilesystemProviderSortBy {
+	/**
+	 * Sort by creation time, oldest first. Default
+	 * (the previous fixed ordering of this listing).
+	 */
+	CreatedAt = "CreatedAt",
+	/** Sort by name (case insensitive), A to Z. */
+	Name = "Name",
+	/** Sort by endpoint, A to Z. */
+	Endpoint = "Endpoint",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /**
@@ -3784,6 +3941,35 @@ export interface ListFilesystemProviders {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [FilesystemProviderSortBy::CreatedAt].
+	 */
+	sort_by?: FilesystemProviderSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [FilesystemProviderSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListFilesystems] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum FilesystemSortBy {
+	/** Sort by name (case insensitive), A to Z. Default. */
+	Name = "Name",
+	/**
+	 * Sort by source repository, A to Z with local (sourceless)
+	 * filesystems last.
+	 */
+	Repo = "Repo",
+	/** Sort by creation time, newest first. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List filesystems. Response: [ListFilesystemsResponse]. */
@@ -3800,6 +3986,17 @@ export interface ListFilesystems {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [FilesystemSortBy::Name].
+	 */
+	sort_by?: FilesystemSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [FilesystemSortBy]).
+	 */
+	sort_desc?: boolean;
 	/**
 	 * Only list filesystems sourced from this filesystem
 	 * provider. Default: no source filter.
@@ -3823,6 +4020,24 @@ export interface ListGroups {
 	page?: number;
 }
 
+/**
+ * The sortable [crate::api::read::ListKeyProviders] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum KeyProviderSortBy {
+	/**
+	 * Sort by creation time, oldest first. Default
+	 * (the previous fixed ordering of this listing).
+	 */
+	CreatedAt = "CreatedAt",
+	/** Sort by name (case insensitive), A to Z. */
+	Name = "Name",
+	/** Sort by kind (OvhKms / Barbican / Vault). */
+	Kind = "Kind",
+	/** Sort by endpoint, A to Z. */
+	Endpoint = "Endpoint",
+}
+
 /** List key providers. Response: [ListKeyProvidersResponse]. */
 export interface ListKeyProviders {
 	/**
@@ -3837,6 +4052,28 @@ export interface ListKeyProviders {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [KeyProviderSortBy::CreatedAt].
+	 */
+	sort_by?: KeyProviderSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [KeyProviderSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListLogs] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum LogSortBy {
+	/** Sort by record time, most recent first. Default. */
+	CreatedAt = "CreatedAt",
+	/** Sort by api method, A to Z. */
+	Method = "Method",
 }
 
 /**
@@ -3879,6 +4116,39 @@ export interface ListLogs {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [LogSortBy::CreatedAt].
+	 */
+	sort_by?: LogSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [LogSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListNodes] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum NodeSortBy {
+	/**
+	 * Sort by name (case insensitive), A to Z. Default.
+	 * Folders group before files, as with every other sort.
+	 */
+	Name = "Name",
+	/**
+	 * Sort by kind. This is the one sort controlling the
+	 * folders-before-files grouping: descending (the
+	 * default) groups folders first, ascending files first.
+	 */
+	Kind = "Kind",
+	/** Sort by creation time, newest first. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List filesystem nodes. Response: [ListNodesResponse]. */
@@ -3899,6 +4169,35 @@ export interface ListNodes {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [NodeSortBy::Name].
+	 */
+	sort_by?: NodeSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [NodeSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListOnboardingKeys] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum OnboardingKeySortBy {
+	/** Sort by name (case insensitive), A to Z. Default. */
+	Name = "Name",
+	/**
+	 * Sort by expiry, soonest first with never-expiring
+	 * keys last.
+	 */
+	ExpiresAt = "ExpiresAt",
+	/** Sort by creation time, newest first. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List onboarding keys. Response: [ListOnboardingKeysResponse]. */
@@ -3915,6 +4214,36 @@ export interface ListOnboardingKeys {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [OnboardingKeySortBy::Name].
+	 */
+	sort_by?: OnboardingKeySortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [OnboardingKeySortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListPolicies] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum PolicySortBy {
+	/** Sort by name (case insensitive), A to Z. Default. */
+	Name = "Name",
+	/** Sort by enabled, enabled policies first. */
+	Enabled = "Enabled",
+	/** Sort by filesystem write access, writers first. */
+	FilesystemWrite = "FilesystemWrite",
+	/** Sort by secret write access, writers first. */
+	SecretWrite = "SecretWrite",
+	/** Sort by creation time, newest first. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List policies. Response: [ListPoliciesResponse]. */
@@ -3931,6 +4260,38 @@ export interface ListPolicies {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [PolicySortBy::Name].
+	 */
+	sort_by?: PolicySortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [PolicySortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListSecretMappings] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum SecretMappingSortBy {
+	/**
+	 * Sort by the interpolation precedence: grouped by
+	 * environment, position chain order within it. Default
+	 * (the previous fixed ordering of this listing).
+	 */
+	Position = "Position",
+	/** Sort by name (case insensitive), A to Z. */
+	Name = "Name",
+	/** Sort by mode (Map / Path). */
+	Mode = "Mode",
+	/** Sort by provider path, A to Z. */
+	Path = "Path",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /**
@@ -3951,6 +4312,17 @@ export interface ListSecretMappings {
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
 	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [SecretMappingSortBy::Position].
+	 */
+	sort_by?: SecretMappingSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [SecretMappingSortBy]).
+	 */
+	sort_desc?: boolean;
+	/**
 	 * Only list mappings on this secret provider.
 	 * Default: no provider filter.
 	 */
@@ -3960,6 +4332,24 @@ export interface ListSecretMappings {
 	 * chain order. Default: no environment filter.
 	 */
 	environment?: EnvironmentId;
+}
+
+/**
+ * The sortable [crate::api::read::ListSecretProviders] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum SecretProviderSortBy {
+	/**
+	 * Sort by creation time, oldest first. Default
+	 * (the previous fixed ordering of this listing).
+	 */
+	CreatedAt = "CreatedAt",
+	/** Sort by name (case insensitive), A to Z. */
+	Name = "Name",
+	/** Sort by kind (Barbican / Vault). */
+	Kind = "Kind",
+	/** Sort by endpoint, A to Z. */
+	Endpoint = "Endpoint",
 }
 
 /** List secret providers. Response: [ListSecretProvidersResponse]. */
@@ -3976,6 +4366,32 @@ export interface ListSecretProviders {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [SecretProviderSortBy::CreatedAt].
+	 */
+	sort_by?: SecretProviderSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [SecretProviderSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListSecrets] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum SecretSortBy {
+	/** Sort by name (case insensitive), A to Z. Default. */
+	Name = "Name",
+	/** Sort by environment name, A to Z. */
+	Environment = "Environment",
+	/** Sort by creation time, newest first. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List secrets. Response: [ListSecretsResponse]. */
@@ -3997,6 +4413,36 @@ export interface ListSecrets {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [SecretSortBy::Name].
+	 */
+	sort_by?: SecretSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [SecretSortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
+ * The sortable [crate::api::read::ListUsers] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum UserSortBy {
+	/** Sort by username (case insensitive), A to Z. Default. */
+	Username = "Username",
+	/** Sort by enabled, enabled users first. */
+	Enabled = "Enabled",
+	/** Sort by admin, admins first. */
+	Admin = "Admin",
+	/** Sort by super admin, super admins first. */
+	SuperAdmin = "SuperAdmin",
+	/** Sort by creation time, newest first. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List users. Response: [ListUsersResponse]. */
@@ -4013,6 +4459,17 @@ export interface ListUsers {
 	limit?: number;
 	/** The zero-indexed page to fetch. Default: `0` (the first page). */
 	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [UserSortBy::Username].
+	 */
+	sort_by?: UserSortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [UserSortBy]).
+	 */
+	sort_desc?: boolean;
 }
 
 /** Move a filesystem node, including between filesystems. Response: [MoveNodeResponse]. */

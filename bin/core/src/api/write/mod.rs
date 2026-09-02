@@ -767,8 +767,7 @@ async fn lift_created_id(
   res: Response,
 ) -> (Response, Option<uuid::Uuid>) {
   use axum::response::IntoResponse as _;
-  let (parts, bytes) = match crate::api::buffer_response(res.0)
-    .await
+  let (parts, bytes) = match crate::api::buffer_response(res.0).await
   {
     Ok(buffered) => buffered,
     // Unreachable for in-memory bodies; the response cannot be

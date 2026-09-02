@@ -12,6 +12,7 @@ use cicada_client::{
     environment::EnvironmentId,
     secret_mapping::{
       SecretMappingId, SecretMappingMode, SecretMappingRecord,
+      SecretMappingSortBy,
     },
     secret_provider::{SecretProviderId, SecretProviderRecord},
     typeid::ResourceId as _,
@@ -24,9 +25,9 @@ use crate::db::{
   pool,
   row::{secret_mapping_record, secret_provider_record},
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms, id_uuid,
-    ids_uuid, parse_id, query_dyn, set_fields, set_opt_fields,
-    terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, id_uuid, ids_uuid, parse_id,
+    query_dyn, set_fields, set_opt_fields, terms_clause,
   },
 };
 
@@ -41,6 +42,44 @@ pub(crate) fn environment_name_col(table: &str) -> String {
   )
 }
 
+impl SortWhitelist for SecretMappingSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      SecretMappingSortBy::Position => SortKeys {
+        keys: &[
+          "environment_id",
+          "position",
+          "created_at",
+          "LOWER(name)",
+          "name",
+        ],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      SecretMappingSortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &["id"],
+        natural_desc: false,
+      },
+      SecretMappingSortBy::Mode => SortKeys {
+        keys: &["mode"],
+        tiebreak: &["LOWER(name)", "name", "id"],
+        natural_desc: false,
+      },
+      SecretMappingSortBy::Path => SortKeys {
+        keys: &["path"],
+        tiebreak: &["LOWER(name)", "name", "id"],
+        natural_desc: false,
+      },
+      SecretMappingSortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
+
 /// `granted` scopes the listing to those environments (a
 /// non-admin's policy grants) — applied in SQL, before paging and
 /// terms, so a permission filter can neither underfill pages nor
@@ -49,11 +88,13 @@ pub(crate) fn environment_name_col(table: &str) -> String {
 pub async fn list_all_secret_mappings(
   terms: &[String],
   page: Page,
+  sort: Sort<SecretMappingSortBy>,
   provider: Option<&SecretProviderId>,
   environment: Option<&EnvironmentId>,
   granted: Option<Vec<Uuid>>,
 ) -> mogh_error::Result<Vec<SecretMappingRecord>> {
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let terms_sql = terms_clause("name", 6, terms);
   let environment_name = environment_name_col("secret_mappings");
   bind_terms(
@@ -63,8 +104,7 @@ pub async fn list_all_secret_mappings(
         AND ($4::uuid IS NULL OR environment_id = $4) \
         AND ($5::uuid[] IS NULL OR environment_id = ANY($5))\
         {terms_sql} \
-      ORDER BY environment_id, position ASC, created_at ASC, \
-        LOWER(name), name \
+      ORDER BY {order} \
       LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)

@@ -88,7 +88,11 @@ const FolderPage = ({
     page,
     setPage,
     params: pageParams,
-  } = usePagination([filesystem?.id, node?.inode]);
+    tableSortProps,
+  } = usePagination({
+    sortKeys: Object.values(Types.NodeSortBy),
+    deps: [filesystem?.id, node?.inode],
+  });
   const children =
     useRead(
       "ListNodes",
@@ -278,8 +282,9 @@ const FolderPage = ({
       </Group>
 
       <DataTable
-        tableKey="folder-table-v1"
+        tableKey="folder-table-v2"
         data={children}
+        {...tableSortProps}
         onRowClick={(node) =>
           nav(`/filesystems/${filesystem?.id}/${node.inode}`)
         }
@@ -312,20 +317,28 @@ const FolderPage = ({
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.NodeSortBy.Name,
             accessorKey: "name",
             cell: ({ row: { original: node } }) => <NodeLink node={node} />,
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Kind" />
+              <SortableHeader column={column} title="Kind" sortDescFirst />
             ),
+            id: Types.NodeSortBy.Kind,
             accessorKey: "kind",
+            // Descending groups folders before files, the natural
+            // direction for this sort.
+            sortDescFirst: true,
           },
           {
+            // The key column shows the key's name, which lives on
+            // another table: no server sort key, so not sortable.
             header: ({ column }) => (
               <SortableHeader column={column} title="Encryption Key" />
             ),
             accessorKey: "encryption_key",
+            enableSorting: false,
             cell: ({ row }) =>
               row.original.kind === Types.NodeKind.Folder ? (
                 ""
@@ -349,17 +362,29 @@ const FolderPage = ({
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
+              <SortableHeader
+                column={column}
+                title="Created At"
+                sortDescFirst
+              />
             ),
+            id: Types.NodeSortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.NodeSortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },

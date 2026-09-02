@@ -3,7 +3,10 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page},
+  db::{
+    query,
+    sql::{Page, Sort},
+  },
   permission::{
     client_secret_access, ensure_client_secret_permission,
   },
@@ -22,6 +25,7 @@ impl Resolve<ReadArgs> for ListSecretMappings {
     query::secret_mapping::list_all_secret_mappings(
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
       self.provider.as_ref(),
       self.environment.as_ref(),
       granted,

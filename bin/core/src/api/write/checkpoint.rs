@@ -9,8 +9,8 @@ use crate::{
   api::write::WriteArgs,
   db::query,
   encryption::{
-    decrypt_checkpoint, decrypt_checkpoints_lossy, rotate_encryption_key,
-    rotate_envelope_key,
+    decrypt_checkpoint, decrypt_checkpoints_lossy,
+    rotate_encryption_key, rotate_envelope_key,
   },
 };
 

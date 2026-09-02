@@ -2,37 +2,78 @@ use cicada_client::{
   api::write::{CreateUser, UpdateUser},
   entities::{
     external_login::{ExternalLoginKind, ExternalLoginRecord},
-    user::{UserEntity, UserId, UserListItem, UserRecord},
+    user::{
+      UserEntity, UserId, UserListItem, UserRecord, UserSortBy,
+    },
   },
 };
 use mogh_auth_client::passkey::Passkey;
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
 use crate::db::sql::{
-  conflict_on_unique_violation, id_uuid, ids_uuid, maybe_id,
-  parse_id,
+  conflict_on_unique_violation, id_uuid, ids_uuid, maybe_id, parse_id,
 };
 use crate::db::{
   pool,
   row::{external_login_record, user_list_item, user_record},
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
-    set_fields, set_opt_fields, terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
 use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
+impl SortWhitelist for UserSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      UserSortBy::Username => SortKeys {
+        keys: &["LOWER(username)", "username"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      UserSortBy::Enabled => SortKeys {
+        keys: &["enabled"],
+        tiebreak: &["LOWER(username)", "username"],
+        natural_desc: true,
+      },
+      UserSortBy::Admin => SortKeys {
+        keys: &["admin"],
+        tiebreak: &["LOWER(username)", "username"],
+        natural_desc: true,
+      },
+      UserSortBy::SuperAdmin => SortKeys {
+        keys: &["super_admin"],
+        tiebreak: &["LOWER(username)", "username"],
+        natural_desc: true,
+      },
+      UserSortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+      UserSortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
+
 pub async fn list_all_users(
   terms: &[String],
   page: Page,
+  sort: Sort<UserSortBy>,
 ) -> mogh_error::Result<Vec<UserListItem>> {
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let terms_sql = terms_clause("username", 3, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT * FROM users WHERE TRUE{terms_sql}
-       ORDER BY LOWER(username), username
+       ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)

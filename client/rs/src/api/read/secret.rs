@@ -6,7 +6,7 @@ use crate::{
   api::read::CicadaReadRequest,
   entities::{
     environment::EnvironmentId,
-    secret::{SecretEntity, SecretId, SecretListItem},
+    secret::{SecretEntity, SecretId, SecretListItem, SecretSortBy},
   },
 };
 
@@ -46,6 +46,14 @@ pub struct ListSecrets {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [SecretSortBy::Name].
+  #[serde(default)]
+  pub sort_by: SecretSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [SecretSortBy]).
+  pub sort_desc: Option<bool>,
 }
 
 /// Response for [ListSecrets].

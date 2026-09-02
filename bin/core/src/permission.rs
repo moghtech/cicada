@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use cicada_client::entities::{
   checkpoint::CheckpointTarget,
   environment::EnvironmentId,
-  filesystem::{FilesystemId, FilesystemRecord},
+  filesystem::{FilesystemId, FilesystemRecord, FilesystemSortBy},
   filesystem_provider::FilesystemProviderId,
 };
 use mogh_error::{AddStatusCodeError as _, anyhow::Context as _};
@@ -18,7 +18,7 @@ use crate::{
       policy::list_policies_for_client,
     },
     row::filesystem_record,
-    sql::{Page, bind_terms, query_dyn, terms_clause},
+    sql::{Page, Sort, bind_terms, query_dyn, terms_clause},
   },
   encryption::Interpolation,
 };
@@ -27,12 +27,13 @@ pub async fn list_filesystems_for_client(
   client: &Client,
   terms: &[String],
   page: Page,
+  sort: Sort<FilesystemSortBy>,
   provider: Option<&FilesystemProviderId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
   if let Client::User(user) = client
     && user.admin
   {
-    return list_all_filesystems(terms, page, provider).await;
+    return list_all_filesystems(terms, page, sort, provider).await;
   }
 
   let filesystem_ids = list_policies_for_client(client)
@@ -47,12 +48,13 @@ pub async fn list_filesystems_for_client(
   let endpoint = crate::db::query::filesystem::provider_endpoint_col(
     "filesystems",
   );
+  let order = sort.order();
   bind_terms(
     query_dyn(format!(
       "SELECT *, {endpoint} FROM filesystems
        WHERE id = ANY($1) AND archived IS NULL
          AND ($4::uuid IS NULL OR provider = $4){terms_sql}
-       ORDER BY LOWER(name), name
+       ORDER BY {order}
        LIMIT NULLIF($2, 0) OFFSET $3"
     ))
     .bind(filesystem_ids.into_iter().collect::<Vec<_>>())

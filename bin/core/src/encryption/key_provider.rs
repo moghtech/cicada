@@ -174,6 +174,7 @@ pub async fn probe_key_provider(
       let key = query::encryption_key::list_all_encryption_keys(
         &[],
         crate::db::sql::Page::ALL,
+        Default::default(),
         Some(&provider.id),
       )
       .await?

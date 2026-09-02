@@ -6,7 +6,7 @@ use crate::{
   api::read::CicadaReadRequest,
   entities::checkpoint::{
     CheckpointEntity, CheckpointId, CheckpointListItem,
-    CheckpointTarget,
+    CheckpointSortBy, CheckpointTarget,
   },
 };
 
@@ -44,6 +44,14 @@ pub struct ListCheckpoints {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [CheckpointSortBy::CreatedAt].
+  #[serde(default)]
+  pub sort_by: CheckpointSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [CheckpointSortBy]).
+  pub sort_desc: Option<bool>,
 }
 
 /// Response for [ListCheckpoints].

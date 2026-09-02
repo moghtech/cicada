@@ -47,9 +47,11 @@ Revocation is immediate and server-side, and every token-authenticated request r
 
 Both typed clients cover the flow: `create_api_token` / `api_token_info` / `renew_api_token` / `revoke_api_token` on the Rust client, and `createToken` / `tokenInfo` / `renewToken` / `revokeToken` on the TypeScript client (`createToken` works when the client is initialized with api-key credentials).
 
-## Pagination and search
+## Pagination, search, and sorting
 
-`List*` requests accept three optional params: `limit` (items per page, default `30`; an explicit `0` disables pagination and returns everything), `page` (zero-indexed), and `terms` — server-side search returning only entries whose name contains every term as a case-insensitive substring. Responses stay bare arrays, so omitting the params keeps the pre-pagination behavior.
+`List*` requests accept a shared set of optional params: `limit` (items per page, default `30`; an explicit `0` disables pagination and returns everything), `page` (zero-indexed), and `terms` — server-side search returning only entries whose name contains every term as a case-insensitive substring. Responses stay bare arrays, so omitting the params keeps the pre-pagination behavior.
+
+Most `List*` requests also take `sort_by` — a per-resource enum of sortable columns (e.g. `Name`, `CreatedAt`; see each request's schema) — and `sort_desc` (boolean). Sorting is applied server-side, so ordering stays accurate across pages. Omitting `sort_desc` uses the column's natural direction (ascending for names, newest-first for timestamps), and omitting both params keeps each listing's previous default order.
 
 ## OpenAPI docs
 

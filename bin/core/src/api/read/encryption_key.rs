@@ -3,7 +3,10 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page},
+  db::{
+    query,
+    sql::{Page, Sort},
+  },
   encryption::convert_encryption_key,
 };
 
@@ -35,6 +38,7 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
     let keys = query::encryption_key::list_all_encryption_keys(
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
       self.provider.as_ref(),
     )
     .await?

@@ -110,9 +110,8 @@ impl CicadaClient {
       .send()
       .context("Failed to reach Cicada API")?;
     let status = res.status();
-    let text = res
-      .text()
-      .context("Failed to read /version response")?;
+    let text =
+      res.text().context("Failed to read /version response")?;
     text_response(status, text)
   }
 
@@ -140,9 +139,8 @@ impl CicadaClient {
       .send()
       .context("Failed to reach Cicada API")?;
     let status = res.status();
-    let text = res
-      .text()
-      .context("Failed to read /public_key response")?;
+    let text =
+      res.text().context("Failed to read /public_key response")?;
     text_response(status, text)
   }
 

@@ -5,6 +5,7 @@ use cicada_client::{
     encryption_key::EncryptionKeyId,
     key_provider::{
       KeyProviderId, KeyProviderKind, KeyProviderRecord,
+      KeyProviderSortBy,
     },
   },
 };
@@ -22,22 +23,52 @@ use crate::db::{
   pool,
   row::key_provider_record,
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
-    set_fields, set_opt_fields, terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
+
+impl SortWhitelist for KeyProviderSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      KeyProviderSortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      KeyProviderSortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      KeyProviderSortBy::Kind => SortKeys {
+        keys: &["kind"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: false,
+      },
+      KeyProviderSortBy::Endpoint => SortKeys {
+        keys: &["endpoint"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: false,
+      },
+    }
+  }
+}
 
 pub async fn list_all_key_providers(
   terms: &[String],
   page: Page,
+  sort: Sort<KeyProviderSortBy>,
 ) -> mogh_error::Result<Vec<KeyProviderRecord>> {
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let terms_sql = terms_clause("name", 3, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT * FROM key_providers \
       WHERE archived IS NULL{terms_sql} \
-      ORDER BY created_at ASC \
+      ORDER BY {order} \
       LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)

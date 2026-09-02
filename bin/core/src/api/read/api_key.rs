@@ -3,7 +3,10 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page},
+  db::{
+    query,
+    sql::{Page, Sort},
+  },
 };
 
 impl Resolve<ReadArgs> for ListApiKeys {
@@ -15,6 +18,7 @@ impl Resolve<ReadArgs> for ListApiKeys {
       client.as_user()?.id.clone(),
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
     )
     .await
   }

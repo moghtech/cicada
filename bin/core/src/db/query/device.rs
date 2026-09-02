@@ -1,6 +1,6 @@
 use cicada_client::{
   api::write::{CreateDevice, UpdateDevice},
-  entities::device::{DeviceId, DeviceRecord},
+  entities::device::{DeviceId, DeviceRecord, DeviceSortBy},
 };
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
@@ -9,21 +9,51 @@ use crate::db::{
   pool,
   row::device_record,
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms, query_dyn,
-    set_fields, set_opt_fields, terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
+    terms_clause,
   },
 };
+
+impl SortWhitelist for DeviceSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      DeviceSortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      DeviceSortBy::Enabled => SortKeys {
+        keys: &["enabled"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: true,
+      },
+      DeviceSortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+      DeviceSortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
 
 pub async fn list_all_devices(
   terms: &[String],
   page: Page,
+  sort: Sort<DeviceSortBy>,
 ) -> mogh_error::Result<Vec<DeviceRecord>> {
   let (limit, offset) = page.binds();
+  let order = sort.order();
   let terms_sql = terms_clause("name", 3, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT * FROM devices WHERE TRUE{terms_sql}
-       ORDER BY LOWER(name), name
+       ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)

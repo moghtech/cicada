@@ -9,7 +9,7 @@ use cicada_client::{
     filesystem::FilesystemId,
     node::{
       ArchivedNodeListItem, NodeId, NodeKind, NodeListItem,
-      NodeRecord,
+      NodeRecord, NodeSortBy,
     },
   },
 };
@@ -30,27 +30,62 @@ use crate::db::{
     node_record,
   },
   sql::{
-    InsertBuilder, Page, UpdateBuilder, bind_terms,
-    encrypted_data_update, query_dyn, set_fields, set_opt_fields,
-    terms_clause,
+    InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
+    UpdateBuilder, bind_terms, encrypted_data_update, query_dyn,
+    set_fields, set_opt_fields, terms_clause,
   },
 };
 use uuid::Uuid;
+
+impl SortWhitelist for NodeSortBy {
+  fn sort_keys(self) -> SortKeys {
+    match self {
+      NodeSortBy::Name => SortKeys {
+        keys: &["LOWER(name)", "name"],
+        tiebreak: &[],
+        natural_desc: false,
+      },
+      NodeSortBy::Kind => SortKeys {
+        keys: &["kind"],
+        tiebreak: &["LOWER(name)", "name"],
+        natural_desc: true,
+      },
+      NodeSortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+      NodeSortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
+      },
+    }
+  }
+}
 
 pub async fn list_child_nodes(
   filesystem: FilesystemId,
   parent: u64,
   terms: &[String],
   page: Page,
+  sort: Sort<NodeSortBy>,
 ) -> mogh_error::Result<Vec<NodeListItem>> {
   let (limit, offset) = page.binds();
+  let order = sort.order();
+  // Folders group before files on every sort except an
+  // explicit Kind sort, which controls the grouping itself.
+  let prefix = match sort.by {
+    NodeSortBy::Kind => "",
+    _ => "kind DESC, ",
+  };
   let terms_sql = terms_clause("name", 5, terms);
   bind_terms(
     query_dyn(format!(
       "SELECT {NODE_LIST_COLS} FROM nodes
        WHERE filesystem = $1 AND parent = $2
          AND archived IS NULL{terms_sql}
-       ORDER BY kind DESC, LOWER(name), name
+       ORDER BY {prefix}{order}
        LIMIT NULLIF($3, 0) OFFSET $4"
     ))
     .bind(id_uuid(&filesystem)?)
@@ -509,12 +544,8 @@ pub async fn move_node(
   ensure_active_folder_destination(dest_fs, new_parent).await?;
 
   if cross_fs.is_none() && matches!(node.kind, NodeKind::Folder) {
-    ensure_no_reparent_cycle(
-      node_fs,
-      node.inode as i64,
-      new_parent,
-    )
-    .await?;
+    ensure_no_reparent_cycle(node_fs, node.inode as i64, new_parent)
+      .await?;
   }
 
   // Simple reparent within the same filesystem.

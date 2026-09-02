@@ -5,7 +5,10 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page},
+  db::{
+    query,
+    sql::{Page, Sort},
+  },
   permission::{
     ensure_client_filesystem_permission, list_filesystems_for_client,
   },
@@ -20,6 +23,7 @@ impl Resolve<ReadArgs> for ListFilesystems {
       client,
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
       self.provider.as_ref(),
     )
     .await

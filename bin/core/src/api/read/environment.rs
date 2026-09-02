@@ -6,7 +6,11 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page, sql::parse_id},
+  db::{
+    query,
+    sql::parse_id,
+    sql::{Page, Sort},
+  },
   permission::client_secret_access,
 };
 
@@ -19,6 +23,7 @@ impl Resolve<ReadArgs> for ListEnvironments {
     let mut environments = query::environment::list_all_environments(
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
     )
     .await?;
     for environment in &mut environments {

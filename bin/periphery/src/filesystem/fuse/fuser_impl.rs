@@ -76,6 +76,8 @@ impl Filesystem for FuseFs {
       terms: Vec::new(),
       limit: Some(0),
       page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
     }) {
       Ok(node) => node,
       Err(e) => {

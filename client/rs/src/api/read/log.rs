@@ -4,7 +4,9 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::log::{LogOperation, LogRecord, LogTargetKind},
+  entities::log::{
+    LogOperation, LogRecord, LogSortBy, LogTargetKind,
+  },
 };
 
 //
@@ -59,6 +61,14 @@ pub struct ListLogs {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [LogSortBy::CreatedAt].
+  #[serde(default)]
+  pub sort_by: LogSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [LogSortBy]).
+  pub sort_desc: Option<bool>,
 }
 
 /// Response for [ListLogs].

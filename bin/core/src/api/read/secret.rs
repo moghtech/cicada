@@ -16,7 +16,11 @@ use mogh_resolver::Resolve;
 use crate::{
   api::read::ReadArgs,
   auth::middleware::Client,
-  db::{query, sql::Page, sql::parse_id},
+  db::{
+    query,
+    sql::parse_id,
+    sql::{Page, Sort},
+  },
   encryption::decrypt_secret,
   env_file::EnvFileEntry,
   permission::{
@@ -81,6 +85,7 @@ impl Resolve<ReadArgs> for ListSecrets {
       &self.environments,
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
     )
     .await
   }
@@ -276,6 +281,7 @@ pub(crate) async fn environments_fingerprint(
         &ids,
         &[],
         Page::api(Some(0), None),
+        Default::default(),
       )
       .await?
       {

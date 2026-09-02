@@ -670,6 +670,7 @@ async fn copy_node_tree(
       folder_inode,
       &[],
       Page::ALL,
+      Default::default(),
     )
     .await?
     {

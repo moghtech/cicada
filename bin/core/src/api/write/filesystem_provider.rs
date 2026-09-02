@@ -1,7 +1,6 @@
 use axum::http::StatusCode;
 use cicada_client::{
-  api::write::*,
-  entities::typeid::ResourceId as _,
+  api::write::*, entities::typeid::ResourceId as _,
 };
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode, AddStatusCodeError};

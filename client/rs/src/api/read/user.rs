@@ -4,7 +4,7 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::user::{UserEntity, UserListItem},
+  entities::user::{UserEntity, UserListItem, UserSortBy},
 };
 
 //
@@ -39,6 +39,14 @@ pub struct ListUsers {
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
   pub page: Option<u32>,
+  /// Sort the results by this column, so ordering stays accurate
+  /// across pages. Default: [UserSortBy::Username].
+  #[serde(default)]
+  pub sort_by: UserSortBy,
+  /// Sort descending (`true`) or ascending (`false`).
+  /// Default: the sort column's natural direction
+  /// (see [UserSortBy]).
+  pub sort_desc: Option<bool>,
 }
 
 /// Response for [ListUsers].

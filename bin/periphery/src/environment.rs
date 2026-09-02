@@ -186,9 +186,7 @@ fn sync(
       path,
       std::fs::Permissions::from_mode(0o600),
     )
-    .with_context(|| {
-      format!("Failed to set permissions on {path:?}")
-    })
+    .with_context(|| format!("Failed to set permissions on {path:?}"))
   };
 
   if std::fs::symlink_metadata(mountpoint).is_ok() {

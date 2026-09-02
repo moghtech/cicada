@@ -24,7 +24,10 @@ use cicada_client::{
 };
 use sqlx::PgPool;
 
-use crate::db::{query, sql::Page};
+use crate::db::{
+  query,
+  sql::{Page, Sort},
+};
 
 fn encrypted_data(tag: &str) -> EncryptedData {
   EncryptedData {
@@ -90,14 +93,17 @@ async fn devices_suite() {
   // ==== migration 0002: last_seen writes stay invisible ====
 
   // Fixed second-precision stamps round-trip TIMESTAMPTZ exactly.
-  let t0 = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
-  let t1 = chrono::DateTime::from_timestamp(1_700_000_100, 0).unwrap();
+  let t0 =
+    chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
+  let t1 =
+    chrono::DateTime::from_timestamp(1_700_000_100, 0).unwrap();
   let created_updated_at = device.updated_at;
 
   query::device::set_device_last_seen(&device.id, t1)
     .await
     .unwrap();
-  let fetched = query::device::get_device(&device.id.0).await.unwrap();
+  let fetched =
+    query::device::get_device(&device.id.0).await.unwrap();
   assert_eq!(fetched.last_seen_at, Some(t1));
   // Liveness telemetry must not read as a config change.
   assert_eq!(fetched.updated_at, created_updated_at);
@@ -106,7 +112,8 @@ async fn devices_suite() {
   query::device::set_device_last_seen(&device.id, t0)
     .await
     .unwrap();
-  let fetched = query::device::get_device(&device.id.0).await.unwrap();
+  let fetched =
+    query::device::get_device(&device.id.0).await.unwrap();
   assert_eq!(fetched.last_seen_at, Some(t1));
 
   // A raw config-column change still bumps updated_at through the
@@ -118,7 +125,8 @@ async fn devices_suite() {
     .execute(crate::db::pool())
     .await
     .unwrap();
-  let fetched = query::device::get_device(&device.id.0).await.unwrap();
+  let fetched =
+    query::device::get_device(&device.id.0).await.unwrap();
   assert!(fetched.updated_at > created_updated_at);
 
   // ==== SendDeviceCommand ====
@@ -293,12 +301,14 @@ async fn devices_suite() {
   assert_eq!(
     crate::ws::events::change_events(&create_secret(env.clone()))
       .await,
-    vec![ChangeEvent::EnvironmentsChanged { ids: vec![env.clone()] }]
+    vec![ChangeEvent::EnvironmentsChanged {
+      ids: vec![env.clone()]
+    }]
   );
   assert_eq!(
-    crate::ws::events::change_events(&create_secret(
-      EnvironmentId(String::from("no-such-environment"))
-    ))
+    crate::ws::events::change_events(&create_secret(EnvironmentId(
+      String::from("no-such-environment")
+    )))
     .await,
     vec![ChangeEvent::EnvironmentsChanged { ids: Vec::new() }]
   );
@@ -422,9 +432,9 @@ async fn devices_suite() {
 
   // A request with nothing device-served attached emits nothing.
   assert!(
-    crate::ws::events::change_events(
-      &WriteRequest::RevokeApiToken(RevokeApiToken {})
-    )
+    crate::ws::events::change_events(&WriteRequest::RevokeApiToken(
+      RevokeApiToken {}
+    ))
     .await
     .is_empty()
   );
@@ -768,6 +778,7 @@ async fn encryption_keys_suite()
   let on_vault = ek::list_all_encryption_keys(
     &[],
     Page::ALL,
+    Default::default(),
     Some(&vault_provider.id),
   )
   .await
@@ -1175,12 +1186,51 @@ async fn nodes_suite()
     folder.inode,
     &[],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
   assert_eq!(
     children.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
     vec!["a-sub", "file.txt"],
+  );
+
+  // Sorts keep the folders-before-files grouping: a name
+  // descending sort still lists the a-sub folder first.
+  use cicada_client::entities::node::NodeSortBy;
+  let name_desc = query::node::list_child_nodes(
+    fs.id.clone(),
+    folder.inode,
+    &[],
+    Page::ALL,
+    Sort::api(NodeSortBy::Name, Some(true)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    name_desc
+      .iter()
+      .map(|n| n.name.as_str())
+      .collect::<Vec<_>>(),
+    vec!["a-sub", "file.txt"],
+  );
+  // Except an explicit Kind sort, which controls the grouping:
+  // ascending puts files first.
+  let files_first = query::node::list_child_nodes(
+    fs.id.clone(),
+    folder.inode,
+    &[],
+    Page::ALL,
+    Sort::api(NodeSortBy::Kind, Some(false)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    files_first
+      .iter()
+      .map(|n| n.name.as_str())
+      .collect::<Vec<_>>(),
+    vec!["file.txt", "a-sub"],
   );
 
   // Cross-filesystem move re-homes the whole subtree with new inodes
@@ -1212,6 +1262,7 @@ async fn nodes_suite()
     moved.inode,
     &[],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1292,10 +1343,16 @@ async fn nodes_suite()
   assert_eq!(archived.len(), 3);
   assert!(archived.iter().all(|n| n.archived.is_some()));
   assert_eq!(
-    query::node::list_child_nodes(fs2.id.clone(), 1, &[], Page::ALL)
-      .await
-      .unwrap()
-      .len(),
+    query::node::list_child_nodes(
+      fs2.id.clone(),
+      1,
+      &[],
+      Page::ALL,
+      Default::default()
+    )
+    .await
+    .unwrap()
+    .len(),
     0,
   );
   // Only the root of the archived subtree shows in the archive
@@ -1377,10 +1434,13 @@ async fn checkpoints_suite(
   assert_eq!(only_prod.len(), 1);
   assert_eq!(only_prod[0].id.0, prod.id.0);
 
-  let environments =
-    query::environment::list_all_environments(&[], Page::ALL)
-      .await
-      .unwrap();
+  let environments = query::environment::list_all_environments(
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
   let names = environments
     .iter()
     .map(|e| e.name.as_str())
@@ -1390,7 +1450,8 @@ async fn checkpoints_suite(
     query::secret::list_secrets(
       std::slice::from_ref(&prod_env),
       &[],
-      Page::ALL
+      Page::ALL,
+      Default::default()
     )
     .await
     .unwrap()
@@ -1398,10 +1459,15 @@ async fn checkpoints_suite(
     1
   );
   assert_eq!(
-    query::secret::list_secrets(&[], &[], Page::ALL)
-      .await
-      .unwrap()
-      .len(),
+    query::secret::list_secrets(
+      &[],
+      &[],
+      Page::ALL,
+      Default::default()
+    )
+    .await
+    .unwrap()
+    .len(),
     2
   );
 
@@ -1447,6 +1513,7 @@ async fn checkpoints_suite(
     CheckpointTarget::Secret(secret.id.clone()),
     &[],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1582,6 +1649,7 @@ async fn pagination_suite() {
     &env_a,
     &[],
     Page { limit: 2, page: 0 },
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1590,6 +1658,7 @@ async fn pagination_suite() {
     &env_a,
     &[],
     Page { limit: 2, page: 1 },
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1598,6 +1667,7 @@ async fn pagination_suite() {
     &env_a,
     &[],
     Page { limit: 2, page: 5 },
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1607,6 +1677,7 @@ async fn pagination_suite() {
     &env_a,
     &[],
     Page { limit: 0, page: 3 },
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1615,6 +1686,7 @@ async fn pagination_suite() {
   let envs = query::environment::list_all_environments(
     &[String::from("page-env")],
     Page { limit: 1, page: 1 },
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1628,6 +1700,7 @@ async fn pagination_suite() {
     &env_a,
     &[String::from("P"), String::from("c")],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1640,6 +1713,7 @@ async fn pagination_suite() {
     &env_b,
     &[String::from("5%o")],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1648,6 +1722,7 @@ async fn pagination_suite() {
     &env_b,
     &[String::from("%_of")],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1657,6 +1732,7 @@ async fn pagination_suite() {
   let searched_envs = query::environment::list_all_environments(
     &[String::from("ENV-B")],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -1671,18 +1747,28 @@ async fn pagination_suite() {
   // Counts match the unpaginated lists.
   assert_eq!(
     query::secret::count_secrets().await.unwrap() as usize,
-    query::secret::list_secrets(&[], &[], Page::ALL)
-      .await
-      .unwrap()
-      .len(),
+    query::secret::list_secrets(
+      &[],
+      &[],
+      Page::ALL,
+      Default::default()
+    )
+    .await
+    .unwrap()
+    .len(),
   );
   assert_eq!(
     query::filesystem::count_filesystems(None).await.unwrap()
       as usize,
-    query::filesystem::list_all_filesystems(&[], Page::ALL, None)
-      .await
-      .unwrap()
-      .len(),
+    query::filesystem::list_all_filesystems(
+      &[],
+      Page::ALL,
+      Default::default(),
+      None
+    )
+    .await
+    .unwrap()
+    .len(),
   );
   assert_eq!(
     query::encryption_key::count_encryption_keys()
@@ -1691,11 +1777,83 @@ async fn pagination_suite() {
     query::encryption_key::list_all_encryption_keys(
       &[],
       Page::ALL,
+      Default::default(),
       None
     )
     .await
     .unwrap()
     .len(),
+  );
+
+  // Server side sorts hold across pages, so paged tables sort
+  // accurately. Descending applies to the name tiebreak too: the
+  // full reverse of the ascending order.
+  use cicada_client::entities::secret::SecretSortBy;
+  let desc = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 0 },
+    Sort::api(SecretSortBy::Name, Some(true)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(desc), vec!["pc", "pb"]);
+  let desc_rest = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 1 },
+    Sort::api(SecretSortBy::Name, Some(true)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(desc_rest), vec!["pa"]);
+
+  // A timestamp sort's natural direction (sort_desc: None) is
+  // newest first; an explicit sort_desc overrides it.
+  let newest = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 0 },
+    Sort::api(SecretSortBy::CreatedAt, None),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(newest), vec!["pc", "pb"]);
+  let oldest = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 0 },
+    Sort::api(SecretSortBy::CreatedAt, Some(false)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(oldest), vec!["pa", "pb"]);
+
+  // The environment sort orders by the joined environment name
+  // (a select alias), name within an environment.
+  let both = [page_env_a.clone(), page_env_b.clone()];
+  let by_env = query::secret::list_secrets(
+    &both,
+    &[],
+    Page::ALL,
+    Sort::api(SecretSortBy::Environment, None),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(by_env), vec!["pa", "pb", "pc", "50%_off", "pd"]);
+  // Descending flips only the sorted column; the name tiebreak
+  // stays A to Z within each group.
+  let by_env_desc = query::secret::list_secrets(
+    &both,
+    &[],
+    Page::ALL,
+    Sort::api(SecretSortBy::Environment, Some(true)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    names(by_env_desc),
+    vec!["50%_off", "pd", "pa", "pb", "pc"]
   );
 
   // Purge (archive + delete) so later suites see an unchanged db.
@@ -1976,16 +2134,24 @@ async fn secret_providers_suite() {
 
   // Listing, provider / environment filters.
   assert_eq!(
-    sm::list_all_secret_mappings(&[], Page::ALL, None, None, None)
-      .await
-      .unwrap()
-      .len(),
+    sm::list_all_secret_mappings(
+      &[],
+      Page::ALL,
+      Default::default(),
+      None,
+      None,
+      None
+    )
+    .await
+    .unwrap()
+    .len(),
     2
   );
   assert_eq!(
     sm::list_all_secret_mappings(
       &[],
       Page::ALL,
+      Default::default(),
       Some(&barbican.id),
       None,
       None
@@ -1996,10 +2162,17 @@ async fn secret_providers_suite() {
     0
   );
   assert_eq!(
-    sm::list_all_secret_mappings(&[], Page::ALL, None, Some(&sp_dev), None)
-      .await
-      .unwrap()
-      .len(),
+    sm::list_all_secret_mappings(
+      &[],
+      Page::ALL,
+      Default::default(),
+      None,
+      Some(&sp_dev),
+      None
+    )
+    .await
+    .unwrap()
+    .len(),
     1
   );
 
@@ -2620,16 +2793,26 @@ async fn key_providers_suite() {
   assert_eq!(moved.provider.as_ref().unwrap().0, provider2.id.0);
   assert_eq!(moved.key.as_deref(), Some("secret/cicada/master-2"));
   assert!(
-    ek::list_all_encryption_keys(&[], Page::ALL, Some(&provider.id))
-      .await
-      .unwrap()
-      .is_empty()
+    ek::list_all_encryption_keys(
+      &[],
+      Page::ALL,
+      Default::default(),
+      Some(&provider.id)
+    )
+    .await
+    .unwrap()
+    .is_empty()
   );
   assert_eq!(
-    ek::list_all_encryption_keys(&[], Page::ALL, Some(&provider2.id))
-      .await
-      .unwrap()
-      .len(),
+    ek::list_all_encryption_keys(
+      &[],
+      Page::ALL,
+      Default::default(),
+      Some(&provider2.id)
+    )
+    .await
+    .unwrap()
+    .len(),
     1
   );
   assert!(
@@ -3970,10 +4153,15 @@ async fn archive_suite() {
       .await
       .unwrap();
   assert_eq!(archived.len(), 2);
-  let children =
-    query::node::list_child_nodes(fs.id.clone(), 1, &[], Page::ALL)
-      .await
-      .unwrap();
+  let children = query::node::list_child_nodes(
+    fs.id.clone(),
+    1,
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
   assert_eq!(
     children.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
     vec!["root.txt"],
@@ -4120,7 +4308,8 @@ async fn archive_suite() {
     query::secret::list_secrets(
       std::slice::from_ref(&archive_env),
       &[],
-      Page::ALL
+      Page::ALL,
+      Default::default()
     )
     .await
     .unwrap()
@@ -4202,6 +4391,7 @@ async fn archive_suite() {
     query::encryption_key::list_all_encryption_keys(
       &[],
       Page::ALL,
+      Default::default(),
       None
     )
     .await
@@ -4257,11 +4447,16 @@ async fn archive_suite() {
       .unwrap();
   assert!(archived_fs.archived.is_some());
   assert!(
-    !query::filesystem::list_all_filesystems(&[], Page::ALL, None)
-      .await
-      .unwrap()
-      .iter()
-      .any(|f| f.id.0 == fs.id.0)
+    !query::filesystem::list_all_filesystems(
+      &[],
+      Page::ALL,
+      Default::default(),
+      None
+    )
+    .await
+    .unwrap()
+    .iter()
+    .any(|f| f.id.0 == fs.id.0)
   );
   query::filesystem::get_filesystem(String::from("archival"))
     .await
@@ -4475,11 +4670,16 @@ async fn environments_suite(
       .is_none()
   );
   assert!(
-    query::secret::list_secrets(&[], &[], Page::ALL)
-      .await
-      .unwrap()
-      .iter()
-      .all(|s| s.id.0 != secret.id.0)
+    query::secret::list_secrets(
+      &[],
+      &[],
+      Page::ALL,
+      Default::default()
+    )
+    .await
+    .unwrap()
+    .iter()
+    .all(|s| s.id.0 != secret.id.0)
   );
   let archive = query::environment::list_archived_environments(
     None,
@@ -4507,11 +4707,16 @@ async fn environments_suite(
       .unwrap();
   assert_eq!(restored.name, "env-suite (restored)");
   assert!(
-    query::secret::list_secrets(&[], &[], Page::ALL)
-      .await
-      .unwrap()
-      .iter()
-      .any(|s| s.id.0 == secret.id.0),
+    query::secret::list_secrets(
+      &[],
+      &[],
+      Page::ALL,
+      Default::default()
+    )
+    .await
+    .unwrap()
+    .iter()
+    .any(|s| s.id.0 == secret.id.0),
     "restoring the environment brings its secrets back",
   );
 
@@ -4678,10 +4883,14 @@ async fn logs_suite() {
 
   // The full list comes back newest first with round tripped
   // typeid encodings.
-  let all =
-    query::log::list_logs(LogFilters::default(), &[], Page::ALL)
-      .await
-      .unwrap();
+  let all = query::log::list_logs(
+    LogFilters::default(),
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
   assert_eq!(all.len(), 4);
   assert!(all.windows(2).all(|w| w[0].created_at >= w[1].created_at));
   let delete = &all[0];
@@ -4741,6 +4950,7 @@ async fn logs_suite() {
     },
     &[],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -4755,6 +4965,7 @@ async fn logs_suite() {
     },
     &[],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -4766,6 +4977,7 @@ async fn logs_suite() {
     },
     &[],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -4778,6 +4990,7 @@ async fn logs_suite() {
     },
     &[],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -4792,6 +5005,7 @@ async fn logs_suite() {
     },
     &[],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -4804,6 +5018,7 @@ async fn logs_suite() {
     LogFilters::default(),
     &[String::from("getfiles")],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -4812,6 +5027,7 @@ async fn logs_suite() {
     LogFilters::default(),
     &[String::from("alice"), String::from("db-pass")],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -4823,6 +5039,7 @@ async fn logs_suite() {
     LogFilters::default(),
     &[],
     Page { limit: 3, page: 0 },
+    Default::default(),
   )
   .await
   .unwrap();
@@ -4831,6 +5048,7 @@ async fn logs_suite() {
     LogFilters::default(),
     &[],
     Page { limit: 3, page: 1 },
+    Default::default(),
   )
   .await
   .unwrap();
@@ -4936,6 +5154,7 @@ async fn logs_suite() {
     },
     &[],
     Page::ALL,
+    Default::default(),
   )
   .await
   .unwrap();
@@ -5110,14 +5329,14 @@ async fn audit_enrich_suite() {
         crate::db::query::log::LogFilters::default(),
         &[String::from(method)],
         Page::ALL,
+        Default::default(),
       )
       .await
       .unwrap();
       if logs.len() >= count {
         return logs;
       }
-      tokio::time::sleep(std::time::Duration::from_millis(20))
-        .await;
+      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("timed out waiting for {count} audit log(s) for {method}");
   }
@@ -5296,6 +5515,7 @@ async fn audit_enrich_suite() {
       LogFilters::default(),
       &[String::from("AuditEnrichFolderRead")],
       Page::ALL,
+      Default::default(),
     )
     .await
     .unwrap()
@@ -5915,16 +6135,28 @@ async fn permissions_suite() {
 
   // The policy-scoped listing returns only granted filesystems;
   // admins get them all.
-  let mine = list_filesystems_for_client(&user, &[], Page::ALL, None)
-    .await
-    .unwrap();
+  let mine = list_filesystems_for_client(
+    &user,
+    &[],
+    Page::ALL,
+    Default::default(),
+    None,
+  )
+  .await
+  .unwrap();
   assert_eq!(
     mine.iter().map(|f| f.id.0.as_str()).collect::<Vec<_>>(),
     vec![fs_a.id.0.as_str()],
   );
-  let all = list_filesystems_for_client(&admin, &[], Page::ALL, None)
-    .await
-    .unwrap();
+  let all = list_filesystems_for_client(
+    &admin,
+    &[],
+    Page::ALL,
+    Default::default(),
+    None,
+  )
+  .await
+  .unwrap();
   assert!(all.iter().any(|f| f.id.0 == fs_a.id.0));
   assert!(all.iter().any(|f| f.id.0 == fs_b.id.0));
 
@@ -6617,15 +6849,15 @@ async fn auth_client_suite() {
   .await
   .unwrap();
 
-  let (client, _) = resolve("Device", device.public_key.clone())
-    .await
-    .unwrap();
+  let (client, _) =
+    resolve("Device", device.public_key.clone()).await.unwrap();
   assert!(matches!(client, Client::Device(_)));
 
   // Unknown public key: 401, the onboarding trigger.
   let err = resolve("Device", String::from("auth-suite-unknown-pk"))
     .await
-    .err().unwrap();
+    .err()
+    .unwrap();
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
 
   // Known but disabled: 403, so periphery waits instead of
@@ -6642,7 +6874,8 @@ async fn auth_client_suite() {
     .unwrap();
   let err = resolve("Device", device.public_key.clone())
     .await
-    .err().unwrap();
+    .err()
+    .unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
 
   // ==== onboarding keys ====
@@ -6658,10 +6891,9 @@ async fn auth_client_suite() {
   )
   .await
   .unwrap();
-  let (client, _) =
-    resolve("OnboardingKey", live.public_key.clone())
-      .await
-      .unwrap();
+  let (client, _) = resolve("OnboardingKey", live.public_key.clone())
+    .await
+    .unwrap();
   assert!(matches!(client, Client::OnboardingKey(_)));
 
   // A future expiry still authenticates.
@@ -6678,12 +6910,9 @@ async fn auth_client_suite() {
   )
   .await
   .unwrap();
-  resolve(
-    "OnboardingKey",
-    String::from("auth-suite-future-key-pk"),
-  )
-  .await
-  .unwrap();
+  resolve("OnboardingKey", String::from("auth-suite-future-key-pk"))
+    .await
+    .unwrap();
 
   // Expired: 401, indistinguishable from unknown credentials.
   query::onboarding_key::create_onboarding_key(
@@ -6704,7 +6933,8 @@ async fn auth_client_suite() {
     String::from("auth-suite-expired-key-pk"),
   )
   .await
-  .err().unwrap();
+  .err()
+  .unwrap();
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
 
   // Disabled: 401 as well.
@@ -6724,7 +6954,8 @@ async fn auth_client_suite() {
     String::from("auth-suite-disabled-key-pk"),
   )
   .await
-  .err().unwrap();
+  .err()
+  .unwrap();
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -6739,8 +6970,8 @@ async fn metadata_read_suite() {
     api::read::{
       GetEncryptionKey, GetFilesystemProvider, GetKeyProvider,
       GetSecretMapping, GetSecretProvider, ListEncryptionKeys,
-      ListFilesystemProviders, ListKeyProviders,
-      ListSecretMappings, ListSecretProviders,
+      ListFilesystemProviders, ListKeyProviders, ListSecretMappings,
+      ListSecretProviders,
     },
     entities::{
       encryption_key::EncryptionKeyKind,
@@ -6908,20 +7139,20 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: Some(0),
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
     provider: None,
   };
   for client in [&device, &onboarding] {
-    let err = list_keys()
-      .resolve(&args(client))
-      .await
-      .err()
-      .unwrap();
+    let err = list_keys().resolve(&args(client)).await.err().unwrap();
     assert_eq!(err.status, StatusCode::FORBIDDEN);
   }
   let err = ListSecretProviders {
     terms: Vec::new(),
     limit: None,
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
   }
   .resolve(&args(&device))
   .await
@@ -6932,6 +7163,8 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: None,
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
   }
   .resolve(&args(&device))
   .await
@@ -6942,6 +7175,8 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: None,
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
     provider: None,
     environment: None,
   }
@@ -6954,6 +7189,8 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: None,
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
   }
   .resolve(&args(&device))
   .await
@@ -7049,6 +7286,8 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: Some(0),
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
   }
   .resolve(&args(&user))
   .await
@@ -7063,6 +7302,8 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: Some(0),
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
   }
   .resolve(&args(&user))
   .await
@@ -7074,6 +7315,8 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: Some(0),
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
   }
   .resolve(&args(&user))
   .await
@@ -7097,6 +7340,8 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: Some(0),
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
     provider: None,
     environment: None,
   }
@@ -7132,6 +7377,8 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: Some(1),
     page: Some(0),
+    sort_by: Default::default(),
+    sort_desc: None,
     provider: Some(sp.id.clone()),
     environment: None,
   }
@@ -7217,6 +7464,8 @@ async fn metadata_read_suite() {
     terms: Vec::new(),
     limit: Some(0),
     page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
     provider: None,
     environment: None,
   }

@@ -10,6 +10,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { Group, List, Text } from "@mantine/core";
+import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
@@ -27,7 +28,10 @@ const SecretMappingsTable = ({
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.SecretMappingSortBy),
+    });
   const { data } = useRead(
     "ListSecretMappings",
     { ...params, environment },
@@ -62,10 +66,11 @@ const SecretMappingsTable = ({
       <DataTable
         tableKey={
           environment
-            ? "environment-mappings-table-v1"
-            : "secret-mappings-table-v2"
+            ? "environment-mappings-table-v2"
+            : "secret-mappings-table-v3"
         }
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -75,6 +80,7 @@ const SecretMappingsTable = ({
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.SecretMappingSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
               <ResourceLink
@@ -103,6 +109,7 @@ const SecretMappingsTable = ({
             header: ({ column }) => (
               <SortableHeader column={column} title="Position" />
             ),
+            id: Types.SecretMappingSortBy.Position,
             accessorKey: "position",
             cell: ({ row }) => (
               <Text size="sm">{String(row.original.position)}</Text>
@@ -123,12 +130,14 @@ const SecretMappingsTable = ({
             header: ({ column }) => (
               <SortableHeader column={column} title="Mode" />
             ),
+            id: Types.SecretMappingSortBy.Mode,
             accessorKey: "mode",
           },
           {
             header: ({ column }) => (
               <SortableHeader column={column} title="Path" />
             ),
+            id: Types.SecretMappingSortBy.Path,
             accessorKey: "path",
             cell: ({ row }) => (
               <Text size="sm" className="text-ellipsis" maw={260}>
@@ -138,9 +147,15 @@ const SecretMappingsTable = ({
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.SecretMappingSortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
@@ -148,7 +163,7 @@ const SecretMappingsTable = ({
       />
     ),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [data, selected],
+    [data, selected, tableSortProps],
   );
 
   return (

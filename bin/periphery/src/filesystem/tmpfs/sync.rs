@@ -656,6 +656,8 @@ fn find_item(
       terms: vec![name.to_string()],
       limit: Some(0),
       page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
     })
     .with_context(|| format!("Failed to find node at {path:?}"))?
     .into_iter()
@@ -732,6 +734,8 @@ fn fetch(
         terms: Vec::new(),
         limit: Some(0),
         page: None,
+        sort_by: Default::default(),
+        sort_desc: None,
       })
       .with_context(|| {
         format!(
@@ -1383,9 +1387,7 @@ pub(crate) fn write_new_private(
   };
   let mut file = match create() {
     Ok(file) => file,
-    Err(e)
-      if e.kind() == std::io::ErrorKind::AlreadyExists =>
-    {
+    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
       std::fs::remove_file(path).with_context(|| {
         format!("Failed to remove stale temp file {path:?}")
       })?;

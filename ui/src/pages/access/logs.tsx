@@ -136,12 +136,11 @@ export default function LogsPage() {
 
   const actors = useMemo(() => [...users, ...devices], [users, devices]);
 
-  const { search, setSearch, page, setPage, params } = useListParams([
-    operations,
-    actors,
-    filesystems,
-    kinds,
-  ]);
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.LogSortBy),
+      deps: [operations, actors, filesystems, kinds],
+    });
   const { data } = useRead(
     "ListLogs",
     {
@@ -160,14 +159,17 @@ export default function LogsPage() {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="logs-table-v1"
+        tableKey="logs-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         columns={[
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Time" />
+              <SortableHeader column={column} title="Time" sortDescFirst />
             ),
+            id: Types.LogSortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) => (
               <Group gap="xs" wrap="nowrap">
                 <Text fz="sm">
@@ -212,6 +214,7 @@ export default function LogsPage() {
             header: ({ column }) => (
               <SortableHeader column={column} title="Method" />
             ),
+            id: Types.LogSortBy.Method,
             accessorKey: "method",
             cell: ({ row }) => (
               <Text ff="monospace" fz="sm">
@@ -301,7 +304,7 @@ export default function LogsPage() {
         ]}
       />
     ),
-    [data],
+    [data, tableSortProps],
   );
 
   return (

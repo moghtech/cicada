@@ -5,7 +5,10 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{query, sql::Page},
+  db::{
+    query,
+    sql::{Page, Sort},
+  },
 };
 
 impl Resolve<ReadArgs> for ListOnboardingKeys {
@@ -17,6 +20,7 @@ impl Resolve<ReadArgs> for ListOnboardingKeys {
     query::onboarding_key::list_all_onboarding_keys(
       &self.terms,
       Page::api(self.limit, self.page),
+      Sort::api(self.sort_by, self.sort_desc),
     )
     .await
   }

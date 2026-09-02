@@ -1,7 +1,13 @@
 import { TablePagination } from "./pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
-import { useInvalidate, useListParams, useRead, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useListParams,
+  useRead,
+  useWrite,
+} from "@/lib/hooks";
+import { Types } from "cicada_client";
 import { useMemo, useState } from "react";
 import { RowSelectionState } from "@tanstack/react-table";
 import { notifications } from "@mantine/notifications";
@@ -15,7 +21,10 @@ export interface ApiKeyTableProps {}
 export default function ApiKeyTable({}: ApiKeyTableProps) {
   const inv = useInvalidate();
 
-  const { search, setSearch, page, setPage, params } = useListParams();
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListParams({
+      sortKeys: Object.values(Types.ApiKeySortBy),
+    });
   const { data } = useRead("ListApiKeys", params, {
     placeholderData: keepPreviousData,
   });
@@ -56,8 +65,9 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="api-key-table-v1"
+        tableKey="api-key-table-v2"
         data={data ?? []}
+        {...tableSortProps}
         selectOptions={{
           selectKey: (row) => row.id,
           state: [selected, setSelected],
@@ -67,19 +77,23 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
             header: ({ column }) => (
               <SortableHeader column={column} title="Name" />
             ),
+            id: Types.ApiKeySortBy.Name,
             accessorKey: "name",
           },
           {
             header: ({ column }) => (
               <SortableHeader column={column} title="Key" />
             ),
+            id: Types.ApiKeySortBy.Key,
             accessorKey: "key",
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Enabled" />
+              <SortableHeader column={column} title="Enabled" sortDescFirst />
             ),
+            id: Types.ApiKeySortBy.Enabled,
             accessorKey: "enabled",
+            sortDescFirst: true,
             cell: ({ row }) => (
               <EnableSwitch
                 checked={row.original.enabled}
@@ -93,6 +107,7 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
             header: ({ column }) => (
               <SortableHeader column={column} title="Expires In" />
             ),
+            id: Types.ApiKeySortBy.ExpiresAt,
             accessorKey: "expires_at",
             cell: ({ row }) => (
               <ExpiresIn expires_at={row.original.expires_at} />
@@ -100,24 +115,36 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
+              <SortableHeader
+                column={column}
+                title="Created At"
+                sortDescFirst
+              />
             ),
+            id: Types.ApiKeySortBy.CreatedAt,
             accessorKey: "created_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.created_at).toLocaleString(),
           },
           {
             header: ({ column }) => (
-              <SortableHeader column={column} title="Updated At" />
+              <SortableHeader
+                column={column}
+                title="Updated At"
+                sortDescFirst
+              />
             ),
+            id: Types.ApiKeySortBy.UpdatedAt,
             accessorKey: "updated_at",
+            sortDescFirst: true,
             cell: ({ row }) =>
               new Date(row.original.updated_at).toLocaleString(),
           },
         ]}
       />
     ),
-    [data, selected],
+    [data, selected, tableSortProps],
   );
 
   return (

@@ -83,3 +83,18 @@ pub struct ArchivedEnvironmentListItem {
 pub struct EnvironmentId(pub String);
 
 crate::resource_id!(EnvironmentId, "env");
+
+/// The sortable [crate::api::read::ListEnvironments] columns. The
+/// serialized variant names double as the UI table's column ids.
+#[typeshare]
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum EnvironmentSortBy {
+  /// Sort by name (case insensitive), A to Z. Default.
+  #[default]
+  Name,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
+}
