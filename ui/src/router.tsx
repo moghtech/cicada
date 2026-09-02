@@ -1,6 +1,7 @@
 import { lazy } from "react";
 import {
   BrowserRouter,
+  Link,
   Navigate,
   Outlet,
   Route,
@@ -9,7 +10,7 @@ import {
 } from "react-router-dom";
 import { App } from "@/app";
 import { useUser } from "./lib/hooks";
-import { Center, Loader } from "@mantine/core";
+import { Anchor, Center, Loader, Stack, Text } from "@mantine/core";
 import { MoghAuth } from "cicada_client";
 import { useAuthState } from "mogh_ui";
 
@@ -99,12 +100,24 @@ export const Router = () => {
               element={<KeyProvider />}
             />
             <Route path="archive" element={<Archive />} />
+            <Route path="*" element={<NotFound />} />
           </Route>
         </Route>
       </Routes>
     </BrowserRouter>
   );
 };
+
+const NotFound = () => (
+  <Center mt="20vh">
+    <Stack align="center" gap="xs">
+      <Text fz="h2">404: Page not found</Text>
+      <Anchor component={Link} to="/">
+        Back to Home
+      </Anchor>
+    </Stack>
+  </Center>
+);
 
 const RequireAuth = () => {
   const { data: user, error } = useUser();

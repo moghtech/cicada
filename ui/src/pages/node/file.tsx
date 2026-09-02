@@ -10,6 +10,7 @@ import {
   Stack,
   Tabs,
   Text,
+  TextInput,
 } from "@mantine/core";
 import { useNavigate } from "react-router-dom";
 import { History } from "lucide-react";
@@ -26,7 +27,7 @@ import {
   languageFromPath,
   MonacoEditor,
 } from "mogh_ui";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import InterpolationModeSelector from "@/components/interpolation-mode-selector";
 import ResourceLink from "@/components/resource-link";
 import { ICONS } from "@/lib/icons";
@@ -45,6 +46,20 @@ interface FileConfig {
   checkpointing: Types.CheckpointingMode;
   interpolation: Types.InterpolationMode;
 }
+
+/** A draft permission: three or four octal digits, the `0o`
+ * prefix optional. */
+const PERM_REGEX = /^(?:0o)?[0-7]{3,4}$/;
+
+/** The inline error for an invalid draft permission. Empty (no
+ * change) and valid octals pass. */
+const permError = (perm: string) =>
+  !perm || PERM_REGEX.test(perm)
+    ? undefined
+    : "Enter an octal permission like 0o644.";
+
+/** The numeric permission the API expects, parsed as octal. */
+const parsePerm = (perm: string) => parseInt(perm.replace(/^0o/, ""), 8);
 
 export default function FilePage({
   filesystem,
@@ -68,10 +83,17 @@ export default function FilePage({
   const inv = useInvalidate();
   const nav = useNavigate();
 
-  const [{ data }, setEdit] = useLocalStorage<{ data: string | undefined }>({
-    key: `node-${node?.id}-edit-v1`,
-    defaultValue: { data: undefined },
-  });
+  // The contents draft lives only in memory: file contents can
+  // hold secret material, which never sits in localStorage (see
+  // create/encryption-key.tsx). Gated on the id so a different
+  // node gets a fresh draft.
+  const [draft, setDraft] = useState<{
+    id: string;
+    data: string | undefined;
+  }>();
+  const data = draft && draft.id === node?.id ? draft.data : undefined;
+  const setEdit = ({ data }: { data: string | undefined }) =>
+    node && setDraft({ id: node.id, data });
 
   const [update, setUpdate] = useLocalStorage<Partial<FileConfig>>({
     key: `node-${node?.id}-config-v1`,
@@ -329,11 +351,20 @@ export default function FilePage({
           setUpdate={setUpdate}
           onSave={async () => {
             const { perm, ...rest } = update;
+            // Throwing keeps the draft (and its inline error), like
+            // a failed request would.
+            if (perm && permError(perm)) {
+              notifications.show({
+                message: "Fix the file permission before saving.",
+                color: "red",
+              });
+              throw new Error("Invalid file permission");
+            }
             if (perm || Object.keys(rest).length > 0) {
               await updateNode({
                 id: node.id,
                 ...rest,
-                perm: perm ? Number(perm) : undefined,
+                perm: perm ? parsePerm(perm) : undefined,
               });
             }
           }}
@@ -349,12 +380,25 @@ export default function FilePage({
                       label: "Permission",
                       labelHidden: true,
                       fields: {
-                        perm: {
-                          label: "Permission",
-                          description:
-                            "The file permission, as an octal like 0o644.",
-                          placeholder: "0o644",
-                        },
+                        perm: (
+                          perm: string,
+                          set: (value: Partial<FileConfig>) => void,
+                        ) => (
+                          <ConfigItem
+                            label="Permission"
+                            description="The file permission, as an octal like 0o644."
+                          >
+                            <TextInput
+                              value={perm}
+                              onChange={(e) =>
+                                set({ perm: e.currentTarget.value })
+                              }
+                              placeholder="0o644"
+                              error={permError(perm)}
+                              w={{ base: "100%", sm: "400" }}
+                            />
+                          </ConfigItem>
+                        ),
                       },
                     },
                   ]),

@@ -1,9 +1,7 @@
 use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
-  entities::{
-    encryption_key::EncryptionKeyId, typeid::ResourceId as _,
-  },
+  entities::typeid::ResourceId as _,
 };
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode, AddStatusCodeError};
@@ -32,32 +30,7 @@ use crate::{
 /// The default automatic sync interval, in seconds.
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 300;
 
-/// The encryption key for an inline credential: the requested key
-/// (checked to exist and be active), the provider's current key,
-/// or the instance default key.
-async fn credential_encryption_key(
-  requested: Option<EncryptionKeyId>,
-  current: Option<EncryptionKeyId>,
-) -> mogh_error::Result<EncryptionKeyId> {
-  if let Some(id) = requested {
-    let key =
-      query::encryption_key::get_encryption_key(&id.0).await?;
-    if key.archived.is_some() {
-      return Err(
-        anyhow!(
-          "Encryption key '{}' is archived. Restore it before use.",
-          key.name
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-    return Ok(key.id);
-  }
-  if let Some(id) = current {
-    return Ok(id);
-  }
-  Ok(query::encryption_key::default_encryption_key().await?.id)
-}
+use super::credential_encryption_key;
 
 /// Cleartext http would send the token as plaintext basic auth;
 /// https and local paths (`file://`, mainly for tests) are fine.

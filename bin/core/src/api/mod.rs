@@ -13,7 +13,9 @@ use crate::{
   config::{core_config, core_keys},
 };
 
-mod audit;
+// pub(crate) so `crate::db::tests`' audit_enrich_suite reaches
+// the record / enrich glue.
+pub(crate) mod audit;
 mod openapi;
 pub(crate) mod read;
 mod vault;

@@ -44,6 +44,9 @@ type Node struct {
 	// The git blob the node's data was synced from, when the
 	// filesystem is populated by a filesystem provider.
 	SyncedOid *string `json:"synced_oid"`
+	// Archive timestamp: non-nil marks a soft-deleted record
+	// (Cicada archives before delete).
+	Archived  *string `json:"archived"`
 	CreatedAt string  `json:"created_at"`
 	UpdatedAt string  `json:"updated_at"`
 }
@@ -58,8 +61,11 @@ type Secret struct {
 	Description     string  `json:"description"`
 	EncryptionKey   *string `json:"encryption_key"`
 	Data            *string `json:"data"`
-	CreatedAt       string  `json:"created_at"`
-	UpdatedAt       string  `json:"updated_at"`
+	// Archive timestamp: non-nil marks a soft-deleted record
+	// (Cicada archives before delete).
+	Archived  *string `json:"archived"`
+	CreatedAt string  `json:"created_at"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 type Policy struct {
@@ -81,8 +87,13 @@ type Device struct {
 	PublicKey string   `json:"public_key"`
 	Enabled   bool     `json:"enabled"`
 	Groups    []string `json:"groups"`
-	CreatedAt string   `json:"created_at"`
-	UpdatedAt string   `json:"updated_at"`
+	// Liveness of the device's websocket to Core. Live state, not
+	// persisted; excluded from the Terraform resource model.
+	Connected        bool    `json:"connected"`
+	PeripheryVersion *string `json:"periphery_version"`
+	LastSeenAt       *string `json:"last_seen_at"`
+	CreatedAt        string  `json:"created_at"`
+	UpdatedAt        string  `json:"updated_at"`
 }
 
 type EncryptionKey struct {
@@ -95,8 +106,11 @@ type EncryptionKey struct {
 	KeyId       *string `json:"key_id"`
 	Initialized *bool   `json:"initialized"`
 	Default     bool    `json:"default"`
-	CreatedAt   string  `json:"created_at"`
-	UpdatedAt   string  `json:"updated_at"`
+	// Archive timestamp: non-nil marks a soft-deleted record
+	// (Cicada archives before delete).
+	Archived  *string `json:"archived"`
+	CreatedAt string  `json:"created_at"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 type KeyProvider struct {
@@ -114,8 +128,11 @@ type KeyProvider struct {
 	TokenPath          *string `json:"token_path"`
 	CertificatePath    *string `json:"certificate_path"`
 	CertificateKeyPath *string `json:"certificate_key_path"`
-	CreatedAt          string  `json:"created_at"`
-	UpdatedAt          string  `json:"updated_at"`
+	// Archive timestamp: non-nil marks a soft-deleted record
+	// (Cicada archives before delete).
+	Archived  *string `json:"archived"`
+	CreatedAt string  `json:"created_at"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 type SecretProvider struct {
@@ -131,8 +148,11 @@ type SecretProvider struct {
 	EncryptionKey *string `json:"encryption_key"`
 	TokenPath     *string `json:"token_path"`
 	CacheTtlSecs  int64   `json:"cache_ttl_secs"`
-	CreatedAt     string  `json:"created_at"`
-	UpdatedAt     string  `json:"updated_at"`
+	// Archive timestamp: non-nil marks a soft-deleted record
+	// (Cicada archives before delete).
+	Archived  *string `json:"archived"`
+	CreatedAt string  `json:"created_at"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 type SecretMapping struct {
@@ -161,8 +181,11 @@ type FilesystemProvider struct {
 	EncryptionKey *string `json:"encryption_key"`
 	TokenPath     *string `json:"token_path"`
 	LastSync      *string `json:"last_sync"`
-	CreatedAt     string  `json:"created_at"`
-	UpdatedAt     string  `json:"updated_at"`
+	// Archive timestamp: non-nil marks a soft-deleted record
+	// (Cicada archives before delete).
+	Archived  *string `json:"archived"`
+	CreatedAt string  `json:"created_at"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 type OnboardingKey struct {

@@ -9,7 +9,7 @@ use crate::{
   api::write::WriteArgs,
   db::query,
   encryption::{
-    decrypt_checkpoint, decrypt_checkpoints, rotate_encryption_key,
+    decrypt_checkpoint, decrypt_checkpoints_lossy, rotate_encryption_key,
     rotate_envelope_key,
   },
 };
@@ -107,6 +107,6 @@ impl Resolve<WriteArgs> for BatchDeleteCheckpoints {
     client.admin_only()?;
     let deleted =
       query::checkpoint::batch_delete_checkpoints(self.ids).await?;
-    Ok(decrypt_checkpoints(deleted).await)
+    Ok(decrypt_checkpoints_lossy(deleted).await)
   }
 }

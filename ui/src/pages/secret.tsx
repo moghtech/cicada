@@ -2,7 +2,7 @@ import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { Button, Group, Text } from "@mantine/core";
 import { useNavigate, useParams } from "react-router-dom";
 import { History } from "lucide-react";
-import { useLocalStorage } from "@mantine/hooks";
+import { useState } from "react";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
@@ -29,15 +29,11 @@ export default function SecretPage() {
   const inv = useInvalidate();
   const nav = useNavigate();
 
-  const {
-    data: secret,
-    isPending,
-    isRefetching,
-  } = useRead("GetSecret", {
+  const { data: secret, isPending } = useRead("GetSecret", {
     id: _secret,
   });
 
-  useSetTitle(secret?.name + " | Secret");
+  useSetTitle(secret ? secret.name + " | Secret" : undefined);
 
   // Without write access on the environment, the page is view only.
   const environment = useRead(
@@ -47,10 +43,16 @@ export default function SecretPage() {
   ).data;
   const write = environment?.write ?? false;
 
-  const [{ data }, setEdit] = useLocalStorage<{ data: string | undefined }>({
-    key: `secret-${secret?.id}-edit-v1`,
-    defaultValue: { data: undefined },
-  });
+  // The value draft lives only in memory: secret material never
+  // sits in localStorage (see create/encryption-key.tsx). Gated on
+  // the id so a different secret gets a fresh draft.
+  const [draft, setDraft] = useState<{
+    id: string;
+    data: string | undefined;
+  }>();
+  const data = draft && draft.id === secret?.id ? draft.data : undefined;
+  const setEdit = ({ data }: { data: string | undefined }) =>
+    secret && setDraft({ id: secret.id, data });
 
   const missingKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
     (key) =>
@@ -80,7 +82,7 @@ export default function SecretPage() {
 
   return (
     <PageGuard
-      isPending={isPending || isRefetching}
+      isPending={isPending}
       error={!secret ? "404: No file found" : undefined}
     >
       {secret && (

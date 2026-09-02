@@ -20,7 +20,7 @@ export default function OnboardingKeyPage() {
     id: _onboardingKey,
   });
 
-  useSetTitle(onboardingKey?.name + " | Onboarding");
+  useSetTitle(onboardingKey ? onboardingKey.name + " | Onboarding" : undefined);
 
   const { mutateAsync: updateOnboardingKey } = useWrite("UpdateOnboardingKey", {
     onSuccess: () => {

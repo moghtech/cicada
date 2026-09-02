@@ -45,7 +45,7 @@ use crate::{
   },
   auth::middleware::Client,
   db::query,
-  encryption::{decrypt_checkpoint, decrypt_secrets},
+  encryption::{decrypt_checkpoint, decrypt_secret},
   permission::{
     client_secret_access, ensure_client_secret_permission,
   },
@@ -318,19 +318,30 @@ async fn read_environment_map(
         .status_code(StatusCode::NOT_FOUND),
     );
   }
-  let secrets = decrypt_secrets(secrets).await;
-  let updated_at = secrets
-    .iter()
-    .map(|secret| secret.updated_at)
-    .max()
+  // Decrypt strictly, like the env file export: a 200 with a
+  // secret silently omitted (unreachable KMS) or blanked
+  // (uninitialized key) would propagate into downstream consumers
+  // (eg. External Secrets Operator) as a delete or an empty value.
+  let mut updated_at = None;
+  let mut map = serde_json::Map::with_capacity(secrets.len());
+  for secret in secrets {
+    let secret = decrypt_secret(secret).await?;
+    let Some(value) = secret.data else {
+      return Err(
+        anyhow!(
+          "Encryption key not initialized for secret '{}' in environment '{}'",
+          secret.name,
+          environment.name
+        )
+        .status_code(StatusCode::CONFLICT),
+      );
+    };
+    updated_at = updated_at.max(Some(secret.updated_at));
+    map.insert(secret.name, Value::String(value));
+  }
+  let updated_at = updated_at
     .context("No secrets in environment")
     .status_code(StatusCode::NOT_FOUND)?;
-  let map = secrets
-    .into_iter()
-    .map(|secret| {
-      (secret.name, Value::String(secret.data.unwrap_or_default()))
-    })
-    .collect();
   Ok((map, updated_at))
 }
 

@@ -29,7 +29,7 @@ A spec starts with the filesystem **name or id**, followed by `|`-separated `key
 | `path=` | `folder=`, `file=`, `remote=` | whole filesystem | Deliver only this sub-path of the filesystem — a folder, or a single file. |
 | `kind=` | `type=` | `tmpfs` | Mount implementation: `tmpfs` or `fuse`. |
 | `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, in order — later wins. See [Secrets](./secrets.md). |
-| `rw=` | | `false` | Sync local changes back to Cicada (tmpfs only). |
+| `rw=` | | `false` | Writable mount. Tmpfs: local changes sync back to Cicada; FUSE: the kernel mount is read-write and writes go straight to Core. |
 | `interpolated=` | | `!rw` | Deliver interpolated contents vs the raw templates. See [Templates](./templates.md). |
 | `uid=` | | periphery user | Owner uid for delivered files. |
 | `gid=` | | same as `uid` | Owner gid for delivered files. |

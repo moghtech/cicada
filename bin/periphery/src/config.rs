@@ -28,6 +28,9 @@ pub fn periphery_keys() -> &'static RotatableKeyPair {
   })
 }
 
+/// Panics on a malformed key: called once during startup (see
+/// main.rs) so a config typo fails fast at boot, instead of
+/// panicking later on a request thread mid-retry.
 pub fn core_public_key() -> Option<&'static SpkiPublicKey> {
   static CORE_PUBLIC_KEY: OnceLock<Option<SpkiPublicKey>> =
     OnceLock::new();
@@ -38,7 +41,7 @@ pub fn core_public_key() -> Option<&'static SpkiPublicKey> {
       }
       Some(
         SpkiPublicKey::from_spec(&periphery_config().core_public_key)
-          .unwrap(),
+          .expect("Invalid core_public_key in periphery config"),
       )
     })
     .as_ref()
@@ -156,8 +159,6 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       .expect("failed to parse cicada periphery environment");
 
     let config_paths = env.cicada_config_paths;
-
-    println!("{config_paths:?}");
 
     let config = if config_paths.is_empty() {
       println!(

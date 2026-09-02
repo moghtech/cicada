@@ -19,7 +19,7 @@ wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/pe
 docker compose -p cicada-periphery -f cicada/periphery.compose.yaml up -d
 ```
 
-Set `CICADA_CORE_ADDRESS`, `CICADA_ONBOARDING_KEY`, `CICADA_DEVICE_NAME` (must be unique), and your `CICADA_FILESYSTEMS` [mount specs](../mounts.md).
+Set `CICADA_CORE_ADDRESS`, `CICADA_ONBOARDING_KEY`, `CICADA_DEVICE_NAME` (must be unique), and your `CICADA_FILESYSTEMS` [mount specs](../mounts.md). To keep the onboarding key out of the compose file, set `CICADA_ONBOARDING_KEY_FILE` to a path instead — it reads the key from a file, so it pairs naturally with docker secrets or a mounted Kubernetes secret.
 
 ```mdx-code-block
 import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
@@ -60,7 +60,7 @@ Periphery is a single static-config binary, `cperiphery`. Configure it with `CIC
 ```toml
 # /etc/cicada/periphery.config.toml
 core_address = "https://cicada.example.com"
-private_key = "file:/etc/cicada/keys/periphery.key"
+private_key = "file:/etc/cicada/keys/cperiphery.key"
 onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 device_name = "app-server-1"
 

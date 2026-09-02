@@ -30,7 +30,7 @@ use crate::{
     secret::CreateSecretQuery,
   },
   encryption::{
-    decrypt_secret, decrypt_secrets, encrypt_data, encryption_keys,
+    decrypt_secret, decrypt_secrets_lossy, encrypt_data, encryption_keys,
     rotate_envelope_key, rotate_secret_onto_key,
   },
   env_file,
@@ -252,11 +252,25 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
     // The environment's current secrets, decrypted strictly: a
     // value that cannot be decrypted cannot be diffed, and a
     // failure here must not fall through to a spurious rewrite.
+    // That includes data: None (uninitialized key), which would
+    // otherwise diff as an empty string — either keeping a hidden
+    // old value ("unchanged") or failing mid-apply as an update.
     let mut current = Vec::new();
     for secret in
       query::secret::list_environment_secrets(&environment.id).await?
     {
-      current.push(decrypt_secret(secret).await?);
+      let secret = decrypt_secret(secret).await?;
+      if secret.data.is_none() {
+        return Err(
+          anyhow!(
+            "Encryption key not initialized for secret '{}' in environment '{}'",
+            secret.name,
+            environment.name
+          )
+          .status_code(StatusCode::CONFLICT),
+        );
+      }
+      current.push(secret);
     }
 
     // Diff the file against the environment. Only actual changes
@@ -541,7 +555,7 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
       .await?;
     let deleted =
       query::secret::batch_delete_secrets(self.ids).await?;
-    Ok(decrypt_secrets(deleted).await)
+    Ok(decrypt_secrets_lossy(deleted).await)
   }
 }
 

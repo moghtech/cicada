@@ -465,167 +465,21 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       })?;
     }
 
-    // Envelope-rotate every row holding data under the old key.
-    // A failure part way leaves already-moved rows on the new key;
-    // re-running the rotation moves the remainder.
-    let mut nodes = 0u32;
-    for node in
-      query::encryption_key::list_node_records_by_encryption_key(
-        &self.from,
-      )
-      .await?
-    {
-      let Some(data) = node.data else { continue };
-      let data = crate::encryption::rotate_encryption_key(
-        &self.from.0,
-        data,
-        &node.id.0,
-        &self.to.0,
-      )
-      .await?;
-      query::node::update_node_data(node.id, self.to.clone(), data)
-        .await?;
-      nodes += 1;
-    }
-
-    let mut secrets = 0u32;
-    for secret in
-      query::encryption_key::list_secret_records_by_encryption_key(
-        &self.from,
-      )
-      .await?
-    {
-      let Some(data) = secret.data else { continue };
-      let data = crate::encryption::rotate_encryption_key(
-        &self.from.0,
-        data,
-        &secret.id.0,
-        &self.to.0,
-      )
-      .await?;
-      query::secret::update_secret_data(
-        secret.id,
-        self.to.clone(),
-        data,
-      )
-      .await?;
-      secrets += 1;
-    }
-
-    let mut checkpoints = 0u32;
-    for checkpoint in
-      query::encryption_key::list_checkpoint_records_by_encryption_key(
-        &self.from,
-      )
-      .await?
-    {
-      let data = crate::encryption::rotate_encryption_key(
-        &self.from.0,
-        checkpoint.data,
-        checkpoint.target.associated_data(),
-        &self.to.0,
-      )
-      .await?;
-      query::checkpoint::update_checkpoint_data(
-        checkpoint.id,
-        self.to.clone(),
-        data,
-      )
-      .await?;
-      checkpoints += 1;
-    }
-
-    let mut secret_providers = 0u32;
-    for provider in
-      query::encryption_key::list_secret_providers_by_encryption_key(
-        &self.from,
-      )
-      .await?
-    {
-      let Some(data) =
-        query::secret_provider::get_secret_provider_credential(
-          &provider.id,
-        )
-        .await?
-      else {
-        continue;
-      };
-      let data = crate::encryption::rotate_encryption_key(
-        &self.from.0,
-        data,
-        &provider.id.0,
-        &self.to.0,
-      )
-      .await?;
-      query::secret_provider::update_secret_provider_credential(
-        &provider.id,
-        &self.to,
-        data,
-      )
-      .await?;
-      secret_providers += 1;
-    }
-
-    let mut moved_key_providers = 0u32;
-    for provider in dependent_providers {
-      let Some(data) =
-        query::key_provider::get_key_provider_credential(
-          &provider.id,
-        )
-        .await?
-      else {
-        continue;
-      };
-      let data = crate::encryption::rotate_encryption_key(
-        &self.from.0,
-        data,
-        &provider.id.0,
-        &self.to.0,
-      )
-      .await?;
-      query::key_provider::update_key_provider_credential(
-        &provider.id,
-        &self.to,
-        data,
-      )
-      .await?;
-      moved_key_providers += 1;
-    }
-
-    let mut moved_filesystem_providers = 0u32;
-    for provider in
-      query::filesystem_provider::list_filesystem_providers_by_encryption_key(
-        &self.from,
-      )
-      .await?
-    {
-      let Some(data) =
-        query::filesystem_provider::get_filesystem_provider_credential(
-          &provider.id,
-        )
-        .await?
-      else {
-        continue;
-      };
-      let data = crate::encryption::rotate_encryption_key(
-        &self.from.0,
-        data,
-        &provider.id.0,
-        &self.to.0,
-      )
-      .await?;
-      query::filesystem_provider::update_filesystem_provider_credential(
-        &provider.id,
-        &self.to,
-        data,
-      )
-      .await?;
-      moved_filesystem_providers += 1;
-    }
+    // Envelope-rotate every row holding data under the old key
+    // (the domain driver continues past per-row failures and
+    // errors with the remainder — re-running moves the rest).
+    let moved = crate::encryption::rotate_key_contents(
+      &self.from,
+      &self.to,
+      dependent_providers,
+    )
+    .await?;
 
     // Re-point rows that reference the key without holding data:
     // filesystem / environment default keys and empty nodes /
-    // secrets / provider credentials.
+    // secrets / provider credentials. Only after every envelope
+    // moved, so a partial rotation keeps the references (and the
+    // re-run) on the old key.
     let repointed = query::encryption_key::repoint_encryption_key(
       &self.from, &self.to,
     )
@@ -634,14 +488,14 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     Ok(RotateEncryptionKeyResponse {
       filesystems: repointed.filesystems as u32,
       environments: repointed.environments as u32,
-      nodes: nodes + repointed.nodes as u32,
-      secrets: secrets + repointed.secrets as u32,
-      checkpoints,
-      secret_providers: secret_providers
+      nodes: moved.nodes + repointed.nodes as u32,
+      secrets: moved.secrets + repointed.secrets as u32,
+      checkpoints: moved.checkpoints,
+      secret_providers: moved.secret_providers
         + repointed.secret_providers as u32,
-      filesystem_providers: moved_filesystem_providers
+      filesystem_providers: moved.filesystem_providers
         + repointed.filesystem_providers as u32,
-      key_providers: moved_key_providers
+      key_providers: moved.key_providers
         + repointed.key_providers as u32,
     })
   }

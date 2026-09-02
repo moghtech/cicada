@@ -398,10 +398,11 @@ impl FilesystemMountOptions {
     let interpolated = parse_bool(&kv_map, "interpolated", !rw);
 
     // Pushing interpolated contents back would overwrite the secret
-    // templates in Cicada with the resolved secret values.
-    if matches!(kind, MountKind::Tmpfs) && rw && interpolated {
+    // templates in Cicada with the resolved secret values, so the
+    // combination is rejected for every mount kind.
+    if rw && interpolated {
       return Err(anyhow!(
-        "tmpfs mounts cannot combine rw=true with interpolated=true | local changes are synced back to Cicada, which would leak interpolated secrets into the source files"
+        "mounts cannot combine rw=true with interpolated=true | local changes are written back to Cicada, which would leak interpolated secrets into the source files"
       ));
     }
 
@@ -606,6 +607,28 @@ impl EnvironmentMountOptions {
 mod tests {
   use super::*;
 
+  fn filesystems() -> [FilesystemRecord; 1] {
+    [FilesystemRecord {
+      id: FilesystemId("id-1".into()),
+      name: "app".into(),
+      checkpointing: Default::default(),
+      interpolation: Default::default(),
+      encryption_key: None,
+      unrotated_nodes: 0,
+      provider: None,
+      repo: None,
+      link: None,
+      git_ref: None,
+      subpath: String::new(),
+      synced_commit: None,
+      last_sync: None,
+      last_error: None,
+      archived: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    }]
+  }
+
   #[test]
   fn parses_durations() {
     assert_eq!(
@@ -640,25 +663,7 @@ mod tests {
 
   #[test]
   fn resolves_mountpoints_under_root_and_name() {
-    let filesystems = [FilesystemRecord {
-      id: FilesystemId("id-1".into()),
-      name: "app".into(),
-      checkpointing: Default::default(),
-      interpolation: Default::default(),
-      encryption_key: None,
-      unrotated_nodes: 0,
-      provider: None,
-      repo: None,
-      link: None,
-      git_ref: None,
-      subpath: String::new(),
-      synced_commit: None,
-      last_sync: None,
-      last_error: None,
-      archived: None,
-      created_at: Default::default(),
-      updated_at: Default::default(),
-    }];
+    let filesystems = filesystems();
     let root = periphery_config().default_mount_root.clone();
     let mountpoint = |spec: &str| {
       FilesystemMountOptions::parse(spec, &filesystems)
@@ -688,25 +693,7 @@ mod tests {
 
   #[test]
   fn parses_environments_in_order() {
-    let filesystems = [FilesystemRecord {
-      id: FilesystemId("id-1".into()),
-      name: "app".into(),
-      checkpointing: Default::default(),
-      interpolation: Default::default(),
-      encryption_key: None,
-      unrotated_nodes: 0,
-      provider: None,
-      repo: None,
-      link: None,
-      git_ref: None,
-      subpath: String::new(),
-      synced_commit: None,
-      last_sync: None,
-      last_error: None,
-      archived: None,
-      created_at: Default::default(),
-      updated_at: Default::default(),
-    }];
+    let filesystems = filesystems();
     let environments = |spec: &str| {
       FilesystemMountOptions::parse(spec, &filesystems)
         .unwrap()
@@ -721,6 +708,34 @@ mod tests {
       environments("app|environments=prod,base"),
       vec!["prod".to_string(), "base".to_string()]
     );
+  }
+
+  #[test]
+  fn rejects_rw_with_interpolated_for_every_kind() {
+    let filesystems = filesystems();
+    // Write-back would push resolved secrets into the source
+    // files, so the combination is rejected regardless of kind.
+    for spec in [
+      "app|rw=true|interpolated=true",
+      "app|kind=fuse|rw=true|interpolated=true",
+    ] {
+      let err = FilesystemMountOptions::parse(spec, &filesystems)
+        .unwrap_err();
+      assert!(
+        err.to_string().contains("interpolated"),
+        "spec {spec:?}"
+      );
+    }
+    for spec in [
+      "app|rw=true",
+      "app|kind=fuse|rw=true",
+      "app|interpolated=true",
+    ] {
+      assert!(
+        FilesystemMountOptions::parse(spec, &filesystems).is_ok(),
+        "spec {spec:?}"
+      );
+    }
   }
 
   #[test]
@@ -766,25 +781,7 @@ mod tests {
   /// to the same transport.
   #[test]
   fn raw_spec_scan_agrees_with_parsed_options() {
-    let filesystems = [FilesystemRecord {
-      id: FilesystemId("id-1".into()),
-      name: "app".into(),
-      checkpointing: Default::default(),
-      interpolation: Default::default(),
-      encryption_key: None,
-      unrotated_nodes: 0,
-      provider: None,
-      repo: None,
-      link: None,
-      git_ref: None,
-      subpath: String::new(),
-      synced_commit: None,
-      last_sync: None,
-      last_error: None,
-      archived: None,
-      created_at: Default::default(),
-      updated_at: Default::default(),
-    }];
+    let filesystems = filesystems();
     for (spec, expected) in [
       ("app|transport=http", Transport::Http),
       ("app|transport=ws", Transport::Ws),

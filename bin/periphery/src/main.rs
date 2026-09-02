@@ -9,7 +9,9 @@ use std::{
 use cicada_client::CicadaClient;
 use tracing::Instrument;
 
-use crate::config::{periphery_config, periphery_keys};
+use crate::config::{
+  core_public_key, periphery_config, periphery_keys,
+};
 
 mod api;
 mod config;
@@ -73,6 +75,11 @@ async fn app() -> anyhow::Result<()> {
 
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", periphery_keys().load().public);
+
+    // Force the core_public_key parse: a malformed value must
+    // crash here at startup, not panic later on a blocking thread
+    // (where it becomes an eternal JoinError retry loop).
+    let _ = core_public_key();
 
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()

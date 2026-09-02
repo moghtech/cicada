@@ -8,7 +8,10 @@ use cicada_client::{
 use mogh_auth_client::passkey::Passkey;
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
-use crate::db::sql::{id_uuid, ids_uuid, maybe_id, parse_id};
+use crate::db::sql::{
+  conflict_on_unique_violation, id_uuid, ids_uuid, maybe_id,
+  parse_id,
+};
 use crate::db::{
   pool,
   row::{external_login_record, user_list_item, user_record},
@@ -172,10 +175,13 @@ pub async fn sign_up_external_user(
     admin => body.admin.unwrap_or_default(),
     super_admin => body.super_admin.unwrap_or_default(),
   });
+  // These run outside the /write dispatcher (the /auth surface),
+  // so a signup race on the unique columns maps to 409 here.
   let user_row = insert
     .fetch_created(&mut *tx)
     .await
-    .context("Failed to create User on database")?;
+    .context("Failed to create User on database")
+    .map_err(|e| conflict_on_unique_violation(e.into()))?;
   let user_id: Uuid = sqlx::Row::try_get(&user_row, "id")
     .context("Failed to read created user id")?;
   let mut insert = InsertBuilder::new("external_logins");
@@ -186,7 +192,8 @@ pub async fn sign_up_external_user(
   insert
     .fetch_created(&mut *tx)
     .await
-    .context("Failed to create ExternalLogin on database")?;
+    .context("Failed to create ExternalLogin on database")
+    .map_err(|e| conflict_on_unique_violation(e.into()))?;
   tx.commit()
     .await
     .context("Failed to commit external user sign up")?;
@@ -207,6 +214,7 @@ pub async fn link_external_login(
     .fetch_created(pool())
     .await
     .context("Failed to create external login")
+    .map_err(|e| conflict_on_unique_violation(e.into()))
     .map(|row| external_login_record(&row))?
 }
 
@@ -254,7 +262,8 @@ pub async fn update_user_fields(
   update
     .fetch_updated(parse_id::<UserId>(&id)?, pool())
     .await
-    .context("Failed to update user")?
+    .context("Failed to update user")
+    .map_err(|e| conflict_on_unique_violation(e.into()))?
     .as_ref()
     .map(user_record)
     .context("Failed to find user with given parameters.")
@@ -302,6 +311,7 @@ pub async fn create_user(
     .fetch_created(pool())
     .await
     .context("Failed to create User on database")
+    .map_err(|e| conflict_on_unique_violation(e.into()))
     .map(|row| user_record(&row))?
 }
 

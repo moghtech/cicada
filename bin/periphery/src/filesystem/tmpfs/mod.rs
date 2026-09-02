@@ -53,66 +53,19 @@ pub fn mount(
   );
 
   let mut syncer = sync::Syncer::new(&options, uid, gid);
-  let mut synced = false;
   // With rw, local edits are watched so they push on the next
   // debounce instead of the next reconcile.
   let mut local_watch = watch::LocalWatch::new();
 
-  loop {
-    if crate::should_shutdown() {
-      break;
-    }
-
-    // A failure while connected retries soon rather than leaving
-    // the mount stale for the full reconcile interval; a
-    // disconnection instead waits for the reconnect wake.
-    let mut retry_soon = false;
-    if let Err(e) = syncer.sync() {
-      // Until the first successful sync the tmpfs may be empty, so
-      // fail out to the caller's backoff loop instead of exposing an
-      // empty filesystem for a full sync interval.
-      if !synced {
-        return Err(e);
-      }
-      if crate::api::core_unreachable(&e) {
-        // Not a mount failure: keep serving the last-synced
-        // contents; the reconnect wakes the trigger.
-        debug!(
-          "[TMPFS] Core is unreachable, filesystem {} serves the last synced contents",
-          options.name
-        );
-        // No reconnect wake will come over http: poll again soon.
-        retry_soon =
-          options.transport == crate::options::Transport::Http;
-      } else {
-        error!(
-          "[TMPFS] Failed to sync filesystem {} | {e:#}",
-          options.name
-        );
-        retry_soon = true;
-      }
-    } else {
-      synced = true;
-      ready.ready();
-      local_watch.ensure(&options, &trigger);
-    }
-
-    let max_wait = if retry_soon {
-      crate::ws::SYNC_ERROR_RETRY.min(options.sync_interval)
-    } else {
-      options.sync_interval
-    };
-    match trigger.wait(max_wait) {
-      crate::ws::WakeReason::Shutdown => break,
-      crate::ws::WakeReason::Triggered => {
-        // Let a burst of events settle, then collapse it into
-        // this one sync.
-        crate::sleep_unless_shutdown(crate::ws::sync_debounce());
-        trigger.clear();
-      }
-      crate::ws::WakeReason::Timeout => {}
-    }
-  }
+  crate::mount::run_sync_loop(
+    &format!("[TMPFS] Filesystem {}", options.name),
+    options.transport,
+    options.sync_interval,
+    &trigger,
+    ready,
+    || syncer.sync(),
+    || local_watch.ensure(&options, &trigger),
+  )?;
 
   // Shutdown cleanup is owned by this thread, strictly after the last
   // sync: a concurrent clear while the flush scans local state would

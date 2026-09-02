@@ -287,6 +287,12 @@ func (r *encryptionKeyResource) Read(ctx context.Context, req resource.ReadReque
 		res.Diagnostics.AddError("Failed to read encryption key", err.Error())
 		return
 	}
+	// Archived (soft-deleted, eg. in the UI) reads as gone, like a
+	// 404: the next plan recreates the key.
+	if key.Archived != nil {
+		res.State.RemoveResource(ctx)
+		return
+	}
 	state.fromApi(&key)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }

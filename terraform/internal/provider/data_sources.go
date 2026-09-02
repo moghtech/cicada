@@ -215,6 +215,13 @@ func (d *nodeDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		res.Diagnostics.AddError("Failed to read node", err.Error())
 		return
 	}
+	// An id lookup can land on an archived (soft-deleted) record,
+	// which must not read as live.
+	if node.Archived != nil {
+		res.Diagnostics.AddError("Node not found (archived)",
+			"The node "+node.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		return
+	}
 	m.Id = types.StringValue(node.Id)
 	m.Filesystem = types.StringValue(node.Filesystem)
 	m.Parent = types.Int64Value(int64(node.Parent))
@@ -284,6 +291,13 @@ func (d *secretDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		res.Diagnostics.AddError("Failed to read secret", err.Error())
 		return
 	}
+	// An id lookup can land on an archived (soft-deleted) record,
+	// which must not read as live.
+	if secret.Archived != nil {
+		res.Diagnostics.AddError("Secret not found (archived)",
+			"The secret "+secret.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		return
+	}
 	m.fromApi(&secret)
 	// Unlike the resource, the data source always exposes the stored value.
 	m.Data = stringPtrValue(secret.Data)
@@ -349,6 +363,22 @@ type deviceDataSource struct{ baseDataSource }
 
 func newDeviceDataSource() datasource.DataSource { return &deviceDataSource{} }
 
+// deviceDataSourceModel extends the resource's fields with the
+// liveness of the device's websocket to Core — live state, exposed
+// on the data source only (it changes outside Terraform's control).
+type deviceDataSourceModel struct {
+	Id               types.String `tfsdk:"id"`
+	Name             types.String `tfsdk:"name"`
+	PublicKey        types.String `tfsdk:"public_key"`
+	Enabled          types.Bool   `tfsdk:"enabled"`
+	Groups           types.Set    `tfsdk:"groups"`
+	Connected        types.Bool   `tfsdk:"connected"`
+	PeripheryVersion types.String `tfsdk:"periphery_version"`
+	LastSeenAt       types.String `tfsdk:"last_seen_at"`
+	CreatedAt        types.String `tfsdk:"created_at"`
+	UpdatedAt        types.String `tfsdk:"updated_at"`
+}
+
 func (d *deviceDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
 	res.TypeName = req.ProviderTypeName + "_device"
 }
@@ -357,19 +387,22 @@ func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a device by `id`.",
 		Attributes: map[string]schema.Attribute{
-			"id":         schema.StringAttribute{MarkdownDescription: "The device id (`dev_...`).", Required: true},
-			"name":       computedString("The device name."),
-			"public_key": computedString("The device public key."),
-			"enabled":    computedBool("Whether the device has access."),
-			"groups":     computedStringSet("The groups the device belongs to."),
-			"created_at": computedString("Creation time (ISO 8601)."),
-			"updated_at": computedString("Last update time (ISO 8601)."),
+			"id":                schema.StringAttribute{MarkdownDescription: "The device id (`dev_...`).", Required: true},
+			"name":              computedString("The device name."),
+			"public_key":        computedString("The device public key."),
+			"enabled":           computedBool("Whether the device has access."),
+			"groups":            computedStringSet("The groups the device belongs to."),
+			"connected":         computedBool("Whether the device's websocket is currently connected to Cicada Core. Live state, refreshed on every read."),
+			"periphery_version": computedString("The Periphery version the connected device reported, or null while disconnected."),
+			"last_seen_at":      computedString("When the device last had a live connection (ISO 8601), or null if it never connected."),
+			"created_at":        computedString("Creation time (ISO 8601)."),
+			"updated_at":        computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
 
 func (d *deviceDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
-	var m deviceModel
+	var m deviceDataSourceModel
 	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
 	if res.Diagnostics.HasError() {
 		return
@@ -379,7 +412,16 @@ func (d *deviceDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		res.Diagnostics.AddError("Failed to read device", err.Error())
 		return
 	}
-	m.fromApi(ctx, &device, &res.Diagnostics)
+	m.Id = types.StringValue(device.Id)
+	m.Name = types.StringValue(device.Name)
+	m.PublicKey = types.StringValue(device.PublicKey)
+	m.Enabled = types.BoolValue(device.Enabled)
+	m.Groups = stringSetValue(ctx, device.Groups, &res.Diagnostics)
+	m.Connected = types.BoolValue(device.Connected)
+	m.PeripheryVersion = types.StringPointerValue(device.PeripheryVersion)
+	m.LastSeenAt = types.StringPointerValue(device.LastSeenAt)
+	m.CreatedAt = types.StringValue(device.CreatedAt)
+	m.UpdatedAt = types.StringValue(device.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
 }
 
@@ -460,6 +502,14 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 			res.Diagnostics.AddError("Encryption key not found", "No encryption key named "+m.Name.ValueString())
 			return
 		}
+	}
+	// The by-name list filters archived rows, but an id lookup can
+	// land on an archived (soft-deleted) record, which must not read
+	// as live.
+	if key.Archived != nil {
+		res.Diagnostics.AddError("Encryption key not found (archived)",
+			"The encryption key "+key.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		return
 	}
 	m.Id = types.StringValue(key.Id)
 	m.Name = types.StringValue(key.Name)
@@ -560,6 +610,14 @@ func (d *keyProviderDataSource) Read(ctx context.Context, req datasource.ReadReq
 			return
 		}
 	}
+	// The by-name list filters archived rows, but an id lookup can
+	// land on an archived (soft-deleted) record, which must not read
+	// as live.
+	if provider.Archived != nil {
+		res.Diagnostics.AddError("Key provider not found (archived)",
+			"The key provider "+provider.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		return
+	}
 	m.Id = types.StringValue(provider.Id)
 	m.Name = types.StringValue(provider.Name)
 	m.Kind = types.StringValue(provider.Kind)
@@ -658,6 +716,14 @@ func (d *secretProviderDataSource) Read(ctx context.Context, req datasource.Read
 			res.Diagnostics.AddError("Secret provider not found", "No secret provider named "+m.Name.ValueString())
 			return
 		}
+	}
+	// The by-name list filters archived rows, but an id lookup can
+	// land on an archived (soft-deleted) record, which must not read
+	// as live.
+	if provider.Archived != nil {
+		res.Diagnostics.AddError("Secret provider not found (archived)",
+			"The secret provider "+provider.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		return
 	}
 	m.Id = types.StringValue(provider.Id)
 	m.Name = types.StringValue(provider.Name)
@@ -851,6 +917,14 @@ func (d *filesystemProviderDataSource) Read(ctx context.Context, req datasource.
 			res.Diagnostics.AddError("Filesystem provider not found", "No filesystem provider named "+m.Name.ValueString())
 			return
 		}
+	}
+	// The by-name list filters archived rows, but an id lookup can
+	// land on an archived (soft-deleted) record, which must not read
+	// as live.
+	if provider.Archived != nil {
+		res.Diagnostics.AddError("Filesystem provider not found (archived)",
+			"The filesystem provider "+provider.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		return
 	}
 	m.Id = types.StringValue(provider.Id)
 	m.Name = types.StringValue(provider.Name)

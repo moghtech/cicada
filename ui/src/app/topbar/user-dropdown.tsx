@@ -134,6 +134,13 @@ export default function UserDropdown() {
               rightSection={<LogOut size="1rem" />}
               fullWidth
               onClick={() => {
+                // Purge plaintext secret / file drafts an older UI
+                // version left in localStorage.
+                for (const key of Object.keys(localStorage)) {
+                  if (key.endsWith("-edit-v1")) {
+                    localStorage.removeItem(key);
+                  }
+                }
                 MoghAuth.LOGIN_TOKENS.remove_all();
                 userInvalidate();
               }}

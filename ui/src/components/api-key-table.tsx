@@ -25,7 +25,13 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
     [data],
   );
   const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
+  // Drop ids whose keys are gone from the listing (paged or
+  // searched away). The confirm modal's info list renders them by
+  // byId lookup.
+  const selectedIds = useMemo(
+    () => Object.keys(selected).filter((id) => byId?.[id]),
+    [selected, byId],
+  );
 
   const { mutate: update } = useWrite("UpdateApiKey", {
     onSuccess: () => {

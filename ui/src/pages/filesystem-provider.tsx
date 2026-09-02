@@ -40,7 +40,7 @@ export default function FilesystemProviderPage() {
     id: _filesystemProvider,
   });
 
-  useSetTitle(provider?.name + " | File Providers");
+  useSetTitle(provider ? provider.name + " | File Providers" : undefined);
 
   const archived = !!provider?.archived;
 

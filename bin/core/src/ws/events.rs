@@ -9,6 +9,7 @@
 //! If multi-core ever happens, [publish] is the seam where a
 //! cross-instance channel (eg. Postgres LISTEN/NOTIFY) slots in.
 
+use axum::http::StatusCode;
 use cicada_client::{
   api::ws::ChangeEvent,
   entities::{
@@ -236,8 +237,9 @@ fn coarse_environments() -> Vec<ChangeEvent> {
 }
 
 /// Resolves a filesystem reference (id or name) to its event.
-/// An unresolvable reference produces nothing: the write itself
-/// will fail on it too.
+/// An unknown reference produces nothing — the write itself will
+/// fail on it too — while a transient lookup error falls back to
+/// the coarse event: the write may still succeed.
 async fn filesystem_ref_event(
   id_or_name: String,
 ) -> Vec<ChangeEvent> {
@@ -245,7 +247,11 @@ async fn filesystem_ref_event(
     .await
   {
     Ok(filesystem) => filesystem_event(&filesystem.id),
-    Err(_) => Vec::new(),
+    Err(e) if e.status == StatusCode::NOT_FOUND => Vec::new(),
+    Err(e) => {
+      debug!("{:#}", e.error);
+      vec![ChangeEvent::AllChanged]
+    }
   }
 }
 
@@ -284,9 +290,12 @@ async fn node_events(
         id: FilesystemId::from_u128(fs.as_u128()),
       })
       .collect(),
+    // Coarse on a query error: the writes these narrow may still
+    // succeed, and a spurious full sync is cheaper than a device
+    // missing the change until its next reconcile.
     Err(e) => {
       debug!("{e:#}");
-      Vec::new()
+      vec![ChangeEvent::AllChanged]
     }
   }
 }

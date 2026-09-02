@@ -33,7 +33,7 @@ export default function EnvironmentPage() {
     environment: _environment,
   });
 
-  useSetTitle(environment?.name + " | Environment");
+  useSetTitle(environment ? environment.name + " | Environment" : undefined);
 
   const invalidate = () =>
     inv(["ListEnvironments"], ["GetEnvironment"], ["ListSecrets"]);

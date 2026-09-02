@@ -78,8 +78,10 @@ export function useRead<
   return useQuery({
     queryKey: [type, params],
     queryFn: () => cicada_client().read<T, R>(type, params),
-    enabled: hasJwt && config?.enabled !== false,
     ...config,
+    // Composed after the spread so a caller's `enabled` cannot
+    // clobber the JWT gate.
+    enabled: hasJwt && (config?.enabled ?? true),
   });
 }
 
@@ -107,9 +109,17 @@ export function useWrite<
   return useMutation({
     mutationKey: [type],
     mutationFn: (params: P) => cicada_client().write<T, R>(type, params),
-    onError: (e: { result: { error?: string; trace?: string[] } }, v, r, c) => {
+    ...config,
+    // Composed after the spread so a caller's `onError` extends
+    // (not clobbers) the notification.
+    onError: (
+      e: { result?: { error?: string; trace?: string[] } },
+      v,
+      r,
+      c,
+    ) => {
       console.log("Write error:", e);
-      const msg = e.result.error ?? "Unknown error. See console.";
+      const msg = e.result?.error ?? "Unknown error. See console.";
       const detail = e.result?.trace
         ?.map((msg) => msg[0].toUpperCase() + msg.slice(1))
         .join(" | ");
@@ -124,7 +134,6 @@ export function useWrite<
       });
       config?.onError && config.onError(e, v, r, c);
     },
-    ...config,
   });
 }
 

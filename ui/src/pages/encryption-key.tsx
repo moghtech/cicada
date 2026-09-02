@@ -57,7 +57,9 @@ export default function EncryptionKeyPage() {
     { enabled: isAdmin },
   );
 
-  useSetTitle(encryptionKey?.name + " | Encryption");
+  useSetTitle(
+    encryptionKey ? encryptionKey.name + " | Encryption" : undefined,
+  );
 
   const archived = !!encryptionKey?.archived;
 

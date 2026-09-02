@@ -34,7 +34,7 @@ pub struct ListUsers {
   /// case insensitive substring. Empty: no username filter.
   #[serde(default)]
   pub terms: Vec<String>,
-  /// Paginate, with `limit` items per page. Default: `50`.
+  /// Paginate, with `limit` items per page. Default: `30`.
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).

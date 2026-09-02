@@ -31,7 +31,6 @@ pub async fn list_logs(
   page: Page,
 ) -> mogh_error::Result<Vec<LogRecord>> {
   let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("search_text", 7, terms);
   let operations = filters
     .operations
     .iter()
@@ -42,31 +41,60 @@ pub async fn list_logs(
     .iter()
     .map(|kind| kind.as_ref().to_string())
     .collect::<Vec<_>>();
-  bind_terms(
-    query_dyn(format!(
-      "SELECT * FROM logs \
-      WHERE (cardinality($3) = 0 OR operation = ANY($3)) \
-      AND (cardinality($4) = 0 OR actor_id = ANY($4)) \
-      AND (cardinality($5) = 0 OR target_id = ANY($5) \
-        OR target_filesystem = ANY($5)) \
-      AND (cardinality($6) = 0 OR target_type = ANY($6)){terms_sql} \
-      ORDER BY created_at DESC \
-      LIMIT NULLIF($1, 0) OFFSET $2"
-    ))
-    .bind(limit)
-    .bind(offset)
-    .bind(operations)
-    .bind(filters.actors)
-    .bind(filters.targets)
-    .bind(target_kinds),
-    terms,
-  )
-  .fetch_all(pool())
-  .await
-  .context("Failed to query for Logs")?
-  .iter()
-  .map(log_record)
-  .collect()
+  // Only bound filters emit a clause: the alternative
+  // `(cardinality($n) = 0 OR col = ANY($n))` guard is opaque to
+  // the planner, which turns every filtered list into a
+  // created_at scan-and-filter on the one table that grows
+  // without bound. A plain `col = ANY($n)` is index-served.
+  let mut clauses = String::new();
+  let mut next = 3; // $1 limit, $2 offset
+  if !operations.is_empty() {
+    clauses.push_str(&format!(" AND operation = ANY(${next})"));
+    next += 1;
+  }
+  if !filters.actors.is_empty() {
+    clauses.push_str(&format!(" AND actor_id = ANY(${next})"));
+    next += 1;
+  }
+  if !filters.targets.is_empty() {
+    clauses.push_str(&format!(
+      " AND (target_id = ANY(${next}) \
+        OR target_filesystem = ANY(${next}))"
+    ));
+    next += 1;
+  }
+  if !target_kinds.is_empty() {
+    clauses.push_str(&format!(" AND target_type = ANY(${next})"));
+    next += 1;
+  }
+  let terms_sql = terms_clause("search_text", next, terms);
+  let mut query = query_dyn(format!(
+    "SELECT * FROM logs \
+    WHERE TRUE{clauses}{terms_sql} \
+    ORDER BY created_at DESC \
+    LIMIT NULLIF($1, 0) OFFSET $2"
+  ))
+  .bind(limit)
+  .bind(offset);
+  if !operations.is_empty() {
+    query = query.bind(operations);
+  }
+  if !filters.actors.is_empty() {
+    query = query.bind(filters.actors);
+  }
+  if !filters.targets.is_empty() {
+    query = query.bind(filters.targets);
+  }
+  if !target_kinds.is_empty() {
+    query = query.bind(target_kinds);
+  }
+  bind_terms(query, terms)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query for Logs")?
+    .iter()
+    .map(log_record)
+    .collect()
 }
 
 pub struct CreateLogQuery {

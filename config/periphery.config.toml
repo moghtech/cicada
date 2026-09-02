@@ -74,13 +74,14 @@ core_tls_insecure_skip_verify = false
 ## The private key used with Cicada Core authentication.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Periphery will generate and write new key to the path.
-## Env: PERIPHERY_PRIVATE_KEY or PERIPHERY_PRIVATE_KEY_FILE
-## Default: "file:/config/keys/periphery.key"
-private_key = "file:/config/keys/periphery.key"
+## Env: CICADA_PRIVATE_KEY or CICADA_PRIVATE_KEY_FILE
+## Default: "file:/etc/cicada/keys/cperiphery.key"
+## (the Docker images override this to "file:/config/keys/cperiphery.key")
+private_key = "file:/config/keys/cperiphery.key"
 
 ## Make Onboarding Keys in Access page.
 ## Not needed if device is already onboarded.
-## Env: CICADA_ONBOARDING_KEY
+## Env: CICADA_ONBOARDING_KEY or CICADA_ONBOARDING_KEY_FILE
 # onboarding_key = "O_MYKEY_O"
 
 ## When onboarding, create the device with this name.
@@ -105,7 +106,7 @@ private_key = "file:/config/keys/periphery.key"
 ##   (eg. `default_mount_root = "/run/cicada"`) it is used as is, no privileges needed.
 ##   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN.
 ##   When `path` names a single file, the mount target is that file rather than a
-##   directory, eg. `netbird|path=config.yaml` syncs to `/cicada/netbird/config.yaml`.
+##   directory, eg. `netbird|path=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
 ##   This requires the target to be under an existing tmpfs.
 ##   The tmpfs lifecycle is independent of periphery (so it can be mounted into
 ##   containers): an existing tmpfs is reused on start, and on shutdown its contents
@@ -134,16 +135,16 @@ private_key = "file:/config/keys/periphery.key"
 ##
 ## ```
 ## filesystems = [
-##   "app1",                                      # mounts app1 to /cicada/app1
-##   "app2|mount=relative/path",                  # mounts app2 to /cicada/app2/relative/path
+##   "app1",                                      # mounts app1 to /run/cicada/app1
+##   "app2|mount=relative/path",                  # mounts app2 to /run/cicada/app2/relative/path
 ##   "app3|mount=/custom/app3",                   # mounts app3 to /custom/app3
 ##   "app4|mount=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
 #    # mounts app5 to /custom/app5 with files owned by UID 1000 and GID 999, with 1001 allowed write access, 1002 read only
 ##   "app5|mount=/custom/app5|uid=1000|gid=999|allow=1001:rw,1002",
 ##   "app9|env=base,prod",                       # mounts app9 with secrets from 'base', overlaid by 'prod'
-##   "app6|kind=fuse",                            # serves app6 over FUSE at /cicada/app6
-##   "app7|kind=tmpfs|sync=30s",                  # tmpfs at /cicada/app7, resynced every 30s
-##   "app8|clear=false",                          # tmpfs at /cicada/app8, contents kept on shutdown
+##   "app6|kind=fuse",                            # serves app6 over FUSE at /run/cicada/app6
+##   "app7|kind=tmpfs|sync=30s",                  # tmpfs at /run/cicada/app7, resynced every 30s
+##   "app8|clear=false",                          # tmpfs at /run/cicada/app8, contents kept on shutdown
 ## ]
 ## ```
 ## Env: CICADA_FILESYSTEMS (specs separated by `;` or newlines, since `,` is used
@@ -184,9 +185,9 @@ filesystems = []
 ##
 ## ```
 ## environments = [
-##   "env1|mount=app1.env",      # writes env1 secrets to /cicada/app1.env
-##   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /cicada/app2.env
-##   "env4|uid=1000|sync=30",    # /cicada/env4.env owned by 1000:1000, re-fetched every 30s
+##   "env1|mount=app1.env",      # writes env1 secrets to /run/cicada/app1.env
+##   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
+##   "env4|uid=1000|sync=30",    # /run/cicada/env4.env owned by 1000:1000, re-fetched every 30s
 ## ]
 ## ```
 ## Env: CICADA_ENVIRONMENTS (specs separated by `;` or newlines, since `,`

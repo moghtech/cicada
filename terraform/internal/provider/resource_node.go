@@ -254,6 +254,12 @@ func (r *nodeResource) Read(ctx context.Context, req resource.ReadRequest, res *
 		res.Diagnostics.AddError("Failed to read node", err.Error())
 		return
 	}
+	// Archived (soft-deleted, eg. in the UI) reads as gone, like a
+	// 404: the next plan recreates the node.
+	if node.Archived != nil {
+		res.State.RemoveResource(ctx)
+		return
+	}
 	if node.Kind == "File" && node.Data == nil && node.EncryptionKey != nil && !state.Data.IsNull() {
 		res.Diagnostics.AddError("Node data is unreadable",
 			"The encryption key "+*node.EncryptionKey+" for node "+node.Id+

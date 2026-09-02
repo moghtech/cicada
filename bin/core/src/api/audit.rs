@@ -269,7 +269,10 @@ pub fn record(
 ///
 /// Returns None when the request read a folder: folder reads carry
 /// no file contents and are not recorded at all.
-async fn enrich(
+///
+/// pub(crate) for `crate::db::tests`' audit_enrich_suite, which
+/// exercises the suppression paths directly.
+pub(crate) async fn enrich(
   operation: LogOperation,
   mut targets: Vec<AuditTarget>,
 ) -> Option<Vec<AuditTarget>> {

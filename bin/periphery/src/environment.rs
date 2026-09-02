@@ -64,59 +64,15 @@ pub fn mount(
   let trigger = crate::ws::register_trigger(None, true);
 
   let mut cache = Cache::default();
-  let mut synced = false;
-  loop {
-    if crate::should_shutdown() {
-      break;
-    }
-
-    // A failure while connected retries soon rather than leaving
-    // the file stale for the full reconcile interval; a
-    // disconnection instead waits for the reconnect wake.
-    let mut retry_soon = false;
-    if let Err(e) = sync(options, uid, gid, &mut cache) {
-      // Until the first successful sync the file may be missing or
-      // empty, so fail out to the caller's backoff loop instead of
-      // exposing it for a full sync interval.
-      if !synced {
-        return Err(e);
-      }
-      if crate::api::core_unreachable(&e) {
-        // Not a mount failure: the file keeps serving the last
-        // synced contents; the reconnect wakes the trigger.
-        debug!(
-          "[ENV] Core is unreachable, environment file {} serves the last synced contents",
-          options.name
-        );
-        // No reconnect wake will come over http: poll again soon.
-        retry_soon =
-          options.transport == crate::options::Transport::Http;
-      } else {
-        error!(
-          "[ENV] Failed to sync environment file {} | {e:#}",
-          options.name
-        );
-        retry_soon = true;
-      }
-    } else {
-      synced = true;
-      ready.ready();
-    }
-
-    let max_wait = if retry_soon {
-      crate::ws::SYNC_ERROR_RETRY.min(options.sync_interval)
-    } else {
-      options.sync_interval
-    };
-    match trigger.wait(max_wait) {
-      crate::ws::WakeReason::Shutdown => break,
-      crate::ws::WakeReason::Triggered => {
-        crate::sleep_unless_shutdown(crate::ws::sync_debounce());
-        trigger.clear();
-      }
-      crate::ws::WakeReason::Timeout => {}
-    }
-  }
+  crate::mount::run_sync_loop(
+    &format!("[ENV] Environment file {}", options.name),
+    options.transport,
+    options.sync_interval,
+    &trigger,
+    ready,
+    || sync(options, uid, gid, &mut cache),
+    || {},
+  )?;
 
   if options.clear_on_shutdown {
     info!(
@@ -214,35 +170,55 @@ fn sync(
   let env_file = &cache.env_file;
 
   let mountpoint = &options.local_mountpoint;
-  if std::fs::read_to_string(mountpoint)
-    .is_ok_and(|current| current == *env_file)
+  if std::fs::read(mountpoint)
+    .is_ok_and(|current| current == env_file.as_bytes())
   {
     return Ok(());
   }
 
-  // Write to a temporary file alongside and rename it into place,
-  // so readers never observe a partially written file. Ownership
-  // and mode are set before the rename makes it visible.
   use std::os::unix::fs::PermissionsExt as _;
-  let file_name = mountpoint
-    .file_name()
-    .with_context(|| format!("{mountpoint:?} has no file name"))?
-    .to_string_lossy();
-  let tmp =
-    mountpoint.with_file_name(format!(".{file_name}.cicada-tmp"));
-  std::fs::write(&tmp, env_file)
-    .with_context(|| format!("Failed to write {tmp:?}"))?;
-  std::os::unix::fs::chown(&tmp, Some(uid), Some(gid)).with_context(
-    || format!("Failed to set owner {uid}:{gid} on {tmp:?}"),
-  )?;
-  std::fs::set_permissions(
-    &tmp,
-    std::fs::Permissions::from_mode(0o600),
-  )
-  .with_context(|| format!("Failed to set permissions on {tmp:?}"))?;
-  std::fs::rename(&tmp, mountpoint).with_context(|| {
-    format!("Failed to rename {tmp:?} to {mountpoint:?}")
-  })?;
+  let set_owner_perm = |path: &Path| -> anyhow::Result<()> {
+    std::os::unix::fs::chown(path, Some(uid), Some(gid))
+      .with_context(|| {
+        format!("Failed to set owner {uid}:{gid} on {path:?}")
+      })?;
+    std::fs::set_permissions(
+      path,
+      std::fs::Permissions::from_mode(0o600),
+    )
+    .with_context(|| {
+      format!("Failed to set permissions on {path:?}")
+    })
+  };
+
+  if std::fs::symlink_metadata(mountpoint).is_ok() {
+    // In place (truncate + rewrite), so the inode — and any bind
+    // mount of this file into a container — is preserved, like
+    // tmpfs single-file targets and the shutdown truncate in
+    // [mount]. Readers may briefly observe a truncated file.
+    std::fs::write(mountpoint, env_file)
+      .with_context(|| format!("Failed to write {mountpoint:?}"))?;
+    set_owner_perm(mountpoint)?;
+  } else {
+    // First creation: a private temp file alongside, renamed into
+    // place, so the initial contents never appear partially
+    // written, and owner / mode are set before the rename makes
+    // the file visible.
+    let file_name = mountpoint
+      .file_name()
+      .with_context(|| format!("{mountpoint:?} has no file name"))?
+      .to_string_lossy();
+    let tmp =
+      mountpoint.with_file_name(format!(".{file_name}.cicada-tmp"));
+    crate::filesystem::tmpfs::sync::write_new_private(
+      &tmp,
+      env_file.as_bytes(),
+    )?;
+    set_owner_perm(&tmp)?;
+    std::fs::rename(&tmp, mountpoint).with_context(|| {
+      format!("Failed to rename {tmp:?} to {mountpoint:?}")
+    })?;
+  }
 
   info!(
     "[ENV] Wrote environment file {} to {mountpoint:?} ({} bytes)",

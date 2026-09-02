@@ -308,15 +308,19 @@ pub async fn sync_provider(
   let lock = sync_lock(&provider_id.0);
   let _guard = lock.lock().await;
 
-  let Ok(provider) =
-    query::filesystem_provider::get_filesystem_provider(
+  let provider =
+    match query::filesystem_provider::get_filesystem_provider(
       &provider_id.0,
     )
     .await
-  else {
-    // Purged while waiting for the lock.
-    return Ok(());
-  };
+    {
+      Ok(provider) => provider,
+      // Purged while waiting for the lock. Only NOT_FOUND means
+      // that: a transient database error must surface, not report
+      // a successful sync that never ran.
+      Err(e) if e.status == StatusCode::NOT_FOUND => return Ok(()),
+      Err(e) => return Err(e),
+    };
   if provider.archived.is_some() {
     return Ok(());
   }

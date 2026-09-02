@@ -63,6 +63,49 @@ pub(crate) fn trimmed(field: Option<String>) -> Option<String> {
   })
 }
 
+/// The encryption key for a provider's inline credential: the
+/// requested key (checked to exist and be active), the provider's
+/// current key, or the instance default key. Shared by the secret
+/// and filesystem provider write handlers (key providers bootstrap
+/// differently — see [key_provider]).
+pub(crate) async fn credential_encryption_key(
+  requested: Option<
+    cicada_client::entities::encryption_key::EncryptionKeyId,
+  >,
+  current: Option<
+    cicada_client::entities::encryption_key::EncryptionKeyId,
+  >,
+) -> mogh_error::Result<
+  cicada_client::entities::encryption_key::EncryptionKeyId,
+> {
+  use mogh_error::{
+    AddStatusCodeError as _, StatusCode, anyhow::anyhow,
+  };
+  if let Some(id) = requested {
+    let key =
+      crate::db::query::encryption_key::get_encryption_key(&id.0)
+        .await?;
+    if key.archived.is_some() {
+      return Err(
+        anyhow!(
+          "Encryption key '{}' is archived. Restore it before use.",
+          key.name
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    return Ok(key.id);
+  }
+  if let Some(id) = current {
+    return Ok(id);
+  }
+  Ok(
+    crate::db::query::encryption_key::default_encryption_key()
+      .await?
+      .id,
+  )
+}
+
 #[typeshare]
 #[derive(
   Debug, Clone, Serialize, Deserialize, Resolve, EnumDiscriminants,

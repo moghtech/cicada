@@ -1,5 +1,6 @@
 use std::{path::PathBuf, sync::OnceLock};
 
+use anyhow::Context as _;
 use mogh_pki::{RotatableKeyPair, SpkiPublicKey};
 use serde::Deserialize;
 
@@ -41,30 +42,42 @@ fn default_private_key() -> String {
   String::from("file:/config/keys/cperiphery.key")
 }
 
+/// First call wins: the pair is parsed once per process, and later
+/// calls return the cached pair regardless of `spec` (there is only
+/// the one env). Errors instead of panicking — this is a library,
+/// so a malformed CICADA_PRIVATE_KEY must surface through the
+/// caller's Result, not abort the host process.
 pub(crate) fn cperiphery_keys(
   spec: &str,
-) -> &'static RotatableKeyPair {
+) -> anyhow::Result<&'static RotatableKeyPair> {
   static PERIPHERY_KEYS: OnceLock<RotatableKeyPair> = OnceLock::new();
-  PERIPHERY_KEYS.get_or_init(|| {
-    RotatableKeyPair::from_private_key_spec(
-      mogh_pki::PkiKind::OneWay,
-      spec,
-    )
-    .unwrap()
-  })
+  if let Some(keys) = PERIPHERY_KEYS.get() {
+    return Ok(keys);
+  }
+  let keys = RotatableKeyPair::from_private_key_spec(
+    mogh_pki::PkiKind::OneWay,
+    spec,
+  )
+  .context("Invalid CICADA_PRIVATE_KEY")?;
+  Ok(PERIPHERY_KEYS.get_or_init(|| keys))
 }
 
+/// See [cperiphery_keys]: first call wins, errors over panics.
 pub(crate) fn core_public_key(
-  core_public_key: &str,
-) -> Option<&'static SpkiPublicKey> {
+  spec: &str,
+) -> anyhow::Result<Option<&'static SpkiPublicKey>> {
   static CORE_PUBLIC_KEY: OnceLock<Option<SpkiPublicKey>> =
     OnceLock::new();
-  CORE_PUBLIC_KEY
-    .get_or_init(|| {
-      if core_public_key.is_empty() {
-        return None;
-      }
-      Some(SpkiPublicKey::from_spec(core_public_key).unwrap())
-    })
-    .as_ref()
+  if let Some(key) = CORE_PUBLIC_KEY.get() {
+    return Ok(key.as_ref());
+  }
+  let key = if spec.is_empty() {
+    None
+  } else {
+    Some(
+      SpkiPublicKey::from_spec(spec)
+        .context("Invalid CICADA_CORE_PUBLIC_KEY")?,
+    )
+  };
+  Ok(CORE_PUBLIC_KEY.get_or_init(|| key).as_ref())
 }

@@ -1318,8 +1318,7 @@ fn apply(
           .parent()
           .context("Node path has no parent")?
           .join(format!(".{name}.cicada-sync"));
-        std::fs::write(&tmp, &node.data)
-          .with_context(|| format!("Failed to write {tmp:?}"))?;
+        write_new_private(&tmp, &node.data)?;
         set_owner_perm(&tmp, uid, gid, perm)?;
         std::fs::rename(&tmp, &abs).with_context(|| {
           format!("Failed to rename {tmp:?} to {abs:?}")
@@ -1356,11 +1355,51 @@ fn apply_file(
     .parent()
     .context("File target has no parent")?
     .join(format!(".{name}.cicada-sync"));
-  std::fs::write(&tmp, &remote.node.data)
-    .with_context(|| format!("Failed to write {tmp:?}"))?;
+  write_new_private(&tmp, &remote.node.data)?;
   set_owner_perm(&tmp, uid, gid, perm)?;
   std::fs::rename(&tmp, abs)
     .with_context(|| format!("Failed to rename {tmp:?} to {abs:?}"))
+}
+
+/// Creates `path` fresh with mode 0o600 and writes `data`: a plain
+/// `std::fs::write` creates at 0644 & ~umask, leaving secret
+/// contents world readable until the final perm is applied. The
+/// caller still asserts the exact final owner / perm (0o600 here
+/// is itself masked by the umask). A file already at `path` is a
+/// stale temp from a crashed run: removed, and the create retried
+/// once.
+pub(crate) fn write_new_private(
+  path: &Path,
+  data: &[u8],
+) -> anyhow::Result<()> {
+  use std::io::Write as _;
+  use std::os::unix::fs::OpenOptionsExt as _;
+  let create = || {
+    std::fs::OpenOptions::new()
+      .write(true)
+      .create_new(true)
+      .mode(0o600)
+      .open(path)
+  };
+  let mut file = match create() {
+    Ok(file) => file,
+    Err(e)
+      if e.kind() == std::io::ErrorKind::AlreadyExists =>
+    {
+      std::fs::remove_file(path).with_context(|| {
+        format!("Failed to remove stale temp file {path:?}")
+      })?;
+      create()
+        .with_context(|| format!("Failed to create {path:?}"))?
+    }
+    Err(e) => {
+      return Err(e)
+        .with_context(|| format!("Failed to create {path:?}"));
+    }
+  };
+  file
+    .write_all(data)
+    .with_context(|| format!("Failed to write {path:?}"))
 }
 
 /// Sets ownership and permissions, skipping the syscalls when they

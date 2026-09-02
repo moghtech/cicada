@@ -308,6 +308,12 @@ func (r *keyProviderResource) Read(ctx context.Context, req resource.ReadRequest
 		res.Diagnostics.AddError("Failed to read key provider", err.Error())
 		return
 	}
+	// Archived (soft-deleted, eg. in the UI) reads as gone, like a
+	// 404: the next plan recreates the provider.
+	if provider.Archived != nil {
+		res.State.RemoveResource(ctx)
+		return
+	}
 	state.fromApi(&provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }

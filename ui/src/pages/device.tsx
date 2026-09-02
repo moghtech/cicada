@@ -33,7 +33,7 @@ export default function DevicePage() {
     defaultValue: {},
   });
 
-  useSetTitle(device?.name + " | Device");
+  useSetTitle(device ? device.name + " | Device" : undefined);
 
   const { mutateAsync: updateDevice } = useWrite("UpdateDevice", {
     onSuccess: () => {

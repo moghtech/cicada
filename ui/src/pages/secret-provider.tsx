@@ -40,7 +40,7 @@ export default function SecretProviderPage() {
     id: _secretProvider,
   });
 
-  useSetTitle(provider?.name + " | Providers");
+  useSetTitle(provider ? provider.name + " | Providers" : undefined);
 
   const archived = !!provider?.archived;
 

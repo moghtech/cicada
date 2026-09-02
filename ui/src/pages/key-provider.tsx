@@ -43,7 +43,7 @@ export default function KeyProviderPage() {
     id: _keyProvider,
   });
 
-  useSetTitle(provider?.name + " | Key Providers");
+  useSetTitle(provider ? provider.name + " | Key Providers" : undefined);
 
   const archived = !!provider?.archived;
 

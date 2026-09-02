@@ -7,6 +7,7 @@ import {
 } from "@mantine/spotlight";
 import { Types } from "cicada_client";
 import { LayoutDashboard } from "lucide-react";
+import { useDebouncedValue } from "@mantine/hooks";
 import { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
@@ -37,12 +38,15 @@ export function useOmniSearch(): {
     [search],
   );
 
+  // Debounced like useListParams / useSelectorSearch, so a request
+  // fires per pause rather than per keystroke.
+  const [debounced] = useDebouncedValue(search, 200);
   const { data } = useRead(
     "Search",
     {
-      keyword: search,
+      keyword: debounced,
     },
-    { enabled: !!search },
+    { enabled: !!debounced },
   );
 
   const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
@@ -227,7 +231,7 @@ export function useOmniSearch(): {
           })) ?? [],
       },
     ];
-  }, [data]);
+  }, [data, filesystems, nav, searchTerms]);
 
   // LIMIT the action count for performance.
   // Reset count on render before creating actual actions.

@@ -46,8 +46,8 @@ bind_ip = "[::]"
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Core will generate and write new key to the path.
 ## Env: CICADA_PRIVATE_KEY or CICADA_PRIVATE_KEY_FILE
-## Default: file:/config/keys/core.key
-private_key = "file:/config/keys/core.key"
+## Default: file:/config/keys/ccore.key
+private_key = "file:/config/keys/ccore.key"
 
 ################
 # AUTH / LOGIN #

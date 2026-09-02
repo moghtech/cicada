@@ -29,8 +29,10 @@ table, each file checksummed.
 
 ## Schema conventions
 
-- **ids**: `TEXT PRIMARY KEY`, ULID generated in Rust
-  (`ulid::Ulid::new().to_string()`) — never database-generated.
+- **ids**: `UUID PRIMARY KEY`, UUIDv7 generated in Rust
+  (`db::sql::new_id()`) — never database-generated. On the wire they
+  appear in TypeID form (`fs_...` etc., see `entities/typeid.rs`),
+  encoding the same 128 bits.
 - **Timestamps**: `TIMESTAMPTZ NOT NULL`. `created_at`/`updated_at`
   are set in Rust on INSERT (`InsertBuilder` does it), and
   `updated_at` is bumped by the `bump_updated_at` trigger on every

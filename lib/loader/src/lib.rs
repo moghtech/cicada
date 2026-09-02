@@ -92,9 +92,9 @@ pub fn cicada() -> anyhow::Result<&'static CicadaClient> {
   let cicada = CicadaClient::builder(
     env.cicada_core_address.clone(),
     ClientType::Device,
-    &cperiphery_keys(&env.cicada_private_key).load().private,
+    &cperiphery_keys(&env.cicada_private_key)?.load().private,
   )
-  .core_public_key(core_public_key(&env.cicada_core_public_key))
+  .core_public_key(core_public_key(&env.cicada_core_public_key)?)
   .reqwest(reqwest_client(&env)?)
   .build()?;
 
@@ -152,7 +152,7 @@ fn ensure_onboarded(
     ClientType::OnboardingKey,
     &onboarding_key,
   )
-  .core_public_key(core_public_key(&env.cicada_core_public_key))
+  .core_public_key(core_public_key(&env.cicada_core_public_key)?)
   .reqwest(reqwest_client(env)?)
   .build()?;
 
@@ -160,7 +160,7 @@ fn ensure_onboarded(
     .write(CreateDevice {
       name: device_name.to_string(),
       enabled: true,
-      public_key: cperiphery_keys(&env.cicada_private_key)
+      public_key: cperiphery_keys(&env.cicada_private_key)?
         .load()
         .public
         .clone()

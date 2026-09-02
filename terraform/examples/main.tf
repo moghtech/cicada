@@ -205,3 +205,4 @@ output "environments" { value = data.cicada_environments.all.environments[*].nam
 output "policy_groups" { value = data.cicada_policy.by_name.groups }
 output "user_admin" { value = data.cicada_user.by_name.admin }
 output "enckey_init" { value = data.cicada_encryption_key.by_name.initialized }
+output "device_connected" { value = data.cicada_device.manual.connected }

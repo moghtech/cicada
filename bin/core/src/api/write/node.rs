@@ -34,7 +34,7 @@ use crate::{
     sql::Page,
   },
   encryption::{
-    Interpolation, decrypt_data, decrypt_node, decrypt_nodes,
+    Interpolation, decrypt_data, decrypt_node, decrypt_nodes_lossy,
     encrypt_data, rotate_envelope_key,
   },
   filesystem_providers::ensure_filesystem_not_managed,
@@ -172,7 +172,7 @@ impl Resolve<WriteArgs> for UpdateNode {
       std::mem::take(&mut self.environments),
     )
     .await?;
-    let node = query::node::update_node(self).await?;
+    let node = query::node::update_node(self, &node).await?;
     decrypt_node(node, &interpolation).await
   }
 }
@@ -455,7 +455,7 @@ impl Resolve<WriteArgs> for DeleteNode {
       self.environments,
     )
     .await?;
-    Ok(decrypt_nodes(deleted, &interpolation).await)
+    Ok(decrypt_nodes_lossy(deleted, &interpolation).await)
   }
 }
 
@@ -508,7 +508,7 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
       self.environments,
     )
     .await?;
-    Ok(decrypt_nodes(deleted, &interpolation).await)
+    Ok(decrypt_nodes_lossy(deleted, &interpolation).await)
   }
 }
 
@@ -535,7 +535,7 @@ impl Resolve<WriteArgs> for RestoreNode {
       self.environments,
     )
     .await?;
-    Ok(decrypt_nodes(restored, &interpolation).await)
+    Ok(decrypt_nodes_lossy(restored, &interpolation).await)
   }
 }
 

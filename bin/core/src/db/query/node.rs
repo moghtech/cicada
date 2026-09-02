@@ -251,7 +251,24 @@ pub async fn create_node(
 
 pub async fn update_node(
   body: UpdateNode,
+  node: &NodeListItem,
 ) -> mogh_error::Result<NodeRecord> {
+  // Reparenting through UpdateNode gets the same destination
+  // validation as MoveNode: an unchecked parent write can cycle or
+  // orphan the subtree, making it invisible to every root walk.
+  if let Some(parent) = body.parent {
+    let filesystem = id_uuid(&node.filesystem)?;
+    ensure_active_folder_destination(filesystem, parent as i64)
+      .await?;
+    if matches!(node.kind, NodeKind::Folder) {
+      ensure_no_reparent_cycle(
+        filesystem,
+        node.inode as i64,
+        parent as i64,
+      )
+      .await?;
+    }
+  }
   let mut update = UpdateBuilder::new("nodes");
   set_opt_fields!(update, body: {
     parent => body.parent.map(|p| p as i64),
@@ -388,6 +405,87 @@ pub async fn update_node_data_on<'e>(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// The destination of a reparent must be an active folder on the
+/// target filesystem. Inode 1 is the root, which has no row and is
+/// always valid.
+async fn ensure_active_folder_destination(
+  filesystem: sqlx::types::Uuid,
+  new_parent: i64,
+) -> mogh_error::Result<()> {
+  if new_parent == 1 {
+    return Ok(());
+  }
+  let dest: Option<(String, bool)> = sqlx::query_as(
+    "SELECT kind, archived IS NOT NULL FROM nodes
+     WHERE filesystem = $1 AND inode = $2",
+  )
+  .bind(filesystem)
+  .bind(new_parent)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for move destination")?;
+  let (kind, archived) = dest
+    .context("Move destination folder not found on filesystem")
+    .status_code(StatusCode::NOT_FOUND)?;
+  if kind != "Folder" {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Move destination is a file, not a folder"
+      ))
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if archived {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Move destination folder is archived"
+      ))
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// Reparenting a folder under itself or one of its own descendants
+/// would detach the subtree from the root as an unreachable cycle
+/// (and send the cross filesystem re-home walk into a loop).
+async fn ensure_no_reparent_cycle(
+  filesystem: sqlx::types::Uuid,
+  folder_inode: i64,
+  new_parent: i64,
+) -> mogh_error::Result<()> {
+  if new_parent == 1 {
+    return Ok(());
+  }
+  let cycle: bool = sqlx::query_scalar(
+    "WITH RECURSIVE ancestors AS (
+       SELECT inode, parent FROM nodes
+       WHERE filesystem = $1 AND inode = $2
+       UNION ALL
+       SELECT n.inode, n.parent FROM nodes n
+       JOIN ancestors a
+         ON n.filesystem = $1 AND n.inode = a.parent
+       WHERE a.parent > 1 AND a.inode <> a.parent
+     )
+     SELECT EXISTS(SELECT 1 FROM ancestors WHERE inode = $3)",
+  )
+  .bind(filesystem)
+  .bind(new_parent)
+  .bind(folder_inode)
+  .fetch_one(pool())
+  .await
+  .context("Failed to check move destination ancestry")?;
+  if cycle {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Cannot move a folder into itself or its own subtree"
+      ))
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
 pub async fn move_node(
   body: MoveNode,
 ) -> mogh_error::Result<NodeRecord> {
@@ -408,73 +506,15 @@ pub async fn move_node(
   };
   let dest_fs = cross_fs.unwrap_or(node_fs);
 
-  // The destination must be an active folder on the target
-  // filesystem. Inode 1 is the root, which has no row and is
-  // always valid.
-  if new_parent != 1 {
-    let dest: Option<(String, bool)> = sqlx::query_as(
-      "SELECT kind, archived IS NOT NULL FROM nodes
-       WHERE filesystem = $1 AND inode = $2",
-    )
-    .bind(dest_fs)
-    .bind(new_parent)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query database for move destination")?;
-    let (kind, archived) = dest
-      .context("Move destination folder not found on filesystem")
-      .status_code(StatusCode::NOT_FOUND)?;
-    if kind != "Folder" {
-      return Err(
-        mogh_error::Error::from(anyhow!(
-          "Move destination is a file, not a folder"
-        ))
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-    if archived {
-      return Err(
-        mogh_error::Error::from(anyhow!(
-          "Move destination folder is archived"
-        ))
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-  }
+  ensure_active_folder_destination(dest_fs, new_parent).await?;
 
-  // Reparenting a folder under itself or one of its own descendants
-  // would detach the subtree from the root as an unreachable cycle
-  // (and send the cross filesystem re-home walk into a loop).
-  if cross_fs.is_none()
-    && matches!(node.kind, NodeKind::Folder)
-    && new_parent != 1
-  {
-    let cycle: bool = sqlx::query_scalar(
-      "WITH RECURSIVE ancestors AS (
-         SELECT inode, parent FROM nodes
-         WHERE filesystem = $1 AND inode = $2
-         UNION ALL
-         SELECT n.inode, n.parent FROM nodes n
-         JOIN ancestors a
-           ON n.filesystem = $1 AND n.inode = a.parent
-         WHERE a.parent > 1 AND a.inode <> a.parent
-       )
-       SELECT EXISTS(SELECT 1 FROM ancestors WHERE inode = $3)",
+  if cross_fs.is_none() && matches!(node.kind, NodeKind::Folder) {
+    ensure_no_reparent_cycle(
+      node_fs,
+      node.inode as i64,
+      new_parent,
     )
-    .bind(node_fs)
-    .bind(new_parent)
-    .bind(node.inode as i64)
-    .fetch_one(pool())
-    .await
-    .context("Failed to check move destination ancestry")?;
-    if cycle {
-      return Err(
-        mogh_error::Error::from(anyhow!(
-          "Cannot move a folder into itself or its own subtree"
-        ))
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
+    .await?;
   }
 
   // Simple reparent within the same filesystem.
@@ -598,6 +638,19 @@ pub async fn delete_node(
 
   if matches!(node.kind, NodeKind::Folder) {
     if let Some(parent) = move_children {
+      // The relocation target gets the same validation as a move:
+      // an unchecked parent write can cycle or orphan the children.
+      // The cycle check also rejects a destination inside the
+      // subtree being archived (including the node itself).
+      let filesystem = id_uuid(&node.filesystem)?;
+      ensure_active_folder_destination(filesystem, parent as i64)
+        .await?;
+      ensure_no_reparent_cycle(
+        filesystem,
+        node.inode as i64,
+        parent as i64,
+      )
+      .await?;
       // Moves children of this node to the new parent
       sqlx::query(
         "UPDATE nodes SET parent = $1

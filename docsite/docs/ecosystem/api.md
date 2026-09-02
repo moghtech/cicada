@@ -49,7 +49,7 @@ Both typed clients cover the flow: `create_api_token` / `api_token_info` / `rene
 
 ## Pagination and search
 
-`List*` requests accept three optional params: `limit` (items per page, default `50`; an explicit `0` disables pagination and returns everything), `page` (zero-indexed), and `terms` — server-side search returning only entries whose name contains every term as a case-insensitive substring. Responses stay bare arrays, so omitting the params keeps the pre-pagination behavior.
+`List*` requests accept three optional params: `limit` (items per page, default `30`; an explicit `0` disables pagination and returns everything), `page` (zero-indexed), and `terms` — server-side search returning only entries whose name contains every term as a case-insensitive substring. Responses stay bare arrays, so omitting the params keeps the pre-pagination behavior.
 
 ## OpenAPI docs
 

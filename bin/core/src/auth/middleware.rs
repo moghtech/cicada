@@ -54,7 +54,7 @@ impl Client {
     if matches!(self, Client::Device(_)) {
       Err(
         anyhow!("This method is not for device type clients")
-          .status_code(StatusCode::UNAUTHORIZED),
+          .status_code(StatusCode::FORBIDDEN),
       )
     } else {
       Ok(())
@@ -65,7 +65,7 @@ impl Client {
     if matches!(self, Client::OnboardingKey(_)) {
       Err(
         anyhow!("This method is not for onboarding type clients")
-          .status_code(StatusCode::UNAUTHORIZED),
+          .status_code(StatusCode::FORBIDDEN),
       )
     } else {
       Ok(())
@@ -78,7 +78,7 @@ impl Client {
     } else {
       Err(
         anyhow!("This method is only for user type clients")
-          .status_code(StatusCode::UNAUTHORIZED),
+          .status_code(StatusCode::FORBIDDEN),
       )
     }
   }
@@ -89,7 +89,7 @@ impl Client {
     } else {
       Err(
         anyhow!("This method is only for user type clients")
-          .status_code(StatusCode::UNAUTHORIZED),
+          .status_code(StatusCode::FORBIDDEN),
       )
     }
   }
@@ -102,7 +102,7 @@ impl Client {
     {
       Err(
         anyhow!("This method is only for admin users")
-          .status_code(StatusCode::UNAUTHORIZED),
+          .status_code(StatusCode::FORBIDDEN),
       )
     } else {
       Ok(())
@@ -119,7 +119,7 @@ impl Client {
     } else {
       Err(
         anyhow!("This method is admin-only")
-          .status_code(StatusCode::UNAUTHORIZED),
+          .status_code(StatusCode::FORBIDDEN),
       )
     }
   }

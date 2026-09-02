@@ -293,7 +293,7 @@ async fn devices_suite() {
   assert_eq!(
     crate::ws::events::change_events(&create_secret(env.clone()))
       .await,
-    vec![ChangeEvent::EnvironmentsChanged { ids: vec![env] }]
+    vec![ChangeEvent::EnvironmentsChanged { ids: vec![env.clone()] }]
   );
   assert_eq!(
     crate::ws::events::change_events(&create_secret(
@@ -301,6 +301,106 @@ async fn devices_suite() {
     ))
     .await,
     vec![ChangeEvent::EnvironmentsChanged { ids: Vec::new() }]
+  );
+
+  // A cross filesystem move announces the source (via the node)
+  // AND the destination filesystem.
+  let fs2 = query::filesystem::create_filesystem(
+    cicada_client::api::write::CreateFilesystem {
+      name: String::from("device-events-fs2"),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    },
+  )
+  .await
+  .unwrap();
+  let events = crate::ws::events::change_events(
+    &WriteRequest::MoveNode(cicada_client::api::write::MoveNode {
+      id: node.id.clone(),
+      filesystem: Some(fs2.id.clone()),
+      ..Default::default()
+    }),
+  )
+  .await;
+  assert_eq!(
+    events,
+    vec![
+      ChangeEvent::FilesystemChanged { id: fs.id.clone() },
+      ChangeEvent::FilesystemChanged { id: fs2.id.clone() },
+    ]
+  );
+
+  // Events carry canonical ids: a request spelled with a
+  // non-canonical (uppercased-suffix) typeid still decodes, and
+  // the event must match string-compared subscriptions.
+  let (prefix, suffix) = fs.id.0.split_once('_').unwrap();
+  let sloppy = cicada_client::entities::filesystem::FilesystemId(
+    format!("{prefix}_{}", suffix.to_uppercase()),
+  );
+  assert_eq!(
+    crate::ws::events::change_events(
+      &WriteRequest::DeleteFilesystem(
+        cicada_client::api::write::DeleteFilesystem {
+          id: sloppy.clone()
+        }
+      )
+    )
+    .await,
+    vec![ChangeEvent::FilesystemChanged { id: fs.id.clone() }],
+  );
+
+  // Filesystem references resolve names too; an unknown reference
+  // emits nothing (the write itself fails on it).
+  assert_eq!(
+    crate::ws::events::change_events(&WriteRequest::CreateNode(
+      cicada_client::api::write::CreateNode {
+        filesystem: cicada_client::entities::filesystem::FilesystemId(
+          String::from("device-events-fs")
+        ),
+        ..Default::default()
+      }
+    ))
+    .await,
+    vec![ChangeEvent::FilesystemChanged { id: fs.id.clone() }],
+  );
+  assert!(
+    crate::ws::events::change_events(&WriteRequest::CreateNode(
+      cicada_client::api::write::CreateNode {
+        filesystem: cicada_client::entities::filesystem::FilesystemId(
+          String::from("no-such-filesystem")
+        ),
+        ..Default::default()
+      }
+    ))
+    .await
+    .is_empty()
+  );
+
+  // Deletes narrow while the row still exists (events are
+  // computed pre-resolve).
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("device-events-delete-secret"),
+      environment: env.clone(),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(
+    crate::ws::events::change_events(&WriteRequest::DeleteSecret(
+      cicada_client::api::write::DeleteSecret {
+        id: secret.id.clone()
+      }
+    ))
+    .await,
+    vec![ChangeEvent::EnvironmentsChanged {
+      ids: vec![env.clone()]
+    }],
   );
 
   // Policy changes invalidate everything a device may see.
@@ -355,8 +455,10 @@ async fn full_db_suite(pool: PgPool) {
   policies_suite(&filesystem).await;
   groups_suite().await;
   logs_suite().await;
+  audit_enrich_suite().await;
   permissions_suite().await;
   token_auth_suite().await;
+  auth_client_suite().await;
   encryption_suite().await;
   secret_move_rotation_suite().await;
   fingerprint_suite(&encryption_key).await;
@@ -4520,6 +4622,404 @@ async fn logs_suite() {
     .unwrap();
 }
 
+/// The `api::audit` record / enrich glue over the query layer:
+/// the record-time Delete → Archive refinement, folder read
+/// suppression, node locator resolution and its fallbacks, and
+/// created-id attachment. `audit::record` spawns its writes, so
+/// assertions poll the logs table (by suite-unique method names)
+/// for the rows to land.
+async fn audit_enrich_suite() {
+  use cicada_client::{
+    api::{
+      read::{FindNode, FindNodeWithPath},
+      write::CreateFilesystem,
+    },
+    entities::{
+      filesystem::FilesystemId,
+      log::{LogOperation, LogRecord, LogTargetKind},
+      typeid::decode_any,
+    },
+  };
+
+  use crate::{
+    api::audit::{self, AuditTarget, NodeLocator},
+    db::query::{log::LogFilters, node::CreateNodeQuery},
+    db::sql::new_id,
+  };
+
+  /// The logs whose method matches the term, once at least
+  /// `count` landed (the record task is spawned).
+  async fn wait_logs(method: &str, count: usize) -> Vec<LogRecord> {
+    for _ in 0..250 {
+      let logs = query::log::list_logs(
+        crate::db::query::log::LogFilters::default(),
+        &[String::from(method)],
+        Page::ALL,
+      )
+      .await
+      .unwrap();
+      if logs.len() >= count {
+        return logs;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(20))
+        .await;
+    }
+    panic!("timed out waiting for {count} audit log(s) for {method}");
+  }
+
+  fn create_filesystem_body(name: &str) -> CreateFilesystem {
+    CreateFilesystem {
+      name: String::from(name),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    }
+  }
+
+  let client = user_client("audit-enrich-user", true, vec![]).await;
+
+  // Which kind a delete was is only known at record time: the
+  // first delete of an archivable resource leaves the row
+  // archived, so the record refines to Archive; the second
+  // removes it for real and the record stays Delete.
+  let fs = query::filesystem::create_filesystem(
+    create_filesystem_body("audit-enrich-archive-fs"),
+  )
+  .await
+  .unwrap();
+  let fs_uuid = uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
+  let fs_target = || {
+    vec![AuditTarget::id(LogTargetKind::Filesystem, &fs.id).unwrap()]
+  };
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  audit::record(
+    LogOperation::Delete,
+    "AuditEnrichDeleteArchives",
+    &client,
+    fs_target(),
+    None,
+  );
+  let logs = wait_logs("AuditEnrichDeleteArchives", 1).await;
+  assert_eq!(logs[0].operation, LogOperation::Archive);
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Filesystem);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    fs_uuid.as_u128()
+  );
+  // The surviving archived row still resolves a name snapshot.
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-archive-fs"));
+  // A failed delete records the attempt unrefined, even though
+  // the target sits archived: nothing happened to it.
+  audit::record(
+    LogOperation::Delete,
+    "AuditEnrichDeleteFailed",
+    &client,
+    fs_target(),
+    Some(&mogh_error::Error::msg("filesystem is busy")),
+  );
+  let logs = wait_logs("AuditEnrichDeleteFailed", 1).await;
+  assert_eq!(logs[0].operation, LogOperation::Delete);
+  assert_eq!(logs[0].error.as_deref(), Some("filesystem is busy"));
+  // Deleting the already archived row removes it permanently.
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  audit::record(
+    LogOperation::Delete,
+    "AuditEnrichDeleteRemoves",
+    &client,
+    fs_target(),
+    None,
+  );
+  let logs = wait_logs("AuditEnrichDeleteRemoves", 1).await;
+  assert_eq!(logs[0].operation, LogOperation::Delete);
+
+  // Fixtures for the node paths: a folder and a file inside it.
+  let fs = query::filesystem::create_filesystem(
+    create_filesystem_body("audit-enrich-node-fs"),
+  )
+  .await
+  .unwrap();
+  let fs_uuid = uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
+  let folder = query::node::create_node(CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("audit-enrich-docs"),
+    kind: NodeKind::Folder,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  let file = query::node::create_node(CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: folder.inode,
+    name: String::from("audit-enrich-readme.md"),
+    kind: NodeKind::File,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  let file_uuid =
+    uuid::Uuid::from_u128(decode_any(&file.id.0).unwrap());
+
+  // Folder reads carry no file contents: enrich drops the whole
+  // record (None) on both the id path and the locator path.
+  assert!(
+    audit::enrich(
+      LogOperation::Read,
+      vec![AuditTarget::id(LogTargetKind::Node, &folder.id).unwrap()],
+    )
+    .await
+    .is_none()
+  );
+  assert!(
+    audit::enrich(
+      LogOperation::Read,
+      vec![
+        AuditTarget::node(NodeLocator::Path(FindNodeWithPath {
+          filesystem: fs.id.clone(),
+          path: "/audit-enrich-docs".into(),
+          interpolated: false,
+          environments: Vec::new(),
+        }))
+        .unwrap(),
+      ],
+    )
+    .await
+    .is_none()
+  );
+  // Only reads: a folder targeting write still records.
+  assert!(
+    audit::enrich(
+      LogOperation::Update,
+      vec![AuditTarget::id(LogTargetKind::Node, &folder.id).unwrap()],
+    )
+    .await
+    .is_some()
+  );
+  // End to end through record: the folder read writes no row,
+  // the file read writes one carrying the node's name and owning
+  // filesystem (the filesystem target filter matches node rows).
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichFolderRead",
+    &client,
+    vec![AuditTarget::id(LogTargetKind::Node, &folder.id).unwrap()],
+    None,
+  );
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichFileRead",
+    &client,
+    vec![AuditTarget::id(LogTargetKind::Node, &file.id).unwrap()],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichFileRead", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-readme.md"));
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    fs_uuid.as_u128()
+  );
+  // Both records were spawned in order; give the folder read's
+  // task time past the file read's before asserting the absence.
+  tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+  assert!(
+    query::log::list_logs(
+      LogFilters::default(),
+      &[String::from("AuditEnrichFolderRead")],
+      Page::ALL,
+    )
+    .await
+    .unwrap()
+    .is_empty()
+  );
+
+  // A locator resolves to the node row the request addressed:
+  // the record carries the individual node's id and name plus
+  // the owning filesystem, not just the request parameters.
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichLocatorFind",
+    &client,
+    vec![
+      AuditTarget::node(NodeLocator::Find(
+        FindNode::with_parent_name(
+          fs.id.clone(),
+          folder.inode,
+          "audit-enrich-readme.md",
+          false,
+          Vec::new(),
+        ),
+      ))
+      .unwrap(),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichLocatorFind", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    file_uuid.as_u128()
+  );
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-readme.md"));
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    fs_uuid.as_u128()
+  );
+
+  // A failed lookup (the request itself failed the same way)
+  // falls back to what the request carried instead of erroring:
+  // the name / path plus the filesystem keep the attempt visible.
+  let ghost_fs = FilesystemId::from_u128(new_id().as_u128());
+  let ghost_uuid =
+    uuid::Uuid::from_u128(decode_any(&ghost_fs.0).unwrap());
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichLocatorGhost",
+    &client,
+    vec![
+      AuditTarget::node(NodeLocator::Find(
+        FindNode::with_parent_name(
+          ghost_fs.clone(),
+          1,
+          "audit-enrich-ghost.txt",
+          false,
+          Vec::new(),
+        ),
+      ))
+      .unwrap(),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichLocatorGhost", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(target.id, None);
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-ghost.txt"));
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    ghost_uuid.as_u128()
+  );
+  // Path locators fall back to the path string.
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichLocatorGhostPath",
+    &client,
+    vec![
+      AuditTarget::node(NodeLocator::Path(FindNodeWithPath {
+        filesystem: ghost_fs.clone(),
+        path: "/audit-enrich/ghost.env".into(),
+        interpolated: false,
+        environments: Vec::new(),
+      }))
+      .unwrap(),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichLocatorGhostPath", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(target.name.as_deref(), Some("/audit-enrich/ghost.env"));
+  // With not even a name to fall back on (an inode lookup), the
+  // record targets the filesystem itself — and picks up its name
+  // snapshot like any id referenced target.
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichLocatorFsFallback",
+    &client,
+    vec![
+      AuditTarget::node(NodeLocator::Find(FindNode::with_inode(
+        fs.id.clone(),
+        424_242,
+        false,
+        Vec::new(),
+      )))
+      .unwrap(),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichLocatorFsFallback", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Filesystem);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    fs_uuid.as_u128()
+  );
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-node-fs"));
+
+  // attach_created_id links the created resource: the id lifted
+  // from the create response lands on the first id-less target,
+  // skipping targets that already carry one (a copy's source).
+  let created = new_id();
+  let mut targets = vec![
+    AuditTarget::id(LogTargetKind::Node, &file.id).unwrap(),
+    AuditTarget::node_name("audit-enrich-copy.md", &fs.id).unwrap(),
+  ];
+  audit::attach_created_id(&mut targets, created);
+  audit::record(
+    LogOperation::Create,
+    "AuditEnrichCopyCreate",
+    &client,
+    targets,
+    None,
+  );
+  let logs = wait_logs("AuditEnrichCopyCreate", 2).await;
+  let copy = logs
+    .iter()
+    .find(|log| {
+      log.target.as_ref().unwrap().name.as_deref()
+        == Some("audit-enrich-copy.md")
+    })
+    .expect("created target should carry the request name");
+  let target = copy.target.as_ref().unwrap();
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    created.as_u128()
+  );
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    fs_uuid.as_u128()
+  );
+  // The source kept its own id (and got its name enriched).
+  let source = logs
+    .iter()
+    .find(|log| {
+      log.target.as_ref().unwrap().name.as_deref()
+        == Some("audit-enrich-readme.md")
+    })
+    .expect("source target should enrich to the node name");
+  assert_eq!(
+    decode_any(source.target.as_ref().unwrap().id.as_ref().unwrap())
+      .unwrap(),
+    file_uuid.as_u128()
+  );
+
+  // Purge the fixtures (archive + permanent delete cascades the
+  // nodes) and the trail, so later suites see an unchanged db.
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id).await.unwrap();
+  sqlx::query("DELETE FROM logs")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+}
+
 /// Checkpoint version numbers: allocated monotonically per target
 /// by the insert trigger, and stable — destroying a checkpoint
 /// never renumbers the rest of the chain.
@@ -5626,4 +6126,149 @@ async fn fingerprint_suite(
     .unwrap();
   let archived = fp(vec![a.clone()]).await;
   assert_ne!(archived, with_data);
+}
+
+/// The public-key authentication paths of
+/// [crate::auth::middleware::get_client_from_auth]: the device
+/// 401 (unknown — the periphery onboarding trigger) vs 403
+/// (known but disabled) split, and onboarding key enablement /
+/// expiry.
+async fn auth_client_suite() {
+  use axum::http::{HeaderMap, HeaderValue, StatusCode};
+  use cicada_client::api::write::CreateDevice;
+  use mogh_auth_server::RequestAuthentication;
+
+  use crate::auth::middleware::{Client, get_client_from_auth};
+
+  let resolve = |kind: &'static str, public_key: String| async move {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-api-type", HeaderValue::from_static(kind));
+    get_client_from_auth(
+      RequestAuthentication::PublicKey(public_key),
+      true,
+      &headers,
+    )
+    .await
+  };
+
+  // ==== devices ====
+
+  let device = query::device::create_device(CreateDevice {
+    name: String::from("auth-suite-device"),
+    public_key: String::from("auth-suite-device-pk"),
+    enabled: true,
+    groups: Vec::new(),
+  })
+  .await
+  .unwrap();
+
+  let (client, _) = resolve("Device", device.public_key.clone())
+    .await
+    .unwrap();
+  assert!(matches!(client, Client::Device(_)));
+
+  // Unknown public key: 401, the onboarding trigger.
+  let err = resolve("Device", String::from("auth-suite-unknown-pk"))
+    .await
+    .err().unwrap();
+  assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+
+  // Known but disabled: 403, so periphery waits instead of
+  // looping a doomed re-registration.
+  sqlx::query("UPDATE devices SET enabled = FALSE WHERE id = $1")
+    .bind(
+      crate::db::sql::parse_id::<
+        cicada_client::entities::device::DeviceId,
+      >(&device.id.0)
+      .unwrap(),
+    )
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  let err = resolve("Device", device.public_key.clone())
+    .await
+    .err().unwrap();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+  // ==== onboarding keys ====
+
+  let live = query::onboarding_key::create_onboarding_key(
+    query::onboarding_key::CreateOnboardingKeyQuery {
+      name: String::from("auth-suite-live-key"),
+      public_key: String::from("auth-suite-live-key-pk"),
+      enabled: true,
+      expires_at: None,
+      groups: None,
+    },
+  )
+  .await
+  .unwrap();
+  let (client, _) =
+    resolve("OnboardingKey", live.public_key.clone())
+      .await
+      .unwrap();
+  assert!(matches!(client, Client::OnboardingKey(_)));
+
+  // A future expiry still authenticates.
+  query::onboarding_key::create_onboarding_key(
+    query::onboarding_key::CreateOnboardingKeyQuery {
+      name: String::from("auth-suite-future-key"),
+      public_key: String::from("auth-suite-future-key-pk"),
+      enabled: true,
+      expires_at: Some(
+        chrono::Utc::now() + chrono::TimeDelta::hours(1),
+      ),
+      groups: None,
+    },
+  )
+  .await
+  .unwrap();
+  resolve(
+    "OnboardingKey",
+    String::from("auth-suite-future-key-pk"),
+  )
+  .await
+  .unwrap();
+
+  // Expired: 401, indistinguishable from unknown credentials.
+  query::onboarding_key::create_onboarding_key(
+    query::onboarding_key::CreateOnboardingKeyQuery {
+      name: String::from("auth-suite-expired-key"),
+      public_key: String::from("auth-suite-expired-key-pk"),
+      enabled: true,
+      expires_at: Some(
+        chrono::Utc::now() - chrono::TimeDelta::hours(1),
+      ),
+      groups: None,
+    },
+  )
+  .await
+  .unwrap();
+  let err = resolve(
+    "OnboardingKey",
+    String::from("auth-suite-expired-key-pk"),
+  )
+  .await
+  .err().unwrap();
+  assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+
+  // Disabled: 401 as well.
+  query::onboarding_key::create_onboarding_key(
+    query::onboarding_key::CreateOnboardingKeyQuery {
+      name: String::from("auth-suite-disabled-key"),
+      public_key: String::from("auth-suite-disabled-key-pk"),
+      enabled: false,
+      expires_at: None,
+      groups: None,
+    },
+  )
+  .await
+  .unwrap();
+  let err = resolve(
+    "OnboardingKey",
+    String::from("auth-suite-disabled-key-pk"),
+  )
+  .await
+  .err().unwrap();
+  assert_eq!(err.status, StatusCode::UNAUTHORIZED);
 }

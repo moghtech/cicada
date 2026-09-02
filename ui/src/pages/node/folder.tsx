@@ -408,6 +408,7 @@ const FolderPage = ({
                         data={["Local", "Git Repository"]}
                         onChange={(mode) =>
                           setUpdate({
+                            ...update,
                             provider:
                               mode === "Local"
                                 ? CLEAR_SOURCE

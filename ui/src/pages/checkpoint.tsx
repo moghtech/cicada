@@ -50,7 +50,11 @@ export default function CheckpointPage() {
     { enabled: !!checkpoint?.target.id },
   );
 
-  useSetTitle(checkpoint?.name + (target ? " | " + target?.name : ""));
+  useSetTitle(
+    checkpoint
+      ? checkpoint.name + (target ? " | " + target.name : "")
+      : undefined,
+  );
 
   // The containing filesystem, for the Node breadcrumb path.
   const targetFilesystem = (target as Types.NodeEntity | undefined)?.filesystem;

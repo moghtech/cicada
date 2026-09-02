@@ -273,11 +273,24 @@ func (r *environmentEnvFileResource) Delete(ctx context.Context, req resource.De
 	if len(entries) == 0 {
 		return
 	}
-	// Resolve names to ids. An archived / deleted environment lists
-	// no secrets: nothing left to delete.
+	// The attribute accepts an environment id or name (like the rest
+	// of the provider), but ListSecrets binds ids only; GetEnvironment
+	// takes either, so resolve through it first. An archived / deleted
+	// environment 404s here: nothing left to delete.
+	var env client.Environment
+	if err := r.client.Read(ctx, "GetEnvironment", map[string]any{
+		"environment": state.Environment.ValueString(),
+	}, &env); err != nil {
+		if client.IsNotFound(err) {
+			return
+		}
+		res.Diagnostics.AddError("Failed to read environment", err.Error())
+		return
+	}
+	// Resolve names to ids.
 	var secrets []client.Secret
 	if err := r.client.Read(ctx, "ListSecrets", map[string]any{
-		"environments": []string{state.Environment.ValueString()},
+		"environments": []string{env.Id},
 		"limit":        0,
 	}, &secrets); err != nil {
 		if client.IsNotFound(err) {

@@ -64,6 +64,77 @@ impl Mount {
   }
 }
 
+/// Drives one mount's sync loop until shutdown: sync, then sleep
+/// until a pushed change event (debounced into one sync) or the
+/// reconcile interval. Shared by tmpfs filesystem mounts and
+/// environment file mounts; `desc` labels their logs (eg.
+/// `[TMPFS] Filesystem app`). `on_synced` runs after every
+/// successful sync, the first of which also reports ready.
+///
+/// Fails out only while the FIRST sync has not succeeded: until
+/// then the target may be missing or empty, so the caller's
+/// backoff loop handles the error instead of exposing the target
+/// for a full sync interval.
+pub fn run_sync_loop(
+  desc: &str,
+  transport: crate::options::Transport,
+  sync_interval: Duration,
+  trigger: &crate::ws::MountTrigger,
+  ready: &crate::ready::Token,
+  mut sync: impl FnMut() -> anyhow::Result<()>,
+  mut on_synced: impl FnMut(),
+) -> anyhow::Result<()> {
+  let mut synced = false;
+  loop {
+    if crate::should_shutdown() {
+      break;
+    }
+
+    // A failure while connected retries soon rather than leaving
+    // the target stale for the full reconcile interval; a
+    // disconnection instead waits for the reconnect wake.
+    let mut retry_soon = false;
+    if let Err(e) = sync() {
+      if !synced {
+        return Err(e);
+      }
+      if crate::api::core_unreachable(&e) {
+        // Not a mount failure: the target keeps serving the last
+        // synced contents; the reconnect wakes the trigger.
+        debug!(
+          "{desc}: Core is unreachable, serving the last synced contents"
+        );
+        // No reconnect wake will come over http: poll again soon.
+        retry_soon = transport == crate::options::Transport::Http;
+      } else {
+        error!("{desc}: Failed to sync | {e:#}");
+        retry_soon = true;
+      }
+    } else {
+      synced = true;
+      ready.ready();
+      on_synced();
+    }
+
+    let max_wait = if retry_soon {
+      crate::ws::SYNC_ERROR_RETRY.min(sync_interval)
+    } else {
+      sync_interval
+    };
+    match trigger.wait(max_wait) {
+      crate::ws::WakeReason::Shutdown => break,
+      crate::ws::WakeReason::Triggered => {
+        // Let a burst of events settle, then collapse it into
+        // this one sync.
+        crate::sleep_unless_shutdown(crate::ws::sync_debounce());
+        trigger.clear();
+      }
+      crate::ws::WakeReason::Timeout => {}
+    }
+  }
+  Ok(())
+}
+
 /// Creates the default mount root if missing and applies the
 /// configured permissions to it.
 fn ensure_mount_root(
@@ -208,7 +279,14 @@ fn prune_stale_mounts(root: &Path, mounts: &[Mount]) {
     previous.difference(&current).cloned().collect::<Vec<_>>();
   for entry in stale {
     let path = root.join(&entry);
-    if !path.exists() {
+    // Only a true NotFound skips: metadata on a dead FUSE
+    // mountpoint errors (ENOTCONN), which `exists()` reports as
+    // absent — such entries must still reach [remove_stale_mount]
+    // to be detached.
+    if matches!(
+      std::fs::symlink_metadata(&path),
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
       continue;
     }
     info!(

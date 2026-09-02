@@ -476,26 +476,47 @@ pub async fn decrypt_node(
   Ok(node.into_entity(data))
 }
 
-pub async fn decrypt_nodes(
-  nodes: Vec<NodeRecord>,
-  interpolation: &Interpolation,
-) -> Vec<NodeEntity> {
-  // TODO: improve error handling
-  nodes
+/// Lossy list decryption: items that fail to decrypt are dropped
+/// from the result with a warning. Only for surfaces where a
+/// partial list is acceptable (delete / restore responses, where
+/// the mutation already happened) — anything serving secret
+/// material to consumers must decrypt strictly instead, like the
+/// env file export and the Vault kv reads.
+async fn decrypt_lossy<R, E, F, Fut>(
+  records: Vec<R>,
+  what: &'static str,
+  decrypt: F,
+) -> Vec<E>
+where
+  F: Fn(R) -> Fut,
+  Fut: Future<Output = mogh_error::Result<E>>,
+{
+  records
     .into_iter()
-    .map(|node| decrypt_node(node, interpolation))
+    .map(decrypt)
     .collect::<FuturesOrdered<_>>()
     .collect::<Vec<_>>()
     .await
     .into_iter()
-    .filter_map(|node| {
-      node
+    .filter_map(|item| {
+      item
         .inspect_err(|e| {
-          warn!("Failed to decrypt node in list | {:#}", e.error)
+          warn!("Failed to decrypt {what} in list | {:#}", e.error)
         })
         .ok()
     })
     .collect()
+}
+
+/// See [decrypt_lossy].
+pub async fn decrypt_nodes_lossy(
+  nodes: Vec<NodeRecord>,
+  interpolation: &Interpolation,
+) -> Vec<NodeEntity> {
+  decrypt_lossy(nodes, "node", |node| {
+    decrypt_node(node, interpolation)
+  })
+  .await
 }
 
 pub async fn decrypt_checkpoint(
@@ -519,28 +540,11 @@ pub async fn decrypt_checkpoint(
   })
 }
 
-pub async fn decrypt_checkpoints(
+/// See [decrypt_lossy].
+pub async fn decrypt_checkpoints_lossy(
   checkpoints: Vec<CheckpointRecord>,
 ) -> Vec<CheckpointEntity> {
-  // TODO: improve error handling
-  checkpoints
-    .into_iter()
-    .map(decrypt_checkpoint)
-    .collect::<FuturesOrdered<_>>()
-    .collect::<Vec<_>>()
-    .await
-    .into_iter()
-    .filter_map(|checkpoint| {
-      checkpoint
-        .inspect_err(|e| {
-          warn!(
-            "Failed to decrypt checkpoint in list | {:#}",
-            e.error
-          )
-        })
-        .ok()
-    })
-    .collect()
+  decrypt_lossy(checkpoints, "checkpoint", decrypt_checkpoint).await
 }
 
 pub async fn decrypt_secret(
@@ -558,25 +562,11 @@ pub async fn decrypt_secret(
   Ok(secret.into_entity(data))
 }
 
-pub async fn decrypt_secrets(
+/// See [decrypt_lossy].
+pub async fn decrypt_secrets_lossy(
   secrets: Vec<SecretRecord>,
 ) -> Vec<SecretEntity> {
-  // TODO: improve error handling
-  secrets
-    .into_iter()
-    .map(decrypt_secret)
-    .collect::<FuturesOrdered<_>>()
-    .collect::<Vec<_>>()
-    .await
-    .into_iter()
-    .filter_map(|secret| {
-      secret
-        .inspect_err(|e| {
-          warn!("Failed to decrypt secret in list | {:#}", e.error)
-        })
-        .ok()
-    })
-    .collect()
+  decrypt_lossy(secrets, "secret", decrypt_secret).await
 }
 
 pub fn base64url_to_array<const LENGTH: usize>(
@@ -770,6 +760,292 @@ async fn rotate_all_onto_key(
     );
   }
   Ok(rotated)
+}
+
+/// The envelope-holding rows moved by a key-wide rotation
+/// ([RotateEncryptionKey](cicada_client::api::write::RotateEncryptionKey));
+/// reference-only rows (no data under the key) are re-pointed
+/// separately by the resolver.
+#[derive(Default)]
+pub struct KeyContentsMoved {
+  pub nodes: u32,
+  pub secrets: u32,
+  pub checkpoints: u32,
+  pub secret_providers: u32,
+  pub key_providers: u32,
+  pub filesystem_providers: u32,
+}
+
+/// Shared failure posture for the key-wide rotation sets, like
+/// [rotate_all_onto_key]: a row that fails to move keeps its
+/// previous key and does not stop the run (moved rows stay moved);
+/// the first error surfaces after every set has been attempted,
+/// and re-running the rotation moves the remainder.
+#[derive(Default)]
+struct RotationTally {
+  failed: u32,
+  first_error: Option<mogh_error::Error>,
+}
+
+impl RotationTally {
+  fn record(
+    &mut self,
+    noun: &'static str,
+    name: &str,
+    result: mogh_error::Result<()>,
+    moved: &mut u32,
+  ) {
+    match result {
+      Ok(()) => *moved += 1,
+      Err(e) => {
+        warn!(
+          "Failed to rotate {noun} '{name}' | {:#}",
+          e.error
+        );
+        self.failed += 1;
+        if self.first_error.is_none() {
+          self.first_error = Some(
+            e.error
+              .context(format!("Failed to rotate {noun} '{name}'"))
+              .into(),
+          );
+        }
+      }
+    }
+  }
+
+  fn finish(
+    self,
+    moved: KeyContentsMoved,
+  ) -> mogh_error::Result<KeyContentsMoved> {
+    match self.first_error {
+      None => Ok(moved),
+      Some(e) => Err(
+        e.error
+          .context(format!(
+            "{} row(s) failed to rotate and keep their previous \
+            key (each failure is logged); fix the cause and run \
+            the rotation again to move the remainder",
+            self.failed
+          ))
+          .into(),
+      ),
+    }
+  }
+}
+
+/// Move every row holding data under `from` onto `to`: nodes,
+/// secrets, checkpoints, and the three provider credential kinds.
+/// `dependent_key_providers` is the (already validated) list of
+/// key providers bootstrapped by `from`. Both keys must already be
+/// loaded and usable. See [RotationTally] for the failure posture.
+///
+/// Unlike the filesystem / environment wide rotations this moves
+/// checkpoints by their own key, not per owning entity: a
+/// key-wide rotation must touch exactly the rows under `from`,
+/// never a checkpoint already resting under a third key.
+pub async fn rotate_key_contents(
+  from: &EncryptionKeyId,
+  to: &EncryptionKeyId,
+  dependent_key_providers: Vec<
+    cicada_client::entities::key_provider::KeyProviderRecord,
+  >,
+) -> mogh_error::Result<KeyContentsMoved> {
+  let mut moved = KeyContentsMoved::default();
+  let mut tally = RotationTally::default();
+
+  for node in
+    query::encryption_key::list_node_records_by_encryption_key(from)
+      .await?
+  {
+    let Some(data) = node.data else { continue };
+    let result = async {
+      let data =
+        rotate_encryption_key(&from.0, data, &node.id.0, &to.0)
+          .await?;
+      query::node::update_node_data(node.id.clone(), to.clone(), data)
+        .await
+        .map(|_| ())
+    }
+    .await;
+    tally.record("node", &node.name, result, &mut moved.nodes);
+  }
+
+  for secret in
+    query::encryption_key::list_secret_records_by_encryption_key(
+      from,
+    )
+    .await?
+  {
+    let Some(data) = secret.data else { continue };
+    let result = async {
+      let data =
+        rotate_encryption_key(&from.0, data, &secret.id.0, &to.0)
+          .await?;
+      query::secret::update_secret_data(
+        secret.id.clone(),
+        to.clone(),
+        data,
+      )
+      .await
+      .map(|_| ())
+    }
+    .await;
+    tally.record("secret", &secret.name, result, &mut moved.secrets);
+  }
+
+  for checkpoint in
+    query::encryption_key::list_checkpoint_records_by_encryption_key(
+      from,
+    )
+    .await?
+  {
+    let result = async {
+      let data = rotate_encryption_key(
+        &from.0,
+        checkpoint.data,
+        checkpoint.target.associated_data(),
+        &to.0,
+      )
+      .await?;
+      query::checkpoint::update_checkpoint_data(
+        checkpoint.id.clone(),
+        to.clone(),
+        data,
+      )
+      .await
+      .map(|_| ())
+    }
+    .await;
+    tally.record(
+      "checkpoint",
+      &checkpoint.name,
+      result,
+      &mut moved.checkpoints,
+    );
+  }
+
+  for provider in
+    query::encryption_key::list_secret_providers_by_encryption_key(
+      from,
+    )
+    .await?
+  {
+    let result = async {
+      let Some(data) =
+        query::secret_provider::get_secret_provider_credential(
+          &provider.id,
+        )
+        .await?
+      else {
+        return Ok(false);
+      };
+      let data =
+        rotate_encryption_key(&from.0, data, &provider.id.0, &to.0)
+          .await?;
+      query::secret_provider::update_secret_provider_credential(
+        &provider.id,
+        to,
+        data,
+      )
+      .await?;
+      Ok(true)
+    }
+    .await;
+    record_credential(
+      &mut tally,
+      "secret provider credential",
+      &provider.name,
+      result,
+      &mut moved.secret_providers,
+    );
+  }
+
+  for provider in dependent_key_providers {
+    let result = async {
+      let Some(data) =
+        query::key_provider::get_key_provider_credential(
+          &provider.id,
+        )
+        .await?
+      else {
+        return Ok(false);
+      };
+      let data =
+        rotate_encryption_key(&from.0, data, &provider.id.0, &to.0)
+          .await?;
+      query::key_provider::update_key_provider_credential(
+        &provider.id,
+        to,
+        data,
+      )
+      .await?;
+      Ok(true)
+    }
+    .await;
+    record_credential(
+      &mut tally,
+      "key provider credential",
+      &provider.name,
+      result,
+      &mut moved.key_providers,
+    );
+  }
+
+  for provider in
+    query::filesystem_provider::list_filesystem_providers_by_encryption_key(
+      from,
+    )
+    .await?
+  {
+    let result = async {
+      let Some(data) =
+        query::filesystem_provider::get_filesystem_provider_credential(
+          &provider.id,
+        )
+        .await?
+      else {
+        return Ok(false);
+      };
+      let data =
+        rotate_encryption_key(&from.0, data, &provider.id.0, &to.0)
+          .await?;
+      query::filesystem_provider::update_filesystem_provider_credential(
+        &provider.id,
+        to,
+        data,
+      )
+      .await?;
+      Ok(true)
+    }
+    .await;
+    record_credential(
+      &mut tally,
+      "filesystem provider credential",
+      &provider.name,
+      result,
+      &mut moved.filesystem_providers,
+    );
+  }
+
+  tally.finish(moved)
+}
+
+/// [RotationTally::record] for the credential sets, whose bodies
+/// return Ok(false) when the provider holds no inline credential
+/// (nothing to move, nothing to count).
+fn record_credential(
+  tally: &mut RotationTally,
+  noun: &'static str,
+  name: &str,
+  result: mogh_error::Result<bool>,
+  moved: &mut u32,
+) {
+  match result {
+    Ok(false) => {}
+    Ok(true) => *moved += 1,
+    Err(e) => tally.record(noun, name, Err(e), moved),
+  }
 }
 
 /// Re-encrypts the envelope keys of every checkpoint of `target`

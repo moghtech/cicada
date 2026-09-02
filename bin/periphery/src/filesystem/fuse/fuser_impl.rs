@@ -134,7 +134,7 @@ impl Filesystem for FuseFs {
       self.filesystem.clone(),
       parent,
       name,
-      true,
+      self.interpolated,
       self.environments.clone(),
     )) {
       Ok(node) => self.node_to_file_attr(node),
@@ -170,7 +170,7 @@ impl Filesystem for FuseFs {
     let attr = match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
-      true,
+      self.interpolated,
       self.environments.clone(),
     )) {
       Ok(node) => self.node_to_file_attr(node),
@@ -210,7 +210,7 @@ impl Filesystem for FuseFs {
     let node = match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
-      true,
+      self.interpolated,
       self.environments.clone(),
     )) {
       Ok(node) => node,
@@ -263,7 +263,7 @@ impl Filesystem for FuseFs {
     match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
-      true,
+      self.interpolated,
       self.environments.clone(),
     )) {
       Ok(_) => reply.opened(FileHandle(0), FopenFlags::empty()),
@@ -446,7 +446,7 @@ impl Filesystem for FuseFs {
     let node = match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
-      true,
+      self.interpolated,
       self.environments.clone(),
     )) {
       Ok(node) => node,
@@ -515,7 +515,7 @@ impl Filesystem for FuseFs {
     match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
-      true,
+      self.interpolated,
       self.environments.clone(),
     )) {
       Ok(node) => {
@@ -542,47 +542,7 @@ impl Filesystem for FuseFs {
     name: &std::ffi::OsStr,
     reply: fuser::ReplyEmpty,
   ) {
-    if !self.check_access(req, true) {
-      debug!("DENY UNLINK to {}", req.uid());
-      reply.error(Errno::EACCES);
-      return;
-    }
-    let parent = if parent == 1 { self.root.ino.0 } else { parent };
-    let Some(name) = name.to_str() else {
-      debug!("UNLINK FAILED: Name {name:?} is not valid UTF-8");
-      reply.error(Errno::EINVAL);
-      return;
-    };
-    let node = match self.api.read(FindNode::with_parent_name(
-      self.filesystem.clone(),
-      parent,
-      name,
-      true,
-      self.environments.clone(),
-    )) {
-      Ok(node) => node,
-      Err(e) => {
-        debug!(
-          "UNLINK FAILED: Could not find node | parent: {parent} | name: {name} | {e:#}"
-        );
-        reply.error(errno_for(&e, Errno::ENOENT));
-        return;
-      }
-    };
-    match self.api.write(DeleteNode {
-      id: node.id,
-      move_children: None,
-      interpolated: self.interpolated,
-      environments: self.environments.clone(),
-    }) {
-      Ok(_) => reply.ok(),
-      Err(e) => {
-        error!(
-          "UNLINK FAILED: Could not delete node | parent: {parent} | name: {name} | {e:#}"
-        );
-        reply.error(errno_for(&e, Errno::EIO));
-      }
-    }
+    self.remove_node(req, parent, name, reply, "UNLINK");
   }
 
   fn rmdir(
@@ -592,47 +552,7 @@ impl Filesystem for FuseFs {
     name: &std::ffi::OsStr,
     reply: fuser::ReplyEmpty,
   ) {
-    if !self.check_access(req, true) {
-      debug!("DENY RMDIR to {}", req.uid());
-      reply.error(Errno::EACCES);
-      return;
-    }
-    let parent = if parent == 1 { self.root.ino.0 } else { parent };
-    let Some(name) = name.to_str() else {
-      debug!("RMDIR FAILED: Name {name:?} is not valid UTF-8");
-      reply.error(Errno::EINVAL);
-      return;
-    };
-    let node = match self.api.read(FindNode::with_parent_name(
-      self.filesystem.clone(),
-      parent,
-      name,
-      true,
-      self.environments.clone(),
-    )) {
-      Ok(node) => node,
-      Err(e) => {
-        debug!(
-          "RMDIR FAILED: Could not find node | parent: {parent} | name: {name} | {e:#}"
-        );
-        reply.error(errno_for(&e, Errno::ENOENT));
-        return;
-      }
-    };
-    match self.api.write(DeleteNode {
-      id: node.id,
-      move_children: None,
-      interpolated: self.interpolated,
-      environments: self.environments.clone(),
-    }) {
-      Ok(_) => reply.ok(),
-      Err(e) => {
-        error!(
-          "RMDIR FAILED: Could not delete node | parent: {parent} | name: {name} | {e:#}"
-        );
-        reply.error(errno_for(&e, Errno::EIO));
-      }
-    }
+    self.remove_node(req, parent, name, reply, "RMDIR");
   }
 
   fn rename(
@@ -667,7 +587,7 @@ impl Filesystem for FuseFs {
       self.filesystem.clone(),
       parent,
       name,
-      true,
+      self.interpolated,
       self.environments.clone(),
     )) {
       Ok(node) => node,
@@ -699,6 +619,61 @@ impl Filesystem for FuseFs {
       Err(e) => {
         error!(
           "RENAME FAILED: Could not rename node | parent: {parent} | name: {name} | {e:#}"
+        );
+        reply.error(errno_for(&e, Errno::EIO));
+      }
+    }
+  }
+}
+
+impl FuseFs {
+  /// Shared body of unlink and rmdir: DeleteNode handles files
+  /// and folders alike, only the log label (`op`) differs.
+  fn remove_node(
+    &self,
+    req: &Request,
+    parent: u64,
+    name: &std::ffi::OsStr,
+    reply: fuser::ReplyEmpty,
+    op: &str,
+  ) {
+    if !self.check_access(req, true) {
+      debug!("DENY {op} to {}", req.uid());
+      reply.error(Errno::EACCES);
+      return;
+    }
+    let parent = if parent == 1 { self.root.ino.0 } else { parent };
+    let Some(name) = name.to_str() else {
+      debug!("{op} FAILED: Name {name:?} is not valid UTF-8");
+      reply.error(Errno::EINVAL);
+      return;
+    };
+    let node = match self.api.read(FindNode::with_parent_name(
+      self.filesystem.clone(),
+      parent,
+      name,
+      self.interpolated,
+      self.environments.clone(),
+    )) {
+      Ok(node) => node,
+      Err(e) => {
+        debug!(
+          "{op} FAILED: Could not find node | parent: {parent} | name: {name} | {e:#}"
+        );
+        reply.error(errno_for(&e, Errno::ENOENT));
+        return;
+      }
+    };
+    match self.api.write(DeleteNode {
+      id: node.id,
+      move_children: None,
+      interpolated: self.interpolated,
+      environments: self.environments.clone(),
+    }) {
+      Ok(_) => reply.ok(),
+      Err(e) => {
+        error!(
+          "{op} FAILED: Could not delete node | parent: {parent} | name: {name} | {e:#}"
         );
         reply.error(errno_for(&e, Errno::EIO));
       }

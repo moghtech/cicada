@@ -88,50 +88,62 @@ impl CicadaClient {
 
   #[cfg(not(feature = "blocking"))]
   pub async fn version(&self) -> anyhow::Result<String> {
-    self
+    let res = self
       .reqwest
       .get(format!("{}/version", self.address))
       .send()
       .await
-      .context("Failed to reach Cicada API")?
+      .context("Failed to reach Cicada API")?;
+    let status = res.status();
+    let text = res
       .text()
       .await
-      .context("Failed to read /version response")
+      .context("Failed to read /version response")?;
+    text_response(status, text)
   }
 
   #[cfg(feature = "blocking")]
   pub fn version(&self) -> anyhow::Result<String> {
-    self
+    let res = self
       .reqwest
       .get(format!("{}/version", self.address))
       .send()
-      .context("Failed to reach Cicada API")?
+      .context("Failed to reach Cicada API")?;
+    let status = res.status();
+    let text = res
       .text()
-      .context("Failed to read /version response")
+      .context("Failed to read /version response")?;
+    text_response(status, text)
   }
 
   #[cfg(not(feature = "blocking"))]
   pub async fn public_key(&self) -> anyhow::Result<String> {
-    self
+    let res = self
       .reqwest
       .get(format!("{}/public_key", self.address))
       .send()
       .await
-      .context("Failed to reach Cicada API")?
+      .context("Failed to reach Cicada API")?;
+    let status = res.status();
+    let text = res
       .text()
       .await
-      .context("Failed to read /public_key response")
+      .context("Failed to read /public_key response")?;
+    text_response(status, text)
   }
 
   #[cfg(feature = "blocking")]
   pub fn public_key(&self) -> anyhow::Result<String> {
-    self
+    let res = self
       .reqwest
       .get(format!("{}/public_key", self.address))
       .send()
-      .context("Failed to reach Cicada API")?
+      .context("Failed to reach Cicada API")?;
+    let status = res.status();
+    let text = res
       .text()
-      .context("Failed to read /public_key response")
+      .context("Failed to read /public_key response")?;
+    text_response(status, text)
   }
 
   #[cfg(not(feature = "blocking"))]
@@ -457,6 +469,20 @@ impl CicadaClient {
         ),
       },
     }
+  }
+}
+
+/// The plain-text endpoints (`/version`, `/public_key`) return
+/// their value only on success: a 4xx/5xx body (an error page, a
+/// proxy response) must never be mistaken for one.
+fn text_response(
+  status: StatusCode,
+  text: String,
+) -> anyhow::Result<String> {
+  if status.is_success() {
+    Ok(text)
+  } else {
+    Err(deserialize_error(text).context(status))
   }
 }
 

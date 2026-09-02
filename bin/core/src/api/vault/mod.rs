@@ -500,13 +500,15 @@ fn increment_seconds(
       if let Ok(seconds) = duration.parse::<i64>() {
         return Some(seconds);
       }
-      let (value, unit) =
-        duration.split_at(duration.len().checked_sub(1)?);
-      let value = value.parse::<i64>().ok()?;
+      // Split on chars, not bytes: a multi-byte final char would
+      // make a byte-indexed split_at panic on request data.
+      let mut chars = duration.chars();
+      let unit = chars.next_back()?;
+      let value = chars.as_str().parse::<i64>().ok()?;
       match unit {
-        "s" => Some(value),
-        "m" => Some(value * 60),
-        "h" => Some(value * 3600),
+        's' => Some(value),
+        'm' => Some(value * 60),
+        'h' => Some(value * 3600),
         _ => None,
       }
     }

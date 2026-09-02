@@ -51,7 +51,7 @@ export default function SecretMappingPage() {
     id: _secretMapping,
   });
 
-  useSetTitle(mapping?.name + " | Mappings");
+  useSetTitle(mapping ? mapping.name + " | Mappings" : undefined);
 
   const invalidate = () =>
     inv(["ListSecretMappings"], ["GetSecretMapping"]);
@@ -131,6 +131,7 @@ export default function SecretMappingPage() {
           />
 
           <Config
+            key={mapping.id}
             mapping={mapping}
             editable={isAdmin}
             onSave={async (update) =>

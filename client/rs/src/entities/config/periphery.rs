@@ -227,13 +227,13 @@ pub struct PeripheryConfig {
   /// If a file is specified and does not exist, will try to generate one at the path
   /// and use it going forward.
   ///
-  /// Default: file:/config/keys/cperiphery.key
+  /// Default: `file:/etc/cicada/keys/cperiphery.key`
+  /// (the Docker images override this to `file:/config/keys/cperiphery.key`).
   #[serde(default = "default_private_key")]
   pub private_key: String,
 
   /// Provide an onboarding key to use with the new Device
   /// creation flow.
-  #[serde(skip_serializing_if = "Option::is_none")]
   pub onboarding_key: Option<String>,
 
   /// The device name to onboard as.
@@ -266,7 +266,7 @@ pub struct PeripheryConfig {
   ///   (eg. `default_mount_root = "/run/cicada"`) it is used as is, no privileges needed.
   ///   Otherwise a tmpfs is mounted there, which requires root / CAP_SYS_ADMIN.
   ///   When `path` names a single file, the mount target is that file rather than a
-  ///   directory, eg. `netbird|path=config.yaml` syncs to `/cicada/netbird/config.yaml`.
+  ///   directory, eg. `netbird|path=config.yaml` syncs to `/run/cicada/netbird/config.yaml`.
   ///   This requires the target to be under an existing tmpfs.
   ///   The tmpfs lifecycle is independent of periphery (so it can be mounted into
   ///   containers): an existing tmpfs is reused on start, and on shutdown its contents
@@ -379,7 +379,7 @@ pub struct PeripheryConfig {
   /// `depends_on: condition: service_healthy`; outside a container,
   /// wait for the file itself.
   ///
-  /// Default: `/cicada`
+  /// Default: `/run/cicada`
   #[serde(default = "default_mount_root")]
   pub default_mount_root: PathBuf,
 
