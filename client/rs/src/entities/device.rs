@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
+use crate::api::ws::MountInfo;
 use crate::entities::Iso8601Timestamp;
 
 #[typeshare]
@@ -19,6 +20,23 @@ pub struct DeviceRecord {
   pub enabled: bool,
   /// The groups to which this device belongs.
   pub groups: Vec<String>,
+  /// Whether the device's websocket is currently connected to
+  /// this Core. Live state, not persisted.
+  #[serde(default)]
+  pub connected: bool,
+  /// The periphery version the connected device reported.
+  /// Live state, not persisted.
+  #[serde(default)]
+  pub periphery_version: Option<String>,
+  /// The mounts the connected device declared.
+  /// Live state, not persisted.
+  #[serde(default)]
+  pub mounts: Vec<MountInfo>,
+  /// When the device last had a live connection (last inbound
+  /// frame; flushed periodically while connected).
+  #[serde(default)]
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub last_seen_at: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

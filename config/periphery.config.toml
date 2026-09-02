@@ -40,6 +40,37 @@ core_tls_insecure_skip_verify = false
 ## Default: 10
 # core_request_timeout_secs = 10
 
+## Which transport mount syncs ride by default: "ws" (realtime
+## websocket, changes pushed to the device) or "http" (plain
+## signed requests, for deployments whose proxies cannot carry
+## websockets). Individual mounts override with the `transport=`
+## spec parameter. With "http", the websocket is still attempted
+## for liveness / push wakes, but startup no longer requires it,
+## and mounts fall back to their `sync` interval while it is
+## down — consider a shorter `default_sync_interval` then.
+## Env: CICADA_DEFAULT_TRANSPORT
+## Default: "ws"
+# default_transport = "ws"
+
+## Treat the Core websocket as dead after this many seconds
+## without any inbound frame, and reconnect. Core pings every
+## 20s, so the default tolerates two missed pings.
+## Env: CICADA_WS_SILENCE_TIMEOUT_SECS
+## Default: 50
+# ws_silence_timeout_secs = 50
+
+## Maximum backoff in seconds between Core websocket reconnect
+## attempts (the backoff starts at 1s and doubles).
+## Env: CICADA_WS_RECONNECT_MAX_BACKOFF_SECS
+## Default: 300
+# ws_reconnect_max_backoff_secs = 300
+
+## After a pushed change notification, wait this many milliseconds
+## before syncing, so a burst of changes collapses into one sync.
+## Env: CICADA_SYNC_DEBOUNCE_MS
+## Default: 500
+# sync_debounce_ms = 500
+
 ## The private key used with Cicada Core authentication.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Periphery will generate and write new key to the path.
@@ -88,6 +119,10 @@ private_key = "file:/config/keys/periphery.key"
 ##   `rw=true` cannot be combined with `interpolated=true` (it would write resolved
 ##   secrets back into the source).
 ## - `fuse`: serves the filesystem live over FUSE, every read hits Cicada Core.
+##
+## The `transport=` parameter overrides `default_transport` for one mount:
+## `transport=http` syncs this mount over plain signed requests instead of
+## the websocket (pushed wakes still apply whenever the socket is up).
 ##
 ## Secret environments: `env=base,prod` (also `environments=`) selects the secret
 ## environments used for interpolation. They are applied in order, so when the
@@ -138,6 +173,8 @@ filesystems = []
 ##   `gid` inherits `uid`. The file mode is `0600`.
 ## - `sync` (or `interval`): how often the file is re-fetched, like the
 ##   filesystem `sync` parameter (default: `default_sync_interval`).
+## - `transport`: override `default_transport` for this mount
+##   (`ws` or `http`).
 ## - `clear`: whether the file contents are cleared (truncated) on
 ##   shutdown, like the filesystem `clear` parameter. Set `clear=false`
 ##   to keep the secrets available across periphery restarts.
@@ -157,12 +194,19 @@ filesystems = []
 ## Default: []
 environments = []
 
-## The sync interval for tmpfs mounts which do not
-## specify their own `sync` parameter.
+## The reconcile interval for tmpfs and environment file mounts
+## which do not specify their own `sync` parameter: the maximum
+## staleness bound. Changes normally arrive as pushed change
+## notifications over the Core websocket and sync within a second;
+## a full sync additionally runs at least this often to cover
+## anything push cannot detect (external secret providers whose
+## state cannot be fingerprinted, a dropped notification). Mounts
+## on environments with such volatile external secrets may want a
+## shorter per-mount `sync=` again.
 ## Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
 ## Env: CICADA_DEFAULT_SYNC_INTERVAL
-## Default: `60s`
-default_sync_interval = "60s"
+## Default: `300s`
+default_sync_interval = "300s"
 
 ## Specify the default filesystem mount root when
 ## mount points are ommitted or relative.

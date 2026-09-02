@@ -35,15 +35,111 @@ pub struct FilesystemMountOptions {
   /// By default these users are read only.
   /// To give user rw, add ':rw' to a uid entry.
   pub allow: Vec<(u32, bool)>,
+  /// Which transport this mount's Core requests ride.
+  pub transport: Transport,
+}
+
+/// Which transport a mount's Core requests ride: the supervised
+/// websocket (default — pushed change events, fail-fast while
+/// disconnected) or plain signed HTTP requests, for deployments
+/// whose proxies cannot carry websockets. Http mounts still
+/// benefit from pushed wakes whenever the websocket happens to be
+/// connected; without it they fall back to their `sync` interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+  Ws,
+  Http,
+}
+
+impl FromStr for Transport {
+  type Err = anyhow::Error;
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    match s.to_ascii_lowercase().as_str() {
+      "ws" | "websocket" => Ok(Transport::Ws),
+      "http" => Ok(Transport::Http),
+      other => Err(anyhow!(
+        "Unexpected transport: {other}, expected ws or http"
+      )),
+    }
+  }
+}
+
+/// The configured `default_transport`, falling back to ws on an
+/// unparseable value.
+pub fn default_transport() -> Transport {
+  let transport = &periphery_config().default_transport;
+  transport.parse().unwrap_or_else(|e| {
+    warn!(
+      "Failed to parse default_transport from {transport} | {e:#} | using ws"
+    );
+    Transport::Ws
+  })
+}
+
+/// The `transport=` parameter, falling back to `default_transport`.
+fn parse_transport(kv_map: &HashMap<&str, &str>) -> Transport {
+  kv_map
+    .get("transport")
+    .and_then(|transport| {
+      transport
+        .parse()
+        .inspect_err(|e| {
+          warn!(
+            "Failed to parse mount transport from {transport}, using the default | {e:#}"
+          )
+        })
+        .ok()
+    })
+    .unwrap_or_else(default_transport)
+}
+
+/// Whether any configured mount rides the websocket (the raw
+/// specs alone decide — resolving mount options itself needs a
+/// working transport). When nothing does, startup must not block
+/// on the first websocket connection: an all-http configuration
+/// exists exactly for environments where it may never succeed.
+/// With no mounts at all, the default transport decides.
+pub fn any_ws_transport() -> bool {
+  let config = periphery_config();
+  specs_need_ws(
+    config
+      .filesystems
+      .iter()
+      .chain(config.environments.iter())
+      .map(String::as_str),
+    default_transport(),
+  )
+}
+
+fn specs_need_ws<'a>(
+  specs: impl Iterator<Item = &'a str>,
+  default: Transport,
+) -> bool {
+  let mut any_spec = false;
+  for spec in specs {
+    any_spec = true;
+    let rest = spec
+      .split_once('|')
+      .map(|(_, rest)| rest.trim())
+      .unwrap_or("");
+    let transport = parse_kv_map(rest)
+      .get("transport")
+      .and_then(|transport| transport.parse().ok())
+      .unwrap_or(default);
+    if transport == Transport::Ws {
+      return true;
+    }
+  }
+  !any_spec && default == Transport::Ws
 }
 
 fn default_sync_interval() -> Duration {
   let interval = &periphery_config().default_sync_interval;
   parse_duration(interval).unwrap_or_else(|e| {
     warn!(
-      "Failed to parse default_sync_interval from {interval} | {e:#} | using 60s"
+      "Failed to parse default_sync_interval from {interval} | {e:#} | using 300s"
     );
-    Duration::from_secs(60)
+    Duration::from_secs(300)
   })
 }
 
@@ -173,10 +269,37 @@ fn parse_clear_on_shutdown(kv_map: &HashMap<&str, &str>) -> bool {
   parse_bool(kv_map, "clear", true)
 }
 
+/// The `env=` (or `envs=` / `environments=`) parameter: the
+/// secret environments, in application order.
+fn parse_environments(kv_map: &HashMap<&str, &str>) -> Vec<String> {
+  kv_map
+    .get("env")
+    .or(kv_map.get("envs"))
+    .or(kv_map.get("environments"))
+    .map(|environments| {
+      environments
+        .split([',', '+'])
+        .map(str::trim)
+        .filter(|environment| !environment.is_empty())
+        .map(String::from)
+        .collect()
+    })
+    .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum MountKind {
   Tmpfs,
   Fuse,
+}
+
+impl From<MountKind> for cicada_client::api::ws::MountKind {
+  fn from(kind: MountKind) -> Self {
+    match kind {
+      MountKind::Tmpfs => cicada_client::api::ws::MountKind::Tmpfs,
+      MountKind::Fuse => cicada_client::api::ws::MountKind::Fuse,
+    }
+  }
 }
 
 impl FromStr for MountKind {
@@ -226,6 +349,7 @@ impl FilesystemMountOptions {
         allow: Vec::new(),
         sync_interval: default_sync_interval(),
         clear_on_shutdown: true,
+        transport: default_transport(),
       });
     };
 
@@ -281,19 +405,7 @@ impl FilesystemMountOptions {
       ));
     }
 
-    let environments = kv_map
-      .get("env")
-      .or(kv_map.get("envs"))
-      .or(kv_map.get("environments"))
-      .map(|environments| {
-        environments
-          .split([',', '+'])
-          .map(str::trim)
-          .filter(|environment| !environment.is_empty())
-          .map(String::from)
-          .collect()
-      })
-      .unwrap_or_default();
+    let environments = parse_environments(&kv_map);
 
     let (uid, gid) = parse_uid_gid(&kv_map);
 
@@ -325,6 +437,7 @@ impl FilesystemMountOptions {
 
     let sync_interval = parse_sync_interval(&kv_map);
     let clear_on_shutdown = parse_clear_on_shutdown(&kv_map);
+    let transport = parse_transport(&kv_map);
 
     Ok(FilesystemMountOptions {
       name: filesystem.name.clone(),
@@ -340,8 +453,72 @@ impl FilesystemMountOptions {
       allow,
       sync_interval,
       clear_on_shutdown,
+      transport,
     })
   }
+}
+
+impl FilesystemMountOptions {
+  /// The mount declaration sent to Core over the websocket
+  /// (event subscriptions + operator visibility).
+  pub fn mount_info(&self) -> cicada_client::api::ws::MountInfo {
+    cicada_client::api::ws::MountInfo {
+      filesystem: Some(self.filesystem.0.clone()),
+      environments: self.environments.clone(),
+      kind: self.kind.into(),
+      mountpoint: self.local_mountpoint.display().to_string(),
+      rw: self.rw,
+    }
+  }
+}
+
+/// A best-effort mount declaration straight from the raw specs,
+/// for the first Hello: the resolved options need a Core
+/// connection (filesystem list), which needs a Hello first. The
+/// filesystem reference stays the raw configured string (id or
+/// name — Core resolves either) and the mountpoint is
+/// approximate; [crate::ws::set_mounts] replaces this with the
+/// resolved declaration once mounting starts.
+pub fn preliminary_mount_infos()
+-> Vec<cicada_client::api::ws::MountInfo> {
+  use cicada_client::api::ws as ws_api;
+  let config = periphery_config();
+  let mut mounts = Vec::new();
+  for spec in &config.filesystems {
+    let spec = spec.trim();
+    if spec.is_empty() {
+      continue;
+    }
+    let (name_or_id, rest) = spec
+      .split_once('|')
+      .map(|(f, s)| (f.trim(), s.trim()))
+      .unwrap_or((spec, ""));
+    let kv_map = parse_kv_map(rest);
+    let kind = kv_map
+      .get("kind")
+      .or(kv_map.get("type"))
+      .and_then(|kind| MountKind::from_str(kind).ok())
+      .unwrap_or(MountKind::Tmpfs);
+    let rw = parse_bool(&kv_map, "rw", false);
+    let environments = parse_environments(&kv_map);
+    mounts.push(ws_api::MountInfo {
+      filesystem: Some(name_or_id.to_string()),
+      environments,
+      kind: kind.into(),
+      mountpoint: config
+        .default_mount_root
+        .join(name_or_id)
+        .display()
+        .to_string(),
+      rw,
+    });
+  }
+  for spec in &config.environments {
+    if let Ok(options) = EnvironmentMountOptions::parse(spec) {
+      mounts.push(options.mount_info());
+    }
+  }
+  mounts
 }
 
 /// An environment file mount: the merged secrets of one or
@@ -364,6 +541,8 @@ pub struct EnvironmentMountOptions {
   pub sync_interval: Duration,
   /// Whether the file contents are cleared (truncated) on shutdown.
   pub clear_on_shutdown: bool,
+  /// Which transport this mount's Core requests ride.
+  pub transport: Transport,
 }
 
 impl EnvironmentMountOptions {
@@ -407,7 +586,19 @@ impl EnvironmentMountOptions {
       gid,
       sync_interval: parse_sync_interval(&kv_map),
       clear_on_shutdown: parse_clear_on_shutdown(&kv_map),
+      transport: parse_transport(&kv_map),
     })
+  }
+
+  /// The mount declaration sent to Core over the websocket.
+  pub fn mount_info(&self) -> cicada_client::api::ws::MountInfo {
+    cicada_client::api::ws::MountInfo {
+      filesystem: None,
+      environments: self.environments.clone(),
+      kind: cicada_client::api::ws::MountKind::EnvFile,
+      mountpoint: self.local_mountpoint.display().to_string(),
+      rw: false,
+    }
   }
 }
 
@@ -529,6 +720,93 @@ mod tests {
     assert_eq!(
       environments("app|environments=prod,base"),
       vec!["prod".to_string(), "base".to_string()]
+    );
+  }
+
+  #[test]
+  fn parses_transports() {
+    assert_eq!("ws".parse::<Transport>().unwrap(), Transport::Ws);
+    assert_eq!(
+      "WebSocket".parse::<Transport>().unwrap(),
+      Transport::Ws
+    );
+    assert_eq!("http".parse::<Transport>().unwrap(), Transport::Http);
+    assert!("https".parse::<Transport>().is_err());
+    assert!("".parse::<Transport>().is_err());
+  }
+
+  #[test]
+  fn spec_transports_decide_whether_ws_is_required() {
+    let need = |specs: &[&str], default| {
+      specs_need_ws(specs.iter().copied(), default)
+    };
+    // No mounts: the default decides.
+    assert!(need(&[], Transport::Ws));
+    assert!(!need(&[], Transport::Http));
+    // Unmarked specs inherit the default.
+    assert!(need(&["app1", "app2|rw=true"], Transport::Ws));
+    assert!(!need(&["app1", "app2|rw=true"], Transport::Http));
+    // Any explicit ws spec requires the socket.
+    assert!(need(
+      &["app1|transport=http", "app2|transport=ws"],
+      Transport::Http
+    ));
+    // All-http overrides under a ws default do not.
+    assert!(!need(
+      &["app1|transport=http", "env1|transport=http|mount=e.env"],
+      Transport::Ws
+    ));
+    // An unparseable override falls back to the default.
+    assert!(need(&["app1|transport=carrier-pigeon"], Transport::Ws));
+  }
+
+  /// Guards the deliberate duplication between the raw-spec scan
+  /// ([specs_need_ws], which runs before mounts can be resolved)
+  /// and the real option parsers: both must resolve the same spec
+  /// to the same transport.
+  #[test]
+  fn raw_spec_scan_agrees_with_parsed_options() {
+    let filesystems = [FilesystemRecord {
+      id: FilesystemId("id-1".into()),
+      name: "app".into(),
+      checkpointing: Default::default(),
+      interpolation: Default::default(),
+      encryption_key: None,
+      unrotated_nodes: 0,
+      provider: None,
+      repo: None,
+      link: None,
+      git_ref: None,
+      subpath: String::new(),
+      synced_commit: None,
+      last_sync: None,
+      last_error: None,
+      archived: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    }];
+    for (spec, expected) in [
+      ("app|transport=http", Transport::Http),
+      ("app|transport=ws", Transport::Ws),
+      // Default (test config) is ws.
+      ("app|rw=true", Transport::Ws),
+      ("app|transport=carrier-pigeon", Transport::Ws),
+    ] {
+      let parsed = FilesystemMountOptions::parse(spec, &filesystems)
+        .unwrap()
+        .transport;
+      assert_eq!(parsed, expected, "spec {spec:?}");
+      assert_eq!(
+        specs_need_ws([spec].into_iter(), default_transport()),
+        expected == Transport::Ws,
+        "raw scan disagrees for {spec:?}"
+      );
+    }
+    assert_eq!(
+      EnvironmentMountOptions::parse("env1|transport=http")
+        .unwrap()
+        .transport,
+      Transport::Http
     );
   }
 

@@ -10,7 +10,19 @@ use cicada_client::{
 };
 use fuser::*;
 
-use crate::{cicada, filesystem::fuse::FuseFs};
+use crate::filesystem::fuse::FuseFs;
+
+/// The errno for a failed Core request: ENOTCONN when Core is
+/// unreachable — instant over the websocket (requests fail fast
+/// while the link is down), after the connect timeout over http —
+/// otherwise the operation's own fallback.
+fn errno_for(e: &anyhow::Error, fallback: Errno) -> Errno {
+  if crate::api::core_unreachable(e) {
+    Errno::ENOTCONN
+  } else {
+    fallback
+  }
+}
 
 impl Filesystem for FuseFs {
   fn init(
@@ -57,7 +69,7 @@ impl Filesystem for FuseFs {
       return;
     }
     let ino = if ino == 1 { self.root.ino.0 } else { ino };
-    let nodes = match cicada().read(ListNodes {
+    let nodes = match self.api.read(ListNodes {
       filesystem: self.filesystem.clone(),
       parent: ino,
       // limit 0 ensures the full list
@@ -70,7 +82,7 @@ impl Filesystem for FuseFs {
         debug!(
           "READDIR FAILED: Could not list children nodes | inode: {ino} | {e:#}"
         );
-        reply.error(Errno::ENOENT);
+        reply.error(errno_for(&e, Errno::ENOENT));
         return;
       }
     };
@@ -118,7 +130,7 @@ impl Filesystem for FuseFs {
       reply.error(Errno::ENOENT);
       return;
     };
-    let attr = match cicada().read(FindNode::with_parent_name(
+    let attr = match self.api.read(FindNode::with_parent_name(
       self.filesystem.clone(),
       parent,
       name,
@@ -130,7 +142,7 @@ impl Filesystem for FuseFs {
         debug!(
           "LOOKUP FAILED: Could not find node | Parent: {parent} | Name: {name} | {e:#}"
         );
-        reply.error(Errno::ENOENT);
+        reply.error(errno_for(&e, Errno::ENOENT));
         return;
       }
     };
@@ -155,7 +167,7 @@ impl Filesystem for FuseFs {
       reply.attr(&FuseFs::TTL, &self.root);
       return;
     }
-    let attr = match cicada().read(FindNode::with_inode(
+    let attr = match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
       true,
@@ -166,7 +178,7 @@ impl Filesystem for FuseFs {
         debug!(
           "GETATTR FAILED: Could not find node | inode: {ino} | {e:#}"
         );
-        reply.error(Errno::ENOENT);
+        reply.error(errno_for(&e, Errno::ENOENT));
         return;
       }
     };
@@ -195,7 +207,7 @@ impl Filesystem for FuseFs {
       reply.error(Errno::ENOENT);
       return;
     }
-    let node = match cicada().read(FindNode::with_inode(
+    let node = match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
       true,
@@ -206,7 +218,7 @@ impl Filesystem for FuseFs {
         debug!(
           "READ FAILED: Could not find node | inode: {ino} | {e:#}"
         );
-        reply.error(Errno::ENOENT);
+        reply.error(errno_for(&e, Errno::ENOENT));
         return;
       }
     };
@@ -248,7 +260,7 @@ impl Filesystem for FuseFs {
       return;
     }
     // Verify the node exists
-    match cicada().read(FindNode::with_inode(
+    match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
       true,
@@ -259,7 +271,7 @@ impl Filesystem for FuseFs {
         debug!(
           "OPEN FAILED: Could not find node | inode: {ino} | {e:#}"
         );
-        reply.error(Errno::ENOENT);
+        reply.error(errno_for(&e, Errno::ENOENT));
       }
     }
   }
@@ -290,7 +302,7 @@ impl Filesystem for FuseFs {
       return;
     };
     let perm = (mode & 0o7777) as u16;
-    match cicada().write(CreateNode {
+    match self.api.write(CreateNode {
       filesystem: self.filesystem.clone(),
       parent,
       name: name.to_string(),
@@ -315,7 +327,7 @@ impl Filesystem for FuseFs {
         error!(
           "CREATE FAILED: Could not create node | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(Errno::EIO);
+        reply.error(errno_for(&e, Errno::EIO));
       }
     }
   }
@@ -341,7 +353,7 @@ impl Filesystem for FuseFs {
       return;
     };
     let perm = (mode & 0o7777) as u16;
-    match cicada().write(CreateNode {
+    match self.api.write(CreateNode {
       filesystem: self.filesystem.clone(),
       parent,
       name: name.to_string(),
@@ -359,7 +371,7 @@ impl Filesystem for FuseFs {
         error!(
           "MKDIR FAILED: Could not create folder | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(Errno::EIO);
+        reply.error(errno_for(&e, Errno::EIO));
       }
     }
   }
@@ -383,7 +395,7 @@ impl Filesystem for FuseFs {
     }
     let ino = if ino == 1 { self.root.ino.0 } else { ino };
 
-    match cicada().write(UpdateNodeDataBytes {
+    match self.api.write(UpdateNodeDataBytes {
       filesystem: self.filesystem.clone(),
       inode: ino,
       data: data.to_vec(),
@@ -397,7 +409,7 @@ impl Filesystem for FuseFs {
         error!(
           "WRITE FAILED: Could not update node data | inode: {ino} | {e:#}"
         );
-        reply.error(Errno::EIO);
+        reply.error(errno_for(&e, Errno::EIO));
       }
     }
   }
@@ -431,7 +443,7 @@ impl Filesystem for FuseFs {
       return;
     }
 
-    let node = match cicada().read(FindNode::with_inode(
+    let node = match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
       true,
@@ -442,7 +454,7 @@ impl Filesystem for FuseFs {
         debug!(
           "SETATTR FAILED: Could not find node | inode: {ino} | {e:#}"
         );
-        reply.error(Errno::ENOENT);
+        reply.error(errno_for(&e, Errno::ENOENT));
         return;
       }
     };
@@ -450,7 +462,7 @@ impl Filesystem for FuseFs {
     // Handle permission change
     let perm = mode.map(|m| (m & 0o7777) as u16);
     if perm.is_some()
-      && let Err(e) = cicada().write(UpdateNode {
+      && let Err(e) = self.api.write(UpdateNode {
         id: node.id.clone(),
         perm,
         ..Default::default()
@@ -459,7 +471,7 @@ impl Filesystem for FuseFs {
       error!(
         "SETATTR FAILED: Could not update permissions | inode: {ino} | {e:#}"
       );
-      reply.error(Errno::EIO);
+      reply.error(errno_for(&e, Errno::EIO));
       return;
     }
 
@@ -477,7 +489,7 @@ impl Filesystem for FuseFs {
           return;
         }
       };
-      match cicada().write(UpdateNodeData {
+      match self.api.write(UpdateNodeData {
         id: node.id.clone(),
         data: truncated,
         interpolated: self.interpolated,
@@ -493,14 +505,14 @@ impl Filesystem for FuseFs {
           error!(
             "SETATTR FAILED: Could not truncate node | inode: {ino} | {e:#}"
           );
-          reply.error(Errno::EIO);
+          reply.error(errno_for(&e, Errno::EIO));
           return;
         }
       }
     }
 
     // Re-read updated node for the response
-    match cicada().read(FindNode::with_inode(
+    match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
       true,
@@ -514,7 +526,7 @@ impl Filesystem for FuseFs {
         error!(
           "SETATTR FAILED: Could not re-read node | inode: {ino} | {e:#}"
         );
-        reply.error(Errno::EIO);
+        reply.error(errno_for(&e, Errno::EIO));
       }
     }
   }
@@ -541,7 +553,7 @@ impl Filesystem for FuseFs {
       reply.error(Errno::EINVAL);
       return;
     };
-    let node = match cicada().read(FindNode::with_parent_name(
+    let node = match self.api.read(FindNode::with_parent_name(
       self.filesystem.clone(),
       parent,
       name,
@@ -553,11 +565,11 @@ impl Filesystem for FuseFs {
         debug!(
           "UNLINK FAILED: Could not find node | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(Errno::ENOENT);
+        reply.error(errno_for(&e, Errno::ENOENT));
         return;
       }
     };
-    match cicada().write(DeleteNode {
+    match self.api.write(DeleteNode {
       id: node.id,
       move_children: None,
       interpolated: self.interpolated,
@@ -568,7 +580,7 @@ impl Filesystem for FuseFs {
         error!(
           "UNLINK FAILED: Could not delete node | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(Errno::EIO);
+        reply.error(errno_for(&e, Errno::EIO));
       }
     }
   }
@@ -591,7 +603,7 @@ impl Filesystem for FuseFs {
       reply.error(Errno::EINVAL);
       return;
     };
-    let node = match cicada().read(FindNode::with_parent_name(
+    let node = match self.api.read(FindNode::with_parent_name(
       self.filesystem.clone(),
       parent,
       name,
@@ -603,11 +615,11 @@ impl Filesystem for FuseFs {
         debug!(
           "RMDIR FAILED: Could not find node | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(Errno::ENOENT);
+        reply.error(errno_for(&e, Errno::ENOENT));
         return;
       }
     };
-    match cicada().write(DeleteNode {
+    match self.api.write(DeleteNode {
       id: node.id,
       move_children: None,
       interpolated: self.interpolated,
@@ -618,7 +630,7 @@ impl Filesystem for FuseFs {
         error!(
           "RMDIR FAILED: Could not delete node | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(Errno::EIO);
+        reply.error(errno_for(&e, Errno::EIO));
       }
     }
   }
@@ -651,7 +663,7 @@ impl Filesystem for FuseFs {
       reply.error(Errno::EINVAL);
       return;
     };
-    let node = match cicada().read(FindNode::with_parent_name(
+    let node = match self.api.read(FindNode::with_parent_name(
       self.filesystem.clone(),
       parent,
       name,
@@ -663,7 +675,7 @@ impl Filesystem for FuseFs {
         debug!(
           "RENAME FAILED: Could not find node | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(Errno::ENOENT);
+        reply.error(errno_for(&e, Errno::ENOENT));
         return;
       }
     };
@@ -677,7 +689,7 @@ impl Filesystem for FuseFs {
     } else {
       None
     };
-    match cicada().write(UpdateNode {
+    match self.api.write(UpdateNode {
       id: node.id,
       parent: new_parent,
       name: new_name,
@@ -688,7 +700,7 @@ impl Filesystem for FuseFs {
         error!(
           "RENAME FAILED: Could not rename node | parent: {parent} | name: {name} | {e:#}"
         );
-        reply.error(Errno::EIO);
+        reply.error(errno_for(&e, Errno::EIO));
       }
     }
   }

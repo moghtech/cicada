@@ -52,6 +52,22 @@ pub async fn get_device(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// The device row by id, or None when it no longer exists — for
+/// callers (the ws session recheck) that must distinguish a
+/// removed device from a transient query failure.
+pub async fn find_device(
+  id: &DeviceId,
+) -> mogh_error::Result<Option<DeviceRecord>> {
+  sqlx::query("SELECT * FROM devices WHERE id = $1")
+    .bind(parse_id::<DeviceId>(&id.0)?)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query database for device")?
+    .as_ref()
+    .map(device_record)
+    .transpose()
+}
+
 pub async fn find_device_with_public_key(
   public_key: String,
 ) -> mogh_error::Result<Option<DeviceRecord>> {
@@ -63,6 +79,26 @@ pub async fn find_device_with_public_key(
     .as_ref()
     .map(device_record)
     .transpose()
+}
+
+/// Persist a connected device's last_seen (see
+/// `crate::ws::registry`). Monotonic: never moves the column
+/// backwards (a stale flush racing a fresher one).
+pub async fn set_device_last_seen(
+  id: &DeviceId,
+  last_seen: chrono::DateTime<chrono::Utc>,
+) -> mogh_error::Result<()> {
+  sqlx::query(
+    "UPDATE devices
+     SET last_seen_at = GREATEST(COALESCE(last_seen_at, 'epoch'), $2)
+     WHERE id = $1",
+  )
+  .bind(parse_id::<DeviceId>(&id.0)?)
+  .bind(last_seen)
+  .execute(pool())
+  .await
+  .context("Failed to persist device last_seen")?;
+  Ok(())
 }
 
 pub async fn create_device(

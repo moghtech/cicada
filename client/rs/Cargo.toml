@@ -11,8 +11,9 @@ repository.workspace = true
 blocking = ["reqwest/blocking", "mogh_auth_client/blocking"]
 logger = ["dep:mogh_logger"]
 utoipa = ["dep:utoipa", "mogh_auth_client/utoipa", "mogh_error/utoipa"]
+ws = ["dep:tokio-tungstenite", "dep:tokio", "dep:futures-util", "dep:rustls"]
 core = ["blocking", "logger", "utoipa", "dep:mogh_server"]
-periphery = ["blocking", "logger"]
+periphery = ["blocking", "logger", "ws"]
 
 [dependencies]
 # MOGH
@@ -25,6 +26,10 @@ mogh_resolver.workspace = true
 mogh_pki.workspace = true
 # EXTERNAL
 utoipa = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
 chrono.workspace = true
 serde_json.workspace = true
 typeshare.workspace = true

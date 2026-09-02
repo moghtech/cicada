@@ -4,6 +4,7 @@ use mogh_resolver::Resolve;
 use crate::{
   api::read::ReadArgs,
   db::{query, sql::Page},
+  ws::registry,
 };
 
 impl Resolve<ReadArgs> for ListDevices {
@@ -12,11 +13,15 @@ impl Resolve<ReadArgs> for ListDevices {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::device::list_all_devices(
+    let mut devices = query::device::list_all_devices(
       &self.terms,
       Page::api(self.limit, self.page),
     )
-    .await
+    .await?;
+    for device in &mut devices {
+      registry::overlay_connection(device);
+    }
+    Ok(devices)
   }
 }
 
@@ -26,6 +31,8 @@ impl Resolve<ReadArgs> for GetDevice {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::device::get_device(&self.id.0).await
+    let mut device = query::device::get_device(&self.id.0).await?;
+    registry::overlay_connection(&mut device);
+    Ok(device)
   }
 }

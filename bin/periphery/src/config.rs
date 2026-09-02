@@ -12,9 +12,8 @@ use mogh_config::ConfigLoader;
 use mogh_pki::{RotatableKeyPair, SpkiPublicKey};
 use mogh_secret_file::maybe_read_item_from_file;
 
-use crate::{
-  cicada,
-  options::{EnvironmentMountOptions, FilesystemMountOptions},
+use crate::options::{
+  EnvironmentMountOptions, FilesystemMountOptions,
 };
 
 /// Should call in startup to ensure Periphery errors without valid private key.
@@ -51,22 +50,59 @@ static FILESYSTEM_MOUNT_OPTIONS: OnceLock<
 
 /// Loads the mount options, listing filesystems from Core
 /// on first call. Must be called from a blocking context.
+///
+/// A failing list (a connection blip right after startup, a
+/// transient Core error) retries until it works or shutdown is
+/// requested — mounting cannot proceed without it, and exiting
+/// would just restart the same wait.
+///
+/// Transport: http whenever no mount rides the websocket — with a
+/// ws default but all-http mount overrides, startup deliberately
+/// did not wait for a socket that may never connect, so the list
+/// must not depend on one either. When some mount is ws, startup
+/// already waited for the connection, and the default transport
+/// is safe.
 pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
 {
   FILESYSTEM_MOUNT_OPTIONS
     .get_or_init(|| {
-      // limit 0 = the full list: mount resolution needs every
-      // filesystem, never a default-sized page.
-      let Ok(filesystems) = cicada()
-        .read(ListFilesystems {
-          terms: Vec::new(),
-          limit: Some(0),
-          page: None,
-          provider: None,
-        })
-        .inspect_err(|e| error!("[FATAL] Failed to list cicada filesystems | {e:#}"))
-      else {
-        std::process::exit(1)
+      // No filesystem mounts: nothing to resolve, never list
+      // (env-file-only configs must not wait on this).
+      if periphery_config().filesystems.is_empty() {
+        return Vec::new();
+      }
+      let transport = if crate::options::any_ws_transport() {
+        crate::options::default_transport()
+      } else {
+        crate::options::Transport::Http
+      };
+      let filesystems = loop {
+        // limit 0 = the full list: mount resolution needs every
+        // filesystem, never a default-sized page.
+        match crate::api(transport)
+          .read(ListFilesystems {
+            terms: Vec::new(),
+            limit: Some(0),
+            page: None,
+            provider: None,
+          }) {
+          Ok(filesystems) => break filesystems,
+          Err(e) => {
+            if crate::api::core_unreachable(&e) {
+              debug!(
+                "Waiting for the Core connection to list filesystems"
+              );
+            } else {
+              error!("Failed to list cicada filesystems, retrying | {e:#}");
+            }
+            if crate::sleep_unless_shutdown(
+              std::time::Duration::from_secs(3),
+            ) {
+              // Shutdown: no mounts will be set up.
+              break Vec::new();
+            }
+          }
+        }
       };
       periphery_config()
         .filesystems
@@ -167,6 +203,18 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       core_request_timeout_secs: env
         .cicada_core_request_timeout_secs
         .unwrap_or(config.core_request_timeout_secs),
+      default_transport: env
+        .cicada_default_transport
+        .unwrap_or(config.default_transport),
+      ws_silence_timeout_secs: env
+        .cicada_ws_silence_timeout_secs
+        .unwrap_or(config.ws_silence_timeout_secs),
+      ws_reconnect_max_backoff_secs: env
+        .cicada_ws_reconnect_max_backoff_secs
+        .unwrap_or(config.ws_reconnect_max_backoff_secs),
+      sync_debounce_ms: env
+        .cicada_sync_debounce_ms
+        .unwrap_or(config.sync_debounce_ms),
       private_key: maybe_read_item_from_file(
         env.cicada_private_key_file,
         env.cicada_private_key,

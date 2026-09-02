@@ -66,6 +66,7 @@ pub mod read;
 #[cfg(feature = "utoipa")]
 pub mod vault;
 pub mod write;
+pub mod ws;
 
 pub mod auth {
   pub use mogh_auth_client::api::*;

@@ -31,7 +31,7 @@ import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 />
 ```
 
-On first start, Periphery generates its private key (persisted in the `keys` volume), fetches Core's public key from the `/public_key` route, and registers itself using the onboarding key — retrying every few seconds until Core is reachable. Once the device exists, the onboarding key is no longer needed; the device authenticates with its own keypair from then on.
+On first start, Periphery generates its private key (persisted in the `keys` volume), fetches Core's public key from the `/public_key` route, and opens its websocket to Core — an unauthorized connection is the signal to register itself with the onboarding key, and connection attempts retry with backoff until Core is reachable. Once the device exists, the onboarding key is no longer needed; the device authenticates with its own keypair from then on. (While an onboarding key stays configured, a deleted device also re-onboards itself automatically on its next start or reconnect.)
 
 ### FUSE mode
 
@@ -51,7 +51,7 @@ sudo apparmor_parser -r -W /etc/apparmor.d/docker-cicada
 />
 ```
 
-The Periphery images ship a built-in healthcheck: the container reports healthy once **every** configured mount — tmpfs, FUSE, and [environment file](../mounts.md#environment-file-mounts) — has completed its first successful sync. Point dependent containers at it with `depends_on: condition: service_healthy` so they only start once all their config files exist.
+The Periphery images ship a built-in healthcheck: the container reports healthy once **every** configured mount — tmpfs, FUSE, and [environment file](../mounts.md#environment-file-mounts) — has completed its first successful sync. Point dependent containers at it with `depends_on: condition: service_healthy` so they only start once all their config files exist. (A separate `.cicada-connected` marker under the mount root tracks live Core connectivity, for operators who want a connectivity check — deliberately not part of the readiness healthcheck, since mounts keep serving their last-synced contents through an outage.)
 
 ## Run the binary directly
 
@@ -81,4 +81,23 @@ If Core uses a certificate from your own CA, mount the root certificate into the
 
 ## Managing devices
 
-Devices appear in the UI's Access page. Disabling a device instantly cuts off all of its file access; its groups can be edited at any time to change what its policies grant. Deleting a device requires it to re-onboard before it can connect again.
+Devices appear in the UI's Access page. Disabling a device instantly cuts off all of its file access (its live connection is closed on the spot); its groups can be edited at any time to change what its policies grant. Deleting a device requires it to re-onboard before it can connect again.
+
+## Device connection
+
+Periphery holds one websocket to Core (`/ws`) that carries its API traffic by default. Changes to anything a device serves — files, secrets, environments — are pushed over it as they happen, so mounts typically update within a second; a full reconcile sync additionally runs at least every `default_sync_interval` (`300s` by default, `sync=` per mount) to bound staleness against anything push cannot detect.
+
+While the connection is down, mounts keep serving their last-synced contents, FUSE reads fail fast instead of hanging, and Periphery reconnects with exponential backoff — every reconnect runs a full sync, so nothing is missed. See [Mounts](../mounts.md#tmpfs-mounts) for the mount-side behavior.
+
+The connection makes devices observable and steerable from Core:
+
+- Each device's page in the UI shows whether it is **connected**, when it was **last seen**, the Periphery **version** it runs, and the **mounts** it declared.
+- **Force sync** on a connected device's page pushes an immediate full sync of every mount, bypassing the change-detection gates.
+
+Tuning knobs (rarely needed): `ws_silence_timeout_secs` (`50` — reconnect after two missed server pings), `ws_reconnect_max_backoff_secs` (`300`), and `sync_debounce_ms` (`500` — how long a burst of pushed changes settles before one sync runs). See the annotated [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml) for details.
+
+### HTTP transport fallback
+
+Some networks cannot carry websockets — a proxy that drops `Upgrade` requests, an HTTP/2-only ingress. For those, set `default_transport = "http"` (env `CICADA_DEFAULT_TRANSPORT`) and mount syncs ride plain signed HTTP requests instead; individual mounts can also pick their transport with the `transport=ws|http` [spec parameter](../mounts.md#spec-parameters). Onboarding works over HTTP too, and startup no longer waits for a websocket connection.
+
+The websocket is still attempted in the background — when it does connect, http mounts keep benefiting from pushed change wakes and the device shows as connected in the UI. When it can't, http mounts fall back to polling at their `sync` interval, so consider a shorter `default_sync_interval` (or per-mount `sync=`) than the `300s` default for such deployments. **Last seen** is tracked either way — authenticated http requests update it too — so http-only devices still surface their liveness; only the live *connected* badge (and Force sync delivery) requires the socket.

@@ -104,6 +104,7 @@ export type WriteResponses = {
   UpdateDevice: Types.UpdateDeviceResponse;
   DeleteDevice: Types.DeleteDeviceResponse;
   BatchDeleteDevices: Types.BatchDeleteDevicesResponse;
+  SendDeviceCommand: Types.SendDeviceCommandResponse;
 
   // ==== ONBOARDING KEY ====
   CreateOnboardingKey: Types.CreateOnboardingKeyResponse;

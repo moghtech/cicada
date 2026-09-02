@@ -8,6 +8,7 @@ use crate::{
 
 pub mod clear;
 pub mod sync;
+pub mod watch;
 
 /// TMPFS_MAGIC from linux/magic.h
 const TMPFS_MAGIC: i64 = 0x0102_1994;
@@ -43,14 +44,29 @@ pub fn mount(
     options.clear_on_shutdown
   );
 
+  // Event-driven syncing: pushed change events (and reconnects)
+  // wake the trigger; `sync_interval` is the reconcile bound when
+  // no event arrives.
+  let trigger = crate::ws::register_trigger(
+    Some(options.filesystem.0.clone()),
+    options.interpolated,
+  );
+
   let mut syncer = sync::Syncer::new(&options, uid, gid);
   let mut synced = false;
+  // With rw, local edits are watched so they push on the next
+  // debounce instead of the next reconcile.
+  let mut local_watch = watch::LocalWatch::new();
 
   loop {
     if crate::should_shutdown() {
       break;
     }
 
+    // A failure while connected retries soon rather than leaving
+    // the mount stale for the full reconcile interval; a
+    // disconnection instead waits for the reconnect wake.
+    let mut retry_soon = false;
     if let Err(e) = syncer.sync() {
       // Until the first successful sync the tmpfs may be empty, so
       // fail out to the caller's backoff loop instead of exposing an
@@ -58,17 +74,43 @@ pub fn mount(
       if !synced {
         return Err(e);
       }
-      error!(
-        "[TMPFS] Failed to sync filesystem {} | {e:#}",
-        options.name
-      );
+      if crate::api::core_unreachable(&e) {
+        // Not a mount failure: keep serving the last-synced
+        // contents; the reconnect wakes the trigger.
+        debug!(
+          "[TMPFS] Core is unreachable, filesystem {} serves the last synced contents",
+          options.name
+        );
+        // No reconnect wake will come over http: poll again soon.
+        retry_soon =
+          options.transport == crate::options::Transport::Http;
+      } else {
+        error!(
+          "[TMPFS] Failed to sync filesystem {} | {e:#}",
+          options.name
+        );
+        retry_soon = true;
+      }
     } else {
       synced = true;
       ready.ready();
+      local_watch.ensure(&options, &trigger);
     }
 
-    if crate::sleep_unless_shutdown(options.sync_interval) {
-      break;
+    let max_wait = if retry_soon {
+      crate::ws::SYNC_ERROR_RETRY.min(options.sync_interval)
+    } else {
+      options.sync_interval
+    };
+    match trigger.wait(max_wait) {
+      crate::ws::WakeReason::Shutdown => break,
+      crate::ws::WakeReason::Triggered => {
+        // Let a burst of events settle, then collapse it into
+        // this one sync.
+        crate::sleep_unless_shutdown(crate::ws::sync_debounce());
+        trigger.clear();
+      }
+      crate::ws::WakeReason::Timeout => {}
     }
   }
 
@@ -286,8 +328,9 @@ fn root_mode(rw: bool) -> u32 {
   mask_rw(0o755, rw)
 }
 
-/// Without rw, strip all write bits so only
-/// the syncing (root) user can modify contents.
+/// Without rw, strip all write bits so mount users cannot modify
+/// contents (the syncing process itself bypasses the modes only
+/// when running as root, the deployment ro mounts assume).
 fn mask_rw(perm: u32, rw: bool) -> u32 {
   if rw { perm } else { perm & !0o222 }
 }

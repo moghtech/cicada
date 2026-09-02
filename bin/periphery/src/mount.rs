@@ -340,6 +340,20 @@ pub async fn mounts() -> anyhow::Result<()> {
     .chain(environment_options.iter().map(Mount::Environment))
     .collect::<Vec<_>>();
 
+  // Replace the preliminary Hello declaration with the resolved
+  // mounts (Core re-resolves the event subscriptions from it).
+  crate::ws::set_mounts(
+    all_options
+      .iter()
+      .map(FilesystemMountOptions::mount_info)
+      .chain(
+        environment_options
+          .iter()
+          .map(EnvironmentMountOptions::mount_info),
+      )
+      .collect(),
+  );
+
   {
     let mounts = mounts.clone();
     tokio::task::spawn_blocking(move || {
@@ -470,6 +484,7 @@ mod tests {
       environments: Vec::new(),
       sync_interval: Duration::from_secs(60),
       clear_on_shutdown: true,
+      transport: crate::options::Transport::Ws,
     }
   }
 

@@ -87,7 +87,7 @@ Missing capabilities degrade predictably:
 
 - Interpolation and Map mode value reads work with the value capabilities alone.
 - A Path mode mapping without `list` fails environment file exports — and environment file mounts — on its environment, with an error naming the mapping.
-- Without the change-metadata capabilities, mounts still work but Core reports the environments' fingerprint as volatile: periphery falls back to re-reading contents every sync interval (each read audited as a content read), instead of only when something changed.
+- Without the change-metadata capabilities, mounts still work but Core reports the environments' fingerprint as volatile: periphery falls back to re-reading contents every reconcile sync (each read audited as a content read), instead of only when something changed. Since the default reconcile interval is `300s`, environments with such unfingerprintable external secrets may want a shorter per-mount `sync=`.
 
 Creating a provider verifies the credentials against the remote store first, and the **Test Provider** action re-checks connectivity any time. Creating a mapping (and **Test Mapping**) verifies the remote location in Map mode by fetching the map and listing its names; in Path mode only authentication is verified — a wrong `path` simply resolves no names.
 
@@ -97,11 +97,11 @@ Access control is unchanged: environments are the permission unit, so a policy g
 
 An environment's secrets can be consumed as one `.env` file: exported over the API (`GetEnvironmentEnvFile`), edited in the UI env file editor, managed as code with the terraform `cicada_environment_env_file` resource, or kept written to a file on devices by [environment file mounts](./mounts.md#environment-file-mounts). The export merges the requested environments with interpolation's priority — later environments win, local secrets outrank the mapping chain — and **includes mapping-resolved entries by default**, each annotated with a `# via secret mapping '<name>'` comment. Flows that edit local secrets and import the result back (the UI editor, the terraform resource) request `local_only`, which leaves mapping entries out.
 
-Periphery only re-fetches secret contents when something changed: Core exposes a cheap fingerprint over an environment set's secret material — local secrets, mapping configuration, and the remote stores' change metadata — that mounts poll instead of re-reading values every sync. See [Credential permissions](#credential-permissions) for what the provider credential needs to grant for that, and what happens when it can't.
+Periphery only re-fetches secret contents when something changed: Core exposes a cheap fingerprint over an environment set's secret material — local secrets, mapping configuration, and the remote stores' change metadata — that mounts check instead of re-reading values on every sync. The same change detection drives the pushed change notifications, which is why stores that cannot be fingerprinted only update at the reconcile interval. See [Credential permissions](#credential-permissions) for what the provider credential needs to grant for that, and what happens when it can't.
 
 ## Rotation
 
-Because values are resolved at delivery time, rotating a secret is a single update in Cicada. Every tmpfs mount interpolating that secret picks up the new value on its next sync (60 seconds by default), and FUSE mounts serve it on the very next read. Nothing needs to be redeployed or re-provisioned.
+Because values are resolved at delivery time, rotating a secret is a single update in Cicada. The change is pushed to every tmpfs and environment file mount interpolating that secret over the device websocket — the new value typically lands within a second — and FUSE mounts serve it on the very next read. Nothing needs to be redeployed or re-provisioned. The exception is a value rotated directly in an external store whose change metadata Cicada cannot fingerprint: that only lands at the mount's reconcile interval (`300s` by default, `sync=` per mount).
 
 ## History and deletion
 

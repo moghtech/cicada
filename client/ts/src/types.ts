@@ -73,6 +73,36 @@ export type BatchDeleteCheckpointsResponse = CheckpointEntity[];
 
 export type DeviceId = string;
 
+/** The kind of a device mount. */
+export enum MountKind {
+	/** Filesystem synced into a tmpfs. */
+	Tmpfs = "Tmpfs",
+	/** Filesystem served through FUSE, reading on demand. */
+	Fuse = "Fuse",
+	/** Environments exported as a .env file. */
+	EnvFile = "EnvFile",
+}
+
+/**
+ * A device mount declared in [WsHello]. References are the raw
+ * configured strings (id or name); Core resolves them.
+ */
+export interface MountInfo {
+	/** The mounted filesystem (id or name), for filesystem mounts. */
+	filesystem?: string;
+	/**
+	 * The environments (id or name, in application order) the
+	 * mount interpolates with, or serves as an env file.
+	 */
+	environments?: string[];
+	/** How the mount serves its content. */
+	kind: MountKind;
+	/** Absolute path of the mountpoint on the device. */
+	mountpoint: string;
+	/** Whether the mount pushes local changes back to Core. */
+	rw: boolean;
+}
+
 export interface DeviceRecord {
 	/** The unique Device id */
 	id: DeviceId;
@@ -90,6 +120,26 @@ export interface DeviceRecord {
 	enabled: boolean;
 	/** The groups to which this device belongs. */
 	groups: string[];
+	/**
+	 * Whether the device's websocket is currently connected to
+	 * this Core. Live state, not persisted.
+	 */
+	connected?: boolean;
+	/**
+	 * The periphery version the connected device reported.
+	 * Live state, not persisted.
+	 */
+	periphery_version?: string;
+	/**
+	 * The mounts the connected device declared.
+	 * Live state, not persisted.
+	 */
+	mounts?: MountInfo[];
+	/**
+	 * When the device last had a live connection (last inbound
+	 * frame; flushed periodically while connected).
+	 */
+	last_seen_at?: Iso8601Timestamp;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -4201,6 +4251,38 @@ export interface SecretRecord {
 }
 
 /**
+ * A command an operator sends to a connected device
+ * ([SendDeviceCommand](crate::api::write::SendDeviceCommand)).
+ */
+export type DeviceCommand = 
+	/** Sync every mount now, bypassing change detection gates. */
+	| { type: "ForceSync", params: {
+}};
+
+/**
+ * Send a command to a connected device over its websocket.
+ * Delivery is best-effort: for a device that is not connected
+ * the command is dropped, not queued (`delivered: false`) — the
+ * device's periodic reconcile sync is the durable path.
+ * Response: [SendDeviceCommandResponse].
+ */
+export interface SendDeviceCommand {
+	/** The device ID */
+	device: DeviceId;
+	/** The command to deliver */
+	command: DeviceCommand;
+}
+
+/** Response for [SendDeviceCommand]. */
+export interface SendDeviceCommandResponse {
+	/**
+	 * Whether the device was connected and the command was queued
+	 * to its socket.
+	 */
+	delivered: boolean;
+}
+
+/**
  * Test a filesystem provider against one of its repositories:
  * lists the remote's branches and tags, verifying the endpoint,
  * credentials and repository. Admin only.
@@ -4920,6 +5002,36 @@ export interface UpdateUser {
 	super_admin?: boolean;
 }
 
+/**
+ * An invalidation pushed to subscribed devices: something that
+ * can alter served content changed. Carries no content and no
+ * detail beyond the containing resource — the device re-syncs
+ * through its normal (change-gated) read path.
+ */
+export type ChangeEvent = 
+	/** The filesystem's config or nodes changed. */
+	| { type: "FilesystemChanged", params: {
+	id: FilesystemId;
+}}
+	/**
+	 * The environments' secret material changed (secrets,
+	 * mappings, providers). An empty `ids` means the affected
+	 * environments could not be narrowed down — treat every
+	 * environment-dependent mount as dirty. Devices may treat any
+	 * environments event as coarse (periphery does): syncs are
+	 * change-gated, so a spurious wake is cheap, and the ids are
+	 * informational.
+	 */
+	| { type: "EnvironmentsChanged", params: {
+	ids: EnvironmentId[];
+}}
+	/**
+	 * A broad change (policies, groups) that can alter what the
+	 * device is permitted to see anywhere: treat every mount as
+	 * dirty.
+	 */
+	| { type: "AllChanged", params?: undefined };
+
 export type ReadRequest = 
 	| { type: "GetVersion", params: GetVersion }
 	| { type: "GetCoreInfo", params: GetCoreInfo }
@@ -5039,6 +5151,7 @@ export type WriteRequest =
 	| { type: "UpdateDevice", params: UpdateDevice }
 	| { type: "DeleteDevice", params: DeleteDevice }
 	| { type: "BatchDeleteDevices", params: BatchDeleteDevices }
+	| { type: "SendDeviceCommand", params: SendDeviceCommand }
 	| { type: "CreateOnboardingKey", params: CreateOnboardingKey }
 	| { type: "UpdateOnboardingKey", params: UpdateOnboardingKey }
 	| { type: "DeleteOnboardingKey", params: DeleteOnboardingKey }

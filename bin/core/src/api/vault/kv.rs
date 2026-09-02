@@ -480,6 +480,8 @@ async fn write_secret(
     }
   };
 
+  publish_environment_changed(environment_record.id);
+
   let (version, created_at) =
     query::checkpoint::current_version(&target(&secret_id)).await?;
   Ok(respond(version_metadata(
@@ -487,6 +489,17 @@ async fn write_secret(
     created_at.as_ref().map(ts).unwrap_or_default(),
     String::new(),
   )))
+}
+
+/// The Vault surface mutates secrets through the resolvers
+/// directly, bypassing the write dispatch's change-event hook:
+/// publish the device notification explicitly.
+fn publish_environment_changed(id: EnvironmentId) {
+  crate::ws::events::publish(
+    cicada_client::api::ws::ChangeEvent::EnvironmentsChanged {
+      ids: vec![id],
+    },
+  );
 }
 
 // ==========
@@ -505,7 +518,7 @@ async fn archive_secret(
   active_only: bool,
   method: &'static str,
 ) -> Result<Response, VaultError> {
-  let (_, secret) =
+  let (environment_id, secret) =
     find_any(&client, &environment, &name, active_only).await?;
   let res = DeleteSecret {
     id: secret.id.clone(),
@@ -528,6 +541,7 @@ async fn archive_secret(
     res.as_ref().err(),
   );
   res.map_err(kv_err)?;
+  publish_environment_changed(environment_id);
   Ok(no_content())
 }
 
@@ -666,6 +680,7 @@ pub async fn undelete(
     res.as_ref().err(),
   );
   let restored = res.map_err(kv_err)?;
+  publish_environment_changed(environment.id);
   if restored.name != name {
     return Ok(respond_with_warnings(
       Value::Null,

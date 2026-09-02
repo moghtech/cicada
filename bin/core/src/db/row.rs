@@ -173,6 +173,12 @@ pub fn device_record(r: &PgRow) -> mogh_error::Result<DeviceRecord> {
     public_key: r.try_get("public_key")?,
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
+    // Live-connection state overlaid by the read api
+    // (crate::ws::registry::overlay_connection).
+    connected: false,
+    periphery_version: None,
+    mounts: Vec::new(),
+    last_seen_at: get_opt_ts(r, "last_seen_at")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })

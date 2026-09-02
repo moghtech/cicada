@@ -20,7 +20,7 @@ curl https://cicada.example.com/write/CreateFilesystem \
   --data '{ "name": "new-filesystem" }'
 ```
 
-Requests authenticate with either an **API key pair** (`X-Api-Key` / `X-Api-Secret` headers — create keys from your user profile; a key carries the full permissions of its user) or a login **JWT** (`Authorization` header). Devices and onboarding keys use a third mechanism, signed requests over their X25519 keypairs — that's what the Periphery agent and the Rust client's `ClientType::Device` use.
+Requests authenticate with either an **API key pair** (`X-Api-Key` / `X-Api-Secret` headers — create keys from your user profile, optionally with an expiry; a key carries the full permissions of its user) or a login **JWT** (`Authorization` header). Devices and onboarding keys use a third mechanism, signed requests over their X25519 keypairs — that's what the Periphery agent and the Rust client's `ClientType::Device` use. The Periphery agent itself tunnels its read/write traffic over a websocket at `/ws` (the upgrade request is signed the same way), which also carries Core's pushed change notifications; the signed HTTP form remains valid for device clients.
 
 ## Short-lived API tokens
 

@@ -1,0 +1,502 @@
+//! The device connection registry: one live entry per connected
+//! device, holding the outbound frame channel, the resolved event
+//! interest, and in-memory liveness.
+
+use std::{
+  collections::HashSet,
+  net::SocketAddr,
+  sync::{
+    Arc, LazyLock, Mutex,
+    atomic::{AtomicBool, AtomicI64, Ordering},
+  },
+};
+
+use chrono::{DateTime, Utc};
+use cicada_client::{
+  api::ws::{ChangeEvent, CoreWsFrame, MountInfo, WsKick},
+  entities::device::DeviceRecord,
+};
+use dashmap::DashMap;
+use tokio::sync::{Notify, mpsc};
+
+/// Connected devices by device id.
+static REGISTRY: LazyLock<DashMap<String, Arc<DeviceConnection>>> =
+  LazyLock::new(DashMap::new);
+
+/// How often connected devices' in-memory `last_seen` flushes to
+/// `devices.last_seen_at` (also written at connect / disconnect).
+const LAST_SEEN_FLUSH_INTERVAL: std::time::Duration =
+  std::time::Duration::from_secs(60);
+
+/// The filesystems / environments a connection's [ChangeEvent]s
+/// are filtered by, resolved from the declared mounts intersected
+/// with the device's policies. Refreshed alongside the periodic
+/// device recheck so policy changes take effect mid-session.
+#[derive(Default)]
+pub struct Interest {
+  /// Declared + permitted filesystem ids.
+  pub filesystems: HashSet<String>,
+  /// Declared + permitted environment ids.
+  pub environments: HashSet<String>,
+  /// Some declared environment reference did not resolve (eg. an
+  /// environment that does not exist yet): match any permitted
+  /// environment rather than silently missing its creation.
+  pub env_wildcard: bool,
+  /// Every environment id the device's policies grant, for
+  /// [Self::env_wildcard] matching.
+  pub permitted_environments: HashSet<String>,
+}
+
+impl Interest {
+  /// Whether an event should be delivered to a connection holding
+  /// this interest.
+  pub fn matches(&self, event: &ChangeEvent) -> bool {
+    match event {
+      ChangeEvent::FilesystemChanged { id } => {
+        self.filesystems.contains(&id.0)
+      }
+      ChangeEvent::EnvironmentsChanged { ids } => {
+        if ids.is_empty() {
+          // Coarse event: affected environments unknown.
+          self.env_wildcard || !self.environments.is_empty()
+        } else {
+          ids.iter().any(|id| {
+            self.environments.contains(&id.0)
+              || (self.env_wildcard
+                && self.permitted_environments.contains(&id.0))
+          })
+        }
+      }
+      ChangeEvent::AllChanged => true,
+    }
+  }
+}
+
+/// Deduplicated events awaiting delivery, drained by the writer
+/// task after a debounce ([super::EVENT_DEBOUNCE]).
+#[derive(Default)]
+pub struct PendingEvents {
+  pub all: bool,
+  pub filesystems: HashSet<String>,
+  pub environments: HashSet<String>,
+  /// A coarse environments event ([ChangeEvent::EnvironmentsChanged]
+  /// with empty ids) is pending.
+  pub coarse_environments: bool,
+}
+
+impl PendingEvents {
+  pub fn is_empty(&self) -> bool {
+    !self.all
+      && !self.coarse_environments
+      && self.filesystems.is_empty()
+      && self.environments.is_empty()
+  }
+
+  pub fn push(&mut self, event: &ChangeEvent) {
+    match event {
+      ChangeEvent::FilesystemChanged { id } => {
+        self.filesystems.insert(id.0.clone());
+      }
+      ChangeEvent::EnvironmentsChanged { ids } => {
+        if ids.is_empty() {
+          self.coarse_environments = true;
+        } else {
+          self
+            .environments
+            .extend(ids.iter().map(|id| id.0.clone()));
+        }
+      }
+      ChangeEvent::AllChanged => self.all = true,
+    }
+  }
+
+  /// Drains into the frame payload, most specific form that still
+  /// covers everything pending.
+  pub fn drain(&mut self) -> Vec<ChangeEvent> {
+    use cicada_client::entities::{
+      environment::EnvironmentId, filesystem::FilesystemId,
+    };
+    let mut events = Vec::new();
+    if std::mem::take(&mut self.all) {
+      self.filesystems.clear();
+      self.environments.clear();
+      self.coarse_environments = false;
+      events.push(ChangeEvent::AllChanged);
+      return events;
+    }
+    for id in self.filesystems.drain() {
+      events.push(ChangeEvent::FilesystemChanged {
+        id: FilesystemId(id),
+      });
+    }
+    if std::mem::take(&mut self.coarse_environments) {
+      self.environments.clear();
+      events.push(ChangeEvent::EnvironmentsChanged {
+        ids: Vec::new(),
+      });
+    } else if !self.environments.is_empty() {
+      events.push(ChangeEvent::EnvironmentsChanged {
+        ids: self.environments.drain().map(EnvironmentId).collect(),
+      });
+    }
+    events
+  }
+}
+
+/// One live device connection.
+pub struct DeviceConnection {
+  /// The device row as of connect (refreshed checks re-query).
+  pub device: DeviceRecord,
+  pub remote_addr: Option<SocketAddr>,
+  pub connected_at: DateTime<Utc>,
+  /// Reported by the device's Hello frame.
+  pub periphery_version: String,
+  /// Declared by Hello; a repeat Hello (a device refreshing its
+  /// resolved mounts) replaces it.
+  pub mounts: Mutex<Vec<MountInfo>>,
+  pub interest: Mutex<Interest>,
+  /// Unix millis of the last inbound frame.
+  last_seen: AtomicI64,
+  /// Frames to the writer task, which owns the socket sink.
+  pub outbound: mpsc::Sender<CoreWsFrame>,
+  pub pending_events: Mutex<PendingEvents>,
+  /// Wakes the writer to drain [Self::pending_events].
+  pub event_notify: Notify,
+  cancelled: AtomicBool,
+  cancel_notify: Notify,
+}
+
+impl DeviceConnection {
+  pub fn new(
+    device: DeviceRecord,
+    remote_addr: Option<SocketAddr>,
+    periphery_version: String,
+    mounts: Vec<MountInfo>,
+    interest: Interest,
+    outbound: mpsc::Sender<CoreWsFrame>,
+  ) -> Arc<Self> {
+    Arc::new(Self {
+      device,
+      remote_addr,
+      connected_at: Utc::now(),
+      periphery_version,
+      mounts: Mutex::new(mounts),
+      interest: Mutex::new(interest),
+      last_seen: AtomicI64::new(Utc::now().timestamp_millis()),
+      outbound,
+      pending_events: Default::default(),
+      event_notify: Notify::new(),
+      cancelled: AtomicBool::new(false),
+      cancel_notify: Notify::new(),
+    })
+  }
+
+  pub fn bump_last_seen(&self) {
+    self
+      .last_seen
+      .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+  }
+
+  pub fn last_seen(&self) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(
+      self.last_seen.load(Ordering::Relaxed),
+    )
+    .unwrap_or_else(Utc::now)
+  }
+
+  /// Tears the connection down: queues a courtesy [WsKick] when a
+  /// reason is given, then wakes the reader / writer tasks to
+  /// close. Idempotent.
+  pub fn cancel(&self, kick_reason: Option<&str>) {
+    if self.cancelled.swap(true, Ordering::SeqCst) {
+      return;
+    }
+    if let Some(reason) = kick_reason {
+      // Best effort: a full outbound queue just skips the notice.
+      let _ = self.outbound.try_send(CoreWsFrame::Kick(WsKick {
+        reason: reason.to_string(),
+      }));
+    }
+    self.cancel_notify.notify_waiters();
+  }
+
+  pub fn is_cancelled(&self) -> bool {
+    self.cancelled.load(Ordering::SeqCst)
+  }
+
+  /// Resolves when [Self::cancel] is called (immediately if it
+  /// already was).
+  pub async fn cancelled(&self) {
+    // Register interest in notify before checking the flag, so a
+    // cancel between the check and the await is not missed.
+    let notified = self.cancel_notify.notified();
+    if self.is_cancelled() {
+      return;
+    }
+    notified.await;
+  }
+}
+
+/// Registers the connection, kicking any previous connection for
+/// the same device (newest wins: a restarted periphery must get in
+/// past its own half-dead old session).
+pub fn insert(conn: Arc<DeviceConnection>) {
+  if let Some(old) =
+    REGISTRY.insert(conn.device.id.0.clone(), conn)
+  {
+    old.cancel(Some("superseded by a newer connection"));
+  }
+}
+
+/// Removes the connection — only if it is still the registered one
+/// (a superseded connection must not remove its superseder).
+pub fn remove(conn: &Arc<DeviceConnection>) {
+  REGISTRY.remove_if(&conn.device.id.0, |_, registered| {
+    Arc::ptr_eq(registered, conn)
+  });
+}
+
+pub fn get(device_id: &str) -> Option<Arc<DeviceConnection>> {
+  REGISTRY.get(device_id).map(|conn| conn.clone())
+}
+
+/// Every live connection, for event fan-out.
+pub fn connections() -> Vec<Arc<DeviceConnection>> {
+  REGISTRY.iter().map(|entry| entry.value().clone()).collect()
+}
+
+/// Whether no device is connected — lets the write dispatch skip
+/// change-event resolution (which may query) entirely.
+pub fn is_empty() -> bool {
+  REGISTRY.is_empty()
+}
+
+/// Kicks every connection and flushes their last_seen — the
+/// shutdown path, so devices learn Core is going away instead of
+/// waiting out the silence timeout, and `last_seen_at` is not up
+/// to a flush interval stale across the restart.
+pub async fn shutdown_all() {
+  let conns = connections();
+  if conns.is_empty() {
+    return;
+  }
+  for conn in &conns {
+    conn.cancel(Some("core is shutting down"));
+  }
+  // Bounded: last_seen is telemetry, and a SIGTERM with the
+  // database down (a plausible reason to be restarting) must not
+  // stall exit on per-device query timeouts.
+  let _ = tokio::time::timeout(
+    std::time::Duration::from_secs(3),
+    futures_util::future::join_all(
+      conns.iter().map(|conn| persist_last_seen(conn)),
+    ),
+  )
+  .await;
+  // A moment for the writer tasks to drain the Kick + Close
+  // frames before the process exits.
+  tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+}
+
+/// Kicks the device's connection if one is live. Called by the
+/// device write resolvers after updating / deleting a device: the
+/// reconnect re-authenticates against the fresh row.
+pub fn kick(device_id: &str, reason: &str) {
+  if let Some(conn) = get(device_id) {
+    conn.cancel(Some(reason));
+  }
+}
+
+/// Persists a device's last_seen once, swallowing (but logging)
+/// failures — liveness telemetry never fails a connection.
+pub async fn persist_last_seen(conn: &DeviceConnection) {
+  if let Err(e) = crate::db::query::device::set_device_last_seen(
+    &conn.device.id,
+    conn.last_seen(),
+  )
+  .await
+  {
+    warn!(
+      "Failed to persist last_seen for device {}: {:#}",
+      conn.device.id.0, e.error
+    );
+  }
+}
+
+/// Last persisted-at (unix seconds) per device for requests
+/// arriving OUTSIDE a websocket session — see [note_device_seen].
+static HTTP_LAST_SEEN: LazyLock<DashMap<String, i64>> =
+  LazyLock::new(DashMap::new);
+
+/// Records device liveness from an authenticated plain-HTTP
+/// request, so devices syncing over the http transport still
+/// surface `last_seen_at`. Throttled to one write per device per
+/// [LAST_SEEN_FLUSH_INTERVAL]; devices with a live websocket are
+/// skipped (their inbound frames already feed the in-memory
+/// last_seen, flushed on the same cadence). Returns whether a
+/// persist was scheduled (for tests); the write itself is spawned
+/// so the request path never waits on it.
+pub fn note_device_seen(device: &DeviceRecord) -> bool {
+  if REGISTRY.contains_key(&device.id.0) {
+    return false;
+  }
+  let now = Utc::now();
+  let due = {
+    let mut last =
+      HTTP_LAST_SEEN.entry(device.id.0.clone()).or_insert(0);
+    if now.timestamp() - *last
+      >= LAST_SEEN_FLUSH_INTERVAL.as_secs() as i64
+    {
+      *last = now.timestamp();
+      true
+    } else {
+      false
+    }
+  };
+  if due {
+    let id = device.id.clone();
+    tokio::spawn(async move {
+      if let Err(e) =
+        crate::db::query::device::set_device_last_seen(&id, now)
+          .await
+      {
+        warn!(
+          "Failed to persist last_seen for device {}: {:#}",
+          id.0, e.error
+        );
+      }
+    });
+  }
+  due
+}
+
+/// Periodically flushes connected devices' in-memory last_seen to
+/// the database. Spawned once at startup.
+pub async fn flush_last_seen_loop() {
+  loop {
+    tokio::time::sleep(LAST_SEEN_FLUSH_INTERVAL).await;
+    for conn in connections() {
+      persist_last_seen(&conn).await;
+    }
+  }
+}
+
+/// Overlays live-connection state onto a device record for the
+/// read api (ListDevices / GetDevice).
+pub fn overlay_connection(record: &mut DeviceRecord) {
+  if let Some(conn) = get(&record.id.0) {
+    record.connected = true;
+    record.periphery_version = Some(conn.periphery_version.clone());
+    record.mounts =
+      conn.mounts.lock().expect("mounts lock poisoned").clone();
+    record.last_seen_at = Some(conn.last_seen());
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use cicada_client::entities::{
+    environment::EnvironmentId, filesystem::FilesystemId,
+  };
+
+  use super::*;
+
+  fn interest(
+    filesystems: &[&str],
+    environments: &[&str],
+    env_wildcard: bool,
+    permitted_environments: &[&str],
+  ) -> Interest {
+    Interest {
+      filesystems: filesystems.iter().map(|s| s.to_string()).collect(),
+      environments: environments
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+      env_wildcard,
+      permitted_environments: permitted_environments
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+    }
+  }
+
+  fn fs_event(id: &str) -> ChangeEvent {
+    ChangeEvent::FilesystemChanged {
+      id: FilesystemId(id.into()),
+    }
+  }
+
+  fn env_event(ids: &[&str]) -> ChangeEvent {
+    ChangeEvent::EnvironmentsChanged {
+      ids: ids.iter().map(|id| EnvironmentId(id.to_string())).collect(),
+    }
+  }
+
+  #[test]
+  fn interest_routes_events() {
+    let subscribed = interest(&["fs1"], &["env1"], false, &["env1"]);
+    assert!(subscribed.matches(&fs_event("fs1")));
+    assert!(!subscribed.matches(&fs_event("fs2")));
+    assert!(subscribed.matches(&env_event(&["env1", "env2"])));
+    assert!(!subscribed.matches(&env_event(&["env2"])));
+    // Coarse event: reaches any env-dependent subscription.
+    assert!(subscribed.matches(&env_event(&[])));
+    assert!(subscribed.matches(&ChangeEvent::AllChanged));
+
+    // No env interest at all: coarse env events don't match.
+    let fs_only = interest(&["fs1"], &[], false, &[]);
+    assert!(!fs_only.matches(&env_event(&[])));
+    assert!(!fs_only.matches(&env_event(&["env1"])));
+    assert!(fs_only.matches(&ChangeEvent::AllChanged));
+
+    // Wildcard: any permitted environment matches, unpermitted
+    // ones don't.
+    let wildcard = interest(&[], &[], true, &["env1"]);
+    assert!(wildcard.matches(&env_event(&["env1"])));
+    assert!(!wildcard.matches(&env_event(&["env2"])));
+    assert!(wildcard.matches(&env_event(&[])));
+  }
+
+  #[test]
+  fn pending_events_dedupe_and_drain() {
+    let mut pending = PendingEvents::default();
+    assert!(pending.is_empty());
+    assert!(pending.drain().is_empty());
+
+    // Filesystem + narrow env events dedupe by id.
+    pending.push(&fs_event("fs1"));
+    pending.push(&fs_event("fs1"));
+    pending.push(&fs_event("fs2"));
+    pending.push(&env_event(&["env1"]));
+    pending.push(&env_event(&["env1", "env2"]));
+    assert!(!pending.is_empty());
+    let events = pending.drain();
+    assert!(pending.is_empty());
+    let filesystems = events
+      .iter()
+      .filter(|e| matches!(e, ChangeEvent::FilesystemChanged { .. }))
+      .count();
+    assert_eq!(filesystems, 2);
+    let envs = events
+      .iter()
+      .find_map(|e| match e {
+        ChangeEvent::EnvironmentsChanged { ids } => Some(ids),
+        _ => None,
+      })
+      .expect("one merged environments event");
+    assert_eq!(envs.len(), 2);
+
+    // A coarse env event swallows the narrow ids.
+    pending.push(&env_event(&["env1"]));
+    pending.push(&env_event(&[]));
+    assert_eq!(pending.drain(), vec![env_event(&[])]);
+
+    // AllChanged swallows everything.
+    pending.push(&fs_event("fs1"));
+    pending.push(&env_event(&["env1"]));
+    pending.push(&ChangeEvent::AllChanged);
+    assert_eq!(pending.drain(), vec![ChangeEvent::AllChanged]);
+    assert!(pending.is_empty());
+  }
+}

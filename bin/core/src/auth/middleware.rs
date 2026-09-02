@@ -197,11 +197,18 @@ pub async fn get_client_from_auth(
               .context("Invalid client credentials")
               .status_code(StatusCode::UNAUTHORIZED)?;
           if device.enabled {
+            // Devices syncing over plain http have no websocket
+            // feeding last_seen: record it here (throttled).
+            crate::ws::registry::note_device_seen(&device);
             Ok((Client::Device(device), None))
           } else {
+            // FORBIDDEN, distinct from the 401 above: the device
+            // is known, so onboarding (CreateDevice) cannot help —
+            // periphery waits instead of looping a doomed
+            // re-registration.
             Err(
-              anyhow!("Invalid client credentials")
-                .status_code(StatusCode::UNAUTHORIZED),
+              anyhow!("Device is disabled")
+                .status_code(StatusCode::FORBIDDEN),
             )
           }
         }

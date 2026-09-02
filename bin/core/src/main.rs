@@ -16,6 +16,7 @@ mod filesystem_providers;
 mod interpolate;
 mod permission;
 mod providers;
+mod ws;
 
 async fn app() -> mogh_error::Result<()> {
   let startup_span = info_span!("CoreStartup");
@@ -62,6 +63,13 @@ async fn app() -> mogh_error::Result<()> {
         .instrument(info_span!("FilesystemProviderSync")),
     );
 
+    // Flush connected devices' in-memory last_seen to the
+    // database periodically.
+    tokio::spawn(
+      crate::ws::registry::flush_last_seen_loop()
+        .instrument(info_span!("DeviceLastSeenFlush")),
+    );
+
     mogh_error::Ok(())
   }
   .instrument(startup_span)
@@ -83,6 +91,11 @@ async fn main() -> mogh_error::Result<()> {
   )?;
   tokio::select! {
     res = tokio::spawn(app()) => res?,
-    _ = term_signal.recv() => Ok(()),
+    _ = term_signal.recv() => {
+      // Tell connected devices Core is going away (they reconnect
+      // with backoff) and flush their liveness before exiting.
+      crate::ws::registry::shutdown_all().await;
+      Ok(())
+    }
   }
 }

@@ -15,9 +15,9 @@ use crate::{
 
 mod audit;
 mod openapi;
-mod read;
+pub(crate) mod read;
 mod vault;
-mod write;
+pub(crate) mod write;
 
 // Test-only re-exports for `crate::db::tests`' full_db_suite (the
 // api submodules are private to this one).
@@ -35,6 +35,22 @@ struct Variant {
   variant: String,
 }
 
+/// Buffers a response into its parts and body bytes, for callers
+/// that inspect or re-encode responses (create-id lifting, the
+/// device websocket's response frames). Response bodies here are
+/// in-memory serialized json, so buffering is a copy, not a read
+/// — failure is unreachable in practice.
+pub(crate) async fn buffer_response(
+  response: axum::response::Response,
+) -> Result<
+  (axum::http::response::Parts, axum::body::Bytes),
+  axum::Error,
+> {
+  let (parts, body) = response.into_parts();
+  let bytes = axum::body::to_bytes(body, usize::MAX).await?;
+  Ok((parts, bytes))
+}
+
 pub fn app() -> Router {
   let config = core_config();
   Router::new()
@@ -50,7 +66,9 @@ pub fn app() -> Router {
     .nest("/write", write::router())
     // Vault / OpenBao compatible KV v2 facade over secrets.
     .nest("/vault/v1", vault::router())
-    // .nest("/listener", listener::router())
+    // Device realtime api: all periphery read / write traffic
+    // plus server-pushed change events and commands.
+    .nest("/ws", crate::ws::router())
     // .nest("/client", ts_client::router())
     .layer(memory_session_layer(config))
     .fallback_service(serve_static_ui(

@@ -21,6 +21,9 @@ pub mod entities;
 #[cfg(feature = "utoipa")]
 pub mod openapi;
 
+#[cfg(feature = "ws")]
+pub mod ws;
+
 mod request;
 
 #[cfg(not(feature = "blocking"))]

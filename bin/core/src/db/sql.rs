@@ -127,7 +127,10 @@ impl UpdateBuilder {
   {
     // updated_at is enforced by a database trigger on every UPDATE;
     // setting it here just guarantees valid SQL when no other field
-    // was set (the trigger overwrites the value anyway).
+    // was set (the trigger overwrites the value — except on
+    // devices, whose trigger only bumps for config-column changes
+    // so liveness writes stay invisible; this explicit now() keeps
+    // UpdateDevice bumping updated_at like every other update).
     self.set("updated_at", chrono::Utc::now());
     self
       .qb

@@ -11,6 +11,7 @@ use tracing::Instrument;
 
 use crate::config::{periphery_config, periphery_keys};
 
+mod api;
 mod config;
 mod environment;
 mod filesystem;
@@ -19,15 +20,18 @@ mod onboard;
 mod options;
 mod ready;
 mod secrets;
+mod ws;
 
+/// The underlying signed HTTP client: connection bootstrap
+/// (public key fetch, the websocket upgrade), onboarding, and the
+/// request path of `transport=http` mounts.
 static CICADA: OnceLock<CicadaClient> = OnceLock::new();
 
-/// The Cicada client. Only valid once [onboard::try_cicada] has succeeded,
-/// which [onboard::ensure_onboarded] guarantees before any mounting.
-fn cicada() -> &'static CicadaClient {
-  CICADA
-    .get()
-    .expect("Cicada client used before it was initialized")
+/// Core requests for the given transport: the supervised
+/// websocket (fails fast while the socket is down) or plain
+/// signed HTTP. See [api::Api].
+fn api(transport: options::Transport) -> api::Api {
+  api::Api::new(transport)
 }
 
 static SHOULD_SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -52,7 +56,7 @@ fn sleep_unless_shutdown(duration: Duration) -> bool {
 async fn app() -> anyhow::Result<()> {
   let startup_span = info_span!("PeripheryStartup");
 
-  async {
+  let startup = async {
     info!("Cicada Periphery version: v{}", env!("CARGO_PKG_VERSION"));
 
     let config = periphery_config();
@@ -70,20 +74,64 @@ async fn app() -> anyhow::Result<()> {
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", periphery_keys().load().public);
 
-    // A marker left by a previous run must not report ready while
-    // this run is still onboarding / mounting.
-    ready::clear_marker();
+    rustls::crypto::aws_lc_rs::default_provider()
+      .install_default()
+      .map_err(|_| {
+        anyhow::Error::msg(
+          "Failed to install tls crypto provider",
+        )
+      })?;
 
-    // Make sure auth is valid, if not then try onboarding device.
-    onboard::ensure_onboarded().await?;
+    // Markers left by a previous run (an unclean exit included)
+    // must not report ready / connected while this run is still
+    // onboarding / mounting.
+    ready::clear_marker();
+    ws::clear_connected_marker();
+
+    // The websocket link to Core: api traffic rides it by
+    // default (transport=http mounts aside), and it carries
+    // liveness + pushed change wakes either way. The supervisor
+    // onboards the device on 401 and reconnects with backoff for
+    // the process lifetime.
+    ws::init();
+    ws::seed_mounts(options::preliminary_mount_infos());
+    tokio::spawn(
+      ws::supervisor().instrument(info_span!("CoreLink")),
+    );
+
+    if options::any_ws_transport() {
+      // Mounting needs the link (mount resolution lists
+      // filesystems): block until the first connection.
+      ws::wait_connected().await?;
+    } else {
+      // All-http configuration: the websocket may never connect
+      // (that is what the http transport is for), so don't gate
+      // on it — the supervisor keeps trying in the background for
+      // liveness and push wakes — but onboarding, normally driven
+      // by the socket's 401, must then happen over http.
+      info!(
+        "No mount uses the websocket transport, not waiting for the Core connection"
+      );
+      onboard::ensure_onboarded_http().await?;
+    }
 
     anyhow::Ok(())
   }
   .instrument(startup_span)
-  .await?;
+  .await;
 
   // Mount the configured filesystems and environment files
-  mount::mounts().await
+  let res = match startup {
+    Ok(()) => mount::mounts().await,
+    Err(e) => Err(e),
+  };
+
+  // On every exit path, strictly after the mounts are done (final
+  // rw write-back included): close the websocket and stop the
+  // supervisor.
+  ws::shutdown_link();
+
+  res
 }
 
 #[tokio::main]
@@ -113,6 +161,8 @@ async fn main() -> anyhow::Result<()> {
     res = &mut app => res?,
     _ = shutdown => {
       SHOULD_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+      // Wake mount threads waiting on their triggers.
+      ws::notify_shutdown();
       // Mounts are about to be cleared, so stop reporting ready.
       ready::clear_marker();
       // Unmounting blocks (and may talk to Core), so keep it

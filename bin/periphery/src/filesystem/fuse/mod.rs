@@ -12,12 +12,14 @@ use cicada_client::{
   },
 };
 
-use crate::{cicada, options::FilesystemMountOptions};
+use crate::options::FilesystemMountOptions;
 
 mod fuser_impl;
 pub mod unmount;
 
 pub struct FuseFs {
+  /// Core requests over this mount's configured transport.
+  api: crate::api::Api,
   filesystem: FilesystemId,
   /// For when specific path not provided
   root: fuser::FileAttr,
@@ -53,6 +55,7 @@ impl FuseFs {
       uid,
       gid,
       allow,
+      transport,
       ..
     }: FilesystemMountOptions,
     ready: &'static crate::ready::Token,
@@ -69,7 +72,7 @@ impl FuseFs {
     let root = if let Some(path) = path
       && path.components().count() > 0
     {
-      let node = cicada().read(FindNodeWithPath {
+      let node = crate::api(transport).read(FindNodeWithPath {
         filesystem: id.clone(),
         path,
         interpolated,
@@ -110,6 +113,7 @@ impl FuseFs {
     config.acl = fuser::SessionACL::All;
 
     let fs = FuseFs {
+      api: crate::api(transport),
       filesystem: id,
       root,
       interpolated,

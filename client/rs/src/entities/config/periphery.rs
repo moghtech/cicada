@@ -68,6 +68,14 @@ pub struct Env {
   pub cicada_core_connect_timeout_secs: Option<u64>,
   /// Override `core_request_timeout_secs`
   pub cicada_core_request_timeout_secs: Option<u64>,
+  /// Override `default_transport`
+  pub cicada_default_transport: Option<String>,
+  /// Override `ws_silence_timeout_secs`
+  pub cicada_ws_silence_timeout_secs: Option<u64>,
+  /// Override `ws_reconnect_max_backoff_secs`
+  pub cicada_ws_reconnect_max_backoff_secs: Option<u64>,
+  /// Override `sync_debounce_ms`
+  pub cicada_sync_debounce_ms: Option<u64>,
 
   /// Override `private_key`
   pub cicada_private_key: Option<String>,
@@ -173,6 +181,43 @@ pub struct PeripheryConfig {
   /// Default: `10`
   #[serde(default = "default_core_request_timeout_secs")]
   pub core_request_timeout_secs: u64,
+
+  /// Which transport mount syncs ride by default: `"ws"` — the
+  /// realtime websocket, with changes pushed to the device — or
+  /// `"http"`, plain signed requests for deployments whose
+  /// proxies cannot carry websockets. Individual mounts override
+  /// with the `transport=` spec parameter. With `"http"`, the
+  /// websocket is still attempted for liveness / push wakes, but
+  /// startup no longer requires it, and mounts fall back to their
+  /// `sync` interval when it is down — consider a shorter
+  /// `default_sync_interval` (or per-mount `sync=`) then.
+  ///
+  /// Default: `ws`
+  #[serde(default = "default_transport")]
+  pub default_transport: String,
+
+  /// Treat the Core websocket as dead after this many seconds
+  /// without any inbound frame, and reconnect. Core pings every
+  /// 20s, so the default tolerates two missed pings.
+  ///
+  /// Default: `50`
+  #[serde(default = "default_ws_silence_timeout_secs")]
+  pub ws_silence_timeout_secs: u64,
+
+  /// Maximum backoff in seconds between Core websocket reconnect
+  /// attempts (the backoff starts at 1s and doubles).
+  ///
+  /// Default: `300`
+  #[serde(default = "default_ws_reconnect_max_backoff_secs")]
+  pub ws_reconnect_max_backoff_secs: u64,
+
+  /// After a pushed change notification, wait this many
+  /// milliseconds before syncing, so a burst of changes collapses
+  /// into one sync.
+  ///
+  /// Default: `500`
+  #[serde(default = "default_sync_debounce_ms")]
+  pub sync_debounce_ms: u64,
 
   /// Private key to use with Noise handshake to authenticate with Cicada Core.
   ///
@@ -305,11 +350,18 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub environments: Vec<String>,
 
-  /// The sync interval for tmpfs mounts which do not
-  /// specify their own `sync` parameter.
+  /// The reconcile interval for tmpfs and environment file mounts
+  /// which do not specify their own `sync` parameter: the maximum
+  /// staleness bound. Changes normally arrive as pushed change
+  /// notifications over the Core websocket and sync within a
+  /// second; a full sync additionally runs at least this often to
+  /// cover anything push cannot detect (external secret providers
+  /// whose state cannot be fingerprinted, a dropped notification).
+  /// Mounts on environments with such volatile external secrets
+  /// may want a shorter per-mount `sync=` again.
   /// Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
   ///
-  /// Default: `60s`
+  /// Default: `300s`
   #[serde(default = "default_sync_interval")]
   pub default_sync_interval: String,
 
@@ -385,6 +437,22 @@ fn default_core_request_timeout_secs() -> u64 {
   10
 }
 
+fn default_transport() -> String {
+  String::from("ws")
+}
+
+fn default_ws_silence_timeout_secs() -> u64 {
+  50
+}
+
+fn default_ws_reconnect_max_backoff_secs() -> u64 {
+  300
+}
+
+fn default_sync_debounce_ms() -> u64 {
+  500
+}
+
 fn default_private_key() -> String {
   String::from("file:/etc/cicada/keys/cperiphery.key")
 }
@@ -394,7 +462,7 @@ fn default_mount_root() -> PathBuf {
 }
 
 fn default_sync_interval() -> String {
-  String::from("60s")
+  String::from("300s")
 }
 
 impl Default for PeripheryConfig {
@@ -404,6 +472,11 @@ impl Default for PeripheryConfig {
       core_tls_insecure_skip_verify: Default::default(),
       core_connect_timeout_secs: default_core_connect_timeout_secs(),
       core_request_timeout_secs: default_core_request_timeout_secs(),
+      default_transport: default_transport(),
+      ws_silence_timeout_secs: default_ws_silence_timeout_secs(),
+      ws_reconnect_max_backoff_secs:
+        default_ws_reconnect_max_backoff_secs(),
+      sync_debounce_ms: default_sync_debounce_ms(),
       private_key: default_private_key(),
       onboarding_key: Default::default(),
       device_name: Default::default(),
@@ -430,6 +503,11 @@ impl PeripheryConfig {
         .core_tls_insecure_skip_verify,
       core_connect_timeout_secs: self.core_connect_timeout_secs,
       core_request_timeout_secs: self.core_request_timeout_secs,
+      default_transport: self.default_transport.clone(),
+      ws_silence_timeout_secs: self.ws_silence_timeout_secs,
+      ws_reconnect_max_backoff_secs: self
+        .ws_reconnect_max_backoff_secs,
+      sync_debounce_ms: self.sync_debounce_ms,
       private_key: if self.private_key.starts_with("file:") {
         self.private_key.clone()
       } else {

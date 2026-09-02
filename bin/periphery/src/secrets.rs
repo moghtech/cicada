@@ -11,16 +11,17 @@
 use anyhow::Context as _;
 use cicada_client::api::read::GetEnvironmentsFingerprint;
 
-use crate::cicada;
+use crate::options::Transport;
 
 /// The environments' fingerprint, and whether it is volatile: a
 /// volatile fingerprint can hold still while served values change
 /// (some mapping's remote state is not fingerprintable), so
 /// callers must fall back to reading contents every sync.
 pub fn fingerprint(
+  transport: Transport,
   environments: &[String],
 ) -> anyhow::Result<(String, bool)> {
-  let response = cicada()
+  let response = crate::api(transport)
     .read(GetEnvironmentsFingerprint {
       environments: environments.to_vec(),
     })

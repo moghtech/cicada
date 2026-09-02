@@ -55,7 +55,7 @@ pub struct ReadArgs {
 #[response(Response)]
 #[error(mogh_error::Error)]
 #[serde(tag = "type", content = "params")]
-enum ReadRequest {
+pub(crate) enum ReadRequest {
   GetVersion(GetVersion),
   GetCoreInfo(GetCoreInfo),
   GetUsername(GetUsername),
@@ -289,6 +289,18 @@ async fn handler(
   token: Option<Extension<TokenSession>>,
   Json(request): Json<ReadRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
+  dispatch(request, client, token.map(|Extension(token)| token))
+    .await
+}
+
+/// Transport-agnostic read dispatch: auditing and resolution for
+/// one request on behalf of an authenticated client. The HTTP
+/// handler and the device websocket both come through here.
+pub(crate) async fn dispatch(
+  request: ReadRequest,
+  client: Client,
+  token: Option<TokenSession>,
+) -> mogh_error::Result<axum::response::Response> {
   // Onboarding keys can't be used to directly access read api.
   client.not_onboarding_key()?;
 
@@ -301,7 +313,7 @@ async fn handler(
   let res = request
     .resolve(&ReadArgs {
       client: client.clone(),
-      token: token.map(|Extension(token)| token),
+      token,
     })
     .await;
 

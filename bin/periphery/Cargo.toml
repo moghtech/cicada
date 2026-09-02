@@ -18,10 +18,12 @@ mogh_logger.workspace = true
 mogh_pki.workspace = true
 # EXTERNAL
 futures-util.workspace = true
+http.workspace = true
 colored.workspace = true
 tracing.workspace = true
 dotenvy.workspace = true
 anyhow.workspace = true
+rustls.workspace = true
 fuser.workspace = true
 tokio.workspace = true
 envy.workspace = true
@@ -29,3 +31,4 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+notify.workspace = true

@@ -3,9 +3,10 @@ import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Group, Text } from "@mantine/core";
+import { Badge, Button, Group, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
+import { Cable, RefreshCw } from "lucide-react";
 import {
   Config,
   ConfigItem,
@@ -56,6 +57,20 @@ export default function DevicePage() {
       },
     });
 
+  const { mutate: sendCommand, isPending: forceSyncPending } = useWrite(
+    "SendDeviceCommand",
+    {
+      onSuccess: ({ delivered }) => {
+        notifications.show({
+          message: delivered
+            ? "Sync requested: the device syncs every mount now."
+            : "The device is not connected, the command was not delivered.",
+          color: delivered ? "green" : "yellow",
+        });
+      },
+    },
+  );
+
   // The policies which apply to this device through its groups.
   const { data: policies } = useRead("ListPolicies", { limit: 0 });
   const appliedPolicies = useMemo(
@@ -91,6 +106,114 @@ export default function DevicePage() {
               />
             }
           />
+
+          <Section
+            title="Connection"
+            icon={<Cable size="1.3rem" />}
+            description={
+              device.connected
+                ? `Connected to Core${
+                    device.periphery_version
+                      ? ` | periphery v${device.periphery_version}`
+                      : ""
+                  }`
+                : device.last_seen_at
+                  ? `Not connected | last seen ${new Date(
+                      device.last_seen_at,
+                    ).toLocaleString()}`
+                  : "This device has never connected to Core."
+            }
+          >
+            <Group>
+              <Badge
+                variant="light"
+                color={device.connected ? "green" : "gray"}
+                tt="none"
+              >
+                {device.connected ? "Connected" : "Disconnected"}
+              </Badge>
+              <Button
+                variant="default"
+                size="xs"
+                leftSection={<RefreshCw size="1rem" />}
+                disabled={!device.connected}
+                loading={forceSyncPending}
+                onClick={() =>
+                  sendCommand({
+                    device: device.id,
+                    command: { type: "ForceSync", params: {} },
+                  })
+                }
+              >
+                Force sync
+              </Button>
+            </Group>
+            {device.connected && device.mounts && device.mounts.length > 0 && (
+              <DataTable
+                tableKey={`${device.id}-mounts-table-v1`}
+                data={device.mounts}
+                columns={[
+                  {
+                    header: "Mountpoint",
+                    accessorKey: "mountpoint",
+                    cell: ({ row }) => (
+                      <Text ff="monospace" fz="sm">
+                        {row.original.mountpoint}
+                      </Text>
+                    ),
+                  },
+                  {
+                    header: "Kind",
+                    accessorKey: "kind",
+                    cell: ({ row }) => (
+                      <Badge variant="outline" color="gray" size="sm">
+                        {row.original.kind === "EnvFile"
+                          ? "Env File"
+                          : row.original.kind}
+                      </Badge>
+                    ),
+                  },
+                  {
+                    header: "Filesystem",
+                    accessorKey: "filesystem",
+                    cell: ({ row }) =>
+                      row.original.filesystem ? (
+                        <ResourceLink
+                          type="Filesystem"
+                          id={row.original.filesystem}
+                        />
+                      ) : (
+                        <Text c="dimmed">-</Text>
+                      ),
+                  },
+                  {
+                    header: "Environments",
+                    accessorKey: "environments",
+                    cell: ({ row }) =>
+                      row.original.environments?.length ? (
+                        <Group gap={4}>
+                          {row.original.environments.map((environment) => (
+                            <EnvironmentLink
+                              key={environment}
+                              id={environment}
+                            />
+                          ))}
+                        </Group>
+                      ) : (
+                        <Text c="dimmed">-</Text>
+                      ),
+                  },
+                  {
+                    header: "Access",
+                    accessorKey: "rw",
+                    cell: ({ row }) => (
+                      <AccessBadge write={row.original.rw} />
+                    ),
+                  },
+                ]}
+              />
+            )}
+          </Section>
 
           <Section
             title="Access"

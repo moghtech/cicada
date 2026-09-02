@@ -1,7 +1,7 @@
 use std::{
   collections::{BTreeSet, HashMap, HashSet},
   ffi::OsStr,
-  os::unix::fs::{PermissionsExt as _, chown},
+  os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown},
   path::{Component, Path, PathBuf},
 };
 
@@ -22,7 +22,7 @@ use cicada_client::{
   },
 };
 
-use crate::{cicada, options::FilesystemMountOptions};
+use crate::options::FilesystemMountOptions;
 
 /// The content of a node, as far as sync is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,7 +387,16 @@ fn save_base(
   };
   let path = base_file_path(&options.local_mountpoint)
     .context("Mountpoint has no parent")?;
-  let tmp = path.with_extension("tmp");
+  // Append to the full name (with_extension would turn a file
+  // target's `.config.yaml.cicada-base` into `.config.yaml.tmp`) so
+  // [is_base_file] covers the temp file too: it must neither be
+  // pushed after a crash between write and rename, nor wake the
+  // local change watcher after every sync.
+  let file_name = path
+    .file_name()
+    .context("Base path has no file name")?
+    .to_string_lossy();
+  let tmp = path.with_file_name(format!("{file_name}.tmp"));
   std::fs::write(&tmp, serde_json::to_vec(&persisted)?)
     .with_context(|| format!("Failed to write {tmp:?}"))?;
   std::fs::set_permissions(
@@ -589,13 +598,15 @@ fn scope(options: &FilesystemMountOptions) -> anyhow::Result<Scope> {
   if !options.interpolated {
     return Ok(Scope::Static);
   }
-  let filesystem = cicada()
+  let filesystem = crate::api(options.transport)
     .read(GetFilesystem {
       id: options.filesystem.0.clone(),
     })
     .context("Failed to get filesystem")?;
-  let (fingerprint, volatile) =
-    crate::secrets::fingerprint(&options.environments)?;
+  let (fingerprint, volatile) = crate::secrets::fingerprint(
+    options.transport,
+    &options.environments,
+  )?;
   if volatile {
     return Ok(Scope::Live);
   }
@@ -624,7 +635,7 @@ fn find_item(
     .with_context(|| format!("Invalid path {path:?}"))?;
   let parent = match path.parent() {
     Some(parent) if has_components(parent) => {
-      cicada()
+      crate::api(options.transport)
         .read(FindNodeWithPath {
           filesystem: options.filesystem.clone(),
           path: parent.to_path_buf(),
@@ -638,7 +649,7 @@ fn find_item(
     }
     _ => 1,
   };
-  cicada()
+  crate::api(options.transport)
     .read(ListNodes {
       filesystem: options.filesystem.clone(),
       parent,
@@ -663,7 +674,7 @@ fn fetch_file(
   if let Some(node) = cache.get(item) {
     return Ok(node);
   }
-  let entity = cicada()
+  let entity = crate::api(options.transport)
     .read(GetNode {
       id: item.id.clone(),
       interpolated: options.interpolated,
@@ -713,7 +724,7 @@ fn fetch(
   let mut stack = vec![(root_inode, PathBuf::new())];
 
   while let Some((parent, rel)) = stack.pop() {
-    let items = cicada()
+    let items = crate::api(options.transport)
       .read(ListNodes {
         filesystem: options.filesystem.clone(),
         parent,
@@ -809,7 +820,7 @@ fn scan_local_file(path: &Path) -> anyhow::Result<Option<Node>> {
 
 /// Scratch files which should never be pushed to Cicada,
 /// nor pruned out from under a running editor.
-fn is_scratch(name: &OsStr) -> bool {
+pub(super) fn is_scratch(name: &OsStr) -> bool {
   let name = name.to_string_lossy();
   name.ends_with(".cicada-sync")
     || name.ends_with('~')
@@ -820,13 +831,19 @@ fn is_scratch(name: &OsStr) -> bool {
 
 /// Temporary names from an interrupted move. Never pushed to
 /// Cicada, but pruned like anything else not in the source.
-fn is_move_tmp(name: &OsStr) -> bool {
+pub(super) fn is_move_tmp(name: &OsStr) -> bool {
   name.to_string_lossy().starts_with(MOVE_TMP_PREFIX)
 }
 
-/// The persisted base snapshot. Never pushed, never pruned.
-fn is_base_file(name: &OsStr) -> bool {
-  name.to_string_lossy().ends_with(BASE_FILE_SUFFIX)
+/// The persisted base snapshot, or its temp file (`contains`, not
+/// `ends_with`, so `.cicada-base.tmp` left by a crash between write
+/// and rename is never pushed as a local file; the next
+/// [save_base] renames it away). Never pushed, never pruned — which
+/// also means a node named with this substring in Cicada is synced
+/// down but local edits to it are ignored and its deletion never
+/// prunes: the name is effectively reserved.
+pub(super) fn is_base_file(name: &OsStr) -> bool {
+  name.to_string_lossy().contains(BASE_FILE_SUFFIX)
 }
 
 fn scan_local(
@@ -1052,7 +1069,7 @@ fn execute(
           .to_string_lossy()
           .into_owned();
         info!("Creating {rel:?} in Cicada");
-        let entity = cicada()
+        let entity = crate::api(options.transport)
           .write(CreateNode {
             filesystem: options.filesystem.clone(),
             parent,
@@ -1072,7 +1089,7 @@ fn execute(
           format!("Cannot push {rel:?}, contents are not valid UTF-8")
         })?;
         info!("Updating {rel:?} contents in Cicada");
-        cicada()
+        crate::api(options.transport)
           .write(UpdateNodeData {
             id,
             data,
@@ -1084,7 +1101,7 @@ fn execute(
       }
       Op::UpdatePerm { rel, id, perm } => {
         info!("Updating {rel:?} permissions in Cicada");
-        cicada()
+        crate::api(options.transport)
           .write(UpdateNode {
             id,
             perm: Some(perm as u16),
@@ -1096,7 +1113,7 @@ fn execute(
       }
       Op::Delete { rel, id } => {
         info!("Deleting {rel:?} in Cicada");
-        cicada()
+        crate::api(options.transport)
           .write(DeleteNode {
             id,
             move_children: None,
@@ -1346,24 +1363,40 @@ fn apply_file(
     .with_context(|| format!("Failed to rename {tmp:?} to {abs:?}"))
 }
 
+/// Sets ownership and permissions, skipping the syscalls when they
+/// already match. The idempotence matters beyond efficiency: chown
+/// and chmod fire inotify IN_ATTRIB even when nothing changed, and
+/// [apply] asserts owner / perm on every node every sync — done
+/// unconditionally, every sync would wake the local change watcher
+/// ([super::watch]) and re-sync in a loop, forever.
 fn set_owner_perm(
   path: &Path,
   uid: u32,
   gid: u32,
   perm: u32,
 ) -> anyhow::Result<()> {
-  chown(path, Some(uid), Some(gid))
-    .with_context(|| format!("Failed to chown {path:?}"))?;
-  std::fs::set_permissions(
-    path,
-    std::fs::Permissions::from_mode(perm),
-  )
-  .with_context(|| format!("Failed to set permissions on {path:?}"))
+  let metadata = path.metadata().with_context(|| {
+    format!("Failed to read metadata of {path:?}")
+  })?;
+  if metadata.uid() != uid || metadata.gid() != gid {
+    chown(path, Some(uid), Some(gid))
+      .with_context(|| format!("Failed to chown {path:?}"))?;
+  }
+  if metadata.permissions().mode() & 0o7777 != perm {
+    std::fs::set_permissions(
+      path,
+      std::fs::Permissions::from_mode(perm),
+    )
+    .with_context(|| {
+      format!("Failed to set permissions on {path:?}")
+    })?;
+  }
+  Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-  use std::{os::unix::fs::MetadataExt as _, time::Duration};
+  use std::time::Duration;
 
   use cicada_client::entities::filesystem::FilesystemId;
 
@@ -1401,6 +1434,7 @@ mod tests {
       allow: Vec::new(),
       sync_interval: Duration::from_secs(60),
       clear_on_shutdown: true,
+      transport: crate::options::Transport::Ws,
     }
   }
 
@@ -1410,6 +1444,38 @@ mod tests {
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     root
+  }
+
+  #[test]
+  fn set_owner_perm_is_a_noop_when_already_matching() {
+    let root = temp_root("owner-perm");
+    let path = root.join("file");
+    std::fs::write(&path, "x").unwrap();
+    std::fs::set_permissions(
+      &path,
+      std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    let metadata = path.metadata().unwrap();
+    let ctime =
+      || path.metadata().map(|m| (m.ctime(), m.ctime_nsec()));
+
+    // Matching values must make no syscalls at all: chown / chmod
+    // fire inotify IN_ATTRIB even when nothing changes, which
+    // would make [apply] (asserting owner / perm on every node
+    // every sync) loop the local change watcher forever. The
+    // inode ctime proves nothing was touched.
+    let before = ctime().unwrap();
+    set_owner_perm(&path, metadata.uid(), metadata.gid(), 0o640)
+      .unwrap();
+    assert_eq!(ctime().unwrap(), before);
+
+    // A differing mode is still applied.
+    set_owner_perm(&path, metadata.uid(), metadata.gid(), 0o600)
+      .unwrap();
+    assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+
+    std::fs::remove_dir_all(&root).unwrap();
   }
 
   fn ino(path: &Path) -> u64 {

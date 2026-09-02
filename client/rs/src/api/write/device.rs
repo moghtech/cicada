@@ -4,6 +4,7 @@ use typeshare::typeshare;
 
 use crate::{
   api::write::CicadaWriteRequest,
+  api::ws::DeviceCommand,
   entities::device::{DeviceId, DeviceRecord},
 };
 
@@ -155,3 +156,47 @@ pub struct BatchDeleteDevices {
 /// Response for [BatchDeleteDevices].
 #[typeshare]
 pub type BatchDeleteDevicesResponse = Vec<DeviceRecord>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/SendDeviceCommand",
+  description = "Send a command to a connected device",
+  request_body(content = SendDeviceCommand),
+  responses(
+    (status = 200, description = "Whether the command was delivered", body = SendDeviceCommandResponse),
+    (status = 404, description = "Device not found", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn send_device_command() {}
+
+/// Send a command to a connected device over its websocket.
+/// Delivery is best-effort: for a device that is not connected
+/// the command is dropped, not queued (`delivered: false`) — the
+/// device's periodic reconcile sync is the durable path.
+/// Response: [SendDeviceCommandResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(SendDeviceCommandResponse)]
+#[error(mogh_error::Error)]
+pub struct SendDeviceCommand {
+  /// The device ID
+  pub device: DeviceId,
+  /// The command to deliver
+  pub command: DeviceCommand,
+}
+
+/// Response for [SendDeviceCommand].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SendDeviceCommandResponse {
+  /// Whether the device was connected and the command was queued
+  /// to its socket.
+  pub delivered: bool,
+}

@@ -574,6 +574,10 @@ async fn sync_source(
     .collect();
   let actual = reconcile::paths_by_node(&nodes);
   let plan = reconcile::plan(&actual, &desired);
+  let changed = !plan.archive.is_empty()
+    || !plan.create_folders.is_empty()
+    || !plan.create_files.is_empty()
+    || !plan.update_files.is_empty();
 
   // Archives first (freeing conflicting names), then folders
   // shallow-first, then files.
@@ -683,6 +687,14 @@ async fn sync_source(
       reconcile::desired_perm(&file),
     )
     .await?;
+  }
+
+  if changed {
+    crate::ws::events::publish(
+      cicada_client::api::ws::ChangeEvent::FilesystemChanged {
+        id: filesystem_id.clone(),
+      },
+    );
   }
 
   Ok(())

@@ -64,7 +64,7 @@ ssl_key_file = "/config/ssl/key.pem"
 ssl_cert_file = "/config/ssl/cert.pem"
 ```
 
-On the Periphery side, keep `core_connect_timeout_secs` (default `5`) and `core_request_timeout_secs` (default `10`) low — filesystem operations are served by synchronous calls to Core, and long timeouts mean every file read hangs that long when Core is unreachable.
+On the Periphery side, keep `core_request_timeout_secs` (default `10`) low — it bounds each request over the device websocket, so a long timeout means filesystem operations hang that long against a slow Core. An *unreachable* Core fails fast on its own: requests error immediately while the websocket is down, and Periphery reconnects with backoff (tunable via `ws_silence_timeout_secs`, `ws_reconnect_max_backoff_secs`). For mounts on the [http transport](./connect-devices.mdx#http-transport-fallback) there is no connection to observe, so keep `core_connect_timeout_secs` low as well — it bounds how long each request (and the bootstrap HTTP) waits on an unreachable Core.
 
 ## Database
 

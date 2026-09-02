@@ -9,7 +9,7 @@ import {
   useSetTitle,
   useWrite,
 } from "@/lib/hooks";
-import { Group, List, Text } from "@mantine/core";
+import { Badge, Group, List, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
 import { useMemo, useState } from "react";
@@ -77,6 +77,26 @@ export default function DevicesPage() {
                 resource={row.original}
               />
             ),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Connection" />
+            ),
+            accessorKey: "connected",
+            cell: ({ row }) =>
+              row.original.connected ? (
+                <Badge variant="light" color="green" size="sm" tt="none">
+                  Connected
+                </Badge>
+              ) : (
+                <Text c="dimmed" fz="sm">
+                  {row.original.last_seen_at
+                    ? `Last seen ${new Date(
+                        row.original.last_seen_at,
+                      ).toLocaleString()}`
+                    : "Never connected"}
+                </Text>
+              ),
           },
           {
             header: ({ column }) => (

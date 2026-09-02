@@ -23,7 +23,7 @@ Cicada is composed of two components: **Core** and **Periphery**.
 | Component | Role |
 |---|---|
 | **Core** | Web server hosting the API and browser UI, backed by Postgres. Stores all filesystems and secrets encrypted at rest. All user interaction flows through Core. |
-| **Periphery** | Small, stateless agent running on each connected device. Mounts filesystems locally, pulling contents — with secrets interpolated at delivery time — from Core. |
+| **Periphery** | Small, stateless agent running on each connected device. Holds a realtime websocket to Core and mounts filesystems locally — Core pushes change notifications, and contents are delivered with secrets interpolated at delivery time. |
 
 Periphery authenticates to Core with an X25519 keypair over a Noise handshake. New devices can self-register using an **onboarding key**, so provisioning a fleet doesn't require touching the UI for every machine.
 
@@ -73,7 +73,7 @@ filesystems = ["app1|env=base,staging"]
 filesystems = ["app1|env=base,prod"]
 ```
 
-Common values live once in `base`; `staging` and `prod` override only what differs. Rotating a secret is a single update in Cicada — every mount picks it up on its next sync (`60s` by default, configurable per mount).
+Common values live once in `base`; `staging` and `prod` override only what differs. Rotating a secret is a single update in Cicada — the change is pushed to devices over Periphery's realtime websocket and typically lands within a second, with a full reconcile sync additionally running every `300s` by default (configurable per mount).
 
 ## Central access control
 

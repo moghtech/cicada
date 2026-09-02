@@ -34,14 +34,17 @@ A spec starts with the filesystem **name or id**, followed by `|`-separated `key
 | `uid=` | | periphery user | Owner uid for delivered files. |
 | `gid=` | | same as `uid` | Owner gid for delivered files. |
 | `allow=` | | none | Extra uids granted access (FUSE only), comma-separated. Read-only unless suffixed `:rw`, e.g. `allow=1001:rw,1002`. |
-| `sync=` | `interval=` | `default_sync_interval` (`60s`) | Tmpfs re-sync interval: `90` (seconds), `30s`, `5m`, `2h`, `1d`. |
+| `sync=` | `interval=` | `default_sync_interval` (`300s`) | Tmpfs reconcile interval — the maximum staleness bound, since changes normally arrive pushed over the Core websocket: `90` (seconds), `30s`, `5m`, `2h`, `1d`. |
+| `transport=` | | `default_transport` (`ws`) | `ws` or `http`: which transport this mount's Core requests ride. See [Device connection](./setup/connect-devices.mdx#device-connection). |
 | `clear=` | | `true` | Clear tmpfs contents (truncate files) on Periphery shutdown. |
 
 Mountpoint resolution: with no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `path=` is given, its last component is appended — `netbird|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`.
 
 ## Tmpfs mounts
 
-The default mount kind syncs the filesystem contents into a **RAM-backed tmpfs** — initially, then on every `sync` interval. Secrets and config exist only in memory; nothing is ever written to disk. Each interval Periphery diffs cheap change metadata (node timestamps, and a fingerprint of the interpolation environments) and only re-reads file contents that actually changed, so frequent syncs don't flood the [audit log](./audit-logs.md) with content reads.
+The default mount kind syncs the filesystem contents into a **RAM-backed tmpfs**. Secrets and config exist only in memory; nothing is ever written to disk. Periphery holds a realtime websocket connection to Core, so a sync runs the moment something the mount serves changes — edits typically land on the device within a second. The `sync` interval is a reconcile safety net on top: a full sync runs at least that often to cover anything push cannot detect (an external secret provider whose state cannot be fingerprinted, a dropped notification). Every sync diffs cheap change metadata (node timestamps, and a fingerprint of the interpolation environments) and only re-reads file contents that actually changed, so syncs don't flood the [audit log](./audit-logs.md) with content reads.
+
+While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff (a full sync runs on every reconnect). Alongside the `.cicada-ready` marker, a `.cicada-connected` marker file under the mount root reflects live Core connectivity, for operators who want a connectivity healthcheck. See [Device connection](./setup/connect-devices.mdx#device-connection) for the connection model, device liveness in the UI, and tuning knobs.
 
 - If the mountpoint is already on a tmpfs, it is used as-is with no special privileges. The default mount root `/run/cicada` sits under `/run`, which is a tmpfs on any systemd distro — so the out-of-the-box setup needs no extra capabilities.
 - Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`.
@@ -57,11 +60,11 @@ Entries Periphery created under `default_mount_root` for filesystems that are no
 
 ### Writable mounts
 
-With `rw=true`, local changes are pushed back to Cicada on each sync — turning a mount into an editing surface for the filesystem. If a file changed both locally and in Cicada between syncs, the Cicada version wins. Writable mounts always operate on raw templates: `rw=true` cannot be combined with `interpolated=true`, since syncing back resolved files would leak secret values into the source templates.
+With `rw=true`, local changes are pushed back to Cicada on each sync — turning a mount into an editing surface for the filesystem. Periphery watches writable mounts for local changes (inotify), so an edit triggers a sync immediately and typically reaches Cicada within a second; the `sync` interval remains the safety net if the watch cannot be established (e.g. inotify watch limits — Periphery logs a warning in that case). If a file changed both locally and in Cicada between syncs, the Cicada version wins. Writable mounts always operate on raw templates: `rw=true` cannot be combined with `interpolated=true`, since syncing back resolved files would leak secret values into the source templates.
 
 ## FUSE mounts
 
-`kind=fuse` serves the filesystem live: **every read hits Cicada Core**, so devices always see the current contents with no sync delay. The trade-off is a hard runtime dependency on Core availability — reads block until the Core request completes or times out. Keep `core_connect_timeout_secs` / `core_request_timeout_secs` low in the Periphery config so filesystem operations fail fast when Core is unreachable.
+`kind=fuse` serves the filesystem live: **every read hits Cicada Core**, so devices always see the current contents with no sync delay. The trade-off is a hard runtime dependency on Core availability: while the Core connection is down, reads fail immediately (`ENOTCONN`) rather than hanging, and against a connected but slow Core they block up to `core_request_timeout_secs` — keep that low in the Periphery config. (With `transport=http` there is no connection to observe, so an unreachable Core instead costs up to `core_connect_timeout_secs` per read before the `ENOTCONN` — keep that low too for http-transport FUSE mounts.)
 
 ## Environment file mounts
 
@@ -81,10 +84,11 @@ A spec starts with one or more environments (name or id, `,`-separated) merged i
 |---|---|---|---|
 | `mount=` | `local=` | `$default_mount_root/<names joined with '-'>.env` | The file to write. Relative paths resolve under `$default_mount_root`. |
 | `uid=` / `gid=` | | periphery user / same as `uid` | Owner of the file. The file mode is always `0600`. |
-| `sync=` | `interval=` | `default_sync_interval` (`60s`) | Re-fetch interval, same syntax as filesystem `sync=`. |
+| `sync=` | `interval=` | `default_sync_interval` (`300s`) | Reconcile interval, same syntax and semantics as filesystem `sync=` (changes normally arrive pushed). |
+| `transport=` | | `default_transport` (`ws`) | `ws` or `http`, like the filesystem `transport=` parameter. |
 | `clear=` | | `true` | Truncate the file on Periphery shutdown; `clear=false` keeps the secrets available across restarts. |
 
-The file is written atomically (temp file + rename) and, like tmpfs mounts, updated in place so bind mounts of it stay valid. Keep the target under a tmpfs — Periphery warns when it isn't, since the secrets are then written to persistent storage. Like tmpfs syncing, the file is only re-fetched when the environments' secret material actually changed.
+The file is written atomically (temp file + rename) and, like tmpfs mounts, updated in place so bind mounts of it stay valid. Keep the target under a tmpfs — Periphery warns when it isn't, since the secrets are then written to persistent storage. Like tmpfs syncing, changes arrive pushed over the websocket, and the file is only re-fetched when the environments' secret material actually changed.
 
 ## Local file permissions
 

@@ -14,7 +14,7 @@ use anyhow::Context as _;
 use cicada_client::api::read::GetEnvironmentEnvFile;
 
 use crate::{
-  cicada, config::periphery_config, options::EnvironmentMountOptions,
+  config::periphery_config, options::EnvironmentMountOptions,
 };
 
 /// The env file as last fetched, with the fingerprint it was
@@ -58,6 +58,11 @@ pub fn mount(
 
   ensure_target(&options.local_mountpoint)?;
 
+  // Event-driven syncing: pushed change events (and reconnects)
+  // wake the trigger; `sync_interval` is the reconcile bound when
+  // no event arrives.
+  let trigger = crate::ws::register_trigger(None, true);
+
   let mut cache = Cache::default();
   let mut synced = false;
   loop {
@@ -65,6 +70,10 @@ pub fn mount(
       break;
     }
 
+    // A failure while connected retries soon rather than leaving
+    // the file stale for the full reconcile interval; a
+    // disconnection instead waits for the reconnect wake.
+    let mut retry_soon = false;
     if let Err(e) = sync(options, uid, gid, &mut cache) {
       // Until the first successful sync the file may be missing or
       // empty, so fail out to the caller's backoff loop instead of
@@ -72,17 +81,40 @@ pub fn mount(
       if !synced {
         return Err(e);
       }
-      error!(
-        "[ENV] Failed to sync environment file {} | {e:#}",
-        options.name
-      );
+      if crate::api::core_unreachable(&e) {
+        // Not a mount failure: the file keeps serving the last
+        // synced contents; the reconnect wakes the trigger.
+        debug!(
+          "[ENV] Core is unreachable, environment file {} serves the last synced contents",
+          options.name
+        );
+        // No reconnect wake will come over http: poll again soon.
+        retry_soon =
+          options.transport == crate::options::Transport::Http;
+      } else {
+        error!(
+          "[ENV] Failed to sync environment file {} | {e:#}",
+          options.name
+        );
+        retry_soon = true;
+      }
     } else {
       synced = true;
       ready.ready();
     }
 
-    if crate::sleep_unless_shutdown(options.sync_interval) {
-      break;
+    let max_wait = if retry_soon {
+      crate::ws::SYNC_ERROR_RETRY.min(options.sync_interval)
+    } else {
+      options.sync_interval
+    };
+    match trigger.wait(max_wait) {
+      crate::ws::WakeReason::Shutdown => break,
+      crate::ws::WakeReason::Triggered => {
+        crate::sleep_unless_shutdown(crate::ws::sync_debounce());
+        trigger.clear();
+      }
+      crate::ws::WakeReason::Timeout => {}
     }
   }
 
@@ -151,8 +183,10 @@ fn sync(
 ) -> anyhow::Result<()> {
   // Read before any fetch, so a secret changing in between shows
   // up as a changed fingerprint next sync.
-  let (fingerprint, volatile) =
-    crate::secrets::fingerprint(&options.environments)?;
+  let (fingerprint, volatile) = crate::secrets::fingerprint(
+    options.transport,
+    &options.environments,
+  )?;
   if volatile && !cache.volatile {
     info!(
       "[ENV] Environment file {}: secret material cannot be fingerprinted (a mapping's remote state is unavailable), re-fetching every sync",
@@ -162,7 +196,7 @@ fn sync(
   cache.volatile = volatile;
 
   if volatile || cache.fingerprint.as_ref() != Some(&fingerprint) {
-    cache.env_file = cicada()
+    cache.env_file = crate::api(options.transport)
       .read(GetEnvironmentEnvFile {
         environments: options.environments.clone(),
         // Mapping-resolved entries belong in the mounted file.

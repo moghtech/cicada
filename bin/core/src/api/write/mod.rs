@@ -84,6 +84,7 @@ pub enum WriteRequest {
   UpdateDevice(UpdateDevice),
   DeleteDevice(DeleteDevice),
   BatchDeleteDevices(BatchDeleteDevices),
+  SendDeviceCommand(SendDeviceCommand),
 
   // ==== ONBOARDING KEY ====
   CreateOnboardingKey(CreateOnboardingKey),
@@ -228,6 +229,7 @@ impl WriteRequest {
       BatchDeleteDevices(r) => {
         return AuditTarget::ids(Device, &r.ids);
       }
+      SendDeviceCommand(r) => AuditTarget::id(Device, &r.device),
 
       // ==== ONBOARDING KEY ====
       CreateOnboardingKey(r) => {
@@ -507,6 +509,7 @@ impl WriteRequest {
       // moves, restores, rotations, refreshes, inits, tests.
       UpdateUser
       | UpdateDevice
+      | SendDeviceCommand
       | UpdateOnboardingKey
       | UpdateFilesystem
       | RestoreFilesystem
@@ -588,7 +591,7 @@ async fn handler(
   token: Option<Extension<TokenSession>>,
   Json(request): Json<WriteRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
-  let res = tokio::spawn(task(
+  let res = tokio::spawn(dispatch(
     request,
     client,
     api_key.map(|Extension(api_key)| api_key),
@@ -600,9 +603,12 @@ async fn handler(
   res?
 }
 
-/// Spawn a task to handle write requests
-/// to ensure they finish even if client disconnects.
-async fn task(
+/// Transport-agnostic write dispatch: auditing, resolution, and
+/// change-event publication for one request on behalf of an
+/// authenticated client. The HTTP handler and the device websocket
+/// both come through here, spawned so the write finishes even if
+/// the client disconnects.
+pub(crate) async fn dispatch(
   request: WriteRequest,
   client: Client,
   api_key: Option<ApiKeySession>,
@@ -615,6 +621,15 @@ async fn task(
 
   let mut targets = request.audit_targets();
   let operation = request.audit_operation();
+  // Computed before the resolve: deletes need the rows still
+  // present to narrow the events. Published only on success.
+  // With no device connected there is nobody to notify, so the
+  // resolution (which may query) is skipped entirely.
+  let change_events = if crate::ws::registry::is_empty() {
+    Vec::new()
+  } else {
+    crate::ws::events::change_events(&request).await
+  };
   let res = request
     .resolve(&WriteArgs {
       client: client.clone(),
@@ -623,6 +638,10 @@ async fn task(
     })
     .await
     .map_err(crate::db::sql::conflict_on_unique_violation);
+
+  if res.is_ok() {
+    crate::ws::events::publish_many(change_events);
+  }
 
   if let Err(e) = &res {
     warn!(
@@ -665,9 +684,10 @@ async fn lift_created_id(
   res: Response,
 ) -> (Response, Option<uuid::Uuid>) {
   use axum::response::IntoResponse as _;
-  let (parts, body) = res.0.into_parts();
-  let bytes = match axum::body::to_bytes(body, usize::MAX).await {
-    Ok(bytes) => bytes,
+  let (parts, bytes) = match crate::api::buffer_response(res.0)
+    .await
+  {
+    Ok(buffered) => buffered,
     // Unreachable for in-memory bodies; the response cannot be
     // rebuilt without the bytes, so fail the request loudly.
     Err(e) => {

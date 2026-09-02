@@ -1,0 +1,643 @@
+//! The link to Core: one supervised websocket carrying the read /
+//! write requests of ws-transport mounts (see [cicada_client::ws]
+//! and [crate::api]), plus the pushed change events and commands
+//! that drive every mount's sync loop.
+//!
+//! - [CoreLink] is the blocking request facade the (synchronous)
+//!   sync loops and FUSE handlers call — the same generic
+//!   `read` / `write` shape the old HTTP client had. While the
+//!   socket is down requests fail fast with
+//!   [WsDisconnected], so filesystem users degrade into quick
+//!   errors instead of hanging.
+//! - [supervisor] owns the connection: connect (onboarding on
+//!   401), reconnect with backoff, and routing pushes into the
+//!   [MountTrigger]s the mount loops wait on in place of a fixed
+//!   sleep.
+
+use std::{
+  path::PathBuf,
+  sync::{
+    Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
+    atomic::{AtomicBool, Ordering},
+  },
+  time::{Duration, Instant},
+};
+
+use anyhow::anyhow;
+use cicada_client::{
+  api::ws::{
+    ChangeEvent, DeviceCommand, MountInfo, WS_PROTOCOL, WsHello,
+  },
+  ws::{WsConnectOptions, WsConnection, WsDisconnected, WsPush},
+};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::config::periphery_config;
+
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Marker file under the mount root while the Core websocket is
+/// connected, for operators who want a connectivity healthcheck
+/// (`.cicada-ready` deliberately keeps meaning "mounts populated"
+/// and is not cleared on disconnect — tmpfs consumers are still
+/// correctly served from the last sync).
+const CONNECTED_MARKER: &str = ".cicada-connected";
+
+// =============
+// = CORE LINK =
+// =============
+
+pub struct CoreLink {
+  handle: tokio::runtime::Handle,
+  connection: RwLock<Option<WsConnection>>,
+  connected: tokio::sync::watch::Sender<bool>,
+  request_timeout: Duration,
+}
+
+static LINK: OnceLock<CoreLink> = OnceLock::new();
+
+/// Initializes the link. Called from async context (captures the
+/// runtime handle) before anything can request.
+pub fn init() -> &'static CoreLink {
+  LINK.get_or_init(|| CoreLink {
+    handle: tokio::runtime::Handle::current(),
+    connection: RwLock::new(None),
+    connected: tokio::sync::watch::channel(false).0,
+    request_timeout: Duration::from_secs(
+      periphery_config().core_request_timeout_secs,
+    ),
+  })
+}
+
+pub fn link() -> &'static CoreLink {
+  LINK
+    .get()
+    .expect("Core link used before it was initialized")
+}
+
+impl CoreLink {
+  fn connection(&self) -> Option<WsConnection> {
+    self
+      .connection
+      .read()
+      .expect("connection lock poisoned")
+      .clone()
+      .filter(|conn| !conn.is_closed())
+  }
+
+  /// A typed read over the socket, blocking the calling thread.
+  /// Fails fast with [WsDisconnected] while the socket is down.
+  pub fn read<T>(&self, request: T) -> anyhow::Result<T::Response>
+  where
+    T: Serialize + cicada_client::api::read::CicadaReadRequest,
+    T::Response: DeserializeOwned,
+  {
+    let Some(conn) = self.connection() else {
+      return Err(WsDisconnected.into());
+    };
+    self.block_on_request(conn.read(request))
+  }
+
+  /// A typed write over the socket, blocking the calling thread.
+  pub fn write<T>(&self, request: T) -> anyhow::Result<T::Response>
+  where
+    T: Serialize + cicada_client::api::write::CicadaWriteRequest,
+    T::Response: DeserializeOwned,
+  {
+    let Some(conn) = self.connection() else {
+      return Err(WsDisconnected.into());
+    };
+    self.block_on_request(conn.write(request))
+  }
+
+  /// Runs the request future on the runtime from this (non-async)
+  /// thread, bounded by `core_request_timeout`. Mount sync loops
+  /// run on `spawn_blocking` threads and FUSE handlers on fuser's
+  /// own threads, so blocking here never stalls the runtime.
+  fn block_on_request<R>(
+    &self,
+    request: impl Future<Output = anyhow::Result<R>>,
+  ) -> anyhow::Result<R> {
+    self.handle.block_on(async {
+      match tokio::time::timeout(self.request_timeout, request).await
+      {
+        Ok(res) => res,
+        Err(_) => Err(anyhow!(
+          "Request timed out after {}s",
+          self.request_timeout.as_secs()
+        )),
+      }
+    })
+  }
+}
+
+/// Resolves once the link is connected (used at startup: mounts
+/// wait for the first connection). Errors on shutdown.
+pub async fn wait_connected() -> anyhow::Result<()> {
+  let mut connected = link().connected.subscribe();
+  loop {
+    if *connected.borrow() {
+      return Ok(());
+    }
+    if crate::should_shutdown() {
+      return Err(anyhow!("Shutdown requested during startup"));
+    }
+    tokio::select! {
+      _ = connected.changed() => {}
+      _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+    }
+  }
+}
+
+// ==============
+// = SUPERVISOR =
+// ==============
+
+/// Set once the mounts have finished (flush included): the
+/// supervisor then closes the socket and exits. Distinct from
+/// SHOULD_SHUTDOWN — the link must outlive the mounts so the
+/// final rw write-back has a socket to use.
+static LINK_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+fn link_shutdown() -> bool {
+  LINK_SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// Called after the mounts are done: closes the link.
+pub fn shutdown_link() {
+  LINK_SHUTDOWN.store(true, Ordering::SeqCst);
+  if let Some(link) = LINK.get()
+    && let Some(conn) = link.connection()
+  {
+    conn.close();
+  }
+}
+
+/// The declared mounts, sent in Hello. Seeded with a best-effort
+/// parse of the raw specs before the first connect (mount option
+/// resolution itself needs the connection), then replaced with
+/// the resolved set by [set_mounts], which re-Hellos.
+static MOUNTS: Mutex<Vec<MountInfo>> = Mutex::new(Vec::new());
+
+pub fn seed_mounts(mounts: Vec<MountInfo>) {
+  *MOUNTS.lock().expect("mounts lock poisoned") = mounts;
+}
+
+/// Replaces the declared mounts and refreshes Core's view over
+/// the live connection. Called once per process (from
+/// `mount::mounts()` after option resolution): concurrent callers
+/// with different sets would race the supervisor's own
+/// post-connect re-Hello with no ordering guarantee.
+pub fn set_mounts(mounts: Vec<MountInfo>) {
+  *MOUNTS.lock().expect("mounts lock poisoned") = mounts;
+  if let Some(link) = LINK.get()
+    && let Some(conn) = link.connection()
+  {
+    let hello = hello_frame();
+    link.handle.spawn(async move {
+      let _ = conn.send_hello(hello).await;
+    });
+  }
+}
+
+fn hello_frame() -> WsHello {
+  WsHello {
+    protocol: WS_PROTOCOL,
+    version: env!("CARGO_PKG_VERSION").to_string(),
+    mounts: MOUNTS.lock().expect("mounts lock poisoned").clone(),
+  }
+}
+
+/// Owns the websocket for the process lifetime: connect
+/// (onboarding on 401), serve until the connection dies, back
+/// off, reconnect. Spawned once at startup; exits only on
+/// [shutdown_link].
+pub async fn supervisor() {
+  let link = init();
+  let config = periphery_config();
+  // Floor: anywhere near Core's 20s ping period, a healthy but
+  // briefly delayed ping would tear the connection down and force
+  // a full resync — the exact storm a low value would cause. Two
+  // ping periods plus slack; anything below is a config typo.
+  let silence_timeout_secs = config.ws_silence_timeout_secs.max(45);
+  if silence_timeout_secs != config.ws_silence_timeout_secs {
+    warn!(
+      "ws_silence_timeout_secs = {} is too close to Core's 20s ping period, using {silence_timeout_secs}s",
+      config.ws_silence_timeout_secs
+    );
+  }
+  let options = WsConnectOptions {
+    insecure_skip_verify: config.core_tls_insecure_skip_verify,
+    connect_timeout: Duration::from_secs(
+      config.core_connect_timeout_secs,
+    ),
+    silence_timeout: Duration::from_secs(silence_timeout_secs),
+  };
+  let max_backoff =
+    Duration::from_secs(config.ws_reconnect_max_backoff_secs.max(1));
+  let mut backoff = INITIAL_BACKOFF;
+  let mut was_connected = false;
+
+  while !link_shutdown() {
+    // Building the client may fetch Core's public key over HTTP
+    // (bootstrap), so it fails while Core is unreachable.
+    let client =
+      match tokio::task::spawn_blocking(crate::onboard::try_cicada)
+        .await
+      {
+        Ok(Ok(client)) => client,
+        Ok(Err(e)) => {
+          warn!("Failed to initialize Cicada client | {e:#}");
+          backoff = sleep_backoff(backoff, max_backoff).await;
+          continue;
+        }
+        Err(e) => {
+          error!("Client init task failed | {e:?}");
+          backoff = sleep_backoff(backoff, max_backoff).await;
+          continue;
+        }
+      };
+
+    let hello = hello_frame();
+    let declared_mounts = hello.mounts.clone();
+    match client.connect_ws(hello, &options).await {
+      Ok((conn, push_rx)) => {
+        backoff = INITIAL_BACKOFF;
+        was_connected = true;
+        info!(
+          "Connected to Core websocket as device {}",
+          conn.welcome.device_id.0
+        );
+        *link.connection.write().expect("connection lock poisoned") =
+          Some(conn.clone());
+        // A shutdown_link racing the connect saw no stored
+        // connection to close: re-check now that it is stored.
+        if link_shutdown() {
+          conn.close();
+        }
+        // Same race for set_mounts: re-declare if the mounts
+        // moved between the Hello snapshot and now.
+        let current = hello_frame();
+        if current.mounts != declared_mounts {
+          let _ = conn.send_hello(current).await;
+        }
+        let _ = link.connected.send(true);
+        write_connected_marker();
+        // Every mount syncs on (re)connect: anything may have
+        // changed while disconnected.
+        wake_all();
+
+        run_connection(&conn, push_rx).await;
+
+        *link.connection.write().expect("connection lock poisoned") =
+          None;
+        let _ = link.connected.send(false);
+        clear_connected_marker();
+        if !link_shutdown() {
+          warn!("Lost Core websocket connection, reconnecting...");
+        }
+      }
+      Err(e) => {
+        let status = e.downcast_ref::<http::StatusCode>().copied();
+        if status == Some(http::StatusCode::UNAUTHORIZED) {
+          // Not a known device: attempt onboarding, then retry
+          // the connect immediately.
+          match tokio::task::spawn_blocking(
+            crate::onboard::onboard_device,
+          )
+          .await
+          {
+            Ok(Ok(())) => continue,
+            Ok(Err(e)) => error!("Onboarding failed | {e:#}"),
+            Err(e) => error!("Onboarding task failed | {e:?}"),
+          }
+        } else if status == Some(http::StatusCode::FORBIDDEN) {
+          // Known but disabled: onboarding cannot help — wait for
+          // an operator to re-enable the device.
+          info!(
+            "This device is disabled on Core, waiting to retry..."
+          );
+        } else if was_connected {
+          warn!("Failed to reconnect to Core websocket | {e:#}");
+        } else {
+          warn!("Failed to connect to Core websocket | {e:#}");
+        }
+        backoff = sleep_backoff(backoff, max_backoff).await;
+      }
+    }
+  }
+}
+
+async fn sleep_backoff(
+  backoff: Duration,
+  max_backoff: Duration,
+) -> Duration {
+  // In 250ms increments so link shutdown stays responsive.
+  let deadline = Instant::now() + backoff;
+  while Instant::now() < deadline && !link_shutdown() {
+    tokio::time::sleep(Duration::from_millis(250)).await;
+  }
+  (backoff * 2).min(max_backoff)
+}
+
+/// Serves one live connection: routes pushes into the mount
+/// triggers until the connection dies or the link shuts down.
+async fn run_connection(
+  conn: &WsConnection,
+  mut push_rx: tokio::sync::mpsc::Receiver<WsPush>,
+) {
+  loop {
+    tokio::select! {
+      _ = conn.closed() => return,
+      push = push_rx.recv() => {
+        match push {
+          None => return,
+          Some(WsPush::Events(events)) => {
+            for event in events {
+              route_event(&event);
+            }
+          }
+          Some(WsPush::Command(DeviceCommand::ForceSync {})) => {
+            info!("Core requested a sync of every mount");
+            wake_all();
+          }
+          Some(WsPush::Kick(reason)) => {
+            info!("Core is closing the connection: {reason}");
+          }
+        }
+      }
+    }
+    if link_shutdown() {
+      conn.close();
+      return;
+    }
+  }
+}
+
+fn write_connected_marker() {
+  if let Err(e) = std::fs::write(connected_marker_path(), "") {
+    debug!("Failed to write connected marker | {e}");
+  }
+}
+
+/// Clears a marker left by a previous run (crash, timed-out
+/// shutdown) so it never reports connectivity this run does not
+/// have. Also the normal on-disconnect cleanup.
+pub fn clear_connected_marker() {
+  if let Err(e) = std::fs::remove_file(connected_marker_path())
+    && e.kind() != std::io::ErrorKind::NotFound
+  {
+    debug!("Failed to remove connected marker | {e}");
+  }
+}
+
+fn connected_marker_path() -> PathBuf {
+  periphery_config().default_mount_root.join(CONNECTED_MARKER)
+}
+
+// ==================
+// = MOUNT TRIGGERS =
+// ==================
+
+/// Why a [MountTrigger::wait] returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeReason {
+  /// A change event (or reconnect / ForceSync) marked the mount
+  /// dirty: sync now (after the debounce).
+  Triggered,
+  /// The reconcile interval elapsed with no event: run the
+  /// periodic full sync anyway (bounds staleness against dropped
+  /// events and undetectable remote changes).
+  Timeout,
+  /// Shutdown was requested.
+  Shutdown,
+}
+
+struct TriggerInner {
+  /// The filesystem id this mount serves, for
+  /// [ChangeEvent::FilesystemChanged] routing.
+  filesystem: Option<String>,
+  /// Whether the mount's contents depend on secret environments
+  /// (interpolated filesystem mounts, env file mounts):
+  /// [ChangeEvent::EnvironmentsChanged] routes to these. Coarse
+  /// on purpose — a spurious wake costs one change-gated sync.
+  env_dependent: bool,
+  dirty: Mutex<bool>,
+  cond: Condvar,
+}
+
+/// The event-driven replacement for the mount loops' interval
+/// sleep. Registered per mount attempt; drops deregister (the
+/// registry holds weak references). Clones share the dirty flag
+/// (and keep the registration alive): the local change watcher
+/// holds one to wake the mount thread from its callback.
+#[derive(Clone)]
+pub struct MountTrigger(Arc<TriggerInner>);
+
+static TRIGGERS: Mutex<Vec<Weak<TriggerInner>>> =
+  Mutex::new(Vec::new());
+
+pub fn register_trigger(
+  filesystem: Option<String>,
+  env_dependent: bool,
+) -> MountTrigger {
+  let inner = Arc::new(TriggerInner {
+    filesystem,
+    env_dependent,
+    dirty: Mutex::new(false),
+    cond: Condvar::new(),
+  });
+  let mut triggers = TRIGGERS.lock().expect("triggers lock poisoned");
+  triggers.retain(|trigger| trigger.strong_count() > 0);
+  triggers.push(Arc::downgrade(&inner));
+  MountTrigger(inner)
+}
+
+impl MountTrigger {
+  /// Blocks until an event marks this mount dirty, `max` elapses,
+  /// or shutdown. Waits in short increments so a shutdown racing
+  /// registration can never hang the thread.
+  pub fn wait(&self, max: Duration) -> WakeReason {
+    let deadline = Instant::now() + max;
+    let mut dirty =
+      self.0.dirty.lock().expect("trigger lock poisoned");
+    loop {
+      if crate::should_shutdown() {
+        return WakeReason::Shutdown;
+      }
+      if *dirty {
+        *dirty = false;
+        return WakeReason::Triggered;
+      }
+      let now = Instant::now();
+      if now >= deadline {
+        return WakeReason::Timeout;
+      }
+      let (guard, _) = self
+        .0
+        .cond
+        .wait_timeout(
+          dirty,
+          (deadline - now).min(Duration::from_millis(250)),
+        )
+        .expect("trigger lock poisoned");
+      dirty = guard;
+    }
+  }
+
+  /// Clears the dirty flag: called after the debounce sleep so a
+  /// burst of events collapses into one sync.
+  pub fn clear(&self) {
+    *self.0.dirty.lock().expect("trigger lock poisoned") = false;
+  }
+
+  /// Marks this mount dirty directly, waking a concurrent
+  /// [MountTrigger::wait]. Used by the local change watcher —
+  /// pushed change events route through their interest instead.
+  pub fn wake(&self) {
+    wake(&self.0);
+  }
+}
+
+/// A trigger outside the global registry, so tests exercising it
+/// cannot be cross-woken by concurrent tests routing events.
+#[cfg(test)]
+pub fn unregistered_trigger() -> MountTrigger {
+  MountTrigger(Arc::new(TriggerInner {
+    filesystem: None,
+    env_dependent: false,
+    dirty: Mutex::new(false),
+    cond: Condvar::new(),
+  }))
+}
+
+fn wake(inner: &TriggerInner) {
+  *inner.dirty.lock().expect("trigger lock poisoned") = true;
+  inner.cond.notify_all();
+}
+
+fn for_each_trigger(f: impl Fn(&TriggerInner)) {
+  let mut triggers = TRIGGERS.lock().expect("triggers lock poisoned");
+  triggers.retain(|trigger| match trigger.upgrade() {
+    Some(inner) => {
+      f(&inner);
+      true
+    }
+    None => false,
+  });
+}
+
+pub fn wake_all() {
+  for_each_trigger(wake);
+}
+
+fn route_event(event: &ChangeEvent) {
+  match event {
+    ChangeEvent::FilesystemChanged { id } => {
+      for_each_trigger(|inner| {
+        if inner.filesystem.as_deref() == Some(id.0.as_str()) {
+          wake(inner);
+        }
+      });
+    }
+    ChangeEvent::EnvironmentsChanged { .. } => {
+      for_each_trigger(|inner| {
+        if inner.env_dependent {
+          wake(inner);
+        }
+      });
+    }
+    ChangeEvent::AllChanged => wake_all(),
+  }
+}
+
+/// Wakes every waiting mount thread so they observe the shutdown
+/// flag immediately (they re-check it on every wakeup anyway,
+/// bounded by the 250ms wait increments).
+pub fn notify_shutdown() {
+  for_each_trigger(|inner| inner.cond.notify_all());
+}
+
+/// The debounce applied after a Triggered wake.
+pub fn sync_debounce() -> Duration {
+  Duration::from_millis(periphery_config().sync_debounce_ms)
+}
+
+/// How soon a mount retries after a sync failed while connected
+/// (a Core error, a request timeout). Deliberately much shorter
+/// than the reconcile interval: an error must not leave a mount
+/// stale for the full `sync_interval`, and a disconnection is
+/// handled separately (the reconnect wakes every trigger).
+pub const SYNC_ERROR_RETRY: Duration = Duration::from_secs(15);
+
+#[cfg(test)]
+mod tests {
+  use cicada_client::entities::{
+    environment::EnvironmentId, filesystem::FilesystemId,
+  };
+
+  use super::*;
+
+  /// One test exercises the whole registry (it is a global; two
+  /// tests routing concurrently would wake each other's triggers).
+  #[test]
+  fn triggers_route_wakes_and_collapse_bursts() {
+    let short = Duration::from_millis(30);
+    let fs_trigger =
+      register_trigger(Some("fs_1".to_string()), false);
+    let env_trigger = register_trigger(None, true);
+
+    // Nothing pending: both time out.
+    assert_eq!(fs_trigger.wait(short), WakeReason::Timeout);
+    assert_eq!(env_trigger.wait(short), WakeReason::Timeout);
+
+    // Filesystem events reach only the matching filesystem.
+    route_event(&ChangeEvent::FilesystemChanged {
+      id: FilesystemId("fs_1".into()),
+    });
+    route_event(&ChangeEvent::FilesystemChanged {
+      id: FilesystemId("fs_other".into()),
+    });
+    assert_eq!(fs_trigger.wait(short), WakeReason::Triggered);
+    // The dirty flag was consumed: a second wait times out.
+    assert_eq!(fs_trigger.wait(short), WakeReason::Timeout);
+    assert_eq!(env_trigger.wait(short), WakeReason::Timeout);
+
+    // Environment events (ids are informational) reach only
+    // env-dependent mounts.
+    route_event(&ChangeEvent::EnvironmentsChanged {
+      ids: vec![EnvironmentId("env_1".into())],
+    });
+    assert_eq!(env_trigger.wait(short), WakeReason::Triggered);
+    assert_eq!(fs_trigger.wait(short), WakeReason::Timeout);
+
+    // AllChanged / ForceSync / reconnect reach everything.
+    wake_all();
+    assert_eq!(fs_trigger.wait(short), WakeReason::Triggered);
+    assert_eq!(env_trigger.wait(short), WakeReason::Triggered);
+
+    // A wake landing during the debounce is collapsed by clear().
+    wake_all();
+    fs_trigger.clear();
+    assert_eq!(fs_trigger.wait(short), WakeReason::Timeout);
+
+    // A wake from another thread interrupts a blocking wait.
+    let waiter = std::thread::spawn(move || {
+      fs_trigger.wait(Duration::from_secs(5))
+    });
+    std::thread::sleep(Duration::from_millis(50));
+    route_event(&ChangeEvent::AllChanged);
+    assert_eq!(waiter.join().unwrap(), WakeReason::Triggered);
+
+    // Dropped triggers are pruned from the registry.
+    drop(env_trigger);
+    wake_all();
+    let live = TRIGGERS
+      .lock()
+      .unwrap()
+      .iter()
+      .filter(|t| t.strong_count() > 0)
+      .count();
+    assert_eq!(live, 0);
+  }
+}
