@@ -24,10 +24,7 @@ const NodeRedirect = () => {
     );
   }
   return (
-    <Navigate
-      to={`/filesystems/${node.filesystem}/${node.inode}`}
-      replace
-    />
+    <Navigate to={`/filesystems/${node.filesystem}/${node.inode}`} replace />
   );
 };
 

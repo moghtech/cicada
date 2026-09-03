@@ -54,7 +54,10 @@ describe("loginTokens", () => {
 describe("useWriteAny", () => {
   function wrapper({ children }: { children: ReactNode }) {
     const client = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
     });
     return (
       <QueryClientProvider client={client}>{children}</QueryClientProvider>
@@ -67,7 +70,9 @@ describe("useWriteAny", () => {
 
     let response: unknown;
     await act(async () => {
-      response = await result.current.write("RestoreFilesystem", { id: "fs-1" });
+      response = await result.current.write("RestoreFilesystem", {
+        id: "fs-1",
+      });
     });
 
     expect(response).toEqual({ id: "fs-1", name: "restored" });

@@ -98,12 +98,14 @@ export function CredentialInfo({
   );
 }
 
-export const KIND_MODULES: Record<Types.KeyProviderKind, KeyProviderKindModule> =
-  {
-    [Types.KeyProviderKind.OvhKms]: OvhKms,
-    [Types.KeyProviderKind.Barbican]: Barbican,
-    [Types.KeyProviderKind.Vault]: Vault,
-  };
+export const KIND_MODULES: Record<
+  Types.KeyProviderKind,
+  KeyProviderKindModule
+> = {
+  [Types.KeyProviderKind.OvhKms]: OvhKms,
+  [Types.KeyProviderKind.Barbican]: Barbican,
+  [Types.KeyProviderKind.Vault]: Vault,
+};
 
 /** Kind specific config summary on the key provider page. */
 export function KeyProviderKindInfo({

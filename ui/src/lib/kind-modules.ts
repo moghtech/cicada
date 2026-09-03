@@ -14,10 +14,7 @@ export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
     File: "The credential is read from a file on the Core host.",
   };
 
-type Validator<Values> = (
-  value: string,
-  values: Values,
-) => string | null;
+type Validator<Values> = (value: string, values: Values) => string | null;
 
 /** Merge per-kind module validators, gated on their kind being
  * selected. A field shared by multiple kinds runs its selected

@@ -53,7 +53,11 @@ const FilesystemProvidersPage = () => {
           message: `Deleted ${deleted.length} filesystem provider${deleted.length === 1 ? "" : "s"}.`,
           color: "green",
         });
-        inv(["ListFilesystemProviders"], ["ListFilesystems"], ["GetFilesystem"]);
+        inv(
+          ["ListFilesystemProviders"],
+          ["ListFilesystems"],
+          ["GetFilesystem"],
+        );
         setSelected({});
       },
     },

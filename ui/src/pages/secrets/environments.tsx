@@ -74,10 +74,7 @@ const EnvironmentsPage = () => {
             id: Types.EnvironmentSortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
-              <EnvironmentLink
-                id={row.original.id}
-                name={row.original.name}
-              />
+              <EnvironmentLink id={row.original.id} name={row.original.name} />
             ),
           },
           {

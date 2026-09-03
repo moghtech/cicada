@@ -54,18 +54,15 @@ export default function FilesystemProviderPage() {
       ["FindNode"],
     );
 
-  const { mutateAsync: updateProvider } = useWrite(
-    "UpdateFilesystemProvider",
-    {
-      onSuccess: () => {
-        invalidate();
-        notifications.show({
-          message: "Saved changes to filesystem provider.",
-          color: "green",
-        });
-      },
+  const { mutateAsync: updateProvider } = useWrite("UpdateFilesystemProvider", {
+    onSuccess: () => {
+      invalidate();
+      notifications.show({
+        message: "Saved changes to filesystem provider.",
+        color: "green",
+      });
     },
-  );
+  });
 
   const {
     mutate: updateProviderEncryptionKey,
@@ -214,9 +211,7 @@ export default function FilesystemProviderPage() {
               {provider.credential_set ? (
                 <InfoRow label="Credential">Encrypted on database</InfoRow>
               ) : provider.token_path ? (
-                <InfoRow label="Token File Path">
-                  {provider.token_path}
-                </InfoRow>
+                <InfoRow label="Token File Path">{provider.token_path}</InfoRow>
               ) : (
                 <InfoRow label="Credential">
                   <Text c="dimmed" span>
@@ -295,18 +290,15 @@ function TestRepository({
   return (
     <Popover width={340} position="bottom-end" shadow="md">
       <Popover.Target>
-        <Button
-          leftSection={<ICONS.Search size="1rem" />}
-          variant="light"
-        >
+        <Button leftSection={<ICONS.Search size="1rem" />} variant="light">
           Test Repository
         </Button>
       </Popover.Target>
       <Popover.Dropdown>
         <Stack gap="xs">
           <Text size="sm" c="dimmed">
-            Lists the remote's refs for a repository on this provider,
-            verifying the endpoint, credential and repository.
+            Lists the remote's refs for a repository on this provider, verifying
+            the endpoint, credential and repository.
           </Text>
           <Group gap="0.5rem" wrap="nowrap">
             <TextInput

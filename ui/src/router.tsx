@@ -69,10 +69,7 @@ export const Router = () => {
             />
             <Route path="secrets" element={<Secrets />} />
             <Route path="secrets/:secret" element={<Secret />} />
-            <Route
-              path="environments/:environment"
-              element={<Environment />}
-            />
+            <Route path="environments/:environment" element={<Environment />} />
             <Route
               path="secret-providers/:secretProvider"
               element={<SecretProvider />}

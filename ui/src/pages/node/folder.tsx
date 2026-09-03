@@ -13,7 +13,16 @@ import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { formatBytes } from "@/lib/format";
 import { ICONS } from "@/lib/icons";
-import { Alert, Badge, Button, Flex, Group, List, Select, Text } from "@mantine/core";
+import {
+  Alert,
+  Badge,
+  Button,
+  Flex,
+  Group,
+  List,
+  Select,
+  Text,
+} from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -60,12 +69,7 @@ const FolderPage = ({
   const { mutateAsync: updateFilesystem } = useWrite("UpdateFilesystem", {
     onSuccess: (updated) => {
       // A key change rotates every node, so node reads refresh too.
-      inv(
-        ["ListFilesystems"],
-        ["GetFilesystem"],
-        ["ListNodes"],
-        ["FindNode"],
-      );
+      inv(["ListFilesystems"], ["GetFilesystem"], ["ListNodes"], ["FindNode"]);
       notifications.show({
         message: `Updated filesystem '${updated.name}'.`,
         color: "green",

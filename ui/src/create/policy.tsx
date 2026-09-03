@@ -105,10 +105,7 @@ function CreatePolicyForm({
       gap="md"
       onClick={(e) => e.stopPropagation()}
       renderRoot={(props) => (
-        <form
-          {...props}
-          onSubmit={form.onSubmit((form) => mutate(form))}
-        />
+        <form {...props} onSubmit={form.onSubmit((form) => mutate(form))} />
       )}
     >
       <Group justify="space-between">

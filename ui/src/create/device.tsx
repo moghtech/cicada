@@ -58,9 +58,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
       public_key: (public_key: string) =>
-        public_key.length === 60
-          ? null
-          : "Public key should be 60 characters",
+        public_key.length === 60 ? null : "Public key should be 60 characters",
     },
   });
 
@@ -69,10 +67,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
       gap="md"
       onClick={(e) => e.stopPropagation()}
       renderRoot={(props) => (
-        <form
-          {...props}
-          onSubmit={form.onSubmit((form) => mutate(form))}
-        />
+        <form {...props} onSubmit={form.onSubmit((form) => mutate(form))} />
       )}
     >
       <TextInput

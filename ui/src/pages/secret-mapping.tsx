@@ -52,8 +52,7 @@ export default function SecretMappingPage() {
 
   useSetTitle(mapping ? mapping.name + " | Mappings" : undefined);
 
-  const invalidate = () =>
-    inv(["ListSecretMappings"], ["GetSecretMapping"]);
+  const invalidate = () => inv(["ListSecretMappings"], ["GetSecretMapping"]);
 
   const { mutateAsync: updateMapping } = useWrite("UpdateSecretMapping", {
     onSuccess: () => {
@@ -316,9 +315,7 @@ function Config({
                 name={mapping.environment_name}
               />
             </InfoRow>
-            <InfoRow label="Position">
-              {String(mapping.position)}
-            </InfoRow>
+            <InfoRow label="Position">{String(mapping.position)}</InfoRow>
             <InfoRow label="Provider">
               <ResourceLink type="SecretProvider" id={mapping.provider} />
             </InfoRow>

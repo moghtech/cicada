@@ -139,7 +139,8 @@ export function mappingPathInput(
         : {
             label: "Name Prefix (Optional)",
             placeholder: "Prefix prepended to each name, eg. cicada/",
-            description: "Each name is read from the secret named {prefix}{name}",
+            description:
+              "Each name is read from the secret named {prefix}{name}",
             required: false,
           };
     default:
@@ -184,7 +185,5 @@ export function validateMappingPath(
 
 /** Merge the module validators, gated on their kind being selected. */
 export function kindValidators() {
-  return mergeKindValidators<CreateSecretProviderValues>(
-    KIND_MODULES,
-  );
+  return mergeKindValidators<CreateSecretProviderValues>(KIND_MODULES);
 }

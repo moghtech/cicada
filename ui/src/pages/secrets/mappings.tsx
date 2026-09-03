@@ -37,11 +37,7 @@ const ENVIRONMENT_COLUMN: ColumnDef<
 /** The secret mappings table: all mappings, or one environment's
  * fallback chain (the environment page passes `environment` and
  * creates are locked to it). */
-const SecretMappingsTable = ({
-  environment,
-}: {
-  environment?: string;
-}) => {
+const SecretMappingsTable = ({ environment }: { environment?: string }) => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
@@ -126,10 +122,7 @@ const SecretMappingsTable = ({
             accessorKey: "provider",
             enableSorting: false,
             cell: ({ row }) => (
-              <ResourceLink
-                type="SecretProvider"
-                id={row.original.provider}
-              />
+              <ResourceLink type="SecretProvider" id={row.original.provider} />
             ),
           },
           {

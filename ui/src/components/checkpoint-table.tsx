@@ -63,9 +63,7 @@ export default function CheckpointTable({
             id: Types.CheckpointSortBy.Description,
             accessorKey: "description",
           },
-          ...timestampColumns<Types.CheckpointListItem>(
-            Types.CheckpointSortBy,
-          ),
+          ...timestampColumns<Types.CheckpointListItem>(Types.CheckpointSortBy),
         ]}
       />
     ),

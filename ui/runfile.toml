@@ -5,3 +5,7 @@ cmd = "npm run dev"
 [build-ui]
 alias = "bu"
 cmd = "npm run build"
+
+[format-ui]
+alias = "fu"
+cmd = "npm run format"

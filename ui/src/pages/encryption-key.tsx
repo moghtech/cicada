@@ -56,9 +56,7 @@ export default function EncryptionKeyPage() {
     { enabled: isAdmin },
   );
 
-  useSetTitle(
-    encryptionKey ? encryptionKey.name + " | Encryption" : undefined,
-  );
+  useSetTitle(encryptionKey ? encryptionKey.name + " | Encryption" : undefined);
 
   const archived = !!encryptionKey?.archived;
 
@@ -89,11 +87,7 @@ export default function EncryptionKeyPage() {
     "RestoreEncryptionKey",
     {
       onSuccess: () => {
-        inv(
-          ["GetEncryptionKey"],
-          ["ListEncryptionKeys"],
-          ["ListArchive"],
-        );
+        inv(["GetEncryptionKey"], ["ListEncryptionKeys"], ["ListArchive"]);
         notifications.show({
           message: "Restored encryption key.",
           color: "green",

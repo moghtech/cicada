@@ -206,9 +206,7 @@ export default function DevicePage() {
                   {
                     header: "Access",
                     accessorKey: "rw",
-                    cell: ({ row }) => (
-                      <AccessBadge write={row.original.rw} />
-                    ),
+                    cell: ({ row }) => <AccessBadge write={row.original.rw} />,
                   },
                 ]}
               />

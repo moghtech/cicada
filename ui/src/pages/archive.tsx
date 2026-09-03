@@ -240,9 +240,7 @@ type MissingFrom<T extends readonly ArchivedType[]> = Exclude<
  * a missing type's ids would silently never be sent. */
 function completeOrder<const T extends readonly ArchivedType[]>(
   order: T &
-    ([MissingFrom<T>] extends [never]
-      ? unknown
-      : { missing: MissingFrom<T> }),
+    ([MissingFrom<T>] extends [never] ? unknown : { missing: MissingFrom<T> }),
 ): readonly ArchivedType[] {
   return order;
 }

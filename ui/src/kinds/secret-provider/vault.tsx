@@ -44,9 +44,7 @@ export const Vault: SecretProviderKindModule = {
       )}
       <CredentialInfo
         provider={provider}
-        fileLabel={
-          provider.credential_id ? "Secret ID File" : "Token File"
-        }
+        fileLabel={provider.credential_id ? "Secret ID File" : "Token File"}
       />
     </>
   ),

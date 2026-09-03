@@ -72,11 +72,7 @@ export default function Topbar({
       </Center>
 
       {/** RIGHT AREA */}
-      <Group
-        gap="0"
-        wrap="nowrap"
-        style={{ justifySelf: "flex-end" }}
-      >
+      <Group gap="0" wrap="nowrap" style={{ justifySelf: "flex-end" }}>
         <Box hiddenFrom="lg">
           <OmniSearch />
         </Box>

@@ -20,12 +20,7 @@ import {
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { MoghAuth } from "cicada_client";
-import {
-  loginTokens,
-  useRead,
-  useUser,
-  useUserInvalidate,
-} from "@/lib/hooks";
+import { loginTokens, useRead, useUser, useUserInvalidate } from "@/lib/hooks";
 import { hexColorByIntention } from "mogh_ui";
 
 export default function UserDropdown() {

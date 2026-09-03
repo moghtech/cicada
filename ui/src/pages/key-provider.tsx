@@ -82,17 +82,14 @@ export default function KeyProviderPage() {
     },
   });
 
-  const { mutate: test, isPending: testPending } = useWrite(
-    "TestKeyProvider",
-    {
-      onSuccess: () => {
-        notifications.show({
-          message: "Provider is reachable, credentials verified.",
-          color: "green",
-        });
-      },
+  const { mutate: test, isPending: testPending } = useWrite("TestKeyProvider", {
+    onSuccess: () => {
+      notifications.show({
+        message: "Provider is reachable, credentials verified.",
+        color: "green",
+      });
     },
-  );
+  });
 
   const { mutate: restore, isPending: restorePending } = useWrite(
     "RestoreKeyProvider",

@@ -212,6 +212,7 @@ function Config({
             )}
           </Group>
         )}
-      </Group>    </Section>
+      </Group>
+    </Section>
   );
 }

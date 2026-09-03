@@ -73,9 +73,9 @@ describe("ARCHIVE_KINDS", () => {
 
   it("counts the subtree of a node restore / purge", async () => {
     const write = vi.fn(async (_type: string, _params: unknown) => [{}, {}]);
-    await expect(ARCHIVE_KINDS.Folder.restore(write as never, "n")).resolves.toBe(
-      "Restored 2 nodes.",
-    );
+    await expect(
+      ARCHIVE_KINDS.Folder.restore(write as never, "n"),
+    ).resolves.toBe("Restored 2 nodes.");
     expect(write).toHaveBeenLastCalledWith("RestoreNode", { id: "n" });
     await expect(ARCHIVE_KINDS.File.purge(write as never, "n")).resolves.toBe(
       "2 nodes",
