@@ -682,17 +682,17 @@ marked@14.0.0:
   resolved "https://registry.yarnpkg.com/marked/-/marked-14.0.0.tgz#79a1477358a59e0660276f8fec76de2c33f35d83"
   integrity sha512-uIj4+faQ+MgHgwUW1l2PsPglZLOLOT1uErt06dAPtx2kjteLAkbsd/0FiYg/MGS+i7ZKLb7w2WClxHkzOOuryQ==
 
-mogh_auth_client@^1.7.1:
-  version "1.7.1"
-  resolved "https://registry.yarnpkg.com/mogh_auth_client/-/mogh_auth_client-1.7.1.tgz#98469ee4cff4c47c991235acd0b96c1b27c5a1e4"
-  integrity sha512-IWT7ET5QmqNGqrGgNy4oyF4LMb1TeLXQhDw6AXzd5S/WfWC9JJx7xjnIdJFqXpl3zoZ+va773RrPB5ufGPkVVQ==
+mogh_auth_client@^2.0.0:
+  version "2.0.0"
+  resolved "https://registry.yarnpkg.com/mogh_auth_client/-/mogh_auth_client-2.0.0.tgz#45ff7d79083fda8f42e1b699e1d307a22670dcc7"
+  integrity sha512-2/mGUe8wgdaZjsH/ORd9Y5viizhuq7QeMh8oB1I+t5LSjNn4MRpYL1VXKjTLmoC31A4qafSpxDKHXyNeSXToZA==
   dependencies:
     jwt-decode "^4.0.0"
 
-mogh_ui@^1.2.9:
-  version "1.2.9"
-  resolved "https://registry.yarnpkg.com/mogh_ui/-/mogh_ui-1.2.9.tgz#2d96df7de674fe8eaba8e2d58ca4194507f38537"
-  integrity sha512-vx2iKWRq5s1HIbSnGLkDujs9pr69c970pnMfmOTpf31YG6amMWQIaHUAZZkPqev/kwvpyJfg6hvGmMPsr7kdvg==
+mogh_ui@^1.2.11:
+  version "1.2.11"
+  resolved "https://registry.yarnpkg.com/mogh_ui/-/mogh_ui-1.2.11.tgz#8c20a60cbf9b2b79b58b868270b1a0b12021b545"
+  integrity sha512-C3fOWvhXN4+BkmUAFKqsOD1BP94/ahB0jqiCOQFwnlHjP/eJwDJoI0AocymQXXqSNgWj4EiaSSgEzioPzfKgBg==
 
 monaco-editor@^0.56.0:
   version "0.56.0"

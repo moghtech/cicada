@@ -3,13 +3,18 @@ use cicada_client::entities::{
   ClientType, api_key::ApiKeyId, device::DeviceRecord,
   onboarding_key::OnboardingKeyRecord, user::UserEntity,
 };
-use mogh_auth_server::RequestAuthentication;
+use mogh_auth_server::{
+  RequestAuthentication, middleware::get_jwt_user_id,
+};
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _,
   anyhow::{Context as _, anyhow},
 };
 
-use crate::db::query::{self, api_key::find_api_key};
+use crate::{
+  auth::CicadaAuthImpl,
+  db::query::{self, api_key::find_api_key},
+};
 
 /// The api key behind a key-authenticated request, inserted as a
 /// request extension by the auth path so the write api can mint
@@ -162,7 +167,8 @@ pub async fn get_client_from_auth(
   headers: &HeaderMap,
 ) -> mogh_error::Result<(Client, Option<ApiKeySession>)> {
   match auth {
-    RequestAuthentication::UserId(user_id) => {
+    RequestAuthentication::Jwt(jwt) => {
+      let user_id = get_jwt_user_id(&CicadaAuthImpl, &jwt)?;
       let user = query::user::get_user_entity(user_id).await?;
       if !require_user_enabled || user.enabled {
         Ok((Client::User(user), None))
@@ -173,8 +179,8 @@ pub async fn get_client_from_auth(
         )
       }
     }
-    RequestAuthentication::KeyAndSecret { key, secret } => {
-      let key = verify_api_key(key, secret).await?;
+    RequestAuthentication::ApiKey { key, secret } => {
+      let key = find_verify_api_key(key, &secret).await?;
       let user = query::user::get_user_entity(key.user.0).await?;
       if !require_user_enabled || user.enabled {
         Ok((Client::User(user), Some(ApiKeySession { id: key.id })))
@@ -256,47 +262,13 @@ pub async fn get_client_from_auth(
 /// authentication ([get_client_from_auth]) and the Vault
 /// compatible API's AppRole login: key existence, enabled,
 /// expiry, and the bcrypt secret match.
-pub async fn verify_api_key(
+pub async fn find_verify_api_key(
   key: String,
-  secret: String,
+  secret: &str,
 ) -> mogh_error::Result<cicada_client::entities::api_key::ApiKeyRecord>
 {
   let key = find_api_key(key).await?;
-
-  if !key.enabled {
-    return Err(
-      anyhow!("Invalid client credentials")
-        .status_code(StatusCode::UNAUTHORIZED),
-    );
-  }
-
-  if let Some(expires) = key.expires_at
-    && expires < chrono::Utc::now()
-  {
-    return Err(
-      anyhow!("Invalid client credentials")
-        .status_code(StatusCode::UNAUTHORIZED),
-    );
-  }
-
-  let Some(secret_hash) = &key.secret else {
-    return Err(
-      anyhow!("Invalid client credentials")
-        .status_code(StatusCode::UNAUTHORIZED),
-    );
-  };
-
-  if !bcrypt::verify(secret, secret_hash).map_err(|_| {
-    anyhow!("Invalid user credentials")
-      .status_code(StatusCode::UNAUTHORIZED)
-  })? {
-    // secret mismatch
-    return Err(
-      anyhow!("Invalid user credentials")
-        .status_code(StatusCode::UNAUTHORIZED),
-    );
-  }
-
+  super::api_key::verify(&key, &secret)?;
   Ok(key)
 }
 

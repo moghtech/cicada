@@ -107,10 +107,10 @@ jwt-decode@^4.0.0:
   resolved "https://registry.yarnpkg.com/jwt-decode/-/jwt-decode-4.0.0.tgz#2270352425fd413785b2faf11f6e755c5151bd4b"
   integrity sha512-+KJGIyHgkGuIq3IEBNftfhW/LfWhXUIY6OmyVWjliu5KH1y0fw7VQ8YndE2O4qZdMSd9SqbnC8GOcZEy0Om7sA==
 
-mogh_auth_client@^1.7.1:
-  version "1.7.1"
-  resolved "https://registry.yarnpkg.com/mogh_auth_client/-/mogh_auth_client-1.7.1.tgz#98469ee4cff4c47c991235acd0b96c1b27c5a1e4"
-  integrity sha512-IWT7ET5QmqNGqrGgNy4oyF4LMb1TeLXQhDw6AXzd5S/WfWC9JJx7xjnIdJFqXpl3zoZ+va773RrPB5ufGPkVVQ==
+mogh_auth_client@^2.0.0:
+  version "2.0.0"
+  resolved "https://registry.yarnpkg.com/mogh_auth_client/-/mogh_auth_client-2.0.0.tgz#45ff7d79083fda8f42e1b699e1d307a22670dcc7"
+  integrity sha512-2/mGUe8wgdaZjsH/ORd9Y5viizhuq7QeMh8oB1I+t5LSjNn4MRpYL1VXKjTLmoC31A4qafSpxDKHXyNeSXToZA==
   dependencies:
     jwt-decode "^4.0.0"
 

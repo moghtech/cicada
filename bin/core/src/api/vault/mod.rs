@@ -284,7 +284,7 @@ async fn client_for_request(
 
   let (key, secret) = split_token(token)?;
   let (client, _) = get_client_from_auth(
-    RequestAuthentication::KeyAndSecret { key, secret },
+    RequestAuthentication::ApiKey { key, secret },
     true,
     headers,
   )

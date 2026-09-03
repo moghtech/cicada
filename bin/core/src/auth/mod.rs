@@ -1,4 +1,7 @@
-use std::sync::{Arc, LazyLock};
+use std::{
+  sync::{Arc, LazyLock},
+  time::Duration,
+};
 
 use async_timing_util::{Timelength, get_timelength_in_ms};
 use cicada_client::{
@@ -39,6 +42,7 @@ use crate::{
   },
 };
 
+pub mod api_key;
 pub mod middleware;
 pub mod token;
 
@@ -68,7 +72,7 @@ static GENERAL_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
     RateLimiter::new(
       config.auth_rate_limit_disabled,
       config.auth_rate_limit_max_attempts as usize,
-      config.auth_rate_limit_window_seconds,
+      Duration::from_secs(config.auth_rate_limit_window_seconds),
     )
   });
 
@@ -78,7 +82,7 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
     RateLimiter::new(
       config.auth_rate_limit_disabled,
       config.auth_rate_limit_max_attempts as usize,
-      config.auth_rate_limit_window_seconds,
+      Duration::from_secs(config.auth_rate_limit_window_seconds),
     )
   });
 
@@ -622,8 +626,15 @@ impl AuthImpl for CicadaAuthImpl {
   fn get_api_key_user_id(
     &self,
     key: String,
+    secret: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
-    Box::pin(async move { find_api_key(key).await.map(|k| k.user.0) })
+    Box::pin(async move {
+      let key = find_api_key(key).await?;
+
+      api_key::verify(&key, &secret)?;
+
+      Ok(key.user.0)
+    })
   }
 
   fn create_api_key(

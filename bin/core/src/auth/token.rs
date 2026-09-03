@@ -17,7 +17,7 @@ use sha2::Digest as _;
 use uuid::Uuid;
 
 use crate::{
-  auth::middleware::{Client, verify_api_key},
+  auth::middleware::{Client, find_verify_api_key},
   db::query,
 };
 
@@ -81,7 +81,7 @@ pub async fn mint_api_token(
   name: String,
   ttl_seconds: Option<i64>,
 ) -> mogh_error::Result<MintedToken> {
-  let key = verify_api_key(key, secret).await?;
+  let key = find_verify_api_key(key, &secret).await?;
   let user = query::user::get_user_entity(key.user.0.clone()).await?;
   if !user.enabled {
     return Err(
