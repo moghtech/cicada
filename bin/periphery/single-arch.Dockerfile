@@ -21,12 +21,14 @@ ENV CICADA_CONFIG_PATHS="/config"
 # Change the default in container to /config/keys to match Core
 ENV CICADA_PRIVATE_KEY="file:/config/keys/cperiphery.key"
 
-# Healthy once every configured filesystem / environment file mount has
-# completed its first sync. At this point, periphery writes the marker file, so
-# containers consuming the mounts can wait with
-# `depends_on: cicada-periphery: condition: service_healthy`.
+# The ready marker: written once every configured filesystem / environment
+# file mount has completed its first sync. Kept on a container-local path
+# rather than under the (usually bind mounted, shared) mount root, so the
+# healthcheck reflects this container alone. Containers consuming the mounts
+# can wait with `depends_on: cicada-periphery: condition: service_healthy`.
+ENV CICADA_READY_MARKER="/run/cperiphery/ready"
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --start-interval=1s \
-  CMD test -f "${CICADA_DEFAULT_MOUNT_ROOT:-/run/cicada}/.cicada-ready"
+  CMD test -f "${CICADA_READY_MARKER}"
 
 ENTRYPOINT [ "entrypoint.sh" ]
 CMD [ "cperiphery" ]

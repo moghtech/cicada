@@ -114,6 +114,8 @@ pub struct Env {
   pub cicada_default_mount_root_user: Option<String>,
   /// Override `default_mount_root_group`
   pub cicada_default_mount_root_group: Option<String>,
+  /// Override `ready_marker`
+  pub cicada_ready_marker: Option<PathBuf>,
 
   // LOGGING
   /// Override `logging.level`
@@ -361,15 +363,10 @@ pub struct PeripheryConfig {
   /// mount points are ommitted or relative.
   /// Entries periphery created under it for filesystems which are no
   /// longer configured there (removed, or moved to a custom `mount`)
-  /// are cleaned up on start. They are tracked in `.cicada-mounts`, so
-  /// nothing else in the directory is ever touched.
-  ///
-  /// Once every configured mount has completed its first sync (or is
-  /// being served, for fuse), a `.cicada-ready` marker file is
-  /// written under this root. The periphery container's healthcheck
-  /// tests for it, so containers consuming the mounts can wait with
-  /// `depends_on: condition: service_healthy`; outside a container,
-  /// wait for the file itself.
+  /// are cleaned up on start. They are tracked in
+  /// `.cicada-mounts.<key fingerprint>`, so nothing else in the
+  /// directory is ever touched, including the mounts of other
+  /// periphery instances sharing the root.
   ///
   /// Default: `/run/cicada`
   #[serde(default = "default_mount_root")]
@@ -404,6 +401,24 @@ pub struct PeripheryConfig {
   /// Default: empty
   #[serde(default)]
   pub default_mount_root_group: String,
+
+  /// Path of the ready marker file. Once every configured mount has
+  /// completed its first sync (or is being served, for fuse), the
+  /// file is written; it is removed on start and on shutdown, and
+  /// when a mount gives up for good. Wait for the file to know every
+  /// configured file is in place. Parent directories are created.
+  ///
+  /// The path must be private to this periphery: two instances
+  /// sharing one marker report each other's state. The periphery
+  /// images set `CICADA_READY_MARKER=/run/cperiphery/ready`, a path
+  /// local to the container (the mount root is typically bind
+  /// mounted from the host and shared), and their healthcheck tests
+  /// that file, so containers consuming the mounts can wait with
+  /// `depends_on: condition: service_healthy`.
+  ///
+  /// Default: empty (`$default_mount_root/.cicada-ready`)
+  #[serde(default)]
+  pub ready_marker: PathBuf,
 
   /// Logging configuration
   #[serde(default)]
@@ -477,6 +492,7 @@ impl Default for PeripheryConfig {
       default_mount_root_perm: Default::default(),
       default_mount_root_user: Default::default(),
       default_mount_root_group: Default::default(),
+      ready_marker: Default::default(),
       default_sync_interval: default_sync_interval(),
       filesystems: Default::default(),
       environments: Default::default(),
@@ -515,6 +531,7 @@ impl PeripheryConfig {
       default_mount_root_perm: self.default_mount_root_perm.clone(),
       default_mount_root_user: self.default_mount_root_user.clone(),
       default_mount_root_group: self.default_mount_root_group.clone(),
+      ready_marker: self.ready_marker.clone(),
       default_sync_interval: self.default_sync_interval.clone(),
       filesystems: self.filesystems.clone(),
       environments: self.environments.clone(),

@@ -15,7 +15,6 @@
 //!   sleep.
 
 use std::{
-  path::PathBuf,
   sync::{
     Arc, Condvar, Mutex, OnceLock, RwLock, Weak,
     atomic::{AtomicBool, Ordering},
@@ -40,13 +39,6 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// that died sooner — or that Core kicked — keeps escalating
 /// instead (compare `mount::BACKOFF_RESET_AFTER`).
 const HEALTHY_AFTER: Duration = Duration::from_secs(15);
-
-/// Marker file under the mount root while the Core websocket is
-/// connected, for operators who want a connectivity healthcheck
-/// (`.cicada-ready` deliberately keeps meaning "mounts populated"
-/// and is not cleared on disconnect — tmpfs consumers are still
-/// correctly served from the last sync).
-const CONNECTED_MARKER: &str = ".cicada-connected";
 
 // =============
 // = CORE LINK =
@@ -287,7 +279,6 @@ pub async fn supervisor() {
           let _ = conn.send_hello(current).await;
         }
         let _ = link.connected.send(true);
-        write_connected_marker();
         // Every mount syncs on (re)connect: anything may have
         // changed while disconnected.
         wake_all();
@@ -297,7 +288,6 @@ pub async fn supervisor() {
         *link.connection.write().expect("connection lock poisoned") =
           None;
         let _ = link.connected.send(false);
-        clear_connected_marker();
         if link_shutdown() {
           continue;
         }
@@ -406,27 +396,6 @@ async fn run_connection(
       return kicked;
     }
   }
-}
-
-fn write_connected_marker() {
-  if let Err(e) = std::fs::write(connected_marker_path(), "") {
-    debug!("Failed to write connected marker | {e}");
-  }
-}
-
-/// Clears a marker left by a previous run (crash, timed-out
-/// shutdown) so it never reports connectivity this run does not
-/// have. Also the normal on-disconnect cleanup.
-pub fn clear_connected_marker() {
-  if let Err(e) = std::fs::remove_file(connected_marker_path())
-    && e.kind() != std::io::ErrorKind::NotFound
-  {
-    debug!("Failed to remove connected marker | {e}");
-  }
-}
-
-fn connected_marker_path() -> PathBuf {
-  periphery_config().default_mount_root.join(CONNECTED_MARKER)
 }
 
 // ==================

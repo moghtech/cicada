@@ -1,20 +1,45 @@
 //! Startup readiness: once every configured mount has completed its
 //! first successful sync (tmpfs, environment files) or is being
-//! served (fuse), the `.cicada-ready` marker file is written under
-//! the default mount root. Container healthchecks test for the file
-//! (see the periphery Dockerfiles), so with docker compose
-//! `depends_on: condition: service_healthy`, containers consuming
-//! the mounted configs and env files only start once every file is
-//! in place.
+//! served (fuse), the ready marker file is written. Container
+//! healthchecks test for the file (see the periphery Dockerfiles),
+//! so with docker compose `depends_on: condition: service_healthy`,
+//! containers consuming the mounted configs and env files only
+//! start once every file is in place.
+//!
+//! The marker lives at `ready_marker` when configured, else under
+//! the default mount root. The images configure a container-local
+//! path: the mount root is usually bind mounted from the host and
+//! shared with other periphery containers, and a shared marker
+//! would report their readiness rather than this one's.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::{
+  path::{Path, PathBuf},
+  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
 
 use crate::config::periphery_config;
 
 const READY_MARKER: &str = ".cicada-ready";
 
-fn marker_path() -> std::path::PathBuf {
-  periphery_config().default_mount_root.join(READY_MARKER)
+fn marker_path() -> PathBuf {
+  let config = periphery_config();
+  resolve_marker_path(
+    &config.ready_marker,
+    &config.default_mount_root,
+  )
+}
+
+/// The configured marker path, falling back to `.cicada-ready`
+/// under the mount root when none is configured.
+fn resolve_marker_path(
+  configured: &Path,
+  mount_root: &Path,
+) -> PathBuf {
+  if configured.as_os_str().is_empty() {
+    mount_root.join(READY_MARKER)
+  } else {
+    configured.to_path_buf()
+  }
 }
 
 /// Mounts still waiting for their first success. Initialized by
@@ -39,8 +64,11 @@ pub fn init(total: usize) {
 /// reports ready, and again when shutdown begins or a mount gives
 /// up for good.
 pub fn clear_marker() {
-  let path = marker_path();
-  match std::fs::remove_file(&path) {
+  clear_marker_at(&marker_path());
+}
+
+fn clear_marker_at(path: &Path) {
+  match std::fs::remove_file(path) {
     Ok(()) => info!("Removed ready marker {path:?}"),
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
     Err(e) => {
@@ -59,11 +87,22 @@ pub fn given_up() {
 
 fn write_marker() {
   let path = marker_path();
-  if let Err(e) = std::fs::write(&path, "") {
+  if let Err(e) = write_marker_at(&path) {
     warn!("Failed to write ready marker {path:?} | {e}");
   } else {
     info!("All mounts are ready | wrote ready marker {path:?}");
   }
+}
+
+/// Creates the marker's parent directories as needed: a configured
+/// path like `/run/cperiphery/ready` sits outside the mount root.
+fn write_marker_at(path: &Path) -> std::io::Result<()> {
+  if let Some(parent) = path.parent()
+    && !parent.as_os_str().is_empty()
+  {
+    std::fs::create_dir_all(parent)?;
+  }
+  std::fs::write(path, "")
 }
 
 /// One-shot readiness of a single mount. Safe to call [Token::ready]
@@ -96,5 +135,43 @@ impl Token {
         self.label
       );
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn resolves_under_mount_root_when_unconfigured() {
+    assert_eq!(
+      resolve_marker_path(Path::new(""), Path::new("/run/cicada")),
+      PathBuf::from("/run/cicada/.cicada-ready")
+    );
+    assert_eq!(
+      resolve_marker_path(
+        Path::new("/run/cperiphery/ready"),
+        Path::new("/run/cicada")
+      ),
+      PathBuf::from("/run/cperiphery/ready")
+    );
+  }
+
+  #[test]
+  fn writes_creating_parents_and_clears() {
+    let dir = std::env::temp_dir()
+      .join(format!("cicada-ready-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("state/deep/ready");
+
+    write_marker_at(&path).unwrap();
+    assert!(path.is_file());
+
+    clear_marker_at(&path);
+    assert!(!path.exists());
+    // Clearing an absent marker is fine (fresh start).
+    clear_marker_at(&path);
+
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 }

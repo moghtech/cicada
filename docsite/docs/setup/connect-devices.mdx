@@ -51,7 +51,7 @@ sudo apparmor_parser -r -W /etc/apparmor.d/docker-cicada
 />
 ```
 
-The Periphery images ship a built-in healthcheck: the container reports healthy once **every** configured mount — tmpfs, FUSE, and [environment file](../mounts.md#environment-file-mounts) — has completed its first successful sync. Point dependent containers at it with `depends_on: condition: service_healthy` so they only start once all their config files exist. (A separate `.cicada-connected` marker under the mount root tracks live Core connectivity, for operators who want a connectivity check — deliberately not part of the readiness healthcheck, since mounts keep serving their last-synced contents through an outage.)
+The Periphery images ship a built-in healthcheck: the container reports healthy once **every** configured mount — tmpfs, FUSE, and [environment file](../mounts.md#environment-file-mounts) — has completed its first successful sync. Point dependent containers at it with `depends_on: condition: service_healthy` so they only start once all their config files exist. The check tests a ready marker file that the images keep on a container-local path (`CICADA_READY_MARKER=/run/cperiphery/ready`), not under the shared mount root, so several Periphery containers bound to the same `/run/cicada` each report their own state. Core connectivity is deliberately not part of the healthcheck, since mounts keep serving their last-synced contents through an outage; device liveness is visible in the UI.
 
 ## Run the binary directly
 

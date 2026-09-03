@@ -89,11 +89,10 @@ async fn app() -> anyhow::Result<()> {
         )
       })?;
 
-    // Markers left by a previous run (an unclean exit included)
-    // must not report ready / connected while this run is still
-    // onboarding / mounting.
+    // A marker left by a previous run (an unclean exit included)
+    // must not report ready while this run is still onboarding /
+    // mounting.
     ready::clear_marker();
-    ws::clear_connected_marker();
 
     // The websocket link to Core: api traffic rides it by
     // default (transport=http mounts aside), and it carries

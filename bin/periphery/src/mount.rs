@@ -232,7 +232,16 @@ fn ensure_mount_root(
 /// configuration (eg. after moving a filesystem to a custom mount
 /// path, or removing it) can be cleaned up. Only entries recorded
 /// here are ever removed: the root may be shared with other things.
+///
+/// The file is keyed by this periphery's key fingerprint
+/// (`.cicada-mounts.<fingerprint>`): several peripheries may share
+/// one root (containers bind mounting the host's), and each must
+/// only ever prune what it created itself.
 const MOUNTS_MANIFEST: &str = ".cicada-mounts";
+
+fn manifest_name(fingerprint: &str) -> String {
+  format!("{MOUNTS_MANIFEST}.{fingerprint}")
+}
 
 /// The top level entry under `root` that `path` lives in, if any.
 fn root_entry(
@@ -247,12 +256,31 @@ fn root_entry(
     .map(|c| c.as_os_str().to_os_string())
 }
 
-/// Removes entries under the mount root which periphery created for
-/// an earlier configuration and which no configured filesystem uses
-/// any more, then records the current set. Failures are logged and
-/// retried on the next start, they never block mounting.
-fn prune_stale_mounts(root: &Path, mounts: &[Mount]) {
-  let manifest = root.join(MOUNTS_MANIFEST);
+/// Removes entries under the mount root which this periphery
+/// created for an earlier configuration and which no configured
+/// filesystem uses any more, then records the current set.
+/// Failures are logged and retried on the next start, they never
+/// block mounting.
+fn prune_stale_mounts(
+  root: &Path,
+  fingerprint: &str,
+  mounts: &[Mount],
+) {
+  // The unkeyed manifest of earlier versions is dropped rather
+  // than honored: on a shared root it recorded whichever instance
+  // wrote last, so acting on it could remove another instance's
+  // live mounts. The cost is a one-time leak of entries this
+  // instance stopped using right across the upgrade.
+  let legacy = root.join(MOUNTS_MANIFEST);
+  match std::fs::remove_file(&legacy) {
+    Ok(()) => info!(
+      "Removed pre-fingerprint mounts manifest {legacy:?} | entries it recorded are not cleaned up"
+    ),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => warn!("Failed to remove {legacy:?} | {e}"),
+  }
+
+  let manifest = root.join(manifest_name(fingerprint));
   let previous = match std::fs::read_to_string(&manifest) {
     Ok(contents) => contents
       .lines()
@@ -274,6 +302,8 @@ fn prune_stale_mounts(root: &Path, mounts: &[Mount]) {
     .iter()
     .filter_map(|mount| root_entry(root, mount.mountpoint()))
     .collect::<std::collections::BTreeSet<_>>();
+
+  warn_shared_entries(root, fingerprint, &current);
 
   let stale =
     previous.difference(&current).cloned().collect::<Vec<_>>();
@@ -307,6 +337,39 @@ fn prune_stale_mounts(root: &Path, mounts: &[Mount]) {
     .collect::<String>();
   if let Err(e) = std::fs::write(&manifest, contents) {
     warn!("Failed to write {manifest:?} | {e}");
+  }
+}
+
+/// Flags entries also recorded by another periphery's manifest
+/// under the same root: two instances syncing into one mountpoint
+/// fight over it. Only a warning, the other instance may be long
+/// gone, and its manifest is never touched.
+fn warn_shared_entries(
+  root: &Path,
+  fingerprint: &str,
+  current: &std::collections::BTreeSet<std::ffi::OsString>,
+) {
+  let Ok(entries) = std::fs::read_dir(root) else {
+    return;
+  };
+  let prefix = manifest_name("");
+  let own = manifest_name(fingerprint);
+  for entry in entries.flatten() {
+    let name = entry.file_name();
+    let Some(name) = name.to_str() else { continue };
+    if !name.starts_with(&prefix) || name == own {
+      continue;
+    }
+    let Ok(contents) = std::fs::read_to_string(entry.path()) else {
+      continue;
+    };
+    for line in contents.lines().filter(|line| !line.is_empty()) {
+      if current.contains(std::ffi::OsStr::new(line)) {
+        warn!(
+          "Mount entry {line:?} under {root:?} is also recorded by another periphery ({name}) | two instances sharing a mountpoint overwrite each other, give each its own"
+        );
+      }
+    }
   }
 }
 
@@ -438,6 +501,7 @@ pub async fn mounts() -> anyhow::Result<()> {
       ensure_mount_root(all_options, environment_options)?;
       prune_stale_mounts(
         &periphery_config().default_mount_root,
+        crate::config::key_fingerprint(),
         &mounts,
       );
       anyhow::Ok(())
@@ -591,25 +655,71 @@ mod tests {
     std::fs::create_dir_all(root.join("app2/sub")).unwrap();
     // Something periphery did not create.
     std::fs::create_dir_all(root.join("unrelated")).unwrap();
-    prune_stale_mounts(&root, &first);
+    prune_stale_mounts(&root, "aaaa", &first);
     assert!(root.join("app1").is_dir());
     assert!(root.join("unrelated").is_dir());
     assert_eq!(
-      std::fs::read_to_string(root.join(MOUNTS_MANIFEST)).unwrap(),
+      std::fs::read_to_string(root.join(manifest_name("aaaa")))
+        .unwrap(),
       "app1\napp2\n"
     );
 
     // Second start: app1 moved to a custom path, app2 dropped.
     let second = mounts(vec![options(PathBuf::from("/custom/app1"))]);
-    prune_stale_mounts(&root, &second);
+    prune_stale_mounts(&root, "aaaa", &second);
     assert!(!root.join("app1").exists());
     assert!(!root.join("app2").exists());
     // Never touched, it was not in the manifest.
     assert!(root.join("unrelated").is_dir());
     assert_eq!(
-      std::fs::read_to_string(root.join(MOUNTS_MANIFEST)).unwrap(),
+      std::fs::read_to_string(root.join(manifest_name("aaaa")))
+        .unwrap(),
       ""
     );
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn never_prunes_another_instances_entries() {
+    let root = std::env::temp_dir().join(format!(
+      "cicada-mount-root-shared-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Instance A owns app1, and a pre-fingerprint manifest lists
+    // an entry as well.
+    std::fs::create_dir_all(root.join("app1")).unwrap();
+    std::fs::create_dir_all(root.join("old")).unwrap();
+    std::fs::write(root.join(manifest_name("aaaa")), "app1\n")
+      .unwrap();
+    std::fs::write(root.join(MOUNTS_MANIFEST), "old\n").unwrap();
+
+    // Instance B starts with only app2: A's app1 and the legacy
+    // entry survive, and the legacy manifest is dropped.
+    std::fs::create_dir_all(root.join("app2")).unwrap();
+    let b = mounts(vec![options(root.join("app2"))]);
+    prune_stale_mounts(&root, "bbbb", &b);
+    assert!(root.join("app1").is_dir());
+    assert!(root.join("old").is_dir());
+    assert!(!root.join(MOUNTS_MANIFEST).exists());
+    assert_eq!(
+      std::fs::read_to_string(root.join(manifest_name("aaaa")))
+        .unwrap(),
+      "app1\n"
+    );
+    assert_eq!(
+      std::fs::read_to_string(root.join(manifest_name("bbbb")))
+        .unwrap(),
+      "app2\n"
+    );
+
+    // B drops app2: only B's own entry goes.
+    prune_stale_mounts(&root, "bbbb", &mounts(vec![]));
+    assert!(!root.join("app2").exists());
+    assert!(root.join("app1").is_dir());
 
     std::fs::remove_dir_all(&root).unwrap();
   }

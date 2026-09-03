@@ -44,7 +44,7 @@ Mountpoint resolution: with no `mount=`, the filesystem lands at `$default_mount
 
 The default mount kind syncs the filesystem contents into a **RAM-backed tmpfs**. Secrets and config exist only in memory; nothing is ever written to disk. Periphery holds a realtime websocket connection to Core, so a sync runs the moment something the mount serves changes — edits typically land on the device within a second. The `sync` interval is a reconcile safety net on top: a full sync runs at least that often to cover anything push cannot detect (an external secret provider whose state cannot be fingerprinted, a dropped notification). Every sync diffs cheap change metadata (node timestamps, and a fingerprint of the interpolation environments) and only re-reads file contents that actually changed, so syncs don't flood the [audit log](./audit-logs.md) with content reads.
 
-While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff (a full sync runs on every reconnect). Alongside the `.cicada-ready` marker, a `.cicada-connected` marker file under the mount root reflects live Core connectivity, for operators who want a connectivity healthcheck. See [Device connection](./setup/connect-devices.mdx#device-connection) for the connection model, device liveness in the UI, and tuning knobs.
+While the Core connection is down, mounts keep serving their last-synced contents, and Periphery reconnects with backoff (a full sync runs on every reconnect). See [Device connection](./setup/connect-devices.mdx#device-connection) for the connection model, device liveness in the UI, and tuning knobs.
 
 - If the mountpoint is already on a tmpfs, it is used as-is with no special privileges. The default mount root `/run/cicada` sits under `/run`, which is a tmpfs on any systemd distro — so the out-of-the-box setup needs no extra capabilities.
 - Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`.
@@ -57,7 +57,7 @@ The tmpfs lifecycle is deliberately **independent of Periphery**: an existing tm
 
 Set `clear=false` to keep contents available while Periphery is down (for services that must survive an agent outage). Sync state is then kept alongside in a `.cicada-base` file, so with `rw=true`, edits made while Periphery wasn't running are still pushed on the next start.
 
-Entries Periphery created under `default_mount_root` for filesystems that are no longer configured are cleaned up on start. They are tracked in a `.cicada-mounts` file, so nothing else in the directory is ever touched.
+Entries Periphery created under `default_mount_root` for filesystems that are no longer configured are cleaned up on start. They are tracked in a `.cicada-mounts.<fingerprint>` file, keyed by the device's public key, so nothing else in the directory is ever touched — including the mounts of other Periphery instances sharing the same root (several containers binding the host's `/run/cicada`, say). An entry recorded by two instances at once is logged as a warning on start, since they would overwrite each other's files.
 
 ### Writable mounts
 
@@ -111,6 +111,6 @@ services:
       - /run/cicada/app1/config.yaml:/etc/app/config.yaml:ro
 ```
 
-Because the tmpfs survives Periphery restarts, the container's view of the file stays stable. The Periphery images ship a built-in healthcheck that reports healthy once **every** configured mount — tmpfs, FUSE, and environment file — has completed its first successful sync, so dependent containers can gate their startup with `depends_on: condition: service_healthy` on the Periphery container.
+Because the tmpfs survives Periphery restarts, the container's view of the file stays stable. The Periphery images ship a built-in healthcheck that reports healthy once **every** configured mount — tmpfs, FUSE, and environment file — has completed its first successful sync, so dependent containers can gate their startup with `depends_on: condition: service_healthy` on the Periphery container. Outside a container, wait for the ready marker file itself: `$default_mount_root/.cicada-ready` by default, or the path set with `ready_marker`.
 
 Periphery itself also runs fine as a container. In tmpfs mode, bind the host's mount root into the container (`/run/cicada:/run/cicada`) — since `/run` is already a tmpfs, no privileges are needed. FUSE mode needs more: the `/dev/fuse` device, `CAP_SYS_ADMIN`, an AppArmor profile allowing fuse mounts, and an `rshared` bind of the mount root so mounts propagate back to the host. See [Connect Devices](./setup/connect-devices.mdx) for ready-made compose files for both modes.

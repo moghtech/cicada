@@ -28,6 +28,23 @@ pub fn periphery_keys() -> &'static RotatableKeyPair {
   })
 }
 
+/// A short, stable identifier of this periphery derived from its
+/// public key (hex prefix of its sha256). Keys per-instance state
+/// which lives in shared places, like the mounts manifest under a
+/// mount root several peripheries may share.
+pub fn key_fingerprint() -> &'static str {
+  static FINGERPRINT: OnceLock<String> = OnceLock::new();
+  FINGERPRINT.get_or_init(|| {
+    use sha2::Digest as _;
+    let public = periphery_keys().load().public.to_string();
+    sha2::Sha256::digest(public.as_bytes())
+      .iter()
+      .take(8)
+      .map(|byte| format!("{byte:02x}"))
+      .collect()
+  })
+}
+
 /// Panics on a malformed key: called once during startup (see
 /// main.rs) so a config typo fails fast at boot, instead of
 /// panicking later on a request thread mid-retry.
@@ -240,6 +257,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       default_mount_root_group: env
         .cicada_default_mount_root_group
         .unwrap_or(config.default_mount_root_group),
+      ready_marker: env
+        .cicada_ready_marker
+        .unwrap_or(config.ready_marker),
       default_sync_interval: env
         .cicada_default_sync_interval
         .unwrap_or(config.default_sync_interval),
