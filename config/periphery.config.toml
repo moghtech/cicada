@@ -227,14 +227,21 @@ default_mount_root = "/run/cicada"
 ## the container runtime bind mounting sub paths, can traverse it),
 ## unless a mount grants access to another uid (`uid=` or `allow=`),
 ## in which case `0711` (traversable but not listable) is used so
-## those users can reach their files.
+## those users can reach their files. An existing root keeps any
+## group / other execute bits it already has (another periphery
+## sharing the root may need them), and only loses read / write.
+## This default is best effort: when the root is owned by another
+## user its mode is left alone, as long as it stays writable by
+## periphery. An explicit perm is always applied, and it is an
+## error when it cannot be.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT_PERM
 ## Default: empty (`0700`, or `0711` when a mount needs it)
 # default_mount_root_perm = "0700"
 
 ## User to ensure as owner of the default mount root at startup,
 ## as a name or numeric uid. Empty leaves the owner unchanged.
-## Changing ownership to another user requires root.
+## Changing ownership to another user requires root; an already
+## matching owner is left alone.
 ## Env: CICADA_DEFAULT_MOUNT_ROOT_USER
 ## Default: empty
 # default_mount_root_user = "cicada"
@@ -255,7 +262,9 @@ default_mount_root = "/run/cicada"
 ## The path must be private to this periphery: two instances sharing
 ## one marker report each other's state. The periphery images set
 ## `CICADA_READY_MARKER=/run/cperiphery/ready`, a path local to the
-## container, and their healthcheck tests that file.
+## container, and their healthcheck tests that file (the env var wins
+## over this file, and the healthcheck only sees the env var, so in a
+## container change it with the env var).
 ## Env: CICADA_READY_MARKER
 ## Default: empty (`$default_mount_root/.cicada-ready`)
 # ready_marker = "/run/cicada/.cicada-ready"

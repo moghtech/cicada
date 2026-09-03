@@ -379,7 +379,13 @@ pub struct PeripheryConfig {
   /// the container runtime bind mounting sub paths, can traverse it),
   /// unless a mount grants access to another uid (`uid=` or `allow=`),
   /// in which case `0711` (traversable but not listable) is used so
-  /// those users can reach their files.
+  /// those users can reach their files. An existing root keeps any
+  /// group / other execute bits it already has (another periphery
+  /// sharing the root may need them), and only loses read / write.
+  /// This default is best effort: when the root is owned by another
+  /// user its mode is left alone, as long as it stays writable by
+  /// periphery. An explicit perm is always applied, and it is an
+  /// error when it cannot be.
   ///
   /// Default: empty (`0700`, or `0711` when a mount needs it)
   #[serde(default)]
@@ -387,7 +393,8 @@ pub struct PeripheryConfig {
 
   /// User to ensure as owner of the default mount root at startup,
   /// as a name or numeric uid. Empty leaves the owner unchanged.
-  /// Changing ownership to another user requires root.
+  /// Changing ownership to another user requires root; an already
+  /// matching owner is left alone.
   ///
   /// Default: empty
   #[serde(default)]

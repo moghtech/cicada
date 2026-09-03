@@ -73,6 +73,11 @@ async fn app() -> anyhow::Result<()> {
       (false, false) => info!("{:?}", config.sanitized()),
     }
 
+    // A marker left by a previous run (an unclean exit included)
+    // must not report ready while this run is still starting up,
+    // so clear it before anything below can fail.
+    ready::clear_marker();
+
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", periphery_keys().load().public);
 
@@ -88,11 +93,6 @@ async fn app() -> anyhow::Result<()> {
           "Failed to install tls crypto provider",
         )
       })?;
-
-    // A marker left by a previous run (an unclean exit included)
-    // must not report ready while this run is still onboarding /
-    // mounting.
-    ready::clear_marker();
 
     // The websocket link to Core: api traffic rides it by
     // default (transport=http mounts aside), and it carries

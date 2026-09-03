@@ -39,7 +39,7 @@ ENV CICADA_PRIVATE_KEY="file:/config/keys/cperiphery.key"
 # can wait with `depends_on: cicada-periphery: condition: service_healthy`.
 ENV CICADA_READY_MARKER="/run/cperiphery/ready"
 HEALTHCHECK --interval=30s --timeout=5s --start-period=300s --start-interval=1s \
-  CMD test -f "${CICADA_READY_MARKER}"
+  CMD test -f "${CICADA_READY_MARKER:-${CICADA_DEFAULT_MOUNT_ROOT:-/run/cicada}/.cicada-ready}"
 
 ENTRYPOINT [ "entrypoint.sh" ]
 CMD [ "cperiphery" ]

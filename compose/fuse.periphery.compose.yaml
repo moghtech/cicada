@@ -27,8 +27,6 @@ services:
     # The image's built-in healthcheck reports healthy once every
     # configured mount is served, so dependent containers can wait
     # with `depends_on: condition: service_healthy`.
-      timeout: 1s
-      retries: 3
 
 volumes:
   keys:

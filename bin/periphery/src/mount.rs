@@ -136,13 +136,11 @@ pub fn run_sync_loop(
 }
 
 /// Creates the default mount root if missing and applies the
-/// configured permissions to it.
+/// configured owner and permissions to it.
 fn ensure_mount_root(
   all_options: &[FilesystemMountOptions],
   environment_options: &[EnvironmentMountOptions],
 ) -> anyhow::Result<()> {
-  use std::os::unix::fs::PermissionsExt as _;
-
   let config = periphery_config();
   let root = &config.default_mount_root;
 
@@ -162,17 +160,15 @@ fn ensure_mount_root(
     });
 
   let perm = match config.default_mount_root_perm.trim() {
-    "" if needs_traversal => 0o711,
-    "" => 0o700,
-    configured => u32::from_str_radix(
-      configured.trim_start_matches("0o"),
-      8,
-    )
-    .with_context(|| {
-      format!(
-        "Invalid default_mount_root_perm {configured:?}, expected an octal mode like 0700"
-      )
-    })?,
+    "" => RootPerm::Default { needs_traversal },
+    configured => RootPerm::Explicit(
+      u32::from_str_radix(configured.trim_start_matches("0o"), 8)
+        .with_context(|| {
+          format!(
+            "Invalid default_mount_root_perm {configured:?}, expected an octal mode like 0700"
+          )
+        })?,
+    ),
   };
 
   let user = resolve_user(&config.default_mount_root_user)?;
@@ -182,30 +178,175 @@ fn ensure_mount_root(
   };
   let uid = user.map(|(uid, _)| uid);
 
-  std::fs::create_dir_all(root).with_context(|| {
+  let mode = apply_mount_root(root, perm, uid, gid, own_uid)?;
+
+  // An explicitly configured perm is respected, but flag it when it
+  // locks out uids that mounts were configured for.
+  if needs_traversal && mode & 0o011 == 0 {
+    warn!(
+      "Some filesystems grant access to other uids, but mode {mode:04o} does not let them traverse {root:?} | consider default_mount_root_perm = \"0711\""
+    );
+  }
+
+  Ok(())
+}
+
+/// How the mount root's permissions are decided.
+#[derive(Clone, Copy)]
+enum RootPerm {
+  /// No `default_mount_root_perm`: lock the root down, best effort.
+  Default { needs_traversal: bool },
+  /// An explicit `default_mount_root_perm`, which must be applied.
+  Explicit(u32),
+}
+
+/// The default mode for the root. A fresh root gets `0700`, or
+/// `0711` when a mount needs other uids to traverse it. An existing
+/// root keeps any group / other execute bits it already has, and
+/// only loses read and write for them: another periphery sharing
+/// the root (or the operator) may have opened traversal on purpose,
+/// and clamping it back would lock their consumers out on every
+/// restart of this one. Setuid / setgid / sticky bits are kept as
+/// well (a setgid root makes entries inherit its group, which an
+/// operator sets on purpose). Listing or writing by others is never
+/// wanted by default, so those bits always go.
+fn default_root_mode(
+  existing: Option<u32>,
+  needs_traversal: bool,
+) -> u32 {
+  let base = if needs_traversal { 0o711 } else { 0o700 };
+  base | existing.map_or(0, |mode| mode & 0o7011)
+}
+
+/// Creates `root` (and parents) if missing, locked down from the
+/// start. Returns whether this call created it: two instances
+/// starting on a fresh shared root race here, and the loser must
+/// treat the root as pre-existing.
+fn create_root(root: &Path) -> std::io::Result<bool> {
+  use std::os::unix::fs::DirBuilderExt as _;
+  let mut builder = std::fs::DirBuilder::new();
+  builder.mode(0o700);
+  match builder.create(root) {
+    Ok(()) => return Ok(true),
+    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+      return Ok(false);
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => return Err(e),
+  }
+  if let Some(parent) = root.parent() {
+    std::fs::create_dir_all(parent)?;
+  }
+  match builder.create(root) {
+    Ok(()) => Ok(true),
+    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+      Ok(false)
+    }
+    Err(e) => Err(e),
+  }
+}
+
+/// Creates `root` if missing, then ensures its owner and mode.
+/// Returns the mode the root ends up with.
+///
+/// Owner and mode are only changed when they differ, so a restart
+/// is a no-op on a root that is already right. A configured owner
+/// or an explicit perm that cannot be applied is an error; the
+/// default perm is best effort when this process does not own the
+/// root (another periphery, or the operator, created it), in which
+/// case the root must at least be writable by this process.
+fn apply_mount_root(
+  root: &Path,
+  perm: RootPerm,
+  uid: Option<u32>,
+  gid: Option<u32>,
+  own_uid: u32,
+) -> anyhow::Result<u32> {
+  use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+  let created = create_root(root).with_context(|| {
     format!("Failed to create mount root {root:?}")
   })?;
-  if uid.is_some() || gid.is_some() {
-    std::os::unix::fs::chown(root, uid, gid).with_context(|| {
+  let metadata = std::fs::metadata(root).with_context(|| {
+    format!("Failed to read metadata of mount root {root:?}")
+  })?;
+
+  let want_uid = uid.filter(|uid| *uid != metadata.uid());
+  let want_gid = gid.filter(|gid| *gid != metadata.gid());
+  let chowned = want_uid.is_some() || want_gid.is_some();
+  if chowned {
+    std::os::unix::fs::chown(root, want_uid, want_gid).with_context(|| {
       format!(
-        "Failed to set owner {}:{} on mount root {root:?} | changing ownership requires root",
+        "Failed to set owner {}:{} on mount root {root:?} (owned by {}:{}) | changing ownership requires root",
         uid.map(|uid| uid.to_string()).unwrap_or_else(|| "-".into()),
         gid.map(|gid| gid.to_string()).unwrap_or_else(|| "-".into()),
+        metadata.uid(),
+        metadata.gid(),
       )
     })?;
   }
-  // After chown, which clears setuid / setgid bits.
-  std::fs::set_permissions(
-    root,
-    std::fs::Permissions::from_mode(perm),
-  )
-  .with_context(|| {
-    format!(
-      "Failed to set permissions {perm:o} on mount root {root:?}"
-    )
-  })?;
+
+  let is_owner = own_uid == 0
+    || metadata.uid() == own_uid
+    || want_uid == Some(own_uid);
+  let current = metadata.mode() & 0o7777;
+  let target = match perm {
+    RootPerm::Explicit(mode) => mode,
+    RootPerm::Default { needs_traversal } => default_root_mode(
+      (!created).then_some(current),
+      needs_traversal,
+    ),
+  };
+
+  // Chown clears setuid / setgid bits, so re-apply after one.
+  let mode = if is_owner {
+    if created || chowned || current != target {
+      std::fs::set_permissions(
+        root,
+        std::fs::Permissions::from_mode(target),
+      )
+      .with_context(|| {
+        format!(
+          "Failed to set permissions {target:04o} on mount root {root:?}"
+        )
+      })?;
+    }
+    target
+  } else {
+    if let RootPerm::Explicit(_) = perm {
+      anyhow::bail!(
+        "Cannot apply default_mount_root_perm {target:04o} to mount root {root:?} | it is owned by uid {} and this periphery runs as uid {own_uid} | run as the owner or root, set default_mount_root_user, or use another default_mount_root",
+        metadata.uid()
+      );
+    }
+    // Best effort default: report what the root has, and refuse
+    // to continue only if it is unusable.
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes())
+      .context("default_mount_root contains a null byte")?;
+    if unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) }
+      != 0
+    {
+      anyhow::bail!(
+        "Mount root {root:?} is owned by uid {} with mode {current:04o} and is not writable by this periphery (uid {own_uid}) | provision it for this user, or use another default_mount_root",
+        metadata.uid()
+      );
+    }
+    if current & 0o066 != 0 {
+      warn!(
+        "Mount root {root:?} is owned by uid {} with mode {current:04o}, which lets other users read or write it | this periphery cannot tighten it, consider chmod {target:04o}",
+        metadata.uid()
+      );
+    } else {
+      info!(
+        "Mount root {root:?} is owned by uid {}, leaving mode {current:04o} as is",
+        metadata.uid()
+      );
+    }
+    current
+  };
+
   info!(
-    "Ensured mount root {root:?} with permissions {perm:04o}{}",
+    "Ensured mount root {root:?} with permissions {mode:04o}{}",
     match (uid, gid) {
       (None, None) => String::new(),
       (uid, gid) => format!(
@@ -216,15 +357,7 @@ fn ensure_mount_root(
     }
   );
 
-  // An explicitly configured perm is respected, but flag it when it
-  // locks out uids that mounts were configured for.
-  if needs_traversal && perm & 0o011 == 0 {
-    warn!(
-      "Some filesystems grant access to other uids, but default_mount_root_perm {perm:04o} does not let them traverse {root:?} | consider 0711"
-    );
-  }
-
-  Ok(())
+  Ok(mode)
 }
 
 /// Manifest of the top level entries periphery has created under
@@ -303,12 +436,29 @@ fn prune_stale_mounts(
     .filter_map(|mount| root_entry(root, mount.mountpoint()))
     .collect::<std::collections::BTreeSet<_>>();
 
-  warn_shared_entries(root, fingerprint, &current);
+  let others = other_manifest_entries(root, fingerprint);
+  for (entry, manifests) in &others {
+    if current.contains(entry) {
+      warn!(
+        "Mount entry {entry:?} under {root:?} is also recorded by another periphery ({}), or a previous key of this device | two instances sharing a mountpoint overwrite each other, give each its own",
+        manifests.join(", ")
+      );
+    }
+  }
 
   let stale =
     previous.difference(&current).cloned().collect::<Vec<_>>();
   for entry in stale {
     let path = root.join(&entry);
+    // Handed off: another periphery now records the entry, so it
+    // is its to keep. Just forget it here.
+    if let Some(manifests) = others.get(&entry) {
+      info!(
+        "Not removing {path:?}, it is now recorded by another periphery ({})",
+        manifests.join(", ")
+      );
+      continue;
+    }
     // Only a true NotFound skips: metadata on a dead FUSE
     // mountpoint errors (ENOTCONN), which `exists()` reports as
     // absent — such entries must still reach [remove_stale_mount]
@@ -340,17 +490,20 @@ fn prune_stale_mounts(
   }
 }
 
-/// Flags entries also recorded by another periphery's manifest
-/// under the same root: two instances syncing into one mountpoint
-/// fight over it. Only a warning, the other instance may be long
-/// gone, and its manifest is never touched.
-fn warn_shared_entries(
+/// Entries recorded by other peripheries' manifests under the same
+/// root, with the manifests recording each. Those entries are
+/// theirs: never removed here, and flagged when this instance uses
+/// them too. The other instance may be long gone (or be a previous
+/// key of this device), so this is advisory; its manifest is never
+/// touched.
+fn other_manifest_entries(
   root: &Path,
   fingerprint: &str,
-  current: &std::collections::BTreeSet<std::ffi::OsString>,
-) {
+) -> std::collections::BTreeMap<std::ffi::OsString, Vec<String>> {
+  let mut others =
+    std::collections::BTreeMap::<_, Vec<String>>::new();
   let Ok(entries) = std::fs::read_dir(root) else {
-    return;
+    return others;
   };
   let prefix = manifest_name("");
   let own = manifest_name(fingerprint);
@@ -364,13 +517,13 @@ fn warn_shared_entries(
       continue;
     };
     for line in contents.lines().filter(|line| !line.is_empty()) {
-      if current.contains(std::ffi::OsStr::new(line)) {
-        warn!(
-          "Mount entry {line:?} under {root:?} is also recorded by another periphery ({name}) | two instances sharing a mountpoint overwrite each other, give each its own"
-        );
-      }
+      others
+        .entry(std::ffi::OsString::from(line))
+        .or_default()
+        .push(name.to_string());
     }
   }
+  others
 }
 
 fn remove_stale_mount(
@@ -722,6 +875,172 @@ mod tests {
     assert!(root.join("app1").is_dir());
 
     std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn hands_off_entries_another_instance_took_over() {
+    let root = std::env::temp_dir().join(format!(
+      "cicada-mount-root-handoff-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    // A served app1, then app1 moved to B, which now records it.
+    std::fs::create_dir_all(root.join("app1")).unwrap();
+    std::fs::write(root.join("app1/config.yaml"), "live").unwrap();
+    std::fs::write(root.join(manifest_name("aaaa")), "app1\n")
+      .unwrap();
+    std::fs::write(root.join(manifest_name("bbbb")), "app1\n")
+      .unwrap();
+
+    // A restarts without app1: B's live files must survive, and
+    // A forgets the entry.
+    prune_stale_mounts(&root, "aaaa", &mounts(vec![]));
+    assert_eq!(
+      std::fs::read_to_string(root.join("app1/config.yaml")).unwrap(),
+      "live"
+    );
+    assert_eq!(
+      std::fs::read_to_string(root.join(manifest_name("aaaa")))
+        .unwrap(),
+      ""
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn default_mode_keeps_existing_traversal_bits_only() {
+    assert_eq!(default_root_mode(None, false), 0o700);
+    assert_eq!(default_root_mode(None, true), 0o711);
+    // World readable root loses listing, keeps traversal.
+    assert_eq!(default_root_mode(Some(0o755), false), 0o711);
+    assert_eq!(default_root_mode(Some(0o755), true), 0o711);
+    // Locked down root opens up when a mount needs it.
+    assert_eq!(default_root_mode(Some(0o700), true), 0o711);
+    // Group traversal set by someone else survives.
+    assert_eq!(default_root_mode(Some(0o770), false), 0o710);
+    // Special bits are the operator's, they stay.
+    assert_eq!(default_root_mode(Some(0o2775), false), 0o2711);
+    assert_eq!(default_root_mode(Some(0o1700), true), 0o1711);
+  }
+
+  #[test]
+  fn applies_root_perm_as_owner() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let own_uid = unsafe { libc::getuid() };
+    let dir = std::env::temp_dir()
+      .join(format!("cicada-root-perm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mode =
+      |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o7777;
+
+    // Fresh root: plain default.
+    let root = dir.join("fresh");
+    let got = apply_mount_root(
+      &root,
+      RootPerm::Default {
+        needs_traversal: false,
+      },
+      None,
+      None,
+      own_uid,
+    )
+    .unwrap();
+    assert_eq!((got, mode(&root)), (0o700, 0o700));
+
+    // Existing world readable root: tightened, traversal kept.
+    let root = dir.join("existing");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(
+      &root,
+      std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let got = apply_mount_root(
+      &root,
+      RootPerm::Default {
+        needs_traversal: false,
+      },
+      None,
+      None,
+      own_uid,
+    )
+    .unwrap();
+    assert_eq!((got, mode(&root)), (0o711, 0o711));
+
+    // Explicit perm applies exactly.
+    let got = apply_mount_root(
+      &root,
+      RootPerm::Explicit(0o750),
+      None,
+      None,
+      own_uid,
+    )
+    .unwrap();
+    assert_eq!((got, mode(&root)), (0o750, 0o750));
+
+    // Owner already matching: the chown is skipped, so it works
+    // without root.
+    let gid = std::fs::metadata(&root).unwrap().gid();
+    let got = apply_mount_root(
+      &root,
+      RootPerm::Explicit(0o750),
+      Some(own_uid),
+      Some(gid),
+      own_uid,
+    )
+    .unwrap();
+    assert_eq!(got, 0o750);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// Needs a root owned by another uid: only meaningful as root.
+  #[test]
+  #[ignore]
+  fn tolerates_root_owned_by_another_uid() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = std::env::temp_dir()
+      .join(format!("cicada-root-other-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Owned by nobody (65534), traversable and writable by others.
+    std::os::unix::fs::chown(&dir, Some(65534), Some(65534)).unwrap();
+    std::fs::set_permissions(
+      &dir,
+      std::fs::Permissions::from_mode(0o777),
+    )
+    .unwrap();
+
+    // Pretend to be uid 1000: default perm is best effort.
+    let got = apply_mount_root(
+      &dir,
+      RootPerm::Default {
+        needs_traversal: false,
+      },
+      None,
+      None,
+      1000,
+    )
+    .unwrap();
+    assert_eq!(got, 0o777);
+    // An explicit perm cannot be applied.
+    assert!(
+      apply_mount_root(
+        &dir,
+        RootPerm::Explicit(0o700),
+        None,
+        None,
+        1000
+      )
+      .is_err()
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 
   #[test]
