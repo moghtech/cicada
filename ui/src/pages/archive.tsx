@@ -5,12 +5,7 @@ import {
   SearchInput,
   SortableHeader,
 } from "mogh_ui";
-import {
-  useInvalidate,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Box, Button, Group, List, Menu, Text } from "@mantine/core";
@@ -311,18 +306,16 @@ export default function ArchivePage() {
     },
   });
 
-  const {
-    mutate: restoreKeyProvider,
-    isPending: restoreKeyProviderPending,
-  } = useWrite("RestoreKeyProvider", {
-    onSuccess: (provider) => {
-      notifications.show({
-        message: `Restored key provider ${provider.name}.`,
-        color: "green",
-      });
-      invalidateArchive();
-    },
-  });
+  const { mutate: restoreKeyProvider, isPending: restoreKeyProviderPending } =
+    useWrite("RestoreKeyProvider", {
+      onSuccess: (provider) => {
+        notifications.show({
+          message: `Restored key provider ${provider.name}.`,
+          color: "green",
+        });
+        invalidateArchive();
+      },
+    });
 
   const {
     mutate: restoreEncryptionKey,
@@ -377,12 +370,10 @@ export default function ArchivePage() {
   } = useWrite("DeleteFilesystemProvider", {
     onSuccess: (provider) => purged(`filesystem provider ${provider.name}`),
   });
-  const {
-    mutateAsync: purgeKeyProvider,
-    isPending: purgeKeyProviderPending,
-  } = useWrite("DeleteKeyProvider", {
-    onSuccess: (provider) => purged(`key provider ${provider.name}`),
-  });
+  const { mutateAsync: purgeKeyProvider, isPending: purgeKeyProviderPending } =
+    useWrite("DeleteKeyProvider", {
+      onSuccess: (provider) => purged(`key provider ${provider.name}`),
+    });
   const {
     mutateAsync: purgeEncryptionKey,
     isPending: purgeEncryptionKeyPending,
@@ -477,8 +468,7 @@ export default function ArchivePage() {
         return row.secrets ? (
           <Text>
             The {row.secrets} secret{row.secrets === 1 ? "" : "s"} in the
-            environment (and its mappings) will be permanently deleted with
-            it.
+            environment (and its mappings) will be permanently deleted with it.
           </Text>
         ) : (
           <Text>The environment's mappings are deleted with it.</Text>
@@ -487,15 +477,15 @@ export default function ArchivePage() {
       case "Secret Provider":
         return (
           <Text>
-            The provider's mappings are deleted with it; their environments
-            fall back to the remaining chain.
+            The provider's mappings are deleted with it; their environments fall
+            back to the remaining chain.
           </Text>
         );
       case "Filesystem Provider":
         return (
           <Text>
-            The sourced filesystems are released and become editable through
-            the API again. Their files remain.
+            The sourced filesystems are released and become editable through the
+            API again. Their files remain.
           </Text>
         );
       default:
@@ -503,16 +493,16 @@ export default function ArchivePage() {
     }
   };
 
-  // Bulk actions on the selected rows: the batch endpoint for each
+  // Batch actions on the selected rows: the batch endpoint for each
   // archived type, hit once per type present in the selection.
-  const bulkRestoreNodes = useWrite("BatchRestoreNodes").mutateAsync;
-  const bulkRestores: Record<
+  const batchRestoreNodes = useWrite("BatchRestoreNodes").mutateAsync;
+  const batchRestores: Record<
     ArchivedType,
     (params: { ids: string[] }) => Promise<unknown>
   > = {
     Filesystem: useWrite("BatchRestoreFilesystems").mutateAsync,
-    Folder: bulkRestoreNodes,
-    File: bulkRestoreNodes,
+    Folder: batchRestoreNodes,
+    File: batchRestoreNodes,
     Environment: useWrite("BatchRestoreEnvironments").mutateAsync,
     Secret: useWrite("BatchRestoreSecrets").mutateAsync,
     "Secret Provider": useWrite("BatchRestoreSecretProviders").mutateAsync,
@@ -521,11 +511,11 @@ export default function ArchivePage() {
     "Key Provider": useWrite("BatchRestoreKeyProviders").mutateAsync,
     "Encryption Key": useWrite("BatchRestoreEncryptionKeys").mutateAsync,
   };
-  const bulkPurgeNodes = useWrite("BatchDeleteNodes").mutateAsync;
-  const bulkPurges: typeof bulkRestores = {
+  const batchDeleteNodes = useWrite("BatchDeleteNodes").mutateAsync;
+  const batchDeletes: typeof batchRestores = {
     Filesystem: useWrite("BatchDeleteFilesystems").mutateAsync,
-    Folder: bulkPurgeNodes,
-    File: bulkPurgeNodes,
+    Folder: batchDeleteNodes,
+    File: batchDeleteNodes,
     Environment: useWrite("BatchDeleteEnvironments").mutateAsync,
     Secret: useWrite("BatchDeleteSecrets").mutateAsync,
     "Secret Provider": useWrite("BatchDeleteSecretProviders").mutateAsync,
@@ -535,7 +525,7 @@ export default function ArchivePage() {
     "Encryption Key": useWrite("BatchDeleteEncryptionKeys").mutateAsync,
   };
 
-  /** Cross-type order for bulk actions: providers restore before
+  /** Cross-type order for batch actions: providers restore before
    * their dependents (an encryption key restore requires its key
    * provider active). Purges reuse the order, though theirs is
    * order-independent (already-cascaded ids are tolerated).
@@ -559,16 +549,16 @@ export default function ArchivePage() {
     () => rows.filter((row) => selected[row.id]),
     [rows, selected],
   );
-  const [bulkPending, setBulkPending] = useState(false);
-  const bulk = async (
-    endpoints: typeof bulkRestores,
+  const [batchPending, setBatchPending] = useState(false);
+  const batch = async (
+    endpoints: typeof batchRestores,
     message: (count: number) => string,
   ) => {
     const byType = new Map<ArchivedType, string[]>();
     for (const row of selectedRows) {
       byType.set(row.type, [...(byType.get(row.type) ?? []), row.id]);
     }
-    setBulkPending(true);
+    setBatchPending(true);
     try {
       for (const type of TYPE_ORDER) {
         const ids = byType.get(type);
@@ -589,7 +579,7 @@ export default function ArchivePage() {
       // The failing request already raised its own notification;
       // the invalidation below picks up whatever went through.
     } finally {
-      setBulkPending(false);
+      setBatchPending(false);
       invalidateArchive();
     }
   };
@@ -617,12 +607,12 @@ export default function ArchivePage() {
         <Group>
           <Button
             onClick={() =>
-              bulk(
-                bulkRestores,
+              batch(
+                batchRestores,
                 (count) => `Restored ${count} item${count === 1 ? "" : "s"}.`,
               )
             }
-            loading={bulkPending}
+            loading={batchPending}
             disabled={!selectedRows.length}
             leftSection={<ICONS.Restore size="1rem" />}
             variant="light"
@@ -648,13 +638,13 @@ export default function ArchivePage() {
               </>
             }
             onConfirm={() =>
-              bulk(
-                bulkPurges,
+              batch(
+                batchDeletes,
                 (count) =>
                   `Permanently deleted ${count} item${count === 1 ? "" : "s"}.`,
               )
             }
-            loading={bulkPending}
+            loading={batchPending}
             disabled={!selectedRows.length}
           />
           <SearchInput value={search} onSearch={setSearch} />
