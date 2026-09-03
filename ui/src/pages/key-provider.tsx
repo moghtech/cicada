@@ -25,7 +25,7 @@ import {
 } from "mogh_ui";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 
@@ -211,7 +211,8 @@ export default function KeyProviderPage() {
                 <InfoRow label="Bootstrap Key">
                   <Group gap="md" wrap="nowrap" align="center">
                     {isAdmin && !archived ? (
-                      <EncryptionKeySelector
+                      <ResourceSelector
+                        type="EncryptionKey"
                         selected={provider.encryption_key ?? undefined}
                         onSelect={(encryption_key) =>
                           updateProviderEncryptionKey({

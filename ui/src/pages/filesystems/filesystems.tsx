@@ -8,9 +8,10 @@ import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
-import { Anchor, Badge, Group, List, Text } from "@mantine/core";
+import { Badge, Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
+import { Link } from "react-router-dom";
 
 export default function FilesystemsPage() {
   useSetTitle("Filesystems");
@@ -171,15 +172,16 @@ function SourceCell({ filesystem }: { filesystem: Types.FilesystemRecord }) {
   return (
     <Group gap="xs" wrap="nowrap">
       {url ? (
-        <Anchor
-          href={url}
+        <Text
+          component={Link}
+          to={url}
           target="_blank"
           rel="noreferrer"
           size="sm"
           onClick={(e) => e.stopPropagation()}
         >
           {label}
-        </Anchor>
+        </Text>
       ) : (
         <Text size="sm">{label}</Text>
       )}

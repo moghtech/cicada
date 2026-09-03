@@ -16,7 +16,7 @@ import {
   PageGuard,
 } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
-import EnvironmentSelector from "@/components/environment-selector";
+import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmSecretSave from "@/components/confirm-secret-save";
@@ -148,7 +148,8 @@ export default function SecretPage() {
                 data={data}
                 setEdit={setEdit}
               />
-              <EnvironmentSelector
+              <ResourceSelector
+                type="Environment"
                 selected={secret.environment}
                 onSelect={(environment) =>
                   updateSecret({ id: secret.id, environment })

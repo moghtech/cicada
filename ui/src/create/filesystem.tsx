@@ -1,5 +1,4 @@
-import EncryptionKeySelector from "@/components/encryption-key-selector";
-import FilesystemProviderSelector from "@/components/filesystem-provider-selector";
+import ResourceSelector from "@/components/resource-selector";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
   ActionIcon,
@@ -177,12 +176,13 @@ function CreateFilesystemForm({
         placeholder="Enter name"
         key={form.key("name")}
       />
-      <EncryptionKeySelector
+      <ResourceSelector
+        type="EncryptionKey"
         label="Default Encryption Key"
         selected={form.getValues().encryption_key || undefined}
         onSelect={(id) => form.setFieldValue("encryption_key", id)}
         withinPortal={false}
-        autoSelectDefault
+        autoSelect="default"
       />
       <Select
         {...form.getInputProps("source_mode")}
@@ -204,11 +204,12 @@ function CreateFilesystemForm({
       />
       {sourceMode === "Git" && (
         <>
-          <FilesystemProviderSelector
+          <ResourceSelector
+            type="FilesystemProvider"
             label="Filesystem Provider"
             selected={form.getValues().provider || undefined}
             onSelect={(id) => form.setFieldValue("provider", id)}
-            autoSelectFirst
+            autoSelect="first"
             withinPortal={false}
             targetProps={{ variant: "default", w: "100%" }}
           />

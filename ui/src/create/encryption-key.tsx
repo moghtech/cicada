@@ -6,7 +6,7 @@ import {
   kindInitialValues,
   kindValidators,
 } from "@/kinds/encryption-key";
-import KeyProviderSelector from "@/components/key-provider-selector";
+import ResourceSelector from "@/components/resource-selector";
 import {
   ActionIcon,
   Button,
@@ -254,13 +254,15 @@ function CreateEncryptionKeyForm({
       )}
       {KindModule && (
         <>
-          <KeyProviderSelector
+          <ResourceSelector
+            type="KeyProvider"
             label="Key Provider"
             kind={KindModule.providerKind}
             selected={form.getValues().provider || undefined}
             onSelect={(id) => form.setFieldValue("provider", id)}
-            autoSelectFirst
+            autoSelect="first"
             placeholder={`Select ${KindModule.providerKind} provider`}
+            emptyText={`No ${KindModule.providerKind} providers.`}
             withinPortal={false}
           />
           {KindModule.Fields && <KindModule.Fields form={form} />}

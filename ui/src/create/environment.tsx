@@ -1,4 +1,4 @@
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceSelector from "@/components/resource-selector";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { Button, Popover, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
@@ -76,12 +76,13 @@ function CreateEnvironmentForm({ close }: { close: () => void }) {
         placeholder="Enter description"
         key={form.key("description")}
       />
-      <EncryptionKeySelector
+      <ResourceSelector
+        type="EncryptionKey"
         label="Encryption Key"
         selected={form.getValues().encryption_key}
         onSelect={(id) => form.setFieldValue("encryption_key", id)}
         withinPortal={false}
-        autoSelectDefault
+        autoSelect="default"
       />
       <Button
         leftSection={<Plus size="1rem" />}

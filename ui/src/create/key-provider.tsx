@@ -9,7 +9,7 @@ import {
   kindSecretFields,
   kindValidators,
 } from "@/kinds/key-provider";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceSelector from "@/components/resource-selector";
 import {
   ActionIcon,
   Button,
@@ -241,13 +241,15 @@ function CreateKeyProviderForm({
         comboboxProps={{ withinPortal: false }}
       />
       {credentialSource === "Database" && (
-        <EncryptionKeySelector
+        <ResourceSelector
+          type="EncryptionKey"
           label="Bootstrap Key"
           // description="Choose a local key to encrypt the credential"
           selected={form.getValues().encryption_key || undefined}
           onSelect={(id) => form.setFieldValue("encryption_key", id)}
           kinds={[Types.EncryptionKeyKind.Disk, Types.EncryptionKeyKind.Memory]}
           placeholder="Local key to encrypt the credential"
+          autoSelect="default"
           withinPortal={false}
         />
       )}

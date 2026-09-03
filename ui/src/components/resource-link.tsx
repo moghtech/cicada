@@ -151,7 +151,7 @@ export default function ResourceLink({
   return (
     <Group
       renderRoot={(props) => <Link to={link(type, id)} {...props} />}
-      gap="xs"
+      gap="0.5rem"
       wrap="nowrap"
       w="fit-content"
       className="hover-underline"

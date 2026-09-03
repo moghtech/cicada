@@ -4,8 +4,7 @@ import {
   mappingPathInput,
   validateMappingPath,
 } from "@/kinds/secret-provider";
-import EnvironmentSelector from "@/components/environment-selector";
-import SecretProviderSelector from "@/components/secret-provider-selector";
+import ResourceSelector from "@/components/resource-selector";
 import {
   useInvalidate,
   useRead,
@@ -249,7 +248,8 @@ function Config({
       <Stack gap="md" maw={{ base: "100%", sm: 600 }}>
         {editable ? (
           <>
-            <EnvironmentSelector
+            <ResourceSelector
+              type="Environment"
               label="Environment"
               selected={environment}
               onSelect={(environment) => setEdit({ ...edit, environment })}
@@ -264,7 +264,8 @@ function Config({
                 setEdit({ ...edit, position: Number(value) || 0 })
               }
             />
-            <SecretProviderSelector
+            <ResourceSelector
+              type="SecretProvider"
               label="Provider"
               selected={provider}
               onSelect={(provider) => setEdit({ ...edit, provider })}

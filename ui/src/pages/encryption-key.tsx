@@ -7,8 +7,7 @@ import {
   kindProviderKind,
 } from "@/kinds/encryption-key";
 import CheckpointLink from "@/components/checkpoint-link";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
-import KeyProviderSelector from "@/components/key-provider-selector";
+import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import {
   useInvalidate,
@@ -261,7 +260,8 @@ export default function EncryptionKeyPage() {
                       id={encryptionKey.provider}
                     />
                     {isAdmin && !archived && (
-                      <KeyProviderSelector
+                      <ResourceSelector
+                        type="KeyProvider"
                         kind={kindProviderKind(encryptionKey.kind)}
                         selected={encryptionKey.provider}
                         onSelect={(provider) =>
@@ -272,6 +272,7 @@ export default function EncryptionKeyPage() {
                           })
                         }
                         placeholder="Move to another provider"
+                        emptyText={`No ${kindProviderKind(encryptionKey.kind)} providers.`}
                         targetProps={{
                           w: { base: "100%", xs: 260 },
                           variant: "light",
@@ -604,7 +605,8 @@ function BulkMove({
     >
       <Group gap="md">
         <Text w="16rem">Move everything on this key to:</Text>
-        <EncryptionKeySelector
+        <ResourceSelector
+          type="EncryptionKey"
           selected={target}
           onSelect={setTarget}
           placeholder="Select target key"
@@ -624,7 +626,8 @@ function BulkMove({
       </Group>
       <Group gap="md">
         <Text w="16rem">Move everything onto this key from:</Text>
-        <EncryptionKeySelector
+        <ResourceSelector
+          type="EncryptionKey"
           selected={source}
           onSelect={setSource}
           placeholder="Select source key"

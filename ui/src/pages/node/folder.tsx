@@ -20,7 +20,7 @@ import { Types } from "cicada_client";
 import { useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import InterpolationModeSelector from "@/components/interpolation-mode-selector";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import NodeLink from "@/components/node-link";
@@ -29,7 +29,6 @@ import { useNodeContextMenu } from "@/components/node-context-menu";
 import { nodeDragSourceProps, nodeDropTargetProps } from "@/lib/node-drag";
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import FilesystemProviderSelector from "@/components/filesystem-provider-selector";
 
 /** Marks a pending "back to Local" in the filesystem config
  * draft (the record's provider field has no null); the save
@@ -433,7 +432,8 @@ const FolderPage = ({
                         label="Git Provider"
                         description="The git provider for the repository containing the files."
                       >
-                        <FilesystemProviderSelector
+                        <ResourceSelector
+                          type="FilesystemProvider"
                           selected={provider}
                           onSelect={(provider) => set({ provider })}
                           targetProps={{
@@ -476,9 +476,11 @@ const FolderPage = ({
                       label="Encryption Key"
                       description="The filesystem-wide encryption key. Every file encrypts under this key; saving a change rotates all files (and their checkpoints) onto it."
                     >
-                      <EncryptionKeySelector
+                      <ResourceSelector
+                        type="EncryptionKey"
                         selected={encryption_key || undefined}
                         onSelect={(encryption_key) => set({ encryption_key })}
+                        autoSelect="default"
                         targetProps={{ w: { base: "100%", sm: "400" } }}
                       />
                     </ConfigItem>

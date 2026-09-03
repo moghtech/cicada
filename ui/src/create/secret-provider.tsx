@@ -6,7 +6,7 @@ import {
   KIND_MODULES,
   kindValidators,
 } from "@/kinds/secret-provider";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceSelector from "@/components/resource-selector";
 import {
   ActionIcon,
   Button,
@@ -255,11 +255,12 @@ function CreateSecretProviderForm({
             placeholder={KindModule?.credential.inlinePlaceholder}
             key={form.key("credential")}
           />
-          <EncryptionKeySelector
+          <ResourceSelector
+            type="EncryptionKey"
             label="Credential Encryption Key"
             selected={form.getValues().encryption_key || undefined}
             onSelect={(id) => form.setFieldValue("encryption_key", id)}
-            autoSelectDefault
+            autoSelect="default"
             withinPortal={false}
           />
         </>

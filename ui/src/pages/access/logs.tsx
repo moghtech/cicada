@@ -275,7 +275,7 @@ export default function LogsPage() {
               const Icon = ACTOR_ICONS[row.original.actor.kind];
               return (
                 <Tooltip label={row.original.actor.id} openDelay={500}>
-                  <Group gap="xs" wrap="nowrap" w="fit-content">
+                  <Group gap="0.5rem" wrap="nowrap" w="fit-content">
                     <Icon size="1rem" />
                     <Text>{row.original.actor.name}</Text>
                   </Group>

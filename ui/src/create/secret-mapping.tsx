@@ -5,8 +5,7 @@ import {
   mappingPathInput,
   validateMappingPath,
 } from "@/kinds/secret-provider";
-import SecretProviderSelector from "@/components/secret-provider-selector";
-import EnvironmentSelector from "@/components/environment-selector";
+import ResourceSelector from "@/components/resource-selector";
 import {
   ActionIcon,
   Button,
@@ -201,7 +200,8 @@ function CreateSecretMappingForm({
         key={form.key("name")}
       />
       {!lockedEnvironment && (
-        <EnvironmentSelector
+        <ResourceSelector
+          type="Environment"
           label="Environment"
           description="The environment the mapping serves. Names no local secret resolves fall through the environment's mappings in position order."
           selected={form.getValues().environment || undefined}
@@ -219,7 +219,8 @@ function CreateSecretMappingForm({
         min={0}
         key={form.key("position")}
       />
-      <SecretProviderSelector
+      <ResourceSelector
+        type="SecretProvider"
         label="Provider"
         selected={provider || undefined}
         onSelect={(id) => {

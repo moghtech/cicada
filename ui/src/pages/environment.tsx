@@ -12,7 +12,7 @@ import { Types } from "cicada_client";
 import { EntityHeader, EntityPage, PageGuard, Section } from "mogh_ui";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import { InfoRow } from "@/components/info-row";
 import SecretsPage from "@/pages/secrets/secrets";
@@ -160,7 +160,8 @@ function Config({
       <Group align="end" gap="md" wrap="wrap">
         {editable ? (
           <Group>
-            <EncryptionKeySelector
+            <ResourceSelector
+              type="EncryptionKey"
               selected={newKey ?? environment.encryption_key}
               onSelect={setNewKey}
               targetProps={{

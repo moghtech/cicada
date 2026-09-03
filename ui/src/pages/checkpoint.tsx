@@ -15,10 +15,9 @@ import {
   PageGuard,
 } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceSelector from "@/components/resource-selector";
 import ConfirmFileSave from "@/components/confirm-file-save";
 import { useState } from "react";
-import CheckpointSelector from "@/components/checkpoint-selector";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmSecretSave from "@/components/confirm-secret-save";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
@@ -207,7 +206,8 @@ export default function CheckpointPage() {
                   restore
                 />
               ))}
-            <EncryptionKeySelector
+            <ResourceSelector
+              type="EncryptionKey"
               selected={checkpoint.encryption_key}
               onSelect={(encryption_key) =>
                 updateCheckpointEncryptionKey({
@@ -220,7 +220,8 @@ export default function CheckpointPage() {
                 loading: updateEncryptionKeyPending,
               }}
             />
-            <CheckpointSelector
+            <ResourceSelector
+              type="Checkpoint"
               target={checkpoint.target}
               selected={compare}
               onSelect={setCompare}
@@ -229,6 +230,7 @@ export default function CheckpointPage() {
                 w: { base: "100%", xs: 260 },
               }}
               excludeId={checkpoint.id}
+              clearable
             />
           </Group>
 

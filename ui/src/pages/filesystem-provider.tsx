@@ -23,7 +23,7 @@ import { EntityHeader, EntityPage, PageGuard, Section } from "mogh_ui";
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 
 export default function FilesystemProviderPage() {
@@ -227,7 +227,8 @@ export default function FilesystemProviderPage() {
               {provider.credential_set && (
                 <InfoRow label="Credential Encryption Key">
                   {isAdmin && !archived ? (
-                    <EncryptionKeySelector
+                    <ResourceSelector
+                      type="EncryptionKey"
                       selected={provider.encryption_key ?? undefined}
                       onSelect={(encryption_key) =>
                         updateProviderEncryptionKey({
@@ -307,7 +308,7 @@ function TestRepository({
             Lists the remote's refs for a repository on this provider,
             verifying the endpoint, credential and repository.
           </Text>
-          <Group gap="xs" wrap="nowrap">
+          <Group gap="0.5rem" wrap="nowrap">
             <TextInput
               value={repo}
               onChange={(e) => {

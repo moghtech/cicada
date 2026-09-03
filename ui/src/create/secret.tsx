@@ -1,5 +1,4 @@
-import EncryptionKeySelector from "@/components/encryption-key-selector";
-import EnvironmentSelector from "@/components/environment-selector";
+import ResourceSelector from "@/components/resource-selector";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
 import {
   Button,
@@ -132,7 +131,8 @@ function CreateSecretForm({
         key={form.key("name")}
       />
       {!lockedEnvironment && (
-        <EnvironmentSelector
+        <ResourceSelector
+          type="Environment"
           label="Environment"
           description="A secret name must be unique within an environment."
           selected={environment || undefined}
@@ -154,12 +154,13 @@ function CreateSecretForm({
             placeholder="Enter environment name"
             key={form.key("new_environment")}
           />
-          <EncryptionKeySelector
+          <ResourceSelector
+            type="EncryptionKey"
             label="Environment Encryption Key"
             selected={form.getValues().encryption_key}
             onSelect={(id) => form.setFieldValue("encryption_key", id)}
             withinPortal={false}
-            autoSelectDefault
+            autoSelect="default"
           />
         </>
       )}

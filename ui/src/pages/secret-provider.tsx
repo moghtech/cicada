@@ -23,7 +23,7 @@ import {
 } from "mogh_ui";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
-import EncryptionKeySelector from "@/components/encryption-key-selector";
+import ResourceSelector from "@/components/resource-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 
 export default function SecretProviderPage() {
@@ -199,7 +199,8 @@ export default function SecretProviderPage() {
               {provider.credential_set && (
                 <InfoRow label="Credential Encryption Key">
                   {isAdmin && !archived ? (
-                    <EncryptionKeySelector
+                    <ResourceSelector
+                      type="EncryptionKey"
                       selected={provider.encryption_key ?? undefined}
                       onSelect={(encryption_key) =>
                         updateProviderEncryptionKey({
