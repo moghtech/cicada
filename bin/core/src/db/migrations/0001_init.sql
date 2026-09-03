@@ -237,6 +237,11 @@ CREATE TABLE devices (
   public_key  TEXT NOT NULL UNIQUE,
   enabled     BOOLEAN NOT NULL DEFAULT FALSE,
   groups      TEXT[] NOT NULL DEFAULT '{}',
+  -- Liveness for the websocket api: when the device last had a
+  -- live connection (last inbound frame, flushed periodically while
+  -- connected and at connect / disconnect). Telemetry, not config:
+  -- see the devices_updated_at trigger.
+  last_seen_at TIMESTAMPTZ,
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );
@@ -813,6 +818,12 @@ CREATE INDEX logs_target ON logs(target_id, created_at DESC)
 CREATE INDEX logs_target_filesystem
   ON logs(target_filesystem, created_at DESC)
   WHERE target_filesystem IS NOT NULL;
+-- Serves the server-side Method sort (method, then created_at DESC
+-- / id DESC within a method). Logs is the one table that grows
+-- without bound, so without this every Method-sorted page is a full
+-- scan + top-N sort. Matches the ascending sort exactly; the
+-- descending direction pays a cheap per-method incremental sort.
+CREATE INDEX logs_method ON logs (method, created_at DESC);
 
 -- Serves the terms filter, see the trigram indexes note up top.
 CREATE INDEX logs_search_trgm
@@ -857,18 +868,78 @@ CREATE TRIGGER api_keys_updated_at
 CREATE TRIGGER api_tokens_updated_at
   BEFORE UPDATE ON api_tokens
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+-- devices.last_seen_at is liveness telemetry, not a config change:
+-- writes touching only it must not bump updated_at (which the UI
+-- and audit trail read as "when the device was last modified").
+-- Whitelists the config columns.
+CREATE FUNCTION devices_bump_updated_at() RETURNS trigger
+LANGUAGE plpgsql AS
+$$
+BEGIN
+  IF ROW(NEW.name, NEW.public_key, NEW.enabled, NEW.groups)
+     IS DISTINCT FROM
+     ROW(OLD.name, OLD.public_key, OLD.enabled, OLD.groups)
+  THEN
+    NEW.updated_at = now();
+  END IF;
+  RETURN NEW;
+END
+$$;
+
 CREATE TRIGGER devices_updated_at
   BEFORE UPDATE ON devices
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION devices_bump_updated_at();
 CREATE TRIGGER onboarding_keys_updated_at
   BEFORE UPDATE ON onboarding_keys
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+-- Sync status stamps (filesystems.synced_commit / last_sync /
+-- last_error, filesystem_providers.last_sync) are telemetry, not
+-- config: the provider poll writes them every cycle, and an
+-- unconditional bump would make "last modified" lie for sourced
+-- filesystems and their providers (cf. devices.last_seen_at).
+--
+-- Unlike the devices config-column whitelist, these compare the
+-- row MINUS the status columns, so a future config column bumps
+-- updated_at by default and only new status columns need adding
+-- to the exclusion.
+CREATE FUNCTION filesystem_providers_bump_updated_at()
+RETURNS trigger
+LANGUAGE plpgsql AS
+$$
+BEGIN
+  IF to_jsonb(NEW) - 'updated_at' - 'last_sync'
+     IS DISTINCT FROM
+     to_jsonb(OLD) - 'updated_at' - 'last_sync'
+  THEN
+    NEW.updated_at = now();
+  END IF;
+  RETURN NEW;
+END
+$$;
+
 CREATE TRIGGER filesystem_providers_updated_at
   BEFORE UPDATE ON filesystem_providers
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION filesystem_providers_bump_updated_at();
+
+CREATE FUNCTION filesystems_bump_updated_at() RETURNS trigger
+LANGUAGE plpgsql AS
+$$
+BEGIN
+  IF to_jsonb(NEW) - 'updated_at' - 'synced_commit'
+       - 'last_sync' - 'last_error'
+     IS DISTINCT FROM
+     to_jsonb(OLD) - 'updated_at' - 'synced_commit'
+       - 'last_sync' - 'last_error'
+  THEN
+    NEW.updated_at = now();
+  END IF;
+  RETURN NEW;
+END
+$$;
+
 CREATE TRIGGER filesystems_updated_at
   BEFORE UPDATE ON filesystems
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION filesystems_bump_updated_at();
 CREATE TRIGGER nodes_updated_at
   BEFORE UPDATE ON nodes
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();

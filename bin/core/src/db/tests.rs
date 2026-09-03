@@ -59,7 +59,7 @@ async fn environment(name: &str) -> EnvironmentId {
   }
 }
 
-/// Device liveness + websocket surfaces: the 0002 trigger (only
+/// Device liveness + websocket surfaces: the devices trigger (only
 /// config changes bump updated_at), last_seen monotonicity, the
 /// live-connection overlay on the read api, and SendDeviceCommand
 /// delivery semantics.
@@ -90,7 +90,7 @@ async fn devices_suite() {
   .await
   .unwrap();
 
-  // ==== migration 0002: last_seen writes stay invisible ====
+  // ==== devices trigger: last_seen writes stay invisible ====
 
   // Fixed second-precision stamps round-trip TIMESTAMPTZ exactly.
   let t0 =

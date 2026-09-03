@@ -38,7 +38,10 @@ table, each file checksummed.
   `updated_at` is bumped by the `bump_updated_at` trigger on every
   UPDATE — queries cannot forget it (it is user-visible: periphery
   surfaces node `updated_at` as file mtime). New tables with
-  timestamps must add the trigger in their migration.
+  timestamps must add the trigger in their migration. Tables that
+  carry telemetry columns (`devices.last_seen_at`, the filesystem /
+  filesystem provider sync stamps) use a per-table variant that
+  skips the bump when only those columns change.
 - **Data envelopes stay out of list queries**: tables with encrypted
   envelopes (nodes, secrets, checkpoints) have `*_LIST_COLS` column
   lists in `db/row.rs` — list/search selects must use them instead
