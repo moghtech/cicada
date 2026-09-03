@@ -23,9 +23,9 @@ RUN cargo build -p cicada_core --release && \
 FROM node:26-alpine AS ui-builder
 WORKDIR /builder
 COPY ./ui ./ui
-COPY ./client/ts ./client
-RUN cd client && yarn && yarn build && yarn link
-RUN cd ui && yarn link cicada_client && yarn && yarn build
+COPY ./client/ts ./client/ts
+RUN cd client/ts && npm ci && npm run build
+RUN cd ui && npm ci && npm run build
 
 # Copy binaries to distroless base
 FROM gcr.io/distroless/cc

@@ -1,19 +1,19 @@
 [dev-docsite]
 alias = "dd"
 description = "starts the documentation site in dev mode"
-cmd = "yarn && yarn start"
+cmd = "npm i && npm run start"
 
 [build-docsite]
 alias = "bd"
 description = "builds the documentation site"
-cmd = "yarn && yarn build"
+cmd = "npm i && npm run build"
 
 [serve-docsite]
 alias = "sd"
 description = "builds and serves the built documentation site"
 after = ["build-docsite"]
-cmd = "yarn serve"
+cmd = "npm run serve"
 
 [publish-docsite]
 description = "publishes the documentation site to github pages"
-cmd = "yarn && yarn deploy"
+cmd = "npm i && npm run deploy"

@@ -15,6 +15,10 @@ export default mergeConfig(
       // `--localstorage-file` non-functional) `localStorage` global,
       // which would shadow jsdom's in the workers.
       execArgv: ["--no-experimental-webstorage"],
+      // mogh_ui's dist uses directory imports (`export * from "./auth"`),
+      // which Node's native ESM loader rejects when vitest externalizes the
+      // package from node_modules. Inline it so Vite resolves it instead.
+      server: { deps: { inline: ["mogh_ui"] } },
     },
   }),
 );

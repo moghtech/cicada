@@ -1,7 +1,7 @@
 [dev-ui]
 alias = "du"
-cmd = "yarn dev"
+cmd = "npm run dev"
 
 [build-ui]
 alias = "bu"
-cmd = "yarn build"
+cmd = "npm run build"

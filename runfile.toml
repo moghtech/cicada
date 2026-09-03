@@ -16,21 +16,21 @@ description = "runs periphery in container"
 path = ".dev"
 cmd = "docker compose run -it --pull=always --rm --remove-orphans cicada"
 
-[yarn-install]
-alias = "yi"
-description = "downloads latest javacript dependencies for client and frontend"
+[npm-install]
+alias = "ni"
+description = "installs javascript dependencies for client and frontend"
 cmd = """
-cd client/ts && yarn &&
-cd ../../ui && yarn
+cd client/ts && npm install &&
+cd ../../ui && npm install
 """
 
 [gen-client]
 alias = "gc"
 description = "generates typescript types and build the ts client"
-after = "yarn-install"
+after = "npm-install"
 cmd = """
 node ./client/ts/generate_types.mjs && \
-cd ./client/ts && yarn build"""
+cd ./client/ts && npm run build"""
 
 [build-cicada]
 alias = "bc"

@@ -12,7 +12,6 @@ Running Cicada from [source](https://github.com/moghtech/cicada) requires:
     * On Debian/Ubuntu: `apt install build-essential pkg-config libssl-dev` required to build the rust source.
 * Web UI
     * [Node](https://nodejs.org/en) >= 18.18 + NPM
-        * [Yarn](https://yarnpkg.com/) - (Tip: use `corepack enable` after installing `node` to use `yarn`)
     * [typeshare](https://github.com/1password/typeshare)
     * [Deno](https://deno.com/) >= 2.0.2
 
@@ -94,7 +93,7 @@ run dev-periphery  # CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p 
 ```
 
 ```sh
-cd ui && yarn dev  # Start the UI in dev (watch) mode
+cd ui && npm install && npm run dev  # Start the UI in dev (watch) mode
 ```
 
 Once everything is running, open `http://localhost:5173` and create a user account.

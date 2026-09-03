@@ -3,15 +3,15 @@ FROM node:26-alpine AS builder
 WORKDIR /builder
 
 COPY ./ui ./ui
-COPY ./client/ts ./client
+COPY ./client/ts ./client/ts
 
 # Optionally specify a specific Cicada host.
 ARG VITE_CICADA_HOST=""
 ENV VITE_CICADA_HOST=$VITE_CICADA_HOST
 
-# Build and link the client
-RUN cd client && yarn && yarn build && yarn link
-RUN cd ui && yarn link cicada_client && yarn && yarn build
+# Build the client, then the ui (which depends on it via file:../client/ts)
+RUN cd client/ts && npm ci && npm run build
+RUN cd ui && npm ci && npm run build
 
 # Copy just the static ui to scratch image
 FROM scratch
