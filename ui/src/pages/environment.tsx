@@ -15,8 +15,8 @@ import ConfirmDelete from "@/components/confirm-delete";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import { InfoRow } from "@/components/info-row";
-import SecretsPage from "@/pages/secrets/secrets";
-import SecretMappingsTable from "@/pages/secrets/mappings";
+import SecretsTable from "@/pages/environments/secrets";
+import SecretMappingsTable from "@/pages/environments/mappings";
 import { useState } from "react";
 
 export default function EnvironmentPage() {
@@ -60,7 +60,7 @@ export default function EnvironmentPage() {
           message: "Environment deleted.",
           color: "green",
         });
-        nav("/secrets?tab=environments");
+        nav("/environments?tab=environments");
       },
     },
   );
@@ -73,7 +73,10 @@ export default function EnvironmentPage() {
       error={!environment ? "Environment could not be found." : undefined}
     >
       {environment && (
-        <EntityPage title={environment.name} backTo="/secrets?tab=environments">
+        <EntityPage
+          title={environment.name}
+          backTo="/environments?tab=environments"
+        >
           <EntityHeader
             name={environment.name}
             state="Environment"
@@ -116,7 +119,7 @@ export default function EnvironmentPage() {
             description="The local secrets in the environment. Interpolation resolves them first, before the external secret mapping chain below."
             mt="md"
           >
-            <SecretsPage environment={environment.id} />
+            <SecretsTable environment={environment.id} />
           </Section>
 
           <Section

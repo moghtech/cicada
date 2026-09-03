@@ -18,18 +18,19 @@ export default function HomePage() {
     description: string;
   }[] = [
     {
+      title: "Environments",
+      icon: ICONS.Environment,
+      path: "/environments",
+      count: counts?.environments,
+      description:
+        "Manage secret environments and external secret providers",
+    },
+    {
       title: "Filesystems",
       icon: ICONS.Filesystem,
       path: "/filesystems",
       count: counts?.filesystems,
       description: "Manage filesystems, browse files, and sync from git",
-    },
-    {
-      title: "Secrets",
-      icon: ICONS.Secret,
-      path: "/secrets",
-      count: counts?.secrets,
-      description: "Manage encrypted secrets and external secret providers",
     },
     {
       title: "Encryption",

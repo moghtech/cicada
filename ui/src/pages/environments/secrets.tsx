@@ -1,7 +1,6 @@
 import {
   CopyButton,
   DataTable,
-  type DataTableFeatures,
   SearchInput,
   SharedTextUpdate,
   SortableHeader,
@@ -10,85 +9,29 @@ import {
 import CreateSecret from "@/create/secret";
 import EditSecretModal from "@/components/edit-secret-modal";
 import EnvFileModal from "@/components/env-file-modal";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { Button, Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
-import { useSearchParams } from "react-router-dom";
-import type { ColumnDef } from "@tanstack/react-table";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
 import ResourceLink from "@/components/resource-link";
-import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 
-/** The environment column of the standalone secrets tab (on an
- * environment page the environment is given by context). */
-const ENVIRONMENT_COLUMN: ColumnDef<
-  DataTableFeatures,
-  Types.SecretListItem,
-  unknown
-> = {
-  header: ({ column }) => (
-    <SortableHeader column={column} title="Environment" />
-  ),
-  id: Types.SecretSortBy.Environment,
-  accessorKey: "environment_name",
-  cell: ({ row }) => (
-    <ResourceLink
-      type="Environment"
-      id={row.original.environment}
-      // The derived name is empty when the listing skipped the
-      // lookup; the link then reads the environment itself.
-      resource={
-        row.original.environment_name
-          ? { name: row.original.environment_name }
-          : undefined
-      }
-    />
-  ),
-};
-
-export default function SecretsPage({
+/** The local secrets table of one environment (the environment
+ * page's secrets section): the filter is fixed to the environment,
+ * and creates are locked to it. */
+export default function SecretsTable({
   environment,
 }: {
-  /** Restrict the table to one environment (the environment
-   * page's local secrets list): the filter is fixed, and creates
-   * are locked to it. */
-  environment?: string;
+  /** The environment id. */
+  environment: string;
 }) {
-  useSetTitle(environment ? undefined : "Secrets");
-
   const inv = useInvalidate();
 
-  // Environment filter (by id), synced to the url query
-  // (`/secrets?environments=a,b`) — except on an environment page,
-  // where the filter is the page's environment. Empty shows all.
-  const [searchParams, setSearchParams] = useSearchParams();
-  const environments = useMemo(
-    () =>
-      environment
-        ? [environment]
-        : (searchParams.get("environments")?.split(",").filter(Boolean) ?? []),
-    [searchParams, environment],
-  );
-  const setEnvironments = (environments: string[]) =>
-    setSearchParams(
-      (params) => {
-        if (environments.length) {
-          params.set("environments", environments.join(","));
-        } else {
-          params.delete("environments");
-        }
-        return params;
-      },
-      { replace: true },
-    );
-  const tableKey = environment
-    ? "environment-secrets-table-v2"
-    : "secrets-table-v2";
+  const tableKey = "environment-secrets-table-v2";
   const {
     search,
     setSearch,
@@ -102,11 +45,11 @@ export default function SecretsPage({
   } = useListPage({
     tableKey,
     sortKeys: Object.values(Types.SecretSortBy),
-    deps: [environments],
+    deps: [environment],
   });
   const { data } = useRead(
     "ListSecrets",
-    { environments, ...params },
+    { environments: [environment], ...params },
     { placeholderData: keepPreviousData },
   );
   // Per environment read / write access of the current user.
@@ -175,7 +118,6 @@ export default function SecretsPage({
               </Group>
             ),
           },
-          ...(environment ? [] : [ENVIRONMENT_COLUMN]),
           {
             header: "Data",
             accessorKey: "id",
@@ -285,19 +227,7 @@ export default function SecretsPage({
           }
         />
 
-        {environment ? (
-          <EnvFileModal
-            environment={environment}
-            write={canWrite(environment)}
-          />
-        ) : (
-          <EnvironmentMultiSelector
-            value={environments}
-            onChange={setEnvironments}
-            placeholder="All environments"
-            w={{ base: "100%", sm: 300 }}
-          />
-        )}
+        <EnvFileModal environment={environment} write={canWrite(environment)} />
         <SearchInput value={search} onSearch={setSearch} />
 
         <TablePagination page={page} setPage={setPage} count={data?.length} />

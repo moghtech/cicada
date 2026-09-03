@@ -69,28 +69,22 @@ export function useOmniSearch(): {
             onClick: () => nav("/filesystems"),
           },
           {
-            id: "Secrets",
-            label: "Secrets",
-            leftSection: <ICONS.Secret size="1.3rem" />,
-            onClick: () => nav("/secrets"),
-          },
-          {
             id: "File Providers",
             label: "File Providers",
             leftSection: <ICONS.FilesystemProvider size="1.3rem" />,
             onClick: () => nav("/filesystems?tab=providers"),
           },
           {
-            id: "Providers",
-            label: "Secret Providers",
-            leftSection: <ICONS.SecretProvider size="1.3rem" />,
-            onClick: () => nav("/secrets?tab=providers"),
-          },
-          {
             id: "Environments",
             label: "Environments",
             leftSection: <ICONS.Environment size="1.3rem" />,
-            onClick: () => nav("/secrets?tab=environments"),
+            onClick: () => nav("/environments?tab=environments"),
+          },
+          {
+            id: "Secret Providers",
+            label: "Secret Providers",
+            leftSection: <ICONS.SecretProvider size="1.3rem" />,
+            onClick: () => nav("/environments?tab=providers"),
           },
           {
             id: "Encryption",

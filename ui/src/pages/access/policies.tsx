@@ -127,6 +127,40 @@ export default function PoliciesPage() {
             ),
           },
           {
+            header: "Environments",
+            accessorKey: "environments",
+            cell: ({ row }) => (
+              <EnvironmentMultiSelector
+                value={row.original.environments}
+                onChange={(environments) =>
+                  updatePolicy({ id: row.original.id, environments })
+                }
+                onClick={(e) => e.stopPropagation()}
+              />
+            ),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader
+                column={column}
+                title="Env Write"
+                sortDescFirst
+              />
+            ),
+            id: Types.PolicySortBy.SecretWrite,
+            accessorKey: "secret_write",
+            sortDescFirst: true,
+            cell: ({ row }) => (
+              <EnableSwitch
+                checked={row.original.secret_write}
+                onCheckedChange={(secret_write) =>
+                  updatePolicy({ id: row.original.id, secret_write })
+                }
+                redDisabled={false}
+              />
+            ),
+          },
+          {
             header: "Filesystems",
             accessorKey: "filesystems",
             cell: ({ row }) => (
@@ -155,40 +189,6 @@ export default function PoliciesPage() {
                 checked={row.original.filesystem_write}
                 onCheckedChange={(filesystem_write) =>
                   updatePolicy({ id: row.original.id, filesystem_write })
-                }
-                redDisabled={false}
-              />
-            ),
-          },
-          {
-            header: "Secret Environments",
-            accessorKey: "environments",
-            cell: ({ row }) => (
-              <EnvironmentMultiSelector
-                value={row.original.environments}
-                onChange={(environments) =>
-                  updatePolicy({ id: row.original.id, environments })
-                }
-                onClick={(e) => e.stopPropagation()}
-              />
-            ),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Secret Write"
-                sortDescFirst
-              />
-            ),
-            id: Types.PolicySortBy.SecretWrite,
-            accessorKey: "secret_write",
-            sortDescFirst: true,
-            cell: ({ row }) => (
-              <EnableSwitch
-                checked={row.original.secret_write}
-                onCheckedChange={(secret_write) =>
-                  updatePolicy({ id: row.original.id, secret_write })
                 }
                 redDisabled={false}
               />

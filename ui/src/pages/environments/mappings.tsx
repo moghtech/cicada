@@ -1,49 +1,24 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import {
-  DataTable,
-  type DataTableFeatures,
-  SearchInput,
-  SortableHeader,
-} from "mogh_ui";
+import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateSecretMapping from "@/create/secret-mapping";
 import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
 import { updatedAtColumn, useListPage } from "@/lib/list";
 import { Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
-import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
+import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
-import type { ColumnDef } from "@tanstack/react-table";
 import { notifications } from "@mantine/notifications";
 import ConfirmDelete from "@/components/confirm-delete";
 
-/** The environment column of the standalone mappings tab (the
- * environment page gives the environment by context). */
-const ENVIRONMENT_COLUMN: ColumnDef<
-  DataTableFeatures,
-  Types.SecretMappingRecord,
-  unknown
-> = {
-  header: "Environment",
-  accessorKey: "environment_name",
-  cell: ({ row }) => (
-    <EnvironmentLink
-      id={row.original.environment}
-      name={row.original.environment_name}
-    />
-  ),
-};
-
-/** The secret mappings table: all mappings, or one environment's
- * fallback chain (the environment page passes `environment` and
- * creates are locked to it). */
-const SecretMappingsTable = ({ environment }: { environment?: string }) => {
+/** One environment's external mapping fallback chain (the
+ * environment page's mappings section): the filter is fixed to the
+ * environment, and creates are locked to it. */
+const SecretMappingsTable = ({ environment }: { environment: string }) => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const tableKey = environment
-    ? "environment-mappings-table-v2"
-    : "secret-mappings-table-v3";
+  const tableKey = "environment-mappings-table-v2";
   const {
     search,
     setSearch,
@@ -106,7 +81,6 @@ const SecretMappingsTable = ({ environment }: { environment?: string }) => {
               />
             ),
           },
-          ...(environment ? [] : [ENVIRONMENT_COLUMN]),
           {
             header: ({ column }) => (
               <SortableHeader column={column} title="Position" />

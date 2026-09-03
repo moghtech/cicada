@@ -146,7 +146,7 @@ export default function CheckpointPage() {
                     items={[
                       {
                         label: (target as Types.SecretEntity).environment,
-                        to: `/secrets?environments=${encodeURIComponent((target as Types.SecretEntity).environment)}`,
+                        to: `/environments/${(target as Types.SecretEntity).environment}`,
                       },
                       {
                         label: target.name,

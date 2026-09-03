@@ -24,12 +24,12 @@ const Filesystems = lazy(() => import("@/pages/filesystems"));
 const Node = lazy(() => import("@/pages/node"));
 const NodeRedirect = lazy(() => import("@/pages/node/redirect"));
 const Checkpoint = lazy(() => import("@/pages/checkpoint"));
-const Secrets = lazy(() => import("@/pages/secrets"));
-const Secret = lazy(() => import("@/pages/secret"));
+const Environments = lazy(() => import("@/pages/environments"));
 const Environment = lazy(() => import("@/pages/environment"));
-const FilesystemProvider = lazy(() => import("@/pages/filesystem-provider"));
+const Secret = lazy(() => import("@/pages/secret"));
 const SecretProvider = lazy(() => import("@/pages/secret-provider"));
 const SecretMapping = lazy(() => import("@/pages/secret-mapping"));
+const FilesystemProvider = lazy(() => import("@/pages/filesystem-provider"));
 const Encryption = lazy(() => import("@/pages/encryption"));
 const EncryptionKey = lazy(() => import("@/pages/encryption-key"));
 const KeyProvider = lazy(() => import("@/pages/key-provider"));
@@ -67,9 +67,9 @@ export const Router = () => {
               path="filesystem-providers/:filesystemProvider"
               element={<FilesystemProvider />}
             />
-            <Route path="secrets" element={<Secrets />} />
-            <Route path="secrets/:secret" element={<Secret />} />
+            <Route path="environments" element={<Environments />} />
             <Route path="environments/:environment" element={<Environment />} />
+            <Route path="secrets/:secret" element={<Secret />} />
             <Route
               path="secret-providers/:secretProvider"
               element={<SecretProvider />}

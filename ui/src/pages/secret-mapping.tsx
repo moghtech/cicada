@@ -88,7 +88,7 @@ export default function SecretMappingPage() {
           message: "Deleted secret mapping.",
           color: "green",
         });
-        nav("/secrets?tab=environments");
+        nav("/environments?tab=environments");
       },
     },
   );

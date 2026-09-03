@@ -26,11 +26,11 @@ export default function Sidebar({ close }: { close: () => void }) {
   const encryptionPage =
     location.pathname.startsWith("/encryption-keys") ||
     location.pathname.startsWith("/key-providers");
-  const secretPage =
+  const environmentPage =
+    location.pathname.startsWith("/environments") ||
     location.pathname.startsWith("/secrets") ||
     location.pathname.startsWith("/secret-providers") ||
-    location.pathname.startsWith("/secret-mappings") ||
-    location.pathname.startsWith("/environments");
+    location.pathname.startsWith("/secret-mappings");
   const filesystemPage =
     location.pathname.startsWith("/filesystems") ||
     location.pathname.startsWith("/filesystem-providers");
@@ -65,20 +65,20 @@ export default function Sidebar({ close }: { close: () => void }) {
       <ScrollArea>
         <Stack gap="0.15rem" mr="md">
           <SidebarLink
+            selected={environmentPage}
+            to="/environments"
+            icon={ICONS.Environment}
+            close={close}
+          >
+            Environments
+          </SidebarLink>
+          <SidebarLink
             selected={filesystemPage}
             to="/filesystems"
             icon={ICONS.Filesystem}
             close={close}
           >
             Filesystems
-          </SidebarLink>
-          <SidebarLink
-            selected={secretPage}
-            to="/secrets"
-            icon={ICONS.Secret}
-            close={close}
-          >
-            Secrets
           </SidebarLink>
           <SidebarLink
             selected={encryptionPage}
@@ -101,7 +101,7 @@ export default function Sidebar({ close }: { close: () => void }) {
 
           <Divider
             label={
-              <Group gap="sm" opacity={0.7} wrap="nowrap">
+              <Group gap="xs" c="dimmed" wrap="nowrap">
                 <ICONS.Folder size="1rem" />
                 <Text>Filesystems</Text>
               </Group>

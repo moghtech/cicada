@@ -61,6 +61,8 @@ export default function SecretPage() {
       key.id === secret.encryption_key,
   );
 
+  const [newEnvironment, setNewEnvironment] = useState<string>();
+
   const { mutateAsync: updateSecret } = useWrite("UpdateSecret", {
     onSuccess: () => {
       inv(["ListSecrets"], ["GetSecret"]);
@@ -76,7 +78,7 @@ export default function SecretPage() {
       onSuccess: () => {
         notifications.show({ message: "Secret deleted.", color: "green" });
         inv(["ListSecrets"]);
-        nav("/secrets?tab=secrets");
+        nav(`/environments/${secret?.environment ?? ""}`);
       },
     });
 
@@ -87,7 +89,7 @@ export default function SecretPage() {
     >
       {secret && (
         <EntityPage
-          backTo="/secrets?tab=secrets"
+          backTo={`/environments/${secret.environment}`}
           breadcrumbs={
             <PageBreadcrumbs
               items={[
@@ -150,15 +152,20 @@ export default function SecretPage() {
               />
               <ResourceSelector
                 type="Environment"
-                selected={secret.environment}
-                onSelect={(environment) =>
-                  updateSecret({ id: secret.id, environment })
-                }
+                selected={newEnvironment ?? secret.environment}
+                onSelect={setNewEnvironment}
                 targetProps={{ w: { base: "100%", xs: 250 } }}
               />
-              {/* {secret.encryption_key && (
-                <ResourceLink type="EncryptionKey" id={secret.encryption_key} />
-              )} */}
+              <Button
+                onClick={() =>
+                  updateSecret({ id: secret.id, environment: newEnvironment })
+                }
+                disabled={
+                  !newEnvironment || newEnvironment === secret.environment
+                }
+              >
+                Move Secret
+              </Button>
             </Group>
           ) : (
             <Group gap="xs">
