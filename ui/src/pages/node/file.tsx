@@ -257,7 +257,7 @@ export default function FilePage({
             </Tabs.Tab>
           </Tabs.List>
         </Tabs>
-        <HoverCard position="bottom-end" offset={12}>
+        <HoverCard position="bottom" offset={12}>
           <HoverCard.Target>
             <Badge px="0.25rem" py="0.8rem">
               <Center>
