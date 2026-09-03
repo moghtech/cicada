@@ -59,11 +59,7 @@ export default function CreateEncryptionKey() {
           Create Key
         </Button>
       </Popover.Target>
-      <Popover.Dropdown
-        p="1rem"
-        mah="calc(100vh - 300px)"
-        style={{ overflowY: "auto" }}
-      >
+      <Popover.Dropdown p="1rem" mah="calc(100vh - 300px)">
         <CreateEncryptionKeyForm
           close={close}
           draft={draft}
