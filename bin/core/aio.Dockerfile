@@ -20,7 +20,7 @@ RUN cargo build -p cicada_core --release && \
   cargo strip
 
 # Build UI
-FROM node:22.12-alpine AS ui-builder
+FROM node:26-alpine AS ui-builder
 WORKDIR /builder
 COPY ./ui ./ui
 COPY ./client/ts ./client

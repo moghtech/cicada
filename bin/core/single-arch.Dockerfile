@@ -7,7 +7,7 @@ ARG BINARIES_IMAGE=ghcr.io/moghtech/cicada-binaries:0
 FROM ${BINARIES_IMAGE} AS binaries
 
 # Build UI
-FROM node:22.12-alpine AS ui-builder
+FROM node:26-alpine AS ui-builder
 WORKDIR /builder
 COPY ./ui ./ui
 COPY ./client/ts ./client
