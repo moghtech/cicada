@@ -320,38 +320,12 @@ impl FilesystemMountOptions {
   ) -> anyhow::Result<FilesystemMountOptions> {
     let filesystem_spec = filesystem_spec.trim();
 
-    let Some((name_or_id, rest)) = filesystem_spec
+    // A bare `name-or-id` spec is the same as one with no
+    // parameters: every default applies, the mountpoint included.
+    let (name_or_id, rest) = filesystem_spec
       .split_once('|')
       .map(|(f, s)| (f.trim(), s.trim()))
-    else {
-      let filesystem = filesystems
-        .iter()
-        .find(|fs| {
-          fs.name == filesystem_spec || fs.id.0 == filesystem_spec
-        })
-        .with_context(|| {
-          format!("No filesystem found matching {filesystem_spec}")
-        })?;
-
-      return Ok(FilesystemMountOptions {
-        name: filesystem.name.clone(),
-        filesystem: filesystem.id.clone(),
-        remote_path: None,
-        local_mountpoint: periphery_config()
-          .default_mount_root
-          .join(filesystem_spec),
-        kind: MountKind::Tmpfs,
-        rw: false,
-        interpolated: true,
-        environments: Vec::new(),
-        uid: None,
-        gid: None,
-        allow: Vec::new(),
-        sync_interval: default_sync_interval(),
-        clear_on_shutdown: true,
-        transport: default_transport(),
-      });
-    };
+      .unwrap_or((filesystem_spec, ""));
 
     let filesystem = filesystems
       .iter()

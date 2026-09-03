@@ -242,7 +242,13 @@ pub type DeleteFilesystemResponse = FilesystemRecord;
 )]
 pub fn batch_delete_filesystems() {}
 
-/// Batch delete filesystems. Response: [BatchDeleteFilesystemsResponse].
+/// Batch delete filesystems, with the same archive-before-delete
+/// semantics as [DeleteFilesystem] applied to each filesystem.
+/// Response: [BatchDeleteFilesystemsResponse].
+///
+/// For non-admin clients, ids without filesystem write permission
+/// are filtered out (check the response for what actually
+/// deleted). Ids matching no filesystem are ignored.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -311,11 +317,11 @@ pub fn batch_restore_filesystems() {}
 /// Batch restore archived filesystems.
 /// Response: [BatchRestoreFilesystemsResponse].
 ///
-/// Restores apply per id in order (see [RestoreFilesystem]); a
-/// failure leaves the earlier restores in place. For non-admin
-/// clients, ids without filesystem write permission are silently
-/// filtered out (check the response for what actually restored),
-/// and the surviving ids may restore in a different order.
+/// For non-admin clients, ids without filesystem write permission
+/// are filtered out (check the response for what actually
+/// restored). Restores then apply per id in order (see
+/// [RestoreFilesystem]), all or nothing: any failure — an unknown
+/// id, or one that is not archived — rolls back the whole batch.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

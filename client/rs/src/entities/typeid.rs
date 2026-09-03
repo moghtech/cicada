@@ -107,6 +107,38 @@ fn decode_suffix(suffix: &str) -> Option<u128> {
 mod tests {
   use super::*;
 
+  /// `decode_any` accepts a well formed id of any prefix (agreeing
+  /// with the typed decode), case insensitively, and rejects a
+  /// missing prefix separator, a wrong length suffix, an out of
+  /// alphabet character and a leading digit that would overflow.
+  #[test]
+  fn decode_any_matches_typed_decode_and_rejects_malformed() {
+    let id = 0x0190_1234_5678_7abc_9def_0123_4567_89abu128;
+    for prefix in ["fs", "user", "node", "secret_mapping"] {
+      let s = encode(prefix, id);
+      assert_eq!(decode_any(&s), Some(id), "{s}");
+      assert_eq!(decode_any(&s), decode(prefix, &s).ok(), "{s}");
+      assert_eq!(decode_any(&s.to_uppercase()), Some(id), "{s}");
+    }
+    assert_eq!(decode_any(&encode("x", 0)), Some(0));
+    assert_eq!(decode_any(&encode("x", u128::MAX)), Some(u128::MAX));
+    // A bare suffix has no prefix separator.
+    let suffix = encode("fs", id).split_off(3);
+    assert_eq!(suffix.len(), 26);
+    assert_eq!(decode_any(&suffix), None);
+    assert_eq!(decode_any(""), None);
+    assert_eq!(decode_any("fs_"), None);
+    assert_eq!(decode_any(&format!("fs_{}", &suffix[1..])), None);
+    assert_eq!(decode_any(&format!("fs_{suffix}0")), None);
+    assert_eq!(decode_any(&format!("fs_{}!", &suffix[..25])), None);
+    // Only a leading 0-7 fits 128 bits.
+    assert_eq!(decode_any(&format!("fs_8{}", &suffix[1..])), None);
+    assert_eq!(
+      decode_any("fs_7zzzzzzzzzzzzzzzzzzzzzzzzz"),
+      Some(u128::MAX)
+    );
+  }
+
   #[test]
   fn round_trips_and_validates() {
     let id = 0x0190_1234_5678_7abc_9def_0123_4567_89abu128;

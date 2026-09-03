@@ -177,16 +177,11 @@ func (r *secretMappingResource) Read(ctx context.Context, req resource.ReadReque
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var mapping client.SecretMapping
-	if err := r.client.Read(ctx, "GetSecretMapping", map[string]any{"id": state.Id.ValueString()}, &mapping); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read secret mapping", err.Error())
+	mapping, ok := readEntity[client.SecretMapping](ctx, r.client, "GetSecretMapping", map[string]any{"id": state.Id.ValueString()}, "secret mapping", res)
+	if !ok {
 		return
 	}
-	state.fromApi(ctx, &mapping, &res.Diagnostics)
+	state.fromApi(ctx, mapping, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -238,12 +233,7 @@ func (r *secretMappingResource) Delete(ctx context.Context, req resource.DeleteR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteSecretMapping", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete secret mapping", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteSecretMapping", state.Id.ValueString(), "secret mapping", &res.Diagnostics)
 }
 
 func (r *secretMappingResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

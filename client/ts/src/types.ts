@@ -1335,6 +1335,75 @@ export type DeleteUserResponse = UserRecord;
 
 export type ExternalLoginId = string;
 
+export interface NodeListItem {
+	/** The unique node id */
+	id: NodeId;
+	/** Filesystem ID */
+	filesystem: FilesystemId;
+	/** The inode number */
+	inode: U64;
+	/** The parent node ID */
+	parent: U64;
+	/** The name of the node */
+	name: string;
+	/**
+	 * The file permission integer.
+	 * Usually represented as octet like 0o644.
+	 * If not provided, will use defaults:
+	 * - Folder: 0o755
+	 * - File: 0o644
+	 */
+	perm?: number;
+	/**
+	 * The kind of node.
+	 * - Folder,
+	 * - File,
+	 */
+	kind: NodeKind;
+	/**
+	 * The file checkpointing mode
+	 * - `"Inherit"` (default)
+	 * - `"Enabled"`
+	 * - `"Disabled"`
+	 */
+	checkpointing: CheckpointingMode;
+	/** The interpolation mode */
+	interpolation: InterpolationMode;
+	/**
+	 * The encryption key the node's data is currently under.
+	 * Read-only: the in-use key is filesystem-wide (managed on the
+	 * filesystem); it is kept per node only to track — and finish —
+	 * partial filesystem key rotations. A key differing from the
+	 * filesystem's marks the filesystem unhealthy (see
+	 * [crate::entities::filesystem::FilesystemRecord::unrotated_nodes]).
+	 */
+	encryption_key?: EncryptionKeyId;
+	/**
+	 * The git blob this node's data was synced from, when the
+	 * filesystem is populated by a filesystem provider. Null on
+	 * hand-managed nodes.
+	 */
+	synced_oid?: string;
+	/**
+	 * The byte length of the file's (plaintext) contents, 0 for
+	 * folders. Maintained on every data write, so listings size
+	 * files without decrypting them.
+	 */
+	size: U64;
+	/**
+	 * When the node was archived (moved to the archive by a delete),
+	 * as ISO8601 timestamp. Null for active nodes.
+	 */
+	archived?: Iso8601Timestamp;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [FindNodeMetadata]. */
+export type FindNodeMetadataResponse = NodeListItem;
+
 /** Response for [FindNode]. */
 export type FindNodeResponse = NodeEntity;
 
@@ -1580,66 +1649,6 @@ export type ListArchivedFilesystemsResponse = ArchivedFilesystemListItem[];
 
 /** Response for [ListArchivedKeyProviders]. */
 export type ListArchivedKeyProvidersResponse = KeyProviderRecord[];
-
-export interface NodeListItem {
-	/** The unique node id */
-	id: NodeId;
-	/** Filesystem ID */
-	filesystem: FilesystemId;
-	/** The inode number */
-	inode: U64;
-	/** The parent node ID */
-	parent: U64;
-	/** The name of the node */
-	name: string;
-	/**
-	 * The file permission integer.
-	 * Usually represented as octet like 0o644.
-	 * If not provided, will use defaults:
-	 * - Folder: 0o755
-	 * - File: 0o644
-	 */
-	perm?: number;
-	/**
-	 * The kind of node.
-	 * - Folder,
-	 * - File,
-	 */
-	kind: NodeKind;
-	/**
-	 * The file checkpointing mode
-	 * - `"Inherit"` (default)
-	 * - `"Enabled"`
-	 * - `"Disabled"`
-	 */
-	checkpointing: CheckpointingMode;
-	/** The interpolation mode */
-	interpolation: InterpolationMode;
-	/**
-	 * The encryption key the node's data is currently under.
-	 * Read-only: the in-use key is filesystem-wide (managed on the
-	 * filesystem); it is kept per node only to track — and finish —
-	 * partial filesystem key rotations. A key differing from the
-	 * filesystem's marks the filesystem unhealthy (see
-	 * [crate::entities::filesystem::FilesystemRecord::unrotated_nodes]).
-	 */
-	encryption_key?: EncryptionKeyId;
-	/**
-	 * The git blob this node's data was synced from, when the
-	 * filesystem is populated by a filesystem provider. Null on
-	 * hand-managed nodes.
-	 */
-	synced_oid?: string;
-	/**
-	 * When the node was archived (moved to the archive by a delete),
-	 * as ISO8601 timestamp. Null for active nodes.
-	 */
-	archived?: Iso8601Timestamp;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
-}
 
 /**
  * An archived subtree root in the archive listing, with counts of
@@ -2040,8 +2049,8 @@ export interface BatchDeleteDevices {
 
 /**
  * Batch delete encryption keys, with the same archive-before-delete
- * semantics as [DeleteEncryptionKey] applied to each key.
- * Response: [BatchDeleteEncryptionKeysResponse].
+ * semantics as [DeleteEncryptionKey] applied to each key. Admin
+ * only. Response: [BatchDeleteEncryptionKeysResponse].
  */
 export interface BatchDeleteEncryptionKeys {
 	/** The encryption key IDs */
@@ -2068,7 +2077,15 @@ export interface BatchDeleteFilesystemProviders {
 	ids: FilesystemProviderId[];
 }
 
-/** Batch delete filesystems. Response: [BatchDeleteFilesystemsResponse]. */
+/**
+ * Batch delete filesystems, with the same archive-before-delete
+ * semantics as [DeleteFilesystem] applied to each filesystem.
+ * Response: [BatchDeleteFilesystemsResponse].
+ * 
+ * For non-admin clients, ids without filesystem write permission
+ * are filtered out (check the response for what actually
+ * deleted). Ids matching no filesystem are ignored.
+ */
 export interface BatchDeleteFilesystems {
 	/** The filesystem IDs */
 	ids: FilesystemId[];
@@ -2089,6 +2106,12 @@ export interface BatchDeleteKeyProviders {
  * Batch delete files / folders. Response: [BatchDeleteNodesResponse].
  * 
  * Note. Not compatible with 'move_children'.
+ * 
+ * For non-admin clients, ids without filesystem write permission
+ * are filtered out (check the response for what actually
+ * deleted). Any other failure — an unknown id, or an active node
+ * on a provider-managed filesystem — refuses the whole request
+ * before anything is deleted.
  */
 export interface BatchDeleteNodes {
 	/** The node IDs */
@@ -2135,7 +2158,15 @@ export interface BatchDeleteSecretProviders {
 	ids: SecretProviderId[];
 }
 
-/** Batch delete secrets. Response: [BatchDeleteSecretsResponse]. */
+/**
+ * Batch delete secrets, with the same archive-before-delete
+ * semantics as [DeleteSecret] applied to each secret.
+ * Response: [BatchDeleteSecretsResponse].
+ * 
+ * The whole request is refused (403) if any listed secret is in
+ * an environment the client cannot write. Ids matching no secret
+ * are ignored.
+ */
 export interface BatchDeleteSecrets {
 	/** The secret IDs */
 	ids: SecretId[];
@@ -2153,8 +2184,9 @@ export interface BatchDeleteUsers {
  * 
  * Restores apply per id in order (see [RestoreEncryptionKey],
  * including the provider-must-be-active rule and best-effort
- * initialization); a failure leaves the earlier restores in
- * place.
+ * initialization), all or nothing: any failure rolls back the
+ * whole batch, and the restored keys initialize only once it
+ * committed.
  */
 export interface BatchRestoreEncryptionKeys {
 	/** The encryption key IDs */
@@ -2165,8 +2197,8 @@ export interface BatchRestoreEncryptionKeys {
  * Batch restore archived environments. Admin only.
  * Response: [BatchRestoreEnvironmentsResponse].
  * 
- * Restores apply per id in order (see [RestoreEnvironment]); a
- * failure leaves the earlier restores in place.
+ * Restores apply per id in order (see [RestoreEnvironment]), all
+ * or nothing: any failure rolls back the whole batch.
  */
 export interface BatchRestoreEnvironments {
 	/** The environment IDs */
@@ -2178,8 +2210,8 @@ export interface BatchRestoreEnvironments {
  * Response: [BatchRestoreFilesystemProvidersResponse].
  * 
  * Restores apply per id in order (see
- * [RestoreFilesystemProvider]); a failure leaves the earlier
- * restores in place.
+ * [RestoreFilesystemProvider]), all or nothing: any failure rolls
+ * back the whole batch.
  */
 export interface BatchRestoreFilesystemProviders {
 	/** The filesystem provider IDs */
@@ -2190,11 +2222,11 @@ export interface BatchRestoreFilesystemProviders {
  * Batch restore archived filesystems.
  * Response: [BatchRestoreFilesystemsResponse].
  * 
- * Restores apply per id in order (see [RestoreFilesystem]); a
- * failure leaves the earlier restores in place. For non-admin
- * clients, ids without filesystem write permission are silently
- * filtered out (check the response for what actually restored),
- * and the surviving ids may restore in a different order.
+ * For non-admin clients, ids without filesystem write permission
+ * are filtered out (check the response for what actually
+ * restored). Restores then apply per id in order (see
+ * [RestoreFilesystem]), all or nothing: any failure — an unknown
+ * id, or one that is not archived — rolls back the whole batch.
  */
 export interface BatchRestoreFilesystems {
 	/** The filesystem IDs */
@@ -2205,8 +2237,8 @@ export interface BatchRestoreFilesystems {
  * Batch restore archived key providers. Admin only.
  * Response: [BatchRestoreKeyProvidersResponse].
  * 
- * Restores apply per id in order (see [RestoreKeyProvider]); a
- * failure leaves the earlier restores in place.
+ * Restores apply per id in order (see [RestoreKeyProvider]), all
+ * or nothing: any failure rolls back the whole batch.
  */
 export interface BatchRestoreKeyProviders {
 	/** The key provider IDs */
@@ -2217,15 +2249,16 @@ export interface BatchRestoreKeyProviders {
  * Batch restore archived nodes, each along with all its archived
  * descendants. Response: [BatchRestoreNodesResponse].
  * 
- * Restores apply per id in order (see [RestoreNode]); a failure
- * leaves the earlier restores in place. Unlike [RestoreNode], an
- * id that is not archived is skipped instead of an error — that
- * covers overlapping selections (a child restored along with an
- * earlier id's subtree) but also plain active nodes. For
- * non-admin clients, ids without filesystem write permission are
- * silently filtered out (check the response for what actually
- * restored), and the surviving ids may restore in a different
- * order.
+ * For non-admin clients, ids without filesystem write permission
+ * are filtered out (check the response for what actually
+ * restored). An unknown id, or one on a provider-managed
+ * filesystem, refuses the whole request before anything is
+ * restored. Restores then apply per id in order (see
+ * [RestoreNode]), all or nothing: any failure rolls back the
+ * whole batch. Unlike [RestoreNode], an id that is not archived
+ * is skipped instead of an error — that covers overlapping
+ * selections (a child restored along with an earlier id's
+ * subtree) but also plain active nodes.
  */
 export interface BatchRestoreNodes {
 	/** The node IDs */
@@ -2244,8 +2277,8 @@ export interface BatchRestoreNodes {
  * Batch restore archived secret providers. Admin only.
  * Response: [BatchRestoreSecretProvidersResponse].
  * 
- * Restores apply per id in order (see [RestoreSecretProvider]); a
- * failure leaves the earlier restores in place.
+ * Restores apply per id in order (see [RestoreSecretProvider]),
+ * all or nothing: any failure rolls back the whole batch.
  */
 export interface BatchRestoreSecretProviders {
 	/** The secret provider IDs */
@@ -2256,8 +2289,11 @@ export interface BatchRestoreSecretProviders {
  * Batch restore archived secrets.
  * Response: [BatchRestoreSecretsResponse].
  * 
- * Restores apply per id in order (see [RestoreSecret]); a failure
- * leaves the earlier restores in place.
+ * The whole request is refused (403) before anything is restored
+ * if any listed secret is in an environment the client cannot
+ * write. Restores then apply per id in order (see
+ * [RestoreSecret]), all or nothing: any failure — an unknown id,
+ * or one that is not archived — rolls back the whole batch.
  */
 export interface BatchRestoreSecrets {
 	/** The secret IDs */
@@ -2776,8 +2812,9 @@ export interface CreateSecret {
 	/** The name of the secret */
 	name: string;
 	/**
-	 * The environment the secret belongs to.
-	 * A secret name must be unique within an environment.
+	 * The environment the secret belongs to, by id (the
+	 * environment name is not accepted here). A secret name must
+	 * be unique within an environment.
 	 */
 	environment: EnvironmentId;
 	/** An optional description for the secret */
@@ -3115,6 +3152,45 @@ export interface FindNode {
 	/** file name */
 	name?: string;
 	/** Whether to interpolate secrets into file contents */
+	interpolated?: boolean;
+	/**
+	 * The secret environments to interpolate, applied in order.
+	 * On name collisions, later environments win.
+	 * The client must be granted every environment by policy.
+	 */
+	environments?: string[];
+}
+
+/**
+ * Find a node's metadata, without its contents.
+ * Response: [NodeListItem].
+ * 
+ * The same lookup as [FindNode] (inode, or parent inode + name),
+ * for attribute reads that need the file's size but not its data
+ * (a FUSE `stat`). With `interpolated`, a file's `size` is the
+ * byte length of its contents *after* secret interpolation: the
+ * server decrypts and interpolates to measure, and returns only
+ * the length — so a mount serving interpolated contents reports
+ * truthful sizes. Otherwise `size` is the stored plaintext length,
+ * read without decrypting. Reveals no contents, so it is not
+ * audited like the content reads are.
+ */
+export interface FindNodeMetadata {
+	/** Filesystem id */
+	filesystem: FilesystemId;
+	/** The node inode number */
+	inode?: U64;
+	/**
+	 * The node parent inode number.
+	 * Default: 1 (the root node).
+	 */
+	parent?: U64;
+	/** file name */
+	name?: string;
+	/**
+	 * Whether `size` measures the file contents after secret
+	 * interpolation (see the request docs).
+	 */
 	interpolated?: boolean;
 	/**
 	 * The secret environments to interpolate, applied in order.
@@ -3872,6 +3948,8 @@ export interface ListEncryptionKeys {
 export enum EnvironmentSortBy {
 	/** Sort by name (case insensitive), A to Z. Default. */
 	Name = "Name",
+	/** Sort by creation time, most recent first. */
+	CreatedAt = "CreatedAt",
 	/** Sort by last update time, most recent first. */
 	UpdatedAt = "UpdatedAt",
 }
@@ -4036,6 +4114,8 @@ export enum KeyProviderSortBy {
 	Kind = "Kind",
 	/** Sort by endpoint, A to Z. */
 	Endpoint = "Endpoint",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List key providers. Response: [ListKeyProvidersResponse]. */
@@ -4149,6 +4229,11 @@ export enum NodeSortBy {
 	CreatedAt = "CreatedAt",
 	/** Sort by last update time, most recent first. */
 	UpdatedAt = "UpdatedAt",
+	/**
+	 * Sort by file size (plaintext bytes), largest first.
+	 * Folders (size 0) group before files, as with every other sort.
+	 */
+	Size = "Size",
 }
 
 /** List filesystem nodes. Response: [ListNodesResponse]. */
@@ -4350,6 +4435,8 @@ export enum SecretProviderSortBy {
 	Kind = "Kind",
 	/** Sort by endpoint, A to Z. */
 	Endpoint = "Endpoint",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
 }
 
 /** List secret providers. Response: [ListSecretProvidersResponse]. */
@@ -4533,6 +4620,11 @@ export interface NodeRecord {
 	 * hand-managed nodes.
 	 */
 	synced_oid?: string;
+	/**
+	 * The byte length of `data`'s plaintext, 0 for folders. See
+	 * [NodeListItem::size].
+	 */
+	size: U64;
 	/**
 	 * Data associated with the node.
 	 * For files, this contains the file contents.
@@ -5118,7 +5210,7 @@ export interface UpdateEnvironment {
 }
 
 /**
- * Bulk edit an environment's local secrets using `.env` file
+ * Batch edit an environment's local secrets using `.env` file
  * syntax. Response: [UpdateEnvironmentEnvFileResponse].
  * 
  * Each `NAME=value` line is one secret; `#` comment lines directly
@@ -5511,7 +5603,10 @@ export interface UpdateSecret {
 	id: SecretId;
 	/** The name of the secret */
 	name?: string;
-	/** Move the secret into this environment. */
+	/**
+	 * Move the secret into this environment, by id (the
+	 * environment name is not accepted here).
+	 */
 	environment?: EnvironmentId;
 	/** A description for the secret */
 	description?: string;
@@ -5688,6 +5783,7 @@ export type ReadRequest =
 	| { type: "ListNodes", params: ListNodes }
 	| { type: "GetNode", params: GetNode }
 	| { type: "FindNode", params: FindNode }
+	| { type: "FindNodeMetadata", params: FindNodeMetadata }
 	| { type: "FindNodeWithPath", params: FindNodeWithPath }
 	| { type: "ListArchivedNodes", params: ListArchivedNodes }
 	| { type: "ListCheckpoints", params: ListCheckpoints }

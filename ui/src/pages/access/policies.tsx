@@ -5,17 +5,11 @@ import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
 import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
-import {
-  useInvalidate,
-  useListParams,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import { Group, List, Text, TextInput } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import { RowSelectionState } from "@tanstack/react-table";
 import { useEffect, useMemo, useState } from "react";
 import CreatePolicy from "@/create/policy";
 
@@ -23,10 +17,20 @@ export default function PoliciesPage() {
   useSetTitle("Policies");
 
   const inv = useInvalidate();
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.PolicySortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "policies-table-v2",
+    sortKeys: Object.values(Types.PolicySortBy),
+  });
   const { data } = useRead("ListPolicies", params, {
     placeholderData: keepPreviousData,
   });
@@ -34,8 +38,6 @@ export default function PoliciesPage() {
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
   );
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
   const { mutateAsync: batchDelete } = useWrite("BatchDeletePolicies", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -64,10 +66,7 @@ export default function PoliciesPage() {
         tableKey="policies-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -195,38 +194,11 @@ export default function PoliciesPage() {
               />
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Created At"
-                sortDescFirst
-              />
-            ),
-            id: Types.PolicySortBy.CreatedAt,
-            accessorKey: "created_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.PolicySortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.PolicyRecord>(Types.PolicySortBy),
         ]}
       />
     ),
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
   return (
     <>

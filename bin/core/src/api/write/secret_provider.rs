@@ -13,7 +13,7 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, trimmed},
+  api::write::{WriteArgs, restore_all_in_tx, trimmed},
   db::{
     query::{
       self,
@@ -429,15 +429,17 @@ impl Resolve<WriteArgs> for BatchRestoreSecretProviders {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    // Restores apply per id in order; a failure leaves the earlier
-    // restores in place.
-    let mut restored = Vec::with_capacity(self.ids.len());
-    for id in self.ids {
-      let provider =
-        query::secret_provider::restore_secret_provider(id).await?;
-      // The config may have been edited while archived.
+    let restored = restore_all_in_tx(self.ids, |tx, id| {
+      Box::pin(query::secret_provider::restore_secret_provider_on(
+        tx, id,
+      ))
+    })
+    .await?;
+    // The configs may have been edited while archived. After the
+    // commit: an invalidation for a restore that then rolls back
+    // would be harmless but pointless.
+    for provider in &restored {
       invalidate_provider_mappings(&provider.id).await;
-      restored.push(provider);
     }
     Ok(restored)
   }

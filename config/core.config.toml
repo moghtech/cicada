@@ -248,6 +248,14 @@ session_allow_cross_site = false
 ## Default: false
 audit_read_dedupe_disabled = false
 
+## How many days audit log records are kept. Older records are
+## pruned by a background task (once at startup, then hourly, in
+## small batches). Deduped read records age out by their first
+## read like every other row. Set to 0 to keep records forever.
+## Env: CICADA_AUDIT_LOG_RETENTION_DAYS
+## Default: 90
+audit_log_retention_days = 90
+
 ############
 # Security #
 ############

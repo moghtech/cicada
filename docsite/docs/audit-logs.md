@@ -15,7 +15,7 @@ Each record carries:
 - **Operation** — `Read`, or the kind of write: `Create`, `Update`, `Archive`, or `Delete`. The two-stage delete is reflected honestly: a delete request that archived an active resource records as `Archive`; only permanent removal records as `Delete`.
 - **Method** — the request, eg. `CreateSecret` or `VaultKvRead`.
 - **Actor** — the user, device, or onboarding key that made the request, with its name snapshotted at request time, so records outlive the actor and survive renames.
-- **Target** — the resource addressed, by id and a name snapshot. Requests addressing several resources (batch deletes) produce one record per resource. File reads always target the individual file, however the request referenced it (id, inode, parent + name, or path), and carry the owning filesystem — so filtering by a filesystem surfaces the operations on its files too.
+- **Target** — the resource addressed, by id and a name snapshot. Requests addressing several resources (batch deletes and restores) produce one record per resource. File reads always target the individual file, however the request referenced it (id, inode, parent + name, or path), and carry the owning filesystem — so filtering by a filesystem surfaces the operations on its files too.
 
 ## Read dedupe
 
@@ -23,9 +23,15 @@ A device serving a FUSE mount can read the same file hundreds of times an hour. 
 
 To record every read as its own row instead, set `audit_read_dedupe_disabled = true` (env: `CICADA_AUDIT_READ_DEDUPE_DISABLED`) in the Core config.
 
+## Retention
+
+Records are kept for **90 days** by default, then pruned by a background task in Core. Tune with `audit_log_retention_days` (env: `CICADA_AUDIT_LOG_RETENTION_DAYS`) in the Core config; `0` keeps the trail forever.
+
+The task runs once at startup and then hourly, deleting in batches of 10,000 rows (oldest first, over the `created_at` index) so a large backlog never holds a long lock on the table every request writes to. Each pass logs the total it pruned. Deduped read records age out by `created_at` — the first read in their window — exactly like every other row; a repeat read after the record is gone opens a fresh one.
+
 ## Viewing the trail
 
-The logs are **admin-only**, in the **Logs** tab of the Access page in the UI, or over the `ListLogs` API. Both filter by operation, actor, target, and target kind, with term search over the method, actor name, and target name, and the usual [pagination](./ecosystem/api.md#pagination-and-search).
+The logs are **admin-only**, in the **Logs** tab of the Access page in the UI, or over the `ListLogs` API. Both filter by operation, actor, target, and target kind, with term search over the method, actor name, and target name, and the usual [pagination and sorting](./ecosystem/api.md#pagination-search-and-sorting) (`sort_by`: `CreatedAt`, the default, most recent first, or `Method`).
 
 ```bash
 curl https://cicada.example.com/read \

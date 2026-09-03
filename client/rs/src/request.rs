@@ -19,6 +19,11 @@ use crate::{
   pki_auth_prologue,
 };
 
+#[cfg(not(feature = "blocking"))]
+type ReqwestRequestBuilder = reqwest::RequestBuilder;
+#[cfg(feature = "blocking")]
+type ReqwestRequestBuilder = reqwest::blocking::RequestBuilder;
+
 impl CicadaClient {
   #[cfg(not(feature = "blocking"))]
   pub async fn auth_login<T>(
@@ -214,17 +219,18 @@ impl CicadaClient {
     )
   }
 
-  #[cfg(not(feature = "blocking"))]
-  async fn post<
-    B: Serialize + std::fmt::Debug,
-    R: DeserializeOwned,
-  >(
+  /// A signed request to `endpoint` (`/read`, `/write`): the PKI
+  /// signature headers over the method / endpoint / timestamp
+  /// prologue, plus the JSON body. Shared by every authenticated
+  /// call in both the async and the blocking client.
+  fn signed_post<B: Serialize>(
     &self,
     endpoint: &str,
-    body: B,
-  ) -> anyhow::Result<R> {
+    body: &B,
+  ) -> anyhow::Result<ReqwestRequestBuilder> {
     let timestamp = SystemTime::now()
-      .duration_since(UNIX_EPOCH)?
+      .duration_since(UNIX_EPOCH)
+      .context("Failed to get system timestamp, which is required for request signature")?
       .as_millis() as i64;
 
     let prologue = pki_auth_prologue(
@@ -233,149 +239,71 @@ impl CicadaClient {
       timestamp,
     );
 
-    let mut handshake = OneWayNoiseHandshake::new_initiator(
+    let signature = OneWayNoiseHandshake::new_initiator(
       &self.private_key,
       &self.core_public_key,
       prologue.as_bytes(),
-    )?;
+    )
+    .context("Failed to generate request handshake")?
+    .generate_signature()
+    .context("Failed to generate request signature")?;
 
-    let signature = handshake.generate_signature()?;
+    Ok(
+      self
+        .reqwest
+        .post(format!("{}{endpoint}", self.address))
+        .header("x-api-type", self.client_type.as_ref())
+        .header("x-api-signature", signature)
+        .header("x-api-timestamp", timestamp)
+        .header("content-type", "application/json")
+        .json(body),
+    )
+  }
 
-    let req = self
-      .reqwest
-      .post(format!("{}{endpoint}", self.address))
-      .header("x-api-type", self.client_type.as_ref())
-      .header("x-api-signature", signature)
-      .header("x-api-timestamp", timestamp)
-      .header("content-type", "application/json")
-      .json(&body);
-
-    let res =
-      req.send().await.context("Failed to reach Cicada API")?;
-
-    let status = res.status();
-
-    if status.is_success() {
-      match res.json().await {
-        Ok(res) => Ok(res),
-        Err(e) => Err(anyhow!("{e:#?}").context(status)),
-      }
-    } else {
-      match res.text().await {
-        Ok(res) => Err(deserialize_error(res).context(status)),
-        Err(e) => Err(anyhow!("{e:?}").context(status)),
-      }
-    }
+  #[cfg(not(feature = "blocking"))]
+  async fn post<B: Serialize, R: DeserializeOwned>(
+    &self,
+    endpoint: &str,
+    body: B,
+  ) -> anyhow::Result<R> {
+    let res = self
+      .signed_post(endpoint, &body)?
+      .send()
+      .await
+      .context("Failed to reach Cicada API")?;
+    json_response(res).await
   }
 
   #[cfg(feature = "blocking")]
-  fn post<B: Serialize + std::fmt::Debug, R: DeserializeOwned>(
+  fn post<B: Serialize, R: DeserializeOwned>(
     &self,
     endpoint: &str,
     body: B,
   ) -> anyhow::Result<R> {
-    let timestamp = SystemTime::now()
-      .duration_since(UNIX_EPOCH)?
-      .as_millis() as i64;
-
-    let prologue = pki_auth_prologue(
-      &Method::POST,
-      &Uri::from_str(endpoint)?,
-      timestamp,
-    );
-
-    let mut handshake = OneWayNoiseHandshake::new_initiator(
-      &self.private_key,
-      &self.core_public_key,
-      prologue.as_bytes(),
-    )?;
-
-    let signature = handshake.generate_signature()?;
-
-    let req = self
-      .reqwest
-      .post(format!("{}{endpoint}", self.address))
-      .header("x-api-type", self.client_type.as_ref())
-      .header("x-api-signature", signature)
-      .header("x-api-timestamp", timestamp)
-      .header("content-type", "application/json")
-      .json(&body);
-
-    let res = req.send().context("Failed to reach Cicada API")?;
-
-    let status = res.status();
-
-    if status.is_success() {
-      match res.json() {
-        Ok(res) => Ok(res),
-        Err(e) => Err(anyhow!("{e:#?}").context(status)),
-      }
-    } else {
-      match res.text() {
-        Ok(res) => Err(deserialize_error(res).context(status)),
-        Err(e) => Err(anyhow!("{e:?}").context(status)),
-      }
-    }
+    let res = self
+      .signed_post(endpoint, &body)?
+      .send()
+      .context("Failed to reach Cicada API")?;
+    json_response(res)
   }
 
   /// Get client state based on
   /// authenticated call to [api::read::GetVersion].
   #[cfg(not(feature = "blocking"))]
   pub async fn get_client_state(&self) -> crate::CicadaClientState {
-    let timestamp = match SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .context("Failed to get system timestamp, which is required for request signature")
-    {
-      Ok(ts) => ts.as_millis() as i64,
+    let req = match self.signed_post("/read", &version_request()) {
+      Ok(req) => req,
       Err(e) => return crate::CicadaClientState::OtherError(e),
     };
-
-    let prologue = pki_auth_prologue(
-      &Method::POST,
-      // Safe unwrap, /read is valid Uri
-      &Uri::from_str("/read").unwrap(),
-      timestamp,
-    );
-
-    let signature = match OneWayNoiseHandshake::new_initiator(
-      &self.private_key,
-      &self.core_public_key,
-      prologue.as_bytes(),
-    )
-    .context("Failed to generate request handshake")
-    .and_then(|mut handshake| {
-      handshake
-        .generate_signature()
-        .context("Failed to generate request signature")
-    }) {
-      Ok(signature) => signature,
-      Err(e) => return crate::CicadaClientState::OtherError(e),
-    };
-
-    let req = self
-      .reqwest
-      .post(format!("{}/read", self.address))
-      .header("x-api-type", self.client_type.as_ref())
-      .header("x-api-signature", signature)
-      .header("x-api-timestamp", timestamp)
-      .header("content-type", "application/json")
-      .json(&json!({
-        "type": "GetVersion",
-        "params": {},
-      }));
-
     let res =
       match req.send().await.context("Failed to reach Cicada API") {
         Ok(res) => res,
         Err(e) => return crate::CicadaClientState::OtherError(e),
       };
-
     let status = res.status();
-
     if status.is_success() {
       return crate::CicadaClientState::Ok;
     }
-
     match status {
       StatusCode::TOO_MANY_REQUESTS => {
         crate::CicadaClientState::RateLimited
@@ -398,59 +326,18 @@ impl CicadaClient {
   /// authenticated call to [api::read::GetVersion].
   #[cfg(feature = "blocking")]
   pub fn get_client_state(&self) -> crate::CicadaClientState {
-    let timestamp = match SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .context("Failed to get system timestamp, which is required for request signature")
-    {
-      Ok(ts) => ts.as_millis() as i64,
+    let req = match self.signed_post("/read", &version_request()) {
+      Ok(req) => req,
       Err(e) => return crate::CicadaClientState::OtherError(e),
     };
-
-    let prologue = pki_auth_prologue(
-      &Method::POST,
-      // Safe unwrap, /read is valid Uri
-      &Uri::from_str("/read").unwrap(),
-      timestamp,
-    );
-
-    let signature = match OneWayNoiseHandshake::new_initiator(
-      &self.private_key,
-      &self.core_public_key,
-      prologue.as_bytes(),
-    )
-    .context("Failed to generate request handshake")
-    .and_then(|mut handshake| {
-      handshake
-        .generate_signature()
-        .context("Failed to generate request signature")
-    }) {
-      Ok(signature) => signature,
-      Err(e) => return crate::CicadaClientState::OtherError(e),
-    };
-
-    let req = self
-      .reqwest
-      .post(format!("{}/read", self.address))
-      .header("x-api-type", self.client_type.as_ref())
-      .header("x-api-signature", signature)
-      .header("x-api-timestamp", timestamp)
-      .header("content-type", "application/json")
-      .json(&json!({
-        "type": "GetVersion",
-        "params": {},
-      }));
-
     let res = match req.send().context("Failed to reach Cicada API") {
       Ok(res) => res,
       Err(e) => return crate::CicadaClientState::OtherError(e),
     };
-
     let status = res.status();
-
     if status.is_success() {
       return crate::CicadaClientState::Ok;
     }
-
     match status {
       StatusCode::TOO_MANY_REQUESTS => {
         crate::CicadaClientState::RateLimited
@@ -468,6 +355,15 @@ impl CicadaClient {
       },
     }
   }
+}
+
+/// The `/read` body probing authentication: GetVersion is the
+/// cheapest authenticated request.
+fn version_request() -> serde_json::Value {
+  json!({
+    "type": "GetVersion",
+    "params": {},
+  })
 }
 
 /// The plain-text endpoints (`/version`, `/public_key`) return
@@ -519,7 +415,7 @@ impl CicadaClient {
       .send()
       .await
       .context("Failed to reach Cicada API")?;
-    token_response(res).await
+    json_response(res).await
   }
 
   #[cfg(feature = "blocking")]
@@ -537,7 +433,7 @@ impl CicadaClient {
       .json(&body)
       .send()
       .context("Failed to reach Cicada API")?;
-    token_response_blocking(res)
+    json_response(res)
   }
 
   #[cfg(not(feature = "blocking"))]
@@ -553,7 +449,7 @@ impl CicadaClient {
       .send()
       .await
       .context("Failed to reach Cicada API")?;
-    token_response(res).await
+    json_response(res).await
   }
 
   #[cfg(feature = "blocking")]
@@ -568,7 +464,7 @@ impl CicadaClient {
       .json(&GetApiTokenInfo {})
       .send()
       .context("Failed to reach Cicada API")?;
-    token_response_blocking(res)
+    json_response(res)
   }
 
   #[cfg(not(feature = "blocking"))]
@@ -585,7 +481,7 @@ impl CicadaClient {
       .send()
       .await
       .context("Failed to reach Cicada API")?;
-    token_response(res).await
+    json_response(res).await
   }
 
   #[cfg(feature = "blocking")]
@@ -601,7 +497,7 @@ impl CicadaClient {
       .json(&body)
       .send()
       .context("Failed to reach Cicada API")?;
-    token_response_blocking(res)
+    json_response(res)
   }
 
   #[cfg(not(feature = "blocking"))]
@@ -617,7 +513,7 @@ impl CicadaClient {
       .send()
       .await
       .context("Failed to reach Cicada API")?;
-    token_response::<serde_json::Value>(res).await.map(|_| ())
+    json_response::<serde_json::Value>(res).await.map(|_| ())
   }
 
   #[cfg(feature = "blocking")]
@@ -629,14 +525,15 @@ impl CicadaClient {
       .json(&RevokeApiToken {})
       .send()
       .context("Failed to reach Cicada API")?;
-    token_response_blocking::<serde_json::Value>(res).map(|_| ())
+    json_response::<serde_json::Value>(res).map(|_| ())
   }
 }
 
-/// The shared success / error handling of the token requests,
-/// matching [CicadaClient::post].
+/// The shared success / error handling of every JSON request: the
+/// body on success, the deserialized server error (with the status
+/// attached as context) otherwise.
 #[cfg(not(feature = "blocking"))]
-async fn token_response<R: DeserializeOwned>(
+async fn json_response<R: DeserializeOwned>(
   res: reqwest::Response,
 ) -> anyhow::Result<R> {
   let status = res.status();
@@ -653,10 +550,11 @@ async fn token_response<R: DeserializeOwned>(
   }
 }
 
-/// The shared success / error handling of the token requests,
-/// matching [CicadaClient::post].
+/// The shared success / error handling of every JSON request: the
+/// body on success, the deserialized server error (with the status
+/// attached as context) otherwise.
 #[cfg(feature = "blocking")]
-fn token_response_blocking<R: DeserializeOwned>(
+fn json_response<R: DeserializeOwned>(
   res: reqwest::blocking::Response,
 ) -> anyhow::Result<R> {
   let status = res.status();

@@ -3,18 +3,12 @@ import { keepPreviousData } from "@tanstack/react-query";
 import ConfirmDelete from "@/components/confirm-delete";
 import { DataTable, SortableHeader } from "mogh_ui";
 import CreateOnboardingKey from "@/create/onboarding-key";
-import {
-  useInvalidate,
-  usePagination,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import { Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import { RowSelectionState } from "@tanstack/react-table";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
 import ExpiresIn from "@/components/expires-in";
@@ -23,8 +17,18 @@ export default function OnboardingKeysPage() {
   useSetTitle("Onboarding");
 
   const inv = useInvalidate();
-  const { page, setPage, params, tableSortProps } = usePagination({
+  const {
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "onboarding-keys-table-v2",
     sortKeys: Object.values(Types.OnboardingKeySortBy),
+    search: false,
   });
   const { data } = useRead("ListOnboardingKeys", params, {
     placeholderData: keepPreviousData,
@@ -33,8 +37,6 @@ export default function OnboardingKeysPage() {
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
   );
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
   const { mutate: updateOnboardingKey } = useWrite("UpdateOnboardingKey", {
     onSuccess: () => inv(["ListOnboardingKeys"]),
   });
@@ -81,10 +83,7 @@ export default function OnboardingKeysPage() {
         tableKey="onboarding-keys-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -123,34 +122,9 @@ export default function OnboardingKeysPage() {
               <ExpiresIn expires_at={row.original.expires_at} />
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Created At"
-                sortDescFirst
-              />
-            ),
-            id: Types.OnboardingKeySortBy.CreatedAt,
-            accessorKey: "created_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.OnboardingKeySortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.OnboardingKeyRecord>(
+            Types.OnboardingKeySortBy,
+          ),
         ]}
       />
     </>

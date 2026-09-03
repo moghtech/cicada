@@ -15,10 +15,11 @@
 --   columns (`*_key`, `*_key_nonce`, `*_data`, `*_data_nonce`),
 --   all-or-none by CHECK where the envelope is optional.
 -- * Trigram indexes (`*_trgm`): name searches — the `terms` filter
---   on every List* endpoint (`name ILIKE ALL(...)`) and the Search
---   endpoint's substring + similarity matching — cannot use btree
---   indexes (patterns are not left-anchored). Trigram GIN indexes
---   serve both. pg_trgm is a trusted contrib extension, bundled in
+--   on every List* endpoint (one `name ILIKE $n` clause per term;
+--   `ILIKE ALL(array)` is not indexable) and the Search endpoint's
+--   substring + similarity matching — cannot use btree indexes
+--   (patterns are not left-anchored). Trigram GIN indexes serve
+--   both. pg_trgm is a trusted contrib extension, bundled in
 --   the standard postgres images and available on managed
 --   providers.
 
@@ -420,6 +421,12 @@ CREATE TABLE nodes (
   -- instead of decrypting file contents. NULL on hand-managed
   -- nodes.
   synced_oid      TEXT,
+  -- The plaintext byte length of the data envelope: 0 for folders
+  -- (and dataless files). Maintained by every data write, so
+  -- listings and attribute reads size files without decrypting.
+  -- Key rotations re-wrap the envelope without changing the
+  -- plaintext and leave it alone.
+  size            BIGINT NOT NULL DEFAULT 0,
   -- Archive-before-delete, see filesystems.archived. Archiving a
   -- folder stamps its whole subtree.
   archived        TIMESTAMPTZ,
@@ -447,6 +454,20 @@ CREATE INDEX nodes_name_trgm
 CREATE INDEX nodes_encryption_key
   ON nodes(encryption_key)
   WHERE encryption_key IS NOT NULL;
+
+-- The per-filesystem `unrotated_nodes` count (nodes holding data
+-- under a key other than the filesystem's) and the
+-- filesystem-wide rotation listing: index-only over the
+-- envelope-holding nodes of a filesystem, instead of a heap fetch
+-- per node for every listed filesystem.
+CREATE INDEX nodes_fs_key
+  ON nodes(filesystem, encryption_key)
+  WHERE data_data IS NOT NULL;
+
+-- The node archive listing orders by archive time.
+CREATE INDEX nodes_archived
+  ON nodes(archived DESC)
+  WHERE archived IS NOT NULL;
 
 -- Inode allocation, one UPSERT per create with no MAX(inode) race:
 -- a counter row per filesystem allocates atomically and never
@@ -537,6 +558,17 @@ CREATE INDEX secrets_name_trgm
 CREATE INDEX secrets_encryption_key
   ON secrets(encryption_key)
   WHERE encryption_key IS NOT NULL;
+
+-- The per-environment `unrotated_secrets` count and the
+-- environment-wide rotation listing, cf. nodes_fs_key.
+CREATE INDEX secrets_env_key
+  ON secrets(environment, encryption_key)
+  WHERE data_data IS NOT NULL;
+
+-- The secret archive listing orders by archive time.
+CREATE INDEX secrets_archived
+  ON secrets(archived DESC)
+  WHERE archived IS NOT NULL;
 
 CREATE TABLE checkpoints (
   id              UUID PRIMARY KEY,
@@ -871,14 +903,16 @@ CREATE TRIGGER api_tokens_updated_at
 -- devices.last_seen_at is liveness telemetry, not a config change:
 -- writes touching only it must not bump updated_at (which the UI
 -- and audit trail read as "when the device was last modified").
--- Whitelists the config columns.
+-- Compares the row minus the telemetry column, like the
+-- filesystem / filesystem provider triggers below, so a future
+-- config column bumps updated_at by default.
 CREATE FUNCTION devices_bump_updated_at() RETURNS trigger
 LANGUAGE plpgsql AS
 $$
 BEGIN
-  IF ROW(NEW.name, NEW.public_key, NEW.enabled, NEW.groups)
+  IF to_jsonb(NEW) - 'updated_at' - 'last_seen_at'
      IS DISTINCT FROM
-     ROW(OLD.name, OLD.public_key, OLD.enabled, OLD.groups)
+     to_jsonb(OLD) - 'updated_at' - 'last_seen_at'
   THEN
     NEW.updated_at = now();
   END IF;
@@ -898,10 +932,10 @@ CREATE TRIGGER onboarding_keys_updated_at
 -- unconditional bump would make "last modified" lie for sourced
 -- filesystems and their providers (cf. devices.last_seen_at).
 --
--- Unlike the devices config-column whitelist, these compare the
--- row MINUS the status columns, so a future config column bumps
--- updated_at by default and only new status columns need adding
--- to the exclusion.
+-- Like the devices trigger, these compare the row MINUS the
+-- status columns, so a future config column bumps updated_at by
+-- default and only new status columns need adding to the
+-- exclusion.
 CREATE FUNCTION filesystem_providers_bump_updated_at()
 RETURNS trigger
 LANGUAGE plpgsql AS

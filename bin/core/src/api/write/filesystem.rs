@@ -5,15 +5,18 @@ use cicada_client::{
     CreateFilesystem, DeleteFilesystem, RefreshFilesystem,
     RestoreFilesystem, UpdateFilesystem,
   },
-  entities::filesystem_provider::FilesystemProviderId,
+  entities::{
+    filesystem::FilesystemId,
+    filesystem_provider::FilesystemProviderId,
+  },
 };
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use mogh_error::anyhow::anyhow;
 use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, trimmed},
+  api::write::{WriteArgs, restore_all_in_tx, trimmed},
+  auth::middleware::Client,
   clients::git::GitRef,
   db::query::{
     self, filesystem::SourceChange, filesystem_source::Source,
@@ -22,7 +25,9 @@ use crate::{
     probe_repo, sync_filesystem, sync_lock, validate_repo,
     validate_subpath,
   },
-  permission::ensure_client_filesystem_permission,
+  permission::{
+    ensure_client_filesystem_permission, filter_permitted,
+  },
 };
 
 /// Prove a (normalized) source against the remote: the provider
@@ -369,30 +374,7 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystems {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let ids = if client.is_admin_user() {
-      self.ids
-    } else {
-      // filter out any ids client doesn't
-      // have necessary access to
-      self
-        .ids
-        .into_iter()
-        .map(|id| async {
-          ensure_client_filesystem_permission(
-            client,
-            id.clone(),
-            true,
-          )
-          .await?;
-          Result::<_, mogh_error::Error>::Ok(id)
-        })
-        .collect::<FuturesUnordered<_>>()
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-    };
+    let ids = permitted_filesystem_ids(client, self.ids).await?;
     query::filesystem::batch_delete_filesystems(ids).await
   }
 }
@@ -421,36 +403,25 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystems {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let ids = if client.is_admin_user() {
-      self.ids
-    } else {
-      // filter out any ids client doesn't
-      // have necessary access to
-      self
-        .ids
-        .into_iter()
-        .map(|id| async {
-          ensure_client_filesystem_permission(
-            client,
-            id.clone(),
-            true,
-          )
-          .await?;
-          Result::<_, mogh_error::Error>::Ok(id)
-        })
-        .collect::<FuturesUnordered<_>>()
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-    };
-    // Restores apply per id in order; a failure leaves the earlier
-    // restores in place.
-    let mut restored = Vec::with_capacity(ids.len());
-    for id in ids {
-      restored.push(query::filesystem::restore_filesystem(id).await?);
-    }
-    Ok(restored)
+    let ids = permitted_filesystem_ids(client, self.ids).await?;
+    restore_all_in_tx(ids, |tx, id| {
+      Box::pin(query::filesystem::restore_filesystem_on(tx, id))
+    })
+    .await
   }
+}
+
+/// The filesystem ids (request order kept) the client can write,
+/// for the batch delete / restore: unpermitted ids are filtered
+/// out, see [filter_permitted].
+async fn permitted_filesystem_ids(
+  client: &Client,
+  ids: Vec<FilesystemId>,
+) -> mogh_error::Result<Vec<FilesystemId>> {
+  filter_permitted(ids, |id| async move {
+    ensure_client_filesystem_permission(client, id.clone(), true)
+      .await?;
+    Ok(id)
+  })
+  .await
 }

@@ -24,6 +24,7 @@ use futures_util::{SinkExt as _, StreamExt as _, stream::SplitSink};
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
+use tracing::Instrument as _;
 
 use crate::{
   auth::middleware::Client,
@@ -87,11 +88,17 @@ async fn handler(
   };
   let remote_addr =
     connect_info.map(|Extension(ConnectInfo(addr))| addr);
-  Ok(ws.on_upgrade(move |socket| async move {
-    let device_repr = format!("{} ({})", device.name, device.id.0);
-    if let Err(e) = connection(socket, device, remote_addr).await {
-      debug!("DEVICE WS | {device_repr} | closed: {:#}", e.error);
+  // The span carries the device onto everything the connection
+  // logs, including its spawned writer / request tasks.
+  let span = info_span!("DeviceWs", device = %device.id.0);
+  Ok(ws.on_upgrade(move |socket| {
+    async move {
+      let device_repr = format!("{} ({})", device.name, device.id.0);
+      if let Err(e) = connection(socket, device, remote_addr).await {
+        debug!("DEVICE WS | {device_repr} | closed: {:#}", e.error);
+      }
     }
+    .instrument(span)
   }))
 }
 
@@ -168,7 +175,6 @@ async fn connection(
   );
 
   registry::insert(conn.clone());
-  registry::persist_last_seen(&conn).await;
 
   // Queued before the writer starts: the first frame out.
   let _ = conn
@@ -180,8 +186,13 @@ async fn connection(
     }))
     .await;
 
-  let writer =
-    tokio::spawn(writer_task(sink, outbound_rx, conn.clone()));
+  let writer = tokio::spawn(
+    writer_task(sink, outbound_rx, conn.clone())
+      .instrument(tracing::Span::current()),
+  );
+  // After the writer starts, so the Welcome does not wait on this
+  // database write.
+  registry::persist_last_seen(&conn).await;
   reader(&mut stream, &conn, &device).await;
 
   conn.cancel(None);
@@ -301,14 +312,8 @@ async fn reader(
                 let client = Client::Device(device.clone());
                 let interest =
                   resolve_interest(&client, &hello.mounts).await;
-                *conn
-                  .mounts
-                  .lock()
-                  .expect("mounts lock poisoned") = hello.mounts;
-                *conn
-                  .interest
-                  .lock()
-                  .expect("interest lock poisoned") = interest;
+                *registry::lock(&conn.mounts) = hello.mounts;
+                *registry::lock(&conn.interest) = interest;
               }
               Err(e) => {
                 debug!(
@@ -356,11 +361,9 @@ async fn recheck_device(
       if fresh.enabled && fresh.public_key == device.public_key =>
     {
       let client = Client::Device(fresh);
-      let mounts =
-        conn.mounts.lock().expect("mounts lock poisoned").clone();
+      let mounts = registry::lock(&conn.mounts).clone();
       let interest = resolve_interest(&client, &mounts).await;
-      *conn.interest.lock().expect("interest lock poisoned") =
-        interest;
+      *registry::lock(&conn.interest) = interest;
     }
     // Removed, disabled, or re-keyed: this session's credentials
     // no longer stand.
@@ -406,7 +409,7 @@ async fn handle_request(
   };
   let client = Client::Device(device.clone());
   let outbound = conn.outbound.clone();
-  tokio::spawn(async move {
+  let task = async move {
     let res = match channel {
       Channel::Read => match serde_json::from_value(request) {
         Ok(request) => {
@@ -431,7 +434,8 @@ async fn handle_request(
     let frame = response_frame(id, res).await;
     let _ = outbound.send(CoreWsFrame::Response(frame)).await;
     drop(permit);
-  });
+  };
+  tokio::spawn(task.instrument(tracing::Span::current()));
 }
 
 /// Buffers the (in-memory JSON) response into a [WsResponse]
@@ -496,11 +500,7 @@ async fn writer_task(
     // Covers the notified-but-branch-dropped race: whenever
     // events are pending, a flush is armed.
     if event_flush.is_none()
-      && !conn
-        .pending_events
-        .lock()
-        .expect("pending events lock poisoned")
-        .is_empty()
+      && !registry::lock(&conn.pending_events).is_empty()
     {
       event_flush =
         Some(tokio::time::Instant::now() + EVENT_DEBOUNCE);
@@ -539,11 +539,7 @@ async fn writer_task(
       } => {
         if flush {
           event_flush = None;
-          let events = conn
-            .pending_events
-            .lock()
-            .expect("pending events lock poisoned")
-            .drain();
+          let events = registry::lock(&conn.pending_events).drain();
           if !events.is_empty() {
             let frame = CoreWsFrame::Event(
               cicada_client::api::ws::WsEvents { events },

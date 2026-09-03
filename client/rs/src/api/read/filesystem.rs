@@ -58,6 +58,21 @@ pub struct ListFilesystems {
   pub provider: Option<FilesystemProviderId>,
 }
 
+impl ListFilesystems {
+  /// Every filesystem (`limit: 0` disables pagination), unfiltered,
+  /// in the default order.
+  pub fn all() -> ListFilesystems {
+    ListFilesystems {
+      terms: Vec::new(),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+      provider: None,
+    }
+  }
+}
+
 /// Response for [ListFilesystems].
 #[typeshare]
 pub type ListFilesystemsResponse = Vec<FilesystemRecord>;

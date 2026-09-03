@@ -14,7 +14,7 @@ repository = "https://github.com/moghtech/cicada"
 homepage = "https://mogh.tech/cicada"
 
 [workspace.dependencies]
-cicada_client = "0.12.0"
+cicada_client = "0.14.0"
 
 # MOGH
 mogh_error = { version = "1.0.5", default-features = false }
@@ -37,7 +37,7 @@ tokio = { version = "1.53.1", features = ["full"] }
 futures-util = "0.3.34"
 
 # SERVER
-axum = { version = "0.8.9", features = ["json", "macros", "ws"] }
+axum = { version = "0.8.9", features = ["json", "ws"] }
 http = "1.5.0"
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 

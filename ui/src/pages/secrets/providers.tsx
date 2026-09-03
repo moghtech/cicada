@@ -4,17 +4,16 @@ import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateSecretProvider from "@/create/secret-provider";
 import {
   useInvalidate,
-  useListParams,
   useRead,
   useSetTitle,
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { createdAtColumn, useListPage } from "@/lib/list";
 import { Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink from "@/components/resource-link";
-import { useMemo, useState } from "react";
-import { RowSelectionState } from "@tanstack/react-table";
+import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import ConfirmDelete from "@/components/confirm-delete";
 
@@ -24,10 +23,20 @@ const SecretProvidersPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.SecretProviderSortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "secret-providers-table-v2",
+    sortKeys: Object.values(Types.SecretProviderSortBy),
+  });
   const { data } = useRead("ListSecretProviders", params, {
     placeholderData: keepPreviousData,
   });
@@ -35,9 +44,6 @@ const SecretProvidersPage = () => {
     () => data && Object.fromEntries(data.map((p) => [p.id, p.name])),
     [data],
   );
-
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
 
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteSecretProviders", {
     onSuccess: (deleted) => {
@@ -63,10 +69,7 @@ const SecretProvidersPage = () => {
         tableKey="secret-providers-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -101,19 +104,14 @@ const SecretProvidersPage = () => {
               </Text>
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
-            ),
-            id: Types.SecretProviderSortBy.CreatedAt,
-            accessorKey: "created_at",
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
+          createdAtColumn<Types.SecretProviderRecord>(
+            Types.SecretProviderSortBy.CreatedAt,
+            { sortDescFirst: false },
+          ),
         ]}
       />
     ),
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
 
   return (

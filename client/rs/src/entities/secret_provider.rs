@@ -150,4 +150,6 @@ pub enum SecretProviderSortBy {
   Kind,
   /// Sort by endpoint, A to Z.
   Endpoint,
+  /// Sort by last update time, most recent first.
+  UpdatedAt,
 }

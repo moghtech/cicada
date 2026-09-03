@@ -51,7 +51,44 @@ Both typed clients cover the flow: `create_api_token` / `api_token_info` / `rene
 
 `List*` requests accept a shared set of optional params: `limit` (items per page, default `30`; an explicit `0` disables pagination and returns everything), `page` (zero-indexed), and `terms` — server-side search returning only entries whose name contains every term as a case-insensitive substring. Responses stay bare arrays, so omitting the params keeps the pre-pagination behavior.
 
-Most `List*` requests also take `sort_by` — a per-resource enum of sortable columns (e.g. `Name`, `CreatedAt`; see each request's schema) — and `sort_desc` (boolean). Sorting is applied server-side, so ordering stays accurate across pages. Omitting `sort_desc` uses the column's natural direction (ascending for names, newest-first for timestamps), and omitting both params keeps each listing's previous default order.
+Most `List*` requests also take `sort_by` — one of the resource's sortable columns — and `sort_desc` (boolean). Sorting happens server-side **before** paging, so page 2 really is the next slice of the same ordering, and the UI tables' column headers drive these same params. Omitting `sort_by` keeps each listing's default order; omitting `sort_desc` uses the column's natural direction — names, endpoints, and paths ascending (case-insensitive), timestamps newest first, flags with `true` first — and passing it forces descending (`true`) or ascending (`false`). The exceptions are the provider and encryption key listings, whose default `CreatedAt` order is oldest first.
+
+```bash
+curl https://cicada.example.com/read/ListSecrets \
+  --header "Content-Type: application/json" \
+  --header "X-Api-Key: your_api_key" \
+  --header "X-Api-Secret: your_api_secret" \
+  --data '{ "terms": ["db"], "sort_by": "UpdatedAt", "limit": 50, "page": 0 }'
+```
+
+| Request | `sort_by` (default first) |
+|---|---|
+| `ListFilesystems` | `Name`, `Repo` (source repository, local filesystems last), `CreatedAt`, `UpdatedAt` |
+| `ListNodes` | `Name`, `Kind`, `Size` (plaintext bytes, largest first), `CreatedAt`, `UpdatedAt` — folders group before files under every sort; `Kind` is the one that controls the grouping (descending, its default, folders first) |
+| `ListEnvironments` | `Name`, `UpdatedAt` |
+| `ListSecrets` | `Name`, `Environment`, `CreatedAt`, `UpdatedAt` |
+| `ListSecretMappings` | `Position` (interpolation precedence: grouped by environment, chain order within it), `Name`, `Mode`, `Path`, `UpdatedAt` |
+| `ListCheckpoints` | `CreatedAt` (newest first), `Name`, `Description`, `UpdatedAt` |
+| `ListSecretProviders` | `CreatedAt` (oldest first), `Name`, `Kind`, `Endpoint` |
+| `ListFilesystemProviders` | `CreatedAt` (oldest first), `Name`, `Endpoint`, `UpdatedAt` |
+| `ListKeyProviders` | `CreatedAt` (oldest first), `Name`, `Kind`, `Endpoint` |
+| `ListEncryptionKeys` | `CreatedAt` (oldest first), `Name`, `Kind`, `UpdatedAt` |
+| `ListUsers` | `Username`, `Enabled`, `Admin`, `SuperAdmin`, `CreatedAt`, `UpdatedAt` |
+| `ListDevices` | `Name`, `Enabled`, `CreatedAt`, `UpdatedAt` |
+| `ListPolicies` | `Name`, `Enabled`, `FilesystemWrite`, `SecretWrite`, `CreatedAt`, `UpdatedAt` |
+| `ListOnboardingKeys` | `Name`, `ExpiresAt` (soonest first, never-expiring last), `CreatedAt`, `UpdatedAt` |
+| `ListApiKeys` | `Name`, `Key`, `Enabled`, `ExpiresAt` (soonest first, never-expiring last), `CreatedAt`, `UpdatedAt` |
+| `ListLogs` | `CreatedAt` (most recent first), `Method` |
+
+`ListGroups` and the `ListArchived*` listings take `terms` / `limit` / `page` but have a fixed order, and `ListArchive` returns the whole archive most recently archived first with no params at all — see [Archive](../checkpoints.md#the-archive-page).
+
+## Batch requests
+
+Every kind with a multi-select in the UI has a `BatchDelete*` write taking `ids` — `BatchDeleteUsers`, `BatchDeleteDevices`, `BatchDeleteOnboardingKeys`, `BatchDeleteApiKeys`, `BatchDeletePolicies`, `BatchDeleteSecretMappings`, `BatchDeleteCheckpoints`, which delete outright, and the archive-aware `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteSecretProviders`, `BatchDeleteFilesystemProviders`, `BatchDeleteKeyProviders`, `BatchDeleteEncryptionKeys`, which archive active ids and purge archived ones. The archivable kinds pair those with `BatchRestore*` requests. Semantics, ordering, and the permission rules are in [Batch restore and delete](../checkpoints.md#batch-restore-and-delete). Each affected resource gets its own [audit log](../audit-logs.md) record.
+
+## Plain endpoints
+
+Besides the RPC surface, Core answers two unauthenticated `GET`s: **`/version`** returns the Core version string, and **`/public_key`** returns Core's X25519 public key, which Periphery fetches to pin the Noise handshake. The same are available as the `GetVersion` and `GetCoreInfo` reads (the latter also returns the deployment `title`). There is no dedicated health route — `/version` is the cheapest liveness probe, and load balancers speaking Vault can use the [Vault compatible API](./vault-api.md)'s `/vault/v1/sys/health`.
 
 ## OpenAPI docs
 
@@ -90,6 +127,8 @@ const cicada = CicadaClient("https://cicada.example.com", {
 const node = await cicada.read("GetNode", { id, interpolated: true, environments: ["base", "prod"] });
 await cicada.write("UpdateSecretData", { id: secretId, data: "new-value" });
 ```
+
+The node reads that return file contents — `GetNode` (by id), `FindNode` (by filesystem + inode, or parent inode + name) and `FindNodeWithPath` (by filesystem + path) — decrypt the file, interpolate secrets when `interpolated` is set, and are recorded in the audit log. `FindNodeMetadata` takes the same parameters as `FindNode` but returns only the node's metadata (a `NodeListItem`, no contents), including its `size`: the stored plaintext byte length, or — with `interpolated` — the length after interpolation, which Core measures without returning the result. It reveals no contents, so it is not audited; Periphery's FUSE mounts use it for `stat`-style attribute reads.
 
 ## Error responses
 

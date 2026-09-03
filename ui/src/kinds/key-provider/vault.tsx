@@ -1,5 +1,6 @@
 import { PasswordInput, TextInput } from "@mantine/core";
-import { CredentialInfo, InfoRow, type KeyProviderKindModule } from ".";
+import { CredentialInfo, type KeyProviderKindModule } from ".";
+import { InfoRow } from "@/components/info-row";
 
 /** Everything HashiCorp Vault / OpenBao specific in the frontend:
  * create form fields + validation, and the provider page config

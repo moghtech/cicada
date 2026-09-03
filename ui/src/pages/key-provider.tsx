@@ -1,9 +1,9 @@
+import { InfoRow } from "@/components/info-row";
 import {
-  InfoRow,
   KeyProviderKindInfo,
   kindDescription,
   kindLabel,
-} from "@/key-provider";
+} from "@/kinds/key-provider";
 import {
   useInvalidate,
   useRead,

@@ -2,6 +2,8 @@ use std::path::Path;
 
 use anyhow::Context as _;
 
+use super::sync::{Dir, truncate_file};
+
 /// Empties every file inside the tmpfs, leaving the mount, the folder
 /// tree and the files themselves in place. The tmpfs lifecycle is
 /// intentionally independent of this process (it may be bind mounted
@@ -45,7 +47,7 @@ pub fn clear(mountpoint: &Path) {
   }
 
   let result = match mountpoint.symlink_metadata() {
-    Ok(metadata) if metadata.is_file() => truncate_file(mountpoint),
+    Ok(metadata) if metadata.is_file() => truncate_target(mountpoint),
     Ok(metadata) if metadata.is_dir() => truncate_files(mountpoint),
     Ok(_) => Ok(()),
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -58,36 +60,66 @@ pub fn clear(mountpoint: &Path) {
   }
 }
 
-fn truncate_file(path: &Path) -> anyhow::Result<()> {
-  std::fs::OpenOptions::new()
-    .write(true)
-    .truncate(true)
-    .open(path)
-    .with_context(|| format!("Failed to truncate {path:?}"))?;
-  Ok(())
+/// Truncates the single file at `path` to zero length, keeping its
+/// inode. Never follows a symlink at the name.
+pub(crate) fn truncate_target(path: &Path) -> anyhow::Result<()> {
+  let (dir, name) = Dir::of_target(path)?;
+  truncate_file(&dir, name)
 }
 
 /// Truncates every regular file under `dir` to zero length, recursing
 /// into folders. Symlinks and special files are removed, they cannot
-/// hold synced contents and are not preserved by sync anyway.
+/// hold synced contents and are not preserved by sync anyway. The
+/// walk goes through directory descriptors, so a symlink planted in
+/// the tree is never followed out of it.
 pub fn truncate_files(dir: &Path) -> anyhow::Result<()> {
-  let entries = std::fs::read_dir(dir)
-    .with_context(|| format!("Failed to read directory {dir:?}"))?;
-  for entry in entries {
-    let entry = entry
-      .with_context(|| format!("Failed to read entry in {dir:?}"))?;
-    let path = entry.path();
-    let metadata = entry.metadata().with_context(|| {
-      format!("Failed to read metadata of {path:?}")
-    })?;
-    if metadata.is_dir() {
-      truncate_files(&path)?;
-    } else if metadata.is_file() {
-      truncate_file(&path)?;
-    } else {
-      std::fs::remove_file(&path)
-        .with_context(|| format!("Failed to remove {path:?}"))?;
+  let root = Dir::open(dir)
+    .with_context(|| format!("Failed to open directory {dir:?}"))?;
+  truncate_all(&root, dir)
+}
+
+fn truncate_all(dir: &Dir, desc: &Path) -> anyhow::Result<()> {
+  use super::sync::Kind;
+  let entries = dir
+    .entries()
+    .with_context(|| format!("Failed to read directory {desc:?}"))?;
+  // Unprivileged, unlinking from a read-only directory (an ro
+  // mount) needs its write bit: lifted on the first removal, put
+  // back at the end.
+  let mut hold = None;
+  for name in entries {
+    let path = desc.join(&name);
+    match dir.kind(&name) {
+      Ok(Kind::Dir) => {
+        let child = dir
+          .open_dir(Path::new(&name))
+          .with_context(|| format!("Failed to open {path:?}"))?;
+        truncate_all(&child, &path)?;
+      }
+      Ok(Kind::File) => truncate_file(dir, &name)
+        .with_context(|| format!("Failed to truncate {path:?}"))?,
+      Ok(Kind::Other) => {
+        if hold.is_none() {
+          hold = Some(dir.hold_writable().with_context(|| {
+            format!("Failed to make {desc:?} writable")
+          })?);
+        }
+        dir
+          .unlink(&name)
+          .with_context(|| format!("Failed to remove {path:?}"))?
+      }
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+      Err(e) => {
+        return Err(e).with_context(|| {
+          format!("Failed to read metadata of {path:?}")
+        });
+      }
     }
+  }
+  if let Some(hold) = hold {
+    hold.release().with_context(|| {
+      format!("Failed to put back the mode of {desc:?}")
+    })?;
   }
   Ok(())
 }

@@ -13,11 +13,11 @@ use mogh_error::{
   AddStatusCode, StatusCode,
   anyhow::{Context as _, anyhow},
 };
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::sql::{
-  id_uuid, ids_uuid, parse_id, restored_name_candidates,
-  restored_names_exhausted,
+  archive_or_purge, free_restored_name, id_uuid, ids_uuid, parse_id,
 };
 use crate::db::{
   pool,
@@ -51,6 +51,11 @@ impl SortWhitelist for SecretProviderSortBy {
         keys: &["endpoint"],
         tiebreak: &["LOWER(name)", "name"],
         natural_desc: false,
+      },
+      SecretProviderSortBy::UpdatedAt => SortKeys {
+        keys: &["updated_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
       },
     }
   }
@@ -93,7 +98,7 @@ pub async fn list_archived_secret_providers(
     query_dyn(format!(
       "SELECT * FROM secret_providers \
       WHERE archived IS NOT NULL{terms_sql} \
-      ORDER BY archived DESC \
+      ORDER BY archived DESC, id \
       LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
@@ -282,6 +287,39 @@ pub async fn update_secret_provider_credential(
   .await
 }
 
+/// [update_secret_provider_credential] guarded on the envelope it
+/// replaces (the key rotation's compare-and-swap, see
+/// `query::secret::update_secret_data_if`): lands only while the
+/// row still holds the wrapped credential DEK
+/// `expected_credential_key`. Returns whether it landed.
+pub async fn update_secret_provider_credential_if(
+  id: &SecretProviderId,
+  encryption_key: &EncryptionKeyId,
+  credential: EncryptedData,
+  expected_credential_key: &str,
+) -> mogh_error::Result<bool> {
+  Ok(
+    sqlx::query(
+      "UPDATE secret_providers SET encryption_key = $2, \
+      credential_key = $3, credential_key_nonce = $4, \
+      credential_data = $5, credential_data_nonce = $6 \
+      WHERE id = $1 AND credential_key = $7",
+    )
+    .bind(id_uuid(id)?)
+    .bind(id_uuid(encryption_key)?)
+    .bind(credential.key)
+    .bind(credential.key_nonce)
+    .bind(credential.data)
+    .bind(credential.data_nonce)
+    .bind(expected_credential_key)
+    .execute(pool())
+    .await
+    .context("Failed to rotate secret provider credential")?
+    .rows_affected()
+      > 0,
+  )
+}
+
 async fn set_credential_columns<'e, E>(
   executor: E,
   id: Uuid,
@@ -320,36 +358,16 @@ where
 pub async fn delete_secret_provider(
   id: String,
 ) -> mogh_error::Result<SecretProviderRecord> {
-  let id = parse_id::<SecretProviderId>(&id)?;
-  // The mappings (and their claims) cascade on the real delete.
-  let purged = sqlx::query(
-    "DELETE FROM secret_providers \
-    WHERE id = $1 AND archived IS NOT NULL RETURNING *",
-  )
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to delete secret provider")?;
-  if let Some(row) = &purged {
-    return secret_provider_record(row);
-  }
-  sqlx::query(
-    "UPDATE secret_providers SET archived = now() \
-    WHERE id = $1 RETURNING *",
-  )
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to archive secret provider")?
-  .as_ref()
-  .map(secret_provider_record)
-  .context("No SecretProvider matching given ID")
-  .status_code(StatusCode::NOT_FOUND)?
+  batch_delete_secret_providers(vec![SecretProviderId(id)])
+    .await?
+    .pop()
+    .context("No SecretProvider matching given ID")
+    .status_code(StatusCode::NOT_FOUND)
 }
 
 /// Batch [delete_secret_provider]: archived ids are deleted for
-/// real (their mappings cascade), active ids are archived, in one
-/// transaction.
+/// real (their mappings, and their claims, cascade), active ids
+/// are archived, in one transaction.
 pub async fn batch_delete_secret_providers(
   ids: Vec<SecretProviderId>,
 ) -> mogh_error::Result<Vec<SecretProviderRecord>> {
@@ -358,33 +376,19 @@ pub async fn batch_delete_secret_providers(
     .begin()
     .await
     .context("Failed to start transaction")?;
-  let mut deleted = sqlx::query(
-    "DELETE FROM secret_providers \
-    WHERE id = ANY($1) AND archived IS NOT NULL RETURNING *",
+  let affected = archive_or_purge(
+    &mut tx,
+    "secret_providers",
+    &ids,
+    "",
+    "*",
+    secret_provider_record,
   )
-  .bind(&ids)
-  .fetch_all(&mut *tx)
-  .await
-  .context("Failed to delete secret providers")?
-  .iter()
-  .map(secret_provider_record)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
-  let archived = sqlx::query(
-    "UPDATE secret_providers SET archived = now() \
-    WHERE id = ANY($1) AND archived IS NULL RETURNING *",
-  )
-  .bind(&ids)
-  .fetch_all(&mut *tx)
-  .await
-  .context("Failed to archive secret providers")?
-  .iter()
-  .map(secret_provider_record)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
-  deleted.extend(archived);
+  .await?;
   tx.commit()
     .await
     .context("Failed to commit secret provider deletes")?;
-  Ok(deleted)
+  Ok(affected)
 }
 
 /// Restore an archived secret provider — its mappings resolve
@@ -394,17 +398,32 @@ pub async fn batch_delete_secret_providers(
 pub async fn restore_secret_provider(
   id: SecretProviderId,
 ) -> mogh_error::Result<SecretProviderRecord> {
-  let id = id_uuid(&id)?;
   let mut tx = pool()
     .begin()
     .await
-    .context("Failed to start transaction")?;
+    .context("Failed to begin secret provider restore transaction")?;
+  let restored = restore_secret_provider_on(&mut tx, id).await?;
+  tx.commit().await.context(
+    "Failed to commit secret provider restore transaction",
+  )?;
+  Ok(restored)
+}
 
+/// [restore_secret_provider] on a caller-owned transaction: the
+/// row is locked (`FOR UPDATE`), checked to be archived, renamed
+/// if an active row took its name, and un-archived — nothing
+/// commits here. The batch restore runs every id on one
+/// transaction so a failure rolls back the whole batch.
+pub async fn restore_secret_provider_on(
+  tx: &mut Transaction<'_, Postgres>,
+  id: SecretProviderId,
+) -> mogh_error::Result<SecretProviderRecord> {
+  let id = id_uuid(&id)?;
   let provider = sqlx::query(
     "SELECT * FROM secret_providers WHERE id = $1 FOR UPDATE",
   )
   .bind(id)
-  .fetch_optional(&mut *tx)
+  .fetch_optional(&mut **tx)
   .await
   .context("Failed to query secret provider")?
   .as_ref()
@@ -420,23 +439,14 @@ pub async fn restore_secret_provider(
     );
   }
 
-  let mut free = None;
-  for name in restored_name_candidates(&provider.name) {
-    let taken: bool = sqlx::query_scalar(
-      "SELECT EXISTS(SELECT 1 FROM secret_providers \
-      WHERE name = $1 AND archived IS NULL)",
-    )
-    .bind(&name)
-    .fetch_one(&mut *tx)
-    .await
-    .context("Failed to check restored secret provider name")?;
-    if !taken {
-      free = Some(name);
-      break;
-    }
-  }
-  let name =
-    free.ok_or_else(|| restored_names_exhausted(&provider.name))?;
+  let name = free_restored_name(
+    tx,
+    "secret_providers",
+    "",
+    |query| query,
+    &provider.name,
+  )
+  .await?;
 
   let restored = sqlx::query(
     "UPDATE secret_providers SET archived = NULL, name = $2 \
@@ -444,13 +454,9 @@ pub async fn restore_secret_provider(
   )
   .bind(id)
   .bind(&name)
-  .fetch_one(&mut *tx)
+  .fetch_one(&mut **tx)
   .await
   .context("Failed to restore secret provider")
   .map(|row| secret_provider_record(&row))??;
-
-  tx.commit()
-    .await
-    .context("Failed to commit secret provider restore")?;
   Ok(restored)
 }

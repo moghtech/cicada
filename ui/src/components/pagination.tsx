@@ -1,4 +1,4 @@
-import { PAGE_SIZE } from "@/lib/hooks";
+import { PAGE_SIZE } from "@/lib/list";
 import { ListPagination } from "mogh_ui";
 
 /**

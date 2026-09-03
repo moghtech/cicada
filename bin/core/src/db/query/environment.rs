@@ -12,10 +12,10 @@ use mogh_error::{
   AddStatusCode, StatusCode,
   anyhow::{Context as _, anyhow},
 };
+use sqlx::{Postgres, Transaction};
 
 use crate::db::sql::{
-  id_uuid, ids_uuid, maybe_id, restored_name_candidates,
-  restored_names_exhausted,
+  archive_or_purge, free_restored_name, id_uuid, ids_uuid, maybe_id,
 };
 use crate::db::{
   pool,
@@ -31,15 +31,24 @@ use crate::db::{
 /// data under a key other than the environment's alongside `*` (as
 /// `unrotated_secrets`), so records carry the derived rotation
 /// health (see row::environment_record). `table` names / aliases
-/// the environments table in the surrounding query. Queries that
-/// skip it yield `unrotated_secrets: 0`.
-pub(crate) fn unrotated_secrets_col(table: &str) -> String {
+/// the environments table in the surrounding query. Served by the
+/// partial `secrets_env_key` index.
+fn unrotated_secrets_col(table: &str) -> String {
   format!(
     "(SELECT COUNT(*) FROM secrets s \
     WHERE s.environment = {table}.id AND s.data_data IS NOT NULL \
     AND s.encryption_key IS DISTINCT FROM {table}.encryption_key) \
     AS unrotated_secrets"
   )
+}
+
+/// `{table}.*` plus the derived [unrotated_secrets_col]: the
+/// column list of every select and `RETURNING` mapped by
+/// row::environment_record, which requires it, so a write's
+/// read-back has the same shape as a Get. `table` names / aliases
+/// the environments table in the query.
+pub(crate) fn record_cols(table: &str) -> String {
+  format!("{table}.*, {}", unrotated_secrets_col(table))
 }
 
 impl SortWhitelist for EnvironmentSortBy {
@@ -49,6 +58,11 @@ impl SortWhitelist for EnvironmentSortBy {
         keys: &["LOWER(name)", "name"],
         tiebreak: &[],
         natural_desc: false,
+      },
+      EnvironmentSortBy::CreatedAt => SortKeys {
+        keys: &["created_at", "id"],
+        tiebreak: &[],
+        natural_desc: true,
       },
       EnvironmentSortBy::UpdatedAt => SortKeys {
         keys: &["updated_at", "id"],
@@ -67,10 +81,10 @@ pub async fn list_all_environments(
   let (limit, offset) = page.binds();
   let order = sort.order();
   let terms_sql = terms_clause("name", 3, terms);
-  let unrotated = unrotated_secrets_col("environments");
+  let cols = record_cols("environments");
   bind_terms(
     query_dyn(format!(
-      "SELECT *, {unrotated} FROM environments
+      "SELECT {cols} FROM environments
        WHERE archived IS NULL{terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
@@ -99,17 +113,17 @@ pub async fn list_archived_environments(
 ) -> mogh_error::Result<Vec<ArchivedEnvironmentListItem>> {
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("e.name", 4, terms);
-  let unrotated = unrotated_secrets_col("e");
+  let cols = record_cols("e");
   bind_terms(
     query_dyn(format!(
-      "SELECT e.*, {unrotated},
+      "SELECT {cols},
        (SELECT COUNT(*) FROM secrets s
         WHERE s.environment = e.id) AS secrets
      FROM environments e
      WHERE e.archived IS NOT NULL
        AND ($1::uuid[] IS NULL OR e.id = ANY($1))
        {terms_sql}
-     ORDER BY e.archived DESC, LOWER(e.name), e.name
+     ORDER BY e.archived DESC, LOWER(e.name), e.name, e.id
      LIMIT NULLIF($2, 0) OFFSET $3"
     ))
     .bind(ids)
@@ -142,9 +156,9 @@ pub async fn get_environment(
   id_or_name: &str,
 ) -> mogh_error::Result<EnvironmentRecord> {
   query_dyn(format!(
-    "SELECT *, {} FROM environments
+    "SELECT {} FROM environments
      WHERE (id = $1 OR name = $2) AND archived IS NULL",
-    unrotated_secrets_col("environments"),
+    record_cols("environments"),
   ))
   .bind(maybe_id::<EnvironmentId>(id_or_name))
   .bind(id_or_name)
@@ -165,8 +179,8 @@ pub async fn fetch_any(
   id: &EnvironmentId,
 ) -> mogh_error::Result<EnvironmentRecord> {
   query_dyn(format!(
-    "SELECT *, {} FROM environments WHERE id = $1",
-    unrotated_secrets_col("environments"),
+    "SELECT {} FROM environments WHERE id = $1",
+    record_cols("environments"),
   ))
   .bind(id_uuid(id)?)
   .fetch_optional(pool())
@@ -188,11 +202,12 @@ pub async fn resolve_environment_names(
   if names.is_empty() {
     return Ok(Vec::new());
   }
-  sqlx::query(
-    "SELECT * FROM environments
+  query_dyn(format!(
+    "SELECT {} FROM environments
      WHERE name = ANY($1) AND archived IS NULL",
-  )
-  .bind(names)
+    record_cols("environments"),
+  ))
+  .bind(names.to_vec())
   .fetch_all(pool())
   .await
   .context("Failed to resolve environment names")?
@@ -206,11 +221,12 @@ pub async fn resolve_environment_names(
 pub async fn find_environment_by_name(
   name: &str,
 ) -> mogh_error::Result<Option<EnvironmentRecord>> {
-  sqlx::query(
-    "SELECT * FROM environments
+  query_dyn(format!(
+    "SELECT {} FROM environments
      WHERE name = $1 AND archived IS NULL",
-  )
-  .bind(name)
+    record_cols("environments"),
+  ))
+  .bind(name.to_string())
   .fetch_optional(pool())
   .await
   .context("Failed to query database for environment")?
@@ -250,6 +266,7 @@ pub async fn create_environment(
     encryption_key =>
       body.encryption_key.as_ref().map(id_uuid).transpose()?,
   });
+  insert.returning(record_cols("environments"));
   insert
     .fetch_created(pool())
     .await
@@ -304,34 +321,15 @@ pub async fn pin_encryption_key(
 pub async fn delete_environment(
   id: EnvironmentId,
 ) -> mogh_error::Result<EnvironmentRecord> {
-  let id = id_uuid(&id)?;
-  let purged = sqlx::query(
-    "DELETE FROM environments
-     WHERE id = $1 AND archived IS NOT NULL RETURNING *",
-  )
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to delete environment")?;
-  if let Some(row) = &purged {
-    return environment_record(row);
-  }
-  sqlx::query(
-    "UPDATE environments SET archived = now()
-     WHERE id = $1 RETURNING *",
-  )
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to archive environment")?
-  .as_ref()
-  .map(environment_record)
-  .context("No Environment matching given ID")
-  .status_code(StatusCode::NOT_FOUND)?
+  batch_delete_environments(vec![id])
+    .await?
+    .pop()
+    .context("No Environment matching given ID")
+    .status_code(StatusCode::NOT_FOUND)
 }
 
 /// See [delete_environment]: already archived ids are deleted for
-/// real, active ids are archived.
+/// real, active ids are archived, in one transaction.
 pub async fn batch_delete_environments(
   ids: Vec<EnvironmentId>,
 ) -> mogh_error::Result<Vec<EnvironmentRecord>> {
@@ -340,33 +338,19 @@ pub async fn batch_delete_environments(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
-  let mut deleted = sqlx::query(
-    "DELETE FROM environments
-     WHERE id = ANY($1) AND archived IS NOT NULL RETURNING *",
+  let affected = archive_or_purge(
+    &mut tx,
+    "environments",
+    &ids,
+    "",
+    &record_cols("environments"),
+    environment_record,
   )
-  .bind(&ids)
-  .fetch_all(&mut *tx)
-  .await
-  .context("Failed to delete environments")?
-  .iter()
-  .map(environment_record)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
-  let archived = sqlx::query(
-    "UPDATE environments SET archived = now()
-     WHERE id = ANY($1) AND archived IS NULL RETURNING *",
-  )
-  .bind(&ids)
-  .fetch_all(&mut *tx)
-  .await
-  .context("Failed to archive environments")?
-  .iter()
-  .map(environment_record)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
+  .await?;
   tx.commit()
     .await
     .context("Failed to commit environment delete transaction")?;
-  deleted.extend(archived);
-  Ok(deleted)
+  Ok(affected)
 }
 
 /// Restore an archived environment, renaming it with a
@@ -375,17 +359,33 @@ pub async fn batch_delete_environments(
 pub async fn restore_environment(
   id: EnvironmentId,
 ) -> mogh_error::Result<EnvironmentRecord> {
-  let id = id_uuid(&id)?;
   let mut tx = pool()
     .begin()
     .await
-    .context("Failed to begin database transaction")?;
+    .context("Failed to begin environment restore transaction")?;
+  let restored = restore_environment_on(&mut tx, id).await?;
+  tx.commit()
+    .await
+    .context("Failed to commit environment restore transaction")?;
+  Ok(restored)
+}
 
-  let environment = sqlx::query(
-    "SELECT * FROM environments WHERE id = $1 FOR UPDATE",
-  )
+/// [restore_environment] on a caller-owned transaction: the
+/// row is locked (`FOR UPDATE`), checked to be archived, renamed
+/// if an active row took its name, and un-archived — nothing
+/// commits here. The batch restore runs every id on one
+/// transaction so a failure rolls back the whole batch.
+pub async fn restore_environment_on(
+  tx: &mut Transaction<'_, Postgres>,
+  id: EnvironmentId,
+) -> mogh_error::Result<EnvironmentRecord> {
+  let id = id_uuid(&id)?;
+  let environment = query_dyn(format!(
+    "SELECT {} FROM environments WHERE id = $1 FOR UPDATE",
+    record_cols("environments"),
+  ))
   .bind(id)
-  .fetch_optional(&mut *tx)
+  .fetch_optional(&mut **tx)
   .await
   .context("Failed to query database for environment")?
   .as_ref()
@@ -399,38 +399,26 @@ pub async fn restore_environment(
     );
   }
 
-  let mut free = None;
-  for name in restored_name_candidates(&environment.name) {
-    let taken: bool = sqlx::query_scalar(
-      "SELECT EXISTS(SELECT 1 FROM environments
-       WHERE name = $1 AND archived IS NULL)",
-    )
-    .bind(&name)
-    .fetch_one(&mut *tx)
-    .await
-    .context("Failed to check environment name availability")?;
-    if !taken {
-      free = Some(name);
-      break;
-    }
-  }
-  let name = free
-    .ok_or_else(|| restored_names_exhausted(&environment.name))?;
-
-  let restored = sqlx::query(
-    "UPDATE environments SET archived = NULL, name = $2
-     WHERE id = $1 RETURNING *",
+  let name = free_restored_name(
+    tx,
+    "environments",
+    "",
+    |query| query,
+    &environment.name,
   )
+  .await?;
+
+  let restored = query_dyn(format!(
+    "UPDATE environments SET archived = NULL, name = $2
+     WHERE id = $1 RETURNING {}",
+    record_cols("environments"),
+  ))
   .bind(id)
   .bind(&name)
-  .fetch_one(&mut *tx)
+  .fetch_one(&mut **tx)
   .await
   .context("Failed to restore environment")
   .map(|row| environment_record(&row))??;
-
-  tx.commit()
-    .await
-    .context("Failed to commit environment restore transaction")?;
 
   Ok(restored)
 }
@@ -440,10 +428,11 @@ pub async fn restore_environment(
 pub async fn list_environments_by_encryption_key(
   id: &EncryptionKeyId,
 ) -> mogh_error::Result<Vec<EnvironmentRecord>> {
-  sqlx::query(
-    "SELECT * FROM environments
+  query_dyn(format!(
+    "SELECT {} FROM environments
      WHERE encryption_key = $1 ORDER BY name ASC",
-  )
+    record_cols("environments"),
+  ))
   .bind(id_uuid(id)?)
   .fetch_all(pool())
   .await

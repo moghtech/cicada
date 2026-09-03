@@ -68,6 +68,22 @@ fn default_parent() -> u64 {
   1
 }
 
+impl ListNodes {
+  /// Every node directly under `parent` (`limit: 0` disables
+  /// pagination), unfiltered, in the default order.
+  pub fn all(filesystem: FilesystemId, parent: u64) -> ListNodes {
+    ListNodes {
+      filesystem,
+      parent,
+      terms: Vec::new(),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+  }
+}
+
 /// Response for [ListNodes].
 #[typeshare]
 pub type ListNodesResponse = Vec<NodeListItem>;
@@ -199,6 +215,115 @@ impl FindNode {
 /// Response for [FindNode].
 #[typeshare]
 pub type FindNodeResponse = NodeEntity;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/FindNodeMetadata",
+  description = "Find a node's metadata (no contents) by filesystem + inode OR filesystem + parent inode + name",
+  request_body(content = FindNodeMetadata),
+  responses(
+    (status = 200, description = "The filesystem node's metadata", body = FindNodeMetadataResponse),
+    (status = 404, description = "Failed to find node with given parameters", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn find_node_metadata() {}
+
+/// Find a node's metadata, without its contents.
+/// Response: [NodeListItem].
+///
+/// The same lookup as [FindNode] (inode, or parent inode + name),
+/// for attribute reads that need the file's size but not its data
+/// (a FUSE `stat`). With `interpolated`, a file's `size` is the
+/// byte length of its contents *after* secret interpolation: the
+/// server decrypts and interpolates to measure, and returns only
+/// the length — so a mount serving interpolated contents reports
+/// truthful sizes. Otherwise `size` is the stored plaintext length,
+/// read without decrypting. Reveals no contents, so it is not
+/// audited like the content reads are.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(FindNodeMetadataResponse)]
+#[error(mogh_error::Error)]
+pub struct FindNodeMetadata {
+  /// Filesystem id
+  pub filesystem: FilesystemId,
+  /// The node inode number
+  #[cfg_attr(feature = "utoipa", schema(minimum = "1"))]
+  pub inode: Option<U64>,
+  /// The node parent inode number.
+  /// Default: 1 (the root node).
+  #[cfg_attr(feature = "utoipa", schema(minimum = "1"))]
+  pub parent: Option<U64>,
+  /// file name
+  pub name: Option<String>,
+  /// Whether `size` measures the file contents after secret
+  /// interpolation (see the request docs).
+  #[serde(default)]
+  pub interpolated: bool,
+  /// The secret environments to interpolate, applied in order.
+  /// On name collisions, later environments win.
+  /// The client must be granted every environment by policy.
+  #[serde(default)]
+  pub environments: Vec<String>,
+}
+
+impl FindNodeMetadata {
+  pub fn with_inode(
+    filesystem: FilesystemId,
+    inode: u64,
+    interpolated: bool,
+    environments: Vec<String>,
+  ) -> FindNodeMetadata {
+    FindNodeMetadata {
+      filesystem,
+      inode: inode.into(),
+      parent: None,
+      name: None,
+      interpolated,
+      environments,
+    }
+  }
+
+  pub fn with_parent_name(
+    filesystem: FilesystemId,
+    parent: u64,
+    name: impl Into<String>,
+    interpolated: bool,
+    environments: Vec<String>,
+  ) -> FindNodeMetadata {
+    FindNodeMetadata {
+      filesystem,
+      parent: parent.into(),
+      name: name.into().into(),
+      inode: None,
+      interpolated,
+      environments,
+    }
+  }
+
+  /// The equivalent [FindNode] lookup (the server resolves both
+  /// through the same query).
+  pub fn into_find_node(self) -> FindNode {
+    FindNode {
+      filesystem: self.filesystem,
+      inode: self.inode,
+      parent: self.parent,
+      name: self.name,
+      interpolated: self.interpolated,
+      environments: self.environments,
+    }
+  }
+}
+
+/// Response for [FindNodeMetadata].
+#[typeshare]
+pub type FindNodeMetadataResponse = NodeListItem;
 
 //
 

@@ -1,13 +1,22 @@
-import { PasswordInput, TextInput } from "@mantine/core";
+import { TextInput } from "@mantine/core";
 import { CopyText } from "mogh_ui";
-import { CredentialInfo, InfoRow, type KeyProviderKindModule } from ".";
+import { InfoRow } from "@/components/info-row";
+import { CredentialInfo, type SecretProviderKindModule } from ".";
 
 /** Everything OpenStack Key Manager (Barbican) specific in the
- * frontend: create form fields + validation, and the provider
- * page config summary. */
-export const Barbican: KeyProviderKindModule = {
+ * frontend: create form fields + validation, and the provider page
+ * config summary. The remote secret names / prefixes live on the
+ * provider's mappings. */
+export const Barbican: SecretProviderKindModule = {
   description:
-    "The connection to an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential. Keys created on it are stored as Key Manager secrets.",
+    "The connection to an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential. Mappings configure which remote secrets serve which environments.",
+  credential: {
+    inline: "Application Credential Secret",
+    inlinePlaceholder: "The Keystone application credential secret",
+    file: "Credential Secret File Path",
+    filePlaceholder:
+      "Path to application credential secret file on the Core host",
+  },
   validate: {
     endpoint: (endpoint) =>
       endpoint?.trim() ? null : "Endpoint is required for Barbican providers",
@@ -19,16 +28,7 @@ export const Barbican: KeyProviderKindModule = {
       credential_id?.trim()
         ? null
         : "Application credential ID is required for Barbican providers",
-    credential: (credential, values) =>
-      values.credential_source === "Database" && !credential
-        ? "Application credential secret is required"
-        : null,
-    token_path: (token_path, values) =>
-      values.credential_source === "File" && !token_path?.trim()
-        ? "Credential secret file path is required"
-        : null,
   },
-  secretFields: ["credential"],
   Fields: ({ form }) => (
     <>
       <TextInput
@@ -54,24 +54,6 @@ export const Barbican: KeyProviderKindModule = {
       />
     </>
   ),
-  CredentialFields: ({ form, credentialSource }) =>
-    credentialSource === "Database" ? (
-      <PasswordInput
-        {...form.getInputProps("credential")}
-        withAsterisk
-        label="Application Credential Secret"
-        placeholder="The Keystone application credential secret"
-        key={form.key("credential")}
-      />
-    ) : (
-      <TextInput
-        {...form.getInputProps("token_path")}
-        withAsterisk
-        label="Credential Secret File Path"
-        placeholder="Path to application credential secret file on the Core host"
-        key={form.key("token_path")}
-      />
-    ),
   Info: ({ provider }) => (
     <>
       <InfoRow label="Key Manager Endpoint">{provider.endpoint}</InfoRow>

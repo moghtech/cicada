@@ -265,22 +265,11 @@ func (r *secretProviderResource) Read(ctx context.Context, req resource.ReadRequ
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var provider client.SecretProvider
-	if err := r.client.Read(ctx, "GetSecretProvider", map[string]any{"id": state.Id.ValueString()}, &provider); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read secret provider", err.Error())
+	provider, ok := readEntity[client.SecretProvider](ctx, r.client, "GetSecretProvider", map[string]any{"id": state.Id.ValueString()}, "secret provider", res)
+	if !ok {
 		return
 	}
-	// Archived (soft-deleted, eg. in the UI) reads as gone, like a
-	// 404: the next plan recreates the provider.
-	if provider.Archived != nil {
-		res.State.RemoveResource(ctx)
-		return
-	}
-	state.fromApi(&provider)
+	state.fromApi(provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -334,12 +323,7 @@ func (r *secretProviderResource) Delete(ctx context.Context, req resource.Delete
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteSecretProvider", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete secret provider", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteSecretProvider", state.Id.ValueString(), "secret provider", &res.Diagnostics)
 }
 
 func (r *secretProviderResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

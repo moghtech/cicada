@@ -177,3 +177,67 @@ pub enum UserSortBy {
   /// Sort by last update time, most recent first.
   UpdatedAt,
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn record(
+    password: &str,
+    totp_secret: &str,
+    passkey: Option<JsonValue>,
+  ) -> UserRecord {
+    UserRecord {
+      id: UserId(String::from("user_0")),
+      username: String::from("alice"),
+      avatar: String::from("https://example.com/a.png"),
+      enabled: true,
+      password: String::from(password),
+      passkey,
+      totp_secret: String::from(totp_secret),
+      external_skip_2fa: true,
+      groups: vec![String::from("devs")],
+      admin: true,
+      super_admin: false,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    }
+  }
+
+  /// Every credential field is redacted (the passkey config
+  /// wholesale), empty credentials stay empty (they signal "not
+  /// set"), and everything else survives untouched.
+  #[test]
+  fn sanitize_redacts_credentials_only() {
+    let mut user = record(
+      "$2b$hash",
+      "JBSWY3DPEHPK3PXP",
+      Some(json!({"credential_id": "abc"})),
+    );
+    let before = user.clone();
+    user.sanitize();
+    assert_eq!(user.password, "redacted");
+    assert_eq!(user.totp_secret, "redacted");
+    assert_eq!(user.passkey, Some(json!("redacted")));
+    assert_eq!(user.id, before.id);
+    assert_eq!(user.username, before.username);
+    assert_eq!(user.avatar, before.avatar);
+    assert_eq!(user.enabled, before.enabled);
+    assert_eq!(user.external_skip_2fa, before.external_skip_2fa);
+    assert_eq!(user.groups, before.groups);
+    assert_eq!(user.admin, before.admin);
+    assert_eq!(user.super_admin, before.super_admin);
+    assert_eq!(user.created_at, before.created_at);
+    assert_eq!(user.updated_at, before.updated_at);
+
+    let mut unset = record("", "", None);
+    unset.sanitize();
+    assert_eq!(unset.password, "");
+    assert_eq!(unset.totp_secret, "");
+    assert_eq!(unset.passkey, None);
+    // Idempotent.
+    user.sanitize();
+    assert_eq!(user.password, "redacted");
+    assert_eq!(user.passkey, Some(json!("redacted")));
+  }
+}

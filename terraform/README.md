@@ -90,19 +90,25 @@ spurious diffs — use an admin key.
 | `cicada_filesystem`      | Destroying deletes every node on it.                                                                                    |
 | `cicada_node`            | A file or folder. `parent` is an inode number (`1` = root, or `cicada_node.dir.inode`). Destroying a folder is recursive. Changing `filesystem` or `kind` replaces the node. |
 | `cicada_environment`     | A secret environment: the container secrets live in, holding the environment-wide `encryption_key`. Destroying archives it; destroying again deletes it with its secrets and mappings. |
-| `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment` and encrypt under the environment's key.              |
+| `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment` (an `env_...` id) and encrypt under the environment's key. |
 | `cicada_environment_env_file` | Bulk manage an environment's local secrets from a `.env` file (`env_file = file("${path.module}/.env")`, keep it gitignored). `#` comments directly above an entry are the secret's description. Only changed secrets are written (and audit-logged). `delete_unlisted = true` makes the file authoritative for the whole environment; leave it `false` next to `cicada_secret` resources. Destroying deletes (archives) the secrets named in the file. When replacing existing `cicada_secret` resources with it, drop them from state (`removed` block with `destroy = false`, or `terraform state rm`) rather than letting Terraform destroy them in the same apply. Import by environment id. |
 | `cicada_secret_provider` | The connection to an external secret manager (`Vault` / OpenBao or `Barbican`): endpoint + credential. The credential is supplied as `credential` (stored encrypted on the Cicada database, write-only) or `token_path` (file on the Core host), exactly one of the two. Creating verifies the credential against the remote store. Only `kind` forces a replacement. |
 | `cicada_secret_mapping`  | One resolution rule on a secret provider (`secret_provider`): which remote location (`mode` + `path`) serves the `environment`, at `position` in its fallback chain. Creating verifies against the remote store. Destroying deletes it permanently. |
-| `cicada_filesystem_provider` | A git host (`endpoint` + credential) filesystems sync their content from; filesystems name the repository in their own `source` block. The credential is supplied as `credential` (stored encrypted, write-only) or `token_path` (file on the Core host), or omitted for public repositories. Only `kind` forces a replacement. Destroying archives it; sourced filesystems keep their last synced content until it is permanently deleted. |
+| `cicada_filesystem_provider` | A git host (`endpoint` + credential) filesystems sync their content from; filesystems name the repository with their own `filesystem_provider` + `repo` (+ `git_ref` / `subpath`). The credential is supplied as `credential` (stored encrypted, write-only) or `token_path` (file on the Core host), or omitted for public repositories. Only `kind` forces a replacement. Destroying archives it; sourced filesystems keep their last synced content until it is permanently deleted. |
 | `cicada_policy`          | `groups` / `filesystems` / `environments` are sets.                                                                     |
 | `cicada_device`          | Register a device with a known public key. Devices are normally onboarded via an onboarding key instead.                |
 | `cicada_key_provider`    | The connection to an external KMS (`OvhKms`, `Barbican` or `Vault` / OpenBao) remote encryption keys live in: endpoint + one credential, supplied as `credential` (stored encrypted on the Cicada database under a local `encryption_key` bootstrap key, write-only) or `token_path` / `certificate_path` (files on the Core host). `Vault` / `Barbican` creation verifies the credential. Only `kind` and `kms_id` force a replacement. Cannot be destroyed while active keys live on it. |
-| `cicada_encryption_key`  | `Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`. Remote kinds set `key_provider` to a `cicada_key_provider` of the matching kind. Only `name`, `default` and `key_provider` update in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |
+| `cicada_encryption_key`  | `Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`. Remote kinds set `key_provider` to a `cicada_key_provider` of the matching kind. Only `name`, `default`, `key_provider` and (`Disk` kind) `path` update in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |
 | `cicada_onboarding_key`  | `private_key` is returned once at creation and kept in state (sensitive). `expires` cannot be changed.                  |
 | `cicada_user`            | Local user. `password` is only set at creation; changing it replaces the user.                                          |
 
 All resources support `import` by id, eg. `tofu import cicada_filesystem.app fs_01m0...`.
+Importing a `cicada_secret` / `cicada_node` never adopts the stored `data` (the provider only tracks a value it
+wrote), so a config that sets `data` plans one write of that value after the import.
+
+Archiving: destroying an archivable resource (filesystem, node, environment, secret, providers, keys) archives it
+in Cicada. A resource archived outside Terraform reads as gone, so the next plan recreates it; data sources
+refuse archived records ("not found (archived)").
 
 ## Data sources
 
@@ -149,7 +155,7 @@ old key last.
 ## Notes
 
 - Fresh Cicada instances have no encryption key. Create a `cicada_encryption_key` first and reference it
-  from filesystems / secrets (or let Cicada pick the first key once one exists).
+  from filesystems / environments (or let Cicada pick the default key once one exists).
 - File `data` is stored un-interpolated and is **not** marked sensitive, so diffs are readable. Wrap the
   value in `sensitive()` if a template itself is secret.
 - Folders and files default `checkpointing` / `interpolation` to `Inherit` (from the filesystem).
@@ -157,7 +163,7 @@ old key last.
 
 ## Development
 
-Requires Go 1.22+ and Terraform or OpenTofu.
+Requires Go 1.27+ (see `go.mod`) and Terraform or OpenTofu.
 
 ```sh
 cd terraform

@@ -210,6 +210,35 @@ pub async fn update_checkpoint_data(
   )?
 }
 
+/// [update_checkpoint_data] guarded on the envelope it replaces
+/// (the key rotations' compare-and-swap, see
+/// `query::node::update_node_data_if`): lands only while the row
+/// still holds the wrapped DEK `expected_data_key`. Returns
+/// whether it landed.
+pub async fn update_checkpoint_data_if(
+  id: &CheckpointId,
+  encryption_key: &EncryptionKeyId,
+  data: EncryptedData,
+  expected_data_key: &str,
+) -> mogh_error::Result<bool> {
+  Ok(
+    encrypted_data_update(
+      "checkpoints",
+      id_uuid(encryption_key)?,
+      data,
+    )
+    .fetch_updated_if(
+      id_uuid(id)?,
+      "data_key",
+      expected_data_key.to_string(),
+      pool(),
+    )
+    .await
+    .context("Failed to update Checkpoint on database")?
+    .is_some(),
+  )
+}
+
 pub async fn delete_checkpoint(
   id: String,
 ) -> mogh_error::Result<CheckpointRecord> {

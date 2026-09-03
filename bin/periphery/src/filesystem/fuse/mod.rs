@@ -1,5 +1,9 @@
 use std::{
   collections::HashMap,
+  sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+  },
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -8,7 +12,7 @@ use cicada_client::{
   api::read::FindNodeWithPath,
   entities::{
     filesystem::FilesystemId,
-    node::{NodeEntity, NodeKind},
+    node::{NodeEntity, NodeKind, NodeListItem},
   },
 };
 
@@ -37,6 +41,35 @@ pub struct FuseFs {
   /// Marked once the kernel session is up (the `init` callback),
   /// ie. the filesystem is being served.
   ready: &'static crate::ready::Token,
+  /// Open file handles, see [OpenFile]. Handed out by `open` /
+  /// `create`, dropped by `release`.
+  handles: Mutex<HashMap<u64, OpenFile>>,
+  /// The next handle number. Never 0: that is the "no handle"
+  /// value the root directory is opened with.
+  next_handle: AtomicU64,
+}
+
+/// One open file, keyed by the handle the kernel passes back on
+/// every read / write / getattr / release.
+///
+/// The kernel reads in chunks (128K typically), and every chunk
+/// used to be a full `FindNode` — a content read Core audits and,
+/// for interpolated mounts, re-resolves — so reading a file cost
+/// one fetch per chunk. The contents are fetched once at `open`
+/// and served from here until `release`: `read` slices them,
+/// `getattr` with a handle sizes from them. A write or truncate on
+/// the inode drops every handle's snapshot (the next read fetches
+/// afresh), and handles opened for writing start without one.
+///
+/// Attribute-only operations without a handle (`lookup`, `getattr`
+/// from `ls -l` / `stat`, the id lookups of `rename` / `unlink`)
+/// go through `FindNodeMetadata`, which returns the node's `size`
+/// — measured after interpolation on interpolated mounts — without
+/// its contents, so they fetch nothing large and leave no audit
+/// record. Only `open` and `read` (and a truncate) fetch contents.
+struct OpenFile {
+  ino: u64,
+  node: Option<Arc<NodeEntity>>,
 }
 
 impl FuseFs {
@@ -78,7 +111,7 @@ impl FuseFs {
         interpolated,
         environments: environments.clone(),
       })?;
-      node_to_file_attr(node, uid, gid)
+      node_to_file_attr(&node, uid, gid)
     } else {
       let mounted_at = SystemTime::now();
       fuser::FileAttr {
@@ -130,6 +163,8 @@ impl FuseFs {
           .as_secs(),
       ),
       ready,
+      handles: Mutex::new(HashMap::new()),
+      next_handle: AtomicU64::new(1),
     };
 
     // Before mount, make sure any existing mount is cleaned up.
@@ -165,13 +200,97 @@ impl FuseFs {
     }
   }
 
-  fn node_to_file_attr(&self, node: NodeEntity) -> fuser::FileAttr {
+  fn node_to_file_attr(&self, node: &NodeEntity) -> fuser::FileAttr {
     node_to_file_attr(node, self.root.uid, self.root.gid)
+  }
+
+  /// [Self::node_to_file_attr] for a metadata-only node (a
+  /// `FindNodeMetadata` response), sized by its `size`.
+  fn item_to_file_attr(
+    &self,
+    item: &NodeListItem,
+  ) -> fuser::FileAttr {
+    item_to_file_attr(item, self.root.uid, self.root.gid)
+  }
+
+  /// Registers an open file, with its contents when they were
+  /// fetched (read-only opens), and returns the new handle.
+  fn open_handle(
+    &self,
+    ino: u64,
+    node: Option<NodeEntity>,
+  ) -> fuser::FileHandle {
+    let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
+    self.handles.lock().expect("handles lock poisoned").insert(
+      fh,
+      OpenFile {
+        ino,
+        node: node.map(Arc::new),
+      },
+    );
+    fuser::FileHandle(fh)
+  }
+
+  /// The contents snapshot of an open handle, if it holds one.
+  fn handle_node(
+    &self,
+    fh: fuser::FileHandle,
+  ) -> Option<Arc<NodeEntity>> {
+    self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .get(&fh.0)
+      .and_then(|open| open.node.clone())
+  }
+
+  /// Stores freshly fetched contents on an open handle (a handle
+  /// opened for writing, or one whose snapshot a write dropped).
+  /// Unknown handles (the root's 0) are left alone.
+  fn cache_node(
+    &self,
+    fh: fuser::FileHandle,
+    node: NodeEntity,
+  ) -> Arc<NodeEntity> {
+    let node = Arc::new(node);
+    if let Some(open) = self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .get_mut(&fh.0)
+    {
+      open.node = Some(node.clone());
+    }
+    node
+  }
+
+  /// Drops every handle's snapshot of `ino`: its contents changed.
+  fn invalidate(&self, ino: u64) {
+    for open in self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .values_mut()
+    {
+      if open.ino == ino {
+        open.node = None;
+      }
+    }
+  }
+
+  fn close_handle(&self, fh: fuser::FileHandle) {
+    self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .remove(&fh.0);
   }
 }
 
+/// The attributes of a node with contents: sized by the contents
+/// (the interpolated ones on an interpolated mount).
 fn node_to_file_attr(
-  node: NodeEntity,
+  node: &NodeEntity,
   uid: u32,
   gid: u32,
 ) -> fuser::FileAttr {
@@ -180,21 +299,63 @@ fn node_to_file_attr(
     .as_ref()
     .map(|data| data.len() as u64)
     .unwrap_or_default();
-  let (kind, perm) = match node.kind {
+  file_attr(
+    node.inode,
+    node.kind,
+    node.perm,
+    size,
+    node.created_at,
+    node.updated_at,
+    uid,
+    gid,
+  )
+}
+
+/// The attributes of a metadata-only node, sized by its `size`
+/// (Core measures it after interpolation when asked to).
+fn item_to_file_attr(
+  item: &NodeListItem,
+  uid: u32,
+  gid: u32,
+) -> fuser::FileAttr {
+  file_attr(
+    item.inode,
+    item.kind,
+    item.perm,
+    item.size,
+    item.created_at,
+    item.updated_at,
+    uid,
+    gid,
+  )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn file_attr(
+  inode: u64,
+  kind: NodeKind,
+  perm: Option<u16>,
+  size: u64,
+  created_at: cicada_client::entities::Iso8601Timestamp,
+  updated_at: cicada_client::entities::Iso8601Timestamp,
+  uid: u32,
+  gid: u32,
+) -> fuser::FileAttr {
+  let (kind, perm) = match kind {
     NodeKind::Folder => {
-      (fuser::FileType::Directory, node.perm.unwrap_or(0o755))
+      (fuser::FileType::Directory, perm.unwrap_or(0o755))
     }
     NodeKind::File => {
-      (fuser::FileType::RegularFile, node.perm.unwrap_or(0o644))
+      (fuser::FileType::RegularFile, perm.unwrap_or(0o644))
     }
   };
   // Real mtime is load-bearing: the kernel invalidates cached pages
   // when it sees mtime change, so a constant mtime pins stale file
   // contents in the page cache after backend-side updates.
-  let updated_at = SystemTime::from(node.updated_at);
-  let created_at = SystemTime::from(node.created_at);
+  let updated_at = SystemTime::from(updated_at);
+  let created_at = SystemTime::from(created_at);
   fuser::FileAttr {
-    ino: fuser::INodeNo(node.inode),
+    ino: fuser::INodeNo(inode),
     size,
     blocks: size.div_ceil(FuseFs::BLOCK_SIZE),
     atime: updated_at,

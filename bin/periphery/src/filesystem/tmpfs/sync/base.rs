@@ -1,0 +1,414 @@
+//! Persistence of the sync base across restarts (`clear=false`
+//! mounts): the tree as of the last sync, with node ids, so local
+//! edits made while periphery was down can still be pushed.
+//!
+//! The file lives inside the mount tree, which the mount user owns:
+//! it is data from an untrusted source and is validated on load
+//! like anything else read from the mount. Any problem just means
+//! the first sync is pull only, as without persistence.
+
+use std::{
+  collections::HashMap,
+  ffi::OsString,
+  io::{Read as _, Write as _},
+  path::{Component, Path, PathBuf},
+};
+
+use anyhow::Context as _;
+use cicada_client::entities::node::{NodeId, NodeKind};
+
+use super::{
+  BASE_FILE_SUFFIX, Node, Remote, RemoteNode, RemoteTree,
+  fs::{Dir, is_symlink_error},
+};
+use crate::options::FilesystemMountOptions;
+
+/// Where the base snapshot is persisted: inside the mount for a
+/// directory target (`<mount>/.cicada-base`), next to the file for a
+/// file target (`<parent>/.<name>.cicada-base`).
+pub fn base_file_path(mountpoint: &Path) -> Option<PathBuf> {
+  if mountpoint.is_dir() {
+    return Some(mountpoint.join(BASE_FILE_SUFFIX));
+  }
+  let name = mountpoint.file_name()?.to_string_lossy();
+  Some(
+    mountpoint
+      .parent()?
+      .join(format!(".{name}{BASE_FILE_SUFFIX}")),
+  )
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedBase {
+  version: u32,
+  kind: PersistedKind,
+  root_inode: u64,
+  nodes: Vec<PersistedNode>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+enum PersistedKind {
+  Tree,
+  File,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedNode {
+  rel: PathBuf,
+  id: String,
+  inode: u64,
+  kind: NodeKind,
+  perm: u32,
+  /// Hex SHA-256 of the contents. The contents themselves are not
+  /// stored, the files in the mount are the contents.
+  digest: String,
+}
+
+const PERSISTED_BASE_VERSION: u32 = 1;
+
+pub(super) fn save_base(
+  options: &FilesystemMountOptions,
+  base: &Remote,
+) -> anyhow::Result<()> {
+  let to_persisted = |rel: &Path, r: &RemoteNode| PersistedNode {
+    rel: rel.to_path_buf(),
+    id: r.id.0.clone(),
+    inode: r.inode,
+    kind: r.node.kind,
+    perm: r.node.perm,
+    digest: hex(&r.node.digest),
+  };
+  let persisted = match base {
+    Remote::Tree(tree) => PersistedBase {
+      version: PERSISTED_BASE_VERSION,
+      kind: PersistedKind::Tree,
+      root_inode: tree.root_inode,
+      nodes: tree
+        .nodes
+        .iter()
+        .map(|(rel, r)| to_persisted(rel, r))
+        .collect(),
+    },
+    Remote::File(node) => PersistedBase {
+      version: PERSISTED_BASE_VERSION,
+      kind: PersistedKind::File,
+      root_inode: 0,
+      nodes: vec![to_persisted(Path::new(""), node)],
+    },
+  };
+  let path = base_file_path(&options.local_mountpoint)
+    .context("Mountpoint has no parent")?;
+  let (dir, name) = Dir::of_target(&path)?;
+  // The root of an ro mount is read-only: lifted for the write by
+  // an unprivileged periphery (see WriteHold), put back below.
+  let hold = dir.hold_writable().with_context(|| {
+    format!("Failed to make the directory of {path:?} writable")
+  })?;
+  // Append to the full name (with_extension would turn a file
+  // target's `.config.yaml.cicada-base` into `.config.yaml.tmp`) so
+  // [super::is_base_file] covers the temp file too: it must neither
+  // be pushed after a crash between write and rename, nor wake the
+  // local change watcher after every sync.
+  let mut tmp = OsString::from(name);
+  tmp.push(".tmp");
+  // Private from creation (never 0644 in between), and never
+  // through a symlink the mount user may have planted at the name.
+  let mut file = match dir.create_new(&tmp, 0o600) {
+    Ok(file) => file,
+    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+      dir.unlink(&tmp).with_context(|| {
+        format!("Failed to remove stale sync state temp {tmp:?}")
+      })?;
+      dir
+        .create_new(&tmp, 0o600)
+        .with_context(|| format!("Failed to create {tmp:?}"))?
+    }
+    Err(e) => {
+      return Err(e)
+        .with_context(|| format!("Failed to create {tmp:?}"));
+    }
+  };
+  file
+    .write_all(&serde_json::to_vec(&persisted)?)
+    .with_context(|| format!("Failed to write {tmp:?}"))?;
+  dir.rename(&tmp, &dir, name).with_context(|| {
+    format!("Failed to rename {tmp:?} to {path:?}")
+  })?;
+  hold.release().with_context(|| {
+    format!(
+      "Failed to put back the mode of the directory of {path:?}"
+    )
+  })
+}
+
+/// Loads a persisted base, if there is a valid one. Any problem just
+/// means the first sync is pull only, as without persistence.
+pub(super) fn load_base(
+  options: &FilesystemMountOptions,
+) -> Option<Remote> {
+  let path = base_file_path(&options.local_mountpoint)?;
+  let bytes = match read_base(&path) {
+    Ok(Some(bytes)) => bytes,
+    Ok(None) => return None,
+    Err(e) => {
+      warn!("[TMPFS] Failed to read sync state {path:?} | {e:#}");
+      return None;
+    }
+  };
+  let persisted: PersistedBase = match serde_json::from_slice(&bytes)
+  {
+    Ok(persisted) => persisted,
+    Err(e) => {
+      warn!("[TMPFS] Ignoring invalid sync state {path:?} | {e}");
+      return None;
+    }
+  };
+  if persisted.version != PERSISTED_BASE_VERSION {
+    warn!(
+      "[TMPFS] Ignoring sync state {path:?} with unknown version {}",
+      persisted.version
+    );
+    return None;
+  }
+  let mut nodes = Vec::with_capacity(persisted.nodes.len());
+  for p in persisted.nodes {
+    match from_persisted(p, persisted.kind == PersistedKind::Tree) {
+      Ok(node) => nodes.push(node),
+      Err(e) => {
+        warn!("[TMPFS] Ignoring sync state {path:?} | {e}");
+        return None;
+      }
+    }
+  }
+  info!(
+    "[TMPFS] Restored sync state for {} from {path:?}",
+    options.name
+  );
+  match persisted.kind {
+    PersistedKind::Tree => Some(Remote::Tree(RemoteTree {
+      root_inode: persisted.root_inode,
+      nodes: nodes.into_iter().collect::<HashMap<_, _>>(),
+    })),
+    PersistedKind::File => {
+      nodes.into_iter().next().map(|(_, node)| Remote::File(node))
+    }
+  }
+}
+
+/// The base file's bytes, read without following a symlink at its
+/// name (the mount user owns the directory and could plant one).
+/// `None` when there is no base file.
+fn read_base(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+  let (dir, name) = Dir::of_target(path)?;
+  let mut file =
+    match dir.open_file(Path::new(name), libc::O_RDONLY, 0) {
+      Ok(file) => file,
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        return Ok(None);
+      }
+      Err(e) if is_symlink_error(&e) => {
+        return Err(anyhow::anyhow!(
+          "sync state is a symlink, ignoring"
+        ));
+      }
+      Err(e) => return Err(e.into()),
+    };
+  let mut bytes = Vec::new();
+  file.read_to_end(&mut bytes)?;
+  Ok(Some(bytes))
+}
+
+/// Validates one persisted entry. The path decides what gets
+/// renamed, pruned and written below the mountpoint, so it must be
+/// a plain relative path: a `..` (or absolute) entry would let a
+/// tampered base file move or overwrite entries outside the mount
+/// (a sibling mount on the same tmpfs, say).
+fn from_persisted(
+  p: PersistedNode,
+  tree: bool,
+) -> anyhow::Result<(PathBuf, RemoteNode)> {
+  let plain = p
+    .rel
+    .components()
+    .all(|component| matches!(component, Component::Normal(_)));
+  if !plain || (tree && p.rel.as_os_str().is_empty()) {
+    return Err(anyhow::anyhow!("invalid node path {:?}", p.rel));
+  }
+  if p.id.is_empty() || p.inode == 0 {
+    return Err(anyhow::anyhow!(
+      "invalid node id / inode for {:?}",
+      p.rel
+    ));
+  }
+  let digest = unhex(&p.digest)
+    .with_context(|| format!("invalid digest for {:?}", p.rel))?;
+  Ok((
+    p.rel,
+    RemoteNode {
+      id: NodeId(p.id),
+      inode: p.inode,
+      node: Node {
+        kind: p.kind,
+        perm: p.perm,
+        data: Vec::new(),
+        digest,
+      },
+    },
+  ))
+}
+
+fn hex(bytes: &[u8]) -> String {
+  bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(hex: &str) -> Option<[u8; 32]> {
+  if hex.len() != 64 {
+    return None;
+  }
+  let mut out = [0u8; 32];
+  for (i, byte) in out.iter_mut().enumerate() {
+    *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+  }
+  Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::os::unix::fs::MetadataExt as _;
+
+  use super::{
+    super::{
+      apply::{apply, prune},
+      plan::{Op, plan, scan_local},
+      test_support::{file, folder, options, remote, temp_root},
+    },
+    *,
+  };
+
+  #[test]
+  fn persisted_base_lets_next_start_push_interim_edits() {
+    let root = temp_root("persist");
+    let mut options = options(root.clone());
+    options.clear_on_shutdown = false;
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let dir = Dir::open(&root).unwrap();
+
+    let tree = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("a.txt"), remote(file(0o644, "v1"), 2)),
+        (PathBuf::from("d"), remote(folder(), 3)),
+        (PathBuf::from("d/b.txt"), remote(file(0o600, "bb"), 4)),
+      ]),
+    };
+    apply(&dir, &tree.nodes, uid, gid, true).unwrap();
+    save_base(&options, &Remote::Tree(tree)).unwrap();
+    assert!(root.join(".cicada-base").is_file());
+    assert_eq!(
+      root.join(".cicada-base").metadata().unwrap().mode() & 0o777,
+      0o600
+    );
+
+    // "Restart": state comes back from disk, without contents.
+    let Some(Remote::Tree(base)) = load_base(&options) else {
+      panic!("expected a tree base");
+    };
+    assert_eq!(base.root_inode, 1);
+    assert_eq!(base.nodes.len(), 3);
+    assert_eq!(base.nodes[&PathBuf::from("a.txt")].id.0, "id-2");
+    assert!(
+      base.nodes[&PathBuf::from("a.txt")]
+        .node
+        .same(&file(0o644, "v1"))
+    );
+    assert!(base.nodes[&PathBuf::from("a.txt")].node.data.is_empty());
+
+    // Edited while periphery was down, Cicada unchanged: pushed.
+    std::fs::write(root.join("a.txt"), "edited offline").unwrap();
+    let local = scan_local(&dir).unwrap();
+    assert!(!local.contains_key(&PathBuf::from(".cicada-base")));
+    let remote_now = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("a.txt"), remote(file(0o644, "v1"), 2)),
+        (PathBuf::from("d"), remote(folder(), 3)),
+        (PathBuf::from("d/b.txt"), remote(file(0o600, "bb"), 4)),
+      ]),
+    };
+    let ops = plan(&base.nodes, &local, &remote_now);
+    assert!(matches!(
+      ops.as_slice(),
+      [Op::UpdateData { rel, data, .. }]
+        if rel == Path::new("a.txt") && data == b"edited offline"
+    ));
+
+    // The base file survives prune, and clear removes it first.
+    prune(&dir, Path::new(""), &remote_now.nodes, false).unwrap();
+    assert!(root.join(".cicada-base").is_file());
+
+    // Garbage is ignored rather than trusted.
+    std::fs::write(root.join(".cicada-base"), "{not json").unwrap();
+    assert!(load_base(&options).is_none());
+
+    // So is a well formed base whose paths point outside the
+    // mount: it could move / overwrite a sibling mount's files.
+    let mut escaping = PersistedBase {
+      version: PERSISTED_BASE_VERSION,
+      kind: PersistedKind::Tree,
+      root_inode: 1,
+      nodes: vec![PersistedNode {
+        rel: PathBuf::from("../other/secret.yaml"),
+        id: "id-9".into(),
+        inode: 9,
+        kind: NodeKind::File,
+        perm: 0o644,
+        digest: hex(&[0; 32]),
+      }],
+    };
+    let write = |base: &PersistedBase| {
+      std::fs::write(
+        root.join(".cicada-base"),
+        serde_json::to_vec(base).unwrap(),
+      )
+      .unwrap()
+    };
+    write(&escaping);
+    assert!(load_base(&options).is_none());
+    escaping.nodes[0].rel = PathBuf::from("/etc/shadow");
+    write(&escaping);
+    assert!(load_base(&options).is_none());
+    escaping.nodes[0].rel = PathBuf::from("fine.yaml");
+    write(&escaping);
+    assert!(load_base(&options).is_some());
+
+    // A symlink planted at the base name is not read through.
+    std::fs::remove_file(root.join(".cicada-base")).unwrap();
+    std::fs::write(root.join("elsewhere"), "{}").unwrap();
+    std::os::unix::fs::symlink(
+      root.join("elsewhere"),
+      root.join(".cicada-base"),
+    )
+    .unwrap();
+    assert!(load_base(&options).is_none());
+    // And saving replaces the link rather than following it.
+    save_base(
+      &options,
+      &Remote::Tree(RemoteTree {
+        root_inode: 1,
+        nodes: HashMap::new(),
+      }),
+    )
+    .unwrap();
+    assert!(
+      root
+        .join(".cicada-base")
+        .symlink_metadata()
+        .unwrap()
+        .is_file()
+    );
+    assert_eq!(std::fs::read(root.join("elsewhere")).unwrap(), b"{}");
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+}

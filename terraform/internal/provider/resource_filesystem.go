@@ -212,16 +212,11 @@ func (r *filesystemResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 
-	var fs client.Filesystem
-	if err := r.client.Read(ctx, "GetFilesystem", map[string]any{"id": state.Id.ValueString()}, &fs); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read filesystem", err.Error())
+	fs, ok := readEntity[client.Filesystem](ctx, r.client, "GetFilesystem", map[string]any{"id": state.Id.ValueString()}, "filesystem", res)
+	if !ok {
 		return
 	}
-	state.fromApi(&fs)
+	state.fromApi(fs)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -290,12 +285,7 @@ func (r *filesystemResource) Delete(ctx context.Context, req resource.DeleteRequ
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteFilesystem", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete filesystem", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteFilesystem", state.Id.ValueString(), "filesystem", &res.Diagnostics)
 }
 
 func (r *filesystemResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

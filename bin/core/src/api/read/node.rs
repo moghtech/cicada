@@ -1,5 +1,9 @@
-use cicada_client::api::read::{
-  FindNode, FindNodeWithPath, GetNode, ListArchivedNodes, ListNodes,
+use cicada_client::{
+  api::read::{
+    FindNode, FindNodeMetadata, FindNodeWithPath, GetNode,
+    ListArchivedNodes, ListNodes,
+  },
+  entities::node::NodeKind,
 };
 use mogh_resolver::Resolve;
 
@@ -9,7 +13,7 @@ use crate::{
     query,
     sql::{Page, Sort},
   },
-  encryption::decrypt_node,
+  encryption::{Interpolation, decrypt_node},
   permission::{
     client_interpolation, ensure_client_filesystem_permission,
   },
@@ -79,6 +83,40 @@ impl Resolve<ReadArgs> for FindNode {
     .await?;
     let node = query::node::find_node(self).await?;
     decrypt_node(node, &interpolation).await
+  }
+}
+
+impl Resolve<ReadArgs> for FindNodeMetadata {
+  async fn resolve(
+    mut self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    ensure_client_filesystem_permission(
+      client,
+      self.filesystem.clone(),
+      false,
+    )
+    .await?;
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      std::mem::take(&mut self.environments),
+    )
+    .await?;
+    let node = query::node::find_node(self.into_find_node()).await?;
+    let mut item = node.to_list_item();
+    // Only an interpolated file read needs the contents: its size
+    // is measured after interpolation. Everything else is served
+    // from the stored size without decrypting.
+    if matches!(interpolation, Interpolation::Enabled { .. })
+      && node.kind == NodeKind::File
+      && node.data.is_some()
+      && let Some(data) =
+        decrypt_node(node, &interpolation).await?.data
+    {
+      item.size = data.len() as u64;
+    }
+    Ok(item)
   }
 }
 

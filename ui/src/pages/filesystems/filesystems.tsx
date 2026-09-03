@@ -2,18 +2,12 @@ import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateFilesystem from "@/create/filesystem";
-import {
-  useInvalidate,
-  useListParams,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import ResourceLink from "@/components/resource-link";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
-import { RowSelectionState } from "@tanstack/react-table";
 import { Anchor, Badge, Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
@@ -23,10 +17,20 @@ export default function FilesystemsPage() {
 
   const inv = useInvalidate();
 
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.FilesystemSortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "filesystems-table-v2",
+    sortKeys: Object.values(Types.FilesystemSortBy),
+  });
   const { data } = useRead("ListFilesystems", params, {
     placeholderData: keepPreviousData,
   });
@@ -34,9 +38,6 @@ export default function FilesystemsPage() {
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
   );
-
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
 
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteFilesystems", {
     onSuccess: (deleted) => {
@@ -58,10 +59,7 @@ export default function FilesystemsPage() {
         tableKey="filesystems-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -112,38 +110,11 @@ export default function FilesystemsPage() {
               </Group>
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Created At"
-                sortDescFirst
-              />
-            ),
-            id: Types.FilesystemSortBy.CreatedAt,
-            accessorKey: "created_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.FilesystemSortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.FilesystemRecord>(Types.FilesystemSortBy),
         ]}
       />
     ),
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
 
   return (

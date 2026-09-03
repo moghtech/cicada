@@ -2,7 +2,9 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
-    encryption_key::{EncryptionKeyKind, EncryptionKeyRecord},
+    encryption_key::{
+      EncryptionKeyId, EncryptionKeyKind, EncryptionKeyRecord,
+    },
     key_provider::{KeyProviderId, KeyProviderRecord},
   },
 };
@@ -12,7 +14,7 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, trimmed},
+  api::write::{WriteArgs, restore_all_in_tx, trimmed},
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
     base64url_to_array, convert_encryption_key, encryption_keys,
@@ -523,7 +525,7 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
 /// skipped on startup). Purging an archived key needs no check
 /// here: the database restricts the delete while referenced.
 async fn ensure_not_in_use(
-  id: &cicada_client::entities::encryption_key::EncryptionKeyId,
+  id: &EncryptionKeyId,
 ) -> mogh_error::Result<()> {
   let encryption_key: EncryptionKeyRecord =
     query::encryption_key::get_encryption_key(&id.0).await?;
@@ -574,21 +576,21 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    restore_key(self.id).await
+    ensure_key_provider_active(&self.id).await?;
+    let restored =
+      query::encryption_key::restore_encryption_key(self.id).await?;
+    initialize_restored_key(&restored).await;
+    Ok(convert_encryption_key(restored))
   }
 }
 
-/// See [RestoreEncryptionKey]: the provider-must-be-active check,
-/// the restore itself, and the best-effort initialization for one
-/// key. Shared with the batch restore.
-async fn restore_key(
-  id: cicada_client::entities::encryption_key::EncryptionKeyId,
-) -> mogh_error::Result<
-  cicada_client::entities::encryption_key::EncryptionKeyEntity,
-> {
-  // A remote key loads through its provider: restoring it while
-  // the provider sits in the archive would only yield an
-  // unloadable key.
+/// The provider-must-be-active rule of [RestoreEncryptionKey]: a
+/// remote key loads through its provider, so restoring it while
+/// the provider sits in the archive would only yield an
+/// unloadable key. Shared with the batch restore.
+async fn ensure_key_provider_active(
+  id: &EncryptionKeyId,
+) -> mogh_error::Result<()> {
   let key = query::encryption_key::get_encryption_key(&id.0).await?;
   if let Some(provider) = &key.provider {
     let provider =
@@ -603,13 +605,16 @@ async fn restore_key(
       );
     }
   }
-  let restored =
-    query::encryption_key::restore_encryption_key(id).await?;
-  // Nothing references a restored key yet, so no use would
-  // trigger the lazy load; initialize it right away instead
-  // (Memory kinds can't be). Failure does not block the
-  // restore: the key retries on first use, or can be manually
-  // initialized with the backed up key.
+  Ok(())
+}
+
+/// The best-effort initialization of a restored key, once the
+/// restore committed. Nothing references a restored key yet, so
+/// no use would trigger the lazy load; initialize it right away
+/// instead (Memory kinds can't be). Failure does not block the
+/// restore: the key retries on first use, or can be manually
+/// initialized with the backed up key.
+async fn initialize_restored_key(restored: &EncryptionKeyRecord) {
   if !matches!(restored.kind, EncryptionKeyKind::Memory)
     && let Err(e) =
       encryption_keys().get_or_insert(&restored.id.0).await
@@ -619,7 +624,6 @@ async fn restore_key(
       restored.name, restored.kind, e.error
     );
   }
-  Ok(convert_encryption_key(restored))
 }
 
 //
@@ -630,12 +634,19 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    // Restores apply per id in order; a failure leaves the earlier
-    // restores in place.
-    let mut restored = Vec::with_capacity(self.ids.len());
-    for id in self.ids {
-      restored.push(restore_key(id).await?);
+    let restored = restore_all_in_tx(self.ids, |tx, id| {
+      Box::pin(async move {
+        ensure_key_provider_active(&id).await?;
+        query::encryption_key::restore_encryption_key_on(tx, id).await
+      })
+    })
+    .await?;
+    // Initialization only once the batch committed: a key
+    // initialized for a restore that then rolls back would sit
+    // loaded for an archived row.
+    for key in &restored {
+      initialize_restored_key(key).await;
     }
-    Ok(restored)
+    Ok(restored.into_iter().map(convert_encryption_key).collect())
   }
 }

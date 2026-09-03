@@ -1,0 +1,807 @@
+use super::*;
+
+pub(super) async fn nodes_suite()
+-> cicada_client::entities::filesystem::FilesystemRecord {
+  let fs = filesystem("main").await;
+  let fs2 = filesystem("other").await;
+
+  // Inode allocation starts at 2 under the root inode 1
+  let folder =
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from("folder"),
+      kind: NodeKind::Folder,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap();
+  assert_eq!(folder.inode, 2);
+
+  let file = query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: folder.inode,
+    name: String::from("file.txt"),
+    kind: NodeKind::File,
+    perm: Some(0o644),
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  assert_eq!(file.inode, 3);
+  assert_eq!(file.parent, folder.inode);
+
+  // Duplicate name under the same parent is rejected
+  query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: folder.inode,
+    name: String::from("file.txt"),
+    kind: NodeKind::File,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .expect_err("duplicate (filesystem, parent, name) should fail");
+
+  // Path walk
+  let by_path = query::node::find_node_with_path(
+    cicada_client::api::read::FindNodeWithPath {
+      filesystem: fs.id.clone(),
+      path: std::path::PathBuf::from("/folder/file.txt"),
+      interpolated: false,
+      environments: Vec::new(),
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(by_path.id.0, file.id.0);
+
+  // Children listing: folders before files, then by name
+  let sub = query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: folder.inode,
+    name: String::from("a-sub"),
+    kind: NodeKind::Folder,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  let children = query::node::list_child_nodes(
+    fs.id.clone(),
+    folder.inode,
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    children.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+    vec!["a-sub", "file.txt"],
+  );
+
+  // Sorts keep the folders-before-files grouping: a name
+  // descending sort still lists the a-sub folder first.
+  use cicada_client::entities::node::NodeSortBy;
+  let name_desc = query::node::list_child_nodes(
+    fs.id.clone(),
+    folder.inode,
+    &[],
+    Page::ALL,
+    Sort::api(NodeSortBy::Name, Some(true)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    name_desc
+      .iter()
+      .map(|n| n.name.as_str())
+      .collect::<Vec<_>>(),
+    vec!["a-sub", "file.txt"],
+  );
+  // Except an explicit Kind sort, which controls the grouping:
+  // ascending puts files first.
+  let files_first = query::node::list_child_nodes(
+    fs.id.clone(),
+    folder.inode,
+    &[],
+    Page::ALL,
+    Sort::api(NodeSortBy::Kind, Some(false)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    files_first
+      .iter()
+      .map(|n| n.name.as_str())
+      .collect::<Vec<_>>(),
+    vec!["file.txt", "a-sub"],
+  );
+
+  // Cross-filesystem move re-homes the whole subtree with new inodes
+  let moved =
+    query::node::move_node(cicada_client::api::write::MoveNode {
+      id: folder.id.clone(),
+      filesystem: Some(fs2.id.clone()),
+      parent: None,
+      interpolated: None,
+      environments: Vec::new(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(moved.filesystem.0, fs2.id.0);
+  assert_eq!(moved.parent, 1);
+  // The move UPDATE sets no updated_at itself; the database
+  // trigger must bump it (periphery surfaces it as mtime).
+  assert!(moved.updated_at > folder.updated_at);
+  let remaining: i64 = sqlx::query_scalar(
+    "SELECT COUNT(*) FROM nodes WHERE filesystem = $1",
+  )
+  .bind(crate::db::sql::id_uuid(&fs.id).unwrap())
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(remaining, 0, "all nodes moved out of source fs");
+  let moved_children = query::node::list_child_nodes(
+    fs2.id.clone(),
+    moved.inode,
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(moved_children.len(), 2);
+  for child in &moved_children {
+    assert_eq!(child.parent, moved.inode);
+  }
+  // The moved sub-folder keeps its own child linkage intact
+  let moved_sub =
+    moved_children.iter().find(|c| c.name == "a-sub").unwrap();
+  assert!(matches!(moved_sub.kind, NodeKind::Folder));
+  let moved_file = moved_children
+    .iter()
+    .find(|c| c.name == "file.txt")
+    .unwrap();
+
+  // Move validation: a folder cannot move into its own subtree
+  // (would detach it from the root as an unreachable cycle).
+  let err =
+    query::node::move_node(cicada_client::api::write::MoveNode {
+      id: moved.id.clone(),
+      filesystem: Some(fs2.id.clone()),
+      parent: Some(moved_sub.inode),
+      interpolated: None,
+      environments: Vec::new(),
+    })
+    .await
+    .unwrap_err();
+  assert!(format!("{err:?}").contains("own subtree"), "{err:?}");
+
+  // The destination must be a folder...
+  let err =
+    query::node::move_node(cicada_client::api::write::MoveNode {
+      id: moved_sub.id.clone(),
+      filesystem: None,
+      parent: Some(moved_file.inode),
+      interpolated: None,
+      environments: Vec::new(),
+    })
+    .await
+    .unwrap_err();
+  assert!(format!("{err:?}").contains("not a folder"), "{err:?}");
+
+  // ...and must exist.
+  let err =
+    query::node::move_node(cicada_client::api::write::MoveNode {
+      id: moved_sub.id.clone(),
+      filesystem: None,
+      parent: Some(999_999),
+      interpolated: None,
+      environments: Vec::new(),
+    })
+    .await
+    .unwrap_err();
+  assert!(format!("{err:?}").contains("not found"), "{err:?}");
+
+  // Passing the node's own filesystem is normalized to a simple
+  // reparent: the subtree keeps its inodes.
+  let refiled =
+    query::node::move_node(cicada_client::api::write::MoveNode {
+      id: moved_file.id.clone(),
+      filesystem: Some(fs2.id.clone()),
+      parent: Some(moved_sub.inode),
+      interpolated: None,
+      environments: Vec::new(),
+    })
+    .await
+    .unwrap();
+  assert_eq!(refiled.inode, moved_file.inode, "inode preserved");
+  assert_eq!(refiled.parent, moved_sub.inode);
+
+  // A first recursive delete archives the subtree (rows stay,
+  // hidden from listings)
+  let archived =
+    query::node::delete_node(NodeId(moved.id.0.clone()), None)
+      .await
+      .unwrap();
+  assert_eq!(archived.len(), 3);
+  assert!(archived.iter().all(|n| n.archived.is_some()));
+  assert_eq!(
+    query::node::list_child_nodes(
+      fs2.id.clone(),
+      1,
+      &[],
+      Page::ALL,
+      Default::default()
+    )
+    .await
+    .unwrap()
+    .len(),
+    0,
+  );
+  // Only the root of the archived subtree shows in the archive
+  let roots = query::node::list_archived_nodes(None, &[], Page::ALL)
+    .await
+    .unwrap();
+  assert_eq!(roots.len(), 1);
+  assert_eq!(roots[0].node.id.0, moved.id.0);
+  // The root reports what restores / deletes along with it
+  assert_eq!(roots[0].folders, 1);
+  assert_eq!(roots[0].files, 1);
+  // A second delete removes the subtree for real, with no orphans
+  let deleted =
+    query::node::delete_node(NodeId(moved.id.0.clone()), None)
+      .await
+      .unwrap();
+  assert_eq!(deleted.len(), 3);
+  let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes")
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap();
+  assert_eq!(left, 0, "no orphan nodes left");
+  assert!(
+    query::node::list_archived_nodes(None, &[], Page::ALL)
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  let _ = sub;
+
+  fs
+}
+
+pub(super) async fn inode_allocation_suite() {
+  use cicada_client::entities::node::NodeKind;
+
+  let fs = filesystem("inode-fs").await;
+
+  let created = futures_util::future::join_all((0..24).map(|i| {
+    let filesystem = fs.id.clone();
+    async move {
+      query::node::create_node(query::node::CreateNodeQuery {
+        filesystem,
+        parent: 1,
+        name: format!("inode-{i}"),
+        kind: NodeKind::File,
+        perm: None,
+        checkpointing: None,
+        interpolation: None,
+      })
+      .await
+      .unwrap()
+    }
+  }))
+  .await;
+  let inodes = created
+    .iter()
+    .map(|node| node.inode)
+    .collect::<std::collections::HashSet<_>>();
+  assert_eq!(inodes.len(), 24, "all inodes distinct");
+  assert!(inodes.iter().all(|inode| *inode >= 2));
+
+  // Purge (archive + delete) the highest inode: it stays allocated.
+  let highest = created.iter().max_by_key(|node| node.inode).unwrap();
+  query::node::delete_node(highest.id.clone(), None)
+    .await
+    .unwrap();
+  query::node::delete_node(highest.id.clone(), None)
+    .await
+    .unwrap();
+  let next = query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("inode-after-purge"),
+    kind: NodeKind::File,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  assert!(
+    next.inode > highest.inode,
+    "purged inode must not be reused"
+  );
+
+  // Purge the filesystem so later suites see an unchanged db.
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id).await.unwrap();
+}
+
+/// CopyNode: a folder copies recursively (nested folders, file
+/// data re-encrypted for the new rows) into the same parent under
+/// the new name, a file copies under another parent, the source
+/// is untouched, and the usual refusals apply (ungranted client,
+/// unknown source, a name the parent already holds).
+pub(super) async fn node_writes_suite() {
+  use axum::http::StatusCode;
+  use cicada_client::api::write::CopyNode;
+  use mogh_resolver::Resolve as _;
+
+  use crate::{
+    db::sql::new_id,
+    encryption::{Interpolation, decrypt_node, encrypt_data},
+  };
+
+  let admin =
+    write_args(user_client("copy-admin", true, Vec::new()).await);
+  let user =
+    write_args(user_client("copy-user", false, Vec::new()).await);
+  let key = seeded_memory_key("copy-key", 61).await;
+  let fs = query::filesystem::create_filesystem(
+    cicada_client::api::write::CreateFilesystem {
+      name: String::from("copy-fs"),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: Some(key.id.clone()),
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    },
+  )
+  .await
+  .unwrap();
+  let docs = node(&fs.id, 1, "docs", NodeKind::Folder).await;
+  let a = node(&fs.id, docs.inode, "a.txt", NodeKind::File).await;
+  let sub = node(&fs.id, docs.inode, "sub", NodeKind::Folder).await;
+  let b = node(&fs.id, sub.inode, "b.txt", NodeKind::File).await;
+  for (file, value) in [(&a, "hello"), (&b, "nested")] {
+    let data = encrypt_data(&key.id.0, value.as_bytes(), &file.id.0)
+      .await
+      .unwrap();
+    query::node::update_node_data_on(
+      crate::db::pool(),
+      file.id.clone(),
+      key.id.clone(),
+      data,
+      value.len() as u64,
+    )
+    .await
+    .unwrap();
+  }
+
+  // The decrypted (name, kind, data) of a folder's children.
+  async fn children(
+    fs: &cicada_client::entities::filesystem::FilesystemId,
+    parent: u64,
+  ) -> Vec<(String, NodeKind, Option<String>, u64)> {
+    let mut out = Vec::new();
+    for child in query::node::list_child_nodes(
+      fs.clone(),
+      parent,
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap()
+    {
+      let record = query::node::get_node(&child.id.0).await.unwrap();
+      let entity = decrypt_node(record, &Interpolation::Disabled)
+        .await
+        .unwrap();
+      out.push((entity.name, entity.kind, entity.data, entity.inode));
+    }
+    out.sort_by(|x, y| x.0.cmp(&y.0));
+    out
+  }
+
+  // Folder copy: same parent, new name, whole subtree.
+  let copy = CopyNode {
+    id: docs.id.clone(),
+    name: String::from("docs-copy"),
+    parent: None,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_ne!(copy.id.0, docs.id.0);
+  assert_eq!(copy.name, "docs-copy");
+  assert_eq!(copy.kind, NodeKind::Folder);
+  assert_eq!(copy.parent, 1);
+  assert_eq!(copy.filesystem.0, fs.id.0);
+  let top = children(&fs.id, copy.inode).await;
+  assert_eq!(top.len(), 2);
+  assert_eq!(
+    (top[0].0.as_str(), top[0].1, top[0].2.as_deref()),
+    ("a.txt", NodeKind::File, Some("hello"))
+  );
+  assert_eq!(
+    (top[1].0.as_str(), top[1].1),
+    ("sub", NodeKind::Folder)
+  );
+  let nested = children(&fs.id, top[1].3).await;
+  assert_eq!(
+    nested
+      .iter()
+      .map(|(n, _, d, _)| (n.as_str(), d.as_deref()))
+      .collect::<Vec<_>>(),
+    [("b.txt", Some("nested"))]
+  );
+  // The copies are new rows: the source tree is unchanged.
+  let source = children(&fs.id, docs.inode).await;
+  assert_eq!(source.len(), 2);
+  assert_eq!(source[0].2.as_deref(), Some("hello"));
+  assert_eq!(
+    children(&fs.id, 1)
+      .await
+      .iter()
+      .map(|(n, ..)| n.as_str())
+      .collect::<Vec<_>>(),
+    ["docs", "docs-copy"]
+  );
+
+  // File copy under another parent, decrypting in the response.
+  let copy = CopyNode {
+    id: a.id.clone(),
+    name: String::from("a2.txt"),
+    parent: Some(sub.inode),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(copy.parent, sub.inode);
+  assert_eq!(copy.kind, NodeKind::File);
+  assert_eq!(copy.data.as_deref(), Some("hello"));
+  assert_eq!(
+    children(&fs.id, sub.inode)
+      .await
+      .iter()
+      .map(|(n, ..)| n.as_str())
+      .collect::<Vec<_>>(),
+    ["a2.txt", "b.txt"]
+  );
+
+  // Refusals: no grant, unknown source, taken name.
+  let err = CopyNode {
+    id: a.id.clone(),
+    name: String::from("a3.txt"),
+    parent: None,
+  }
+  .resolve(&user)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = CopyNode {
+    id: NodeId::from_u128(new_id().as_u128()),
+    name: String::from("a3.txt"),
+    parent: None,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  let err = CopyNode {
+    id: docs.id.clone(),
+    name: String::from("docs-copy"),
+    parent: None,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(
+    crate::db::sql::conflict_on_unique_violation(err).status,
+    StatusCode::CONFLICT
+  );
+
+  purge_fs(&fs.id).await;
+  purge_key(&key.id).await;
+}
+
+/// Node sizes: the `size` column follows the plaintext byte length
+/// through every data write (create, update, byte-offset write,
+/// copy), survives the envelope rotations unchanged (the plaintext
+/// is), is 0 for folders, sorts the listing, and FindNodeMetadata
+/// reports it — measured after interpolation when asked — without
+/// returning contents.
+pub(super) async fn node_size_suite() {
+  use cicada_client::{
+    api::{
+      read::FindNodeMetadata,
+      write::{
+        CopyNode, CreateNode, RotateNodeEnvelopeKey, UpdateNodeData,
+        UpdateNodeDataBytes,
+      },
+    },
+    entities::{InterpolationMode, node::NodeSortBy},
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::encryption::{encrypt_data, rotate_envelope_key};
+
+  let client = user_client("size-admin", true, Vec::new()).await;
+  let admin = write_args(client.clone());
+  let reader = read_args(client);
+  let key = seeded_memory_key("size-key", 62).await;
+  let fs = query::filesystem::create_filesystem(
+    cicada_client::api::write::CreateFilesystem {
+      name: String::from("size-fs"),
+      checkpointing: None,
+      interpolation: Some(InterpolationMode::Brackets),
+      encryption_key: Some(key.id.clone()),
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    },
+  )
+  .await
+  .unwrap();
+  let size_of = |id: NodeId| async move {
+    query::node::get_node_list_item(id).await.unwrap().size
+  };
+
+  // Folders have no size.
+  let folder = CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("size-folder"),
+    kind: NodeKind::Folder,
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(size_of(folder.id.clone()).await, 0);
+
+  // A file's size is its plaintext byte length (bytes, not chars).
+  let file = CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("size-a.txt"),
+    kind: NodeKind::File,
+    data: Some(String::from("héllo")),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(size_of(file.id.clone()).await, 6);
+
+  // Rewriting the data updates it...
+  UpdateNodeData {
+    id: file.id.clone(),
+    data: String::from("hello world"),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(size_of(file.id.clone()).await, 11);
+  // ...as does a byte-offset write extending the file.
+  UpdateNodeDataBytes {
+    filesystem: fs.id.clone(),
+    inode: file.inode,
+    data: b" again!".to_vec(),
+    offset: 11,
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(size_of(file.id.clone()).await, 18);
+
+  // A copy re-encrypts the same plaintext: same size.
+  let copy = CopyNode {
+    id: file.id.clone(),
+    name: String::from("size-b.txt"),
+    parent: None,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(size_of(copy.id.clone()).await, 18);
+
+  // Rotations re-wrap the envelope without touching the plaintext:
+  // the size stays, through the envelope rotation api...
+  let before = query::node::get_node(&file.id.0)
+    .await
+    .unwrap()
+    .data
+    .unwrap();
+  RotateNodeEnvelopeKey {
+    id: file.id.clone(),
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let after = query::node::get_node(&file.id.0)
+    .await
+    .unwrap()
+    .data
+    .unwrap();
+  assert_ne!(after.key, before.key, "envelope re-wrapped");
+  assert_eq!(size_of(file.id.clone()).await, 18);
+  // ...and the guarded write-back the key rotations use.
+  let rewrapped =
+    rotate_envelope_key(&key.id.0, after.clone(), &file.id.0)
+      .await
+      .unwrap();
+  assert!(
+    query::node::update_node_data_if(
+      &file.id, &key.id, rewrapped, &after.key
+    )
+    .await
+    .unwrap()
+  );
+  assert_eq!(size_of(file.id.clone()).await, 18);
+  // A synced write carries the size too.
+  let synced = encrypt_data(&key.id.0, b"synced", &copy.id.0)
+    .await
+    .unwrap();
+  query::node::update_node_from_sync(
+    copy.id.clone(),
+    key.id.clone(),
+    synced,
+    6,
+    "size-oid",
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(size_of(copy.id.clone()).await, 6);
+
+  // The listing sorts by size, largest first by default, folders
+  // still grouped first, equal sizes by name.
+  let small = CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("size-c.txt"),
+    kind: NodeKind::File,
+    data: Some(String::from("x")),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(size_of(small.id.clone()).await, 1);
+  UpdateNodeData {
+    id: copy.id.clone(),
+    data: String::from("hello world again!"),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let names = |desc: Option<bool>| {
+    let fs = fs.id.clone();
+    async move {
+      query::node::list_child_nodes(
+        fs,
+        1,
+        &[],
+        Page::ALL,
+        Sort::api(NodeSortBy::Size, desc),
+      )
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|n| (n.name, n.size))
+      .collect::<Vec<_>>()
+    }
+  };
+  let expected = |names: [(&str, u64); 4]| {
+    names
+      .into_iter()
+      .map(|(n, s)| (n.to_string(), s))
+      .collect::<Vec<_>>()
+  };
+  assert_eq!(
+    names(None).await,
+    expected([
+      ("size-folder", 0),
+      ("size-a.txt", 18),
+      ("size-b.txt", 18),
+      ("size-c.txt", 1),
+    ])
+  );
+  assert_eq!(
+    names(Some(false)).await,
+    expected([
+      ("size-folder", 0),
+      ("size-c.txt", 1),
+      ("size-a.txt", 18),
+      ("size-b.txt", 18),
+    ])
+  );
+
+  // FindNodeMetadata: the stored size, no contents; with
+  // interpolation, the size of the interpolated contents.
+  let env = environment("size-env").await;
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("size-secret"),
+      environment: env.clone(),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  let value = encrypt_data(&key.id.0, b"0123456789", &secret.id.0)
+    .await
+    .unwrap();
+  query::secret::update_secret_data(
+    secret.id.clone(),
+    key.id.clone(),
+    value,
+  )
+  .await
+  .unwrap();
+  UpdateNodeData {
+    id: file.id.clone(),
+    data: String::from("v=[[size-secret]]"),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let stored = FindNodeMetadata::with_inode(
+    fs.id.clone(),
+    file.inode,
+    false,
+    Vec::new(),
+  )
+  .resolve(&reader)
+  .await
+  .unwrap();
+  assert_eq!(stored.id.0, file.id.0);
+  assert_eq!(stored.size, 17);
+  let interpolated = FindNodeMetadata::with_inode(
+    fs.id.clone(),
+    file.inode,
+    true,
+    vec![String::from("size-env")],
+  )
+  .resolve(&reader)
+  .await
+  .unwrap();
+  assert_eq!(interpolated.size, "v=0123456789".len() as u64);
+  // Folders measure 0 either way.
+  let folder_meta = FindNodeMetadata::with_parent_name(
+    fs.id.clone(),
+    1,
+    "size-folder",
+    true,
+    vec![String::from("size-env")],
+  )
+  .resolve(&reader)
+  .await
+  .unwrap();
+  assert_eq!(folder_meta.kind, NodeKind::Folder);
+  assert_eq!(folder_meta.size, 0);
+
+  purge_fs(&fs.id).await;
+  purge_env(&env).await;
+  purge_key(&key.id).await;
+}

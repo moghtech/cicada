@@ -4,7 +4,7 @@ import {
   MODE_DESCRIPTIONS,
   mappingPathInput,
   validateMappingPath,
-} from "@/secret-provider";
+} from "@/kinds/secret-provider";
 import SecretProviderSelector from "@/components/secret-provider-selector";
 import EnvironmentSelector from "@/components/environment-selector";
 import {

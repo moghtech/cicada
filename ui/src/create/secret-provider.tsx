@@ -5,7 +5,7 @@ import {
   CredentialSource,
   KIND_MODULES,
   kindValidators,
-} from "@/secret-provider";
+} from "@/kinds/secret-provider";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {
   ActionIcon,

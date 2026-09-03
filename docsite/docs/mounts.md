@@ -28,12 +28,12 @@ A spec starts with the filesystem **name or id**, followed by `|`-separated `key
 | `mount=` | `local=` | see below | Local mountpoint. Absolute, or relative to `$default_mount_root/$name`. |
 | `path=` | `folder=`, `file=`, `remote=` | whole filesystem | Deliver only this sub-path of the filesystem — a folder, or a single file. |
 | `kind=` | `type=` | `tmpfs` | Mount implementation: `tmpfs` or `fuse`. |
-| `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, in order — later wins. See [Secrets](./secrets.md). |
+| `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, in order — later wins. Separate with `,` or `+` (`env=base+prod` is handy where commas already delimit, e.g. inside a compose `environment:` string). See [Secrets](./secrets.md). |
 | `rw=` | | `false` | Writable mount. Tmpfs: local changes sync back to Cicada; FUSE: the kernel mount is read-write and writes go straight to Core. |
 | `interpolated=` | | `!rw` | Deliver interpolated contents vs the raw templates. See [Templates](./templates.md). |
 | `uid=` | | periphery user | Owner uid for delivered files. |
 | `gid=` | | same as `uid` | Owner gid for delivered files. |
-| `allow=` | | none | Extra uids granted access (FUSE only), comma-separated. Read-only unless suffixed `:rw`, e.g. `allow=1001:rw,1002`. |
+| `allow=` | | none | Extra uids granted access (FUSE only), separated with `,` or `+`. Read-only unless suffixed `:rw`, e.g. `allow=1001:rw,1002`. |
 | `sync=` | `interval=` | `default_sync_interval` (`300s`) | Tmpfs reconcile interval — the maximum staleness bound, since changes normally arrive pushed over the Core websocket: `90` (seconds), `30s`, `5m`, `2h`, `1d`. |
 | `transport=` | | `default_transport` (`ws`) | `ws` or `http`: which transport this mount's Core requests ride. See [Device connection](./setup/connect-devices.mdx#device-connection). |
 | `clear=` | | `true` | Clear tmpfs contents (truncate files) on Periphery shutdown. |
@@ -49,6 +49,7 @@ While the Core connection is down, mounts keep serving their last-synced content
 - If the mountpoint is already on a tmpfs, it is used as-is with no special privileges. The default mount root `/run/cicada` sits under `/run`, which is a tmpfs on any systemd distro — so the out-of-the-box setup needs no extra capabilities.
 - Otherwise Periphery mounts a tmpfs at the mountpoint itself, which requires root or `CAP_SYS_ADMIN`.
 - Single-file delivery (`path=` naming a file) requires the target to already be under an existing tmpfs.
+- Read-only mounts (`rw=false`) do not need root either. Their directories and files carry no write bits at all, so a Periphery running as a plain user lifts the owner write bit of a directory or file only for as long as it takes to write it, and puts it back right after (also when a sync fails half way). A sync that finds nothing to change never touches the tree. Root ignores modes and needs none of this.
 
 ### Lifecycle
 
@@ -64,7 +65,7 @@ With `rw=true`, local changes are pushed back to Cicada on each sync — turning
 
 ## FUSE mounts
 
-`kind=fuse` serves the filesystem live: **every read hits Cicada Core**, so devices always see the current contents with no sync delay. The trade-off is a hard runtime dependency on Core availability: while the Core connection is down, reads fail immediately (`ENOTCONN`) rather than hanging, and against a connected but slow Core they block up to `core_request_timeout_secs` — keep that low in the Periphery config. (With `transport=http` there is no connection to observe, so an unreachable Core instead costs up to `core_connect_timeout_secs` per read before the `ENOTCONN` — keep that low too for http-transport FUSE mounts.)
+`kind=fuse` serves the filesystem live: **every open hits Cicada Core**, so devices see the current contents without a sync interval. Two caches sit in front of that, both short: a file's contents are fetched once when it is opened and served from that snapshot until it is closed (reopening fetches afresh), and the kernel caches directory entries and attributes (size, mode, mtime) for 10 seconds — so `ls -l` or `stat` can trail a change in Cicada by up to that long. Attribute reads (`stat`, `ls -l`, a name lookup) fetch only the node's metadata — Core reports the file size, measured after secret interpolation on an interpolated mount, without shipping the contents — so they are cheap and leave no audit record; only opening a file reads its contents. The trade-off is a hard runtime dependency on Core availability: while the Core connection is down, reads fail immediately (`ENOTCONN`) rather than hanging, and against a connected but slow Core they block up to `core_request_timeout_secs` — keep that low in the Periphery config. (With `transport=http` there is no connection to observe, so an unreachable Core instead costs up to `core_connect_timeout_secs` per read before the `ENOTCONN` — keep that low too for http-transport FUSE mounts.)
 
 ## Environment file mounts
 
@@ -78,7 +79,7 @@ environments = [
 ]
 ```
 
-A spec starts with one or more environments (name or id, `,`-separated) merged in order — later environments win on secret name collisions, and entries resolved through [secret mappings](./secrets.md#secret-providers) are included, local secrets taking priority. Secret descriptions become `#` comments above their entries. The device must be granted every listed environment by [policy](./access-control.md).
+A spec starts with one or more environments (name or id, `,`- or `+`-separated) merged in order — later environments win on secret name collisions, and entries resolved through [secret mappings](./secrets.md#secret-providers) are included, local secrets taking priority. Secret descriptions become `#` comments above their entries. The device must be granted every listed environment by [policy](./access-control.md).
 
 | Parameter | Aliases | Default | Meaning |
 |---|---|---|---|
@@ -93,6 +94,8 @@ The file is written atomically (temp file + rename) and, like tmpfs mounts, upda
 ## Local file permissions
 
 Delivered files are owned by the Periphery user by default, or by `uid=` / `gid=` when set (`gid` falls back to `uid`). Per-file modes come from the file's `perm` setting in Cicada ([defaults](./filesystems.md): `0755` folders, `0644` files). On FUSE mounts, the `allow=` list grants additional uids access, read-only unless marked `:rw` — tmpfs mounts ignore `allow=`, since access there is governed by plain file ownership and modes.
+
+Handing files to another user needs privileges: `uid=` set to anything but Periphery's own user (or `gid=` to a group it is not a member of) requires root or `CAP_CHOWN`. Without them the sync fails outright with `Failed to set owner <uid>:<gid>` and is retried with backoff — it does not silently deliver the files as the wrong user. An unprivileged Periphery therefore serves tmpfs mounts as its own user only; use `perm` (for example `0644`) to let other users read them, or run Periphery as root.
 
 The mount root itself is kept locked down: Periphery ensures `0700` on `default_mount_root` at startup (only the periphery user and root can traverse it), relaxing to `0711` — traversable but not listable — only when a mount grants access to another uid. The root's owner and permissions can be overridden with `default_mount_root_perm`, `default_mount_root_user`, and `default_mount_root_group`.
 

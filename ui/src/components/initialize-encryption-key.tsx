@@ -3,7 +3,7 @@ import { Button, Group, Modal, PasswordInput, Text } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { kindInitializable } from "@/encryption-key";
+import { kindInitializable } from "@/kinds/encryption-key";
 import { Plus, SquareArrowUp } from "lucide-react";
 import { FC } from "react";
 

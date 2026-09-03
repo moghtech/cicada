@@ -4,17 +4,16 @@ import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateEnvironment from "@/create/environment";
 import {
   useInvalidate,
-  useListParams,
   useRead,
   useSetTitle,
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { updatedAtColumn, useListPage } from "@/lib/list";
 import { Badge, Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
-import { useMemo, useState } from "react";
-import { RowSelectionState } from "@tanstack/react-table";
+import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import ConfirmDelete from "@/components/confirm-delete";
 
@@ -24,10 +23,20 @@ const EnvironmentsPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.EnvironmentSortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "environments-table-v2",
+    sortKeys: Object.values(Types.EnvironmentSortBy),
+  });
   const { data } = useRead("ListEnvironments", params, {
     placeholderData: keepPreviousData,
   });
@@ -35,9 +44,6 @@ const EnvironmentsPage = () => {
     () => data && Object.fromEntries(data.map((e) => [e.id, e.name])),
     [data],
   );
-
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
 
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteEnvironments", {
     onSuccess: (deleted) => {
@@ -59,10 +65,7 @@ const EnvironmentsPage = () => {
         tableKey="environments-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -133,24 +136,13 @@ const EnvironmentsPage = () => {
               </Text>
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.EnvironmentSortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          updatedAtColumn<Types.EnvironmentRecord>(
+            Types.EnvironmentSortBy.UpdatedAt,
+          ),
         ]}
       />
     ),
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
 
   return (

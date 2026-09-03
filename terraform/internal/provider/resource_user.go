@@ -164,16 +164,11 @@ func (r *userResource) Read(ctx context.Context, req resource.ReadRequest, res *
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var user client.User
-	if err := r.client.Read(ctx, "GetUser", map[string]any{"id": state.Id.ValueString()}, &user); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read user", err.Error())
+	user, ok := readEntity[client.User](ctx, r.client, "GetUser", map[string]any{"id": state.Id.ValueString()}, "user", res)
+	if !ok {
 		return
 	}
-	state.fromApi(ctx, &user, &res.Diagnostics)
+	state.fromApi(ctx, user, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -211,12 +206,7 @@ func (r *userResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteUser", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete user", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteUser", state.Id.ValueString(), "user", &res.Diagnostics)
 }
 
 func (r *userResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

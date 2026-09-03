@@ -12,6 +12,8 @@
 //! edited and imported back with only real edits registering as
 //! changes.
 
+use std::collections::HashSet;
+
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
@@ -37,6 +39,7 @@ fn bad_request(
 /// offending line number and map to BAD_REQUEST.
 pub fn parse(content: &str) -> mogh_error::Result<Vec<EnvFileEntry>> {
   let mut entries: Vec<EnvFileEntry> = Vec::new();
+  let mut seen: HashSet<&str> = HashSet::new();
   let mut comments: Vec<&str> = Vec::new();
   for (idx, raw) in content.lines().enumerate() {
     let number = idx + 1;
@@ -66,7 +69,7 @@ pub fn parse(content: &str) -> mogh_error::Result<Vec<EnvFileEntry>> {
     if name.is_empty() {
       return Err(bad_request(number, "missing name before `=`"));
     }
-    if entries.iter().any(|entry| entry.name == name) {
+    if !seen.insert(name) {
       return Err(bad_request(
         number,
         format_args!("duplicate entry for `{name}`"),

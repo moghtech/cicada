@@ -15,7 +15,6 @@ use cicada_client::{
     node::{NodeKind, NodeRecord},
   },
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use mogh_error::AddStatusCode;
 use mogh_error::anyhow::Context as _;
 use mogh_resolver::Resolve;
@@ -26,7 +25,7 @@ use mogh_resolver::Resolve;
 const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::{WriteArgs, restore_all_in_tx},
   db::{
     query::{
       self, checkpoint::CreateCheckpointQuery, node::CreateNodeQuery,
@@ -40,6 +39,7 @@ use crate::{
   filesystem_providers::ensure_filesystem_not_managed,
   permission::{
     client_interpolation, ensure_client_filesystem_permission,
+    filter_permitted,
   },
 };
 
@@ -103,6 +103,7 @@ impl Resolve<WriteArgs> for CreateNode {
     .await?;
     let node = if let Some((filesystem, encryption_key)) = file {
       let data = self.data.unwrap_or_default();
+      let size = data.len() as u64;
 
       let data =
         encrypt_data(&encryption_key.0, data.as_bytes(), &node.id.0)
@@ -127,6 +128,7 @@ impl Resolve<WriteArgs> for CreateNode {
         node.id,
         encryption_key,
         data,
+        size,
         checkpoint,
       )
       .await?
@@ -206,6 +208,7 @@ impl Resolve<WriteArgs> for UpdateNodeData {
       None => filesystem_write_key(&filesystem).await?,
     };
 
+    let size = self.data.len() as u64;
     let data = encrypt_data(
       &encryption_key.0,
       self.data.as_bytes(),
@@ -234,6 +237,7 @@ impl Resolve<WriteArgs> for UpdateNodeData {
       self.id,
       encryption_key,
       data,
+      size,
       checkpoint,
     )
     .await?;
@@ -316,6 +320,7 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
     }
     data[offset..end].copy_from_slice(&self.data);
 
+    let size = data.len() as u64;
     let data =
       encrypt_data(&encryption_key.0, &data, &node_id.0).await?;
 
@@ -339,6 +344,7 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
       node_id,
       encryption_key,
       data,
+      size,
       checkpoint,
     )
     .await?;
@@ -374,13 +380,17 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
     let encryption_key = node
       .encryption_key
       .context("Node has data but no encryption key")?;
-    // Re encrypt data with new envelope key
+    // Re encrypt data with new envelope key. The plaintext is
+    // unchanged: the envelope-only write keeps the stored size.
     let data =
       rotate_envelope_key(&encryption_key.0, data, &node.id.0)
         .await?;
-    let node =
-      query::node::update_node_data(self.id, encryption_key, data)
-        .await?;
+    let node = query::node::update_node_envelope(
+      self.id,
+      encryption_key,
+      data,
+    )
+    .await?;
     let interpolation = client_interpolation(
       client,
       self.interpolated,
@@ -453,14 +463,16 @@ impl Resolve<WriteArgs> for DeleteNode {
     if node.archived.is_none() {
       ensure_filesystem_not_managed(&node.filesystem).await?;
     }
-    let deleted =
-      query::node::delete_node(self.id, self.move_children).await?;
+    // Validated before the delete: the response settings must not
+    // fail a request whose write already committed.
     let interpolation = client_interpolation(
       client,
       self.interpolated,
       self.environments,
     )
     .await?;
+    let deleted =
+      query::node::delete_node(self.id, self.move_children).await?;
     Ok(decrypt_nodes_lossy(deleted, &interpolation).await)
   }
 }
@@ -472,56 +484,37 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let ids = if client.is_admin_user() {
-      for id in &self.ids {
-        let node =
-          query::node::get_node_list_item(id.clone()).await?;
-        // See DeleteNode: archived nodes purge without touching
-        // the active tree, so the managed guard does not apply.
-        if node.archived.is_none() {
-          ensure_filesystem_not_managed(&node.filesystem).await?;
-        }
-      }
-      self.ids
-    } else {
-      // filter out any ids client doesn't
-      // have necessary access to
-      self
-        .ids
-        .into_iter()
-        .map(|id| async {
-          let node =
-            query::node::get_node_list_item(id.clone()).await?;
-          ensure_client_filesystem_permission(
-            client,
-            node.filesystem.clone(),
-            true,
-          )
-          .await?;
-          // See DeleteNode: archived nodes purge without touching
-          // the active tree, so the managed guard does not apply.
-          if node.archived.is_none() {
-            ensure_filesystem_not_managed(&node.filesystem).await?;
-          }
-          Result::<_, mogh_error::Error>::Ok(id)
-        })
-        .collect::<FuturesUnordered<_>>()
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-    };
-    if ids.is_empty() {
-      return Ok(Vec::new());
-    }
-    let deleted = query::node::batch_delete_nodes(ids).await?;
+    // Validated before the delete: the response settings must not
+    // fail a request whose write already committed.
     let interpolation = client_interpolation(
       client,
       self.interpolated,
       self.environments,
     )
     .await?;
+    // Ids the client cannot write are filtered out; anything else
+    // (unknown id, managed filesystem) fails the batch — see
+    // filter_permitted.
+    let ids = filter_permitted(self.ids, |id| async move {
+      let node = query::node::get_node_list_item(id.clone()).await?;
+      ensure_client_filesystem_permission(
+        client,
+        node.filesystem.clone(),
+        true,
+      )
+      .await?;
+      // See DeleteNode: archived nodes purge without touching
+      // the active tree, so the managed guard does not apply.
+      if node.archived.is_none() {
+        ensure_filesystem_not_managed(&node.filesystem).await?;
+      }
+      Ok(id)
+    })
+    .await?;
+    if ids.is_empty() {
+      return Ok(Vec::new());
+    }
+    let deleted = query::node::batch_delete_nodes(ids).await?;
     Ok(decrypt_nodes_lossy(deleted, &interpolation).await)
   }
 }
@@ -542,13 +535,16 @@ impl Resolve<WriteArgs> for RestoreNode {
     )
     .await?;
     ensure_filesystem_not_managed(&node.filesystem).await?;
-    let restored = query::node::restore_node(self.id).await?;
+    // Validated before the restore: the response settings must
+    // not fail a request whose write already committed (the
+    // audit record and change events follow the result).
     let interpolation = client_interpolation(
       client,
       self.interpolated,
       self.environments,
     )
     .await?;
+    let restored = query::node::restore_node(self.id).await?;
     Ok(decrypt_nodes_lossy(restored, &interpolation).await)
   }
 }
@@ -560,58 +556,60 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let ids = if client.is_admin_user() {
-      for id in &self.ids {
-        let node =
-          query::node::get_node_list_item(id.clone()).await?;
-        ensure_filesystem_not_managed(&node.filesystem).await?;
-      }
-      self.ids
-    } else {
-      // filter out any ids client doesn't
-      // have necessary access to
-      self
-        .ids
-        .into_iter()
-        .map(|id| async {
-          let node =
-            query::node::get_node_list_item(id.clone()).await?;
-          ensure_client_filesystem_permission(
-            client,
-            node.filesystem.clone(),
-            true,
-          )
-          .await?;
-          ensure_filesystem_not_managed(&node.filesystem).await?;
-          Result::<_, mogh_error::Error>::Ok(id)
-        })
-        .collect::<FuturesUnordered<_>>()
-        .collect::<Vec<_>>()
-        .await
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-    };
-    if ids.is_empty() {
-      return Ok(Vec::new());
-    }
-    // Restores apply per id in order; a failure leaves the earlier
-    // restores in place. An id already restored along with an
-    // earlier id's subtree (overlapping selection) is skipped.
-    let mut restored = Vec::new();
-    for id in ids {
-      let node = query::node::get_node_list_item(id.clone()).await?;
-      if node.archived.is_none() {
-        continue;
-      }
-      restored.extend(query::node::restore_node(id).await?);
-    }
+    // Validated before the restores: the response settings must
+    // not fail a request whose writes already committed.
     let interpolation = client_interpolation(
       client,
       self.interpolated,
       self.environments,
     )
     .await?;
+    // Ids the client cannot write are filtered out; anything else
+    // (unknown id, managed filesystem) fails the batch — see
+    // filter_permitted. The archive state rides along so the loop
+    // below needs no second fetch.
+    let nodes = filter_permitted(self.ids, |id| async move {
+      let node = query::node::get_node_list_item(id.clone()).await?;
+      ensure_client_filesystem_permission(
+        client,
+        node.filesystem.clone(),
+        true,
+      )
+      .await?;
+      ensure_filesystem_not_managed(&node.filesystem).await?;
+      Ok((id, node.archived.is_some()))
+    })
+    .await?;
+    // Unlike RestoreNode, an id that is not archived is skipped
+    // rather than an error: that covers plain active nodes, and
+    // an id already restored along with an earlier id's subtree
+    // (overlapping selection) — tracked from the restored rows,
+    // which the batch's single transaction has already applied.
+    // Behind an owned mutex only because the per-id futures can
+    // neither borrow the loop's state mutably nor borrow it at
+    // all (they are 'static apart from the transaction); the loop
+    // is sequential.
+    let already_restored = std::sync::Arc::new(
+      std::sync::Mutex::new(std::collections::HashSet::new()),
+    );
+    let restored = restore_all_in_tx(nodes, |tx, (id, archived)| {
+      let already_restored = already_restored.clone();
+      Box::pin(async move {
+        let lock = || {
+          already_restored.lock().unwrap_or_else(|e| e.into_inner())
+        };
+        if !archived || lock().contains(&id.0) {
+          return Ok(Vec::new());
+        }
+        let restored = query::node::restore_node_on(tx, id).await?;
+        lock().extend(restored.iter().map(|node| node.id.0.clone()));
+        Ok(restored)
+      })
+    })
+    .await?
+    .into_iter()
+    .flatten()
+    .collect();
     Ok(decrypt_nodes_lossy(restored, &interpolation).await)
   }
 }
@@ -733,6 +731,7 @@ async fn copy_node(
     decrypt_data::<_, Vec<u8>>(&encryption_key.0, data, &source.id.0)
       .await?
       .context("Cannot copy file: encryption key unavailable")?;
+  let size = bytes.len() as u64;
   let data =
     encrypt_data(&encryption_key.0, &bytes, &node.id.0).await?;
 
@@ -753,6 +752,7 @@ async fn copy_node(
     node.id,
     encryption_key,
     data,
+    size,
     checkpoint,
   )
   .await

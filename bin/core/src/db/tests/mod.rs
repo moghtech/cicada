@@ -1,0 +1,365 @@
+//! Database integration tests.
+//!
+//! Run with a Postgres server available:
+//! `DATABASE_URL=postgres://user:pass@localhost:5432/postgres cargo test -p cicada_core`
+//!
+//! `#[sqlx::test]` creates an isolated database per test. The query
+//! layer uses a process-global pool, so all scenarios run
+//! sequentially inside a single test ([full_db_suite]), split by
+//! subject into the submodules here. The shared fixtures / helpers
+//! live in this file.
+
+use cicada_client::{
+  api::write::{
+    CreateEnvironment, CreatePolicy, CreateUser, UpdatePolicy,
+    UpdateUser,
+  },
+  entities::{
+    EncryptedData,
+    checkpoint::CheckpointTarget,
+    environment::EnvironmentId,
+    external_login::ExternalLoginKind,
+    node::{NodeId, NodeKind},
+    typeid::ResourceId as _,
+    user::UserId,
+  },
+};
+use sqlx::PgPool;
+
+use crate::db::{
+  query,
+  sql::{Page, Sort},
+};
+
+mod archive;
+mod auth;
+mod checkpoints;
+mod devices;
+mod encryption;
+mod encryption_keys;
+mod filesystem_providers;
+mod key_providers;
+mod listing;
+mod logs;
+mod nodes;
+mod policies;
+mod secret_providers;
+mod tokens;
+mod users;
+
+use archive::*;
+use auth::*;
+use checkpoints::*;
+use devices::*;
+use encryption::*;
+use encryption_keys::*;
+use filesystem_providers::*;
+use key_providers::*;
+use listing::*;
+use logs::*;
+use nodes::*;
+use policies::*;
+use secret_providers::*;
+use tokens::*;
+use users::*;
+
+fn encrypted_data(tag: &str) -> EncryptedData {
+  EncryptedData {
+    key: format!("{tag}-key"),
+    key_nonce: format!("{tag}-key-nonce"),
+    data: format!("{tag}-data"),
+    data_nonce: format!("{tag}-data-nonce"),
+  }
+}
+
+/// The active environment with the name, created on first use —
+/// secrets and mappings reference environments by id.
+async fn environment(name: &str) -> EnvironmentId {
+  match query::environment::find_environment_by_name(name)
+    .await
+    .unwrap()
+  {
+    Some(environment) => environment.id,
+    None => {
+      query::environment::create_environment(CreateEnvironment {
+        name: String::from(name),
+        description: String::new(),
+        encryption_key: None,
+      })
+      .await
+      .unwrap()
+      .id
+    }
+  }
+}
+
+/// Helper: the raw uuid of a typed provider id (mapping create
+/// queries take uuids).
+fn id_uuid_of(
+  id: &cicada_client::entities::secret_provider::SecretProviderId,
+) -> uuid::Uuid {
+  crate::db::sql::id_uuid(id).unwrap()
+}
+
+/// A plain (local, unkeyed, default settings) filesystem, created.
+async fn filesystem(
+  name: &str,
+) -> cicada_client::entities::filesystem::FilesystemRecord {
+  query::filesystem::create_filesystem(
+    cicada_client::api::write::CreateFilesystem {
+      name: String::from(name),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    },
+  )
+  .await
+  .unwrap()
+}
+
+/// A node under `parent` (inode; 1 = root) in the filesystem, with
+/// default settings.
+async fn node(
+  filesystem: &cicada_client::entities::filesystem::FilesystemId,
+  parent: u64,
+  name: &str,
+  kind: NodeKind,
+) -> cicada_client::entities::node::NodeRecord {
+  query::node::create_node(query::node::CreateNodeQuery {
+    filesystem: filesystem.clone(),
+    parent,
+    name: String::from(name),
+    kind,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap()
+}
+
+/// The create query for a Disk kind encryption key (placeholder
+/// verification: never initialized).
+fn disk_key_query(
+  name: &str,
+) -> query::encryption_key::CreateEncryptionKeyQuery {
+  query::encryption_key::CreateEncryptionKeyQuery {
+    name: String::from(name),
+    kind:
+      cicada_client::entities::encryption_key::EncryptionKeyKind::Disk,
+    key: None,
+    path: Some(format!("/var/lib/cicada/{name}.key")),
+    provider: None,
+    key_id: None,
+    verification: String::from("verification"),
+    verification_encrypted: String::from("verification-encrypted"),
+    verification_nonce: String::from("verification-nonce"),
+    default: false,
+  }
+}
+
+/// A Disk kind encryption key row, see [disk_key_query].
+async fn disk_key(
+  name: &str,
+) -> cicada_client::entities::encryption_key::EncryptionKeyRecord {
+  query::encryption_key::create_encryption_key(disk_key_query(name))
+    .await
+    .unwrap()
+}
+
+/// Write resolver args for a plain (non token, non api key)
+/// session.
+fn write_args(
+  client: crate::auth::middleware::Client,
+) -> crate::api::write::WriteArgs {
+  crate::api::write::WriteArgs {
+    client,
+    api_key: None,
+    token: None,
+  }
+}
+
+/// Read resolver args for a plain session.
+fn read_args(
+  client: crate::auth::middleware::Client,
+) -> crate::api::ReadArgs {
+  crate::api::ReadArgs {
+    client,
+    token: None,
+  }
+}
+
+/// Two-stage delete (archive, then purge) of a filesystem.
+async fn purge_fs(
+  id: &cicada_client::entities::filesystem::FilesystemId,
+) {
+  query::filesystem::delete_filesystem(id.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(id.clone())
+    .await
+    .unwrap();
+}
+
+/// Two-stage delete (archive, then purge) of an environment.
+async fn purge_env(id: &EnvironmentId) {
+  query::environment::delete_environment(id.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(id.clone())
+    .await
+    .unwrap();
+}
+
+/// Two-stage delete (archive, then purge) of an encryption key,
+/// dropping any seeded key material with it.
+async fn purge_key(
+  id: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) {
+  query::encryption_key::delete_encryption_key(id.0.clone())
+    .await
+    .unwrap();
+  query::encryption_key::delete_encryption_key(id.0.clone())
+    .await
+    .unwrap();
+  crate::encryption::encryption_keys().remove(&id.0);
+}
+
+/// The one database test: every suite runs in order on the shared
+/// pool.
+///
+/// The order is a contract, not a convenience — suites share one
+/// database and several depend on what earlier ones left behind:
+///
+/// - `users_suite` first: it asserts on an empty users table and
+///   seeds the users later suites look up by name.
+/// - `encryption_keys_suite` returns the instance default key,
+///   which `default_encryption_key_suite`, `checkpoints_suite`,
+///   `checkpoint_versions_suite`, `encryption_key_usage_suite`,
+///   `filesystem_key_rotation_suite`, `environments_suite` and
+///   `fingerprint_suite` take as a parameter.
+/// - `nodes_suite` returns the filesystem `policies_suite` grants.
+/// - `pagination_suite` / `search_suite` assert exact listings, so
+///   they run before the suites that add rows to the same tables.
+/// - `secret_providers_suite` runs before `key_providers_suite`
+///   (both count provider rows) and both before the archive and
+///   sorting suites, which reuse the provider fixtures they leave.
+/// - `filesystem_providers_suite` leaves the managed filesystem
+///   `managed_archive_purge_suite` purges.
+/// - `logs_suite`, `logs_retention_suite` and `audit_enrich_suite`
+///   in that order: each starts on the empty logs table the
+///   previous one leaves, and audit rows are counted per method
+///   name, so a suite must not reuse another's.
+/// - `sorting_suite` runs late: it exercises whole-table listings
+///   and relies on the rows every earlier suite left.
+/// - `vault_kv_suite` last, from the vault module (it purges its
+///   own fixtures).
+///
+/// Names (users, filesystems, environments, keys, providers) are
+/// unique across suites: most tables carry unique-name indexes,
+/// and a suite's fixtures outlive it unless it purges them.
+#[sqlx::test(migrator = "crate::db::MIGRATOR")]
+async fn full_db_suite(pool: PgPool) {
+  crate::db::set_pool(pool);
+
+  users_suite().await;
+  let encryption_key = encryption_keys_suite().await;
+  default_encryption_key_suite(&encryption_key).await;
+  let filesystem = nodes_suite().await;
+  checkpoints_suite(&encryption_key).await;
+  checkpoint_versions_suite(&encryption_key).await;
+  api_tokens_suite().await;
+  pagination_suite().await;
+  search_suite().await;
+  secret_providers_suite().await;
+  key_providers_suite().await;
+  filesystem_providers_suite().await;
+  managed_archive_purge_suite().await;
+  batch_restore_suite().await;
+  batch_restore_families_suite().await;
+  batch_permission_filter_suite().await;
+  batch_delete_suite().await;
+  archive_visibility_suite().await;
+  inode_allocation_suite().await;
+  node_writes_suite().await;
+  node_size_suite().await;
+  key_initialization_suite().await;
+  encryption_key_usage_suite(&encryption_key).await;
+  filesystem_key_rotation_suite(&encryption_key).await;
+  environments_suite(&encryption_key).await;
+  devices_suite().await;
+  archive_suite().await;
+  policies_suite(&filesystem).await;
+  groups_suite().await;
+  logs_suite().await;
+  logs_retention_suite().await;
+  audit_enrich_suite().await;
+  permissions_suite().await;
+  token_auth_suite().await;
+  auth_client_suite().await;
+  api_key_auth_suite().await;
+  metadata_read_suite().await;
+  encryption_suite().await;
+  secret_move_rotation_suite().await;
+  fingerprint_suite(&encryption_key).await;
+  env_file_suite().await;
+  sorting_suite().await;
+  crate::api::vault_kv_suite().await;
+}
+
+/// A user client for the permission / resolver suites: a freshly
+/// created user (usernames must be unique across suites), wrapped
+/// as the request [Client](crate::auth::middleware::Client).
+async fn user_client(
+  username: &str,
+  admin: bool,
+  groups: Vec<String>,
+) -> crate::auth::middleware::Client {
+  let user = query::user::create_user(CreateUser {
+    username: String::from(username),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: Some(groups),
+    admin: Some(admin),
+    super_admin: None,
+  })
+  .await
+  .unwrap();
+  crate::auth::middleware::Client::User(
+    query::user::get_user_entity(user.id.0).await.unwrap(),
+  )
+}
+
+/// A Memory-kind encryption key seeded straight into the process
+/// key map (the initialization API's job in production), so
+/// encrypt / decrypt paths work against it.
+async fn seeded_memory_key(
+  name: &str,
+  byte: u8,
+) -> cicada_client::entities::encryption_key::EncryptionKeyRecord {
+  let key = query::encryption_key::create_encryption_key(
+    query::encryption_key::CreateEncryptionKeyQuery {
+      name: String::from(name),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
+      key: None,
+      path: None,
+      provider: None,
+      key_id: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+      default: false,
+    },
+  )
+  .await
+  .unwrap();
+  crate::encryption::encryption_keys()
+    .insert(key.id.0.clone(), [byte; 32]);
+  key
+}

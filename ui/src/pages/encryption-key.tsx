@@ -1,11 +1,11 @@
+import { InfoRow } from "@/components/info-row";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import {
   EncryptionKeyKindInfo,
-  InfoRow,
   kindDescription,
   kindInitializable,
   kindProviderKind,
-} from "@/encryption-key";
+} from "@/kinds/encryption-key";
 import CheckpointLink from "@/components/checkpoint-link";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import KeyProviderSelector from "@/components/key-provider-selector";

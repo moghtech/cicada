@@ -1,0 +1,492 @@
+use super::*;
+
+/// Encrypt / decrypt round trips over seeded Memory keys, envelope
+/// re-wrapping under master key rotation, full envelope key
+/// rotation, and the uninitialized-key posture (absent data, never
+/// an error — and never a silent write).
+pub(super) async fn encryption_suite() {
+  use crate::encryption::{
+    decrypt_data, encrypt_data, encryption_keys,
+    rotate_encryption_key, rotate_envelope_key,
+  };
+
+  let k1 = seeded_memory_key("enc-suite-k1", 11).await;
+  let k2 = seeded_memory_key("enc-suite-k2", 22).await;
+  let ad = String::from("enc-suite-ad");
+
+  let data = encrypt_data(&k1.id.0, b"enc-suite-plaintext", &ad)
+    .await
+    .unwrap();
+  assert_ne!(data.data.as_bytes(), b"enc-suite-plaintext");
+  let round: Option<String> =
+    decrypt_data(&k1.id.0, data.clone(), &ad).await.unwrap();
+  assert_eq!(round.as_deref(), Some("enc-suite-plaintext"));
+
+  // The wrong master key or associated data fails loudly: silent
+  // misdecryption would look like data corruption.
+  assert!(
+    decrypt_data::<_, Vec<u8>>(&k2.id.0, data.clone(), &ad)
+      .await
+      .is_err()
+  );
+  assert!(
+    decrypt_data::<_, Vec<u8>>(
+      &k1.id.0,
+      data.clone(),
+      &String::from("enc-suite-other-ad"),
+    )
+    .await
+    .is_err()
+  );
+
+  // Master rotation re-wraps only the envelope: the inner
+  // ciphertext is untouched, and the result decrypts under the new
+  // key but no longer under the old.
+  let rotated =
+    rotate_encryption_key(&k1.id.0, data.clone(), &ad, &k2.id.0)
+      .await
+      .unwrap();
+  assert_eq!(rotated.data, data.data);
+  assert_eq!(rotated.data_nonce, data.data_nonce);
+  assert_ne!(rotated.key, data.key);
+  let round: Option<String> =
+    decrypt_data(&k2.id.0, rotated.clone(), &ad).await.unwrap();
+  assert_eq!(round.as_deref(), Some("enc-suite-plaintext"));
+  assert!(
+    decrypt_data::<_, Vec<u8>>(&k1.id.0, rotated, &ad)
+      .await
+      .is_err()
+  );
+
+  // Envelope key rotation re-encrypts the data itself under a
+  // fresh envelope key on the same master.
+  let refreshed = rotate_envelope_key(&k1.id.0, data.clone(), &ad)
+    .await
+    .unwrap();
+  assert_ne!(refreshed.data, data.data);
+  let round: Option<String> =
+    decrypt_data(&k1.id.0, refreshed, &ad).await.unwrap();
+  assert_eq!(round.as_deref(), Some("enc-suite-plaintext"));
+
+  // An uninitialized Memory key reads as absent data (Ok(None),
+  // not Err), and refuses to encrypt anything.
+  let cold = query::encryption_key::create_encryption_key(
+    query::encryption_key::CreateEncryptionKeyQuery {
+      name: String::from("enc-suite-cold"),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
+      key: None,
+      path: None,
+      provider: None,
+      key_id: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+      default: false,
+    },
+  )
+  .await
+  .unwrap();
+  let missing: Option<Vec<u8>> =
+    decrypt_data(&cold.id.0, data.clone(), &ad).await.unwrap();
+  assert!(missing.is_none());
+  assert!(encrypt_data(&cold.id.0, b"x", &ad).await.is_err());
+
+  // Purge the keys (rows and process map) so later suites see an
+  // unchanged db.
+  for key in [k1.id, k2.id, cold.id] {
+    query::encryption_key::delete_encryption_key(key.0.clone())
+      .await
+      .unwrap();
+    query::encryption_key::delete_encryption_key(key.0.clone())
+      .await
+      .unwrap();
+    encryption_keys().remove(&key.0);
+  }
+}
+
+/// Environment-wide keys through the write resolvers: a secret
+/// moved between environments rotates (checkpoints first) onto the
+/// destination's key, re-keying an environment rotates every
+/// secret and checkpoint, and environment names reject `/`.
+pub(super) async fn secret_move_rotation_suite() {
+  use cicada_client::api::write::{
+    CreateSecret, UpdateEnvironment, UpdateSecret,
+  };
+  use mogh_error::StatusCode;
+  use mogh_resolver::Resolve as _;
+
+  use crate::api::WriteArgs;
+
+  let args = WriteArgs {
+    client: user_client("rot-admin", true, Vec::new()).await,
+    api_key: None,
+    token: None,
+  };
+  let k1 = seeded_memory_key("rot-k1", 31).await;
+  let k2 = seeded_memory_key("rot-k2", 32).await;
+
+  // `/` cannot appear in environment names: they address secrets
+  // as `<environment>/<name>` over the Vault compatible api.
+  let err = CreateEnvironment {
+    name: String::from("rot/a"),
+    description: String::new(),
+    encryption_key: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+  let create_env = async |name: &str, key| {
+    CreateEnvironment {
+      name: String::from(name),
+      description: String::new(),
+      encryption_key: Some(key),
+    }
+    .resolve(&args)
+    .await
+    .unwrap()
+  };
+  let env_a = create_env("rot-a", k1.id.clone()).await;
+  let env_b = create_env("rot-b", k2.id.clone()).await;
+
+  // Renames reject `/` the same way.
+  let err = UpdateEnvironment {
+    id: env_a.id.clone(),
+    name: Some(String::from("rot/a")),
+    description: None,
+    encryption_key: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+  // A secret created in A encrypts (data and checkpoint) under K1.
+  let create_secret = async |name: &str, environment, data: &str| {
+    CreateSecret {
+      name: String::from(name),
+      environment,
+      description: String::new(),
+      data: Some(String::from(data)),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&args)
+    .await
+    .unwrap()
+  };
+  let secret = create_secret(
+    "rot-move-secret",
+    env_a.id.clone(),
+    "rot-plaintext",
+  )
+  .await;
+  assert_eq!(secret.data.as_deref(), Some("rot-plaintext"));
+  assert_eq!(secret.encryption_key.as_ref().unwrap().0, k1.id.0);
+
+  // Moving it to B rotates the whole chain onto K2...
+  let moved = UpdateSecret {
+    id: secret.id.clone(),
+    name: None,
+    environment: Some(env_b.id.clone()),
+    description: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(moved.environment.0, env_b.id.0);
+  assert_eq!(moved.encryption_key.as_ref().unwrap().0, k2.id.0);
+  // ...with the data still decrypting to the original plaintext...
+  assert_eq!(moved.data.as_deref(), Some("rot-plaintext"));
+  // ...its checkpoints on K2 as well...
+  let checkpoints = query::checkpoint::list_checkpoint_records(
+    CheckpointTarget::Secret(secret.id.clone()),
+  )
+  .await
+  .unwrap();
+  assert!(!checkpoints.is_empty());
+  for checkpoint in checkpoints {
+    assert_eq!(checkpoint.encryption_key.0, k2.id.0);
+    let checkpoint =
+      crate::encryption::decrypt_checkpoint(checkpoint)
+        .await
+        .unwrap();
+    assert_eq!(checkpoint.data.as_deref(), Some("rot-plaintext"));
+  }
+  // ...so the destination reports no rotation remainder.
+  assert_eq!(
+    query::environment::get_environment(&env_b.id.0)
+      .await
+      .unwrap()
+      .unrotated_secrets,
+    0
+  );
+
+  // Environment re-key end-to-end: real data written under K1, the
+  // key update moves every secret (and checkpoint) onto K2, with
+  // everything still decrypting.
+  let env_c = create_env("rot-c", k1.id.clone()).await;
+  let mut ids = Vec::new();
+  for name in ["rot-c-one", "rot-c-two"] {
+    ids.push(
+      create_secret(name, env_c.id.clone(), &format!("{name}-data"))
+        .await
+        .id,
+    );
+  }
+  let rekeyed = UpdateEnvironment {
+    id: env_c.id.clone(),
+    name: None,
+    description: None,
+    encryption_key: Some(k2.id.clone()),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(rekeyed.encryption_key.as_ref().unwrap().0, k2.id.0);
+  assert_eq!(rekeyed.unrotated_secrets, 0);
+  for (id, name) in ids.iter().zip(["rot-c-one", "rot-c-two"]) {
+    let record = query::secret::get_secret(&id.0).await.unwrap();
+    assert_eq!(record.encryption_key.as_ref().unwrap().0, k2.id.0);
+    let entity =
+      crate::encryption::decrypt_secret(record).await.unwrap();
+    assert_eq!(entity.data, Some(format!("{name}-data")));
+    for checkpoint in query::checkpoint::list_checkpoint_records(
+      CheckpointTarget::Secret(id.clone()),
+    )
+    .await
+    .unwrap()
+    {
+      assert_eq!(checkpoint.encryption_key.0, k2.id.0);
+    }
+  }
+
+  // Purge the fixtures (environments cascade their secrets and
+  // checkpoints; keys go last: environments reference them).
+  for env in [env_a.id, env_b.id, env_c.id] {
+    query::environment::delete_environment(env.clone())
+      .await
+      .unwrap();
+    query::environment::delete_environment(env).await.unwrap();
+  }
+  for key in [k1.id, k2.id] {
+    query::encryption_key::delete_encryption_key(key.0.clone())
+      .await
+      .unwrap();
+    query::encryption_key::delete_encryption_key(key.0.clone())
+      .await
+      .unwrap();
+    crate::encryption::encryption_keys().remove(&key.0);
+  }
+}
+
+/// GetEnvironmentsFingerprint must move exactly when the served
+/// secret material can have changed, and hold still otherwise —
+/// peripheries skip audited content reads while it holds.
+/// Mapping / remote-store coverage needs a live store and lives in
+/// the acceptance recipe; this covers the local inputs.
+pub(super) async fn fingerprint_suite(
+  encryption_key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+) {
+  use crate::api::environments_fingerprint;
+
+  let a_id = environment("fp-a").await;
+  let b_id = environment("fp-b").await;
+  let a = query::environment::get_environment(&a_id.0).await.unwrap();
+  let b = query::environment::get_environment(&b_id.0).await.unwrap();
+
+  let fp = |environments: Vec<_>| async move {
+    let response =
+      environments_fingerprint(&environments).await.unwrap();
+    // No mappings anywhere in this suite: never volatile.
+    assert!(!response.volatile);
+    response.fingerprint
+  };
+
+  // Stable across calls, including for no environments.
+  assert_eq!(fp(vec![]).await, fp(vec![]).await);
+  let base = fp(vec![a.clone()]).await;
+  assert_eq!(base, fp(vec![a.clone()]).await);
+  assert_ne!(base, fp(vec![]).await);
+
+  // The environment order is part of the material (later wins).
+  assert_ne!(
+    fp(vec![a.clone(), b.clone()]).await,
+    fp(vec![b.clone(), a.clone()]).await
+  );
+
+  // Creating a secret moves it.
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("FP_SECRET"),
+      environment: a_id.clone(),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  let with_secret = fp(vec![a.clone()]).await;
+  assert_ne!(with_secret, base);
+
+  // Updating its data moves it (updated_at trigger).
+  query::secret::update_secret_data(
+    secret.id.clone(),
+    encryption_key.id.clone(),
+    encrypted_data("fp"),
+  )
+  .await
+  .unwrap();
+  let with_data = fp(vec![a.clone()]).await;
+  assert_ne!(with_data, with_secret);
+
+  // A secret in another environment does not move it.
+  query::secret::create_secret(query::secret::CreateSecretQuery {
+    name: String::from("FP_OTHER"),
+    environment: b_id.clone(),
+    description: String::new(),
+  })
+  .await
+  .unwrap();
+  assert_eq!(with_data, fp(vec![a.clone()]).await);
+
+  // Archiving the secret moves it (drops out of the material).
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  let archived = fp(vec![a.clone()]).await;
+  assert_ne!(archived, with_data);
+}
+
+/// The env file round trip: `UpdateEnvironmentEnvFile` diffs the
+/// file against the environment (creates / updates / deletes only
+/// what changed, descriptions from the comment lines), and
+/// `GetEnvironmentEnvFile` renders the environment back into a
+/// file that parses to the same entries. Both follow the
+/// environment permissions; a malformed file is a 400.
+pub(super) async fn env_file_suite() {
+  use axum::http::StatusCode;
+  use cicada_client::api::{
+    read::GetEnvironmentEnvFile, write::UpdateEnvironmentEnvFile,
+  };
+  use mogh_resolver::Resolve as _;
+
+  let admin = user_client("envfile-admin", true, Vec::new()).await;
+  let user = user_client("envfile-user", false, Vec::new()).await;
+  let key = seeded_memory_key("envfile-key", 71).await;
+  let env =
+    query::environment::create_environment(CreateEnvironment {
+      name: String::from("envfile-env"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap();
+
+  let update = |client: crate::auth::middleware::Client,
+                env_file: &str,
+                delete_unlisted: bool| {
+    let env_file = String::from(env_file);
+    let id = env.id.clone();
+    async move {
+      UpdateEnvironmentEnvFile {
+        environment: id,
+        env_file,
+        delete_unlisted,
+      }
+      .resolve(&write_args(client))
+      .await
+    }
+  };
+  let export = |client: crate::auth::middleware::Client| async move {
+    GetEnvironmentEnvFile {
+      environments: vec![String::from("envfile-env")],
+      local_only: true,
+    }
+    .resolve(&read_args(client))
+    .await
+  };
+  // Parsed entries as (name, value, description), name ordered.
+  let entries = |file: &str| {
+    let mut entries = crate::env_file::parse(file)
+      .unwrap()
+      .into_iter()
+      .map(|e| (e.name, e.value, e.description))
+      .collect::<Vec<_>>();
+    entries.sort();
+    entries
+  };
+
+  let res = update(
+    admin.clone(),
+    "# The database url\nDB_URL=postgres://db/app\nAPI_KEY=abc\n",
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res.created, ["DB_URL", "API_KEY"]);
+  assert!(res.updated.is_empty());
+  assert!(res.deleted.is_empty());
+  assert!(res.unchanged.is_empty());
+
+  let file = export(admin.clone()).await.unwrap().env_file;
+  assert_eq!(
+    entries(&file),
+    [
+      ("API_KEY".into(), "abc".into(), String::new()),
+      (
+        "DB_URL".into(),
+        "postgres://db/app".into(),
+        "The database url".into()
+      ),
+    ]
+  );
+  // Feeding the export back is a no-op.
+  let res = update(admin.clone(), &file, true).await.unwrap();
+  assert!(res.created.is_empty() && res.updated.is_empty());
+  assert!(res.deleted.is_empty());
+  assert_eq!(res.unchanged.len(), 2);
+
+  // A changed value updates, an unlisted secret deletes only with
+  // delete_unlisted, and the export reflects both.
+  let res = update(
+    admin.clone(),
+    "# The database url\nDB_URL=postgres://db/app2\n",
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res.updated, ["DB_URL"]);
+  assert!(res.deleted.is_empty());
+  let res = update(
+    admin.clone(),
+    "# The database url\nDB_URL=postgres://db/app2\n",
+    true,
+  )
+  .await
+  .unwrap();
+  assert_eq!(res.unchanged, ["DB_URL"]);
+  assert_eq!(res.deleted, ["API_KEY"]);
+  let file = export(admin.clone()).await.unwrap().env_file;
+  assert_eq!(
+    entries(&file),
+    [(
+      "DB_URL".into(),
+      "postgres://db/app2".into(),
+      "The database url".into()
+    )]
+  );
+
+  // Refusals.
+  let err = update(admin.clone(), "NOT AN ENV LINE\n", false)
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  let err = update(user.clone(), "X=1\n", false).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = export(user).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+  purge_env(&env.id).await;
+  purge_key(&key.id).await;
+}

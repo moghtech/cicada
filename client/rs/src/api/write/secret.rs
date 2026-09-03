@@ -35,8 +35,9 @@ pub fn create_secret() {}
 pub struct CreateSecret {
   /// The name of the secret
   pub name: String,
-  /// The environment the secret belongs to.
-  /// A secret name must be unique within an environment.
+  /// The environment the secret belongs to, by id (the
+  /// environment name is not accepted here). A secret name must
+  /// be unique within an environment.
   pub environment: EnvironmentId,
   /// An optional description for the secret
   #[serde(default)]
@@ -81,7 +82,8 @@ pub struct UpdateSecret {
   /// The name of the secret
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Move the secret into this environment.
+  /// Move the secret into this environment, by id (the
+  /// environment name is not accepted here).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub environment: Option<EnvironmentId>,
   /// A description for the secret
@@ -138,7 +140,7 @@ pub type UpdateSecretDataResponse = SecretEntity;
 #[utoipa::path(
   post,
   path = "/write/UpdateEnvironmentEnvFile",
-  description = "Bulk edit an environment's local secrets using .env file syntax",
+  description = "Batch edit an environment's local secrets using .env file syntax",
   request_body(content = UpdateEnvironmentEnvFile),
   responses(
     (status = 200, description = "The applied changes", body = UpdateEnvironmentEnvFileResponse),
@@ -148,7 +150,7 @@ pub type UpdateSecretDataResponse = SecretEntity;
 )]
 pub fn update_environment_env_file() {}
 
-/// Bulk edit an environment's local secrets using `.env` file
+/// Batch edit an environment's local secrets using `.env` file
 /// syntax. Response: [UpdateEnvironmentEnvFileResponse].
 ///
 /// Each `NAME=value` line is one secret; `#` comment lines directly
@@ -274,7 +276,13 @@ pub type DeleteSecretResponse = SecretEntity;
 )]
 pub fn batch_delete_secrets() {}
 
-/// Batch delete secrets. Response: [BatchDeleteSecretsResponse].
+/// Batch delete secrets, with the same archive-before-delete
+/// semantics as [DeleteSecret] applied to each secret.
+/// Response: [BatchDeleteSecretsResponse].
+///
+/// The whole request is refused (403) if any listed secret is in
+/// an environment the client cannot write. Ids matching no secret
+/// are ignored.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -344,8 +352,11 @@ pub fn batch_restore_secrets() {}
 /// Batch restore archived secrets.
 /// Response: [BatchRestoreSecretsResponse].
 ///
-/// Restores apply per id in order (see [RestoreSecret]); a failure
-/// leaves the earlier restores in place.
+/// The whole request is refused (403) before anything is restored
+/// if any listed secret is in an environment the client cannot
+/// write. Restores then apply per id in order (see
+/// [RestoreSecret]), all or nothing: any failure — an unknown id,
+/// or one that is not archived — rolls back the whole batch.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

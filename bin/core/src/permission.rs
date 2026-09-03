@@ -7,18 +7,17 @@ use cicada_client::entities::{
   filesystem::{FilesystemId, FilesystemRecord, FilesystemSortBy},
   filesystem_provider::FilesystemProviderId,
 };
-use mogh_error::{AddStatusCodeError as _, anyhow::Context as _};
+use futures_util::StreamExt as _;
+use mogh_error::AddStatusCodeError as _;
 
 use crate::{
   auth::middleware::Client,
   db::{
-    pool,
     query::{
       filesystem::list_all_filesystems,
       policy::list_policies_for_client,
     },
-    row::filesystem_record,
-    sql::{Page, Sort, bind_terms, query_dyn, terms_clause},
+    sql::{Page, Sort},
   },
   encryption::Interpolation,
 };
@@ -43,32 +42,14 @@ pub async fn list_filesystems_for_client(
     .map(|id| crate::db::sql::id_uuid(&id))
     .collect::<mogh_error::Result<HashSet<_>>>()?;
 
-  let (limit, offset) = page.binds();
-  let terms_sql = terms_clause("name", 5, terms);
-  let endpoint = crate::db::query::filesystem::provider_endpoint_col(
-    "filesystems",
-  );
-  let order = sort.order();
-  bind_terms(
-    query_dyn(format!(
-      "SELECT *, {endpoint} FROM filesystems
-       WHERE id = ANY($1) AND archived IS NULL
-         AND ($4::uuid IS NULL OR provider = $4){terms_sql}
-       ORDER BY {order}
-       LIMIT NULLIF($2, 0) OFFSET $3"
-    ))
-    .bind(filesystem_ids.into_iter().collect::<Vec<_>>())
-    .bind(limit)
-    .bind(offset)
-    .bind(provider.map(crate::db::sql::id_uuid).transpose()?),
+  crate::db::query::filesystem::list_filesystems_by_ids(
+    filesystem_ids.into_iter().collect(),
     terms,
+    page,
+    sort,
+    provider,
   )
-  .fetch_all(pool())
   .await
-  .context("Failed to query database for filesystems")?
-  .iter()
-  .map(filesystem_record)
-  .collect()
 }
 
 pub async fn ensure_client_filesystem_permission(
@@ -101,6 +82,43 @@ pub async fn ensure_client_filesystem_permission(
     mogh_error::anyhow::anyhow!("Permission denied")
       .status_code(StatusCode::FORBIDDEN),
   )
+}
+
+/// Gates evaluated at once by [filter_permitted]: each does two or
+/// three queries against a ten-connection pool.
+const BATCH_GATE_CONCURRENCY: usize = 4;
+
+/// The non-admin batch filter: runs `gate` over every id
+/// concurrently and keeps what it permits, in request order. Only
+/// FORBIDDEN is swallowed — the batch write APIs filter out the
+/// ids a client lacks permission for rather than refusing the
+/// whole request — while every other failure (unknown id, managed
+/// filesystem, database error) propagates, exactly as the single
+/// id request would fail. Admins are never denied, so for them
+/// the gate is a pure validation pass.
+pub async fn filter_permitted<I, T, Fut>(
+  ids: Vec<I>,
+  gate: impl Fn(I) -> Fut,
+) -> mogh_error::Result<Vec<T>>
+where
+  Fut: Future<Output = mogh_error::Result<T>>,
+{
+  // Bounded: a large batch must not hold every pooled database
+  // connection at once. Ordered, so the result keeps request order.
+  let results: Vec<_> =
+    futures_util::stream::iter(ids.into_iter().map(gate))
+      .buffered(BATCH_GATE_CONCURRENCY)
+      .collect()
+      .await;
+  let mut permitted = Vec::with_capacity(results.len());
+  for result in results {
+    match result {
+      Ok(item) => permitted.push(item),
+      Err(e) if e.status == StatusCode::FORBIDDEN => {}
+      Err(e) => return Err(e),
+    }
+  }
+  Ok(permitted)
 }
 
 /// Resolves the interpolation settings on a request into the

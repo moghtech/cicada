@@ -421,8 +421,8 @@ pub fn batch_restore_filesystem_providers() {}
 /// Response: [BatchRestoreFilesystemProvidersResponse].
 ///
 /// Restores apply per id in order (see
-/// [RestoreFilesystemProvider]); a failure leaves the earlier
-/// restores in place.
+/// [RestoreFilesystemProvider]), all or nothing: any failure rolls
+/// back the whole batch.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -1,0 +1,1188 @@
+use super::*;
+
+/// Pagination and term search through SQL LIMIT/OFFSET and ILIKE,
+/// for secrets and environments.
+pub(super) async fn pagination_suite() {
+  let page_env_a = environment("page-env-a").await;
+  let page_env_b = environment("page-env-b").await;
+  let mut created = Vec::new();
+  for (name, environment) in [
+    ("pa", &page_env_a),
+    ("pb", &page_env_a),
+    ("pc", &page_env_a),
+    ("pd", &page_env_b),
+    ("50%_off", &page_env_b),
+  ] {
+    created.push(
+      query::secret::create_secret(
+        query::secret::CreateSecretQuery {
+          name: String::from(name),
+          environment: environment.clone(),
+          description: String::new(),
+        },
+      )
+      .await
+      .unwrap(),
+    );
+  }
+
+  let env_a = [page_env_a.clone()];
+  let names = |secrets: Vec<
+    cicada_client::entities::secret::SecretListItem,
+  >| {
+    secrets.into_iter().map(|s| s.name).collect::<Vec<_>>()
+  };
+
+  let first = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 0 },
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(first), vec!["pa", "pb"]);
+  let second = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 1 },
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(second), vec!["pc"]);
+  let past_end = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 5 },
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert!(past_end.is_empty());
+  // limit 0 disables pagination, whatever the page
+  let all = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 0, page: 3 },
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(all.len(), 3);
+
+  let envs = query::environment::list_all_environments(
+    &[String::from("page-env")],
+    Page { limit: 1, page: 1 },
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    envs.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+    vec!["page-env-b"],
+  );
+
+  // Term search: every term a case insensitive substring of name.
+  let searched = query::secret::list_secrets(
+    &env_a,
+    &[String::from("P"), String::from("c")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(searched), vec!["pc"]);
+  // ILIKE wildcards in terms are escaped: "5%o" matches nothing
+  // (would match "50%_off" if % passed through as a wildcard),
+  // while a literal "%_of" substring matches.
+  let env_b = [page_env_b.clone()];
+  let wildcard = query::secret::list_secrets(
+    &env_b,
+    &[String::from("5%o")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert!(wildcard.is_empty());
+  let literal = query::secret::list_secrets(
+    &env_b,
+    &[String::from("%_of")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(literal), vec!["50%_off"]);
+
+  // The environment term filter matches the same way.
+  let searched_envs = query::environment::list_all_environments(
+    &[String::from("ENV-B")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    searched_envs
+      .iter()
+      .map(|e| e.name.as_str())
+      .collect::<Vec<_>>(),
+    vec!["page-env-b"],
+  );
+
+  // Counts match the unpaginated lists.
+  assert_eq!(
+    query::secret::count_secrets().await.unwrap() as usize,
+    query::secret::list_secrets(
+      &[],
+      &[],
+      Page::ALL,
+      Default::default()
+    )
+    .await
+    .unwrap()
+    .len(),
+  );
+  assert_eq!(
+    query::filesystem::count_filesystems(None).await.unwrap()
+      as usize,
+    query::filesystem::list_all_filesystems(
+      &[],
+      Page::ALL,
+      Default::default(),
+      None
+    )
+    .await
+    .unwrap()
+    .len(),
+  );
+  assert_eq!(
+    query::encryption_key::count_encryption_keys()
+      .await
+      .unwrap() as usize,
+    query::encryption_key::list_all_encryption_keys(
+      &[],
+      Page::ALL,
+      Default::default(),
+      None
+    )
+    .await
+    .unwrap()
+    .len(),
+  );
+
+  // Server side sorts hold across pages, so paged tables sort
+  // accurately. Descending applies to the name tiebreak too: the
+  // full reverse of the ascending order.
+  use cicada_client::entities::secret::SecretSortBy;
+  let desc = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 0 },
+    Sort::api(SecretSortBy::Name, Some(true)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(desc), vec!["pc", "pb"]);
+  let desc_rest = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 1 },
+    Sort::api(SecretSortBy::Name, Some(true)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(desc_rest), vec!["pa"]);
+
+  // A timestamp sort's natural direction (sort_desc: None) is
+  // newest first; an explicit sort_desc overrides it.
+  let newest = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 0 },
+    Sort::api(SecretSortBy::CreatedAt, None),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(newest), vec!["pc", "pb"]);
+  let oldest = query::secret::list_secrets(
+    &env_a,
+    &[],
+    Page { limit: 2, page: 0 },
+    Sort::api(SecretSortBy::CreatedAt, Some(false)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(oldest), vec!["pa", "pb"]);
+
+  // The environment sort orders by the joined environment name
+  // (a select alias), name within an environment.
+  let both = [page_env_a.clone(), page_env_b.clone()];
+  let by_env = query::secret::list_secrets(
+    &both,
+    &[],
+    Page::ALL,
+    Sort::api(SecretSortBy::Environment, None),
+  )
+  .await
+  .unwrap();
+  assert_eq!(names(by_env), vec!["pa", "pb", "pc", "50%_off", "pd"]);
+  // Descending flips only the sorted column; the name tiebreak
+  // stays A to Z within each group.
+  let by_env_desc = query::secret::list_secrets(
+    &both,
+    &[],
+    Page::ALL,
+    Sort::api(SecretSortBy::Environment, Some(true)),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    names(by_env_desc),
+    vec!["50%_off", "pd", "pa", "pb", "pc"]
+  );
+
+  // Purge (archive + delete) so later suites see an unchanged db.
+  for secret in created {
+    query::secret::delete_secret(secret.id.0.clone())
+      .await
+      .unwrap();
+    query::secret::delete_secret(secret.id.0.clone())
+      .await
+      .unwrap();
+  }
+}
+
+/// The Search endpoint's pg_trgm matching: substring and
+/// typo-tolerant similarity matches, archived exclusion, and the
+/// filesystem narrowing applied before the per category limit.
+pub(super) async fn search_suite() {
+  use cicada_client::api::write::CreateFilesystem;
+  use cicada_client::entities::node::NodeKind;
+
+  let create_fs = async |name: &str| {
+    query::filesystem::create_filesystem(CreateFilesystem {
+      name: String::from(name),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    })
+    .await
+    .unwrap()
+  };
+  let fs_a = create_fs("srch-fs-alpha").await;
+  let fs_b = create_fs("srch-fs-beta").await;
+  let create_node = async |fs: &str, name: String| {
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem: cicada_client::entities::filesystem::FilesystemId(
+        String::from(fs),
+      ),
+      parent: 1,
+      name,
+      kind: NodeKind::File,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap()
+  };
+  // One matching node on the permitted filesystem, six on the
+  // other: with post-hoc filtering the permitted node could be
+  // crowded out of the top 5; narrowing in SQL must find it.
+  create_node(&fs_a.id.0, String::from("srch-node-mine")).await;
+  for i in 0..6 {
+    create_node(&fs_b.id.0, format!("srch-node-other-{i}")).await;
+  }
+
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("alpha-config"),
+      environment: environment("srch-env").await,
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+
+  // Substring match, case insensitive.
+  let res = query::search::search(String::from("ALPHA"), None, true)
+    .await
+    .unwrap();
+  assert_eq!(res.filesystems.len(), 1);
+  assert_eq!(res.filesystems[0].name, "srch-fs-alpha");
+  assert_eq!(res.secrets.len(), 1);
+  assert_eq!(res.secrets[0].name, "alpha-config");
+
+  // Typo tolerance via trigram similarity (no substring match).
+  let res =
+    query::search::search(String::from("alpha-cofnig"), None, true)
+      .await
+      .unwrap();
+  assert_eq!(
+    res.secrets.iter().map(|s| &s.name).collect::<Vec<_>>(),
+    vec!["alpha-config"],
+  );
+
+  // Filesystem narrowing applies before the limit: the permitted
+  // node surfaces even with more matches on other filesystems.
+  let res = query::search::search(
+    String::from("srch-node"),
+    Some(vec![fs_a.id.clone()]),
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    res.nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),
+    vec!["srch-node-mine"],
+  );
+  assert!(res.policies.is_empty());
+  let unrestricted =
+    query::search::search(String::from("srch-node"), None, true)
+      .await
+      .unwrap();
+  assert_eq!(unrestricted.nodes.len(), 5);
+
+  // Archived rows never match; empty keywords match nothing.
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  let res = query::search::search(String::from("alpha"), None, true)
+    .await
+    .unwrap();
+  assert!(res.secrets.is_empty());
+  let res = query::search::search(String::from("  "), None, true)
+    .await
+    .unwrap();
+  assert!(res.filesystems.is_empty() && res.nodes.is_empty());
+
+  // Purge everything so later suites see an unchanged db.
+  query::secret::delete_secret(secret.id.0).await.unwrap();
+  for fs in [fs_a, fs_b] {
+    query::filesystem::delete_filesystem(fs.id.clone())
+      .await
+      .unwrap();
+    query::filesystem::delete_filesystem(fs.id).await.unwrap();
+  }
+}
+
+/// The sort matrix over every `SortWhitelist` implementation:
+/// for each sortable column, both explicit directions list the
+/// same rows, `sort_desc: None` follows the column's natural
+/// direction, columns whose keys all flip reverse exactly, and
+/// paging one row at a time reproduces the full listing (a
+/// deterministic total order — the tiebreaks — with no gaps or
+/// duplicates). Plus the direction-independent tiebreak on a
+/// tie, `terms` narrowing before the sort, and the provider
+/// handlers' non-admin `Endpoint` fallback.
+pub(super) async fn sorting_suite() {
+  use std::{future::Future, pin::Pin};
+
+  use cicada_client::{
+    api::{
+      read::{
+        ListFilesystemProviders, ListKeyProviders,
+        ListSecretProviders,
+      },
+      write::CreateDevice,
+    },
+    entities::{
+      api_key::ApiKeySortBy,
+      checkpoint::CheckpointSortBy,
+      device::DeviceSortBy,
+      encryption_key::EncryptionKeySortBy,
+      environment::EnvironmentSortBy,
+      filesystem::FilesystemSortBy,
+      filesystem_provider::{
+        FilesystemProviderKind, FilesystemProviderSortBy,
+      },
+      key_provider::{KeyProviderKind, KeyProviderSortBy},
+      log::LogSortBy,
+      node::NodeSortBy,
+      onboarding_key::OnboardingKeySortBy,
+      policy::PolicySortBy,
+      secret::SecretSortBy,
+      secret_mapping::{SecretMappingMode, SecretMappingSortBy},
+      secret_provider::{SecretProviderKind, SecretProviderSortBy},
+      user::UserSortBy,
+    },
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::db::{
+    query::{
+      checkpoint as cp, filesystem_provider as fp,
+      key_provider as kp, log::LogFilters, secret_mapping as sm,
+      secret_provider as sp,
+    },
+    sql::{SortWhitelist, id_uuid, new_id},
+  };
+
+  type Ids = Pin<Box<dyn Future<Output = Vec<String>>>>;
+
+  /// The matrix checks for one family: `list` runs the family's
+  /// list query with the sort / page and returns the row ids.
+  /// `reversal` is off for a listing with a direction-independent
+  /// grouping in front of the sort (nodes: folders first).
+  async fn check<T: SortWhitelist + std::fmt::Debug>(
+    family: &str,
+    variants: &[T],
+    reversal: bool,
+    list: impl Fn(Sort<T>, Page) -> Ids,
+  ) {
+    for &by in variants {
+      let sort = |desc| Sort { by, desc };
+      let asc = list(sort(Some(false)), Page::ALL).await;
+      let desc = list(sort(Some(true)), Page::ALL).await;
+      let natural = list(sort(None), Page::ALL).await;
+      assert!(asc.len() >= 3, "{family} {by:?}: needs rows to sort");
+      let mut asc_set = asc.clone();
+      asc_set.sort();
+      let mut desc_set = desc.clone();
+      desc_set.sort();
+      assert_eq!(asc_set, desc_set, "{family} {by:?}: same rows");
+      let keys = by.sort_keys();
+      let expected = if keys.natural_desc { &desc } else { &asc };
+      assert_eq!(&natural, expected, "{family} {by:?}: natural");
+      if reversal && keys.tiebreak.is_empty() {
+        let reversed = asc.iter().rev().cloned().collect::<Vec<_>>();
+        assert_eq!(desc, reversed, "{family} {by:?}: exact reversal");
+      }
+      let mut paged = Vec::new();
+      for page in 0..=natural.len() as u32 {
+        let rows = list(sort(None), Page { limit: 1, page }).await;
+        if rows.is_empty() {
+          break;
+        }
+        paged.extend(rows);
+      }
+      assert_eq!(paged, natural, "{family} {by:?}: paging");
+    }
+  }
+
+  // ==== fixtures (three rows per family, one tie each) ====
+  let user = query::user::create_user(CreateUser {
+    username: String::from("sort-owner"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(false),
+    super_admin: None,
+  })
+  .await
+  .unwrap();
+  for (name, enabled) in [
+    ("sort-tie-a", true),
+    ("sort-tie-b", false),
+    ("sort-tie-c", true),
+  ] {
+    query::user::create_user(CreateUser {
+      username: String::from(name),
+      password: None,
+      avatar: None,
+      enabled,
+      groups: None,
+      admin: Some(false),
+      super_admin: None,
+    })
+    .await
+    .unwrap();
+  }
+  for (name, enabled) in [
+    ("sort-dev-a", true),
+    ("sort-dev-b", false),
+    ("sort-dev-c", true),
+  ] {
+    query::device::create_device(CreateDevice {
+      name: String::from(name),
+      public_key: format!("{name}-pk"),
+      enabled,
+      groups: Vec::new(),
+    })
+    .await
+    .unwrap();
+  }
+  for (name, enabled) in [
+    ("sort-ak-a", true),
+    ("sort-ak-b", false),
+    ("sort-ak-c", true),
+  ] {
+    query::api_key::create_api_key(
+      query::api_key::CreateApiKeyQuery {
+        user: user.id.clone(),
+        name: String::from(name),
+        key: format!("K_{name}_K"),
+        secret: String::from("hash"),
+        enabled,
+        expires_at: None,
+      },
+    )
+    .await
+    .unwrap();
+  }
+  for name in ["sort-ok-a", "sort-ok-b", "sort-ok-c"] {
+    query::onboarding_key::create_onboarding_key(
+      query::onboarding_key::CreateOnboardingKeyQuery {
+        name: String::from(name),
+        public_key: format!("{name}-pk"),
+        enabled: true,
+        expires_at: None,
+        groups: None,
+      },
+    )
+    .await
+    .unwrap();
+  }
+  for name in ["sort-key-a", "sort-key-b", "sort-key-c"] {
+    disk_key(name).await;
+  }
+  let envs = [
+    environment("sort-env-a").await,
+    environment("sort-env-b").await,
+    environment("sort-env-c").await,
+  ];
+  for (name, env) in [
+    ("sort-secret-a", &envs[0]),
+    ("sort-secret-b", &envs[0]),
+    ("sort-secret-a", &envs[1]),
+  ] {
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from(name),
+      environment: env.clone(),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  }
+  let fs = filesystem("sort-fs-a").await;
+  filesystem("sort-fs-b").await;
+  filesystem("sort-fs-c").await;
+  let file = node(&fs.id, 1, "sort-file-a.txt", NodeKind::File).await;
+  node(&fs.id, 1, "sort-file-b.txt", NodeKind::File).await;
+  node(&fs.id, 1, "sort-folder", NodeKind::Folder).await;
+  let key = seeded_memory_key("sort-cp-key", 81).await;
+  for (name, description) in [
+    ("sort-cp-a", "same"),
+    ("sort-cp-b", "same"),
+    ("sort-cp-c", "other"),
+  ] {
+    cp::create_checkpoint_on(
+      crate::db::pool(),
+      cp::CreateCheckpointQuery {
+        target: CheckpointTarget::Node(file.id.clone()),
+        name: Some(String::from(name)),
+        description: Some(String::from(description)),
+        encryption_key: key.id.clone(),
+        data: encrypted_data(name),
+      },
+    )
+    .await
+    .unwrap();
+  }
+  for (name, enabled) in [
+    ("sort-pol-a", true),
+    ("sort-pol-b", false),
+    ("sort-pol-c", true),
+  ] {
+    query::policy::create_policy(CreatePolicy {
+      name: String::from(name),
+      enabled,
+      groups: None,
+      filesystems: None,
+      environments: None,
+      filesystem_write: enabled,
+      secret_write: false,
+    })
+    .await
+    .unwrap();
+  }
+  // Providers: endpoints ordered against their names, for the
+  // Endpoint sort and its non-admin fallback.
+  let endpoints = [
+    ("sort-sp-a", "https://z.example.com"),
+    ("sort-sp-b", "https://m.example.com"),
+    ("sort-sp-c", "https://a.example.com"),
+  ];
+  let mut provider_ids = Vec::new();
+  for (name, endpoint) in endpoints {
+    let id = new_id();
+    provider_ids.push(id);
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id,
+      name: String::from(name),
+      kind: SecretProviderKind::Vault,
+      endpoint: String::from(endpoint),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: Some(String::from("/run/secrets/vault-token")),
+      encryption_key: None,
+      credential: None,
+      cache_ttl_secs: 120,
+    })
+    .await
+    .unwrap();
+  }
+  for (name, endpoint) in endpoints {
+    let name = name.replace("sp", "kp");
+    kp::create_key_provider(kp::CreateKeyProviderQuery {
+      id: new_id(),
+      name,
+      kind: KeyProviderKind::Vault,
+      endpoint: String::from(endpoint),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: Some(String::from("/var/lib/cicada/vault-token")),
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: None,
+      credential: None,
+    })
+    .await
+    .unwrap();
+  }
+  for (name, endpoint) in endpoints {
+    let name = name.replace("sp", "fp");
+    fp::create_filesystem_provider(
+      fp::CreateFilesystemProviderQuery {
+        id: new_id(),
+        name,
+        kind: FilesystemProviderKind::Git,
+        endpoint: String::from(endpoint),
+        poll_interval_secs: 60,
+        token_path: Some(String::from("/run/secrets/git-token")),
+        encryption_key: None,
+        credential: None,
+      },
+    )
+    .await
+    .unwrap();
+  }
+  for (i, (name, path)) in [
+    ("sort-map-a", "secret/data/x"),
+    ("sort-map-b", "secret/data/x"),
+    ("sort-map-c", "secret/data/y"),
+  ]
+  .into_iter()
+  .enumerate()
+  {
+    sm::create_secret_mapping(sm::CreateSecretMappingQuery {
+      id: new_id(),
+      name: String::from(name),
+      environment: id_uuid(&envs[2]).unwrap(),
+      provider: provider_ids[i],
+      position: i as i64,
+      mode: SecretMappingMode::Map,
+      path: String::from(path),
+      field: None,
+    })
+    .await
+    .unwrap();
+  }
+
+  // ==== the matrix ====
+  check(
+    "users",
+    &[
+      UserSortBy::Username,
+      UserSortBy::Enabled,
+      UserSortBy::Admin,
+      UserSortBy::SuperAdmin,
+      UserSortBy::CreatedAt,
+      UserSortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        query::user::list_all_users(&[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "devices",
+    &[
+      DeviceSortBy::Name,
+      DeviceSortBy::Enabled,
+      DeviceSortBy::CreatedAt,
+      DeviceSortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        query::device::list_all_devices(&[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  let owner = user.id.clone();
+  check(
+    "api keys",
+    &[
+      ApiKeySortBy::Name,
+      ApiKeySortBy::Key,
+      ApiKeySortBy::Enabled,
+      ApiKeySortBy::ExpiresAt,
+      ApiKeySortBy::CreatedAt,
+      ApiKeySortBy::UpdatedAt,
+    ],
+    true,
+    move |sort, page| {
+      let owner = owner.clone();
+      Box::pin(async move {
+        query::api_key::list_api_keys(owner, &[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "onboarding keys",
+    &[
+      OnboardingKeySortBy::Name,
+      OnboardingKeySortBy::ExpiresAt,
+      OnboardingKeySortBy::CreatedAt,
+      OnboardingKeySortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        query::onboarding_key::list_all_onboarding_keys(
+          &[],
+          page,
+          sort,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id.0)
+        .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "encryption keys",
+    &[
+      EncryptionKeySortBy::CreatedAt,
+      EncryptionKeySortBy::Name,
+      EncryptionKeySortBy::Kind,
+      EncryptionKeySortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        query::encryption_key::list_all_encryption_keys(
+          &[],
+          page,
+          sort,
+          None,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id.0)
+        .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "environments",
+    &[
+      EnvironmentSortBy::Name,
+      EnvironmentSortBy::CreatedAt,
+      EnvironmentSortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        query::environment::list_all_environments(&[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  let secret_envs = vec![envs[0].clone(), envs[1].clone()];
+  check(
+    "secrets",
+    &[
+      SecretSortBy::Name,
+      SecretSortBy::Environment,
+      SecretSortBy::CreatedAt,
+      SecretSortBy::UpdatedAt,
+    ],
+    true,
+    move |sort, page| {
+      let envs = secret_envs.clone();
+      Box::pin(async move {
+        query::secret::list_secrets(&envs, &[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "filesystems",
+    &[
+      FilesystemSortBy::Name,
+      FilesystemSortBy::Repo,
+      FilesystemSortBy::CreatedAt,
+      FilesystemSortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        query::filesystem::list_all_filesystems(&[], page, sort, None)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  let fs_id = fs.id.clone();
+  check(
+    "nodes",
+    &[
+      NodeSortBy::Name,
+      NodeSortBy::Kind,
+      NodeSortBy::CreatedAt,
+      NodeSortBy::UpdatedAt,
+      NodeSortBy::Size,
+    ],
+    false,
+    move |sort, page| {
+      let fs_id = fs_id.clone();
+      Box::pin(async move {
+        query::node::list_child_nodes(fs_id, 1, &[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  // Folders group before files whatever the direction; the files
+  // themselves reverse.
+  let node_names = |sort: Sort<NodeSortBy>| {
+    let fs_id = fs.id.clone();
+    async move {
+      query::node::list_child_nodes(fs_id, 1, &[], Page::ALL, sort)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.name)
+        .collect::<Vec<_>>()
+    }
+  };
+  assert_eq!(
+    node_names(Sort::api(NodeSortBy::Name, Some(false))).await,
+    ["sort-folder", "sort-file-a.txt", "sort-file-b.txt"]
+  );
+  assert_eq!(
+    node_names(Sort::api(NodeSortBy::Name, Some(true))).await,
+    ["sort-folder", "sort-file-b.txt", "sort-file-a.txt"]
+  );
+  let target = CheckpointTarget::Node(file.id.clone());
+  check(
+    "checkpoints",
+    &[
+      CheckpointSortBy::CreatedAt,
+      CheckpointSortBy::Name,
+      CheckpointSortBy::Description,
+      CheckpointSortBy::UpdatedAt,
+    ],
+    true,
+    move |sort, page| {
+      let target = target.clone();
+      Box::pin(async move {
+        cp::list_checkpoints(target, &[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "policies",
+    &[
+      PolicySortBy::Name,
+      PolicySortBy::Enabled,
+      PolicySortBy::FilesystemWrite,
+      PolicySortBy::SecretWrite,
+      PolicySortBy::CreatedAt,
+      PolicySortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        query::policy::list_all_policies(&[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "logs",
+    &[LogSortBy::CreatedAt, LogSortBy::Method],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        query::log::list_logs(LogFilters::default(), &[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "secret providers",
+    &[
+      SecretProviderSortBy::CreatedAt,
+      SecretProviderSortBy::Name,
+      SecretProviderSortBy::Kind,
+      SecretProviderSortBy::Endpoint,
+      SecretProviderSortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        sp::list_all_secret_providers(&[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "key providers",
+    &[
+      KeyProviderSortBy::CreatedAt,
+      KeyProviderSortBy::Name,
+      KeyProviderSortBy::Kind,
+      KeyProviderSortBy::Endpoint,
+      KeyProviderSortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        kp::list_all_key_providers(&[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "filesystem providers",
+    &[
+      FilesystemProviderSortBy::CreatedAt,
+      FilesystemProviderSortBy::Name,
+      FilesystemProviderSortBy::Endpoint,
+      FilesystemProviderSortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        fp::list_all_filesystem_providers(&[], page, sort)
+          .await
+          .unwrap()
+          .into_iter()
+          .map(|r| r.id.0)
+          .collect()
+      })
+    },
+  )
+  .await;
+  check(
+    "secret mappings",
+    &[
+      SecretMappingSortBy::Position,
+      SecretMappingSortBy::Name,
+      SecretMappingSortBy::Mode,
+      SecretMappingSortBy::Path,
+      SecretMappingSortBy::UpdatedAt,
+    ],
+    true,
+    |sort, page| {
+      Box::pin(async move {
+        sm::list_all_secret_mappings(
+          &[],
+          page,
+          sort,
+          None,
+          None,
+          None,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id.0)
+        .collect()
+      })
+    },
+  )
+  .await;
+
+  // ==== ties, terms ====
+  // `terms` narrows before the sort; on a tie the tiebreak keeps
+  // one (name A to Z) order in both directions.
+  let names = |sort: Sort<UserSortBy>| async move {
+    query::user::list_all_users(
+      &[String::from("sort-tie")],
+      Page::ALL,
+      sort,
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|u| u.username)
+    .collect::<Vec<_>>()
+  };
+  assert_eq!(
+    names(Sort::api(UserSortBy::Enabled, Some(false))).await,
+    ["sort-tie-b", "sort-tie-a", "sort-tie-c"]
+  );
+  assert_eq!(
+    names(Sort::api(UserSortBy::Enabled, Some(true))).await,
+    ["sort-tie-a", "sort-tie-c", "sort-tie-b"]
+  );
+  // Enabled first is the natural direction.
+  assert_eq!(
+    names(Sort::api(UserSortBy::Enabled, None)).await,
+    ["sort-tie-a", "sort-tie-c", "sort-tie-b"]
+  );
+
+  // ==== the non-admin Endpoint fallback ====
+  // Endpoints are redacted for non admins, so sorting by them
+  // falls back to the default (name) order; admins sort by
+  // endpoint.
+  let admin =
+    read_args(user_client("sort-admin", true, Vec::new()).await);
+  let member =
+    read_args(user_client("sort-member", false, Vec::new()).await);
+  let by_endpoint_admin = ["sort-sp-c", "sort-sp-b", "sort-sp-a"];
+  let by_name = ["sort-sp-a", "sort-sp-b", "sort-sp-c"];
+  let listed = |client: crate::auth::middleware::Client| async move {
+    ListSecretProviders {
+      terms: vec![String::from("sort-sp")],
+      limit: None,
+      page: None,
+      sort_by: SecretProviderSortBy::Endpoint,
+      sort_desc: None,
+    }
+    .resolve(&read_args(client))
+    .await
+  };
+  let names = |providers: Vec<
+    cicada_client::entities::secret_provider::SecretProviderRecord,
+  >| {
+    providers.into_iter().map(|p| p.name).collect::<Vec<_>>()
+  };
+  assert_eq!(
+    names(listed(admin.client.clone()).await.unwrap()),
+    by_endpoint_admin
+  );
+  assert_eq!(
+    names(listed(member.client.clone()).await.unwrap()),
+    by_name
+  );
+  let listed = |client: crate::auth::middleware::Client| async move {
+    ListKeyProviders {
+      terms: vec![String::from("sort-kp")],
+      limit: None,
+      page: None,
+      sort_by: KeyProviderSortBy::Endpoint,
+      sort_desc: None,
+    }
+    .resolve(&read_args(client))
+    .await
+  };
+  let kp_names = |providers: Vec<
+    cicada_client::entities::key_provider::KeyProviderRecord,
+  >| {
+    providers.into_iter().map(|p| p.name).collect::<Vec<_>>()
+  };
+  assert_eq!(
+    kp_names(listed(admin.client.clone()).await.unwrap()),
+    ["sort-kp-c", "sort-kp-b", "sort-kp-a"]
+  );
+  assert_eq!(
+    kp_names(listed(member.client.clone()).await.unwrap()),
+    ["sort-kp-a", "sort-kp-b", "sort-kp-c"]
+  );
+  let listed = |client: crate::auth::middleware::Client| async move {
+    ListFilesystemProviders {
+      terms: vec![String::from("sort-fp")],
+      limit: None,
+      page: None,
+      sort_by: FilesystemProviderSortBy::Endpoint,
+      sort_desc: None,
+    }
+    .resolve(&read_args(client))
+    .await
+  };
+  let fp_names = |providers: Vec<
+    cicada_client::entities::filesystem_provider::FilesystemProviderRecord,
+  >| {
+    providers.into_iter().map(|p| p.name).collect::<Vec<_>>()
+  };
+  assert_eq!(
+    fp_names(listed(admin.client.clone()).await.unwrap()),
+    ["sort-fp-c", "sort-fp-b", "sort-fp-a"]
+  );
+  assert_eq!(
+    fp_names(listed(member.client.clone()).await.unwrap()),
+    ["sort-fp-a", "sort-fp-b", "sort-fp-c"]
+  );
+}

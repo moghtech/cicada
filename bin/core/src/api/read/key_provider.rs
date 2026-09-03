@@ -3,7 +3,7 @@ use cicada_client::entities::key_provider::KeyProviderSortBy;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::read::ReadArgs,
+  api::read::{ReadArgs, admin_sort},
   db::{
     query,
     sql::{Page, Sort},
@@ -16,15 +16,9 @@ impl Resolve<ReadArgs> for ListKeyProviders {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.users_only()?;
-    // Endpoints are redacted below for non admins; an endpoint
-    // sort would leak the hidden values' relative order through
-    // the row order, so it falls back to the default sort.
-    let sort_by = match self.sort_by {
-      KeyProviderSortBy::Endpoint if !client.is_admin_user() => {
-        Default::default()
-      }
-      sort_by => sort_by,
-    };
+    // Endpoints are redacted below for non admins.
+    let sort_by =
+      admin_sort(client, self.sort_by, KeyProviderSortBy::Endpoint);
     let mut providers = query::key_provider::list_all_key_providers(
       &self.terms,
       Page::api(self.limit, self.page),

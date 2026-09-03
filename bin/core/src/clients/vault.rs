@@ -1,9 +1,12 @@
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 
 use cicada_client::entities::{
   key_provider::KeyProviderRecord,
   secret_provider::SecretProviderRecord,
 };
+use dashmap::DashMap;
 use mogh_error::anyhow::{Context as _, anyhow};
 use serde::Deserialize;
 use serde_json::json;
@@ -14,6 +17,41 @@ use crate::clients::{
 
 /// The KV field holding a Vault encryption key's base64url master key.
 const KEY_FIELD: &str = "key";
+
+const TOKEN_HEADER: &str = "X-Vault-Token";
+
+/// An AppRole login token, reused across clients of the same
+/// secret provider until its lease runs out (see
+/// [Vault::token]).
+struct CachedToken {
+  token: String,
+  /// None for a token without a lease (never expires by itself;
+  /// dropped when Vault rejects it, or on [forget_token]).
+  expires_at: Option<Instant>,
+}
+
+/// Cached AppRole tokens by secret provider id. Each slot is
+/// locked around the login, so N concurrent cache misses of one
+/// provider mint one token instead of N.
+type TokenSlot = Arc<tokio::sync::Mutex<Option<CachedToken>>>;
+static APPROLE_TOKENS: LazyLock<DashMap<String, TokenSlot>> =
+  LazyLock::new(Default::default);
+
+/// Drop the secret provider's cached AppRole token, so the next
+/// call logs in afresh. Call on provider-level writes (the
+/// endpoint / credential may have changed) and delete.
+pub fn forget_token(provider_id: &str) {
+  APPROLE_TOKENS.remove(provider_id);
+}
+
+/// When a leased token stops being reused: at 90% of its lease,
+/// so a call is never attempted with a token about to expire.
+fn expires_at(lease_duration_secs: u64) -> Option<Instant> {
+  (lease_duration_secs > 0).then(|| {
+    Instant::now()
+      + Duration::from_secs(lease_duration_secs).mul_f64(0.9)
+  })
+}
 
 /// Client for the HashiCorp Vault / OpenBao KV version 2 REST
 /// API, used to resolve secret provider values during
@@ -36,25 +74,45 @@ pub struct Vault {
   /// AppRole role id. When set, the client logs in through
   /// `auth/approle/login` instead of using a static token.
   role_id: Option<String>,
-  /// The token used for calls, acquired once per client (an
-  /// AppRole login round trip, or a credential read).
+  /// The token used for calls when AppRole tokens are not shared
+  /// (static token clients, and AppRole clients without a
+  /// [Vault::token_cache_key]): acquired once per client.
   token: tokio::sync::OnceCell<String>,
+  /// The [APPROLE_TOKENS] slot this client's AppRole logins are
+  /// shared through (the secret provider id). None for clients
+  /// whose credential may not be the provider's stored one.
+  token_cache_key: Option<String>,
 }
 
 impl Vault {
   /// `path` is the mapping's KV v2 location (empty for pure
   /// auth probes, which read no secret).
+  ///
+  /// AppRole logins are shared across clients of the provider (see
+  /// [Vault::token]); `credential` must be the provider's stored
+  /// credential, or the client must be made
+  /// [Vault::without_token_reuse].
   pub fn from_provider(
     record: &SecretProviderRecord,
     path: &str,
     credential: ProviderCredential,
   ) -> mogh_error::anyhow::Result<Vault> {
-    Vault::new(
+    let mut vault = Vault::new(
       &record.endpoint,
       path,
       credential,
       record.credential_id.clone(),
-    )
+    )?;
+    vault.token_cache_key = Some(record.id.0.clone());
+    Ok(vault)
+  }
+
+  /// Acquire the call token for this client alone, never through
+  /// the provider's shared AppRole token: for probing a candidate
+  /// credential that is not the provider's stored one.
+  pub fn without_token_reuse(mut self) -> Vault {
+    self.token_cache_key = None;
+    self
   }
 
   /// For Vault kind key providers: `kv_location` is the key
@@ -97,6 +155,7 @@ impl Vault {
       credential,
       role_id: role_id.filter(|role_id| !role_id.trim().is_empty()),
       token: tokio::sync::OnceCell::new(),
+      token_cache_key: None,
     })
   }
 
@@ -173,18 +232,16 @@ impl Vault {
         "Vault encryption key 'path' needs the full location of the key secret (`mount/sub/path`)"
       ));
     }
-    let client = http_client("Vault")?;
-    let token = self.token().await?;
-    let response = client
-      .post(format!(
-        "{}/v1/{}/data/{}",
-        self.endpoint, self.mount, self.location
-      ))
-      .header("X-Vault-Token", token)
-      .json(&json!({ "data": { KEY_FIELD: encoded_key } }))
-      .send()
-      .await
-      .context("Failed to reach Vault endpoint")?;
+    let response = self
+      .send(
+        reqwest::Method::POST,
+        format!(
+          "{}/v1/{}/data/{}",
+          self.endpoint, self.mount, self.location
+        ),
+        Some(&json!({ "data": { KEY_FIELD: encoded_key } })),
+      )
+      .await?;
     ensure_success(response, "Vault store key failed").await?;
     Ok(())
   }
@@ -212,17 +269,16 @@ impl Vault {
   pub async fn list_names(
     &self,
   ) -> mogh_error::anyhow::Result<Vec<String>> {
-    let client = http_client("Vault")?;
-    let token = self.token().await?;
-    let response = client
-      .get(format!(
-        "{}/v1/{}/metadata/{}?list=true",
-        self.endpoint, self.mount, self.location
-      ))
-      .header("X-Vault-Token", token)
-      .send()
-      .await
-      .context("Failed to reach Vault endpoint")?;
+    let response = self
+      .send(
+        reqwest::Method::GET,
+        format!(
+          "{}/v1/{}/metadata/{}?list=true",
+          self.endpoint, self.mount, self.location
+        ),
+        None,
+      )
+      .await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
       return Ok(Vec::new());
     }
@@ -254,19 +310,18 @@ impl Vault {
     &self,
     name: Option<&str>,
   ) -> mogh_error::anyhow::Result<Option<String>> {
-    let client = http_client("Vault")?;
-    let token = self.token().await?;
-    let response = client
-      .get(format!(
-        "{}/v1/{}/metadata/{}",
-        self.endpoint,
-        self.mount,
-        self.value_path(name)
-      ))
-      .header("X-Vault-Token", token)
-      .send()
-      .await
-      .context("Failed to reach Vault endpoint")?;
+    let response = self
+      .send(
+        reqwest::Method::GET,
+        format!(
+          "{}/v1/{}/metadata/{}",
+          self.endpoint,
+          self.mount,
+          self.value_path(name)
+        ),
+        None,
+      )
+      .await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
       return Ok(None);
     }
@@ -294,14 +349,13 @@ impl Vault {
 
   /// Verify the endpoint / token without reading any secret.
   pub async fn probe(&self) -> mogh_error::anyhow::Result<()> {
-    let client = http_client("Vault")?;
-    let token = self.token().await?;
-    let response = client
-      .get(format!("{}/v1/auth/token/lookup-self", self.endpoint))
-      .header("X-Vault-Token", token)
-      .send()
-      .await
-      .context("Failed to reach Vault endpoint")?;
+    let response = self
+      .send(
+        reqwest::Method::GET,
+        format!("{}/v1/auth/token/lookup-self", self.endpoint),
+        None,
+      )
+      .await?;
     ensure_success(response, "Vault probe failed").await?;
     Ok(())
   }
@@ -314,14 +368,13 @@ impl Vault {
   ) -> mogh_error::anyhow::Result<
     Option<HashMap<String, serde_json::Value>>,
   > {
-    let client = http_client("Vault")?;
-    let token = self.token().await?;
-    let response = client
-      .get(format!("{}/v1/{}/data/{path}", self.endpoint, self.mount))
-      .header("X-Vault-Token", token)
-      .send()
-      .await
-      .context("Failed to reach Vault endpoint")?;
+    let response = self
+      .send(
+        reqwest::Method::GET,
+        format!("{}/v1/{}/data/{path}", self.endpoint, self.mount),
+        None,
+      )
+      .await?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
       return Ok(None);
     }
@@ -334,28 +387,112 @@ impl Vault {
     Ok(Some(res.data.data))
   }
 
-  async fn token(&self) -> mogh_error::anyhow::Result<String> {
-    self
-      .token
-      .get_or_try_init(|| self.acquire_token())
-      .await
-      .cloned()
+  /// Send an authenticated request. A 403 on a reused AppRole
+  /// token (revoked, or expired ahead of its lease) drops it from
+  /// the shared cache and retries once with a fresh login.
+  async fn send(
+    &self,
+    method: reqwest::Method,
+    url: String,
+    body: Option<&serde_json::Value>,
+  ) -> mogh_error::anyhow::Result<reqwest::Response> {
+    let client = http_client("Vault")?;
+    let token = self.token().await?;
+    let response =
+      dispatch(&client, method.clone(), &url, body, &token).await?;
+    if response.status() == reqwest::StatusCode::FORBIDDEN
+      && self.forget_reused_token(&token).await
+    {
+      debug!(
+        "Vault rejected a reused AppRole token, logging in again"
+      );
+      let token = self.token().await?;
+      return dispatch(&client, method, &url, body, &token).await;
+    }
+    Ok(response)
   }
 
-  /// Acquire the call token: an AppRole login when `role_id` is
-  /// set (the credential holds the secret id), otherwise the
-  /// credential itself. Once per client; provider resolution
-  /// makes several calls per pass.
+  /// The shared AppRole token slot of this client's provider, when
+  /// its logins are shared.
+  fn token_slot(&self) -> Option<TokenSlot> {
+    let key = self.token_cache_key.as_ref()?;
+    self.role_id.as_ref()?;
+    Some(APPROLE_TOKENS.entry(key.clone()).or_default().clone())
+  }
+
+  /// The call token. AppRole clients of a secret provider share
+  /// one login (cached under the provider id until 90% of its
+  /// lease has passed); other clients acquire theirs once.
+  ///
+  /// A client built from a provider record read just before a
+  /// credential update can log in with the previous secret id
+  /// after [forget_token] ran, and cache that token. It is not
+  /// guarded against: the token is as valid as one minted a
+  /// moment earlier (Vault does not revoke issued tokens when a
+  /// secret id is rotated), and a destroyed secret id fails the
+  /// login instead.
+  async fn token(&self) -> mogh_error::anyhow::Result<String> {
+    let Some(slot) = self.token_slot() else {
+      return self
+        .token
+        .get_or_try_init(|| self.acquire_token())
+        .await
+        .cloned();
+    };
+    let mut slot = slot.lock().await;
+    if let Some(cached) = slot.as_ref()
+      && cached.expires_at.is_none_or(|at| Instant::now() < at)
+    {
+      return Ok(cached.token.clone());
+    }
+    let (token, lease_duration) = self.approle_login().await?;
+    *slot = Some(CachedToken {
+      token: token.clone(),
+      expires_at: expires_at(lease_duration),
+    });
+    Ok(token)
+  }
+
+  /// Drop `token` from the shared slot if it is the token cached
+  /// there (a newer one, logged in meanwhile by another client, is
+  /// kept). False when this client does not share tokens: nothing
+  /// to retry with.
+  async fn forget_reused_token(&self, token: &str) -> bool {
+    let Some(slot) = self.token_slot() else {
+      return false;
+    };
+    let mut slot = slot.lock().await;
+    if slot.as_ref().is_some_and(|cached| cached.token == token) {
+      *slot = None;
+    }
+    true
+  }
+
+  /// Acquire a call token for this client alone: an AppRole login
+  /// when `role_id` is set (the credential holds the secret id),
+  /// otherwise the credential itself.
   async fn acquire_token(
     &self,
   ) -> mogh_error::anyhow::Result<String> {
-    let Some(role_id) = &self.role_id else {
+    if self.role_id.is_none() {
       return self
         .credential
         .value()
         .await
         .context("Failed to read Vault token");
-    };
+    }
+    Ok(self.approle_login().await?.0)
+  }
+
+  /// Log in through `auth/approle/login`: the client token and its
+  /// lease duration in seconds (0 when it has none).
+  async fn approle_login(
+    &self,
+  ) -> mogh_error::anyhow::Result<(String, u64)> {
+    let role_id = self
+      .role_id
+      .as_ref()
+      .context("Vault AppRole login needs a role id")?;
     let secret_id = self
       .credential
       .value()
@@ -376,8 +513,26 @@ impl Vault {
       .json()
       .await
       .context("Failed to parse Vault AppRole login response")?;
-    Ok(res.auth.client_token)
+    Ok((res.auth.client_token, res.auth.lease_duration))
   }
+}
+
+async fn dispatch(
+  client: &reqwest::Client,
+  method: reqwest::Method,
+  url: &str,
+  body: Option<&serde_json::Value>,
+  token: &str,
+) -> mogh_error::anyhow::Result<reqwest::Response> {
+  let mut request =
+    client.request(method, url).header(TOKEN_HEADER, token);
+  if let Some(body) = body {
+    request = request.json(body);
+  }
+  request
+    .send()
+    .await
+    .context("Failed to reach Vault endpoint")
 }
 
 /// KV values are strings in practice; anything else is kept as
@@ -397,6 +552,9 @@ struct ApproleLoginResponse {
 #[derive(Deserialize)]
 struct ApproleLoginAuth {
   client_token: String,
+  /// Seconds the token is valid for; 0 when it has no lease.
+  #[serde(default)]
+  lease_duration: u64,
 }
 
 #[derive(Deserialize)]
@@ -458,6 +616,7 @@ mod tests {
       credential: ProviderCredential::Inline("token".into()),
       role_id: None,
       token: Default::default(),
+      token_cache_key: None,
     };
     // Map mode / key storage: the configured location itself.
     assert_eq!(vault("sub/path").value_path(None), "sub/path");
@@ -465,5 +624,50 @@ mod tests {
     // mount when the location is empty.
     assert_eq!(vault("sub").value_path(Some("NAME")), "sub/NAME");
     assert_eq!(vault("").value_path(Some("NAME")), "NAME");
+  }
+
+  #[test]
+  fn leased_tokens_expire_early_and_unleased_never() {
+    assert!(expires_at(0).is_none());
+    let at = expires_at(100).unwrap();
+    let left = at.saturating_duration_since(Instant::now());
+    assert!(left <= Duration::from_secs(90), "{left:?}");
+    assert!(left > Duration::from_secs(85), "{left:?}");
+  }
+
+  #[tokio::test]
+  async fn token_reuse_is_per_provider_and_forgettable() {
+    let vault = |key: Option<&str>, role_id: Option<&str>| Vault {
+      endpoint: String::new(),
+      mount: "secret".into(),
+      location: String::new(),
+      credential: ProviderCredential::Inline("secret-id".into()),
+      role_id: role_id.map(str::to_string),
+      token: Default::default(),
+      token_cache_key: key.map(str::to_string),
+    };
+    // Static token clients and clients without a cache key never
+    // share.
+    assert!(vault(Some("p"), None).token_slot().is_none());
+    assert!(vault(None, Some("r")).token_slot().is_none());
+    assert!(!vault(None, Some("r")).forget_reused_token("t").await);
+    let shared = vault(Some("test-provider"), Some("r"));
+    let slot = shared.token_slot().unwrap();
+    *slot.lock().await = Some(CachedToken {
+      token: "t".into(),
+      expires_at: None,
+    });
+    // Another client of the provider sees the token; a rejected
+    // stale token leaves a newer one in place, a rejected current
+    // one is dropped for a fresh login.
+    let other = vault(Some("test-provider"), Some("r"));
+    assert_eq!(other.token().await.unwrap(), "t");
+    assert!(other.forget_reused_token("stale").await);
+    assert_eq!(slot.lock().await.as_ref().unwrap().token, "t");
+    assert!(other.forget_reused_token("t").await);
+    assert!(slot.lock().await.is_none());
+    // Provider writes drop the slot itself.
+    forget_token("test-provider");
+    assert!(!APPROLE_TOKENS.contains_key("test-provider"));
   }
 }

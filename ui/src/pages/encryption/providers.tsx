@@ -4,20 +4,19 @@ import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateKeyProvider from "@/create/key-provider";
 import {
   useInvalidate,
-  useListParams,
   useRead,
   useSetTitle,
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { createdAtColumn, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { Badge, Group, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
-import { useMemo, useState } from "react";
-import { RowSelectionState } from "@tanstack/react-table";
+import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import ConfirmDelete from "@/components/confirm-delete";
-import { kindLabel } from "@/key-provider";
+import { kindLabel } from "@/kinds/key-provider";
 
 const KeyProvidersPage = () => {
   useSetTitle("Key Providers");
@@ -25,10 +24,20 @@ const KeyProvidersPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.KeyProviderSortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "key-providers-table-v2",
+    sortKeys: Object.values(Types.KeyProviderSortBy),
+  });
   const { data } = useRead("ListKeyProviders", params, {
     placeholderData: keepPreviousData,
   });
@@ -36,9 +45,6 @@ const KeyProvidersPage = () => {
     () => data && Object.fromEntries(data.map((p) => [p.id, p.name])),
     [data],
   );
-
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
 
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteKeyProviders", {
     onSuccess: (deleted) => {
@@ -60,10 +66,7 @@ const KeyProvidersPage = () => {
         tableKey="key-providers-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -111,19 +114,14 @@ const KeyProvidersPage = () => {
                 </Badge>
               ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
-            ),
-            id: Types.KeyProviderSortBy.CreatedAt,
-            accessorKey: "created_at",
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
+          createdAtColumn<Types.KeyProviderRecord>(
+            Types.KeyProviderSortBy.CreatedAt,
+            { sortDescFirst: false },
+          ),
         ]}
       />
     ),
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
 
   return (

@@ -18,7 +18,9 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 
 The first user to sign up on a fresh installation automatically becomes an enabled super admin.
 
-API keys let scripts and integrations act as a user: each key is a `key` / `secret` pair carrying the full permissions of the user who created it, and can be individually disabled, expired, or deleted. A key can also be exchanged for a [short-lived API token](./ecosystem/api.md#short-lived-api-tokens) (1 hour by default, 24 hours at most, revocable), so the durable credential itself never travels beyond the exchange.
+The UI keeps the login tokens of every account you sign in to on a browser, so the user menu can **switch accounts** without re-entering credentials, and log any of them out individually.
+
+API keys let scripts and integrations act as a user: each key is a `key` / `secret` pair carrying the full permissions of the user who created it, and can be individually disabled, expired (the UI offers 90 days — the default — 180 days, 1 year, or never), or deleted. A key can also be exchanged for a [short-lived API token](./ecosystem/api.md#short-lived-api-tokens) (1 hour by default, 24 hours at most, revocable), so the durable credential itself never travels beyond the exchange.
 
 ## Devices
 

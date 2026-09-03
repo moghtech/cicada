@@ -132,16 +132,11 @@ func (r *deviceResource) Read(ctx context.Context, req resource.ReadRequest, res
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var device client.Device
-	if err := r.client.Read(ctx, "GetDevice", map[string]any{"id": state.Id.ValueString()}, &device); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read device", err.Error())
+	device, ok := readEntity[client.Device](ctx, r.client, "GetDevice", map[string]any{"id": state.Id.ValueString()}, "device", res)
+	if !ok {
 		return
 	}
-	state.fromApi(ctx, &device, &res.Diagnostics)
+	state.fromApi(ctx, device, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -177,12 +172,7 @@ func (r *deviceResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteDevice", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete device", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteDevice", state.Id.ValueString(), "device", &res.Diagnostics)
 }
 
 func (r *deviceResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

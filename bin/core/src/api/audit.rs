@@ -24,12 +24,57 @@ use crate::{
   config::core_config,
   db::query::{
     log::{
-      CreateLogQuery, create_log, node_audit_info, target_archived,
-      target_name,
+      CreateLogQuery, create_log, node_audit_info, prune_logs_before,
+      target_archived, target_name,
     },
     node as node_query,
   },
 };
+
+/// How often the retention pass runs after the one at startup.
+/// Hourly: rows cross the day-granular cutoff slowly, and a pass
+/// on an already pruned table is one cheap index probe.
+const PRUNE_INTERVAL: std::time::Duration =
+  std::time::Duration::from_secs(60 * 60);
+
+/// Rows deleted per statement by the retention pass. Small enough
+/// that each delete is brief (never a long lock on the table every
+/// request writes to), large enough that a backlog clears in a
+/// handful of statements.
+const PRUNE_BATCH: i64 = 10_000;
+
+/// The audit log retention loop: deletes records older than
+/// `retention_days` (the `audit_log_retention_days` core config,
+/// non-zero) in batches of [PRUNE_BATCH], once at startup and then
+/// every [PRUNE_INTERVAL]. Spawned once at Core startup. Failures
+/// are logged and retried on the next pass.
+pub async fn prune_loop(retention_days: u32) {
+  loop {
+    let cutoff = chrono::Utc::now()
+      - chrono::TimeDelta::days(i64::from(retention_days));
+    let mut pruned = 0;
+    loop {
+      match prune_logs_before(cutoff, PRUNE_BATCH).await {
+        Ok(0) => break,
+        Ok(count) => pruned += count,
+        Err(e) => {
+          warn!(
+            "Failed to prune audit logs older than {cutoff} | {:#}",
+            e.error
+          );
+          break;
+        }
+      }
+    }
+    if pruned > 0 {
+      info!(
+        "Pruned {pruned} audit log record(s) older than {cutoff} \
+        ({retention_days} day retention)"
+      );
+    }
+    tokio::time::sleep(PRUNE_INTERVAL).await;
+  }
+}
 
 /// A node referenced indirectly by a read request, carrying the
 /// request's own lookup parameters. Resolved to the node row in

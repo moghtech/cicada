@@ -20,8 +20,7 @@ use mogh_error::{
 use sqlx::{Postgres, QueryBuilder, Transaction};
 
 use crate::db::sql::{
-  id_uuid, ids_uuid, parse_id, restored_name_candidates,
-  restored_names_exhausted,
+  free_restored_name, id_uuid, ids_uuid, parse_id,
 };
 use crate::db::{
   pool,
@@ -58,6 +57,11 @@ impl SortWhitelist for NodeSortBy {
       NodeSortBy::UpdatedAt => SortKeys {
         keys: &["updated_at", "id"],
         tiebreak: &[],
+        natural_desc: true,
+      },
+      NodeSortBy::Size => SortKeys {
+        keys: &["size"],
+        tiebreak: &["LOWER(name)", "name"],
         natural_desc: true,
       },
     }
@@ -366,19 +370,17 @@ pub async fn list_unrotated_nodes(
 
 /// A data write from the filesystem provider reconciler: the
 /// encrypted blob contents, the git blob id it came from, and the
-/// perm derived from the blob's executable bit.
+/// perm derived from the blob's executable bit. `size` is the
+/// plaintext byte length of the contents.
 pub async fn update_node_from_sync(
   id: NodeId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
+  size: u64,
   synced_oid: &str,
   perm: Option<u16>,
 ) -> mogh_error::Result<()> {
-  let mut update = crate::db::sql::encrypted_data_update(
-    "nodes",
-    id_uuid(&encryption_key)?,
-    data,
-  );
+  let mut update = node_data_update(&encryption_key, data, size)?;
   update.set("synced_oid", synced_oid.to_string());
   update.set("perm", perm.map(|perm| perm as i32));
   update
@@ -389,21 +391,47 @@ pub async fn update_node_from_sync(
   Ok(())
 }
 
-pub async fn update_node_data(
+/// An [UpdateBuilder] with a new data envelope plus the `size`
+/// column: the plaintext byte length of `data`, which every data
+/// write must carry (the envelope alone cannot tell). Key
+/// rotations, which re-wrap without changing the plaintext, use
+/// [encrypted_data_update] directly and leave `size` alone.
+fn node_data_update(
+  encryption_key: &EncryptionKeyId,
+  data: EncryptedData,
+  size: u64,
+) -> mogh_error::Result<UpdateBuilder> {
+  let mut update =
+    encrypted_data_update("nodes", id_uuid(encryption_key)?, data);
+  update.set("size", size as i64);
+  Ok(update)
+}
+
+/// Writes a re-wrapped data envelope (a key rotation): the
+/// plaintext is unchanged, so `size` stays as it is.
+pub async fn update_node_envelope(
   id: NodeId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
 ) -> mogh_error::Result<NodeRecord> {
-  update_node_data_on(pool(), id, encryption_key, data).await
+  encrypted_data_update("nodes", id_uuid(&encryption_key)?, data)
+    .fetch_updated(id_uuid(&id)?, pool())
+    .await
+    .context("Failed to update Node on database")?
+    .as_ref()
+    .map(node_record)
+    .context("Failed to update Node on database: No update result")
+    .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// [update_node_data] and the (optional) checkpoint insert in one
-/// transaction: a failure between the two can't leave a value
+/// [update_node_data_on] and the (optional) checkpoint insert in
+/// one transaction: a failure between the two can't leave a value
 /// change missing from the checkpoint version chain.
 pub async fn update_node_data_checkpointed(
   id: NodeId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
+  size: u64,
   checkpoint: Option<super::checkpoint::CreateCheckpointQuery>,
 ) -> mogh_error::Result<NodeRecord> {
   let mut tx = pool()
@@ -411,7 +439,8 @@ pub async fn update_node_data_checkpointed(
     .await
     .context("Failed to start transaction")?;
   let node =
-    update_node_data_on(&mut *tx, id, encryption_key, data).await?;
+    update_node_data_on(&mut *tx, id, encryption_key, data, size)
+      .await?;
   if let Some(checkpoint) = checkpoint {
     super::checkpoint::create_checkpoint_on(&mut *tx, checkpoint)
       .await?;
@@ -422,15 +451,19 @@ pub async fn update_node_data_checkpointed(
   Ok(node)
 }
 
-/// [update_node_data] on the given executor, so callers can pair
-/// the update with the checkpoint insert in one transaction.
+/// Writes a node's new data envelope, with `size` the byte length
+/// of the plaintext it wraps (every caller encrypts the plaintext
+/// itself, so it measures it there). Takes the executor so callers
+/// can pair the update with the checkpoint insert in one
+/// transaction ([update_node_data_checkpointed]).
 pub async fn update_node_data_on<'e>(
   executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
   id: NodeId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
+  size: u64,
 ) -> mogh_error::Result<NodeRecord> {
-  encrypted_data_update("nodes", id_uuid(&encryption_key)?, data)
+  node_data_update(&encryption_key, data, size)?
     .fetch_updated(id_uuid(&id)?, executor)
     .await
     .context("Failed to update Node on database")?
@@ -438,6 +471,33 @@ pub async fn update_node_data_on<'e>(
     .map(node_record)
     .context("Failed to update Node on database: No update result")
     .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// [update_node_data_on] guarded on the envelope it replaces: the
+/// write lands only while the row still holds the wrapped DEK
+/// `expected_data_key` the caller read (the key rotations read,
+/// re-encrypt and write back outside any transaction). Returns
+/// whether it landed; false means the row was written (or
+/// removed) in between and the caller's envelope is stale. The
+/// re-wrapped plaintext is unchanged, so `size` is not touched.
+pub async fn update_node_data_if(
+  id: &NodeId,
+  encryption_key: &EncryptionKeyId,
+  data: EncryptedData,
+  expected_data_key: &str,
+) -> mogh_error::Result<bool> {
+  Ok(
+    encrypted_data_update("nodes", id_uuid(encryption_key)?, data)
+      .fetch_updated_if(
+        id_uuid(id)?,
+        "data_key",
+        expected_data_key.to_string(),
+        pool(),
+      )
+      .await
+      .context("Failed to update Node on database")?
+      .is_some(),
+  )
 }
 
 /// The destination of a reparent must be an active folder on the
@@ -951,7 +1011,7 @@ pub async fn list_archived_nodes(
      LEFT JOIN nodes p
        ON p.filesystem = r.filesystem AND p.inode = r.parent
      WHERE TRUE{terms_sql}
-     ORDER BY r.archived DESC, LOWER(r.name), r.name
+     ORDER BY r.archived DESC, LOWER(r.name), r.name, r.id
      LIMIT NULLIF($2, 0) OFFSET $3"
     ))
     .bind(filesystems)
@@ -978,12 +1038,27 @@ pub async fn restore_node(
   let mut tx = pool()
     .begin()
     .await
-    .context("Failed to begin database transaction")?;
+    .context("Failed to begin node restore transaction")?;
+  let restored = restore_node_on(&mut tx, id).await?;
+  tx.commit()
+    .await
+    .context("Failed to commit node restore transaction")?;
+  Ok(restored)
+}
 
+/// [restore_node] on a caller-owned transaction — nothing commits
+/// here. The batch restore runs every id on one transaction so a
+/// failure rolls back the whole batch; an id inside an earlier
+/// id's subtree sees that restore (same transaction), which the
+/// batch handler tracks to skip it.
+pub async fn restore_node_on(
+  tx: &mut Transaction<'_, Postgres>,
+  id: NodeId,
+) -> mogh_error::Result<Vec<NodeRecord>> {
   let node =
     sqlx::query("SELECT * FROM nodes WHERE id = $1 FOR UPDATE")
       .bind(id_uuid(&id)?)
-      .fetch_optional(&mut *tx)
+      .fetch_optional(&mut **tx)
       .await
       .context("Failed to query database for node")?
       .as_ref()
@@ -1009,7 +1084,7 @@ pub async fn restore_node(
     )
     .bind(filesystem)
     .bind(parent)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await
     .context("Failed to check for parent node")?;
     if !exists {
@@ -1018,8 +1093,7 @@ pub async fn restore_node(
   }
 
   let root =
-    restore_one(&mut tx, filesystem, parent, &node.id, &node.name)
-      .await?;
+    restore_one(tx, filesystem, parent, &node.id, &node.name).await?;
 
   // Restore all archived descendants, keeping their linkage.
   let mut restored = vec![root];
@@ -1032,7 +1106,7 @@ pub async fn restore_node(
     )
     .bind(filesystem)
     .bind(parent_inode)
-    .fetch_all(&mut *tx)
+    .fetch_all(&mut **tx)
     .await
     .context("Failed to query database for children nodes")?
     .iter()
@@ -1040,7 +1114,7 @@ pub async fn restore_node(
     .collect::<mogh_error::Result<Vec<_>>>()?;
     for child in children {
       let child = restore_one(
-        &mut tx,
+        tx,
         filesystem,
         child.parent as i64,
         &child.id,
@@ -1051,10 +1125,6 @@ pub async fn restore_node(
       restored.push(child);
     }
   }
-
-  tx.commit()
-    .await
-    .context("Failed to commit node restore transaction")?;
 
   Ok(restored)
 }
@@ -1068,26 +1138,14 @@ async fn restore_one(
   id: &NodeId,
   name: &str,
 ) -> mogh_error::Result<NodeRecord> {
-  let mut free = None;
-  for name in restored_name_candidates(name) {
-    let taken: bool = sqlx::query_scalar(
-      "SELECT EXISTS(SELECT 1 FROM nodes
-       WHERE filesystem = $1 AND parent = $2 AND name = $3
-         AND archived IS NULL)",
-    )
-    .bind(filesystem)
-    .bind(parent)
-    .bind(&name)
-    .fetch_one(&mut **tx)
-    .await
-    .context("Failed to check node name availability")?;
-    if !taken {
-      free = Some(name);
-      break;
-    }
-  }
-  let free_name =
-    free.ok_or_else(|| restored_names_exhausted(name))?;
+  let free_name = free_restored_name(
+    tx,
+    "nodes",
+    " AND filesystem = $2 AND parent = $3",
+    |query| query.bind(filesystem).bind(parent),
+    name,
+  )
+  .await?;
 
   sqlx::query(
     "UPDATE nodes SET archived = NULL, parent = $2, name = $3

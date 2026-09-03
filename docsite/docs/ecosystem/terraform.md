@@ -52,14 +52,14 @@ output "onboarding_key" {
 
 With that applied, any machine started with the onboarding key comes up in the `app-servers` group, is granted the `app` filesystem and `prod` secrets by policy, and can mount fully-resolved config — infrastructure-as-code end to end.
 
-The provider authenticates with an API key pair or JWT (most resources require an admin user), and matching **data sources** exist for every resource — including `cicada_node` looked up by filesystem + path with optional interpolation, and `cicada_environments` to enumerate secret environments.
+The provider authenticates with an API key pair or JWT (most resources require an admin user), and matching **data sources** exist for every resource except `cicada_environment_env_file` — including `cicada_node` looked up by filesystem + path with optional interpolation, and `cicada_environments` to enumerate secret environments.
 
 A few things to know:
 
 - All resources support `import` by id (e.g. `tofu import cicada_filesystem.app fs_01m0...`).
 - `cicada_onboarding_key.private_key` is returned only at creation and kept (sensitive) in state; `expires` cannot be changed after creation.
-- `cicada_encryption_key` can only update its name, `default` and (for remote kinds) `key_provider` in place, and Core refuses to delete a key still referenced by data — use `create_before_destroy` when rotating. Remote kinds are created on a `cicada_key_provider` of the matching kind, which holds the KMS connection and credential and cannot be destroyed while keys live on it.
-- `cicada_filesystem_provider` is the git host (base URL + token); a `cicada_filesystem` names its repository in its `source` block for git-backed sync. Destroying a provider archives it, and the sources pointing at it keep those filesystems locked until it is permanently deleted from the Archive page.
+- `cicada_encryption_key` can only update its name, `default`, a `Disk` key's `path`, and (for remote kinds) `key_provider` in place — `kind`, `key`, and `key_id` force a replacement — and Core refuses to delete a key still referenced by data — use `create_before_destroy` when rotating. Remote kinds are created on a `cicada_key_provider` of the matching kind, which holds the KMS connection and credential and cannot be destroyed while keys live on it.
+- `cicada_filesystem_provider` is the git host (base URL + token); a `cicada_filesystem` points at it with `filesystem_provider` and names its repository with `repo` (plus optional `git_ref` and `subpath`) for git-backed sync. Destroying a provider archives it, and the sources pointing at it keep those filesystems locked until it is permanently deleted from the Archive page.
 - In `EnvVar` interpolation mode, write placeholders as `$${SECRET}` in HCL, since Terraform claims the `${...}` syntax for itself.
 
 A full worked example covering every resource and data source is in [`terraform/examples/main.tf`](https://github.com/moghtech/cicada/blob/main/terraform/examples/main.tf).

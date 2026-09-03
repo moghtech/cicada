@@ -76,17 +76,17 @@ func (r *filesystemProviderResource) Metadata(_ context.Context, req resource.Me
 func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada filesystem provider: a git host (endpoint + credential) filesystems " +
-			"sync their content from. Filesystems name the repository themselves: the `source` block on " +
-			"`cicada_filesystem` materializes one repo subfolder (or a single file) into the filesystem as ordinary " +
+			"sync their content from. Filesystems name the repository themselves: `filesystem_provider` + " +
+			"`repo` on `cicada_filesystem` materialize one repo subfolder (or a single file) into the filesystem as ordinary " +
 			"(encrypted, interpolation-eligible) files; the repository is the source of truth, so " +
 			"node-tree writes on sourced filesystems are rejected while the source holds.\n\n" +
-			"Repositories are fetched over https from `endpoint` + the source's `repo`. A private " +
+			"Repositories are fetched over https from `endpoint` + the filesystem's `repo`. A private " +
 			"repository's token is supplied one of two ways: `credential` stores it on the Cicada " +
 			"database, envelope encrypted under an encryption key; `token_path` reads it from a file on " +
 			"the Cicada Core host on use, so it can be rotated externally. Omit both for public " +
 			"repositories.\n\n" +
 			"The remote is not contacted at provider create; repositories are verified when a " +
-			"filesystem sets its `source`. Only `kind` forces a replacement. A destroy archives the " +
+			"filesystem sets its `filesystem_provider` + `repo`. Only `kind` forces a replacement. A destroy archives the " +
 			"provider: syncing stops but the sourced filesystems stay locked with their last synced " +
 			"content until the provider is permanently deleted from the Archive page (which releases " +
 			"the sources and leaves the synced files in place, editable again).",
@@ -192,22 +192,11 @@ func (r *filesystemProviderResource) Read(ctx context.Context, req resource.Read
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var provider client.FilesystemProvider
-	if err := r.client.Read(ctx, "GetFilesystemProvider", map[string]any{"id": state.Id.ValueString()}, &provider); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read filesystem provider", err.Error())
+	provider, ok := readEntity[client.FilesystemProvider](ctx, r.client, "GetFilesystemProvider", map[string]any{"id": state.Id.ValueString()}, "filesystem provider", res)
+	if !ok {
 		return
 	}
-	// Archived (soft-deleted, eg. in the UI) reads as gone, like a
-	// 404: the next plan recreates the provider.
-	if provider.Archived != nil {
-		res.State.RemoveResource(ctx)
-		return
-	}
-	state.fromApi(&provider)
+	state.fromApi(provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -252,12 +241,7 @@ func (r *filesystemProviderResource) Delete(ctx context.Context, req resource.De
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteFilesystemProvider", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete filesystem provider", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteFilesystemProvider", state.Id.ValueString(), "filesystem provider", &res.Diagnostics)
 }
 
 func (r *filesystemProviderResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

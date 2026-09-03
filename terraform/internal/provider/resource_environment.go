@@ -134,16 +134,11 @@ func (r *environmentResource) Read(ctx context.Context, req resource.ReadRequest
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var environment client.Environment
-	if err := r.client.Read(ctx, "GetEnvironment", map[string]any{"environment": state.Id.ValueString()}, &environment); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read environment", err.Error())
+	environment, ok := readEntity[client.Environment](ctx, r.client, "GetEnvironment", map[string]any{"environment": state.Id.ValueString()}, "environment", res)
+	if !ok {
 		return
 	}
-	state.fromApi(&environment)
+	state.fromApi(environment)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -190,12 +185,7 @@ func (r *environmentResource) Delete(ctx context.Context, req resource.DeleteReq
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteEnvironment", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete environment", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteEnvironment", state.Id.ValueString(), "environment", &res.Diagnostics)
 }
 
 func (r *environmentResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

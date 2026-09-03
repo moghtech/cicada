@@ -8,7 +8,7 @@ import {
   kindLabel,
   kindSecretFields,
   kindValidators,
-} from "@/key-provider";
+} from "@/kinds/key-provider";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import {
   ActionIcon,

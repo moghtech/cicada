@@ -6,7 +6,7 @@ use std::{
   collections::HashSet,
   net::SocketAddr,
   sync::{
-    Arc, LazyLock, Mutex,
+    Arc, LazyLock, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicI64, Ordering},
   },
 };
@@ -22,6 +22,15 @@ use tokio::sync::{Notify, mpsc};
 /// Connected devices by device id.
 static REGISTRY: LazyLock<DashMap<String, Arc<DeviceConnection>>> =
   LazyLock::new(DashMap::new);
+
+/// Locks one of a connection's mutexes, recovering from
+/// poisoning: the guarded state (mounts, interest, pending
+/// events) is replaced or appended wholesale, so a panic while
+/// holding the lock cannot leave it torn, and a poisoned lock
+/// must not take the connection (or the event fan-out) down.
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// How often connected devices' in-memory `last_seen` flushes to
 /// `devices.last_seen_at` (also written at connect / disconnect).
@@ -381,8 +390,7 @@ pub fn overlay_connection(record: &mut DeviceRecord) {
   if let Some(conn) = get(&record.id.0) {
     record.connected = true;
     record.periphery_version = Some(conn.periphery_version.clone());
-    record.mounts =
-      conn.mounts.lock().expect("mounts lock poisoned").clone();
+    record.mounts = lock(&conn.mounts).clone();
     record.last_seen_at = Some(conn.last_seen());
   }
 }

@@ -268,7 +268,7 @@ pub async fn find_verify_api_key(
 ) -> mogh_error::Result<cicada_client::entities::api_key::ApiKeyRecord>
 {
   let key = find_api_key(key).await?;
-  super::api_key::verify(&key, &secret)?;
+  super::api_key::verify(&key, secret)?;
   Ok(key)
 }
 

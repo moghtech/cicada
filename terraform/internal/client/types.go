@@ -25,8 +25,11 @@ type Filesystem struct {
 	SyncedCommit *string `json:"synced_commit"`
 	LastSync     *string `json:"last_sync"`
 	LastError    *string `json:"last_error"`
-	CreatedAt    string  `json:"created_at"`
-	UpdatedAt    string  `json:"updated_at"`
+	// Archive timestamp: non-nil marks a soft-deleted record. Only
+	// seen on write read-backs: GetFilesystem 404s archived records.
+	Archived  *string `json:"archived"`
+	CreatedAt string  `json:"created_at"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 type Node struct {
@@ -223,11 +226,14 @@ type Environment struct {
 	EncryptionKey *string `json:"encryption_key"`
 	// Secrets still encrypted under a key other than EncryptionKey:
 	// nonzero marks an unfinished / failed key rotation.
-	UnrotatedSecrets int64  `json:"unrotated_secrets"`
-	Read             bool   `json:"read"`
-	Write            bool   `json:"write"`
-	CreatedAt        string `json:"created_at"`
-	UpdatedAt        string `json:"updated_at"`
+	UnrotatedSecrets int64 `json:"unrotated_secrets"`
+	Read             bool  `json:"read"`
+	Write            bool  `json:"write"`
+	// Archive timestamp: non-nil marks a soft-deleted record. Only
+	// seen on write read-backs: GetEnvironment 404s archived records.
+	Archived  *string `json:"archived"`
+	CreatedAt string  `json:"created_at"`
+	UpdatedAt string  `json:"updated_at"`
 }
 
 type Version struct {
@@ -248,3 +254,15 @@ type EnvFileChanges struct {
 	Deleted   []string `json:"deleted"`
 	Unchanged []string `json:"unchanged"`
 }
+
+// IsArchived reports whether the record is soft-deleted (archived
+// before delete). Every archivable entity implements it so the
+// provider's Read helper treats archived records as gone.
+func (e Filesystem) IsArchived() bool         { return e.Archived != nil }
+func (e Node) IsArchived() bool               { return e.Archived != nil }
+func (e Secret) IsArchived() bool             { return e.Archived != nil }
+func (e EncryptionKey) IsArchived() bool      { return e.Archived != nil }
+func (e KeyProvider) IsArchived() bool        { return e.Archived != nil }
+func (e SecretProvider) IsArchived() bool     { return e.Archived != nil }
+func (e FilesystemProvider) IsArchived() bool { return e.Archived != nil }
+func (e Environment) IsArchived() bool        { return e.Archived != nil }

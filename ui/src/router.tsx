@@ -9,9 +9,8 @@ import {
   useLocation,
 } from "react-router-dom";
 import { App } from "@/app";
-import { useUser } from "./lib/hooks";
+import { loginTokens, useUser } from "./lib/hooks";
 import { Anchor, Center, Loader, Stack, Text } from "@mantine/core";
-import { MoghAuth } from "cicada_client";
 import { useAuthState } from "mogh_ui";
 
 // Lazy import pages
@@ -135,7 +134,7 @@ const RequireAuth = () => {
     );
   }
 
-  if (!MoghAuth.LOGIN_TOKENS!.jwt() || error) {
+  if (!loginTokens().jwt() || error) {
     if (location.pathname === "/") {
       return <Navigate to="/login" replace />;
     }

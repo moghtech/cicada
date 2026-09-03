@@ -36,6 +36,7 @@ export type ReadResponses = {
   ListNodes: Types.ListNodesResponse;
   GetNode: Types.GetNodeResponse;
   FindNode: Types.FindNodeResponse;
+  FindNodeMetadata: Types.FindNodeMetadataResponse;
   FindNodeWithPath: Types.FindNodeWithPathResponse;
   ListArchivedNodes: Types.ListArchivedNodesResponse;
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cicada_client::{
   api::write::{CreatePolicy, UpdatePolicy},
@@ -393,13 +393,25 @@ pub async fn batch_delete_policies(
     .await
     .context("Failed to query database for policies")?;
   let records = hydrate_policies(&mut tx, rows).await?;
-  sqlx::query("DELETE FROM policies WHERE id = ANY($1)")
-    .bind(&ids)
-    .execute(&mut *tx)
-    .await
-    .context("Failed to delete policies")?;
+  // Only the rows the DELETE actually removed are reported (a row
+  // read above can be gone by now, its join rows with it).
+  let deleted = sqlx::query_scalar::<_, Uuid>(
+    "DELETE FROM policies WHERE id = ANY($1) RETURNING id",
+  )
+  .bind(&ids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to delete policies")?
+  .into_iter()
+  .map(|id| PolicyId::from_u128(id.as_u128()).0)
+  .collect::<HashSet<_>>();
   tx.commit()
     .await
     .context("Failed to commit policy deletion")?;
-  Ok(records)
+  Ok(
+    records
+      .into_iter()
+      .filter(|record| deleted.contains(&record.id.0))
+      .collect(),
+  )
 }

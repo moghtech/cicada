@@ -1,4 +1,3 @@
-import { Group, Text } from "@mantine/core";
 import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
@@ -99,24 +98,6 @@ export function kindDescription(
   kind: Types.EncryptionKeyKind,
 ): string | undefined {
   return KIND_MODULES[kind]?.description ?? BUILT_IN_DESCRIPTIONS[kind];
-}
-
-/** One label / value row of the encryption key details. */
-export function InfoRow({
-  label,
-  children,
-}: {
-  label: string;
-  children: ReactNode;
-}) {
-  return (
-    <Group gap="md" wrap="nowrap" align="baseline">
-      <Text c="dimmed" size="sm" w="10rem" style={{ flexShrink: 0 }}>
-        {label}
-      </Text>
-      {typeof children === "string" ? <Text>{children}</Text> : children}
-    </Group>
-  );
 }
 
 /** The kind specific fields of every registered module,

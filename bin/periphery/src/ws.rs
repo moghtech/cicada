@@ -35,6 +35,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use crate::config::periphery_config;
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+/// A connection that stayed up at least this long was healthy, so
+/// the reconnect after it starts back at [INITIAL_BACKOFF]. One
+/// that died sooner — or that Core kicked — keeps escalating
+/// instead (compare `mount::BACKOFF_RESET_AFTER`).
+const HEALTHY_AFTER: Duration = Duration::from_secs(15);
 
 /// Marker file under the mount root while the Core websocket is
 /// connected, for operators who want a connectivity healthcheck
@@ -262,8 +267,8 @@ pub async fn supervisor() {
     let declared_mounts = hello.mounts.clone();
     match client.connect_ws(hello, &options).await {
       Ok((conn, push_rx)) => {
-        backoff = INITIAL_BACKOFF;
         was_connected = true;
+        let connected_at = Instant::now();
         info!(
           "Connected to Core websocket as device {}",
           conn.welcome.device_id.0
@@ -287,13 +292,29 @@ pub async fn supervisor() {
         // changed while disconnected.
         wake_all();
 
-        run_connection(&conn, push_rx).await;
+        let kicked = run_connection(&conn, push_rx).await;
 
         *link.connection.write().expect("connection lock poisoned") =
           None;
         let _ = link.connected.send(false);
         clear_connected_marker();
-        if !link_shutdown() {
+        if link_shutdown() {
+          continue;
+        }
+        // A connection Core kicked, or one that died within
+        // seconds, was not healthy: keep escalating the backoff
+        // instead of reconnecting at once. Two peripheries sharing
+        // a device key otherwise supersede each other in a tight
+        // loop, every reconnect a full resync of every mount.
+        if kicked.is_some() || connected_at.elapsed() < HEALTHY_AFTER
+        {
+          warn!(
+            "Lost Core websocket connection, reconnecting in {}s...",
+            backoff.as_secs()
+          );
+          backoff = sleep_backoff(backoff, max_backoff).await;
+        } else {
+          backoff = INITIAL_BACKOFF;
           warn!("Lost Core websocket connection, reconnecting...");
         }
       }
@@ -328,12 +349,16 @@ pub async fn supervisor() {
   }
 }
 
+/// Sleeps `backoff` (±25% jitter, so peripheries that lost Core
+/// together do not all reconnect in the same instant) and returns
+/// the next, doubled backoff.
 async fn sleep_backoff(
   backoff: Duration,
   max_backoff: Duration,
 ) -> Duration {
+  let jittered = backoff.mul_f64(rand::random_range(0.75..=1.25));
   // In 250ms increments so link shutdown stays responsive.
-  let deadline = Instant::now() + backoff;
+  let deadline = Instant::now() + jittered;
   while Instant::now() < deadline && !link_shutdown() {
     tokio::time::sleep(Duration::from_millis(250)).await;
   }
@@ -342,16 +367,18 @@ async fn sleep_backoff(
 
 /// Serves one live connection: routes pushes into the mount
 /// triggers until the connection dies or the link shuts down.
+/// Returns the reason when Core kicked the connection.
 async fn run_connection(
   conn: &WsConnection,
   mut push_rx: tokio::sync::mpsc::Receiver<WsPush>,
-) {
+) -> Option<String> {
+  let mut kicked = None;
   loop {
     tokio::select! {
-      _ = conn.closed() => return,
+      _ = conn.closed() => return kicked,
       push = push_rx.recv() => {
         match push {
-          None => return,
+          None => return kicked,
           Some(WsPush::Events(events)) => {
             for event in events {
               route_event(&event);
@@ -362,14 +389,21 @@ async fn run_connection(
             wake_all();
           }
           Some(WsPush::Kick(reason)) => {
-            info!("Core is closing the connection: {reason}");
+            if reason.contains("superseded") {
+              warn!(
+                "Core is closing the connection: {reason} | another periphery connected with this device's key — two instances sharing one private key kick each other off in turns, give each its own device"
+              );
+            } else {
+              info!("Core is closing the connection: {reason}");
+            }
+            kicked = Some(reason);
           }
         }
       }
     }
     if link_shutdown() {
       conn.close();
-      return;
+      return kicked;
     }
   }
 }

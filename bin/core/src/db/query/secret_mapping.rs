@@ -319,26 +319,20 @@ pub async fn delete_secret_mapping(
   Ok(mapping)
 }
 
-/// Batch [delete_secret_mapping].
+/// Batch [delete_secret_mapping]: one statement, so the returned
+/// records are exactly the rows it deleted.
 pub async fn batch_delete_secret_mappings(
   ids: Vec<SecretMappingId>,
 ) -> mogh_error::Result<Vec<SecretMappingRecord>> {
-  let uuids = ids_uuid(&ids)?;
-  let mappings = query_dyn(format!(
-    "SELECT *, {} FROM secret_mappings WHERE id = ANY($1)",
+  query_dyn(format!(
+    "DELETE FROM secret_mappings WHERE id = ANY($1) RETURNING *, {}",
     environment_name_col("secret_mappings"),
   ))
-  .bind(&uuids)
+  .bind(ids_uuid(&ids)?)
   .fetch_all(pool())
   .await
-  .context("Failed to query secret mappings")?
+  .context("Failed to delete secret mappings")?
   .iter()
   .map(secret_mapping_record)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
-  sqlx::query("DELETE FROM secret_mappings WHERE id = ANY($1)")
-    .bind(&uuids)
-    .execute(pool())
-    .await
-    .context("Failed to delete secret mappings")?;
-  Ok(mappings)
+  .collect()
 }

@@ -38,7 +38,7 @@ export function useOmniSearch(): {
     [search],
   );
 
-  // Debounced like useListParams / useSelectorSearch, so a request
+  // Debounced like useListPage / useSelectorSearch, so a request
   // fires per pause rather than per keystroke.
   const [debounced] = useDebouncedValue(search, 200);
   const { data } = useRead(

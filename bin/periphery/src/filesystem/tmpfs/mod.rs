@@ -282,8 +282,9 @@ fn root_mode(rw: bool) -> u32 {
 }
 
 /// Without rw, strip all write bits so mount users cannot modify
-/// contents (the syncing process itself bypasses the modes only
-/// when running as root, the deployment ro mounts assume).
+/// contents. Root ignores them when syncing; an unprivileged
+/// periphery lifts its owner write bit for the duration of each of
+/// its own writes and puts it back (see `WriteHold` in sync/fs.rs).
 fn mask_rw(perm: u32, rw: bool) -> u32 {
   if rw { perm } else { perm & !0o222 }
 }

@@ -1,4 +1,4 @@
-import { InfoRow } from "@/encryption-key";
+import { InfoRow } from "@/components/info-row";
 import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
 import {
   useInvalidate,

@@ -299,22 +299,11 @@ func (r *keyProviderResource) Read(ctx context.Context, req resource.ReadRequest
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var provider client.KeyProvider
-	if err := r.client.Read(ctx, "GetKeyProvider", map[string]any{"id": state.Id.ValueString()}, &provider); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read key provider", err.Error())
+	provider, ok := readEntity[client.KeyProvider](ctx, r.client, "GetKeyProvider", map[string]any{"id": state.Id.ValueString()}, "key provider", res)
+	if !ok {
 		return
 	}
-	// Archived (soft-deleted, eg. in the UI) reads as gone, like a
-	// 404: the next plan recreates the provider.
-	if provider.Archived != nil {
-		res.State.RemoveResource(ctx)
-		return
-	}
-	state.fromApi(&provider)
+	state.fromApi(provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -375,12 +364,7 @@ func (r *keyProviderResource) Delete(ctx context.Context, req resource.DeleteReq
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteKeyProvider", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete key provider", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteKeyProvider", state.Id.ValueString(), "key provider", &res.Diagnostics)
 }
 
 func (r *keyProviderResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

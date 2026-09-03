@@ -1,6 +1,7 @@
 import {
   CopyButton,
   DataTable,
+  type DataTableFeatures,
   SearchInput,
   SharedTextUpdate,
   SortableHeader,
@@ -9,24 +10,46 @@ import {
 import CreateSecret from "@/create/secret";
 import EditSecretModal from "@/components/edit-secret-modal";
 import EnvFileModal from "@/components/env-file-modal";
-import {
-  useInvalidate,
-  useListParams,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import { Button, Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
-import { RowSelectionState } from "@tanstack/react-table";
+import type { ColumnDef } from "@tanstack/react-table";
 import ConfirmDelete from "@/components/confirm-delete";
 import { notifications } from "@mantine/notifications";
 import ResourceLink from "@/components/resource-link";
 import { EnvironmentMultiSelector } from "@/components/environment-selector";
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
+
+/** The environment column of the standalone secrets tab (on an
+ * environment page the environment is given by context). */
+const ENVIRONMENT_COLUMN: ColumnDef<
+  DataTableFeatures,
+  Types.SecretListItem,
+  unknown
+> = {
+  header: ({ column }) => (
+    <SortableHeader column={column} title="Environment" />
+  ),
+  id: Types.SecretSortBy.Environment,
+  accessorKey: "environment_name",
+  cell: ({ row }) => (
+    <ResourceLink
+      type="Environment"
+      id={row.original.environment}
+      // The derived name is empty when the listing skipped the
+      // lookup; the link then reads the environment itself.
+      resource={
+        row.original.environment_name
+          ? { name: row.original.environment_name }
+          : undefined
+      }
+    />
+  ),
+};
 
 export default function SecretsPage({
   environment,
@@ -63,11 +86,24 @@ export default function SecretsPage({
       },
       { replace: true },
     );
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.SecretSortBy),
-      deps: [environments],
-    });
+  const tableKey = environment
+    ? "environment-secrets-table-v2"
+    : "secrets-table-v2";
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey,
+    sortKeys: Object.values(Types.SecretSortBy),
+    deps: [environments],
+  });
   const { data } = useRead(
     "ListSecrets",
     { environments, ...params },
@@ -81,9 +117,6 @@ export default function SecretsPage({
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
   );
-
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
 
   const { mutate: updateSecret } = useWrite("UpdateSecret", {
     onSuccess: (secret) => {
@@ -115,14 +148,11 @@ export default function SecretsPage({
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey={
-          environment ? "environment-secrets-table-v2" : "secrets-table-v2"
-        }
+        tableKey={tableKey}
         data={data ?? []}
         {...tableSortProps}
         selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
+          ...selectOptions,
           // Despite the name, this is tanstack's `enableRowSelection`:
           // only rows the user can write (delete) are selectable.
           disableRow: (row) => canWrite(row.original.environment),
@@ -145,26 +175,7 @@ export default function SecretsPage({
               </Group>
             ),
           },
-          // On an environment page the environment is given by
-          // context; the standalone tab shows (and can move) it.
-          ...(environment
-            ? []
-            : [
-                {
-                  header: ({ column }: any) => (
-                    <SortableHeader column={column} title="Environment" />
-                  ),
-                  id: Types.SecretSortBy.Environment,
-                  accessorKey: "environment_name",
-                  cell: ({ row }: any) => (
-                    <ResourceLink
-                      type="Environment"
-                      id={row.original.environment}
-                      resource={{ name: row.original.environment_name }}
-                    />
-                  ),
-                },
-              ]),
+          ...(environment ? [] : [ENVIRONMENT_COLUMN]),
           {
             header: "Data",
             accessorKey: "id",
@@ -239,39 +250,11 @@ export default function SecretsPage({
               );
             },
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Created At"
-                sortDescFirst
-              />
-            ),
-            id: Types.SecretSortBy.CreatedAt,
-            accessorKey: "created_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.SecretSortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.SecretListItem>(Types.SecretSortBy),
         ]}
       />
     ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [data, selected, environmentAccess, tableSortProps],
+    [data, selectOptions, environmentAccess, tableSortProps],
   );
 
   return (

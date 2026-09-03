@@ -1,8 +1,8 @@
+import { InfoRow } from "@/components/info-row";
 import {
-  InfoRow,
   SecretProviderKindInfo,
   kindDescription,
-} from "@/secret-provider";
+} from "@/kinds/secret-provider";
 import {
   useInvalidate,
   useRead,

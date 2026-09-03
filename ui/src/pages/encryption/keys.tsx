@@ -10,17 +10,16 @@ import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import CreateEncryptionKey from "@/create/encryption-key";
 import {
   useInvalidate,
-  useListParams,
   useRead,
   useSetTitle,
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { Badge, Group, List, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
-import { useMemo, useState } from "react";
-import { RowSelectionState } from "@tanstack/react-table";
+import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import ConfirmDelete from "@/components/confirm-delete";
 
@@ -30,10 +29,20 @@ const EncryptionKeysPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.EncryptionKeySortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "encryption-keys-table-v2",
+    sortKeys: Object.values(Types.EncryptionKeySortBy),
+  });
   const { data } = useRead("ListEncryptionKeys", params, {
     placeholderData: keepPreviousData,
   });
@@ -41,9 +50,6 @@ const EncryptionKeysPage = () => {
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
   );
-
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
 
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteEncryptionKeys", {
     onSuccess: (deleted) => {
@@ -65,10 +71,7 @@ const EncryptionKeysPage = () => {
         tableKey="encryption-keys-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -136,33 +139,14 @@ const EncryptionKeysPage = () => {
                 />
               ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
-            ),
-            id: Types.EncryptionKeySortBy.CreatedAt,
-            accessorKey: "created_at",
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.EncryptionKeySortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.EncryptionKeyEntity>(
+            Types.EncryptionKeySortBy,
+            { createdDescFirst: false },
+          ),
         ]}
       />
     ),
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
 
   return (

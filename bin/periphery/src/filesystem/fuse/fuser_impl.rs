@@ -1,6 +1,6 @@
 use cicada_client::{
   api::{
-    read::{FindNode, ListNodes},
+    read::{FindNode, FindNodeMetadata, ListNodes},
     write::{
       CreateNode, DeleteNode, UpdateNode, UpdateNodeData,
       UpdateNodeDataBytes,
@@ -69,16 +69,10 @@ impl Filesystem for FuseFs {
       return;
     }
     let ino = if ino == 1 { self.root.ino.0 } else { ino };
-    let nodes = match self.api.read(ListNodes {
-      filesystem: self.filesystem.clone(),
-      parent: ino,
-      // limit 0 ensures the full list
-      terms: Vec::new(),
-      limit: Some(0),
-      page: None,
-      sort_by: Default::default(),
-      sort_desc: None,
-    }) {
+    let nodes = match self
+      .api
+      .read(ListNodes::all(self.filesystem.clone(), ino))
+    {
       Ok(node) => node,
       Err(e) => {
         debug!(
@@ -132,14 +126,18 @@ impl Filesystem for FuseFs {
       reply.error(Errno::ENOENT);
       return;
     };
-    let attr = match self.api.read(FindNode::with_parent_name(
-      self.filesystem.clone(),
-      parent,
-      name,
-      self.interpolated,
-      self.environments.clone(),
-    )) {
-      Ok(node) => self.node_to_file_attr(node),
+    // Attributes only: the metadata read sizes the file (after
+    // interpolation on an interpolated mount) without its contents.
+    let attr = match self.api.read(
+      FindNodeMetadata::with_parent_name(
+        self.filesystem.clone(),
+        parent,
+        name,
+        self.interpolated,
+        self.environments.clone(),
+      ),
+    ) {
+      Ok(node) => self.item_to_file_attr(&node),
       Err(e) => {
         debug!(
           "LOOKUP FAILED: Could not find node | Parent: {parent} | Name: {name} | {e:#}"
@@ -155,7 +153,7 @@ impl Filesystem for FuseFs {
     &self,
     req: &fuser::Request,
     INodeNo(ino): INodeNo,
-    _fh: Option<FileHandle>,
+    fh: Option<FileHandle>,
     reply: fuser::ReplyAttr,
   ) {
     if !self.check_access(req, false) {
@@ -169,13 +167,20 @@ impl Filesystem for FuseFs {
       reply.attr(&FuseFs::TTL, &self.root);
       return;
     }
-    let attr = match self.api.read(FindNode::with_inode(
+    // fstat on an open file: the snapshot it reads from is what
+    // it should be sized by, and costs no fetch.
+    if let Some(node) = fh.and_then(|fh| self.handle_node(fh)) {
+      reply.attr(&FuseFs::TTL, &self.node_to_file_attr(&node));
+      return;
+    }
+    // No handle (`ls -l`, `stat`): attributes only, see lookup.
+    let attr = match self.api.read(FindNodeMetadata::with_inode(
       self.filesystem.clone(),
       ino,
       self.interpolated,
       self.environments.clone(),
     )) {
-      Ok(node) => self.node_to_file_attr(node),
+      Ok(node) => self.item_to_file_attr(&node),
       Err(e) => {
         debug!(
           "GETATTR FAILED: Could not find node | inode: {ino} | {e:#}"
@@ -191,7 +196,7 @@ impl Filesystem for FuseFs {
     &self,
     req: &fuser::Request,
     INodeNo(ino): INodeNo,
-    _fh: FileHandle,
+    fh: FileHandle,
     offset: u64,
     size: u32,
     _flags: OpenFlags,
@@ -209,22 +214,27 @@ impl Filesystem for FuseFs {
       reply.error(Errno::ENOENT);
       return;
     }
-    let node = match self.api.read(FindNode::with_inode(
-      self.filesystem.clone(),
-      ino,
-      self.interpolated,
-      self.environments.clone(),
-    )) {
-      Ok(node) => node,
-      Err(e) => {
-        debug!(
-          "READ FAILED: Could not find node | inode: {ino} | {e:#}"
-        );
-        reply.error(errno_for(&e, Errno::ENOENT));
-        return;
-      }
+    // The snapshot taken at open, fetched (once) when the handle
+    // has none: opened for writing, or dropped by a write since.
+    let node = match self.handle_node(fh) {
+      Some(node) => node,
+      None => match self.api.read(FindNode::with_inode(
+        self.filesystem.clone(),
+        ino,
+        self.interpolated,
+        self.environments.clone(),
+      )) {
+        Ok(node) => self.cache_node(fh, node),
+        Err(e) => {
+          debug!(
+            "READ FAILED: Could not find node | inode: {ino} | {e:#}"
+          );
+          reply.error(errno_for(&e, Errno::ENOENT));
+          return;
+        }
+      },
     };
-    match node.data {
+    match &node.data {
       Some(data) => {
         // Reply with exactly the requested range. The kernel reads
         // in chunks, so replying with the full contents corrupts
@@ -247,10 +257,11 @@ impl Filesystem for FuseFs {
     &self,
     req: &fuser::Request,
     INodeNo(ino): INodeNo,
-    _flags: OpenFlags,
+    flags: OpenFlags,
     reply: ReplyOpen,
   ) {
-    if !self.check_access(req, false) {
+    let writing = !matches!(flags.acc_mode(), OpenAccMode::O_RDONLY);
+    if !self.check_access(req, writing) {
       debug!("DENY OPEN to {}", req.uid());
       reply.error(Errno::EACCES);
       return;
@@ -261,14 +272,18 @@ impl Filesystem for FuseFs {
       reply.opened(FileHandle(0), FopenFlags::empty());
       return;
     }
-    // Verify the node exists
+    // Verifies the node exists, and is the one fetch a read-only
+    // open pays: every read of this handle is served from it.
     match self.api.read(FindNode::with_inode(
       self.filesystem.clone(),
       ino,
       self.interpolated,
       self.environments.clone(),
     )) {
-      Ok(_) => reply.opened(FileHandle(0), FopenFlags::empty()),
+      Ok(node) => {
+        let fh = self.open_handle(ino, (!writing).then_some(node));
+        reply.opened(fh, FopenFlags::empty());
+      }
       Err(e) => {
         debug!(
           "OPEN FAILED: Could not find node | inode: {ino} | {e:#}"
@@ -276,6 +291,32 @@ impl Filesystem for FuseFs {
         reply.error(errno_for(&e, Errno::ENOENT));
       }
     }
+  }
+
+  fn flush(
+    &self,
+    _req: &fuser::Request,
+    _ino: INodeNo,
+    _fh: FileHandle,
+    _lock_owner: LockOwner,
+    reply: ReplyEmpty,
+  ) {
+    // Writes go straight to Core: nothing buffered to flush.
+    reply.ok();
+  }
+
+  fn release(
+    &self,
+    _req: &fuser::Request,
+    _ino: INodeNo,
+    fh: FileHandle,
+    _flags: OpenFlags,
+    _lock_owner: Option<LockOwner>,
+    _flush: bool,
+    reply: ReplyEmpty,
+  ) {
+    self.close_handle(fh);
+    reply.ok();
   }
 
   // =======
@@ -316,12 +357,15 @@ impl Filesystem for FuseFs {
       ..Default::default()
     }) {
       Ok(node) => {
-        let attr = self.node_to_file_attr(node);
+        let attr = self.node_to_file_attr(&node);
+        // Created empty: the snapshot is exact until a write
+        // drops it.
+        let fh = self.open_handle(node.inode, Some(node));
         reply.created(
           &FuseFs::TTL,
           &attr,
           self.generation,
-          FileHandle(0),
+          fh,
           FopenFlags::empty(),
         );
       }
@@ -366,7 +410,7 @@ impl Filesystem for FuseFs {
       ..Default::default()
     }) {
       Ok(node) => {
-        let attr = self.node_to_file_attr(node);
+        let attr = self.node_to_file_attr(&node);
         reply.entry(&FuseFs::TTL, &attr, self.generation);
       }
       Err(e) => {
@@ -406,7 +450,10 @@ impl Filesystem for FuseFs {
       environments: self.environments.clone(),
       ..Default::default()
     }) {
-      Ok(_) => reply.written(data.len() as u32),
+      Ok(_) => {
+        self.invalidate(ino);
+        reply.written(data.len() as u32);
+      }
       Err(e) => {
         error!(
           "WRITE FAILED: Could not update node data | inode: {ino} | {e:#}"
@@ -445,11 +492,13 @@ impl Filesystem for FuseFs {
       return;
     }
 
-    let node = match self.api.read(FindNode::with_inode(
+    // Only the id is needed up front: the contents are fetched
+    // when a truncate actually rewrites them.
+    let node = match self.api.read(FindNodeMetadata::with_inode(
       self.filesystem.clone(),
       ino,
-      self.interpolated,
-      self.environments.clone(),
+      false,
+      Vec::new(),
     )) {
       Ok(node) => node,
       Err(e) => {
@@ -479,7 +528,22 @@ impl Filesystem for FuseFs {
 
     // Handle truncate
     if let Some(new_size) = size {
-      let mut current = node.data.unwrap_or_default().into_bytes();
+      let current = match self.api.read(FindNode::with_inode(
+        self.filesystem.clone(),
+        ino,
+        self.interpolated,
+        self.environments.clone(),
+      )) {
+        Ok(node) => node.data.unwrap_or_default(),
+        Err(e) => {
+          debug!(
+            "SETATTR FAILED: Could not read node for truncate | inode: {ino} | {e:#}"
+          );
+          reply.error(errno_for(&e, Errno::ENOENT));
+          return;
+        }
+      };
+      let mut current = current.into_bytes();
       current.truncate(new_size as usize);
       let truncated = match String::from_utf8(current) {
         Ok(s) => s,
@@ -499,7 +563,8 @@ impl Filesystem for FuseFs {
         ..Default::default()
       }) {
         Ok(node) => {
-          let attr = self.node_to_file_attr(node);
+          self.invalidate(ino);
+          let attr = self.node_to_file_attr(&node);
           reply.attr(&FuseFs::TTL, &attr);
           return;
         }
@@ -513,15 +578,15 @@ impl Filesystem for FuseFs {
       }
     }
 
-    // Re-read updated node for the response
-    match self.api.read(FindNode::with_inode(
+    // Re-read the updated attributes for the response
+    match self.api.read(FindNodeMetadata::with_inode(
       self.filesystem.clone(),
       ino,
       self.interpolated,
       self.environments.clone(),
     )) {
       Ok(node) => {
-        let attr = self.node_to_file_attr(node);
+        let attr = self.item_to_file_attr(&node);
         reply.attr(&FuseFs::TTL, &attr);
       }
       Err(e) => {
@@ -585,13 +650,16 @@ impl Filesystem for FuseFs {
       reply.error(Errno::EINVAL);
       return;
     };
-    let node = match self.api.read(FindNode::with_parent_name(
-      self.filesystem.clone(),
-      parent,
-      name,
-      self.interpolated,
-      self.environments.clone(),
-    )) {
+    // Only the id is needed: no contents, no interpolation.
+    let node = match self.api.read(
+      FindNodeMetadata::with_parent_name(
+        self.filesystem.clone(),
+        parent,
+        name,
+        false,
+        Vec::new(),
+      ),
+    ) {
       Ok(node) => node,
       Err(e) => {
         debug!(
@@ -650,13 +718,16 @@ impl FuseFs {
       reply.error(Errno::EINVAL);
       return;
     };
-    let node = match self.api.read(FindNode::with_parent_name(
-      self.filesystem.clone(),
-      parent,
-      name,
-      self.interpolated,
-      self.environments.clone(),
-    )) {
+    // Only the id is needed: no contents, no interpolation.
+    let node = match self.api.read(
+      FindNodeMetadata::with_parent_name(
+        self.filesystem.clone(),
+        parent,
+        name,
+        false,
+        Vec::new(),
+      ),
+    ) {
       Ok(node) => node,
       Err(e) => {
         debug!(

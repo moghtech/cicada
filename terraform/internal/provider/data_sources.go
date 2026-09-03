@@ -218,8 +218,7 @@ func (d *nodeDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	// An id lookup can land on an archived (soft-deleted) record,
 	// which must not read as live.
 	if node.Archived != nil {
-		res.Diagnostics.AddError("Node not found (archived)",
-			"The node "+node.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		archivedError("Node", node.Id, &res.Diagnostics)
 		return
 	}
 	m.Id = types.StringValue(node.Id)
@@ -294,8 +293,7 @@ func (d *secretDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	// An id lookup can land on an archived (soft-deleted) record,
 	// which must not read as live.
 	if secret.Archived != nil {
-		res.Diagnostics.AddError("Secret not found (archived)",
-			"The secret "+secret.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		archivedError("Secret", secret.Id, &res.Diagnostics)
 		return
 	}
 	m.fromApi(&secret)
@@ -507,8 +505,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	// land on an archived (soft-deleted) record, which must not read
 	// as live.
 	if key.Archived != nil {
-		res.Diagnostics.AddError("Encryption key not found (archived)",
-			"The encryption key "+key.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		archivedError("Encryption key", key.Id, &res.Diagnostics)
 		return
 	}
 	m.Id = types.StringValue(key.Id)
@@ -614,8 +611,7 @@ func (d *keyProviderDataSource) Read(ctx context.Context, req datasource.ReadReq
 	// land on an archived (soft-deleted) record, which must not read
 	// as live.
 	if provider.Archived != nil {
-		res.Diagnostics.AddError("Key provider not found (archived)",
-			"The key provider "+provider.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		archivedError("Key provider", provider.Id, &res.Diagnostics)
 		return
 	}
 	m.Id = types.StringValue(provider.Id)
@@ -721,8 +717,7 @@ func (d *secretProviderDataSource) Read(ctx context.Context, req datasource.Read
 	// land on an archived (soft-deleted) record, which must not read
 	// as live.
 	if provider.Archived != nil {
-		res.Diagnostics.AddError("Secret provider not found (archived)",
-			"The secret provider "+provider.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		archivedError("Secret provider", provider.Id, &res.Diagnostics)
 		return
 	}
 	m.Id = types.StringValue(provider.Id)
@@ -922,8 +917,7 @@ func (d *filesystemProviderDataSource) Read(ctx context.Context, req datasource.
 	// land on an archived (soft-deleted) record, which must not read
 	// as live.
 	if provider.Archived != nil {
-		res.Diagnostics.AddError("Filesystem provider not found (archived)",
-			"The filesystem provider "+provider.Id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
+		archivedError("Filesystem provider", provider.Id, &res.Diagnostics)
 		return
 	}
 	m.Id = types.StringValue(provider.Id)

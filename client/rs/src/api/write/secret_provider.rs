@@ -389,8 +389,8 @@ pub fn batch_restore_secret_providers() {}
 /// Batch restore archived secret providers. Admin only.
 /// Response: [BatchRestoreSecretProvidersResponse].
 ///
-/// Restores apply per id in order (see [RestoreSecretProvider]); a
-/// failure leaves the earlier restores in place.
+/// Restores apply per id in order (see [RestoreSecretProvider]),
+/// all or nothing: any failure rolls back the whole batch.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

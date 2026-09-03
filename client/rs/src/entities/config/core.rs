@@ -117,7 +117,7 @@ pub struct Env {
   pub cicada_oidc_additional_audiences: Option<Vec<String>>,
   /// Override `oidc_additional_audiences` from file
   pub cicada_oidc_additional_audiences_file: Option<PathBuf>,
-  /// Override `oidc_auto_redirect` from file
+  /// Override `oidc_auto_redirect`
   pub cicada_oidc_auto_redirect: Option<bool>,
 
   /// Override `github_oauth.enabled`
@@ -166,6 +166,8 @@ pub struct Env {
 
   /// Override `audit_read_dedupe_disabled`
   pub cicada_audit_read_dedupe_disabled: Option<bool>,
+  /// Override `audit_log_retention_days`
+  pub cicada_audit_log_retention_days: Option<u32>,
 
   /// Override `logging.level`
   pub cicada_logging_level: Option<LogLevel>,
@@ -353,6 +355,15 @@ pub struct CoreConfig {
   #[serde(default)]
   pub audit_read_dedupe_disabled: bool,
 
+  /// How many days audit log records are kept. Records older
+  /// than this are pruned by a background task, once at startup
+  /// and then hourly, in small batches. Deduped read records age
+  /// out by their first read (`created_at`) like every other row.
+  /// Set to `0` to keep records forever.
+  /// Default: `90`.
+  #[serde(default = "default_audit_log_retention_days")]
+  pub audit_log_retention_days: u32,
+
   // ===========
   // = Logging =
   // ===========
@@ -445,6 +456,10 @@ fn default_auth_rate_limit_window_seconds() -> u64 {
   15
 }
 
+fn default_audit_log_retention_days() -> u32 {
+  90
+}
+
 fn default_ssl_key_file() -> String {
   "/config/ssl/key.pem".to_string()
 }
@@ -484,6 +499,7 @@ impl Default for CoreConfig {
       cors_allow_credentials: Default::default(),
       session_allow_cross_site: Default::default(),
       audit_read_dedupe_disabled: Default::default(),
+      audit_log_retention_days: default_audit_log_retention_days(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       unsafe_unsanitized_startup_config: Default::default(),
@@ -536,6 +552,7 @@ impl CoreConfig {
       cors_allow_credentials: config.cors_allow_credentials,
       session_allow_cross_site: config.session_allow_cross_site,
       audit_read_dedupe_disabled: config.audit_read_dedupe_disabled,
+      audit_log_retention_days: config.audit_log_retention_days,
       ssl_enabled: config.ssl_enabled,
       ssl_key_file: config.ssl_key_file,
       ssl_cert_file: config.ssl_cert_file,

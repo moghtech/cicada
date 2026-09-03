@@ -1,0 +1,843 @@
+//! Symlink-safe filesystem primitives for the tmpfs targets.
+//!
+//! Periphery usually runs as root while the mount tree is owned by
+//! the mount uid, so anything it does *by path* is a race a mount
+//! user can win: swap a file — or any directory above it — for a
+//! symlink between the check and the use, and root follows the
+//! link out of the mount, overwriting, chowning, chmodding or
+//! reading whatever it points at (`/etc/shadow`, a sibling mount's
+//! secrets). Everything here resolves paths one component at a
+//! time relative to an open directory ([Dir]) with `O_NOFOLLOW` at
+//! every step, and then acts on the file descriptor, never on the
+//! name again. Relative paths are validated to plain components
+//! (no `..`, no root), so nothing can address outside the anchor
+//! directory either.
+
+use std::{
+  collections::{HashMap, hash_map::Entry},
+  ffi::{CStr, CString, OsStr, OsString},
+  fs::{File, Permissions},
+  io::{self, Read as _, Seek as _, SeekFrom, Write as _},
+  os::{
+    fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _},
+    unix::{
+      ffi::OsStrExt as _,
+      fs::{MetadataExt as _, PermissionsExt as _},
+    },
+  },
+  path::{Component, Path},
+};
+
+use anyhow::Context as _;
+
+/// Flags every open here carries: never follow a symlink at the
+/// final component, never leak the fd into a child.
+const BASE_FLAGS: i32 = libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+/// An open directory: the anchor every relative operation resolves
+/// against.
+pub(crate) struct Dir(File);
+
+/// What an entry is, without following symlinks: a symlink (or
+/// device, socket, ...) is `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+  Dir,
+  File,
+  Other,
+}
+
+fn cstr(name: &OsStr) -> io::Result<CString> {
+  CString::new(name.as_bytes()).map_err(|_| {
+    io::Error::new(
+      io::ErrorKind::InvalidInput,
+      "path contains a null byte",
+    )
+  })
+}
+
+/// A relative path may only step *down*: plain components, nothing
+/// else. Returns them in order.
+fn components(rel: &Path) -> io::Result<Vec<&OsStr>> {
+  rel
+    .components()
+    .map(|component| match component {
+      Component::Normal(name) => Ok(name),
+      other => Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("path component {other:?} is not allowed in {rel:?}"),
+      )),
+    })
+    .collect()
+}
+
+/// Whether the error says the final component is a symlink.
+pub(crate) fn is_symlink_error(e: &io::Error) -> bool {
+  e.raw_os_error() == Some(libc::ELOOP)
+}
+
+/// Whether the error says the path does not lead to an entry:
+/// nothing there, or a component above it is not a directory
+/// (which includes a symlink the walk refused to follow).
+fn is_absent(e: &io::Error) -> bool {
+  e.kind() == io::ErrorKind::NotFound
+    || is_symlink_error(e)
+    || e.raw_os_error() == Some(libc::ENOTDIR)
+}
+
+fn openat(
+  dir: &File,
+  name: &OsStr,
+  flags: i32,
+  mode: u32,
+) -> io::Result<File> {
+  let name = cstr(name)?;
+  let fd = unsafe {
+    libc::openat(
+      dir.as_raw_fd(),
+      name.as_ptr(),
+      flags | BASE_FLAGS,
+      mode as libc::c_uint,
+    )
+  };
+  if fd < 0 {
+    return Err(io::Error::last_os_error());
+  }
+  Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn check(result: libc::c_int) -> io::Result<()> {
+  if result < 0 {
+    Err(io::Error::last_os_error())
+  } else {
+    Ok(())
+  }
+}
+
+/// Whether this process bypasses file modes (effective uid 0).
+pub(crate) fn is_root() -> bool {
+  unsafe { libc::geteuid() == 0 }
+}
+
+impl Dir {
+  /// Opens `path` as a directory. This one path is resolved
+  /// normally — a configured mountpoint is operator controlled and
+  /// may legitimately go through a symlink — everything below it
+  /// is resolved without following any.
+  pub(crate) fn open(path: &Path) -> io::Result<Dir> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+      .read(true)
+      .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+      .open(path)
+      .map(Dir)
+  }
+
+  /// Opens the parent directory of a file target, returning it
+  /// with the target's name.
+  pub(crate) fn of_target(
+    path: &Path,
+  ) -> anyhow::Result<(Dir, &OsStr)> {
+    let name = path
+      .file_name()
+      .with_context(|| format!("{path:?} has no file name"))?;
+    let parent = path
+      .parent()
+      .filter(|parent| !parent.as_os_str().is_empty())
+      .unwrap_or(Path::new("."));
+    let dir = Dir::open(parent).with_context(|| {
+      format!("Failed to open directory {parent:?}")
+    })?;
+    Ok((dir, name))
+  }
+
+  pub(crate) fn as_file(&self) -> &File {
+    &self.0
+  }
+
+  /// Owner write access on this directory for an unprivileged
+  /// periphery, see [WriteHold].
+  pub(crate) fn hold_writable(&self) -> io::Result<WriteHold> {
+    WriteHold::hold(&self.0)
+  }
+
+  /// The directory at `rel` below this one (`""` is this one),
+  /// each component opened without following symlinks.
+  pub(crate) fn open_dir(&self, rel: &Path) -> io::Result<Dir> {
+    let mut dir = Dir(self.0.try_clone()?);
+    for name in components(rel)? {
+      dir = Dir(openat(
+        &dir.0,
+        name,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+      )?);
+    }
+    Ok(dir)
+  }
+
+  /// The file at `rel` below this one, opened with `flags` (and
+  /// `mode` when creating). A symlink at the final component
+  /// fails with `ELOOP` (see [is_symlink_error]), one higher up
+  /// with `ENOTDIR` / `ELOOP` from the directory walk.
+  pub(crate) fn open_file(
+    &self,
+    rel: &Path,
+    flags: i32,
+    mode: u32,
+  ) -> io::Result<File> {
+    let mut names = components(rel)?;
+    let Some(name) = names.pop() else {
+      return Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "empty file path",
+      ));
+    };
+    let parent =
+      self.open_dir(&names.iter().collect::<std::path::PathBuf>())?;
+    openat(&parent.0, name, flags, mode)
+  }
+
+  /// Creates `name` fresh (`O_EXCL`) with `mode`, for writing.
+  pub(crate) fn create_new(
+    &self,
+    name: &OsStr,
+    mode: u32,
+  ) -> io::Result<File> {
+    openat(
+      &self.0,
+      name,
+      libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+      mode,
+    )
+  }
+
+  /// The kind of the entry `name` (one component), symlinks not
+  /// followed. `NotFound` when there is none.
+  pub(crate) fn kind(&self, name: &OsStr) -> io::Result<Kind> {
+    let name = cstr(name)?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    check(unsafe {
+      libc::fstatat(
+        self.0.as_raw_fd(),
+        name.as_ptr(),
+        &mut stat,
+        libc::AT_SYMLINK_NOFOLLOW,
+      )
+    })?;
+    Ok(match stat.st_mode & libc::S_IFMT {
+      libc::S_IFDIR => Kind::Dir,
+      libc::S_IFREG => Kind::File,
+      _ => Kind::Other,
+    })
+  }
+
+  /// The entry names of this directory (`.` and `..` excluded),
+  /// read through the descriptor.
+  pub(crate) fn entries(&self) -> io::Result<Vec<OsString>> {
+    // fdopendir takes ownership of the descriptor: hand it a dup.
+    let fd = self.0.try_clone()?.into_raw_fd();
+    let dirp = unsafe { libc::fdopendir(fd) };
+    if dirp.is_null() {
+      let e = io::Error::last_os_error();
+      unsafe { libc::close(fd) };
+      return Err(e);
+    }
+    // The dup shares the original's offset.
+    unsafe { libc::rewinddir(dirp) };
+    let mut names = Vec::new();
+    let result = loop {
+      // readdir signals the end and an error the same way (NULL):
+      // errno tells them apart, so it is cleared first.
+      unsafe { *libc::__errno_location() = 0 };
+      let entry = unsafe { libc::readdir(dirp) };
+      if entry.is_null() {
+        let e = io::Error::last_os_error();
+        break match e.raw_os_error() {
+          Some(0) | None => Ok(()),
+          _ => Err(e),
+        };
+      }
+      let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }
+        .to_bytes();
+      if name != b"." && name != b".." {
+        names.push(OsStr::from_bytes(name).to_os_string());
+      }
+    };
+    unsafe { libc::closedir(dirp) };
+    result.map(|()| names)
+  }
+
+  pub(crate) fn mkdir(
+    &self,
+    name: &OsStr,
+    mode: u32,
+  ) -> io::Result<()> {
+    let name = cstr(name)?;
+    check(unsafe {
+      libc::mkdirat(
+        self.0.as_raw_fd(),
+        name.as_ptr(),
+        mode as libc::mode_t,
+      )
+    })
+  }
+
+  /// Removes the non-directory entry `name` (a symlink is removed,
+  /// never followed).
+  pub(crate) fn unlink(&self, name: &OsStr) -> io::Result<()> {
+    let name = cstr(name)?;
+    check(unsafe {
+      libc::unlinkat(self.0.as_raw_fd(), name.as_ptr(), 0)
+    })
+  }
+
+  fn rmdir(&self, name: &OsStr) -> io::Result<()> {
+    let name = cstr(name)?;
+    check(unsafe {
+      libc::unlinkat(
+        self.0.as_raw_fd(),
+        name.as_ptr(),
+        libc::AT_REMOVEDIR,
+      )
+    })
+  }
+
+  /// Removes the entry `name` whatever it is, recursing into a
+  /// directory through its descriptor (so a subdirectory swapped
+  /// for a symlink mid-way is unlinked, not descended into).
+  pub(crate) fn remove_all(&self, name: &OsStr) -> io::Result<()> {
+    match self.kind(name)? {
+      Kind::Dir => {
+        let dir = self.open_dir(Path::new(name))?;
+        // Emptying a read-only directory unprivileged needs its
+        // write bit; it is about to go, so nothing to put back.
+        let hold = dir.hold_writable()?;
+        for entry in dir.entries()? {
+          dir.remove_all(&entry)?;
+        }
+        self.rmdir(name)?;
+        hold.discard();
+        Ok(())
+      }
+      Kind::File | Kind::Other => self.unlink(name),
+    }
+  }
+
+  /// Renames the entry `name` to `new_name` under `to`, replacing
+  /// whatever is there (a symlink at the destination is replaced,
+  /// never followed).
+  pub(crate) fn rename(
+    &self,
+    name: &OsStr,
+    to: &Dir,
+    new_name: &OsStr,
+  ) -> io::Result<()> {
+    let name = cstr(name)?;
+    let new_name = cstr(new_name)?;
+    check(unsafe {
+      libc::renameat(
+        self.0.as_raw_fd(),
+        name.as_ptr(),
+        to.0.as_raw_fd(),
+        new_name.as_ptr(),
+      )
+    })
+  }
+}
+
+/// Sets ownership and permissions through the descriptor, skipping
+/// the syscalls when they already match. The idempotence matters
+/// beyond efficiency: chown and chmod fire inotify IN_ATTRIB even
+/// when nothing changed, and apply asserts owner / perm on every
+/// node every sync — done unconditionally, every sync would wake
+/// the local change watcher ([super::super::watch]) and re-sync in
+/// a loop, forever.
+pub(crate) fn set_owner_perm(
+  file: &File,
+  uid: u32,
+  gid: u32,
+  perm: u32,
+) -> anyhow::Result<()> {
+  let metadata =
+    file.metadata().context("Failed to read file metadata")?;
+  if metadata.uid() != uid || metadata.gid() != gid {
+    std::os::unix::fs::fchown(file, Some(uid), Some(gid))
+      .with_context(|| format!("Failed to set owner {uid}:{gid}"))?;
+  }
+  if metadata.mode() & 0o7777 != perm {
+    file
+      .set_permissions(std::fs::Permissions::from_mode(perm))
+      .with_context(|| {
+        format!("Failed to set permissions {perm:o}")
+      })?;
+  }
+  Ok(())
+}
+
+/// Owner write access held on a file or directory, for an
+/// unprivileged periphery.
+///
+/// Root ignores mode bits. Without root, the read-only modes of an
+/// ro mount (0555 directories, 0444 files) lock periphery out of
+/// its own tree: it cannot create, remove or rename entries in such
+/// a directory, nor write such a file in place. Owning the inode is
+/// enough to chmod it through a descriptor, so the owner write bit
+/// is lifted for the duration of the write and the mode put back on
+/// [WriteHold::release] — or on drop, so a failed step leaves
+/// nothing writable behind. As root, or when the write bit is
+/// already set, a hold does nothing at all: it is only ever taken
+/// for a write that is going to happen, since an in-sync pass must
+/// not touch anything (see [set_owner_perm]).
+pub(crate) struct WriteHold(Option<(File, u32)>);
+
+impl WriteHold {
+  pub(crate) fn hold(file: &File) -> io::Result<WriteHold> {
+    if is_root() {
+      return Ok(WriteHold(None));
+    }
+    let mode = file.metadata()?.mode() & 0o7777;
+    if mode & 0o200 != 0 {
+      return Ok(WriteHold(None));
+    }
+    let file = file.try_clone()?;
+    file.set_permissions(Permissions::from_mode(mode | 0o200))?;
+    Ok(WriteHold(Some((file, mode))))
+  }
+
+  /// Puts the mode back.
+  pub(crate) fn release(mut self) -> io::Result<()> {
+    self.restore()
+  }
+
+  /// Keeps the lifted mode: the inode is gone, or the caller just
+  /// asserted its final mode.
+  pub(crate) fn discard(mut self) {
+    self.0 = None;
+  }
+
+  fn restore(&mut self) -> io::Result<()> {
+    match self.0.take() {
+      Some((file, mode)) => {
+        file.set_permissions(Permissions::from_mode(mode))
+      }
+      None => Ok(()),
+    }
+  }
+}
+
+impl Drop for WriteHold {
+  fn drop(&mut self) {
+    if let Err(e) = self.restore() {
+      warn!("[TMPFS] Failed to put back a read-only mode | {e}");
+    }
+  }
+}
+
+/// The directories a sync step writes into, each held writable
+/// (see [WriteHold]) from its first write until the step ends, so
+/// a directory receiving many entries is lifted once, and a step
+/// that fails half way puts every mode back on drop.
+#[derive(Default)]
+pub(crate) struct WriteHolds(HashMap<(u64, u64), WriteHold>);
+
+impl WriteHolds {
+  pub(crate) fn hold(&mut self, dir: &Dir) -> io::Result<()> {
+    let metadata = dir.0.metadata()?;
+    if let Entry::Vacant(entry) =
+      self.0.entry((metadata.dev(), metadata.ino()))
+    {
+      entry.insert(dir.hold_writable()?);
+    }
+    Ok(())
+  }
+
+  pub(crate) fn release(self) -> io::Result<()> {
+    for (_, hold) in self.0 {
+      hold.release()?;
+    }
+    Ok(())
+  }
+}
+
+/// The temp name a file is staged under before the rename into
+/// place. Matches [super::is_scratch]: never pushed, and — for rw
+/// mounts — never pruned out from under a concurrent write.
+fn staging_name(name: &OsStr) -> OsString {
+  let mut tmp = OsString::from(".");
+  tmp.push(name);
+  tmp.push(".cicada-sync");
+  tmp
+}
+
+/// Writes `data` to the regular file `name` in `dir`, owned by
+/// `uid:gid` with mode `perm`, and returns whether the contents
+/// changed.
+///
+/// An existing file is rewritten in place (truncate + write), so
+/// its inode — and any bind mount of it into a container — is
+/// preserved; readers may briefly observe a truncated file. An
+/// unprivileged periphery rewrites its read-only files in place
+/// too, see [rewrite_read_only]. A missing file is created
+/// atomically, see [replace].
+///
+/// Never follows symlinks: a symlink at `name` is an error (the
+/// caller's prune removes it; a race after that loses), and the
+/// descriptor opened is the one that gets read, written, chowned
+/// and chmodded.
+pub(crate) fn write_preserving_inode(
+  dir: &Dir,
+  name: &OsStr,
+  data: &[u8],
+  uid: u32,
+  gid: u32,
+  perm: u32,
+) -> anyhow::Result<bool> {
+  match dir.open_file(Path::new(name), libc::O_RDWR, 0) {
+    Ok(mut file) => {
+      let changed = rewrite(&mut file, name, data)?;
+      set_owner_perm(&file, uid, gid, perm).with_context(|| {
+        format!("Failed to set owner / mode of {name:?}")
+      })?;
+      Ok(changed)
+    }
+    Err(e) if is_symlink_error(&e) => Err(anyhow::anyhow!(
+      "{name:?} is a symlink, refusing to write through it"
+    )),
+    // Unprivileged and no write bit: periphery's own read-only
+    // file is still rewritten in place. One that is not its to
+    // chmod is replaced instead.
+    Err(e)
+      if e.kind() == io::ErrorKind::PermissionDenied
+        && !is_root() =>
+    {
+      match rewrite_read_only(dir, name, data, uid, gid, perm)? {
+        Some(changed) => Ok(changed),
+        None => replace(dir, name, data, uid, gid, perm),
+      }
+    }
+    // Not there, or not writable in place: replace by rename,
+    // which never follows a symlink either.
+    Err(e)
+      if matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+      ) =>
+    {
+      replace(dir, name, data, uid, gid, perm)
+    }
+    Err(e) => {
+      Err(e).with_context(|| format!("Failed to open {name:?}"))
+    }
+  }
+}
+
+/// The contents of the open regular file `name`, read to the end.
+fn contents(
+  file: &mut File,
+  name: &OsStr,
+) -> anyhow::Result<Vec<u8>> {
+  let metadata = file
+    .metadata()
+    .with_context(|| format!("Failed to stat {name:?}"))?;
+  if !metadata.is_file() {
+    return Err(anyhow::anyhow!(
+      "{name:?} is not a regular file, refusing to write it"
+    ));
+  }
+  let mut current = Vec::with_capacity(metadata.len() as usize);
+  file
+    .read_to_end(&mut current)
+    .with_context(|| format!("Failed to read {name:?}"))?;
+  Ok(current)
+}
+
+/// Rewrites the open file `name` in place when its contents differ
+/// from `data`, and returns whether they did.
+fn rewrite(
+  file: &mut File,
+  name: &OsStr,
+  data: &[u8],
+) -> anyhow::Result<bool> {
+  if contents(file, name)? == data {
+    return Ok(false);
+  }
+  // The read left the cursor at the end; truncation does not
+  // move it back.
+  file
+    .set_len(0)
+    .and_then(|()| file.seek(SeekFrom::Start(0)))
+    .and_then(|_| file.write_all(data))
+    .with_context(|| format!("Failed to write {name:?}"))?;
+  Ok(true)
+}
+
+/// [rewrite] for a file periphery owns but has no write bit on
+/// (an ro mount, or a read-only perm), unprivileged. Compared
+/// through a read handle first, so an unchanged file is not
+/// touched at all (see [set_owner_perm] on why that matters); the
+/// owner write bit is lifted only to rewrite one that differs, and
+/// the exact mode asserted right after. `None` when the file is not
+/// periphery's to chmod, or cannot even be read.
+fn rewrite_read_only(
+  dir: &Dir,
+  name: &OsStr,
+  data: &[u8],
+  uid: u32,
+  gid: u32,
+  perm: u32,
+) -> anyhow::Result<Option<bool>> {
+  let rel = Path::new(name);
+  let Ok(mut file) = dir.open_file(rel, libc::O_RDONLY, 0) else {
+    return Ok(None);
+  };
+  if contents(&mut file, name)? == data {
+    set_owner_perm(&file, uid, gid, perm).with_context(|| {
+      format!("Failed to set owner / mode of {name:?}")
+    })?;
+    return Ok(Some(false));
+  }
+  let Ok(hold) = WriteHold::hold(&file) else {
+    return Ok(None);
+  };
+  let mut file = dir
+    .open_file(rel, libc::O_WRONLY | libc::O_TRUNC, 0)
+    .with_context(|| format!("Failed to open {name:?}"))?;
+  file
+    .write_all(data)
+    .with_context(|| format!("Failed to write {name:?}"))?;
+  set_owner_perm(&file, uid, gid, perm).with_context(|| {
+    format!("Failed to set owner / mode of {name:?}")
+  })?;
+  hold.discard();
+  Ok(Some(true))
+}
+
+/// Creates `name` atomically: written to a private (0600) temp
+/// file alongside, owner / mode applied, then renamed into place,
+/// so readers never observe partial contents. A plain
+/// `std::fs::write` would create at 0644 & ~umask, leaving secret
+/// contents world readable until the mode is applied.
+fn replace(
+  dir: &Dir,
+  name: &OsStr,
+  data: &[u8],
+  uid: u32,
+  gid: u32,
+  perm: u32,
+) -> anyhow::Result<bool> {
+  let tmp = staging_name(name);
+  // A file already at the temp name is a stale temp from a
+  // crashed run: removed, and the create retried once.
+  let mut file = match dir.create_new(&tmp, 0o600) {
+    Ok(file) => file,
+    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+      dir.unlink(&tmp).with_context(|| {
+        format!("Failed to remove stale temp file {tmp:?}")
+      })?;
+      dir
+        .create_new(&tmp, 0o600)
+        .with_context(|| format!("Failed to create {tmp:?}"))?
+    }
+    Err(e) => {
+      return Err(e)
+        .with_context(|| format!("Failed to create {tmp:?}"));
+    }
+  };
+  file
+    .write_all(data)
+    .with_context(|| format!("Failed to write {tmp:?}"))?;
+  set_owner_perm(&file, uid, gid, perm).with_context(|| {
+    format!("Failed to set owner / mode of {tmp:?}")
+  })?;
+  dir.rename(&tmp, dir, name).with_context(|| {
+    format!("Failed to rename {tmp:?} to {name:?}")
+  })?;
+  Ok(true)
+}
+
+/// Reads the regular file `name` in `dir` without following a
+/// symlink at any component. `Ok(None)` when there is no regular
+/// file there.
+pub(crate) fn read_file(
+  dir: &Dir,
+  name: &Path,
+) -> anyhow::Result<Option<(u32, Vec<u8>)>> {
+  let mut file = match dir.open_file(name, libc::O_RDONLY, 0) {
+    Ok(file) => file,
+    Err(e) if is_absent(&e) => return Ok(None),
+    Err(e) => {
+      return Err(e)
+        .with_context(|| format!("Failed to open {name:?}"));
+    }
+  };
+  let metadata = file
+    .metadata()
+    .with_context(|| format!("Failed to stat {name:?}"))?;
+  if !metadata.is_file() {
+    return Ok(None);
+  }
+  let mut data = Vec::with_capacity(metadata.len() as usize);
+  file
+    .read_to_end(&mut data)
+    .with_context(|| format!("Failed to read {name:?}"))?;
+  Ok(Some((metadata.mode() & 0o777, data)))
+}
+
+/// Truncates the regular file `name` in `dir` to zero length,
+/// keeping its inode. A symlink is left alone (and reported).
+pub(crate) fn truncate_file(
+  dir: &Dir,
+  name: &OsStr,
+) -> anyhow::Result<()> {
+  let rel = Path::new(name);
+  let flags = libc::O_WRONLY | libc::O_TRUNC;
+  match dir.open_file(rel, flags, 0) {
+    Ok(_) => Ok(()),
+    // Unprivileged, a read-only file (an ro mount) is truncated
+    // with its owner write bit lifted, and put back after.
+    Err(e)
+      if e.kind() == io::ErrorKind::PermissionDenied
+        && !is_root() =>
+    {
+      dir
+        .open_file(rel, libc::O_RDONLY, 0)
+        .and_then(|file| WriteHold::hold(&file))
+        .and_then(|hold| {
+          dir.open_file(rel, flags, 0)?;
+          hold.release()
+        })
+    }
+    Err(e) => Err(e),
+  }
+  .with_context(|| format!("Failed to truncate {name:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::PathBuf;
+
+  use super::*;
+
+  fn temp_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir()
+      .join(format!("cicada-fs-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    root
+  }
+
+  #[test]
+  fn never_follows_symlinks_at_any_component() {
+    let root = temp_root("symlinks");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(outside.join("dir")).unwrap();
+    std::fs::write(outside.join("dir/secret"), "secret").unwrap();
+    std::fs::write(outside.join("target"), "target").unwrap();
+    let mount = root.join("mount");
+    std::fs::create_dir(&mount).unwrap();
+    std::os::unix::fs::symlink(
+      outside.join("target"),
+      mount.join("link"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+      outside.join("dir"),
+      mount.join("dirlink"),
+    )
+    .unwrap();
+    let dir = Dir::open(&mount).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+
+    // A symlink at the final component is refused, not written
+    // through.
+    let err = write_preserving_inode(
+      &dir,
+      OsStr::new("link"),
+      b"x",
+      uid,
+      gid,
+      0o600,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("symlink"), "{err:#}");
+    assert_eq!(
+      std::fs::read(outside.join("target")).unwrap(),
+      b"target"
+    );
+    assert_eq!(dir.kind(OsStr::new("link")).unwrap(), Kind::Other);
+
+    // Nor one higher up: the directory walk stops at it.
+    assert!(dir.open_dir(Path::new("dirlink")).is_err());
+    assert!(
+      dir
+        .open_file(Path::new("dirlink/secret"), libc::O_RDONLY, 0)
+        .is_err()
+    );
+    assert_eq!(
+      read_file(&dir, Path::new("dirlink/secret")).unwrap(),
+      None
+    );
+    assert_eq!(read_file(&dir, Path::new("link")).unwrap(), None);
+
+    // Removal unlinks the link itself.
+    dir.remove_all(OsStr::new("dirlink")).unwrap();
+    assert!(outside.join("dir/secret").exists());
+    assert!(!mount.join("dirlink").exists());
+
+    // Paths cannot step out of the anchor.
+    assert!(dir.open_dir(Path::new("../outside")).is_err());
+    assert!(dir.open_file(Path::new("/etc/hostname"), 0, 0).is_err());
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn write_preserving_inode_keeps_inode_and_creates_privately() {
+    let root = temp_root("write");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let name = OsStr::new("file");
+
+    assert!(
+      write_preserving_inode(&dir, name, b"v1", uid, gid, 0o600)
+        .unwrap()
+    );
+    let metadata = root.join("file").metadata().unwrap();
+    assert_eq!(metadata.mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read(root.join("file")).unwrap(), b"v1");
+    assert!(dir.entries().unwrap() == vec![OsString::from("file")]);
+
+    // Same contents: untouched. Changed: rewritten in place.
+    assert!(
+      !write_preserving_inode(&dir, name, b"v1", uid, gid, 0o600)
+        .unwrap()
+    );
+    assert!(
+      write_preserving_inode(&dir, name, b"v2", uid, gid, 0o640)
+        .unwrap()
+    );
+    let after = root.join("file").metadata().unwrap();
+    assert_eq!(after.ino(), metadata.ino());
+    assert_eq!(after.mode() & 0o777, 0o640);
+    assert_eq!(std::fs::read(root.join("file")).unwrap(), b"v2");
+
+    // A stale staging file is replaced.
+    std::fs::write(root.join(".other.cicada-sync"), "stale").unwrap();
+    write_preserving_inode(
+      &dir,
+      OsStr::new("other"),
+      b"o",
+      uid,
+      gid,
+      0o644,
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(root.join("other")).unwrap(), b"o");
+    assert!(!root.join(".other.cicada-sync").exists());
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+}

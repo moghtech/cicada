@@ -70,6 +70,17 @@ async fn app() -> mogh_error::Result<()> {
         .instrument(info_span!("DeviceLastSeenFlush")),
     );
 
+    // Prune audit log records past the retention window, once now
+    // and then hourly. Zero days keeps the trail forever.
+    if config.audit_log_retention_days > 0 {
+      tokio::spawn(
+        crate::api::audit::prune_loop(
+          config.audit_log_retention_days,
+        )
+        .instrument(info_span!("AuditLogPrune")),
+      );
+    }
+
     mogh_error::Ok(())
   }
   .instrument(startup_span)

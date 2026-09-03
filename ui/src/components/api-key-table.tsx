@@ -1,15 +1,10 @@
 import { TablePagination } from "./pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
-import {
-  useInvalidate,
-  useListParams,
-  useRead,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
-import { useMemo, useState } from "react";
-import { RowSelectionState } from "@tanstack/react-table";
+import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import { Group, List, Stack, Text } from "@mantine/core";
 import CreateApiKey from "@/create/api-key";
@@ -21,10 +16,20 @@ export interface ApiKeyTableProps {}
 export default function ApiKeyTable({}: ApiKeyTableProps) {
   const inv = useInvalidate();
 
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.ApiKeySortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "api-key-table-v2",
+    sortKeys: Object.values(Types.ApiKeySortBy),
+  });
   const { data } = useRead("ListApiKeys", params, {
     placeholderData: keepPreviousData,
   });
@@ -32,14 +37,6 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
   const byId = useMemo(
     () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
     [data],
-  );
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  // Drop ids whose keys are gone from the listing (paged or
-  // searched away). The confirm modal's info list renders them by
-  // byId lookup.
-  const selectedIds = useMemo(
-    () => Object.keys(selected).filter((id) => byId?.[id]),
-    [selected, byId],
   );
 
   const { mutate: update } = useWrite("UpdateApiKey", {
@@ -68,10 +65,7 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
         tableKey="api-key-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -113,38 +107,11 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
               <ExpiresIn expires_at={row.original.expires_at} />
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Created At"
-                sortDescFirst
-              />
-            ),
-            id: Types.ApiKeySortBy.CreatedAt,
-            accessorKey: "created_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.ApiKeySortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.ApiKeyRecord>(Types.ApiKeySortBy),
         ]}
       />
     ),
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
 
   return (

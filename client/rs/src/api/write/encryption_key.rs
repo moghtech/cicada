@@ -333,8 +333,8 @@ pub type DeleteEncryptionKeyResponse = EncryptionKeyEntity;
 pub fn batch_delete_encryption_keys() {}
 
 /// Batch delete encryption keys, with the same archive-before-delete
-/// semantics as [DeleteEncryptionKey] applied to each key.
-/// Response: [BatchDeleteEncryptionKeysResponse].
+/// semantics as [DeleteEncryptionKey] applied to each key. Admin
+/// only. Response: [BatchDeleteEncryptionKeysResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -413,8 +413,9 @@ pub fn batch_restore_encryption_keys() {}
 ///
 /// Restores apply per id in order (see [RestoreEncryptionKey],
 /// including the provider-must-be-active rule and best-effort
-/// initialization); a failure leaves the earlier restores in
-/// place.
+/// initialization), all or nothing: any failure rolls back the
+/// whole batch, and the restored keys initialize only once it
+/// committed.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

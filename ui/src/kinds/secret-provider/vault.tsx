@@ -1,5 +1,5 @@
 import { TextInput } from "@mantine/core";
-import { InfoRow } from "@/encryption-key";
+import { InfoRow } from "@/components/info-row";
 import { CredentialInfo, type SecretProviderKindModule } from ".";
 
 /** Everything HashiCorp Vault / OpenBao specific in the frontend:

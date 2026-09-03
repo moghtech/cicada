@@ -2,18 +2,12 @@ import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import ConfirmDelete from "@/components/confirm-delete";
 import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
-import {
-  useInvalidate,
-  useListParams,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import { Badge, Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import { RowSelectionState } from "@tanstack/react-table";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
 import CreateDevice from "@/create/device";
@@ -22,10 +16,20 @@ export default function DevicesPage() {
   useSetTitle("Devices");
 
   const inv = useInvalidate();
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.DeviceSortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "devices-table-v2",
+    sortKeys: Object.values(Types.DeviceSortBy),
+  });
   const { data } = useRead("ListDevices", params, {
     placeholderData: keepPreviousData,
   });
@@ -35,8 +39,6 @@ export default function DevicesPage() {
       Object.fromEntries(data.map((device) => [device.id, device.name])),
     [data],
   );
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteDevices", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -65,10 +67,7 @@ export default function DevicesPage() {
         tableKey="devices-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -137,38 +136,11 @@ export default function DevicesPage() {
               />
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Created At"
-                sortDescFirst
-              />
-            ),
-            id: Types.DeviceSortBy.CreatedAt,
-            accessorKey: "created_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.DeviceSortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.DeviceRecord>(Types.DeviceSortBy),
         ]}
       />
     ),
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
   return (
     <>

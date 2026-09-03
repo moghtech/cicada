@@ -83,14 +83,8 @@ pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
         // limit 0 = the full list: mount resolution needs every
         // filesystem, never a default-sized page.
         match crate::api(transport)
-          .read(ListFilesystems {
-            terms: Vec::new(),
-            limit: Some(0),
-            page: None,
-            sort_by: Default::default(),
-            sort_desc: None,
-            provider: None,
-          }) {
+          .read(ListFilesystems::all())
+        {
           Ok(filesystems) => break filesystems,
           Err(e) => {
             if crate::api::core_unreachable(&e) {

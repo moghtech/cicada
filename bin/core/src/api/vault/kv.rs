@@ -947,7 +947,7 @@ pub(crate) use test_suite::vault_kv_suite;
 /// is private to `api::vault`.
 #[cfg(test)]
 mod test_suite {
-  use axum::body::to_bytes;
+  use axum::{body::to_bytes, http::HeaderMap};
   use cicada_client::api::write::{CreateEnvironment, CreateUser};
   use serde_json::Value;
 
@@ -1331,6 +1331,225 @@ mod test_suite {
       err_status(delete_metadata(&admin, "kv-env/app/db").await),
       StatusCode::NOT_FOUND,
     );
+
+    // delete/ (soft delete) only accepts the current version — an
+    // old version is refused — and archives the whole secret;
+    // destroy/ removes old versions permanently and refuses the
+    // current one.
+    for value in ["v1", "v2", "v3"] {
+      body_json(
+        put(&admin, "kv-env/app/token", write_body(value)).await,
+      )
+      .await;
+    }
+    let versions = |versions: &str| {
+      Bytes::from(format!(r#"{{"versions": {versions}}}"#))
+    };
+    assert_eq!(
+      err_status(
+        delete_versions(
+          Extension(admin.clone()),
+          Path(String::from("kv-env/app/token")),
+          versions("[1]"),
+        )
+        .await,
+      ),
+      StatusCode::BAD_REQUEST,
+    );
+    assert_eq!(
+      err_status(
+        destroy(
+          Method::POST,
+          Extension(admin.clone()),
+          Path(String::from("kv-env/app/token")),
+          versions("[3]"),
+        )
+        .await,
+      ),
+      StatusCode::BAD_REQUEST,
+    );
+    let res = ok(
+      destroy(
+        Method::POST,
+        Extension(admin.clone()),
+        Path(String::from("kv-env/app/token")),
+        versions(r#"[1, "2"]"#),
+      )
+      .await,
+    );
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    for version in [1, 2] {
+      assert_eq!(
+        err_status(
+          get(&admin, "kv-env/app/token", Some(version)).await
+        ),
+        StatusCode::NOT_FOUND,
+        "destroyed version {version}",
+      );
+    }
+    let body =
+      body_json(get(&admin, "kv-env/app/token", Some(3)).await).await;
+    assert_eq!(body["data"]["data"]["value"], "v3");
+    let res = ok(
+      delete_versions(
+        Extension(admin.clone()),
+        Path(String::from("kv-env/app/token")),
+        versions(r#"["3"]"#),
+      )
+      .await,
+    );
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+      err_status(get(&admin, "kv-env/app/token", None).await),
+      StatusCode::NOT_FOUND,
+    );
+    assert!(
+      query::secret::find_secret_any(&env.id, "app/token")
+        .await
+        .unwrap()
+        .unwrap()
+        .archived
+        .is_some(),
+      "delete/ archives the secret",
+    );
+
+    // The mount root lists the environments the client can read,
+    // as folders; nothing readable is a 404, like an empty folder.
+    let root = |client: &Client| {
+      metadata_root(
+        Method::from_bytes(b"LIST").unwrap(),
+        Extension(client.clone()),
+        Query(KvQuery::default()),
+      )
+    };
+    let body = body_json(root(&admin).await).await;
+    assert!(
+      body["data"]["keys"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("kv-env/")),
+      "{body}",
+    );
+    assert_eq!(
+      err_status(root(&outsider).await),
+      StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+      err_status(
+        metadata_root(
+          Method::GET,
+          Extension(admin.clone()),
+          Query(KvQuery::default()),
+        )
+        .await,
+      ),
+      StatusCode::METHOD_NOT_ALLOWED,
+    );
+
+    // Token self ops. A short lived token (AppRole login mints
+    // one from an api key; the mint is exercised here directly,
+    // the login handler itself needs the process rate limiter)
+    // reports its ttl and renews / revokes itself; static api key
+    // credentials report a non-expiring token and have no lease
+    // to renew or revoke.
+    let admin_user = match &admin {
+      Client::User(user) => user.clone(),
+      _ => unreachable!(),
+    };
+    let api_key = query::api_key::create_api_key(
+      query::api_key::CreateApiKeyQuery {
+        user: admin_user.id.clone(),
+        name: String::from("kv-key"),
+        key: String::from("K_kv_key_K"),
+        secret: bcrypt::hash("kv-secret", 4).unwrap(),
+        enabled: true,
+        expires_at: None,
+      },
+    )
+    .await
+    .unwrap();
+    let minted = crate::auth::token::mint_api_token(
+      api_key.key.clone(),
+      String::from("kv-secret"),
+      String::from("approle login"),
+      None,
+    )
+    .await
+    .unwrap();
+    let (token_client, session) =
+      crate::auth::token::resolve_api_token(&minted.token, true)
+        .await
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("x-vault-token", minted.token.parse().unwrap());
+    let body = body_json(
+      crate::api::vault::lookup_self(
+        Extension(token_client.clone()),
+        Some(Extension(session.clone())),
+        headers.clone(),
+      )
+      .await,
+    )
+    .await;
+    assert_eq!(body["data"]["id"], minted.token);
+    assert_eq!(body["data"]["renewable"], true);
+    assert_eq!(body["data"]["entity_id"], admin_user.id.0);
+    assert!(body["data"]["ttl"].as_i64().unwrap() > 0, "{body}");
+    let body = body_json(
+      crate::api::vault::lookup_self(
+        Extension(admin.clone()),
+        None,
+        HeaderMap::new(),
+      )
+      .await,
+    )
+    .await;
+    assert_eq!(body["data"]["id"], "");
+    assert_eq!(body["data"]["renewable"], false);
+    assert_eq!(body["data"]["ttl"], 0);
+    assert_eq!(body["data"]["expire_time"], Value::Null);
+    // Renew with a Go style increment; the lease reports the new
+    // ttl and the token keeps resolving.
+    let body = body_json(
+      crate::api::vault::renew_self(
+        Some(Extension(session.clone())),
+        headers.clone(),
+        Bytes::from(r#"{"increment": "90m"}"#),
+      )
+      .await,
+    )
+    .await;
+    assert_eq!(body["auth"]["client_token"], minted.token);
+    let lease = body["auth"]["lease_duration"].as_i64().unwrap();
+    assert!((5300..=5400).contains(&lease), "{lease}");
+    assert_eq!(
+      err_status(
+        crate::api::vault::renew_self(
+          None,
+          HeaderMap::new(),
+          Bytes::new()
+        )
+        .await
+      ),
+      StatusCode::BAD_REQUEST,
+    );
+    assert_eq!(
+      err_status(crate::api::vault::revoke_self(None).await),
+      StatusCode::BAD_REQUEST,
+    );
+    let res = ok(
+      crate::api::vault::revoke_self(Some(Extension(session))).await,
+    );
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(
+      crate::auth::token::resolve_api_token(&minted.token, true)
+        .await
+        .is_err(),
+      "a revoked token must not resolve",
+    );
+    query::api_key::delete_api_key_with_key(api_key.key.clone())
+      .await
+      .unwrap();
 
     // Purge the fixtures so nothing leaks out of the suite.
     query::environment::delete_environment(env.id.clone())

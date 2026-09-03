@@ -225,8 +225,8 @@ pub fn batch_restore_environments() {}
 /// Batch restore archived environments. Admin only.
 /// Response: [BatchRestoreEnvironmentsResponse].
 ///
-/// Restores apply per id in order (see [RestoreEnvironment]); a
-/// failure leaves the earlier restores in place.
+/// Restores apply per id in order (see [RestoreEnvironment]), all
+/// or nothing: any failure rolls back the whole batch.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

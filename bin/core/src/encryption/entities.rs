@@ -1,0 +1,227 @@
+//! Decrypting the envelope-holding entities (nodes, checkpoints,
+//! secrets) into their api entities, strictly or lossily.
+
+use std::collections::HashMap;
+
+use cicada_client::entities::{
+  InterpolationMode,
+  checkpoint::{CheckpointEntity, CheckpointRecord},
+  environment::EnvironmentId,
+  node::{NodeEntity, NodeRecord},
+  secret::{SecretEntity, SecretRecord},
+};
+use futures_util::{StreamExt as _, stream::FuturesOrdered};
+use mogh_error::anyhow::{Context as _, anyhow};
+
+use crate::db::query;
+
+use super::envelope::decrypt_data;
+
+/// Whether (and with which secret environments) to interpolate
+/// secrets into decrypted file contents.
+/// Construct via [crate::permission::client_interpolation]
+/// so the requested environment names are permission checked and
+/// resolved to active environment ids.
+#[derive(Debug, Clone, Default)]
+pub enum Interpolation {
+  #[default]
+  Disabled,
+  Enabled {
+    /// Applied in order, later environments win on name collisions.
+    environments: Vec<EnvironmentId>,
+  },
+}
+
+/// Whether decrypting the node needs its filesystem's
+/// interpolation mode: only a node holding data, under an enabled
+/// interpolation, whose own mode inherits the filesystem's.
+fn inherits_filesystem_mode(
+  node: &NodeRecord,
+  interpolation: &Interpolation,
+) -> bool {
+  node.data.is_some()
+    && matches!(interpolation, Interpolation::Enabled { .. })
+    && matches!(node.interpolation, InterpolationMode::Inherit)
+}
+
+pub async fn decrypt_node(
+  node: NodeRecord,
+  interpolation: &Interpolation,
+) -> mogh_error::Result<NodeEntity> {
+  let filesystem_mode =
+    if inherits_filesystem_mode(&node, interpolation) {
+      let filesystem =
+        query::filesystem::get_filesystem(node.filesystem.0.clone())
+          .await?;
+      Some(filesystem.interpolation)
+    } else {
+      None
+    };
+  decrypt_node_with(node, interpolation, filesystem_mode).await
+}
+
+/// [decrypt_node] with the filesystem's interpolation mode already
+/// resolved (`filesystem_mode`, needed when
+/// [inherits_filesystem_mode]): the batch decrypt resolves it once
+/// per filesystem rather than once per node.
+async fn decrypt_node_with(
+  mut node: NodeRecord,
+  interpolation: &Interpolation,
+  filesystem_mode: Option<InterpolationMode>,
+) -> mogh_error::Result<NodeEntity> {
+  let data = if let Some(data) = node.data.take() {
+    let encryption_key = node
+      .encryption_key
+      .as_ref()
+      .context("Node with data missing encryption key")?;
+    match decrypt_data(&encryption_key.0, data, &node.id.0).await? {
+      Some(data) => {
+        if let Interpolation::Enabled { environments } = interpolation
+        {
+          let mode = match node.interpolation {
+            InterpolationMode::Inherit => filesystem_mode.context(
+              "Node inherits its interpolation mode but the \
+              filesystem's was not resolved",
+            )?,
+            mode => mode,
+          };
+          Some(
+            crate::interpolate::interpolate_secrets(
+              data,
+              mode,
+              environments,
+            )
+            .await?,
+          )
+        } else {
+          Some(data)
+        }
+      }
+      None => None,
+    }
+  } else {
+    None
+  };
+  Ok(node.into_entity(data))
+}
+
+/// Lossy list decryption: items that fail to decrypt are dropped
+/// from the result with a warning. Only for surfaces where a
+/// partial list is acceptable (delete / restore responses, where
+/// the mutation already happened) — anything serving secret
+/// material to consumers must decrypt strictly instead, like the
+/// env file export and the Vault kv reads.
+async fn decrypt_lossy<R, E, F, Fut>(
+  records: Vec<R>,
+  what: &'static str,
+  decrypt: F,
+) -> Vec<E>
+where
+  F: Fn(R) -> Fut,
+  Fut: Future<Output = mogh_error::Result<E>>,
+{
+  records
+    .into_iter()
+    .map(decrypt)
+    .collect::<FuturesOrdered<_>>()
+    .collect::<Vec<_>>()
+    .await
+    .into_iter()
+    .filter_map(|item| {
+      item
+        .inspect_err(|e| {
+          warn!("Failed to decrypt {what} in list | {:#}", e.error)
+        })
+        .ok()
+    })
+    .collect()
+}
+
+/// See [decrypt_lossy]. The filesystems' interpolation modes are
+/// resolved once per filesystem (a node whose filesystem cannot
+/// be resolved fails, and is dropped, like any other decrypt
+/// failure).
+pub async fn decrypt_nodes_lossy(
+  nodes: Vec<NodeRecord>,
+  interpolation: &Interpolation,
+) -> Vec<NodeEntity> {
+  let mut modes: HashMap<String, Result<InterpolationMode, String>> =
+    HashMap::new();
+  for node in nodes
+    .iter()
+    .filter(|node| inherits_filesystem_mode(node, interpolation))
+  {
+    if modes.contains_key(&node.filesystem.0) {
+      continue;
+    }
+    let mode =
+      query::filesystem::get_filesystem(node.filesystem.0.clone())
+        .await
+        .map(|filesystem| filesystem.interpolation)
+        .map_err(|e| format!("{:#}", e.error));
+    modes.insert(node.filesystem.0.clone(), mode);
+  }
+  decrypt_lossy(nodes, "node", |node| {
+    let filesystem_mode = match modes.get(&node.filesystem.0) {
+      Some(Ok(mode)) => Ok(Some(*mode)),
+      Some(Err(e)) => Err(anyhow!("{e}").context(
+        "Failed to resolve the filesystem's interpolation mode",
+      )),
+      None => Ok(None),
+    };
+    async move {
+      decrypt_node_with(node, interpolation, filesystem_mode?).await
+    }
+  })
+  .await
+}
+
+pub async fn decrypt_checkpoint(
+  checkpoint: CheckpointRecord,
+) -> mogh_error::Result<CheckpointEntity> {
+  let data = decrypt_data(
+    &checkpoint.encryption_key.0,
+    checkpoint.data,
+    checkpoint.target.associated_data(),
+  )
+  .await?;
+  Ok(CheckpointEntity {
+    id: checkpoint.id,
+    target: checkpoint.target,
+    name: checkpoint.name,
+    description: checkpoint.description,
+    created_at: checkpoint.created_at,
+    updated_at: checkpoint.updated_at,
+    encryption_key: checkpoint.encryption_key,
+    data,
+  })
+}
+
+/// See [decrypt_lossy].
+pub async fn decrypt_checkpoints_lossy(
+  checkpoints: Vec<CheckpointRecord>,
+) -> Vec<CheckpointEntity> {
+  decrypt_lossy(checkpoints, "checkpoint", decrypt_checkpoint).await
+}
+
+pub async fn decrypt_secret(
+  mut secret: SecretRecord,
+) -> mogh_error::Result<SecretEntity> {
+  let data = if let Some(data) = secret.data.take() {
+    let encryption_key = secret
+      .encryption_key
+      .as_ref()
+      .context("Secret with data missing encryption key")?;
+    decrypt_data(&encryption_key.0, data, &secret.id.0).await?
+  } else {
+    None
+  };
+  Ok(secret.into_entity(data))
+}
+
+/// See [decrypt_lossy].
+pub async fn decrypt_secrets_lossy(
+  secrets: Vec<SecretRecord>,
+) -> Vec<SecretEntity> {
+  decrypt_lossy(secrets, "secret", decrypt_secret).await
+}

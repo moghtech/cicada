@@ -1,0 +1,1068 @@
+use super::*;
+
+pub(super) async fn logs_suite() {
+  use cicada_client::entities::{
+    ClientType,
+    log::{LogOperation, LogTargetKind},
+    typeid::decode_any,
+  };
+
+  use crate::db::query::log::{CreateLogQuery, LogFilters};
+  use crate::db::sql::new_id;
+
+  let alice = new_id();
+  let laptop = new_id();
+  let filesystem = new_id();
+  let secret = new_id();
+
+  // A read addressing no particular resource.
+  query::log::create_log(CreateLogQuery {
+    operation: LogOperation::Read,
+    method: String::from("ListSecrets"),
+    actor_type: ClientType::User,
+    actor_id: alice,
+    actor_name: String::from("alice"),
+    target_type: None,
+    target_id: None,
+    target_name: None,
+    target_filesystem: None,
+    read_dedupe_disabled: false,
+    error: None,
+  })
+  .await
+  .unwrap();
+  // A create, targeting the created secret by name.
+  query::log::create_log(CreateLogQuery {
+    operation: LogOperation::Create,
+    method: String::from("CreateSecret"),
+    actor_type: ClientType::User,
+    actor_id: alice,
+    actor_name: String::from("alice"),
+    target_type: Some(LogTargetKind::Secret),
+    target_id: None,
+    target_name: Some(String::from("db-password")),
+    target_filesystem: None,
+    read_dedupe_disabled: false,
+    error: None,
+  })
+  .await
+  .unwrap();
+  // A device read targeting a filesystem by id.
+  query::log::create_log(CreateLogQuery {
+    operation: LogOperation::Read,
+    method: String::from("GetFilesystem"),
+    actor_type: ClientType::Device,
+    actor_id: laptop,
+    actor_name: String::from("laptop"),
+    target_type: Some(LogTargetKind::Filesystem),
+    target_id: Some(filesystem),
+    target_name: None,
+    target_filesystem: None,
+    read_dedupe_disabled: false,
+    error: None,
+  })
+  .await
+  .unwrap();
+  // A failed delete targeting a secret by id.
+  query::log::create_log(CreateLogQuery {
+    operation: LogOperation::Delete,
+    method: String::from("DeleteSecret"),
+    actor_type: ClientType::User,
+    actor_id: alice,
+    actor_name: String::from("alice"),
+    target_type: Some(LogTargetKind::Secret),
+    target_id: Some(secret),
+    target_name: None,
+    target_filesystem: None,
+    read_dedupe_disabled: false,
+    error: Some(String::from("secret is in use")),
+  })
+  .await
+  .unwrap();
+
+  // The full list comes back newest first with round tripped
+  // typeid encodings.
+  let all = query::log::list_logs(
+    LogFilters::default(),
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(all.len(), 4);
+  assert!(all.windows(2).all(|w| w[0].created_at >= w[1].created_at));
+  let delete = &all[0];
+  assert_eq!(delete.method, "DeleteSecret");
+  assert_eq!(delete.operation, LogOperation::Delete);
+  assert_eq!(delete.actor.kind, ClientType::User);
+  assert!(
+    delete.actor.id.starts_with("user_"),
+    "{}",
+    delete.actor.id
+  );
+  assert_eq!(decode_any(&delete.actor.id).unwrap(), alice.as_u128());
+  let target = delete.target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Secret);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    secret.as_u128()
+  );
+  assert_eq!(target.name, None);
+  assert_eq!(delete.error.as_deref(), Some("secret is in use"));
+
+  let create =
+    all.iter().find(|log| log.method == "CreateSecret").unwrap();
+  let target = create.target.as_ref().unwrap();
+  assert_eq!(target.id, None);
+  assert_eq!(target.name.as_deref(), Some("db-password"));
+  assert_eq!(create.error, None);
+  let get_fs = all
+    .iter()
+    .find(|log| log.method == "GetFilesystem")
+    .unwrap();
+  assert!(get_fs.actor.id.starts_with("dev_"), "{}", get_fs.actor.id);
+  assert!(
+    get_fs
+      .target
+      .as_ref()
+      .unwrap()
+      .id
+      .as_ref()
+      .unwrap()
+      .starts_with("fs_")
+  );
+  assert!(
+    all
+      .iter()
+      .find(|log| log.method == "ListSecrets")
+      .unwrap()
+      .target
+      .is_none()
+  );
+
+  // Each filter narrows independently; empty means no filter.
+  let reads = query::log::list_logs(
+    LogFilters {
+      operations: vec![LogOperation::Read],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(reads.len(), 2);
+  assert!(
+    reads.iter().all(|log| log.operation == LogOperation::Read)
+  );
+  let by_alice = query::log::list_logs(
+    LogFilters {
+      actors: vec![alice],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(by_alice.len(), 3);
+  let on_filesystem = query::log::list_logs(
+    LogFilters {
+      targets: vec![filesystem],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(on_filesystem.len(), 1);
+  assert_eq!(on_filesystem[0].method, "GetFilesystem");
+  let on_secrets = query::log::list_logs(
+    LogFilters {
+      target_kinds: vec![LogTargetKind::Secret],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(on_secrets.len(), 2);
+  // Filters compose: alice's failed secret deletes.
+  let combined = query::log::list_logs(
+    LogFilters {
+      operations: vec![LogOperation::Delete],
+      actors: vec![alice],
+      targets: vec![secret],
+      target_kinds: vec![LogTargetKind::Secret],
+    },
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(combined.len(), 1);
+  assert_eq!(combined[0].method, "DeleteSecret");
+
+  // Terms match method, actor name and target name, all case
+  // insensitive substrings, ANDed together.
+  let by_method = query::log::list_logs(
+    LogFilters::default(),
+    &[String::from("getfiles")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(by_method.len(), 1);
+  let by_actor_and_target = query::log::list_logs(
+    LogFilters::default(),
+    &[String::from("alice"), String::from("db-pass")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(by_actor_and_target.len(), 1);
+  assert_eq!(by_actor_and_target[0].method, "CreateSecret");
+
+  // Pagination.
+  let page = query::log::list_logs(
+    LogFilters::default(),
+    &[],
+    Page { limit: 3, page: 0 },
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(page.len(), 3);
+  let page = query::log::list_logs(
+    LogFilters::default(),
+    &[],
+    Page { limit: 3, page: 1 },
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(page.len(), 1);
+
+  // Audit enrichment lookups tolerate missing nodes.
+  assert_eq!(
+    query::log::node_audit_info(new_id()).await.unwrap(),
+    None
+  );
+
+  // Repeated successful reads of the same resource by the same
+  // client within the dedupe window collapse into one row with an
+  // incremented count; updated_at tracks the latest read while
+  // created_at stays at the first.
+  let node = new_id();
+  let read_file =
+    |actor_id, actor_name: &str, error: Option<&str>| {
+      query::log::create_log(CreateLogQuery {
+        operation: LogOperation::Read,
+        method: String::from("ReadFile"),
+        actor_type: ClientType::User,
+        actor_id,
+        actor_name: String::from(actor_name),
+        target_type: Some(LogTargetKind::Node),
+        target_id: Some(node),
+        target_name: Some(String::from("notes.txt")),
+        target_filesystem: Some(filesystem),
+        read_dedupe_disabled: false,
+        error: error.map(String::from),
+      })
+    };
+  let first = read_file(alice, "alice", None).await.unwrap();
+  assert_eq!(first.count, 1);
+  let second = read_file(alice, "alice", None).await.unwrap();
+  assert_eq!(second.id.0, first.id.0);
+  assert_eq!(second.count, 2);
+  assert_eq!(second.created_at, first.created_at);
+  assert!(second.updated_at >= first.updated_at);
+  // A different client reading the same file gets its own row.
+  let other = read_file(laptop, "laptop", None).await.unwrap();
+  assert_ne!(other.id.0, first.id.0);
+  assert_eq!(other.count, 1);
+  // Failed reads never dedupe: every failure gets its own row.
+  let failed =
+    read_file(alice, "alice", Some("denied")).await.unwrap();
+  let failed_again =
+    read_file(alice, "alice", Some("denied")).await.unwrap();
+  assert_ne!(failed_again.id.0, failed.id.0);
+  assert_eq!(failed_again.count, 1);
+  // With the dedupe disabled (the audit_read_dedupe_disabled core
+  // config), identical successful reads insert their own rows —
+  // and never merge into an existing windowed row either.
+  let no_dedupe = || {
+    query::log::create_log(CreateLogQuery {
+      operation: LogOperation::Read,
+      method: String::from("ReadFile"),
+      actor_type: ClientType::User,
+      actor_id: alice,
+      actor_name: String::from("alice"),
+      target_type: Some(LogTargetKind::Node),
+      target_id: Some(node),
+      target_name: Some(String::from("notes.txt")),
+      target_filesystem: Some(filesystem),
+      read_dedupe_disabled: true,
+      error: None,
+    })
+  };
+  let raw = no_dedupe().await.unwrap();
+  let raw_again = no_dedupe().await.unwrap();
+  assert_ne!(raw.id.0, first.id.0);
+  assert_ne!(raw_again.id.0, raw.id.0);
+  assert_eq!(raw_again.count, 1);
+  // Identical writes never dedupe either.
+  let write_file = || {
+    query::log::create_log(CreateLogQuery {
+      operation: LogOperation::Update,
+      method: String::from("UpdateNodeData"),
+      actor_type: ClientType::User,
+      actor_id: alice,
+      actor_name: String::from("alice"),
+      target_type: Some(LogTargetKind::Node),
+      target_id: Some(node),
+      target_name: Some(String::from("notes.txt")),
+      target_filesystem: Some(filesystem),
+      read_dedupe_disabled: false,
+      error: None,
+    })
+  };
+  let write = write_file().await.unwrap();
+  let write_again = write_file().await.unwrap();
+  assert_ne!(write_again.id.0, write.id.0);
+  assert_eq!(write_again.count, 1);
+
+  // Node rows carry their owning filesystem in target_filesystem:
+  // the targets filter matches it, so filtering by a filesystem
+  // surfaces node activity without satellite rows, and the target
+  // surfaces the encoded filesystem id.
+  let on_filesystem = query::log::list_logs(
+    LogFilters {
+      targets: vec![filesystem],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert!(
+    on_filesystem
+      .iter()
+      .any(|log| log.method == "GetFilesystem")
+  );
+  let read = on_filesystem
+    .iter()
+    .find(|log| log.method == "ReadFile")
+    .expect("node read should match the filesystem filter");
+  let fs_ref =
+    read.target.as_ref().unwrap().filesystem.as_ref().unwrap();
+  assert!(fs_ref.0.starts_with("fs_"), "{}", fs_ref.0);
+  assert_eq!(decode_any(&fs_ref.0).unwrap(), filesystem.as_u128());
+
+  // target_archived drives the Delete → Archive refinement in
+  // api/audit: true only between the archiving delete and the
+  // permanent one.
+  {
+    let fs = super::filesystem("logs-archive-fs").await;
+    let fs_uuid =
+      uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
+    assert!(
+      !query::log::target_archived(
+        LogTargetKind::Filesystem,
+        fs_uuid
+      )
+      .await
+      .unwrap()
+    );
+    // First delete archives.
+    query::filesystem::delete_filesystem(fs.id.clone())
+      .await
+      .unwrap();
+    assert!(
+      query::log::target_archived(LogTargetKind::Filesystem, fs_uuid)
+        .await
+        .unwrap()
+    );
+    // Second delete removes for real; a gone row is not archived.
+    query::filesystem::delete_filesystem(fs.id).await.unwrap();
+    assert!(
+      !query::log::target_archived(
+        LogTargetKind::Filesystem,
+        fs_uuid
+      )
+      .await
+      .unwrap()
+    );
+    // Kinds without an archive stage are never archived.
+    assert!(
+      !query::log::target_archived(LogTargetKind::User, alice)
+        .await
+        .unwrap()
+    );
+  }
+
+  // node_audit_info carries the name, owning filesystem and the
+  // folder flag that drops folder reads from the trail.
+  {
+    use crate::db::query::node::CreateNodeQuery;
+
+    let fs = super::filesystem("logs-node-fs").await;
+    let folder = query::node::create_node(CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from("docs"),
+      kind: NodeKind::Folder,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap();
+    let file = query::node::create_node(CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent: folder.inode,
+      name: String::from("readme.md"),
+      kind: NodeKind::File,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .unwrap();
+    let fs_uuid =
+      uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
+    let folder_uuid =
+      uuid::Uuid::from_u128(decode_any(&folder.id.0).unwrap());
+    let file_uuid =
+      uuid::Uuid::from_u128(decode_any(&file.id.0).unwrap());
+    assert_eq!(
+      query::log::node_audit_info(folder_uuid).await.unwrap(),
+      Some((String::from("docs"), fs_uuid, true))
+    );
+    assert_eq!(
+      query::log::node_audit_info(file_uuid).await.unwrap(),
+      Some((String::from("readme.md"), fs_uuid, false))
+    );
+    // Clean up: archive then purge (cascades the nodes), so later
+    // suites see an unchanged db.
+    query::filesystem::delete_filesystem(fs.id.clone())
+      .await
+      .unwrap();
+    query::filesystem::delete_filesystem(fs.id).await.unwrap();
+  }
+
+  // Purge so later suites see an unchanged db.
+  sqlx::query("DELETE FROM logs")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+}
+
+/// The `api::audit` record / enrich glue over the query layer:
+/// the record-time Delete → Archive refinement, folder read
+/// suppression, node locator resolution and its fallbacks, and
+/// created-id attachment. `audit::record` spawns its writes, so
+/// assertions poll the logs table (by suite-unique method names)
+/// for the rows to land.
+pub(super) async fn audit_enrich_suite() {
+  use cicada_client::{
+    api::{
+      read::{FindNode, FindNodeWithPath},
+      write::CreateFilesystem,
+    },
+    entities::{
+      filesystem::FilesystemId,
+      log::{LogOperation, LogRecord, LogTargetKind},
+      typeid::decode_any,
+    },
+  };
+
+  use crate::{
+    api::audit::{self, AuditTarget, NodeLocator},
+    db::query::{log::LogFilters, node::CreateNodeQuery},
+    db::sql::new_id,
+  };
+
+  /// The logs whose method matches the term, once at least
+  /// `count` landed (the record task is spawned).
+  async fn wait_logs(method: &str, count: usize) -> Vec<LogRecord> {
+    for _ in 0..250 {
+      let logs = query::log::list_logs(
+        crate::db::query::log::LogFilters::default(),
+        &[String::from(method)],
+        Page::ALL,
+        Default::default(),
+      )
+      .await
+      .unwrap();
+      if logs.len() >= count {
+        return logs;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {count} audit log(s) for {method}");
+  }
+
+  fn create_filesystem_body(name: &str) -> CreateFilesystem {
+    CreateFilesystem {
+      name: String::from(name),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    }
+  }
+
+  let client = user_client("audit-enrich-user", true, vec![]).await;
+
+  // Which kind a delete was is only known at record time: the
+  // first delete of an archivable resource leaves the row
+  // archived, so the record refines to Archive; the second
+  // removes it for real and the record stays Delete.
+  let fs = query::filesystem::create_filesystem(
+    create_filesystem_body("audit-enrich-archive-fs"),
+  )
+  .await
+  .unwrap();
+  let fs_uuid = uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
+  let fs_target = || {
+    vec![AuditTarget::id(LogTargetKind::Filesystem, &fs.id).unwrap()]
+  };
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  audit::record(
+    LogOperation::Delete,
+    "AuditEnrichDeleteArchives",
+    &client,
+    fs_target(),
+    None,
+  );
+  let logs = wait_logs("AuditEnrichDeleteArchives", 1).await;
+  assert_eq!(logs[0].operation, LogOperation::Archive);
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Filesystem);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    fs_uuid.as_u128()
+  );
+  // The surviving archived row still resolves a name snapshot.
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-archive-fs"));
+  // A failed delete records the attempt unrefined, even though
+  // the target sits archived: nothing happened to it.
+  audit::record(
+    LogOperation::Delete,
+    "AuditEnrichDeleteFailed",
+    &client,
+    fs_target(),
+    Some(&mogh_error::Error::msg("filesystem is busy")),
+  );
+  let logs = wait_logs("AuditEnrichDeleteFailed", 1).await;
+  assert_eq!(logs[0].operation, LogOperation::Delete);
+  assert_eq!(logs[0].error.as_deref(), Some("filesystem is busy"));
+  // Deleting the already archived row removes it permanently.
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  audit::record(
+    LogOperation::Delete,
+    "AuditEnrichDeleteRemoves",
+    &client,
+    fs_target(),
+    None,
+  );
+  let logs = wait_logs("AuditEnrichDeleteRemoves", 1).await;
+  assert_eq!(logs[0].operation, LogOperation::Delete);
+
+  // Fixtures for the node paths: a folder and a file inside it.
+  let fs = query::filesystem::create_filesystem(
+    create_filesystem_body("audit-enrich-node-fs"),
+  )
+  .await
+  .unwrap();
+  let fs_uuid = uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
+  let folder = query::node::create_node(CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("audit-enrich-docs"),
+    kind: NodeKind::Folder,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  let file = query::node::create_node(CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: folder.inode,
+    name: String::from("audit-enrich-readme.md"),
+    kind: NodeKind::File,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  let file_uuid =
+    uuid::Uuid::from_u128(decode_any(&file.id.0).unwrap());
+
+  // Folder reads carry no file contents: enrich drops the whole
+  // record (None) on both the id path and the locator path.
+  assert!(
+    audit::enrich(
+      LogOperation::Read,
+      vec![AuditTarget::id(LogTargetKind::Node, &folder.id).unwrap()],
+    )
+    .await
+    .is_none()
+  );
+  assert!(
+    audit::enrich(
+      LogOperation::Read,
+      vec![
+        AuditTarget::node(NodeLocator::Path(FindNodeWithPath {
+          filesystem: fs.id.clone(),
+          path: "/audit-enrich-docs".into(),
+          interpolated: false,
+          environments: Vec::new(),
+        }))
+        .unwrap(),
+      ],
+    )
+    .await
+    .is_none()
+  );
+  // Only reads: a folder targeting write still records.
+  assert!(
+    audit::enrich(
+      LogOperation::Update,
+      vec![AuditTarget::id(LogTargetKind::Node, &folder.id).unwrap()],
+    )
+    .await
+    .is_some()
+  );
+  // End to end through record: the folder read writes no row,
+  // the file read writes one carrying the node's name and owning
+  // filesystem (the filesystem target filter matches node rows).
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichFolderRead",
+    &client,
+    vec![AuditTarget::id(LogTargetKind::Node, &folder.id).unwrap()],
+    None,
+  );
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichFileRead",
+    &client,
+    vec![AuditTarget::id(LogTargetKind::Node, &file.id).unwrap()],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichFileRead", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-readme.md"));
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    fs_uuid.as_u128()
+  );
+  // Both records were spawned in order, and so is a marker read
+  // recorded after them: once the marker's row has landed, the
+  // folder read's (earlier) task has had its turn — assert its
+  // absence then, rather than after a fixed sleep.
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichMarkerRead",
+    &client,
+    vec![AuditTarget::id(LogTargetKind::Node, &file.id).unwrap()],
+    None,
+  );
+  wait_logs("AuditEnrichMarkerRead", 1).await;
+  assert!(
+    query::log::list_logs(
+      LogFilters::default(),
+      &[String::from("AuditEnrichFolderRead")],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap()
+    .is_empty()
+  );
+
+  // Batch requests target every id: one record per resource,
+  // each carrying its own target id, all under the request's
+  // operation.
+  let fs_b = super::filesystem("audit-enrich-batch-fs").await;
+  let batch =
+    crate::api::write::WriteRequest::BatchRestoreFilesystems(
+      cicada_client::api::write::BatchRestoreFilesystems {
+        ids: vec![fs.id.clone(), fs_b.id.clone()],
+      },
+    );
+  let targets = batch.audit_targets();
+  assert_eq!(targets.len(), 2);
+  audit::record(
+    LogOperation::Update,
+    "AuditEnrichBatchRestore",
+    &client,
+    targets,
+    None,
+  );
+  let logs = wait_logs("AuditEnrichBatchRestore", 2).await;
+  assert_eq!(logs.len(), 2);
+  assert!(
+    logs.iter().all(|log| log.operation == LogOperation::Update)
+  );
+  let mut targeted = logs
+    .iter()
+    .map(|log| {
+      let target = log.target.as_ref().unwrap();
+      assert_eq!(target.kind, LogTargetKind::Filesystem);
+      decode_any(target.id.as_ref().unwrap()).unwrap()
+    })
+    .collect::<Vec<_>>();
+  targeted.sort();
+  let mut expected = vec![
+    fs_uuid.as_u128(),
+    uuid::Uuid::from_u128(decode_any(&fs_b.id.0).unwrap()).as_u128(),
+  ];
+  expected.sort();
+  assert_eq!(targeted, expected);
+  super::purge_fs(&fs_b.id).await;
+
+  // A locator resolves to the node row the request addressed:
+  // the record carries the individual node's id and name plus
+  // the owning filesystem, not just the request parameters.
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichLocatorFind",
+    &client,
+    vec![
+      AuditTarget::node(NodeLocator::Find(
+        FindNode::with_parent_name(
+          fs.id.clone(),
+          folder.inode,
+          "audit-enrich-readme.md",
+          false,
+          Vec::new(),
+        ),
+      ))
+      .unwrap(),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichLocatorFind", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    file_uuid.as_u128()
+  );
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-readme.md"));
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    fs_uuid.as_u128()
+  );
+
+  // A failed lookup (the request itself failed the same way)
+  // falls back to what the request carried instead of erroring:
+  // the name / path plus the filesystem keep the attempt visible.
+  let ghost_fs = FilesystemId::from_u128(new_id().as_u128());
+  let ghost_uuid =
+    uuid::Uuid::from_u128(decode_any(&ghost_fs.0).unwrap());
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichLocatorGhost",
+    &client,
+    vec![
+      AuditTarget::node(NodeLocator::Find(
+        FindNode::with_parent_name(
+          ghost_fs.clone(),
+          1,
+          "audit-enrich-ghost.txt",
+          false,
+          Vec::new(),
+        ),
+      ))
+      .unwrap(),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichLocatorGhost", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(target.id, None);
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-ghost.txt"));
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    ghost_uuid.as_u128()
+  );
+  // Path locators fall back to the path string.
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichLocatorGhostPath",
+    &client,
+    vec![
+      AuditTarget::node(NodeLocator::Path(FindNodeWithPath {
+        filesystem: ghost_fs.clone(),
+        path: "/audit-enrich/ghost.env".into(),
+        interpolated: false,
+        environments: Vec::new(),
+      }))
+      .unwrap(),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichLocatorGhostPath", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(target.name.as_deref(), Some("/audit-enrich/ghost.env"));
+  // With not even a name to fall back on (an inode lookup), the
+  // record targets the filesystem itself — and picks up its name
+  // snapshot like any id referenced target.
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichLocatorFsFallback",
+    &client,
+    vec![
+      AuditTarget::node(NodeLocator::Find(FindNode::with_inode(
+        fs.id.clone(),
+        424_242,
+        false,
+        Vec::new(),
+      )))
+      .unwrap(),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichLocatorFsFallback", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Filesystem);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    fs_uuid.as_u128()
+  );
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-node-fs"));
+
+  // attach_created_id links the created resource: the id lifted
+  // from the create response lands on the first id-less target,
+  // skipping targets that already carry one (a copy's source).
+  let created = new_id();
+  let mut targets = vec![
+    AuditTarget::id(LogTargetKind::Node, &file.id).unwrap(),
+    AuditTarget::node_name("audit-enrich-copy.md", &fs.id).unwrap(),
+  ];
+  audit::attach_created_id(&mut targets, created);
+  audit::record(
+    LogOperation::Create,
+    "AuditEnrichCopyCreate",
+    &client,
+    targets,
+    None,
+  );
+  let logs = wait_logs("AuditEnrichCopyCreate", 2).await;
+  let copy = logs
+    .iter()
+    .find(|log| {
+      log.target.as_ref().unwrap().name.as_deref()
+        == Some("audit-enrich-copy.md")
+    })
+    .expect("created target should carry the request name");
+  let target = copy.target.as_ref().unwrap();
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    created.as_u128()
+  );
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    fs_uuid.as_u128()
+  );
+  // The source kept its own id (and got its name enriched).
+  let source = logs
+    .iter()
+    .find(|log| {
+      log.target.as_ref().unwrap().name.as_deref()
+        == Some("audit-enrich-readme.md")
+    })
+    .expect("source target should enrich to the node name");
+  assert_eq!(
+    decode_any(source.target.as_ref().unwrap().id.as_ref().unwrap())
+      .unwrap(),
+    file_uuid.as_u128()
+  );
+
+  // Purge the fixtures (archive + permanent delete cascades the
+  // nodes) and the trail, so later suites see an unchanged db.
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id).await.unwrap();
+  sqlx::query("DELETE FROM logs")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+}
+
+/// Fixed-age retention over the query layer: `prune_logs_before`
+/// removes only rows created before the cutoff, in batches, and
+/// treats deduped read rows (keyed by their first read) exactly
+/// like write rows. Runs on the empty logs table `logs_suite`
+/// leaves and purges its own rows.
+pub(super) async fn logs_retention_suite() {
+  use cicada_client::entities::{
+    ClientType,
+    log::{LogOperation, LogTargetKind},
+  };
+
+  use crate::db::query::log::{CreateLogQuery, LogFilters};
+  use crate::db::sql::new_id;
+
+  let alice = new_id();
+  let node = new_id();
+  let log = |operation, method: &str, dedupe: bool| {
+    query::log::create_log(CreateLogQuery {
+      operation,
+      method: String::from(method),
+      actor_type: ClientType::User,
+      actor_id: alice,
+      actor_name: String::from("alice"),
+      target_type: Some(LogTargetKind::Node),
+      target_id: Some(node),
+      target_name: Some(String::from("retention.txt")),
+      target_filesystem: None,
+      read_dedupe_disabled: !dedupe,
+      error: None,
+    })
+  };
+  let all = || {
+    query::log::list_logs(
+      LogFilters::default(),
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+  };
+
+  // Rows that will be backdated past the cutoff: two writes and
+  // one deduped read (its count bumped by a second read).
+  let old_write =
+    log(LogOperation::Update, "RetentionOldWrite", false)
+      .await
+      .unwrap();
+  let old_write_2 =
+    log(LogOperation::Create, "RetentionOldWrite2", false)
+      .await
+      .unwrap();
+  let old_read = log(LogOperation::Read, "RetentionOldRead", true)
+    .await
+    .unwrap();
+  let old_read_again =
+    log(LogOperation::Read, "RetentionOldRead", true)
+      .await
+      .unwrap();
+  assert_eq!(old_read_again.id.0, old_read.id.0);
+  assert_eq!(old_read_again.count, 2);
+  // Rows that stay: a write and a deduped read.
+  let new_write =
+    log(LogOperation::Update, "RetentionNewWrite", false)
+      .await
+      .unwrap();
+  let new_read = log(LogOperation::Read, "RetentionNewRead", true)
+    .await
+    .unwrap();
+  assert_eq!(all().await.unwrap().len(), 5);
+
+  // Backdate the old rows 100 days by a direct UPDATE (created_at
+  // is set on insert). The deduped read keeps a fresh updated_at
+  // (the trigger bumps it here as any later read would): retention
+  // goes by created_at, the first read of the window, regardless.
+  let old_ids = [&old_write.id.0, &old_write_2.id.0, &old_read.id.0]
+    .map(|id| {
+      uuid::Uuid::from_u128(
+        cicada_client::entities::typeid::decode_any(id).unwrap(),
+      )
+    });
+  sqlx::query(
+    "UPDATE logs SET created_at = now() - interval '100 days' \
+     WHERE id = ANY($1)",
+  )
+  .bind(old_ids.to_vec())
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let read_row = all()
+    .await
+    .unwrap()
+    .into_iter()
+    .find(|log| log.id.0 == old_read.id.0)
+    .unwrap();
+  assert!(read_row.updated_at > read_row.created_at);
+
+  // A cutoff before every row prunes nothing.
+  let ancient = chrono::Utc::now() - chrono::TimeDelta::days(365);
+  assert_eq!(
+    query::log::prune_logs_before(ancient, 10_000)
+      .await
+      .unwrap(),
+    0
+  );
+  assert_eq!(all().await.unwrap().len(), 5);
+
+  // Batches: a batch of 2 takes the two oldest, the next the
+  // remaining old row, the next comes back empty (the caller's
+  // stop signal) — the newer rows are never touched.
+  let cutoff = chrono::Utc::now() - chrono::TimeDelta::days(90);
+  assert_eq!(
+    query::log::prune_logs_before(cutoff, 2).await.unwrap(),
+    2
+  );
+  assert_eq!(all().await.unwrap().len(), 3);
+  assert_eq!(
+    query::log::prune_logs_before(cutoff, 2).await.unwrap(),
+    1
+  );
+  assert_eq!(
+    query::log::prune_logs_before(cutoff, 2).await.unwrap(),
+    0
+  );
+  let remaining = all().await.unwrap();
+  let mut remaining_ids = remaining
+    .iter()
+    .map(|log| log.id.0.as_str())
+    .collect::<Vec<_>>();
+  remaining_ids.sort_unstable();
+  let mut expected =
+    [new_write.id.0.as_str(), new_read.id.0.as_str()];
+  expected.sort_unstable();
+  assert_eq!(remaining_ids, expected);
+  assert!(remaining.iter().all(|log| log.created_at >= cutoff));
+  // The pruned deduped read is gone for good: a repeat read opens
+  // a fresh row with count 1 rather than finding the old one.
+  let reopened = log(LogOperation::Read, "RetentionOldRead", true)
+    .await
+    .unwrap();
+  assert_ne!(reopened.id.0, old_read.id.0);
+  assert_eq!(reopened.count, 1);
+
+  // Purge so later suites see an unchanged db.
+  sqlx::query("DELETE FROM logs")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+}

@@ -29,17 +29,9 @@ pub fn publish(event: ChangeEvent) {
     if conn.is_cancelled() {
       continue;
     }
-    let matches = conn
-      .interest
-      .lock()
-      .expect("interest lock poisoned")
-      .matches(&event);
+    let matches = registry::lock(&conn.interest).matches(&event);
     if matches {
-      conn
-        .pending_events
-        .lock()
-        .expect("pending events lock poisoned")
-        .push(&event);
+      registry::lock(&conn.pending_events).push(&event);
       conn.event_notify.notify_one();
     }
   }
@@ -78,6 +70,14 @@ pub fn publish_many(events: Vec<ChangeEvent>) {
 /// - CreateFilesystem: a new filesystem is empty, and devices
 ///   resolve their mounts at startup; its first node writes emit.
 ///
+/// Deliberately coarse:
+/// - RestoreFilesystem / BatchRestoreFilesystems: a device's
+///   interest resolves its declared mounts against active
+///   filesystems, so a mount on an archived filesystem has dropped
+///   out of its subscription by the time of the restore, and a
+///   per-filesystem event would match nobody. A rare admin
+///   operation, so the full sync it triggers is cheap.
+///
 /// Exhaustive over [WriteRequest] on purpose: a new variant must
 /// pick its events (or explicitly none) here.
 pub async fn change_events(
@@ -88,13 +88,16 @@ pub async fn change_events(
     // ==== FILESYSTEM ====
     UpdateFilesystem(r) => filesystem_event(&r.id),
     DeleteFilesystem(r) => filesystem_event(&r.id),
-    RestoreFilesystem(r) => filesystem_event(&r.id),
     RefreshFilesystem(r) => filesystem_event(&r.id),
     BatchDeleteFilesystems(r) => {
       r.ids.iter().flat_map(filesystem_event).collect()
     }
-    BatchRestoreFilesystems(r) => {
-      r.ids.iter().flat_map(filesystem_event).collect()
+    // Coarse: no connection subscribes to an archived filesystem
+    // (see the doc comment).
+    // An empty batch restores nothing, so it invalidates nothing.
+    BatchRestoreFilesystems(r) if r.ids.is_empty() => Vec::new(),
+    RestoreFilesystem(_) | BatchRestoreFilesystems(_) => {
+      vec![ChangeEvent::AllChanged]
     }
 
     // ==== NODE ====
@@ -299,8 +302,10 @@ async fn filesystem_ref_event(
   }
 }
 
-/// Resolves an environment reference (id or name) to its event,
-/// falling back to a coarse event when unresolvable.
+/// Resolves an environment reference (id or name) to its event.
+/// Like [filesystem_ref_event]: an unknown reference produces
+/// nothing (the write fails on it too), a transient lookup error
+/// falls back to the coarse event.
 async fn environment_ref_event(
   id_or_name: String,
 ) -> Vec<ChangeEvent> {
@@ -308,7 +313,11 @@ async fn environment_ref_event(
     .await
   {
     Ok(environment) => environment_events(vec![environment.id]),
-    Err(_) => coarse_environments(),
+    Err(e) if e.status == StatusCode::NOT_FOUND => Vec::new(),
+    Err(e) => {
+      debug!("{:#}", e.error);
+      coarse_environments()
+    }
   }
 }
 

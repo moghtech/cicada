@@ -9,20 +9,15 @@ import {
   SortableHeader,
 } from "mogh_ui";
 import CreateNode from "@/create/node";
-import {
-  useInvalidate,
-  usePagination,
-  useRead,
-  useSetTitle,
-  useWrite,
-} from "@/lib/hooks";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
+import { formatBytes } from "@/lib/format";
 import { ICONS } from "@/lib/icons";
 import { Alert, Badge, Button, Flex, Group, List, Select, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { RowSelectionState } from "@tanstack/react-table";
 import { Types } from "cicada_client";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import InterpolationModeSelector from "@/components/interpolation-mode-selector";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
@@ -89,9 +84,14 @@ const FolderPage = ({
     setPage,
     params: pageParams,
     tableSortProps,
-  } = usePagination({
+    selected,
+    setSelected,
+    selectOptions,
+  } = useListPage({
+    tableKey: "folder-table-v2",
     sortKeys: Object.values(Types.NodeSortBy),
     deps: [filesystem?.id, node?.inode],
+    search: false,
   });
   const children =
     useRead(
@@ -119,7 +119,6 @@ const FolderPage = ({
       },
     });
 
-  const [selected, setSelected] = useState<RowSelectionState>({});
   // Drop ids whose nodes are gone from the listing (deleted / moved
   // via the context menu, which doesn't touch the selection state).
   // The confirm modal's info list renders them by byId lookup.
@@ -308,10 +307,7 @@ const FolderPage = ({
               })
             : {}),
         })}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -330,6 +326,19 @@ const FolderPage = ({
             // Descending groups folders before files, the natural
             // direction for this sort.
             sortDescFirst: true,
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Size" sortDescFirst />
+            ),
+            id: Types.NodeSortBy.Size,
+            accessorKey: "size",
+            // Largest first, the natural direction for this sort.
+            sortDescFirst: true,
+            cell: ({ row }) =>
+              row.original.kind === Types.NodeKind.Folder
+                ? ""
+                : formatBytes(Number(row.original.size)),
           },
           {
             // The key column shows the key's name, which lives on
@@ -360,34 +369,7 @@ const FolderPage = ({
                 ""
               ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Created At"
-                sortDescFirst
-              />
-            ),
-            id: Types.NodeSortBy.CreatedAt,
-            accessorKey: "created_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.NodeSortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.NodeListItem>(Types.NodeSortBy),
         ]}
       />
 

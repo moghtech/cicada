@@ -5,7 +5,7 @@ import {
   KIND_MODULES,
   kindInitialValues,
   kindValidators,
-} from "@/encryption-key";
+} from "@/kinds/encryption-key";
 import KeyProviderSelector from "@/components/key-provider-selector";
 import {
   ActionIcon,

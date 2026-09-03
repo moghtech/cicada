@@ -12,13 +12,13 @@ use mogh_error::{
   AddStatusCode, StatusCode,
   anyhow::{Context as _, anyhow},
 };
+use sqlx::{Postgres, Transaction};
 
 use crate::db::query::filesystem_source::{
   Source, clear_source, set_source,
 };
 use crate::db::sql::{
-  id_uuid, ids_uuid, maybe_id, restored_name_candidates,
-  restored_names_exhausted,
+  archive_or_purge, free_restored_name, id_uuid, ids_uuid, maybe_id,
 };
 use crate::db::{
   pool,
@@ -34,8 +34,8 @@ use crate::db::{
 /// `provider_endpoint`), so records carry the derived `link`
 /// (see row::filesystem_record). `table` names / aliases the
 /// filesystems table in the surrounding query. Works in RETURNING
-/// clauses too; queries that skip it yield `link: null`.
-pub(crate) fn provider_endpoint_col(table: &str) -> String {
+/// clauses too.
+fn provider_endpoint_col(table: &str) -> String {
   format!(
     "(SELECT endpoint FROM filesystem_providers p \
     WHERE p.id = {table}.provider) AS provider_endpoint"
@@ -46,14 +46,27 @@ pub(crate) fn provider_endpoint_col(table: &str) -> String {
 /// data under a key other than the filesystem's alongside `*` (as
 /// `unrotated_nodes`), so records carry the derived rotation
 /// health (see row::filesystem_record). `table` names / aliases
-/// the filesystems table in the surrounding query. Queries that
-/// skip it yield `unrotated_nodes: 0`.
-pub(crate) fn unrotated_nodes_col(table: &str) -> String {
+/// the filesystems table in the surrounding query. Served by the
+/// partial `nodes_fs_key` index.
+fn unrotated_nodes_col(table: &str) -> String {
   format!(
     "(SELECT COUNT(*) FROM nodes n \
     WHERE n.filesystem = {table}.id AND n.data_data IS NOT NULL \
     AND n.encryption_key IS DISTINCT FROM {table}.encryption_key) \
     AS unrotated_nodes"
+  )
+}
+
+/// `{table}.*` plus the derived [provider_endpoint_col] and
+/// [unrotated_nodes_col]: the column list of every select and
+/// `RETURNING` mapped by row::filesystem_record, which requires
+/// both, so a write's read-back has the same shape as a Get.
+/// `table` names / aliases the filesystems table in the query.
+pub(crate) fn record_cols(table: &str) -> String {
+  format!(
+    "{table}.*, {}, {}",
+    provider_endpoint_col(table),
+    unrotated_nodes_col(table),
   )
 }
 
@@ -92,17 +105,51 @@ pub async fn list_all_filesystems(
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("name", 4, terms);
-  let endpoint = provider_endpoint_col("filesystems");
-  let unrotated = unrotated_nodes_col("filesystems");
+  let cols = record_cols("filesystems");
   let order = sort.order();
   bind_terms(
     query_dyn(format!(
-      "SELECT *, {endpoint}, {unrotated} FROM filesystems
+      "SELECT {cols} FROM filesystems
        WHERE archived IS NULL
          AND ($3::uuid IS NULL OR provider = $3){terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
+    .bind(limit)
+    .bind(offset)
+    .bind(provider.map(id_uuid).transpose()?),
+    terms,
+  )
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for filesystems")?
+  .iter()
+  .map(filesystem_record)
+  .collect()
+}
+
+/// [list_all_filesystems] narrowed to the given ids: the listing
+/// for a non admin client, whose policies grant `ids`.
+pub async fn list_filesystems_by_ids(
+  ids: Vec<uuid::Uuid>,
+  terms: &[String],
+  page: Page,
+  sort: Sort<FilesystemSortBy>,
+  provider: Option<&FilesystemProviderId>,
+) -> mogh_error::Result<Vec<FilesystemRecord>> {
+  let (limit, offset) = page.binds();
+  let terms_sql = terms_clause("name", 5, terms);
+  let cols = record_cols("filesystems");
+  let order = sort.order();
+  bind_terms(
+    query_dyn(format!(
+      "SELECT {cols} FROM filesystems
+       WHERE id = ANY($1) AND archived IS NULL
+         AND ($4::uuid IS NULL OR provider = $4){terms_sql}
+       ORDER BY {order}
+       LIMIT NULLIF($2, 0) OFFSET $3"
+    ))
+    .bind(ids)
     .bind(limit)
     .bind(offset)
     .bind(provider.map(id_uuid).transpose()?),
@@ -128,25 +175,22 @@ pub async fn list_archived_filesystems(
   let ids = ids.as_deref().map(ids_uuid).transpose()?;
   let (limit, offset) = page.binds();
   let terms_sql = terms_clause("f.name", 4, terms);
-  let endpoint = provider_endpoint_col("f");
-  let unrotated = unrotated_nodes_col("f");
+  let cols = record_cols("f");
+  // Correlated counts (via nodes_fs_parent) rather than an
+  // uncorrelated GROUP BY over every node: the archive page only
+  // counts the filesystems it lists.
   bind_terms(
     query_dyn(format!(
-      "SELECT f.*, {endpoint}, {unrotated},
-       COALESCE(c.folders, 0) AS folders,
-       COALESCE(c.files, 0) AS files
+      "SELECT {cols},
+       (SELECT COUNT(*) FROM nodes n
+        WHERE n.filesystem = f.id AND n.kind = 'Folder') AS folders,
+       (SELECT COUNT(*) FROM nodes n
+        WHERE n.filesystem = f.id AND n.kind = 'File') AS files
      FROM filesystems f
-     LEFT JOIN (
-       SELECT filesystem,
-         COUNT(*) FILTER (WHERE kind = 'Folder') AS folders,
-         COUNT(*) FILTER (WHERE kind = 'File') AS files
-       FROM nodes
-       GROUP BY filesystem
-     ) c ON c.filesystem = f.id
      WHERE f.archived IS NOT NULL
        AND ($1::uuid[] IS NULL OR f.id = ANY($1))
        {terms_sql}
-     ORDER BY f.archived DESC, LOWER(f.name), f.name
+     ORDER BY f.archived DESC, LOWER(f.name), f.name, f.id
      LIMIT NULLIF($2, 0) OFFSET $3"
     ))
     .bind(ids)
@@ -184,10 +228,9 @@ pub async fn get_filesystem(
   id_or_name: String,
 ) -> mogh_error::Result<FilesystemRecord> {
   query_dyn(format!(
-    "SELECT *, {}, {} FROM filesystems
+    "SELECT {} FROM filesystems
      WHERE (id = $1 OR name = $2) AND archived IS NULL",
-    provider_endpoint_col("filesystems"),
-    unrotated_nodes_col("filesystems"),
+    record_cols("filesystems"),
   ))
   .bind(maybe_id::<FilesystemId>(&id_or_name))
   .bind(&id_or_name)
@@ -218,6 +261,7 @@ pub async fn create_filesystem(
     git_ref,
     subpath => body.subpath.clone().unwrap_or_default(),
   });
+  insert.returning(record_cols("filesystems"));
   insert
     .fetch_created(pool())
     .await
@@ -233,9 +277,8 @@ pub async fn fetch_any(
   id: &FilesystemId,
 ) -> mogh_error::Result<FilesystemRecord> {
   query_dyn(format!(
-    "SELECT *, {}, {} FROM filesystems WHERE id = $1",
-    provider_endpoint_col("filesystems"),
-    unrotated_nodes_col("filesystems"),
+    "SELECT {} FROM filesystems WHERE id = $1",
+    record_cols("filesystems"),
   ))
   .bind(id_uuid(id)?)
   .fetch_optional(pool())
@@ -318,36 +361,15 @@ pub async fn update_filesystem(
 pub async fn delete_filesystem(
   id: FilesystemId,
 ) -> mogh_error::Result<FilesystemRecord> {
-  let id = id_uuid(&id)?;
-  let purged = query_dyn(format!(
-    "DELETE FROM filesystems
-     WHERE id = $1 AND archived IS NOT NULL RETURNING *, {}",
-    provider_endpoint_col("filesystems"),
-  ))
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to delete filesystem")?;
-  if let Some(row) = &purged {
-    return filesystem_record(row);
-  }
-  query_dyn(format!(
-    "UPDATE filesystems SET archived = now()
-     WHERE id = $1 RETURNING *, {}",
-    provider_endpoint_col("filesystems"),
-  ))
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to archive filesystem")?
-  .as_ref()
-  .map(filesystem_record)
-  .context("No Filesystem matching given ID")
-  .status_code(StatusCode::NOT_FOUND)?
+  batch_delete_filesystems(vec![id])
+    .await?
+    .pop()
+    .context("No Filesystem matching given ID")
+    .status_code(StatusCode::NOT_FOUND)
 }
 
 /// See [delete_filesystem]: already archived ids are deleted for
-/// real, active ids are archived.
+/// real, active ids are archived, in one transaction.
 pub async fn batch_delete_filesystems(
   ids: Vec<FilesystemId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
@@ -356,35 +378,19 @@ pub async fn batch_delete_filesystems(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
-  let mut deleted = query_dyn(format!(
-    "DELETE FROM filesystems
-     WHERE id = ANY($1) AND archived IS NOT NULL RETURNING *, {}",
-    provider_endpoint_col("filesystems"),
-  ))
-  .bind(&ids)
-  .fetch_all(&mut *tx)
-  .await
-  .context("Failed to delete filesystems")?
-  .iter()
-  .map(filesystem_record)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
-  let archived = query_dyn(format!(
-    "UPDATE filesystems SET archived = now()
-     WHERE id = ANY($1) AND archived IS NULL RETURNING *, {}",
-    provider_endpoint_col("filesystems"),
-  ))
-  .bind(&ids)
-  .fetch_all(&mut *tx)
-  .await
-  .context("Failed to archive filesystems")?
-  .iter()
-  .map(filesystem_record)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
+  let affected = archive_or_purge(
+    &mut tx,
+    "filesystems",
+    &ids,
+    "",
+    &record_cols("filesystems"),
+    filesystem_record,
+  )
+  .await?;
   tx.commit()
     .await
     .context("Failed to commit filesystem delete transaction")?;
-  deleted.extend(archived);
-  Ok(deleted)
+  Ok(affected)
 }
 
 /// Restore an archived filesystem, renaming it with a ` (restored)`
@@ -392,22 +398,39 @@ pub async fn batch_delete_filesystems(
 pub async fn restore_filesystem(
   id: FilesystemId,
 ) -> mogh_error::Result<FilesystemRecord> {
-  let id = id_uuid(&id)?;
   let mut tx = pool()
     .begin()
     .await
-    .context("Failed to begin database transaction")?;
+    .context("Failed to begin filesystem restore transaction")?;
+  let restored = restore_filesystem_on(&mut tx, id).await?;
+  tx.commit()
+    .await
+    .context("Failed to commit filesystem restore transaction")?;
+  Ok(restored)
+}
 
-  let filesystem =
-    sqlx::query("SELECT * FROM filesystems WHERE id = $1 FOR UPDATE")
-      .bind(id)
-      .fetch_optional(&mut *tx)
-      .await
-      .context("Failed to query database for filesystem")?
-      .as_ref()
-      .map(filesystem_record)
-      .context("No Filesystem matching given ID")
-      .status_code(StatusCode::NOT_FOUND)??;
+/// [restore_filesystem] on a caller-owned transaction: the
+/// row is locked (`FOR UPDATE`), checked to be archived, renamed
+/// if an active row took its name, and un-archived — nothing
+/// commits here. The batch restore runs every id on one
+/// transaction so a failure rolls back the whole batch.
+pub async fn restore_filesystem_on(
+  tx: &mut Transaction<'_, Postgres>,
+  id: FilesystemId,
+) -> mogh_error::Result<FilesystemRecord> {
+  let id = id_uuid(&id)?;
+  let filesystem = query_dyn(format!(
+    "SELECT {} FROM filesystems WHERE id = $1 FOR UPDATE",
+    record_cols("filesystems"),
+  ))
+  .bind(id)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to query database for filesystem")?
+  .as_ref()
+  .map(filesystem_record)
+  .context("No Filesystem matching given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
   if filesystem.archived.is_none() {
     return Err(
       mogh_error::Error::from(anyhow!("Filesystem is not archived"))
@@ -415,39 +438,26 @@ pub async fn restore_filesystem(
     );
   }
 
-  let mut free = None;
-  for name in restored_name_candidates(&filesystem.name) {
-    let taken: bool = sqlx::query_scalar(
-      "SELECT EXISTS(SELECT 1 FROM filesystems
-       WHERE name = $1 AND archived IS NULL)",
-    )
-    .bind(&name)
-    .fetch_one(&mut *tx)
-    .await
-    .context("Failed to check filesystem name availability")?;
-    if !taken {
-      free = Some(name);
-      break;
-    }
-  }
-  let name =
-    free.ok_or_else(|| restored_names_exhausted(&filesystem.name))?;
+  let name = free_restored_name(
+    tx,
+    "filesystems",
+    "",
+    |query| query,
+    &filesystem.name,
+  )
+  .await?;
 
   let restored = query_dyn(format!(
     "UPDATE filesystems SET archived = NULL, name = $2
-     WHERE id = $1 RETURNING *, {}",
-    provider_endpoint_col("filesystems"),
+     WHERE id = $1 RETURNING {}",
+    record_cols("filesystems"),
   ))
   .bind(id)
   .bind(&name)
-  .fetch_one(&mut *tx)
+  .fetch_one(&mut **tx)
   .await
   .context("Failed to restore filesystem")
   .map(|row| filesystem_record(&row))??;
-
-  tx.commit()
-    .await
-    .context("Failed to commit filesystem restore transaction")?;
 
   Ok(restored)
 }

@@ -245,19 +245,8 @@ func (r *nodeResource) Read(ctx context.Context, req resource.ReadRequest, res *
 		return
 	}
 
-	var node client.Node
-	if err := r.client.Read(ctx, "GetNode", map[string]any{"id": state.Id.ValueString()}, &node); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read node", err.Error())
-		return
-	}
-	// Archived (soft-deleted, eg. in the UI) reads as gone, like a
-	// 404: the next plan recreates the node.
-	if node.Archived != nil {
-		res.State.RemoveResource(ctx)
+	node, ok := readEntity[client.Node](ctx, r.client, "GetNode", map[string]any{"id": state.Id.ValueString()}, "node", res)
+	if !ok {
 		return
 	}
 	if node.Kind == "File" && node.Data == nil && node.EncryptionKey != nil && !state.Data.IsNull() {
@@ -266,7 +255,7 @@ func (r *nodeResource) Read(ctx context.Context, req resource.ReadRequest, res *
 				" is not initialized, so its contents cannot be read. Initialize the key and try again.")
 		return
 	}
-	state.fromApi(&node)
+	state.fromApi(node)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -323,12 +312,7 @@ func (r *nodeResource) Delete(ctx context.Context, req resource.DeleteRequest, r
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteNode", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete node", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteNode", state.Id.ValueString(), "node", &res.Diagnostics)
 }
 
 func (r *nodeResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

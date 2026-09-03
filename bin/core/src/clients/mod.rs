@@ -4,6 +4,7 @@
 //! provider subsystem build on these, so the clients (and the
 //! credential source types they share) live below either of them.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use mogh_error::anyhow::{Context as _, anyhow};
@@ -82,13 +83,24 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
   reqwest::Client::builder().timeout(Duration::from_secs(30))
 }
 
-/// The reqwest client shared by the external system clients.
+/// The reqwest client shared by the external system clients:
+/// built once per process (the TLS root store is loaded on
+/// build, and a shared client pools connections), handed out as
+/// a cheap clone. Clients needing extra configuration build their
+/// own from [http_client_builder].
 pub(crate) fn http_client(
   what: &str,
 ) -> mogh_error::anyhow::Result<reqwest::Client> {
-  http_client_builder()
+  static HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+  if let Some(client) = HTTP_CLIENT.get() {
+    return Ok(client.clone());
+  }
+  let client = http_client_builder()
     .build()
-    .with_context(|| format!("Failed to build {what} http client"))
+    .with_context(|| format!("Failed to build {what} http client"))?;
+  // A concurrent first build loses the race: its client is
+  // dropped in favor of the stored one.
+  Ok(HTTP_CLIENT.get_or_init(|| client).clone())
 }
 
 /// Bail with `"{what} | {status} | {body}"` unless the response

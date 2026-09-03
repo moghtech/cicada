@@ -434,8 +434,8 @@ pub fn batch_restore_key_providers() {}
 /// Batch restore archived key providers. Admin only.
 /// Response: [BatchRestoreKeyProvidersResponse].
 ///
-/// Restores apply per id in order (see [RestoreKeyProvider]); a
-/// failure leaves the earlier restores in place.
+/// Restores apply per id in order (see [RestoreKeyProvider]), all
+/// or nothing: any failure rolls back the whole batch.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

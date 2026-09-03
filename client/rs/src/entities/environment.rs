@@ -95,6 +95,8 @@ pub enum EnvironmentSortBy {
   /// Sort by name (case insensitive), A to Z. Default.
   #[default]
   Name,
+  /// Sort by creation time, most recent first.
+  CreatedAt,
   /// Sort by last update time, most recent first.
   UpdatedAt,
 }

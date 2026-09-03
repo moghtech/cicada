@@ -13,7 +13,7 @@ use cicada_client::entities::{
   secret_provider::{SecretProviderKind, SecretProviderRecord},
 };
 use dashmap::DashMap;
-use futures_util::{TryStreamExt as _, stream::FuturesUnordered};
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use mogh_error::anyhow::{Context as _, anyhow};
 
 use crate::clients::{ProviderCredential, barbican::Barbican, vault};
@@ -21,6 +21,11 @@ use crate::encryption::decrypt_data;
 
 /// The default `field` read from each KV secret in Vault Path mode.
 pub const DEFAULT_VAULT_FIELD: &str = "value";
+
+/// Concurrent per-name remote calls of one Path mode batch, so a
+/// file referencing hundreds of names does not open hundreds of
+/// connections to the store at once.
+const FAN_OUT: usize = 8;
 
 /// Resolve the provider's credential source: decrypt the stored
 /// inline credential, or point at the `token_path` file.
@@ -63,7 +68,8 @@ async fn resolve_credential(
 #[derive(Default)]
 pub struct ProviderCache {
   maps: DashMap<String, (HashMap<String, String>, Instant)>,
-  values: DashMap<(String, String), (Option<String>, Instant)>,
+  /// Path mode values by mapping id, then name.
+  values: DashMap<String, HashMap<String, (Option<String>, Instant)>>,
   /// Path mode name enumerations (env file export).
   listings: DashMap<String, (Vec<String>, Instant)>,
   /// Remote state descriptions (change detection), see
@@ -83,7 +89,7 @@ impl ProviderCache {
   pub fn invalidate(&self, mapping_id: &str) {
     *self.generations.entry(mapping_id.to_string()).or_insert(0) += 1;
     self.maps.remove(mapping_id);
-    self.values.retain(|(id, _), _| id != mapping_id);
+    self.values.remove(mapping_id);
     self.listings.remove(mapping_id);
     self.remote_states.remove(mapping_id);
   }
@@ -102,11 +108,13 @@ pub fn provider_cache() -> &'static ProviderCache {
   PROVIDER_CACHE.get_or_init(Default::default)
 }
 
-/// Drop the cached values of every mapping on the provider
-/// (provider-level config / credential changes, archive, purge).
+/// Drop the cached values of every mapping on the provider, and
+/// its reused AppRole token (provider-level config / credential
+/// changes, archive, purge).
 pub async fn invalidate_provider_mappings(
   provider: &cicada_client::entities::secret_provider::SecretProviderId,
 ) {
+  vault::forget_token(&provider.0);
   match crate::db::query::secret_mapping::mapping_ids_for_provider(
     provider,
   )
@@ -150,23 +158,27 @@ pub async fn resolve_mapping_names(
       let cache = provider_cache();
       let mut resolved = HashMap::new();
       let mut missing = Vec::new();
-      for name in names {
-        let key = (mapping.id.0.clone(), name.clone());
-        match cache.values.get(&key) {
-          Some(entry) if entry.value().1.elapsed() < ttl => {
-            if let Some(value) = &entry.value().0 {
-              resolved.insert(name.clone(), value.clone());
+      if let Some(values) = cache.values.get(&mapping.id.0) {
+        for name in names {
+          match values.get(name) {
+            Some((value, at)) if at.elapsed() < ttl => {
+              if let Some(value) = value {
+                resolved.insert(name.clone(), value.clone());
+              }
             }
+            _ => missing.push(name.clone()),
           }
-          _ => missing.push(name.clone()),
         }
+      } else {
+        missing.extend(names.iter().cloned());
       }
       if !missing.is_empty() {
         // Names that stopped being referenced would otherwise
         // linger forever (only live keys are overwritten).
-        cache.values.retain(|(id, _), (_, at)| {
-          *id != mapping.id.0 || at.elapsed() < ttl
-        });
+        if let Some(mut values) = cache.values.get_mut(&mapping.id.0)
+        {
+          values.retain(|_, (_, at)| at.elapsed() < ttl);
+        }
         let generation = cache.generation(&mapping.id.0);
         let credential = resolve_credential(provider).await?;
         let values =
@@ -178,10 +190,11 @@ pub async fn resolve_mapping_names(
           generation == cache.generation(&mapping.id.0);
         for (name, value) in values {
           if cache_results {
-            cache.values.insert(
-              (mapping.id.0.clone(), name.clone()),
-              (value.clone(), Instant::now()),
-            );
+            cache
+              .values
+              .entry(mapping.id.0.clone())
+              .or_default()
+              .insert(name.clone(), (value.clone(), Instant::now()));
           }
           if let Some(value) = value {
             resolved.insert(name, value);
@@ -292,7 +305,10 @@ pub async fn mapping_remote_state(
           .unwrap_or_default(),
         SecretMappingMode::Path => {
           let names = vault.list_names().await?;
-          names
+          // Collected before streaming: a lazily mapped iterator
+          // leaves the future type higher-ranked over the name
+          // borrow, which the spawned callers cannot prove Send.
+          let reads = names
             .iter()
             .map(|name| {
               let vault = &vault;
@@ -304,7 +320,9 @@ pub async fn mapping_remote_state(
                 )
               }
             })
-            .collect::<FuturesUnordered<_>>()
+            .collect::<Vec<_>>();
+          stream::iter(reads)
+            .buffer_unordered(FAN_OUT)
             .try_collect::<Vec<_>>()
             .await
             .map_err(mogh_error::Error::from)?
@@ -349,7 +367,7 @@ pub async fn mapping_remote_state(
   if changed {
     cache.maps.remove(&mapping.id.0);
     cache.listings.remove(&mapping.id.0);
-    cache.values.retain(|(id, _), _| *id != mapping.id.0);
+    cache.values.remove(&mapping.id.0);
   }
   // A concurrent invalidate means this ran under the old config:
   // serve the state but do not cache it.
@@ -418,7 +436,8 @@ pub async fn fetch_map(
 }
 
 /// Fetch Path mode values for the names, sharing one session /
-/// client across the batch. Missing names come back as None.
+/// client across the batch, at most [FAN_OUT] calls in flight.
+/// Missing names come back as None.
 async fn fetch_values(
   mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
@@ -434,7 +453,8 @@ async fn fetch_values(
       )?;
       let field =
         mapping.field.as_deref().unwrap_or(DEFAULT_VAULT_FIELD);
-      names
+      // Collected before streaming, see [mapping_remote_state].
+      let reads = names
         .iter()
         .map(|name| {
           let vault = &vault;
@@ -443,14 +463,16 @@ async fn fetch_values(
             Ok((name.clone(), value))
           }
         })
-        .collect::<FuturesUnordered<_>>()
+        .collect::<Vec<_>>();
+      stream::iter(reads)
+        .buffer_unordered(FAN_OUT)
         .try_collect()
         .await
     }
     SecretProviderKind::Barbican => {
       let barbican = Barbican::from_provider(provider, credential)?;
       let session = barbican.session().await?;
-      names
+      let reads = names
         .iter()
         .map(|name| {
           let session = &session;
@@ -461,7 +483,9 @@ async fn fetch_values(
             Ok((name.clone(), value))
           }
         })
-        .collect::<FuturesUnordered<_>>()
+        .collect::<Vec<_>>();
+      stream::iter(reads)
+        .buffer_unordered(FAN_OUT)
         .try_collect()
         .await
     }
@@ -478,15 +502,21 @@ pub async fn probe_provider(
   provider: &SecretProviderRecord,
   credential_override: Option<String>,
 ) -> mogh_error::Result<()> {
+  let overridden = credential_override.is_some();
   let credential = match credential_override {
     Some(value) => ProviderCredential::Inline(value),
     None => resolve_credential(provider).await?,
   };
   match provider.kind {
     SecretProviderKind::Vault => {
-      vault::Vault::from_provider(provider, "", credential)?
-        .probe()
-        .await?
+      let mut vault =
+        vault::Vault::from_provider(provider, "", credential)?;
+      if overridden {
+        // The candidate credential must not be served from (nor
+        // cached as) the stored one's AppRole token.
+        vault = vault.without_token_reuse();
+      }
+      vault.probe().await?
     }
     SecretProviderKind::Barbican => {
       Barbican::from_provider(provider, credential)?
@@ -577,9 +607,10 @@ mod tests {
     cache
       .maps
       .insert("m".into(), (HashMap::new(), Instant::now()));
-    cache
-      .values
-      .insert(("m".into(), "a".into()), (None, Instant::now()));
+    cache.values.insert(
+      "m".into(),
+      HashMap::from([("a".to_string(), (None, Instant::now()))]),
+    );
     cache
       .listings
       .insert("m".into(), (Vec::new(), Instant::now()));
@@ -591,7 +622,7 @@ mod tests {
     cache.invalidate("m");
 
     assert!(cache.maps.get("m").is_none());
-    assert!(cache.values.get(&("m".into(), "a".into())).is_none());
+    assert!(cache.values.get("m").is_none());
     assert!(cache.listings.get("m").is_none());
     assert!(cache.remote_states.get("m").is_none());
     assert_eq!(cache.generation("m"), generation + 1);

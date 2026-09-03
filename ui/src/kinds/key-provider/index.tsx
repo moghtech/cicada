@@ -1,12 +1,10 @@
-import { InfoRow } from "@/encryption-key";
+import { InfoRow } from "@/components/info-row";
 import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
 import { Barbican } from "./barbican";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
-
-export { InfoRow };
 
 export type { CredentialSource } from "@/lib/kind-modules";
 import type { CredentialSource } from "@/lib/kind-modules";

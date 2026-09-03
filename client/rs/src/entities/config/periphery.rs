@@ -1,6 +1,6 @@
 //! # Configuring the Cicada Periphery Agent
 //!
-//! The periphery configuration is passed in three ways:
+//! The periphery configuration is passed in two ways:
 //! 1. Environment Variables ([Env])
 //! 2. Configuration File ([PeripheryConfig])
 //!
@@ -28,8 +28,6 @@ pub struct Env {
   /// Specify the config paths (files or folders) used to build up the
   /// final [PeripheryConfig].
   /// If not provided, will use Default config.
-  ///
-  /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
   #[serde(default, alias = "cicada_config_path")]
   pub cicada_config_paths: Vec<PathBuf>,
 
@@ -38,8 +36,6 @@ pub struct Env {
   /// Only files inside the folders which have names containing a keywords
   /// provided to `config_keywords` will be included.
   /// Keywords support wildcard matching syntax.
-  ///
-  /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
   #[serde(
     default = "super::default_config_keywords",
     alias = "cicada_config_keyword"
@@ -48,15 +44,11 @@ pub struct Env {
 
   /// Will merge nested config object (eg. secrets, providers) across multiple
   /// config files. Default: `true`
-  ///
-  /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
   #[serde(default = "super::default_merge_nested_config")]
   pub cicada_merge_nested_config: bool,
 
   /// Will extend config arrays (eg. `allowed_ips`, `passkeys`) across multiple config files.
   /// Default: `true`
-  ///
-  /// Note. This is overridden if the equivalent arg is passed in [CliArgs].
   #[serde(default = "super::default_extend_config_arrays")]
   pub cicada_extend_config_arrays: bool,
 
@@ -548,7 +540,7 @@ where
 }
 
 /// See [deserialize_filesystem_specs].
-pub fn split_filesystem_specs(raw: &str) -> Vec<String> {
+pub(crate) fn split_filesystem_specs(raw: &str) -> Vec<String> {
   raw
     .split([';', '\n'])
     .map(str::trim)

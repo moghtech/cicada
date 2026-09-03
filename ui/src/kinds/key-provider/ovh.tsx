@@ -1,6 +1,7 @@
 import { PasswordInput, Textarea, TextInput } from "@mantine/core";
 import { CopyText } from "mogh_ui";
-import { CredentialInfo, InfoRow, type KeyProviderKindModule } from ".";
+import { CredentialInfo, type KeyProviderKindModule } from ".";
+import { InfoRow } from "@/components/info-row";
 
 /** Everything OVHcloud KMS specific in the frontend: create form
  * fields + validation, and the provider page config summary. The

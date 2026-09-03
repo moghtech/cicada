@@ -1,6 +1,5 @@
-import { useUser } from "@/lib/hooks";
+import { loginTokens, useUser } from "@/lib/hooks";
 import { Button, Center, Paper } from "@mantine/core";
-import { MoghAuth } from "cicada_client";
 import { UserX } from "lucide-react";
 
 export default function UserDisabled() {
@@ -14,7 +13,7 @@ export default function UserDisabled() {
           variant="filled"
           color="red"
           onClick={() => {
-            user_id && MoghAuth.LOGIN_TOKENS!.remove(user_id);
+            user_id && loginTokens().remove(user_id);
             location.reload();
           }}
         >

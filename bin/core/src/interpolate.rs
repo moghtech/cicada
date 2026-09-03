@@ -23,7 +23,9 @@ type MappingChains =
 /// Flattens decrypted secrets into a (name, environment id) ->
 /// value map for per-environment resolution. Secrets in
 /// environments not listed are dropped. A secret whose encryption
-/// key is unavailable resolves to an empty string (data is None).
+/// key is not initialized (data is None) is treated as absent:
+/// the name falls through to the environment's mapping chain and
+/// the missing behaviors, rather than serving an empty string.
 pub fn secrets_by_name_environment(
   secrets: Vec<SecretEntity>,
   environments: &[EnvironmentId],
@@ -31,11 +33,9 @@ pub fn secrets_by_name_environment(
   secrets
     .into_iter()
     .filter(|secret| environments.contains(&secret.environment))
-    .map(|secret| {
-      (
-        (secret.name, secret.environment.0),
-        secret.data.unwrap_or_default(),
-      )
+    .filter_map(|secret| {
+      let data = secret.data?;
+      Some(((secret.name, secret.environment.0), data))
     })
     .collect()
 }
@@ -115,12 +115,26 @@ fn missing_value(
   Default::default()
 }
 
+/// The opening delimiter of the mode's placeholders: a capture
+/// containing it is a nested placeholder, which is not supported.
+fn opener(mode: InterpolationMode) -> &'static str {
+  match mode {
+    InterpolationMode::Brackets => "[[",
+    InterpolationMode::CurlyBrackets => "{{",
+    InterpolationMode::EnvVar => "${",
+    InterpolationMode::Disabled | InterpolationMode::Inherit => "",
+  }
+}
+
 /// Interpolate secrets into contents using the given interpolation mode.
 ///
 /// Secrets are taken from the given environments in order:
 /// when the same name exists in multiple, the later environment wins.
 /// An environment resolves from local secrets first, then from its
 /// secret mapping chain in position order (if any).
+///
+/// Placeholders do not nest: a placeholder whose content opens
+/// another one is an interpolation error.
 ///
 /// 🚨 Make sure to replace any files 'Inherit' mode from the filesystem before passing mode.
 ///
@@ -153,14 +167,18 @@ pub async fn interpolate_secrets(
     }
   };
 
+  let opener = opener(mode);
+  // Escaped captures still need the replacement pass (to unescape
+  // them), as do nested ones (to record their error).
+  let mut needs_replacement = false;
   let mut secret_names = var_regex
     .captures_iter(&data)
     .filter_map(|caps| {
-      // Skip escaped matches
-      if caps.get(1).is_some() {
+      let m = caps[2].trim();
+      if caps.get(1).is_some() || m.contains(opener) {
+        needs_replacement = true;
         return None;
       }
-      let m = caps[2].trim();
       Some(
         m.split_once(':')
           .map(|(name, _)| name.trim())
@@ -173,11 +191,7 @@ pub async fn interpolate_secrets(
   secret_names.sort();
   secret_names.dedup();
 
-  let has_escapes = var_regex
-    .captures_iter(&data)
-    .any(|caps| caps.get(1).is_some());
-
-  if secret_names.is_empty() && !has_escapes {
+  if secret_names.is_empty() && !needs_replacement {
     // No captures to interpolate, early return
     return Ok(data);
   }
@@ -271,6 +285,14 @@ pub async fn interpolate_secrets(
     }
 
     let capture = caps[2].trim();
+
+    if capture.contains(opener) {
+      trace!(capture, "Got nested placeholder");
+      errors.push(format!(
+        "Nested placeholder in '{capture}' is not supported (placeholders do not nest)"
+      ));
+      return Default::default();
+    }
 
     let (secret_name, missing_behavior) = capture
       .split_once(':')
@@ -418,6 +440,69 @@ mod tests {
     let local =
       secrets_by_name_environment(vec![secret("A", "base")], &[]);
     assert!(local.is_empty());
+  }
+
+  #[test]
+  fn uninitialized_key_secrets_fall_through() {
+    let environments = envs(&["prod"]);
+    // A's key is not initialized (data None): the name must not
+    // resolve to "" but fall through to the mapping chain, and be
+    // missing when no mapping holds it either.
+    let mut uninitialized = secret("A", "prod");
+    uninitialized.data = None;
+    let mut b = secret("B", "prod");
+    b.data = None;
+    let local = secrets_by_name_environment(
+      vec![uninitialized, b, secret("C", "prod")],
+      &environments,
+    );
+    assert_eq!(local.len(), 1);
+    let mapping = claim("p1", "prod", 0);
+    let chains =
+      MappingChains::from([("prod".to_string(), vec![mapping])]);
+    let mapping_values = HashMap::from([(
+      "p1".to_string(),
+      HashMap::from([("A".to_string(), "A@p1".to_string())]),
+    )]);
+    let values = resolve_secret_values(
+      &names(&["A", "B", "C"]),
+      &environments,
+      &local,
+      &chains,
+      &mapping_values,
+    );
+    assert_eq!(values["A"], "A@p1");
+    assert!(!values.contains_key("B"));
+    assert_eq!(values["C"], "C@prod");
+  }
+
+  #[tokio::test]
+  async fn nested_placeholders_are_an_error() {
+    // No resolvable names: nothing is looked up, the nested
+    // capture alone is reported.
+    for (mode, data) in [
+      (InterpolationMode::EnvVar, "${A:-${B}}"),
+      (InterpolationMode::CurlyBrackets, "{{ A:-{{B}} }}"),
+      (InterpolationMode::Brackets, "[[A:-[[B]]]]"),
+    ] {
+      let error = interpolate_secrets(data.into(), mode, &[])
+        .await
+        .unwrap_err();
+      let error = format!("{:#}", error.error);
+      assert!(
+        error.contains("Nested placeholder"),
+        "{data}: {error}"
+      );
+    }
+    // Escapes alone still unescape without any lookup.
+    let out = interpolate_secrets(
+      "$${NOT_A_SECRET}".into(),
+      InterpolationMode::EnvVar,
+      &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, "${NOT_A_SECRET}");
   }
 
   #[test]

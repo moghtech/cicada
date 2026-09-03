@@ -14,7 +14,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import EncryptionKeySelector from "@/components/encryption-key-selector";
 import ResourceLink from "@/components/resource-link";
-import { InfoRow } from "@/secret-provider";
+import { InfoRow } from "@/components/info-row";
 import SecretsPage from "@/pages/secrets/secrets";
 import SecretMappingsTable from "@/pages/secrets/mappings";
 import { useState } from "react";

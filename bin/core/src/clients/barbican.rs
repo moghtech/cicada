@@ -183,9 +183,6 @@ impl Barbican {
   }
 }
 
-/// The secret id from a Barbican secret ref href. The stored ref
-/// may carry an internal host; only the id is used, against the
-/// configured endpoint.
 /// The prefix-stripped names in the listing metadata: entries not
 /// starting with the prefix (the server's `name` filter matches
 /// substrings) or equal to it are dropped, the rest sorted and
@@ -209,6 +206,9 @@ fn prefix_names(
   names
 }
 
+/// The secret id from a Barbican secret ref href. The stored ref
+/// may carry an internal host; only the id is used, against the
+/// configured endpoint.
 fn secret_id(secret_ref: &str) -> mogh_error::anyhow::Result<&str> {
   secret_ref
     .trim_end_matches('/')

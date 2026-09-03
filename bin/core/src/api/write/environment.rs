@@ -8,7 +8,10 @@ use mogh_error::{
 };
 use mogh_resolver::Resolve;
 
-use crate::{api::write::WriteArgs, db::query};
+use crate::{
+  api::write::{WriteArgs, restore_all_in_tx},
+  db::query,
+};
 
 /// Environment names address secrets as `<environment>/<name>`
 /// over the Vault compatible api, so `/` cannot appear in them.
@@ -156,13 +159,9 @@ impl Resolve<WriteArgs> for BatchRestoreEnvironments {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    // Restores apply per id in order; a failure leaves the earlier
-    // restores in place.
-    let mut restored = Vec::with_capacity(self.ids.len());
-    for id in self.ids {
-      restored
-        .push(query::environment::restore_environment(id).await?);
-    }
-    Ok(restored)
+    restore_all_in_tx(self.ids, |tx, id| {
+      Box::pin(query::environment::restore_environment_on(tx, id))
+    })
+    .await
   }
 }

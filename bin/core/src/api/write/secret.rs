@@ -24,7 +24,7 @@ use mogh_resolver::Resolve;
 use crate::{
   api::{
     audit::{self, AuditTarget},
-    write::{WriteArgs, WriteRequestMethod},
+    write::{WriteArgs, WriteRequestMethod, restore_all_in_tx},
   },
   db::query::{
     self, checkpoint::CreateCheckpointQuery,
@@ -596,12 +596,10 @@ impl Resolve<WriteArgs> for BatchRestoreSecrets {
       .collect::<Vec<_>>();
     ensure_client_secret_permissions(client, &environments, true)
       .await?;
-    // Restores apply per id in order; a failure leaves the earlier
-    // restores in place.
-    let mut restored = Vec::with_capacity(self.ids.len());
-    for id in self.ids {
-      restored.push(query::secret::restore_secret(id).await?);
-    }
+    let restored = restore_all_in_tx(self.ids, |tx, id| {
+      Box::pin(query::secret::restore_secret_on(tx, id))
+    })
+    .await?;
     Ok(decrypt_secrets_lossy(restored).await)
   }
 }

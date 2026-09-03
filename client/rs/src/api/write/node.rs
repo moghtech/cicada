@@ -463,6 +463,12 @@ pub fn batch_delete_nodes() {}
 /// Batch delete files / folders. Response: [BatchDeleteNodesResponse].
 ///
 /// Note. Not compatible with 'move_children'.
+///
+/// For non-admin clients, ids without filesystem write permission
+/// are filtered out (check the response for what actually
+/// deleted). Any other failure — an unknown id, or an active node
+/// on a provider-managed filesystem — refuses the whole request
+/// before anything is deleted.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -550,15 +556,16 @@ pub fn batch_restore_nodes() {}
 /// Batch restore archived nodes, each along with all its archived
 /// descendants. Response: [BatchRestoreNodesResponse].
 ///
-/// Restores apply per id in order (see [RestoreNode]); a failure
-/// leaves the earlier restores in place. Unlike [RestoreNode], an
-/// id that is not archived is skipped instead of an error — that
-/// covers overlapping selections (a child restored along with an
-/// earlier id's subtree) but also plain active nodes. For
-/// non-admin clients, ids without filesystem write permission are
-/// silently filtered out (check the response for what actually
-/// restored), and the surviving ids may restore in a different
-/// order.
+/// For non-admin clients, ids without filesystem write permission
+/// are filtered out (check the response for what actually
+/// restored). An unknown id, or one on a provider-managed
+/// filesystem, refuses the whole request before anything is
+/// restored. Restores then apply per id in order (see
+/// [RestoreNode]), all or nothing: any failure rolls back the
+/// whole batch. Unlike [RestoreNode], an id that is not archived
+/// is skipped instead of an error — that covers overlapping
+/// selections (a child restored along with an earlier id's
+/// subtree) but also plain active nodes.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 
@@ -174,4 +175,47 @@ func (permSpellingInsensitive) PlanModifyString(_ context.Context, req planmodif
 	if state != nil && config != nil && *state == *config {
 		res.PlanValue = req.StateValue
 	}
+}
+
+// archivable is implemented by the client entity types Cicada archives
+// before deleting (archive-before-delete). A Get* read of an archived
+// record either 404s (filesystems, environments) or returns the
+// record with `archived` set (nodes, secrets, keys, providers).
+type archivable interface{ IsArchived() bool }
+
+// readEntity fetches a resource's entity for Read. A 404 — or an
+// archived (soft-deleted, eg. in the UI) record, which must read as
+// gone so the next plan recreates the resource — removes the resource
+// from state; any other error is reported as "Failed to read <label>".
+// The entity is only returned when the resource is still live.
+func readEntity[T any](ctx context.Context, c *client.Client, reqType string, params any, label string, res *resource.ReadResponse) (*T, bool) {
+	var out T
+	if err := c.Read(ctx, reqType, params, &out); err != nil {
+		if client.IsNotFound(err) {
+			res.State.RemoveResource(ctx)
+			return nil, false
+		}
+		res.Diagnostics.AddError("Failed to read "+label, err.Error())
+		return nil, false
+	}
+	if a, ok := any(&out).(archivable); ok && a.IsArchived() {
+		res.State.RemoveResource(ctx)
+		return nil, false
+	}
+	return &out, true
+}
+
+// deleteEntity sends a resource's `{"id": id}` delete write for
+// Delete. An already gone (404) entity is not an error.
+func deleteEntity(ctx context.Context, c *client.Client, reqType, id, label string, diags *diag.Diagnostics) {
+	if err := c.Write(ctx, reqType, map[string]any{"id": id}, nil); err != nil && !client.IsNotFound(err) {
+		diags.AddError("Failed to delete "+label, err.Error())
+	}
+}
+
+// archivedError reports a data source lookup that landed on an
+// archived (soft-deleted) record, which must not read as live.
+func archivedError(label, id string, diags *diag.Diagnostics) {
+	diags.AddError(label+" not found (archived)",
+		"The "+strings.ToLower(label)+" "+id+" is archived (soft-deleted). Restore or permanently delete it from the Archive page.")
 }

@@ -49,17 +49,15 @@ pub async fn search(
   let filesystem_ids =
     filesystems.as_deref().map(ids_uuid).transpose()?;
 
+  // Two batches of five: one search must not hold every pool
+  // connection at once (the pool is small) while requests behind
+  // it queue for one.
   let (
     encryption_keys,
     key_providers,
     environments,
     secret_providers,
     filesystem_providers,
-    secret_mappings,
-    secrets,
-    filesystem_rows,
-    nodes,
-    policies,
   ) = tokio::try_join!(
     query_dyn(format!(
       "SELECT * FROM encryption_keys
@@ -80,10 +78,11 @@ pub async fn search(
     .bind(keyword.clone())
     .fetch_all(pool()),
     query_dyn(format!(
-      "SELECT * FROM environments
+      "SELECT {} FROM environments
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
-         {RANKING}"
+         {RANKING}",
+      crate::db::query::environment::record_cols("environments")
     ))
     .bind(pattern.clone())
     .bind(keyword.clone())
@@ -106,69 +105,72 @@ pub async fn search(
     .bind(pattern.clone())
     .bind(keyword.clone())
     .fetch_all(pool()),
-    query_dyn(format!(
-      "SELECT *, {} FROM secret_mappings
+  )
+  .context("Failed to query database for search")?;
+
+  let (secret_mappings, secrets, filesystem_rows, nodes, policies) =
+    tokio::try_join!(
+      query_dyn(format!(
+        "SELECT *, {} FROM secret_mappings
          WHERE (name ILIKE $1 OR name % $2)
          {RANKING}",
-      crate::db::query::secret_mapping::environment_name_col(
-        "secret_mappings",
-      )
-    ))
-    .bind(pattern.clone())
-    .bind(keyword.clone())
-    .fetch_all(pool()),
-    query_dyn(format!(
-      "SELECT {SECRET_LIST_COLS}, {} FROM secrets
+        crate::db::query::secret_mapping::environment_name_col(
+          "secret_mappings",
+        )
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .fetch_all(pool()),
+      query_dyn(format!(
+        "SELECT {SECRET_LIST_COLS}, {} FROM secrets
          WHERE archived IS NULL
            AND (name ILIKE $1 OR name % $2)
          {RANKING}",
-      crate::db::query::secret::environment_name_col("secrets")
-    ))
-    .bind(pattern.clone())
-    .bind(keyword.clone())
-    .fetch_all(pool()),
-    query_dyn(format!(
-      "SELECT *, {} FROM filesystems
+        crate::db::query::secret::environment_name_col("secrets")
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .fetch_all(pool()),
+      query_dyn(format!(
+        "SELECT {} FROM filesystems
          WHERE archived IS NULL
            AND ($3::uuid[] IS NULL OR id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}",
-      crate::db::query::filesystem::provider_endpoint_col(
-        "filesystems",
-      )
-    ))
-    .bind(pattern.clone())
-    .bind(keyword.clone())
-    .bind(filesystem_ids.clone())
-    .fetch_all(pool()),
-    query_dyn(format!(
-      "SELECT {NODE_LIST_COLS} FROM nodes
+        crate::db::query::filesystem::record_cols("filesystems")
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .bind(filesystem_ids.clone())
+      .fetch_all(pool()),
+      query_dyn(format!(
+        "SELECT {NODE_LIST_COLS} FROM nodes
          WHERE archived IS NULL
            AND ($3::uuid[] IS NULL OR filesystem = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"
-    ))
-    .bind(pattern.clone())
-    .bind(keyword.clone())
-    .bind(filesystem_ids.clone())
-    .fetch_all(pool()),
-    async {
-      if include_policies {
-        query_dyn(format!(
-          "SELECT * FROM policies
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .bind(filesystem_ids.clone())
+      .fetch_all(pool()),
+      async {
+        if include_policies {
+          query_dyn(format!(
+            "SELECT * FROM policies
              WHERE name ILIKE $1 OR name % $2
              {RANKING}"
-        ))
-        .bind(pattern.clone())
-        .bind(keyword.clone())
-        .fetch_all(pool())
-        .await
-      } else {
-        Ok(Vec::new())
-      }
-    },
-  )
-  .context("Failed to query database for search")?;
+          ))
+          .bind(pattern.clone())
+          .bind(keyword.clone())
+          .fetch_all(pool())
+          .await
+        } else {
+          Ok(Vec::new())
+        }
+      },
+    )
+    .context("Failed to query database for search")?;
 
   Ok(SearchResponse {
     encryption_keys: encryption_keys

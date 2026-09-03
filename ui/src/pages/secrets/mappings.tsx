@@ -1,21 +1,38 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
-import CreateSecretMapping from "@/create/secret-mapping";
 import {
-  useInvalidate,
-  useListParams,
-  useRead,
-  useUser,
-  useWrite,
-} from "@/lib/hooks";
+  DataTable,
+  type DataTableFeatures,
+  SearchInput,
+  SortableHeader,
+} from "mogh_ui";
+import CreateSecretMapping from "@/create/secret-mapping";
+import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
+import { updatedAtColumn, useListPage } from "@/lib/list";
 import { Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
-import { useMemo, useState } from "react";
-import { RowSelectionState } from "@tanstack/react-table";
+import { useMemo } from "react";
+import type { ColumnDef } from "@tanstack/react-table";
 import { notifications } from "@mantine/notifications";
 import ConfirmDelete from "@/components/confirm-delete";
+
+/** The environment column of the standalone mappings tab (the
+ * environment page gives the environment by context). */
+const ENVIRONMENT_COLUMN: ColumnDef<
+  DataTableFeatures,
+  Types.SecretMappingRecord,
+  unknown
+> = {
+  header: "Environment",
+  accessorKey: "environment_name",
+  cell: ({ row }) => (
+    <EnvironmentLink
+      id={row.original.environment}
+      name={row.original.environment_name}
+    />
+  ),
+};
 
 /** The secret mappings table: all mappings, or one environment's
  * fallback chain (the environment page passes `environment` and
@@ -28,10 +45,23 @@ const SecretMappingsTable = ({
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.SecretMappingSortBy),
-    });
+  const tableKey = environment
+    ? "environment-mappings-table-v2"
+    : "secret-mappings-table-v3";
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey,
+    sortKeys: Object.values(Types.SecretMappingSortBy),
+  });
   const { data } = useRead(
     "ListSecretMappings",
     { ...params, environment },
@@ -43,9 +73,6 @@ const SecretMappingsTable = ({
     () => data && Object.fromEntries(data.map((m) => [m.id, m.name])),
     [data],
   );
-
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
 
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteSecretMappings", {
     onSuccess: (deleted) => {
@@ -64,17 +91,10 @@ const SecretMappingsTable = ({
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey={
-          environment
-            ? "environment-mappings-table-v2"
-            : "secret-mappings-table-v3"
-        }
+        tableKey={tableKey}
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -90,21 +110,7 @@ const SecretMappingsTable = ({
               />
             ),
           },
-          // The environment page gives the environment by context.
-          ...(environment
-            ? []
-            : [
-                {
-                  header: "Environment",
-                  accessorKey: "environment_name",
-                  cell: ({ row }: any) => (
-                    <EnvironmentLink
-                      id={row.original.environment}
-                      name={row.original.environment_name}
-                    />
-                  ),
-                },
-              ]),
+          ...(environment ? [] : [ENVIRONMENT_COLUMN]),
           {
             header: ({ column }) => (
               <SortableHeader column={column} title="Position" />
@@ -145,25 +151,13 @@ const SecretMappingsTable = ({
               </Text>
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.SecretMappingSortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          updatedAtColumn<Types.SecretMappingRecord>(
+            Types.SecretMappingSortBy.UpdatedAt,
+          ),
         ]}
       />
     ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
 
   return (

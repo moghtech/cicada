@@ -109,7 +109,7 @@ impl Resolve<ReadArgs> for ListArchive {
         encryption_keys.into_iter().map(ArchiveItem::EncryptionKey),
       );
     }
-    items.sort_by(|a, b| archived(b).cmp(&archived(a)));
+    items.sort_by_key(|item| std::cmp::Reverse(archived(item)));
     Ok(items)
   }
 }

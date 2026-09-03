@@ -1,6 +1,6 @@
+use axum::http::StatusCode;
 use cicada_client::entities::api_key::ApiKeyRecord;
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
-use reqwest::StatusCode;
 
 pub fn verify(
   key: &ApiKeyRecord,
@@ -30,12 +30,12 @@ pub fn verify(
   };
 
   if !bcrypt::verify(secret, secret_hash).map_err(|_| {
-    anyhow!("Invalid user credentials")
+    anyhow!("Invalid client credentials")
       .status_code(StatusCode::UNAUTHORIZED)
   })? {
     // secret mismatch
     return Err(
-      anyhow!("Invalid user credentials")
+      anyhow!("Invalid client credentials")
         .status_code(StatusCode::UNAUTHORIZED),
     );
   }

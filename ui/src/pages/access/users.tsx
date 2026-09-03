@@ -9,15 +9,14 @@ import {
 } from "mogh_ui";
 import {
   useInvalidate,
-  useListParams,
   useRead,
   useSetTitle,
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
-import { RowSelectionState } from "@tanstack/react-table";
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { Group, List, Text } from "@mantine/core";
 import ConfirmDelete from "@/components/confirm-delete";
@@ -30,10 +29,20 @@ export default function UsersPage() {
   const client = useUser().data;
   const loginOptions = useLoginOptions().data;
   const inv = useInvalidate();
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.UserSortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "users-table-v2",
+    sortKeys: Object.values(Types.UserSortBy),
+  });
   const { data } = useRead("ListUsers", params, {
     placeholderData: keepPreviousData,
   });
@@ -42,8 +51,6 @@ export default function UsersPage() {
       data && Object.fromEntries(data.map((user) => [user.id, user.username])),
     [data],
   );
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteUsers", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -66,10 +73,7 @@ export default function UsersPage() {
         tableKey="users-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -147,38 +151,11 @@ export default function UsersPage() {
               />
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Created At"
-                sortDescFirst
-              />
-            ),
-            id: Types.UserSortBy.CreatedAt,
-            accessorKey: "created_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.UserSortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.UserListItem>(Types.UserSortBy),
         ]}
       />
     ),
-    [data, selected, client?.super_admin, tableSortProps],
+    [data, selectOptions, client?.super_admin, tableSortProps],
   );
   return (
     <>

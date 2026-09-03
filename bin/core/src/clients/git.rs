@@ -75,10 +75,22 @@ const MAX_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 /// (and the poll loop awaiting it) forever: on expiry the fetch's
 /// interrupt flag is raised and the caller gets a timeout error,
 /// leaving the provider retryable on the next poll / Refresh.
+///
+/// Over https this is a safety net behind a tighter limit: the
+/// gix reqwest transport builds its blocking client with reqwest's
+/// default 30s total timeout per request (and never lifts it), so
+/// a handshake or a pack download over https that takes longer
+/// than 30s fails inside gix well before this ceiling. Raising
+/// that limit needs the curl transport (`gix` feature
+/// `blocking-http-transport-curl`, a native libcurl build
+/// dependency), whose `low_speed` / `connect_timeout` options are
+/// honored; it is not pulled in for now. Local-path remotes (the
+/// tests) are only bound by this ceiling.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Ceiling on `ls_remote`, which backs the interactive source
-/// verification and TestFilesystemProvider.
+/// verification and TestFilesystemProvider. Over https the 30s
+/// transport limit above applies first.
 const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Git {
@@ -553,11 +565,21 @@ mod tests {
     assert!(ok.status.success(), "{args:?}: {ok:?}");
   }
 
-  /// Needs the `git` CLI on PATH; run explicitly with
-  /// `cargo test -p cicada_core git_client -- --ignored`.
+  /// Needs the `git` CLI on PATH: skipped (passing, with a
+  /// message) when `git --version` does not run.
   #[tokio::test]
-  #[ignore]
   async fn git_client_end_to_end() {
+    let git_available = std::process::Command::new("git")
+      .arg("--version")
+      .output()
+      .is_ok_and(|out| out.status.success());
+    if !git_available {
+      eprintln!(
+        "SKIP git_client_end_to_end: `git --version` failed (git \
+         CLI not on PATH)"
+      );
+      return;
+    }
     let base = std::env::temp_dir()
       .join(format!("cicada-git-spike-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);

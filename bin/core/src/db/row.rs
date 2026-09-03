@@ -223,18 +223,18 @@ pub fn encryption_key_record(
   })
 }
 
+/// Maps a filesystems row selected with
+/// `query::filesystem::record_cols` (`*` plus the derived
+/// `provider_endpoint` / `unrotated_nodes` columns). A row missing
+/// them fails, so every select and RETURNING of the table has to
+/// carry them: records then never differ by which query produced
+/// them (the wire shape is the same for a write's read-back and
+/// a Get).
 pub fn filesystem_record(
   r: &PgRow,
 ) -> mogh_error::Result<FilesystemRecord> {
-  // Selected by queries that include
-  // query::filesystem::provider_endpoint_col; rows without it
-  // (plain RETURNING * inserts) derive no link.
   let provider_endpoint =
-    match r.try_get::<Option<String>, _>("provider_endpoint") {
-      Ok(endpoint) => endpoint,
-      Err(sqlx::Error::ColumnNotFound(_)) => None,
-      Err(e) => return Err(e.into()),
-    };
+    r.try_get::<Option<String>, _>("provider_endpoint")?;
   let repo: Option<String> = r.try_get("repo")?;
   let link = match (&provider_endpoint, &repo) {
     (Some(endpoint), Some(repo)) => {
@@ -242,14 +242,8 @@ pub fn filesystem_record(
     }
     _ => None,
   };
-  // Selected by queries that include
-  // query::filesystem::unrotated_nodes_col; rows without it
-  // (plain RETURNING * write read-backs) yield 0.
-  let unrotated_nodes = match r.try_get::<i64, _>("unrotated_nodes") {
-    Ok(count) => count as u64,
-    Err(sqlx::Error::ColumnNotFound(_)) => 0,
-    Err(e) => return Err(e.into()),
-  };
+  let unrotated_nodes =
+    r.try_get::<i64, _>("unrotated_nodes")? as u64;
   Ok(FilesystemRecord {
     id: get_id::<FilesystemId>(r, "id")?,
     name: r.try_get("name")?,
@@ -301,7 +295,7 @@ pub fn archived_filesystem_list_item(
 /// it over the wire just to discard it (the old `OMIT data`).
 pub const NODE_LIST_COLS: &str = "id, filesystem, inode, parent, \
   name, perm, kind, checkpointing, interpolation, encryption_key, \
-  synced_oid, archived, created_at, updated_at";
+  synced_oid, size, archived, created_at, updated_at";
 
 pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
   Ok(NodeListItem {
@@ -332,6 +326,7 @@ pub fn node_list_item(r: &PgRow) -> mogh_error::Result<NodeListItem> {
       "encryption_key",
     )?,
     synced_oid: r.try_get("synced_oid")?,
+    size: r.try_get::<i64, _>("size")? as u64,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
@@ -366,6 +361,7 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
     interpolation: item.interpolation,
     encryption_key: item.encryption_key,
     synced_oid: item.synced_oid,
+    size: item.size,
     data: opt_encrypted_data(r)?,
     archived: item.archived,
     created_at: item.created_at,
@@ -373,30 +369,13 @@ pub fn node_record(r: &PgRow) -> mogh_error::Result<NodeRecord> {
   })
 }
 
-/// The derived per-environment `unrotated_secrets` /
-/// `environment_name` columns are selected by queries that include
-/// query::environment::unrotated_secrets_col /
-/// query::secret::environment_name_col; rows without them (plain
-/// RETURNING * write read-backs) yield the default.
-fn opt_derived<'r, T>(
-  r: &'r PgRow,
-  col: &str,
-) -> mogh_error::Result<Option<T>>
-where
-  T: sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
-{
-  match r.try_get::<T, _>(col) {
-    Ok(value) => Ok(Some(value)),
-    Err(sqlx::Error::ColumnNotFound(_)) => Ok(None),
-    Err(e) => Err(e.into()),
-  }
-}
-
+/// Maps an environments row selected with
+/// `query::environment::record_cols` (`*` plus the derived
+/// `unrotated_secrets` column, required: see [filesystem_record]).
 pub fn environment_record(
   r: &PgRow,
 ) -> mogh_error::Result<EnvironmentRecord> {
-  let unrotated_secrets =
-    opt_derived::<i64>(r, "unrotated_secrets")?.unwrap_or(0);
+  let unrotated_secrets = r.try_get::<i64, _>("unrotated_secrets")?;
   Ok(EnvironmentRecord {
     id: get_id::<EnvironmentId>(r, "id")?,
     name: r.try_get("name")?,
@@ -427,7 +406,14 @@ pub fn archived_environment_list_item(
 }
 
 /// Columns for [secret_list_item] selects, excluding the
-/// data envelope (the old `OMIT data`).
+/// data envelope (the old `OMIT data`). `secrets.`-qualified
+/// because `list_secrets` joins `environments e` to sort on the
+/// environment name (SecretSortBy::Environment names the `e`
+/// alias): a query using this list must select `FROM secrets`
+/// unaliased, and one joining environments must alias them `e`.
+/// Selects must add the derived `environment_name` column
+/// (`query::secret::environment_name_col`, or the join's
+/// `e.name AS environment_name`), which the mapper requires.
 pub const SECRET_LIST_COLS: &str = "secrets.id, secrets.name, \
   secrets.environment, secrets.description, secrets.encryption_key, \
   secrets.archived, secrets.created_at, secrets.updated_at";
@@ -439,8 +425,7 @@ pub fn secret_list_item(
     id: get_id::<SecretId>(r, "id")?,
     name: r.try_get("name")?,
     environment: get_id::<EnvironmentId>(r, "environment")?,
-    environment_name: opt_derived::<String>(r, "environment_name")?
-      .unwrap_or_default(),
+    environment_name: r.try_get("environment_name")?,
     description: r.try_get("description")?,
     encryption_key: get_opt_id::<EncryptionKeyId>(
       r,
@@ -570,8 +555,8 @@ pub fn secret_mapping_record(
     id: get_id::<SecretMappingId>(r, "id")?,
     name: r.try_get("name")?,
     environment: get_id::<EnvironmentId>(r, "environment_id")?,
-    environment_name: opt_derived::<String>(r, "environment_name")?
-      .unwrap_or_default(),
+    // Required, see query::secret_mapping::environment_name_col.
+    environment_name: r.try_get("environment_name")?,
     provider: get_id::<SecretProviderId>(r, "provider_id")?,
     position: r.try_get::<i64, _>("position")? as u64,
     mode: r

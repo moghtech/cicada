@@ -312,6 +312,7 @@ mod tests {
           cicada_client::entities::InterpolationMode::Inherit,
         encryption_key: None,
         synced_oid: None,
+        size: 0,
         archived: None,
         created_at: Default::default(),
         updated_at: Default::default(),

@@ -10,6 +10,12 @@ table, each file checksummed.
 1. **Never edit a migration that has shipped.** sqlx checksums
    applied migrations and refuses to start on a mismatch
    (`VersionMismatch`). To change the schema, add a new file.
+   Pre-release exception: until the first tagged release,
+   `0001_init.sql` is edited in place instead of accumulating
+   migrations against a schema nobody runs. Every edit changes its
+   checksum, so dev databases created before it must be dropped
+   (`ccore` recreates the configured database on connect; the
+   test suite always uses fresh throwaway databases).
 2. **New files are named `<NNNN>_<description>.sql`**, with the next
    sequential zero-padded number, eg. `0002_node_symlinks.sql`.
    Numbers define execution order and must be unique.
@@ -48,6 +54,13 @@ table, each file checksummed.
   of `SELECT *`, or Postgres ships (potentially large) file payloads
   that the mappers discard. Adding a column to one of these tables
   means updating its `*_LIST_COLS` and mapper together.
+- **Derived columns are required by the mappers**: filesystems
+  (`provider_endpoint`, `unrotated_nodes`), environments
+  (`unrotated_secrets`), secrets and secret mappings
+  (`environment_name`) are always selected with their query
+  module's `record_cols` / `environment_name_col` — in `SELECT`
+  and `RETURNING` alike — so a write's read-back has the same
+  shape as a Get; a row without them fails to map.
 - **Enums**: `TEXT` + `CHECK (col IN (...))`, values matching the
   Rust enum's serde/strum strings. Adding a variant = drop and
   re-add the constraint (auto-named `<table>_<column>_check`) in a

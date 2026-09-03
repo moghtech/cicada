@@ -166,16 +166,11 @@ func (r *onboardingKeyResource) Read(ctx context.Context, req resource.ReadReque
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var key client.OnboardingKey
-	if err := r.client.Read(ctx, "GetOnboardingKey", map[string]any{"id": state.Id.ValueString()}, &key); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read onboarding key", err.Error())
+	key, ok := readEntity[client.OnboardingKey](ctx, r.client, "GetOnboardingKey", map[string]any{"id": state.Id.ValueString()}, "onboarding key", res)
+	if !ok {
 		return
 	}
-	state.fromApi(ctx, &key, &res.Diagnostics)
+	state.fromApi(ctx, key, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -211,12 +206,7 @@ func (r *onboardingKeyResource) Delete(ctx context.Context, req resource.DeleteR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteOnboardingKey", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete onboarding key", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteOnboardingKey", state.Id.ValueString(), "onboarding key", &res.Diagnostics)
 }
 
 func (r *onboardingKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

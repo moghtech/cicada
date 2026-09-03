@@ -15,7 +15,8 @@ import DeviceMultiSelector from "@/components/device-multi-selector";
 import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
 import UserMultiSelector from "@/components/user-multi-selector";
 import { TablePagination } from "@/components/pagination";
-import { useListParams, useRead, useSetTitle } from "@/lib/hooks";
+import { useRead, useSetTitle } from "@/lib/hooks";
+import { useListPage } from "@/lib/list";
 import { ICONS } from "@/lib/icons";
 
 const OPERATION_COLORS: Record<Types.LogOperation, ColorIntention> = {
@@ -137,7 +138,8 @@ export default function LogsPage() {
   const actors = useMemo(() => [...users, ...devices], [users, devices]);
 
   const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
+    useListPage({
+      tableKey: "logs-table-v2",
       sortKeys: Object.values(Types.LogSortBy),
       deps: [operations, actors, filesystems, kinds],
     });

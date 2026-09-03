@@ -4,17 +4,16 @@ import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateFilesystemProvider from "@/create/filesystem-provider";
 import {
   useInvalidate,
-  useListParams,
   useRead,
   useSetTitle,
   useUser,
   useWrite,
 } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import { Group, List, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink from "@/components/resource-link";
-import { useMemo, useState } from "react";
-import { RowSelectionState } from "@tanstack/react-table";
+import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import ConfirmDelete from "@/components/confirm-delete";
 
@@ -24,10 +23,20 @@ const FilesystemProvidersPage = () => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
-      sortKeys: Object.values(Types.FilesystemProviderSortBy),
-    });
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey: "filesystem-providers-table-v2",
+    sortKeys: Object.values(Types.FilesystemProviderSortBy),
+  });
   const { data } = useRead("ListFilesystemProviders", params, {
     placeholderData: keepPreviousData,
   });
@@ -35,9 +44,6 @@ const FilesystemProvidersPage = () => {
     () => data && Object.fromEntries(data.map((p) => [p.id, p.name])),
     [data],
   );
-
-  const [selected, setSelected] = useState<RowSelectionState>({});
-  const selectedIds = useMemo(() => Object.keys(selected), [selected]);
 
   const { mutateAsync: batchDelete } = useWrite(
     "BatchDeleteFilesystemProviders",
@@ -62,10 +68,7 @@ const FilesystemProvidersPage = () => {
         tableKey="filesystem-providers-table-v2"
         data={data ?? []}
         {...tableSortProps}
-        selectOptions={{
-          selectKey: (row) => row.id,
-          state: [selected, setSelected],
-        }}
+        selectOptions={selectOptions}
         columns={[
           {
             header: ({ column }) => (
@@ -93,33 +96,14 @@ const FilesystemProvidersPage = () => {
               </Text>
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Created At" />
-            ),
-            id: Types.FilesystemProviderSortBy.CreatedAt,
-            accessorKey: "created_at",
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.FilesystemProviderSortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.FilesystemProviderRecord>(
+            Types.FilesystemProviderSortBy,
+            { createdDescFirst: false },
+          ),
         ]}
       />
     ),
-    [data, selected, tableSortProps],
+    [data, selectOptions, tableSortProps],
   );
 
   return (

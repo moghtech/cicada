@@ -48,3 +48,38 @@ impl Resolve<ReadArgs> for ListLogs {
     .await
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use cicada_client::entities::{
+    filesystem::FilesystemId, typeid::ResourceId as _, user::UserId,
+  };
+
+  use super::*;
+
+  /// An empty filter means no filter; malformed ids drop out; a
+  /// filter left with nothing valid keeps the nil uuid so it still
+  /// matches nothing.
+  #[test]
+  fn filter_ids_drop_garbage_but_never_widen() {
+    assert!(filter_ids(&[]).is_empty());
+    assert_eq!(
+      filter_ids(&[String::from("garbage")]),
+      vec![Uuid::nil()]
+    );
+    assert_eq!(
+      filter_ids(&[String::from("user_tooshort"), String::new()]),
+      vec![Uuid::nil()]
+    );
+    let user = UserId::from_u128(7);
+    let filesystem = FilesystemId::from_u128(u128::MAX);
+    assert_eq!(
+      filter_ids(&[
+        user.0.clone(),
+        String::from("garbage"),
+        filesystem.0.clone()
+      ]),
+      vec![Uuid::from_u128(7), Uuid::from_u128(u128::MAX)]
+    );
+  }
+}

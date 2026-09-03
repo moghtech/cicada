@@ -89,4 +89,4 @@ Both Core and Periphery log their (sanitized) resolved config on startup — use
 
 ## Audit logs
 
-The [audit trail](../audit-logs.md) needs no configuration. One knob: `audit_read_dedupe_disabled = true` records every content read as its own row instead of collapsing repeated reads within a one hour window into one record with a count.
+The [audit trail](../audit-logs.md) works out of the box. Two knobs: `audit_log_retention_days` (default `90`, `0` keeps records forever) sets how long records are kept before a background task prunes them, in hourly batched passes; `audit_read_dedupe_disabled = true` records every content read as its own row instead of collapsing repeated reads within a one hour window into one record with a count.

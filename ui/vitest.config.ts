@@ -1,0 +1,20 @@
+import { defineConfig, mergeConfig } from "vitest/config";
+import viteConfig from "./vite.config";
+
+// Reuses the vite config (the `@` alias, react plugin, dedupe) so the
+// tests resolve modules exactly as the app does.
+export default mergeConfig(
+  viteConfig,
+  defineConfig({
+    test: {
+      environment: "jsdom",
+      include: ["src/**/*.test.{ts,tsx}"],
+      setupFiles: ["./src/test/setup.ts"],
+      css: false,
+      // Node >= 22 exposes its own (file-backed, and without
+      // `--localstorage-file` non-functional) `localStorage` global,
+      // which would shadow jsdom's in the workers.
+      execArgv: ["--no-experimental-webstorage"],
+    },
+  }),
+);

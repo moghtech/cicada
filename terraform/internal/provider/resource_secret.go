@@ -43,12 +43,14 @@ type secretModel struct {
 // by Terraform, so the API value (Cicada stores "" for a dataless secret) is
 // not tracked and never produces a diff.
 //
-// `environment` also follows the prior (config / state) spelling: the API
-// accepts an id or a name but always reports the `env_...` id back, and
-// overwriting a configured name with the id would make Terraform reject the
-// read as inconsistent. The prior spelling is kept whenever it still denotes
-// the secret's environment (or the API skipped the name lookup); a secret
-// moved to a different environment outside Terraform still surfaces as drift.
+// `environment` also follows the prior (config / state) spelling. The
+// resource always holds the `env_...` id (CreateSecret / UpdateSecret
+// reject names), but the data source shares this model and its FindSecret
+// lookup accepts an id or a name; overwriting a configured name with the
+// id would make Terraform reject the read as inconsistent. The prior
+// spelling is kept whenever it still denotes the secret's environment (or
+// the API skipped the name lookup); a secret moved to a different
+// environment outside Terraform still surfaces as drift.
 func (m *secretModel) fromApi(s *client.Secret) {
 	prior := m.Data
 	priorEnv := m.Environment
@@ -97,8 +99,9 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Required:            true,
 			},
 			"environment": schema.StringAttribute{
-				MarkdownDescription: "The environment (`env_...`) the secret belongs to. Reference a " +
-					"`cicada_environment` resource or data source.",
+				MarkdownDescription: "The environment id (`env_...`) the secret belongs to. Reference a " +
+					"`cicada_environment` resource or data source (names are not accepted here). " +
+					"Changing it moves the secret into the other environment in place.",
 				Required: true,
 			},
 			"environment_name": schema.StringAttribute{
@@ -171,19 +174,8 @@ func (r *secretResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	var secret client.Secret
-	if err := r.client.Read(ctx, "GetSecret", map[string]any{"id": state.Id.ValueString()}, &secret); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read secret", err.Error())
-		return
-	}
-	// Archived (soft-deleted, eg. in the UI) reads as gone, like a
-	// 404: the next plan recreates the secret.
-	if secret.Archived != nil {
-		res.State.RemoveResource(ctx)
+	secret, ok := readEntity[client.Secret](ctx, r.client, "GetSecret", map[string]any{"id": state.Id.ValueString()}, "secret", res)
+	if !ok {
 		return
 	}
 	if secret.Data == nil && secret.EncryptionKey != nil && !state.Data.IsNull() {
@@ -192,7 +184,7 @@ func (r *secretResource) Read(ctx context.Context, req resource.ReadRequest, res
 				" is not initialized, so its value cannot be read. Initialize the key and try again.")
 		return
 	}
-	state.fromApi(&secret)
+	state.fromApi(secret)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -209,8 +201,12 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 	body := map[string]any{
 		"id":          id,
 		"name":        plan.Name.ValueString(),
-		"environment": plan.Environment.ValueString(),
 		"description": plan.Description.ValueString(),
+	}
+	// Only send the environment on a move: the server treats a sent
+	// environment as a destination to resolve and check permissions on.
+	if !plan.Environment.Equal(state.Environment) {
+		body["environment"] = plan.Environment.ValueString()
 	}
 	if err := r.client.Write(ctx, "UpdateSecret", body, &secret); err != nil {
 		res.Diagnostics.AddError("Failed to update secret", err.Error())
@@ -246,12 +242,7 @@ func (r *secretResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteSecret", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete secret", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteSecret", state.Id.ValueString(), "secret", &res.Diagnostics)
 }
 
 func (r *secretResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

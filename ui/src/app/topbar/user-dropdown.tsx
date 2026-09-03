@@ -20,7 +20,12 @@ import {
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { MoghAuth } from "cicada_client";
-import { useRead, useUser, useUserInvalidate } from "@/lib/hooks";
+import {
+  loginTokens,
+  useRead,
+  useUser,
+  useUserInvalidate,
+} from "@/lib/hooks";
 import { hexColorByIntention } from "mogh_ui";
 
 export default function UserDropdown() {
@@ -37,7 +42,7 @@ export default function UserDropdown() {
   const user = useUser().data;
   const avatar = undefined;
   const userInvalidate = useUserInvalidate();
-  const accounts = MoghAuth.LOGIN_TOKENS!.accounts();
+  const accounts = loginTokens().accounts();
   const nav = useNavigate();
   return (
     <Menu offset={13} opened={open} onChange={setOpen}>
@@ -141,7 +146,7 @@ export default function UserDropdown() {
                     localStorage.removeItem(key);
                   }
                 }
-                MoghAuth.LOGIN_TOKENS!.remove_all();
+                loginTokens().remove_all();
                 userInvalidate();
               }}
             >
@@ -198,7 +203,7 @@ function Account({
             setOpen(false);
             return;
           }
-          MoghAuth.LOGIN_TOKENS!.change(userId);
+          loginTokens().change(userId);
           location.reload();
         }}
       >
@@ -219,7 +224,7 @@ function Account({
         <ActionIcon
           color="red"
           onClick={() => {
-            MoghAuth.LOGIN_TOKENS!.remove(userId);
+            loginTokens().remove(userId);
             if (selected) {
               location.reload();
             } else {

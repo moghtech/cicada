@@ -31,12 +31,11 @@ use mogh_pki::RotatableKeyPair;
 use mogh_rate_limit::RateLimiter;
 
 use crate::{
-  auth::middleware::get_client_from_auth,
+  auth::middleware::{find_verify_api_key, get_client_from_auth},
   config::{core_config, core_keys},
   db::query::{
     api_key::{
       CreateApiKeyQuery, create_api_key, delete_api_key_with_key,
-      find_api_key,
     },
     user::*,
   },
@@ -629,11 +628,9 @@ impl AuthImpl for CicadaAuthImpl {
     secret: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
-      let key = find_api_key(key).await?;
-
-      api_key::verify(&key, &secret)?;
-
-      Ok(key.user.0)
+      find_verify_api_key(key, &secret)
+        .await
+        .map(|key| key.user.0)
     })
   }
 

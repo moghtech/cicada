@@ -17,10 +17,10 @@ use mogh_error::{
   AddStatusCode, StatusCode,
   anyhow::{Context as _, anyhow},
 };
+use sqlx::{Postgres, Transaction};
 
 use crate::db::sql::{
-  id_uuid, ids_uuid, parse_id, restored_name_candidates,
-  restored_names_exhausted,
+  archive_or_purge, free_restored_name, id_uuid, ids_uuid, parse_id,
 };
 use crate::db::{
   pool,
@@ -106,7 +106,7 @@ pub async fn list_archived_encryption_keys(
     query_dyn(format!(
       "SELECT * FROM encryption_keys \
       WHERE archived IS NOT NULL{terms_sql} \
-      ORDER BY archived DESC \
+      ORDER BY archived DESC, id \
       LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
@@ -308,33 +308,11 @@ pub async fn update_encryption_key(
 pub async fn delete_encryption_key(
   id: String,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  let id = parse_id::<EncryptionKeyId>(&id)?;
-  let purged = sqlx::query(
-    "DELETE FROM encryption_keys \
-    WHERE id = $1 AND archived IS NOT NULL RETURNING *",
-  )
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to delete encryption key")?;
-  if let Some(row) = &purged {
-    return encryption_key_record(row);
-  }
-  // Archived keys drop the default flag, so a restored key comes
-  // back non-default.
-  sqlx::query(
-    "UPDATE encryption_keys \
-    SET archived = now(), is_default = FALSE \
-    WHERE id = $1 RETURNING *",
-  )
-  .bind(id)
-  .fetch_optional(pool())
-  .await
-  .context("Failed to archive encryption key")?
-  .as_ref()
-  .map(encryption_key_record)
-  .context("No EncryptionKey matching given ID")
-  .status_code(StatusCode::NOT_FOUND)?
+  batch_delete_encryption_keys(vec![EncryptionKeyId(id)])
+    .await?
+    .pop()
+    .context("No EncryptionKey matching given ID")
+    .status_code(StatusCode::NOT_FOUND)
 }
 
 /// Restore an archived encryption key, renaming with a
@@ -342,17 +320,32 @@ pub async fn delete_encryption_key(
 pub async fn restore_encryption_key(
   id: EncryptionKeyId,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
-  let id = id_uuid(&id)?;
   let mut tx = pool()
     .begin()
     .await
-    .context("Failed to start transaction")?;
+    .context("Failed to begin encryption key restore transaction")?;
+  let restored = restore_encryption_key_on(&mut tx, id).await?;
+  tx.commit()
+    .await
+    .context("Failed to commit encryption key restore transaction")?;
+  Ok(restored)
+}
 
+/// [restore_encryption_key] on a caller-owned transaction: the
+/// row is locked (`FOR UPDATE`), checked to be archived, renamed
+/// if an active row took its name, and un-archived — nothing
+/// commits here. The batch restore runs every id on one
+/// transaction so a failure rolls back the whole batch.
+pub async fn restore_encryption_key_on(
+  tx: &mut Transaction<'_, Postgres>,
+  id: EncryptionKeyId,
+) -> mogh_error::Result<EncryptionKeyRecord> {
+  let id = id_uuid(&id)?;
   let encryption_key = sqlx::query(
     "SELECT * FROM encryption_keys WHERE id = $1 FOR UPDATE",
   )
   .bind(id)
-  .fetch_optional(&mut *tx)
+  .fetch_optional(&mut **tx)
   .await
   .context("Failed to query encryption key")?
   .as_ref()
@@ -368,23 +361,14 @@ pub async fn restore_encryption_key(
     );
   }
 
-  let mut free = None;
-  for name in restored_name_candidates(&encryption_key.name) {
-    let taken: bool = sqlx::query_scalar(
-      "SELECT EXISTS(SELECT 1 FROM encryption_keys \
-      WHERE name = $1 AND archived IS NULL)",
-    )
-    .bind(&name)
-    .fetch_one(&mut *tx)
-    .await
-    .context("Failed to check restored encryption key name")?;
-    if !taken {
-      free = Some(name);
-      break;
-    }
-  }
-  let name = free
-    .ok_or_else(|| restored_names_exhausted(&encryption_key.name))?;
+  let name = free_restored_name(
+    tx,
+    "encryption_keys",
+    "",
+    |query| query,
+    &encryption_key.name,
+  )
+  .await?;
 
   let restored = sqlx::query(
     "UPDATE encryption_keys SET archived = NULL, name = $2 \
@@ -392,14 +376,10 @@ pub async fn restore_encryption_key(
   )
   .bind(id)
   .bind(&name)
-  .fetch_one(&mut *tx)
+  .fetch_one(&mut **tx)
   .await
   .context("Failed to restore encryption key")
   .map(|row| encryption_key_record(&row))??;
-
-  tx.commit()
-    .await
-    .context("Failed to commit encryption key restore")?;
   Ok(restored)
 }
 
@@ -407,9 +387,11 @@ pub async fn restore_encryption_key(
 pub async fn list_filesystems_by_encryption_key(
   id: &EncryptionKeyId,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
-  sqlx::query(
-    "SELECT * FROM filesystems WHERE encryption_key = $1 ORDER BY name ASC",
-  )
+  query_dyn(format!(
+    "SELECT {} FROM filesystems \
+    WHERE encryption_key = $1 ORDER BY name ASC",
+    super::filesystem::record_cols("filesystems"),
+  ))
   .bind(id_uuid(id)?)
   .fetch_all(pool())
   .await
@@ -513,10 +495,11 @@ pub async fn list_node_records_by_encryption_key(
 pub async fn list_secret_records_by_encryption_key(
   id: &EncryptionKeyId,
 ) -> mogh_error::Result<Vec<SecretRecord>> {
-  sqlx::query(
-    "SELECT * FROM secrets \
+  query_dyn(format!(
+    "SELECT {} FROM secrets \
     WHERE encryption_key = $1 AND data_key IS NOT NULL",
-  )
+    super::secret::record_cols(),
+  ))
   .bind(id_uuid(id)?)
   .fetch_all(pool())
   .await
@@ -650,7 +633,9 @@ pub async fn repoint_encryption_key(
 }
 
 /// Batch [delete_encryption_key]: archived ids are deleted for
-/// real, active ids are archived, in one transaction.
+/// real, active ids are archived, in one transaction. Archived
+/// keys drop the default flag, so a restored key comes back
+/// non-default.
 pub async fn batch_delete_encryption_keys(
   ids: Vec<EncryptionKeyId>,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
@@ -659,32 +644,17 @@ pub async fn batch_delete_encryption_keys(
     .begin()
     .await
     .context("Failed to start transaction")?;
-  let mut deleted = sqlx::query(
-    "DELETE FROM encryption_keys \
-    WHERE id = ANY($1) AND archived IS NOT NULL RETURNING *",
+  let affected = archive_or_purge(
+    &mut tx,
+    "encryption_keys",
+    &ids,
+    ", is_default = FALSE",
+    "*",
+    encryption_key_record,
   )
-  .bind(&ids)
-  .fetch_all(&mut *tx)
-  .await
-  .context("Failed to delete encryption keys")?
-  .iter()
-  .map(encryption_key_record)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
-  let archived = sqlx::query(
-    "UPDATE encryption_keys \
-    SET archived = now(), is_default = FALSE \
-    WHERE id = ANY($1) AND archived IS NULL RETURNING *",
-  )
-  .bind(&ids)
-  .fetch_all(&mut *tx)
-  .await
-  .context("Failed to archive encryption keys")?
-  .iter()
-  .map(encryption_key_record)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
-  deleted.extend(archived);
+  .await?;
   tx.commit()
     .await
     .context("Failed to commit encryption key deletes")?;
-  Ok(deleted)
+  Ok(affected)
 }

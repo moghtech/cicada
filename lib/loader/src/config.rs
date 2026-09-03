@@ -2,8 +2,11 @@ use std::{path::PathBuf, sync::OnceLock};
 
 use anyhow::Context as _;
 use mogh_pki::{RotatableKeyPair, SpkiPublicKey};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
+/// The loader's configuration, read from the environment (the
+/// `CICADA_...` variables) on the first [crate::load] /
+/// [crate::cicada].
 #[derive(Debug, Deserialize)]
 pub struct Env {
   /// Address of Cicada Core
@@ -16,6 +19,12 @@ pub struct Env {
   /// If not specified, will be retrieved from the Core '/public_key' route.
   #[serde(default)]
   pub cicada_core_public_key: String,
+  /// Seconds to wait for a connection to Core. Default: `5`.
+  #[serde(default = "default_connect_timeout_secs")]
+  pub cicada_core_connect_timeout_secs: u64,
+  /// Seconds to wait for a Core response. Default: `10`.
+  #[serde(default = "default_request_timeout_secs")]
+  pub cicada_core_request_timeout_secs: u64,
   /// Private key to use with Noise handshake to authenticate with Cicada Core.
   ///
   /// Supports openssl generated pem file, `openssl genpkey -algorithm X25519 -out private.key`.
@@ -36,10 +45,45 @@ pub struct Env {
   /// Note. This name is only used during onboarding.
   /// Every device needs a unique name paired with public key.
   pub cicada_device_name: Option<String>,
+  /// The secret environments [crate::load] interpolates with when
+  /// given none ([crate::load_from_env]), in order (later
+  /// environments win on secret name collisions), comma separated.
+  /// The device must be granted them by policy. Default: none.
+  #[serde(default, deserialize_with = "deserialize_list")]
+  pub cicada_environments: Vec<String>,
 }
 
 fn default_private_key() -> String {
   String::from("file:/config/keys/cperiphery.key")
+}
+
+fn default_connect_timeout_secs() -> u64 {
+  5
+}
+
+fn default_request_timeout_secs() -> u64 {
+  10
+}
+
+/// A comma separated list, entries trimmed and empties dropped
+/// (`"base, prod"` and `"base,prod,"` both give `["base", "prod"]`).
+fn deserialize_list<'de, D>(
+  deserializer: D,
+) -> Result<Vec<String>, D::Error>
+where
+  D: Deserializer<'de>,
+{
+  let raw = String::deserialize(deserializer)?;
+  Ok(split_list(&raw))
+}
+
+fn split_list(raw: &str) -> Vec<String> {
+  raw
+    .split(',')
+    .map(str::trim)
+    .filter(|entry| !entry.is_empty())
+    .map(String::from)
+    .collect()
 }
 
 /// First call wins: the pair is parsed once per process, and later
@@ -80,4 +124,39 @@ pub(crate) fn core_public_key(
     )
   };
   Ok(CORE_PUBLIC_KEY.get_or_init(|| key).as_ref())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn environments_list_is_comma_split_and_trimmed() {
+    assert_eq!(split_list("base, prod,"), ["base", "prod"]);
+    assert!(split_list("").is_empty());
+    assert!(split_list(" , ").is_empty());
+  }
+
+  #[test]
+  fn env_defaults_apply() {
+    let env: Env = envy::from_iter([(
+      "CICADA_CORE_ADDRESS".to_string(),
+      "https://cicada.example.com".to_string(),
+    )])
+    .unwrap();
+    assert!(env.cicada_environments.is_empty());
+    assert_eq!(env.cicada_core_connect_timeout_secs, 5);
+    assert_eq!(env.cicada_core_request_timeout_secs, 10);
+    assert_eq!(env.cicada_private_key, default_private_key());
+
+    let env: Env = envy::from_iter([
+      (
+        "CICADA_CORE_ADDRESS".to_string(),
+        "https://cicada.example.com".to_string(),
+      ),
+      ("CICADA_ENVIRONMENTS".to_string(), "base, prod".to_string()),
+    ])
+    .unwrap();
+    assert_eq!(env.cicada_environments, ["base", "prod"]);
+  }
 }

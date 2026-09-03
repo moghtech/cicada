@@ -1,9 +1,14 @@
+use std::collections::HashSet;
+
 use cicada_client::entities::{EncryptedData, typeid::ResourceId};
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _, StatusCode,
-  anyhow::anyhow,
+  anyhow::{Context as _, anyhow},
 };
-use sqlx::{Postgres, QueryBuilder, postgres::PgRow};
+use sqlx::{
+  Postgres, QueryBuilder, Transaction,
+  postgres::{PgArguments, PgRow},
+};
 use uuid::Uuid;
 
 /// Map a Postgres unique violation (SQLSTATE 23505) to a 409
@@ -78,13 +83,27 @@ pub fn maybe_id<T: ResourceId>(id_or_name: &str) -> Option<Uuid> {
 pub struct UpdateBuilder {
   qb: QueryBuilder<Postgres>,
   any_set: bool,
+  returning: String,
 }
 
 impl UpdateBuilder {
   pub fn new(table: &str) -> Self {
     let mut qb = QueryBuilder::new("UPDATE ");
     qb.push(table).push(" SET ");
-    Self { qb, any_set: false }
+    Self {
+      qb,
+      any_set: false,
+      returning: String::from("*"),
+    }
+  }
+
+  /// The `RETURNING` column list (default `*`), for tables whose
+  /// row mapper needs derived columns alongside `*` (see the
+  /// `record_cols` helpers of the secret / filesystem /
+  /// environment query modules).
+  pub fn returning(&mut self, cols: String) -> &mut Self {
+    self.returning = cols;
+    self
   }
 
   pub fn set<T>(&mut self, col: &str, val: T) -> &mut Self
@@ -118,25 +137,70 @@ impl UpdateBuilder {
   /// Finish with `updated_at = now, WHERE id = $id RETURNING *`
   /// and fetch the updated row. Returns `Ok(None)` if no row matched.
   pub async fn fetch_updated<'e, E>(
-    mut self,
+    self,
     id: Uuid,
     executor: E,
   ) -> sqlx::Result<Option<PgRow>>
   where
     E: sqlx::Executor<'e, Database = Postgres>,
   {
+    self.finish(id, None::<(&str, String)>, executor).await
+  }
+
+  /// [UpdateBuilder::fetch_updated] as a compare-and-swap: the
+  /// update also requires `guard_col = guard_val`, so it only
+  /// lands on the row version the caller read. `Ok(None)` when no
+  /// row matched — including a row that exists but was written in
+  /// between (the caller re-reads or skips it). Used by the key
+  /// rotations, which re-encrypt an envelope read outside any
+  /// transaction: an unguarded write-back would overwrite a
+  /// concurrent data update with the re-encrypted old contents.
+  pub async fn fetch_updated_if<'e, E, T>(
+    self,
+    id: Uuid,
+    guard_col: &str,
+    guard_val: T,
+    executor: E,
+  ) -> sqlx::Result<Option<PgRow>>
+  where
+    E: sqlx::Executor<'e, Database = Postgres>,
+    T: 'static
+      + Send
+      + sqlx::Encode<'static, Postgres>
+      + sqlx::Type<Postgres>,
+  {
+    self
+      .finish(id, Some((guard_col, guard_val)), executor)
+      .await
+  }
+
+  async fn finish<'e, E, T>(
+    mut self,
+    id: Uuid,
+    guard: Option<(&str, T)>,
+    executor: E,
+  ) -> sqlx::Result<Option<PgRow>>
+  where
+    E: sqlx::Executor<'e, Database = Postgres>,
+    T: 'static
+      + Send
+      + sqlx::Encode<'static, Postgres>
+      + sqlx::Type<Postgres>,
+  {
     // updated_at is enforced by a database trigger on every UPDATE;
     // setting it here just guarantees valid SQL when no other field
-    // was set (the trigger overwrites the value — except on
-    // devices, whose trigger only bumps for config-column changes
-    // so liveness writes stay invisible; this explicit now() keeps
-    // UpdateDevice bumping updated_at like every other update).
+    // was set (the trigger overwrites the value — except on the
+    // tables with telemetry columns: devices, filesystems and
+    // filesystem providers, whose triggers only bump for
+    // config-column changes so liveness / sync-stamp writes stay
+    // invisible; this explicit now() keeps their Update* apis
+    // bumping updated_at like every other update).
     self.set("updated_at", chrono::Utc::now());
-    self
-      .qb
-      .push(" WHERE id = ")
-      .push_bind(id)
-      .push(" RETURNING *");
+    self.qb.push(" WHERE id = ").push_bind(id);
+    if let Some((col, val)) = guard {
+      self.qb.push(" AND ").push(col).push(" = ").push_bind(val);
+    }
+    self.qb.push(" RETURNING ").push(self.returning.as_str());
     self.qb.build().fetch_optional(executor).await
   }
 }
@@ -155,6 +219,7 @@ pub struct InsertBuilder {
   columns: Vec<&'static str>,
   binds: Vec<BindFn>,
   on_conflict: Option<&'static str>,
+  returning: String,
 }
 
 impl InsertBuilder {
@@ -171,6 +236,7 @@ impl InsertBuilder {
       columns: Vec::new(),
       binds: Vec::new(),
       on_conflict: None,
+      returning: String::from("*"),
     };
     let now = chrono::Utc::now();
     builder
@@ -202,6 +268,13 @@ impl InsertBuilder {
     self
   }
 
+  /// The `RETURNING` column list (default `*`), see
+  /// [UpdateBuilder::returning].
+  pub fn returning(&mut self, cols: String) -> &mut Self {
+    self.returning = cols;
+    self
+  }
+
   /// Runs `INSERT INTO table (cols...) VALUES (...) RETURNING *`
   /// and returns the created row.
   pub async fn fetch_created<'e, E>(
@@ -230,9 +303,52 @@ impl InsertBuilder {
     if let Some(clause) = self.on_conflict {
       qb.push(" ").push(clause);
     }
-    qb.push(" RETURNING *");
+    qb.push(" RETURNING ").push(self.returning.as_str());
     qb.build().fetch_one(executor).await
   }
+}
+
+/// The archive-before-delete write shared by every archivable
+/// table: of the given ids, already archived rows are deleted for
+/// real and active rows are stamped `archived = now()` (plus
+/// `extra_archive_set`, eg. dropping the default flag off an
+/// encryption key), within the caller's transaction. Returns the
+/// affected rows (purged first, then archived), each mapped with
+/// `map` — `returning` is the column list for both statements.
+/// A single delete is the one-id case: an empty result means no
+/// row matched.
+pub async fn archive_or_purge<T>(
+  tx: &mut Transaction<'_, Postgres>,
+  table: &str,
+  ids: &[Uuid],
+  extra_archive_set: &str,
+  returning: &str,
+  map: impl Fn(&PgRow) -> mogh_error::Result<T>,
+) -> mogh_error::Result<Vec<T>> {
+  let mut affected = query_dyn(format!(
+    "DELETE FROM {table} \
+    WHERE id = ANY($1) AND archived IS NOT NULL RETURNING {returning}"
+  ))
+  .bind(ids.to_vec())
+  .fetch_all(&mut **tx)
+  .await
+  .with_context(|| format!("Failed to delete {table}"))?
+  .iter()
+  .map(&map)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
+  let archived = query_dyn(format!(
+    "UPDATE {table} SET archived = now(){extra_archive_set} \
+    WHERE id = ANY($1) AND archived IS NULL RETURNING {returning}"
+  ))
+  .bind(ids.to_vec())
+  .fetch_all(&mut **tx)
+  .await
+  .with_context(|| format!("Failed to archive {table}"))?
+  .iter()
+  .map(&map)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
+  affected.extend(archived);
+  Ok(affected)
 }
 
 /// Bind an inline credential envelope's four `credential_*`
@@ -491,24 +607,58 @@ pub fn query_dyn(
 }
 
 /// The candidate names for restoring an archived resource: the
-/// original name, then 100 [restored_name] variants. A caller
-/// exhausting the iterator without a free candidate should
-/// surface [restored_names_exhausted] rather than colliding with
-/// the partial unique index (a raw 500).
-pub fn restored_name_candidates(
-  base: &str,
-) -> impl Iterator<Item = String> + '_ {
+/// original name, then 100 [restored_name] variants.
+fn restored_name_candidates(base: &str) -> Vec<String> {
   std::iter::once(base.to_string())
     .chain((1..=100).map(move |attempt| restored_name(base, attempt)))
+    .collect()
 }
 
-/// The error for a restore that found no free candidate name.
-pub fn restored_names_exhausted(base: &str) -> mogh_error::Error {
-  mogh_error::Error::from(anyhow!(
-    "Failed to find a free restored name for '{base}'. \
-    Rename or delete some of the '(restored)' entries."
-  ))
-  .status_code(StatusCode::BAD_REQUEST)
+/// A scalar query yielding taken names, see [free_restored_name].
+pub type NamesQuery =
+  sqlx::query::QueryScalar<'static, Postgres, String, PgArguments>;
+
+/// The name an archived row of `table` comes back under: its
+/// original `base` name when no active row holds it, else the
+/// first free [restored_name] variant. One round trip: every
+/// candidate is checked at once (`name = ANY($1)`), scoped by
+/// `scope_sql` (` AND environment = $2` for secrets, the sibling
+/// set for nodes; empty for globally named tables) whose binds
+/// `bind_scope` appends after the candidates. Runs on the
+/// restore's transaction, after the row is locked. A base name
+/// with every variant taken is a bad request rather than a
+/// collision with the partial unique index (a raw 500).
+pub async fn free_restored_name(
+  tx: &mut Transaction<'_, Postgres>,
+  table: &str,
+  scope_sql: &str,
+  bind_scope: impl FnOnce(NamesQuery) -> NamesQuery,
+  base: &str,
+) -> mogh_error::Result<String> {
+  let candidates = restored_name_candidates(base);
+  let query = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+    "SELECT name FROM {table} \
+    WHERE name = ANY($1) AND archived IS NULL{scope_sql}"
+  )))
+  .bind(candidates.clone());
+  let taken: HashSet<String> = bind_scope(query)
+    .fetch_all(&mut **tx)
+    .await
+    .with_context(|| {
+      format!("Failed to check restored name availability on {table}")
+    })?
+    .into_iter()
+    .collect();
+  candidates
+    .into_iter()
+    .find(|candidate| !taken.contains(candidate))
+    .ok_or_else(|| {
+      mogh_error::Error::from(anyhow!(
+        "Failed to find a free restored name for '{base}'. \
+        Rename or delete some of the '(restored)' entries."
+      ))
+      .status_code(StatusCode::BAD_REQUEST)
+    })
 }
 
 /// The name to try on the `attempt`-th collision when restoring an
@@ -533,10 +683,56 @@ pub fn restored_name(name: &str, attempt: u32) -> String {
 #[cfg(test)]
 mod tests {
   use cicada_client::entities::{
-    filesystem::FilesystemId, node::NodeId,
+    filesystem::FilesystemId, log::LogSortBy, node::NodeId,
+    user::UserSortBy,
   };
 
   use super::*;
+
+  /// The rendered ORDER BY: `desc: None` takes the column's
+  /// natural direction, an explicit direction suffixes every
+  /// sorted key but never the tiebreak, and a pre-directed
+  /// tiebreak (`created_at DESC`) is appended as written.
+  #[test]
+  fn sort_order_renders_direction_and_tiebreaks() {
+    // Enabled: natural desc, tiebreak username A to Z.
+    assert_eq!(
+      Sort::api(UserSortBy::Enabled, None).order(),
+      "enabled DESC, LOWER(username), username"
+    );
+    assert_eq!(
+      Sort::api(UserSortBy::Enabled, Some(false)).order(),
+      "enabled, LOWER(username), username"
+    );
+    assert_eq!(
+      Sort::api(UserSortBy::Enabled, Some(true)).order(),
+      "enabled DESC, LOWER(username), username"
+    );
+    // Username: natural asc, both keys flip together, no tiebreak.
+    assert_eq!(
+      Sort::api(UserSortBy::Username, None).order(),
+      "LOWER(username), username"
+    );
+    assert_eq!(
+      Sort::api(UserSortBy::Username, Some(true)).order(),
+      "LOWER(username) DESC, username DESC"
+    );
+    // Log Method: the tiebreak carries its own direction, which
+    // the request direction never touches.
+    assert_eq!(
+      Sort::api(LogSortBy::Method, None).order(),
+      "method, created_at DESC, id DESC"
+    );
+    assert_eq!(
+      Sort::api(LogSortBy::Method, Some(true)).order(),
+      "method DESC, created_at DESC, id DESC"
+    );
+    // The default sort is the listing's previous fixed ordering.
+    assert_eq!(
+      Sort::<LogSortBy>::default().order(),
+      "created_at DESC, id DESC"
+    );
+  }
 
   #[test]
   fn ids_round_trip_and_wrong_types_are_bad_requests() {

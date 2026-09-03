@@ -7,7 +7,7 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, trimmed},
+  api::write::{WriteArgs, restore_all_in_tx, trimmed},
   db::{
     query::{
       self,
@@ -449,15 +449,13 @@ impl Resolve<WriteArgs> for BatchRestoreFilesystemProviders {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    // Restores apply per id in order; a failure leaves the earlier
-    // restores in place.
-    let mut restored = Vec::with_capacity(self.ids.len());
-    for id in self.ids {
-      restored.push(
-        query::filesystem_provider::restore_filesystem_provider(id)
-          .await?,
-      );
-    }
-    Ok(restored)
+    restore_all_in_tx(self.ids, |tx, id| {
+      Box::pin(
+        query::filesystem_provider::restore_filesystem_provider_on(
+          tx, id,
+        ),
+      )
+    })
+    .await
   }
 }

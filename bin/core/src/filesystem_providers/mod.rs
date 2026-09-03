@@ -664,6 +664,7 @@ async fn sync_source(
       node.id,
       encryption_key.clone(),
       data,
+      contents.len() as u64,
       &file.oid,
       reconcile::desired_perm(&file),
     )
@@ -687,6 +688,7 @@ async fn sync_source(
       id,
       node_key,
       data,
+      contents.len() as u64,
       &file.oid,
       reconcile::desired_perm(&file),
     )

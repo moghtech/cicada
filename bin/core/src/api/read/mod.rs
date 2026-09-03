@@ -47,6 +47,22 @@ pub struct ReadArgs {
   pub(crate) token: Option<TokenSession>,
 }
 
+/// The sort for a listing whose rows are redacted for non admins:
+/// sorting by the redacted column (`redacted`) would leak the
+/// hidden values' relative order through the row order, so for
+/// non-admin clients it falls back to the default sort.
+pub(crate) fn admin_sort<T: Default + PartialEq + Copy>(
+  client: &Client,
+  by: T,
+  redacted: T,
+) -> T {
+  if by == redacted && !client.is_admin_user() {
+    T::default()
+  } else {
+    by
+  }
+}
+
 #[typeshare]
 #[derive(
   Debug, Clone, Serialize, Deserialize, Resolve, EnumDiscriminants,
@@ -92,6 +108,7 @@ pub(crate) enum ReadRequest {
   ListNodes(ListNodes),
   GetNode(GetNode),
   FindNode(FindNode),
+  FindNodeMetadata(FindNodeMetadata),
   FindNodeWithPath(FindNodeWithPath),
   ListArchivedNodes(ListArchivedNodes),
 
@@ -186,6 +203,10 @@ impl ReadRequest {
       | GetFilesystem(_)
       | ListArchivedFilesystems(_)
       | ListNodes(_)
+      // Reveals a file's size only (measured after interpolation
+      // when asked), never its contents: the FUSE attribute reads
+      // go through it precisely so they stay off the audit trail.
+      | FindNodeMetadata(_)
       | ListArchivedNodes(_)
       | ListCheckpoints(_)
       | GetCheckpointInfo(_)

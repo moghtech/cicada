@@ -82,7 +82,9 @@ pub fn mount(
     // Truncate rather than remove: the file may be bind mounted
     // into containers, so the inode stays in place, like tmpfs
     // filesystem mounts.
-    if let Err(e) = std::fs::write(&options.local_mountpoint, "") {
+    if let Err(e) = crate::filesystem::tmpfs::clear::truncate_target(
+      &options.local_mountpoint,
+    ) {
       warn!(
         "[ENV] Failed to clear {:?} | {e}",
         options.local_mountpoint
@@ -169,53 +171,27 @@ fn sync(
   }
   let env_file = &cache.env_file;
 
+  // In place when the file exists (truncate + rewrite), so the
+  // inode — and any bind mount of this file into a container — is
+  // preserved, like tmpfs single-file targets and the shutdown
+  // truncate in [mount]; created privately and renamed into place
+  // otherwise. Skipped when the contents are already current, so
+  // an unchanged file keeps its mtime. Never through a symlink.
   let mountpoint = &options.local_mountpoint;
-  if std::fs::read(mountpoint)
-    .is_ok_and(|current| current == env_file.as_bytes())
-  {
-    return Ok(());
-  }
-
-  use std::os::unix::fs::PermissionsExt as _;
-  let set_owner_perm = |path: &Path| -> anyhow::Result<()> {
-    std::os::unix::fs::chown(path, Some(uid), Some(gid))
-      .with_context(|| {
-        format!("Failed to set owner {uid}:{gid} on {path:?}")
-      })?;
-    std::fs::set_permissions(
-      path,
-      std::fs::Permissions::from_mode(0o600),
-    )
-    .with_context(|| format!("Failed to set permissions on {path:?}"))
-  };
-
-  if std::fs::symlink_metadata(mountpoint).is_ok() {
-    // In place (truncate + rewrite), so the inode — and any bind
-    // mount of this file into a container — is preserved, like
-    // tmpfs single-file targets and the shutdown truncate in
-    // [mount]. Readers may briefly observe a truncated file.
-    std::fs::write(mountpoint, env_file)
-      .with_context(|| format!("Failed to write {mountpoint:?}"))?;
-    set_owner_perm(mountpoint)?;
-  } else {
-    // First creation: a private temp file alongside, renamed into
-    // place, so the initial contents never appear partially
-    // written, and owner / mode are set before the rename makes
-    // the file visible.
-    let file_name = mountpoint
-      .file_name()
-      .with_context(|| format!("{mountpoint:?} has no file name"))?
-      .to_string_lossy();
-    let tmp =
-      mountpoint.with_file_name(format!(".{file_name}.cicada-tmp"));
-    crate::filesystem::tmpfs::sync::write_new_private(
-      &tmp,
+  let (dir, name) =
+    crate::filesystem::tmpfs::sync::Dir::of_target(mountpoint)?;
+  let written =
+    crate::filesystem::tmpfs::sync::write_preserving_inode(
+      &dir,
+      name,
       env_file.as_bytes(),
-    )?;
-    set_owner_perm(&tmp)?;
-    std::fs::rename(&tmp, mountpoint).with_context(|| {
-      format!("Failed to rename {tmp:?} to {mountpoint:?}")
-    })?;
+      uid,
+      gid,
+      0o600,
+    )
+    .with_context(|| format!("Failed to write {mountpoint:?}"))?;
+  if !written {
+    return Ok(());
   }
 
   info!(

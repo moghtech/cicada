@@ -5,17 +5,23 @@ import {
   SearchInput,
   SortableHeader,
 } from "mogh_ui";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useWriteAny,
+  type WriteAny,
+} from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Box, Button, Group, List, Menu, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
-import { Types } from "cicada_client";
+import { Types, type WriteResponses } from "cicada_client";
 import { ReactNode, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
-type ArchivedType =
+export type ArchivedType =
   | "Filesystem"
   | "Folder"
   | "File"
@@ -84,6 +90,162 @@ const TYPE_ICONS: Record<ArchivedType, (props: { size: string }) => ReactNode> =
     "Key Provider": ICONS.KeyProvider,
     "Encryption Key": ICONS.EncryptionKey,
   };
+
+type WriteType = Types.WriteRequest["type"];
+type WriteParams<T extends WriteType> = Extract<
+  Types.WriteRequest,
+  { type: T }
+>["params"];
+/** The write requests taking a list of ids: the batch endpoints. */
+type BatchWrite = {
+  [T in WriteType]: WriteParams<T> extends { ids: string[] } ? T : never;
+}[WriteType];
+/** The by-id write requests answering with the named record. */
+type NamedWrite = {
+  [T in WriteType]: WriteParams<T> extends { id: string }
+    ? WriteResponses[T] extends { name: string }
+      ? T
+      : never
+    : never;
+}[WriteType];
+
+/** The requests behind an archived type's actions. */
+interface ArchiveKind {
+  /** Restores one item, resolving to the success message (built
+   * from the response: a restore may rename on collision, a node
+   * restore returns the subtree). */
+  restore: (write: WriteAny, id: string) => Promise<string>;
+  /** Permanently deletes one item, resolving to what was deleted
+   * (`filesystem foo`) for the `Permanently deleted ...` message. */
+  purge: (write: WriteAny, id: string) => Promise<string>;
+  /** The batch endpoints for the selection. */
+  batchRestore: BatchWrite;
+  batchDelete: BatchWrite;
+}
+
+/** The actions of a kind whose restore / purge answer with the
+ * named record. */
+function namedKind({
+  label,
+  restore,
+  purge,
+  batchRestore,
+  batchDelete,
+}: {
+  /** The kind in the messages, eg. `filesystem`. */
+  label: string;
+  restore: NamedWrite;
+  purge: NamedWrite;
+  batchRestore: BatchWrite;
+  batchDelete: BatchWrite;
+}): ArchiveKind {
+  return {
+    restore: async (write, id) =>
+      `Restored ${label} ${(await write(restore, { id })).name}.`,
+    purge: async (write, id) => `${label} ${(await write(purge, { id })).name}`,
+    batchRestore,
+    batchDelete,
+  };
+}
+
+/** Folders and files: node restores / purges cover the subtree. */
+const NODE_KIND: ArchiveKind = {
+  restore: async (write, id) => {
+    const restored = await write("RestoreNode", { id });
+    return `Restored ${restored.length} node${restored.length === 1 ? "" : "s"}.`;
+  },
+  purge: async (write, id) => {
+    const deleted = await write("DeleteNode", { id });
+    return `${deleted.length} node${deleted.length === 1 ? "" : "s"}`;
+  },
+  batchRestore: "BatchRestoreNodes",
+  batchDelete: "BatchDeleteNodes",
+};
+
+export const ARCHIVE_KINDS: Record<ArchivedType, ArchiveKind> = {
+  Filesystem: namedKind({
+    label: "filesystem",
+    restore: "RestoreFilesystem",
+    purge: "DeleteFilesystem",
+    batchRestore: "BatchRestoreFilesystems",
+    batchDelete: "BatchDeleteFilesystems",
+  }),
+  Folder: NODE_KIND,
+  File: NODE_KIND,
+  Environment: namedKind({
+    label: "environment",
+    restore: "RestoreEnvironment",
+    purge: "DeleteEnvironment",
+    batchRestore: "BatchRestoreEnvironments",
+    batchDelete: "BatchDeleteEnvironments",
+  }),
+  Secret: namedKind({
+    label: "secret",
+    restore: "RestoreSecret",
+    purge: "DeleteSecret",
+    batchRestore: "BatchRestoreSecrets",
+    batchDelete: "BatchDeleteSecrets",
+  }),
+  "Secret Provider": namedKind({
+    label: "secret provider",
+    restore: "RestoreSecretProvider",
+    purge: "DeleteSecretProvider",
+    batchRestore: "BatchRestoreSecretProviders",
+    batchDelete: "BatchDeleteSecretProviders",
+  }),
+  "Filesystem Provider": namedKind({
+    label: "filesystem provider",
+    restore: "RestoreFilesystemProvider",
+    purge: "DeleteFilesystemProvider",
+    batchRestore: "BatchRestoreFilesystemProviders",
+    batchDelete: "BatchDeleteFilesystemProviders",
+  }),
+  "Key Provider": namedKind({
+    label: "key provider",
+    restore: "RestoreKeyProvider",
+    purge: "DeleteKeyProvider",
+    batchRestore: "BatchRestoreKeyProviders",
+    batchDelete: "BatchDeleteKeyProviders",
+  }),
+  "Encryption Key": namedKind({
+    label: "encryption key",
+    restore: "RestoreEncryptionKey",
+    purge: "DeleteEncryptionKey",
+    batchRestore: "BatchRestoreEncryptionKeys",
+    batchDelete: "BatchDeleteEncryptionKeys",
+  }),
+};
+
+/** Cross-type order for batch actions: providers restore before
+ * their dependents (an encryption key restore requires its key
+ * provider active). Purges reuse the order, though theirs is
+ * order-independent (already-cascaded ids are tolerated). */
+export const TYPE_ORDER = completeOrder([
+  "Filesystem Provider",
+  "Key Provider",
+  "Secret Provider",
+  "Encryption Key",
+  "Filesystem",
+  "Environment",
+  "Folder",
+  "File",
+  "Secret",
+]);
+
+type MissingFrom<T extends readonly ArchivedType[]> = Exclude<
+  ArchivedType,
+  T[number]
+>;
+/** Checks at compile time that the order lists every ArchivedType:
+ * a missing type's ids would silently never be sent. */
+function completeOrder<const T extends readonly ArchivedType[]>(
+  order: T &
+    ([MissingFrom<T>] extends [never]
+      ? unknown
+      : { missing: MissingFrom<T> }),
+): readonly ArchivedType[] {
+  return order;
+}
 
 /** Location of an archived node, linking to the parent folder it would
  * restore into, eg. `fs1 / configs`, or to the filesystem root. The
@@ -235,213 +397,44 @@ export default function ArchivePage() {
       ["GetFilesystem"],
     );
 
-  const { mutate: restoreFilesystem, isPending: restoreFilesystemPending } =
-    useWrite("RestoreFilesystem", {
-      onSuccess: (filesystem) => {
-        notifications.show({
-          message: `Restored filesystem ${filesystem.name}.`,
-          color: "green",
-        });
-        invalidateArchive();
-      },
-    });
-  const { mutate: restoreNode, isPending: restoreNodePending } = useWrite(
-    "RestoreNode",
-    {
-      onSuccess: (restored) => {
-        notifications.show({
-          message: `Restored ${restored.length} node${restored.length === 1 ? "" : "s"}.`,
-          color: "green",
-        });
-        invalidateArchive();
-      },
-    },
-  );
-  const { mutate: restoreEnvironment, isPending: restoreEnvironmentPending } =
-    useWrite("RestoreEnvironment", {
-      onSuccess: (environment) => {
-        notifications.show({
-          message: `Restored environment ${environment.name}.`,
-          color: "green",
-        });
-        invalidateArchive();
-      },
-    });
-  const { mutate: restoreSecret, isPending: restoreSecretPending } = useWrite(
-    "RestoreSecret",
-    {
-      onSuccess: (secret) => {
-        notifications.show({
-          message: `Restored secret ${secret.name}.`,
-          color: "green",
-        });
-        invalidateArchive();
-      },
-    },
-  );
+  // The request type varies per row, so it is a mutation variable:
+  // one mutation each for the row restores, the row purges and
+  // the batch actions.
+  const restoreWrite = useWriteAny();
+  const purgeWrite = useWriteAny();
+  const batchWrite = useWriteAny();
 
-  const {
-    mutate: restoreSecretProvider,
-    isPending: restoreSecretProviderPending,
-  } = useWrite("RestoreSecretProvider", {
-    onSuccess: (provider) => {
-      notifications.show({
-        message: `Restored secret provider ${provider.name}.`,
-        color: "green",
-      });
+  // Scopes the loading spinners to the row actually being acted on.
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const restorePending = restoreWrite.isPending;
+  const restore = async (row: ArchivedRow) => {
+    setRestoringId(row.id);
+    try {
+      const message = await ARCHIVE_KINDS[row.type].restore(
+        restoreWrite.write,
+        row.id,
+      );
+      notifications.show({ message, color: "green" });
       invalidateArchive();
-    },
-  });
+    } catch {
+      // The failing request already raised its own notification.
+    }
+  };
 
-  const {
-    mutate: restoreFilesystemProvider,
-    isPending: restoreFilesystemProviderPending,
-  } = useWrite("RestoreFilesystemProvider", {
-    onSuccess: (provider) => {
-      notifications.show({
-        message: `Restored filesystem provider ${provider.name}.`,
-        color: "green",
-      });
-      invalidateArchive();
-    },
-  });
-
-  const { mutate: restoreKeyProvider, isPending: restoreKeyProviderPending } =
-    useWrite("RestoreKeyProvider", {
-      onSuccess: (provider) => {
-        notifications.show({
-          message: `Restored key provider ${provider.name}.`,
-          color: "green",
-        });
-        invalidateArchive();
-      },
-    });
-
-  const {
-    mutate: restoreEncryptionKey,
-    isPending: restoreEncryptionKeyPending,
-  } = useWrite("RestoreEncryptionKey", {
-    onSuccess: (key) => {
-      notifications.show({
-        message: `Restored encryption key ${key.name}.`,
-        color: "green",
-      });
-      invalidateArchive();
-    },
-  });
-
-  const purged = (name: string) => {
+  const [purgingId, setPurgingId] = useState<string | null>(null);
+  const purgePending = purgeWrite.isPending;
+  /** Rejects on failure, keeping the confirm modal open. */
+  const purge = async (row: ArchivedRow) => {
+    setPurgingId(row.id);
+    const deleted = await ARCHIVE_KINDS[row.type].purge(
+      purgeWrite.write,
+      row.id,
+    );
     notifications.show({
-      message: `Permanently deleted ${name}.`,
+      message: `Permanently deleted ${deleted}.`,
       color: "green",
     });
     invalidateArchive();
-  };
-  const { mutateAsync: purgeFilesystem, isPending: purgeFilesystemPending } =
-    useWrite("DeleteFilesystem", {
-      onSuccess: (filesystem) => purged(`filesystem ${filesystem.name}`),
-    });
-  const { mutateAsync: purgeNode, isPending: purgeNodePending } = useWrite(
-    "DeleteNode",
-    {
-      onSuccess: (deleted) =>
-        purged(`${deleted.length} node${deleted.length === 1 ? "" : "s"}`),
-    },
-  );
-  const { mutateAsync: purgeEnvironment, isPending: purgeEnvironmentPending } =
-    useWrite("DeleteEnvironment", {
-      onSuccess: (environment) => purged(`environment ${environment.name}`),
-    });
-  const { mutateAsync: purgeSecret, isPending: purgeSecretPending } = useWrite(
-    "DeleteSecret",
-    {
-      onSuccess: (secret) => purged(`secret ${secret.name}`),
-    },
-  );
-  const {
-    mutateAsync: purgeSecretProvider,
-    isPending: purgeSecretProviderPending,
-  } = useWrite("DeleteSecretProvider", {
-    onSuccess: (provider) => purged(`secret provider ${provider.name}`),
-  });
-  const {
-    mutateAsync: purgeFilesystemProvider,
-    isPending: purgeFilesystemProviderPending,
-  } = useWrite("DeleteFilesystemProvider", {
-    onSuccess: (provider) => purged(`filesystem provider ${provider.name}`),
-  });
-  const { mutateAsync: purgeKeyProvider, isPending: purgeKeyProviderPending } =
-    useWrite("DeleteKeyProvider", {
-      onSuccess: (provider) => purged(`key provider ${provider.name}`),
-    });
-  const {
-    mutateAsync: purgeEncryptionKey,
-    isPending: purgeEncryptionKeyPending,
-  } = useWrite("DeleteEncryptionKey", {
-    onSuccess: (key) => purged(`encryption key ${key.name}`),
-  });
-  const purgePending =
-    purgeFilesystemPending ||
-    purgeNodePending ||
-    purgeEnvironmentPending ||
-    purgeSecretPending ||
-    purgeSecretProviderPending ||
-    purgeFilesystemProviderPending ||
-    purgeKeyProviderPending ||
-    purgeEncryptionKeyPending;
-
-  // Scopes the loading spinner to the row actually being restored.
-  const [restoringId, setRestoringId] = useState<string | null>(null);
-  const restore = (row: ArchivedRow) => {
-    setRestoringId(row.id);
-    switch (row.type) {
-      case "Filesystem":
-        return restoreFilesystem({ id: row.id });
-      case "Environment":
-        return restoreEnvironment({ id: row.id });
-      case "Secret":
-        return restoreSecret({ id: row.id });
-      case "Secret Provider":
-        return restoreSecretProvider({ id: row.id });
-      case "Filesystem Provider":
-        return restoreFilesystemProvider({ id: row.id });
-      case "Key Provider":
-        return restoreKeyProvider({ id: row.id });
-      case "Encryption Key":
-        return restoreEncryptionKey({ id: row.id });
-      default:
-        return restoreNode({ id: row.id });
-    }
-  };
-  const restorePending =
-    restoreFilesystemPending ||
-    restoreNodePending ||
-    restoreEnvironmentPending ||
-    restoreSecretPending ||
-    restoreSecretProviderPending ||
-    restoreFilesystemProviderPending ||
-    restoreKeyProviderPending ||
-    restoreEncryptionKeyPending;
-
-  const purge = async (row: ArchivedRow) => {
-    switch (row.type) {
-      case "Filesystem":
-        return await purgeFilesystem({ id: row.id });
-      case "Environment":
-        return await purgeEnvironment({ id: row.id });
-      case "Secret":
-        return await purgeSecret({ id: row.id });
-      case "Secret Provider":
-        return await purgeSecretProvider({ id: row.id });
-      case "Filesystem Provider":
-        return await purgeFilesystemProvider({ id: row.id });
-      case "Key Provider":
-        return await purgeKeyProvider({ id: row.id });
-      case "Encryption Key":
-        return await purgeEncryptionKey({ id: row.id });
-      default:
-        return await purgeNode({ id: row.id });
-    }
   };
 
   const purgeInfo = (row: ArchivedRow) => {
@@ -493,65 +486,31 @@ export default function ArchivePage() {
     }
   };
 
-  // Batch actions on the selected rows: the batch endpoint for each
-  // archived type, hit once per type present in the selection.
-  const batchRestoreNodes = useWrite("BatchRestoreNodes").mutateAsync;
-  const batchRestores: Record<
-    ArchivedType,
-    (params: { ids: string[] }) => Promise<unknown>
-  > = {
-    Filesystem: useWrite("BatchRestoreFilesystems").mutateAsync,
-    Folder: batchRestoreNodes,
-    File: batchRestoreNodes,
-    Environment: useWrite("BatchRestoreEnvironments").mutateAsync,
-    Secret: useWrite("BatchRestoreSecrets").mutateAsync,
-    "Secret Provider": useWrite("BatchRestoreSecretProviders").mutateAsync,
-    "Filesystem Provider": useWrite("BatchRestoreFilesystemProviders")
-      .mutateAsync,
-    "Key Provider": useWrite("BatchRestoreKeyProviders").mutateAsync,
-    "Encryption Key": useWrite("BatchRestoreEncryptionKeys").mutateAsync,
-  };
-  const batchDeleteNodes = useWrite("BatchDeleteNodes").mutateAsync;
-  const batchDeletes: typeof batchRestores = {
-    Filesystem: useWrite("BatchDeleteFilesystems").mutateAsync,
-    Folder: batchDeleteNodes,
-    File: batchDeleteNodes,
-    Environment: useWrite("BatchDeleteEnvironments").mutateAsync,
-    Secret: useWrite("BatchDeleteSecrets").mutateAsync,
-    "Secret Provider": useWrite("BatchDeleteSecretProviders").mutateAsync,
-    "Filesystem Provider": useWrite("BatchDeleteFilesystemProviders")
-      .mutateAsync,
-    "Key Provider": useWrite("BatchDeleteKeyProviders").mutateAsync,
-    "Encryption Key": useWrite("BatchDeleteEncryptionKeys").mutateAsync,
-  };
+  const [search, setSearch] = useState("");
+  const filtered = useMemo(
+    () =>
+      filterBySplit(
+        rows,
+        search,
+        (row) =>
+          `${row.name} ${row.location} ${row.parentName ?? ""} ${row.type}`,
+      ),
+    [rows, search],
+  );
 
-  /** Cross-type order for batch actions: providers restore before
-   * their dependents (an encryption key restore requires its key
-   * provider active). Purges reuse the order, though theirs is
-   * order-independent (already-cascaded ids are tolerated).
-   * MUST list every ArchivedType — the compiler does not enforce
-   * completeness, and a missing type's ids are silently never
-   * sent. */
-  const TYPE_ORDER: ArchivedType[] = [
-    "Filesystem Provider",
-    "Key Provider",
-    "Secret Provider",
-    "Encryption Key",
-    "Filesystem",
-    "Environment",
-    "Folder",
-    "File",
-    "Secret",
-  ];
-
+  // The selection over the rows the table shows: a search can hide
+  // selected rows, which the batch actions must not touch.
   const [selected, setSelected] = useState<RowSelectionState>({});
   const selectedRows = useMemo(
-    () => rows.filter((row) => selected[row.id]),
-    [rows, selected],
+    () => filtered.filter((row) => selected[row.id]),
+    [filtered, selected],
   );
+
+  // Batch actions on the selected rows: the batch endpoint for each
+  // archived type, hit once per type present in the selection.
   const [batchPending, setBatchPending] = useState(false);
   const batch = async (
-    endpoints: typeof batchRestores,
+    action: "batchRestore" | "batchDelete",
     message: (count: number) => string,
   ) => {
     const byType = new Map<ArchivedType, string[]>();
@@ -563,7 +522,7 @@ export default function ArchivePage() {
       for (const type of TYPE_ORDER) {
         const ids = byType.get(type);
         if (ids) {
-          await endpoints[type]({ ids });
+          await batchWrite.write(ARCHIVE_KINDS[type][action], { ids });
         }
       }
       // The count is the selection size: for non-admins the batch
@@ -584,13 +543,6 @@ export default function ArchivePage() {
     }
   };
 
-  const [search, setSearch] = useState("");
-  const filtered = filterBySplit(
-    rows,
-    search,
-    (row) => `${row.name} ${row.location} ${row.parentName ?? ""} ${row.type}`,
-  );
-
   // Right click context menu on archive rows.
   const [contextMenu, setContextMenu] = useState<{
     row: ArchivedRow;
@@ -608,7 +560,7 @@ export default function ArchivePage() {
           <Button
             onClick={() =>
               batch(
-                batchRestores,
+                "batchRestore",
                 (count) => `Restored ${count} item${count === 1 ? "" : "s"}.`,
               )
             }
@@ -639,7 +591,7 @@ export default function ArchivePage() {
             }
             onConfirm={() =>
               batch(
-                batchDeletes,
+                "batchDelete",
                 (count) =>
                   `Permanently deleted ${count} item${count === 1 ? "" : "s"}.`,
               )
@@ -752,7 +704,7 @@ export default function ArchivePage() {
                   name={row.original.name}
                   info={purgeInfo(row.original)}
                   onConfirm={() => purge(row.original)}
-                  loading={purgePending}
+                  loading={purgePending && purgingId === row.original.id}
                 />
               </Group>
             ),
@@ -797,7 +749,7 @@ export default function ArchivePage() {
         name={purgeTarget?.name ?? ""}
         info={purgeTarget ? purgeInfo(purgeTarget) : undefined}
         onConfirm={async () => purgeTarget && (await purge(purgeTarget))}
-        loading={purgePending}
+        loading={purgePending && purgingId === purgeTarget?.id}
         opened={purgeTarget !== null}
         onClose={() => setPurgeTarget(null)}
       />

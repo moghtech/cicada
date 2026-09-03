@@ -167,16 +167,11 @@ func (r *policyResource) Read(ctx context.Context, req resource.ReadRequest, res
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var policy client.Policy
-	if err := r.client.Read(ctx, "GetPolicy", map[string]any{"id": state.Id.ValueString()}, &policy); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read policy", err.Error())
+	policy, ok := readEntity[client.Policy](ctx, r.client, "GetPolicy", map[string]any{"id": state.Id.ValueString()}, "policy", res)
+	if !ok {
 		return
 	}
-	state.fromApi(ctx, &policy, &res.Diagnostics)
+	state.fromApi(ctx, policy, &res.Diagnostics)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -208,12 +203,7 @@ func (r *policyResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeletePolicy", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete policy", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeletePolicy", state.Id.ValueString(), "policy", &res.Diagnostics)
 }
 
 func (r *policyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

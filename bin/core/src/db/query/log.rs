@@ -194,6 +194,33 @@ pub async fn create_log(
     .map(|row| log_record(&row))?
 }
 
+/// Deletes up to `batch` of the oldest log rows created before
+/// `cutoff`, returning how many went. One batch per call keeps
+/// each delete short (the ctid subquery walks the
+/// `logs_created_at` index) so retention never holds a long lock
+/// on the table the audit writer inserts into; callers repeat
+/// until a batch comes back empty. Deduped read rows are keyed by
+/// `created_at` (the first read of the window) like every other
+/// row.
+pub async fn prune_logs_before(
+  cutoff: chrono::DateTime<chrono::Utc>,
+  batch: i64,
+) -> mogh_error::Result<u64> {
+  Ok(
+    sqlx::query(
+      "DELETE FROM logs WHERE ctid IN (\
+        SELECT ctid FROM logs WHERE created_at < $1 \
+        ORDER BY created_at LIMIT $2)",
+    )
+    .bind(cutoff)
+    .bind(batch)
+    .execute(pool())
+    .await
+    .context("Failed to prune Logs")?
+    .rows_affected(),
+  )
+}
+
 /// The current name of a resource, by kind. Enriches id
 /// referenced audit targets with a name snapshot, so records stay
 /// readable (and term searchable) after the resource is gone.

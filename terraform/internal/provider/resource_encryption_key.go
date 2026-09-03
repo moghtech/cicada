@@ -278,22 +278,11 @@ func (r *encryptionKeyResource) Read(ctx context.Context, req resource.ReadReque
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var key client.EncryptionKey
-	if err := r.client.Read(ctx, "GetEncryptionKey", map[string]any{"id": state.Id.ValueString()}, &key); err != nil {
-		if client.IsNotFound(err) {
-			res.State.RemoveResource(ctx)
-			return
-		}
-		res.Diagnostics.AddError("Failed to read encryption key", err.Error())
+	key, ok := readEntity[client.EncryptionKey](ctx, r.client, "GetEncryptionKey", map[string]any{"id": state.Id.ValueString()}, "encryption key", res)
+	if !ok {
 		return
 	}
-	// Archived (soft-deleted, eg. in the UI) reads as gone, like a
-	// 404: the next plan recreates the key.
-	if key.Archived != nil {
-		res.State.RemoveResource(ctx)
-		return
-	}
-	state.fromApi(&key)
+	state.fromApi(key)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -337,12 +326,7 @@ func (r *encryptionKeyResource) Delete(ctx context.Context, req resource.DeleteR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.Write(ctx, "DeleteEncryptionKey", map[string]any{"id": state.Id.ValueString()}, nil); err != nil {
-		if client.IsNotFound(err) {
-			return
-		}
-		res.Diagnostics.AddError("Failed to delete encryption key", err.Error())
-	}
+	deleteEntity(ctx, r.client, "DeleteEncryptionKey", state.Id.ValueString(), "encryption key", &res.Diagnostics)
 }
 
 func (r *encryptionKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {

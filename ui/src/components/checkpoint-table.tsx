@@ -5,7 +5,8 @@ import {
   SectionProps,
   SortableHeader,
 } from "mogh_ui";
-import { useListParams, useRead } from "@/lib/hooks";
+import { useRead } from "@/lib/hooks";
+import { timestampColumns, useListPage } from "@/lib/list";
 import { keepPreviousData } from "@tanstack/react-query";
 import CheckpointLink from "./checkpoint-link";
 import { TablePagination } from "./pagination";
@@ -23,9 +24,10 @@ export default function CheckpointTable({
   ...props
 }: CheckpointTableProps) {
   const { search, setSearch, page, setPage, params, tableSortProps } =
-    useListParams({
+    useListPage({
+      tableKey: "checkpoints-table-v2",
       sortKeys: Object.values(Types.CheckpointSortBy),
-      deps: [JSON.stringify(target)],
+      deps: [target],
     });
   const { data } = useRead(
     "ListCheckpoints",
@@ -61,34 +63,9 @@ export default function CheckpointTable({
             id: Types.CheckpointSortBy.Description,
             accessorKey: "description",
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Created At"
-                sortDescFirst
-              />
-            ),
-            id: Types.CheckpointSortBy.CreatedAt,
-            accessorKey: "created_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.created_at).toLocaleString(),
-          },
-          {
-            header: ({ column }) => (
-              <SortableHeader
-                column={column}
-                title="Updated At"
-                sortDescFirst
-              />
-            ),
-            id: Types.CheckpointSortBy.UpdatedAt,
-            accessorKey: "updated_at",
-            sortDescFirst: true,
-            cell: ({ row }) =>
-              new Date(row.original.updated_at).toLocaleString(),
-          },
+          ...timestampColumns<Types.CheckpointListItem>(
+            Types.CheckpointSortBy,
+          ),
         ]}
       />
     ),

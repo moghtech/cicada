@@ -1,7 +1,7 @@
 import { TextInput } from "@mantine/core";
 import { Types } from "cicada_client";
 import { CopyText } from "mogh_ui";
-import { InfoRow } from ".";
+import { InfoRow } from "@/components/info-row";
 import type { EncryptionKeyKindModule } from ".";
 
 /** Everything OVHcloud KMS specific about a key in the frontend:

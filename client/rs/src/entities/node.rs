@@ -50,6 +50,10 @@ pub struct NodeListItem {
   /// filesystem is populated by a filesystem provider. Null on
   /// hand-managed nodes.
   pub synced_oid: Option<String>,
+  /// The byte length of the file's (plaintext) contents, 0 for
+  /// folders. Maintained on every data write, so listings size
+  /// files without decrypting them.
+  pub size: U64,
   /// When the node was archived (moved to the archive by a delete),
   /// as ISO8601 timestamp. Null for active nodes.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
@@ -158,6 +162,9 @@ pub struct NodeRecord {
   /// filesystem is populated by a filesystem provider. Null on
   /// hand-managed nodes.
   pub synced_oid: Option<String>,
+  /// The byte length of `data`'s plaintext, 0 for folders. See
+  /// [NodeListItem::size].
+  pub size: U64,
   /// Data associated with the node.
   /// For files, this contains the file contents.
   pub data: Option<EncryptedData>,
@@ -174,6 +181,27 @@ pub struct NodeRecord {
 }
 
 impl NodeRecord {
+  /// The record's metadata, without the data envelope.
+  pub fn to_list_item(&self) -> NodeListItem {
+    NodeListItem {
+      id: self.id.clone(),
+      filesystem: self.filesystem.clone(),
+      inode: self.inode,
+      parent: self.parent,
+      name: self.name.clone(),
+      perm: self.perm,
+      kind: self.kind,
+      checkpointing: self.checkpointing,
+      interpolation: self.interpolation,
+      encryption_key: self.encryption_key.clone(),
+      synced_oid: self.synced_oid.clone(),
+      size: self.size,
+      archived: self.archived,
+      created_at: self.created_at,
+      updated_at: self.updated_at,
+    }
+  }
+
   pub fn into_entity(self, data: Option<String>) -> NodeEntity {
     NodeEntity {
       id: self.id,
@@ -263,4 +291,7 @@ pub enum NodeSortBy {
   CreatedAt,
   /// Sort by last update time, most recent first.
   UpdatedAt,
+  /// Sort by file size (plaintext bytes), largest first.
+  /// Folders (size 0) group before files, as with every other sort.
+  Size,
 }

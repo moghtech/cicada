@@ -186,6 +186,9 @@ pub fn core_config() -> &'static CoreConfig {
       audit_read_dedupe_disabled: env
         .cicada_audit_read_dedupe_disabled
         .unwrap_or(config.audit_read_dedupe_disabled),
+      audit_log_retention_days: env
+        .cicada_audit_log_retention_days
+        .unwrap_or(config.audit_log_retention_days),
       logging: LogConfig {
         level: env
           .cicada_logging_level

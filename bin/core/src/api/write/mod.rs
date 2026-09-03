@@ -1,10 +1,12 @@
 use axum::{Extension, Router, extract::Path, routing::post};
 use cicada_client::api::write::*;
+use futures_util::future::BoxFuture;
 use mogh_error::anyhow::Context as _;
 use mogh_error::{Json, Response};
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::{Postgres, Transaction};
 use strum::{Display, EnumDiscriminants};
 use typeshare::typeshare;
 use ulid::Ulid;
@@ -63,6 +65,42 @@ pub(crate) fn trimmed(field: Option<String>) -> Option<String> {
   })
 }
 
+/// The batch restore loop shared by the BatchRestore* handlers,
+/// all or nothing: one transaction for the whole batch, `restore`
+/// applied per id in request order on it, and the first failure
+/// (unknown id, not archived, name race, ...) rolls every earlier
+/// restore back and returns that error. The transaction commits
+/// only after every id succeeded; the results come back in the
+/// same order as the ids. Side effects that must not precede the
+/// commit (cache invalidation, key initialization, decrypting the
+/// response rows) belong in the handler after this returns.
+///
+/// `restore` returns a boxed future (an `async` closure would do,
+/// but its higher-ranked borrow of the transaction trips the Send
+/// check of the spawned dispatch):
+/// `|tx, id| Box::pin(restore_on(tx, id))`.
+pub(crate) async fn restore_all_in_tx<I, T>(
+  ids: Vec<I>,
+  mut restore: impl for<'a> FnMut(
+    &'a mut Transaction<'static, Postgres>,
+    I,
+  )
+    -> BoxFuture<'a, mogh_error::Result<T>>,
+) -> mogh_error::Result<Vec<T>> {
+  let mut tx = crate::db::pool()
+    .begin()
+    .await
+    .context("Failed to begin batch restore transaction")?;
+  let mut restored = Vec::with_capacity(ids.len());
+  for id in ids {
+    restored.push(restore(&mut tx, id).await?);
+  }
+  tx.commit()
+    .await
+    .context("Failed to commit batch restore transaction")?;
+  Ok(restored)
+}
+
 /// The encryption key for a provider's inline credential: the
 /// requested key (checked to exist and be active), the provider's
 /// current key, or the instance default key. Shared by the secret
@@ -115,7 +153,7 @@ pub(crate) async fn credential_encryption_key(
 #[response(Response)]
 #[error(mogh_error::Error)]
 #[serde(tag = "type", content = "params")]
-pub enum WriteRequest {
+pub(crate) enum WriteRequest {
   // ==== USER ====
   CreateUser(CreateUser),
   UpdateUser(UpdateUser),
@@ -261,7 +299,7 @@ impl WriteRequest {
   /// The resources the request addresses, for the audit trail.
   /// Batch requests return one target per id, producing one audit
   /// record per resource.
-  fn audit_targets(&self) -> Vec<AuditTarget> {
+  pub(crate) fn audit_targets(&self) -> Vec<AuditTarget> {
     use LogTargetKind::*;
     use WriteRequest::*;
     let target = match self {
