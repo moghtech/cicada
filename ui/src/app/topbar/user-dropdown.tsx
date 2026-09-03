@@ -37,7 +37,7 @@ export default function UserDropdown() {
   const user = useUser().data;
   const avatar = undefined;
   const userInvalidate = useUserInvalidate();
-  const accounts = MoghAuth.LOGIN_TOKENS.accounts();
+  const accounts = MoghAuth.LOGIN_TOKENS!.accounts();
   const nav = useNavigate();
   return (
     <Menu offset={13} opened={open} onChange={setOpen}>
@@ -141,7 +141,7 @@ export default function UserDropdown() {
                     localStorage.removeItem(key);
                   }
                 }
-                MoghAuth.LOGIN_TOKENS.remove_all();
+                MoghAuth.LOGIN_TOKENS!.remove_all();
                 userInvalidate();
               }}
             >
@@ -198,7 +198,7 @@ function Account({
             setOpen(false);
             return;
           }
-          MoghAuth.LOGIN_TOKENS.change(userId);
+          MoghAuth.LOGIN_TOKENS!.change(userId);
           location.reload();
         }}
       >
@@ -219,7 +219,7 @@ function Account({
         <ActionIcon
           color="red"
           onClick={() => {
-            MoghAuth.LOGIN_TOKENS.remove(userId);
+            MoghAuth.LOGIN_TOKENS!.remove(userId);
             if (selected) {
               location.reload();
             } else {

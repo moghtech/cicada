@@ -27,13 +27,13 @@ import type { SortingState } from "@tanstack/react-table";
 export function cicada_client() {
   return CicadaClient(CICADA_BASE_URL, {
     type: "jwt",
-    params: { jwt: MoghAuth.LOGIN_TOKENS.jwt() },
+    params: { jwt: MoghAuth.LOGIN_TOKENS!.jwt() },
   });
 }
 
 export function useUser() {
   const userReset = useUserReset();
-  const hasJwt = !!MoghAuth.LOGIN_TOKENS.jwt();
+  const hasJwt = !!MoghAuth.LOGIN_TOKENS!.jwt();
 
   const query = useQuery({
     queryKey: ["GetUser"],
@@ -81,7 +81,7 @@ export function useRead<
     "queryFn" | "queryKey"
   >,
 >(type: T, params: P, config?: C) {
-  const hasJwt = !!MoghAuth.LOGIN_TOKENS.jwt();
+  const hasJwt = !!MoghAuth.LOGIN_TOKENS!.jwt();
   return useQuery({
     queryKey: [type, params],
     queryFn: () => cicada_client().read<T, R>(type, params),

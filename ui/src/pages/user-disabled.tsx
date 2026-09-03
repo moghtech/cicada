@@ -14,7 +14,7 @@ export default function UserDisabled() {
           variant="filled"
           color="red"
           onClick={() => {
-            user_id && MoghAuth.LOGIN_TOKENS.remove(user_id);
+            user_id && MoghAuth.LOGIN_TOKENS!.remove(user_id);
             location.reload();
           }}
         >
