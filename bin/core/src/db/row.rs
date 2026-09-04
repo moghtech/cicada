@@ -673,8 +673,11 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
 /// and are hydrated separately by the policy query module.
 pub fn policy_record(
   r: &PgRow,
-  filesystems: Vec<FilesystemId>,
-  environments: Vec<EnvironmentId>,
+  (filesystems, filesystem_names): (Vec<FilesystemId>, Vec<String>),
+  (environments, environment_names): (
+    Vec<EnvironmentId>,
+    Vec<String>,
+  ),
 ) -> mogh_error::Result<PolicyRecord> {
   Ok(PolicyRecord {
     id: get_id::<PolicyId>(r, "id")?,
@@ -682,8 +685,10 @@ pub fn policy_record(
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
     filesystems,
+    filesystem_names,
     all_filesystems: r.try_get("all_filesystems")?,
     environments,
+    environment_names,
     all_environments: r.try_get("all_environments")?,
     filesystem_write: r.try_get("filesystem_write")?,
     secret_write: r.try_get("secret_write")?,

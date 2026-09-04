@@ -1,0 +1,205 @@
+import ConfirmDelete from "@/components/confirm-delete";
+import GroupMultiSelector from "@/components/group-multi-selector";
+import IdMultiSelector from "@/components/id-multi-selector";
+import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
+import { useLocalStorage } from "@mantine/hooks";
+import { notifications } from "@mantine/notifications";
+import { Types } from "cicada_client";
+import {
+  Config,
+  ConfigItem,
+  EntityHeader,
+  EntityPage,
+  PageGuard,
+} from "mogh_ui";
+import { useNavigate, useParams } from "react-router-dom";
+
+export default function PolicyPage() {
+  const { policy: _policy } = useParams() as { policy: string };
+  const inv = useInvalidate();
+  const nav = useNavigate();
+
+  const { data: policy, isPending } = useRead("GetPolicy", { id: _policy });
+
+  const [update, setUpdate] = useLocalStorage<Partial<Types.PolicyRecord>>({
+    key: `${policy?.id}-update-v1`,
+    defaultValue: {},
+  });
+
+  useSetTitle(policy ? policy.name + " | Policy" : undefined);
+
+  const { mutateAsync: updatePolicy } = useWrite("UpdatePolicy", {
+    onSuccess: () => {
+      inv(["ListPolicies"], ["GetPolicy"], ["ListGroups"]);
+      notifications.show({
+        message: "Policy updated.",
+        color: "green",
+      });
+    },
+  });
+
+  const { mutateAsync: deletePolicy, isPending: deletePending } = useWrite(
+    "DeletePolicy",
+    {
+      onSuccess: () => {
+        notifications.show({
+          message: "Policy deleted.",
+          color: "green",
+        });
+        inv(["ListPolicies"], ["ListGroups"]);
+        nav("/access?tab=policies");
+      },
+    },
+  );
+
+  // The all_* toggles bypass their list, so the list selector
+  // follows the draft toggle, not just the saved one.
+  const allFilesystems = update.all_filesystems ?? policy?.all_filesystems;
+  const allEnvironments = update.all_environments ?? policy?.all_environments;
+
+  return (
+    <PageGuard
+      isPending={isPending}
+      error={!policy ? "404: No policy found" : undefined}
+    >
+      {policy && (
+        <EntityPage backTo="/access?tab=policies">
+          <EntityHeader
+            name={policy.name}
+            state="Policy"
+            status={new Date(policy.created_at).toLocaleString()}
+            icon={ICONS.Policy}
+            intent={policy.enabled ? "Good" : "Critical"}
+            onRename={(name) => updatePolicy({ id: policy.id, name })}
+            action={
+              <ConfirmDelete
+                entityType="Policy"
+                name={policy.name}
+                note="The groups lose the access this policy granted. This cannot be undone."
+                onConfirm={async () => deletePolicy({ id: policy.id })}
+                loading={deletePending}
+                iconOnly
+              />
+            }
+          />
+
+          <Config
+            title="Config"
+            icon={<ICONS.Config size="1.2rem" />}
+            original={policy}
+            update={update}
+            setUpdate={setUpdate}
+            // Only edited fields land in `update`, and the resolved
+            // name lists have no field here, so the draft is a valid
+            // UpdatePolicy body as is.
+            onSave={() => updatePolicy({ id: policy.id, ...update })}
+            disabled={false}
+            groups={{
+              "": [
+                {
+                  label: "Enabled",
+                  labelHidden: true,
+                  fields: {
+                    enabled: {
+                      description:
+                        "Disabled policies grant nothing. The configuration is kept, so it can be re-enabled later.",
+                    },
+                  },
+                },
+                {
+                  label: "Groups",
+                  labelHidden: true,
+                  fields: {
+                    groups: (groups, set) => (
+                      <ConfigItem
+                        label="Groups"
+                        description="The users and devices in these groups gain the access below."
+                      >
+                        <GroupMultiSelector
+                          value={groups}
+                          onChange={(groups) => set({ groups })}
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      </ConfigItem>
+                    ),
+                  },
+                },
+                {
+                  label: "Environments",
+                  labelHidden: true,
+                  fields: {
+                    all_environments: {
+                      label: "All Environments",
+                      description:
+                        "Grant every environment, current and future. The list below is kept but ignored while this is on.",
+                    },
+                    environments: (environments, set) => (
+                      <ConfigItem
+                        label="Environments"
+                        description="The specific environments the groups can interpolate."
+                      >
+                        <IdMultiSelector
+                          type="Environment"
+                          value={environments}
+                          onChange={(environments) => set({ environments })}
+                          disabled={allEnvironments}
+                          placeholder={
+                            allEnvironments
+                              ? "All environments"
+                              : "Select environments"
+                          }
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      </ConfigItem>
+                    ),
+                    secret_write: {
+                      label: "Environment Write",
+                      description:
+                        "Let the groups create, update and delete secrets in the environments. Otherwise secrets can only be interpolated.",
+                    },
+                  },
+                },
+                {
+                  label: "Filesystems",
+                  labelHidden: true,
+                  fields: {
+                    all_filesystems: {
+                      label: "All Filesystems",
+                      description:
+                        "Grant every filesystem, current and future. The list below is kept but ignored while this is on.",
+                    },
+                    filesystems: (filesystems, set) => (
+                      <ConfigItem
+                        label="Filesystems"
+                        description="The specific filesystems the groups can access."
+                      >
+                        <IdMultiSelector
+                          type="Filesystem"
+                          value={filesystems}
+                          onChange={(filesystems) => set({ filesystems })}
+                          disabled={allFilesystems}
+                          placeholder={
+                            allFilesystems
+                              ? "All filesystems"
+                              : "Select filesystems"
+                          }
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      </ConfigItem>
+                    ),
+                    filesystem_write: {
+                      label: "Filesystem Write",
+                      description:
+                        "Let the groups create, edit and delete files in the filesystems. Otherwise access is read only.",
+                    },
+                  },
+                },
+              ],
+            }}
+          />
+        </EntityPage>
+      )}
+    </PageGuard>
+  );
+}

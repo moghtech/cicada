@@ -24,6 +24,10 @@ pub(super) async fn policies_suite(
     policy.environments.iter().map(|e| &e.0).collect::<Vec<_>>(),
     vec![&base_env.0]
   );
+  // The grant lists come back with their names resolved, from
+  // create as well as from reads.
+  assert_eq!(policy.environment_names, vec!["base"]);
+  assert_eq!(policy.filesystem_names, vec![filesystem.name.clone()]);
 
   let fetched = query::policy::get_policy(String::from("dev-access"))
     .await
@@ -48,6 +52,16 @@ pub(super) async fn policies_suite(
   assert!(updated.secret_write);
   assert_eq!(updated.filesystems.len(), 1);
   assert_eq!(updated.environments.len(), 2);
+  // Names stay index aligned with the ids, ordered by name.
+  assert_eq!(updated.environment_names, vec!["base", "prod"]);
+  assert_eq!(
+    updated
+      .environments
+      .iter()
+      .map(|e| &e.0)
+      .collect::<Vec<_>>(),
+    vec![&base_env.0, &prod_env.0]
+  );
   assert!(!updated.filesystem_write);
 
   let deleted = query::policy::delete_policy(policy.id.clone())

@@ -15,7 +15,8 @@ export type ResourceType =
   | "FilesystemProvider"
   | "Filesystem"
   | "Device"
-  | "OnboardingKey";
+  | "OnboardingKey"
+  | "Policy";
 
 /** The list item / record shape ResourceLink renders. */
 type Resource =
@@ -29,6 +30,7 @@ type Resource =
   | Types.FilesystemRecord
   | Types.DeviceRecord
   | Types.OnboardingKeyRecord
+  | Types.PolicyRecord
   | { name: string };
 
 export interface ResourceLinkProps {
@@ -57,6 +59,7 @@ const GET = {
   Filesystem: "GetFilesystem",
   Device: "GetDevice",
   OnboardingKey: "GetOnboardingKey",
+  Policy: "GetPolicy",
 } as const;
 
 function link(type: ResourceType, id: string) {
@@ -81,6 +84,8 @@ function link(type: ResourceType, id: string) {
       return "/devices/" + id;
     case "OnboardingKey":
       return "/onboarding-keys/" + id;
+    case "Policy":
+      return "/policies/" + id;
   }
 }
 
@@ -139,7 +144,7 @@ export default function ResourceLink({
           )?.initialized
           ? "Critical"
           : "Good"
-        : ["Device", "OnboardingKey"].includes(type)
+        : ["Device", "OnboardingKey", "Policy"].includes(type)
           ? (resource as Types.DeviceRecord)?.enabled
             ? "Good"
             : "Critical"

@@ -235,7 +235,11 @@ export default function DevicePage() {
                     accessorKey: "name",
                     cell: ({ row: { original: policy } }) => (
                       <Group gap="xs" wrap="nowrap">
-                        <Text>{policy.name}</Text>
+                        <ResourceLink
+                          type="Policy"
+                          id={policy.id}
+                          resource={policy}
+                        />
                         {!policy.enabled && (
                           <Badge
                             variant="light"

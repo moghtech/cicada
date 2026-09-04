@@ -31,8 +31,9 @@ use cicada_client::entities::typeid::ResourceId as _;
 use uuid::Uuid;
 
 /// The filesystem / environment id vecs on [PolicyRecord] live in
-/// join tables. Fetches them for the given policy rows and
-/// assembles the records.
+/// join tables. Fetches them (with the current names, so the
+/// record can be shown without another lookup) for the given
+/// policy rows and assembles the records.
 pub(crate) async fn hydrate_policies(
   conn: &mut PgConnection,
   rows: Vec<PgRow>,
@@ -47,39 +48,51 @@ pub(crate) async fn hydrate_policies(
     .collect::<Result<Vec<_>, _>>()
     .context("Failed to read policy ids")?;
 
-  let mut filesystems: HashMap<Uuid, Vec<FilesystemId>> =
-    HashMap::new();
-  for (policy_id, filesystem_id) in sqlx::query_as::<_, (Uuid, Uuid)>(
-    "SELECT policy_id, filesystem_id FROM policy_filesystems
-       WHERE policy_id = ANY($1)",
-  )
-  .bind(&ids)
-  .fetch_all(&mut *conn)
-  .await
-  .context("Failed to query policy filesystems")?
+  // Both join tables cascade on the target's delete, so an inner
+  // join never drops a granted id. Ordered by name so the pills
+  // render stably.
+  let mut filesystems: HashMap<
+    Uuid,
+    (Vec<FilesystemId>, Vec<String>),
+  > = HashMap::new();
+  for (policy_id, filesystem_id, name) in
+    sqlx::query_as::<_, (Uuid, Uuid, String)>(
+      "SELECT pf.policy_id, pf.filesystem_id, f.name
+       FROM policy_filesystems pf
+       JOIN filesystems f ON f.id = pf.filesystem_id
+       WHERE pf.policy_id = ANY($1)
+       ORDER BY f.name",
+    )
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await
+    .context("Failed to query policy filesystems")?
   {
-    filesystems
-      .entry(policy_id)
-      .or_default()
-      .push(FilesystemId::from_u128(filesystem_id.as_u128()));
+    let (ids, names) = filesystems.entry(policy_id).or_default();
+    ids.push(FilesystemId::from_u128(filesystem_id.as_u128()));
+    names.push(name);
   }
 
-  let mut environments: HashMap<Uuid, Vec<EnvironmentId>> =
-    HashMap::new();
-  for (policy_id, environment_id) in
-    sqlx::query_as::<_, (Uuid, Uuid)>(
-      "SELECT policy_id, environment_id FROM policy_environments
-       WHERE policy_id = ANY($1)",
+  let mut environments: HashMap<
+    Uuid,
+    (Vec<EnvironmentId>, Vec<String>),
+  > = HashMap::new();
+  for (policy_id, environment_id, name) in
+    sqlx::query_as::<_, (Uuid, Uuid, String)>(
+      "SELECT pe.policy_id, pe.environment_id, e.name
+       FROM policy_environments pe
+       JOIN environments e ON e.id = pe.environment_id
+       WHERE pe.policy_id = ANY($1)
+       ORDER BY e.name",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)
     .await
     .context("Failed to query policy environments")?
   {
-    environments
-      .entry(policy_id)
-      .or_default()
-      .push(EnvironmentId::from_u128(environment_id.as_u128()));
+    let (ids, names) = environments.entry(policy_id).or_default();
+    ids.push(EnvironmentId::from_u128(environment_id.as_u128()));
+    names.push(name);
   }
 
   rows
@@ -296,11 +309,18 @@ pub async fn create_policy(
   let environments = body.environments.unwrap_or_default();
   replace_environments(&mut tx, id, &environments).await?;
 
+  // Hydrate rather than echo the request lists, so the record
+  // carries the resolved names like every other read.
+  let record = hydrate_policies(&mut tx, vec![row])
+    .await?
+    .pop()
+    .context("Policy hydration returned no record")?;
+
   tx.commit()
     .await
     .context("Failed to commit policy creation")?;
 
-  policy_record(&row, filesystems, environments)
+  Ok(record)
 }
 
 pub async fn update_policy(

@@ -19,6 +19,7 @@ const Profile = lazy(() => import("@/pages/profile"));
 const Home = lazy(() => import("@/pages/home"));
 const Access = lazy(() => import("@/pages/access"));
 const Device = lazy(() => import("@/pages/device"));
+const Policy = lazy(() => import("@/pages/policy"));
 const OnboardingKey = lazy(() => import("@/pages/onboarding-key"));
 const Filesystems = lazy(() => import("@/pages/filesystems"));
 const Node = lazy(() => import("@/pages/node"));
@@ -82,6 +83,7 @@ export const Router = () => {
             <Route path="profile" element={<Profile />} />
             <Route path="access" element={<Access />} />
             <Route path="devices/:device" element={<Device />} />
+            <Route path="policies/:policy" element={<Policy />} />
             <Route
               path="onboarding-keys/:onboardingKey"
               element={<OnboardingKey />}

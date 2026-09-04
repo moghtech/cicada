@@ -22,6 +22,10 @@ pub struct PolicyRecord {
   /// Secret environments the groups can interpolate into files.
   /// Bypassed by `all_environments`.
   pub environments: Vec<EnvironmentId>,
+  /// The current names of `environments`, index aligned with it.
+  /// Resolved when read, so the list follows renames. Ignored on
+  /// write: environments are granted by id.
+  pub environment_names: Vec<String>,
   /// Grant every environment, current and future, instead of the
   /// `environments` list. The list is kept (but ignored) while
   /// this is on, so turning it back off restores it.
@@ -33,6 +37,10 @@ pub struct PolicyRecord {
   /// Filesystems the groups can access.
   /// Bypassed by `all_filesystems`.
   pub filesystems: Vec<FilesystemId>,
+  /// The current names of `filesystems`, index aligned with it.
+  /// Resolved when read, so the list follows renames. Ignored on
+  /// write: filesystems are granted by id.
+  pub filesystem_names: Vec<String>,
   /// Grant every filesystem, current and future, instead of the
   /// `filesystems` list. The list is kept (but ignored) while
   /// this is on, so turning it back off restores it.

@@ -838,6 +838,12 @@ export interface PolicyRecord {
 	 */
 	environments: EnvironmentId[];
 	/**
+	 * The current names of `environments`, index aligned with it.
+	 * Resolved when read, so the list follows renames. Ignored on
+	 * write: environments are granted by id.
+	 */
+	environment_names: string[];
+	/**
 	 * Grant every environment, current and future, instead of the
 	 * `environments` list. The list is kept (but ignored) while
 	 * this is on, so turning it back off restores it.
@@ -854,6 +860,12 @@ export interface PolicyRecord {
 	 * Bypassed by `all_filesystems`.
 	 */
 	filesystems: FilesystemId[];
+	/**
+	 * The current names of `filesystems`, index aligned with it.
+	 * Resolved when read, so the list follows renames. Ignored on
+	 * write: filesystems are granted by id.
+	 */
+	filesystem_names: string[];
 	/**
 	 * Grant every filesystem, current and future, instead of the
 	 * `filesystems` list. The list is kept (but ignored) while

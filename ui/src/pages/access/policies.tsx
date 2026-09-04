@@ -1,15 +1,14 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import BatchDelete from "@/components/batch-delete";
-import IdMultiSelector from "@/components/id-multi-selector";
-import GroupMultiSelector from "@/components/group-multi-selector";
-import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
+import ResourceLink from "@/components/resource-link";
+import { DataTable, SearchInput, SortableHeader, StatusBadge } from "mogh_ui";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
-import { Group, TextInput } from "@mantine/core";
+import { Group, Pill } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import CreatePolicy from "@/create/policy";
 
 export default function PoliciesPage() {
@@ -43,18 +42,6 @@ export default function PoliciesPage() {
       setSelected({});
     },
   });
-  const { mutate: updatePolicy, mutateAsync: updatePolicyAsync } = useWrite(
-    "UpdatePolicy",
-    {
-      onSuccess: (policy) => {
-        notifications.show({
-          message: `Updated policy '${policy.name}'.`,
-          color: "green",
-        });
-        inv(["ListPolicies"], ["ListGroups"]);
-      },
-    },
-  );
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
   // rows or selection change.
@@ -73,11 +60,10 @@ export default function PoliciesPage() {
             id: Types.PolicySortBy.Name,
             accessorKey: "name",
             cell: ({ row }) => (
-              <PolicyNameCell
-                policy={row.original}
-                onRename={(name) =>
-                  updatePolicyAsync({ id: row.original.id, name })
-                }
+              <ResourceLink
+                type="Policy"
+                id={row.original.id}
+                resource={row.original}
               />
             ),
           },
@@ -88,60 +74,36 @@ export default function PoliciesPage() {
             id: Types.PolicySortBy.Enabled,
             accessorKey: "enabled",
             sortDescFirst: true,
-            cell: ({ row }) => (
-              <EnableSwitch
-                checked={row.original.enabled}
-                onCheckedChange={(enabled) =>
-                  updatePolicy({ id: row.original.id, enabled })
-                }
-                redDisabled={false}
-              />
-            ),
+            cell: ({ row }) => <EnabledBadge enabled={row.original.enabled} />,
           },
           {
             header: "Groups",
             accessorKey: "groups",
-            cell: ({ row }) => (
-              <GroupMultiSelector
-                value={row.original.groups}
-                onChange={(groups) =>
-                  updatePolicy({ id: row.original.id, groups })
-                }
-                onClick={(e) => e.stopPropagation()}
-              />
-            ),
+            cell: ({ row }) => <NamePills names={row.original.groups} />,
           },
           {
             header: "Environments",
             accessorKey: "environments",
             cell: ({ row }) => (
-              <Group
-                gap="sm"
-                wrap="nowrap"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <IdMultiSelector
-                  type="Environment"
-                  value={row.original.environments}
-                  onChange={(environments) =>
-                    updatePolicy({ id: row.original.id, environments })
-                  }
-                  disabled={row.original.all_environments}
-                  placeholder={
-                    row.original.all_environments
-                      ? "All environments"
-                      : "Select environments"
-                  }
-                />
-                <EnableSwitch
-                  checked={row.original.all_environments}
-                  onCheckedChange={(all_environments) =>
-                    updatePolicy({ id: row.original.id, all_environments })
-                  }
-                  label="All environments"
-                  redDisabled={false}
-                />
-              </Group>
+              <NamePills
+                names={row.original.environment_names}
+                all={
+                  row.original.all_environments ? "All environments" : undefined
+                }
+              />
+            ),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader
+                column={column}
+                title="All Environments"
+                sortDescFirst
+              />
+            ),
+            accessorKey: "all_environments",
+            cell: ({ row }) => (
+              <EnabledBadge enabled={row.original.all_environments} />
             ),
           },
           {
@@ -156,46 +118,32 @@ export default function PoliciesPage() {
             accessorKey: "secret_write",
             sortDescFirst: true,
             cell: ({ row }) => (
-              <EnableSwitch
-                checked={row.original.secret_write}
-                onCheckedChange={(secret_write) =>
-                  updatePolicy({ id: row.original.id, secret_write })
-                }
-                redDisabled={false}
-              />
+              <EnabledBadge enabled={row.original.secret_write} />
             ),
           },
           {
             header: "Filesystems",
             accessorKey: "filesystems",
             cell: ({ row }) => (
-              <Group
-                gap="sm"
-                wrap="nowrap"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <IdMultiSelector
-                  type="Filesystem"
-                  value={row.original.filesystems}
-                  onChange={(filesystems) =>
-                    updatePolicy({ id: row.original.id, filesystems })
-                  }
-                  disabled={row.original.all_filesystems}
-                  placeholder={
-                    row.original.all_filesystems
-                      ? "All filesystems"
-                      : "Select filesystems"
-                  }
-                />
-                <EnableSwitch
-                  checked={row.original.all_filesystems}
-                  onCheckedChange={(all_filesystems) =>
-                    updatePolicy({ id: row.original.id, all_filesystems })
-                  }
-                  label="All filesystems"
-                  redDisabled={false}
-                />
-              </Group>
+              <NamePills
+                names={row.original.filesystem_names}
+                all={
+                  row.original.all_filesystems ? "All filesystems" : undefined
+                }
+              />
+            ),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader
+                column={column}
+                title="All Filesystems"
+                sortDescFirst
+              />
+            ),
+            accessorKey: "all_filesystems",
+            cell: ({ row }) => (
+              <EnabledBadge enabled={row.original.all_filesystems} />
             ),
           },
           {
@@ -210,13 +158,7 @@ export default function PoliciesPage() {
             accessorKey: "filesystem_write",
             sortDescFirst: true,
             cell: ({ row }) => (
-              <EnableSwitch
-                checked={row.original.filesystem_write}
-                onCheckedChange={(filesystem_write) =>
-                  updatePolicy({ id: row.original.id, filesystem_write })
-                }
-                redDisabled={false}
-              />
+              <EnabledBadge enabled={row.original.filesystem_write} />
             ),
           },
           ...timestampColumns<Types.PolicyRecord>(Types.PolicySortBy),
@@ -245,33 +187,36 @@ export default function PoliciesPage() {
   );
 }
 
-/** The inline rename of a policy row. The draft follows the server
- * name, and reverts to it when a rename fails. */
-function PolicyNameCell({
-  policy,
-  onRename,
-}: {
-  policy: Types.PolicyRecord;
-  onRename: (name: string) => Promise<unknown>;
-}) {
-  const [name, setName] = useState(policy.name);
-  useEffect(() => setName(policy.name), [policy.name]);
+/**
+ * The read only grant list of a policy row. Names come resolved
+ * on the record, so no per-row lookup is needed. When the `all_*`
+ * toggle is on the list is ignored by the server, so it is shown
+ * struck through under the "All ..." pill.
+ */
+function NamePills({ names, all }: { names: string[]; all?: string }) {
   return (
-    <TextInput
-      value={name}
-      onChange={(e) => setName(e.target.value)}
-      onBlur={(e) => {
-        const name = e.target.value;
-        if (name && name !== policy.name) {
-          onRename(name).catch(() => setName(policy.name));
-        }
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          e.currentTarget.blur();
-        }
-      }}
-      onClick={(e) => e.stopPropagation()}
+    <Group gap="xs" wrap="nowrap">
+      {all && <Pill>{all}</Pill>}
+      {names.map((name) => (
+        <Pill
+          key={name}
+          td={all ? "line-through" : undefined}
+          c={all ? "dimmed" : undefined}
+        >
+          {name}
+        </Pill>
+      ))}
+    </Group>
+  );
+}
+
+/** A policy flag. Editing moved to the policy page, so the table
+ * only reads it. */
+function EnabledBadge({ enabled }: { enabled: boolean }) {
+  return (
+    <StatusBadge
+      text={enabled ? "Enabled" : "Disabled"}
+      intent={enabled ? "Good" : "None"}
     />
   );
 }
