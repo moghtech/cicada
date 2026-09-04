@@ -43,8 +43,16 @@ pub struct CreatePolicy {
   pub groups: Option<Vec<String>>,
   /// Filesystems the groups can access.
   pub filesystems: Option<Vec<FilesystemId>>,
+  /// Grant every filesystem, current and future, bypassing
+  /// `filesystems`.
+  #[serde(default)]
+  pub all_filesystems: bool,
   /// Secret environments the groups can interpolate into files.
   pub environments: Option<Vec<EnvironmentId>>,
+  /// Grant every environment, current and future, bypassing
+  /// `environments`.
+  #[serde(default)]
+  pub all_environments: bool,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
   #[serde(default)]
@@ -100,9 +108,17 @@ pub struct UpdatePolicy {
   /// Filesystems the groups can access.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub filesystems: Option<Vec<FilesystemId>>,
+  /// Grant every filesystem, current and future, bypassing
+  /// `filesystems`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub all_filesystems: Option<bool>,
   /// Secret environments the groups can interpolate into files.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub environments: Option<Vec<EnvironmentId>>,
+  /// Grant every environment, current and future, bypassing
+  /// `environments`.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub all_environments: Option<bool>,
   /// Give the groups write access to configured filesystems.
   /// Otherwise access is read only.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,8 +150,6 @@ pub type UpdatePolicyResponse = PolicyRecord;
 pub fn delete_policy() {}
 
 /// Delete a policy. Response: [DeletePolicyResponse].
-///
-/// WARNING. This will also delete all nodes on the policy.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

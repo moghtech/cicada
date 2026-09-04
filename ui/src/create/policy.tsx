@@ -15,14 +15,15 @@ import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus, X } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
-import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
-import { EnvironmentMultiSelector } from "@/components/environment-selector";
+import IdMultiSelector from "@/components/id-multi-selector";
 
 const EMPTY_DRAFT = {
   name: "",
   groups: [] as string[],
   filesystems: [] as string[],
+  all_filesystems: false,
   environments: [] as string[],
+  all_environments: false,
   filesystem_write: false,
   secret_write: false,
   enabled: true,
@@ -81,14 +82,16 @@ function CreatePolicyForm({
         message: "Created policy.",
         color: "green",
       });
-      inv(["ListPolicies"], ["ListEnvironments"]);
+      inv(["ListPolicies"], ["ListGroups"]);
       setDraft(EMPTY_DRAFT);
       close();
     },
   });
   const form = useForm({
     mode: "uncontrolled",
-    initialValues: draft,
+    // Drafts persisted before a field existed fill it from the
+    // empty draft.
+    initialValues: { ...EMPTY_DRAFT, ...draft },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
     },
@@ -137,15 +140,37 @@ function CreatePolicyForm({
         key={form.key("groups")}
       />
 
-      <FilesystemMultiSelector
+      {/* The all_* flags are read from `draft` (fed by onValuesChange),
+          not form.values: the form is uncontrolled, so its values
+          would not re-render these props. */}
+      <IdMultiSelector
+        type="Filesystem"
         {...form.getInputProps("filesystems")}
         label="Filesystems"
         description="Select filesystems which groups can access."
-        placeholder="Select filesystems"
+        placeholder={
+          draft.all_filesystems ? "All filesystems" : "Select filesystems"
+        }
+        disabled={draft.all_filesystems}
         comboboxProps={{ withinPortal: false }}
         key={form.key("filesystems")}
       />
-      <Group justify="end">
+      <Group justify="end" gap="lg">
+        <EnableSwitch
+          {...form.getInputProps("all_filesystems", { type: "checkbox" })}
+          label="All filesystems"
+          key={form.key("all_filesystems")}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              form.setFieldValue(
+                "all_filesystems",
+                !form.getValues().all_filesystems,
+              );
+            }
+          }}
+        />
         <EnableSwitch
           {...form.getInputProps("filesystem_write", { type: "checkbox" })}
           label="Write access to filesystems"
@@ -156,22 +181,42 @@ function CreatePolicyForm({
               e.preventDefault();
               form.setFieldValue(
                 "filesystem_write",
-                !form.values.filesystem_write,
+                !form.getValues().filesystem_write,
               );
             }
           }}
         />
       </Group>
 
-      <EnvironmentMultiSelector
+      <IdMultiSelector
+        type="Environment"
         {...form.getInputProps("environments")}
         label="Secret Environments"
         description="Select secret environments which groups can interpolate."
+        placeholder={
+          draft.all_environments ? "All environments" : "Select environments"
+        }
+        disabled={draft.all_environments}
         comboboxProps={{ withinPortal: false }}
         key={form.key("environments")}
         mt="-4px"
       />
-      <Group justify="end" mb="md">
+      <Group justify="end" gap="lg" mb="md">
+        <EnableSwitch
+          {...form.getInputProps("all_environments", { type: "checkbox" })}
+          label="All environments"
+          key={form.key("all_environments")}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Enter") {
+              e.preventDefault();
+              form.setFieldValue(
+                "all_environments",
+                !form.getValues().all_environments,
+              );
+            }
+          }}
+        />
         <EnableSwitch
           {...form.getInputProps("secret_write", { type: "checkbox" })}
           label="Write access to secrets"
@@ -180,7 +225,10 @@ function CreatePolicyForm({
             e.stopPropagation();
             if (e.key === "Enter") {
               e.preventDefault();
-              form.setFieldValue("secret_write", !form.values.secret_write);
+              form.setFieldValue(
+                "secret_write",
+                !form.getValues().secret_write,
+              );
             }
           }}
         />

@@ -84,7 +84,7 @@ impl SortWhitelist for SecretMappingSortBy {
 /// non-admin's policy grants) — applied in SQL, before paging and
 /// terms, so a permission filter can neither underfill pages nor
 /// leak the existence of ungranted rows through paging gaps.
-/// None: no scoping (admin).
+/// None: no scoping (admin, or a policy granting every environment).
 pub async fn list_all_secret_mappings(
   terms: &[String],
   page: Page,

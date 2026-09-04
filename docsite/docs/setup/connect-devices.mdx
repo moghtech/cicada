@@ -35,7 +35,7 @@ On first start, Periphery generates its private key (persisted in the `keys` vol
 
 ### FUSE mode
 
-For [FUSE mounts](../mounts.md#fuse-mounts), the container needs the `/dev/fuse` device, `CAP_SYS_ADMIN`, a custom AppArmor profile, and an `rshared` bind of the mount root so mounts propagate to the host:
+For [FUSE mounts](../mounts.md#fuse-mounts), the container needs the `/dev/fuse` device, `CAP_SYS_ADMIN`, a custom AppArmor profile, and an `rshared` bind of the mount root so mounts propagate to the host. The bound container path must be the mount root Periphery mounts under — `default_mount_root` (`CICADA_DEFAULT_MOUNT_ROOT`) defaults to `/run/cicada`, so the compose below sets it to the bound `/cicada`; a FUSE mount outside the bind stays invisible to the host:
 
 ```bash
 wget https://raw.githubusercontent.com/moghtech/cicada/main/compose/apparmor-docker-cicada
@@ -83,11 +83,13 @@ If Core uses a certificate from your own CA, mount the root certificate into the
 
 Devices appear in the UI's Access page. Disabling a device instantly cuts off all of its file access (its live connection is closed on the spot); its groups can be edited at any time to change what its policies grant. Deleting a device requires it to re-onboard before it can connect again.
 
+The two are distinguished on the wire: an **unknown** device (deleted, or never registered) is refused with `401`, which is Periphery's signal to onboard; a **disabled** device is refused with `403`, on which Periphery logs that it is disabled and keeps retrying with backoff — it never re-registers, so re-enabling the device in the UI is all it takes to bring it back.
+
 ## Device connection
 
 Periphery holds one websocket to Core (`/ws`) that carries its API traffic by default. Changes to anything a device serves — files, secrets, environments — are pushed over it as they happen, so mounts typically update within a second; a full reconcile sync additionally runs at least every `default_sync_interval` (`300s` by default, `sync=` per mount) to bound staleness against anything push cannot detect.
 
-While the connection is down, mounts keep serving their last-synced contents, FUSE reads fail fast instead of hanging, and Periphery reconnects with exponential backoff — every reconnect runs a full sync, so nothing is missed. See [Mounts](../mounts.md#tmpfs-mounts) for the mount-side behavior.
+While the connection is down, mounts keep serving their last-synced contents, FUSE reads fail fast instead of hanging, and Periphery reconnects with exponential backoff — every reconnect runs a full sync, so nothing is missed. A refused connection is handled by its status: `401` (unknown device) triggers onboarding with the configured onboarding key and an immediate retry; `403` (disabled device) is logged and waited out with the same backoff, without re-onboarding. See [Mounts](../mounts.md#tmpfs-mounts) for the mount-side behavior.
 
 The connection makes devices observable and steerable from Core:
 

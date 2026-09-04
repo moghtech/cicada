@@ -34,6 +34,8 @@ Syncing materializes the repo contents as ordinary nodes: files are stored encry
 
 The repositories are polled for changes (default every 300 seconds per provider; `0` disables polling), and the **Refresh** action — on a filesystem or on the whole provider — syncs immediately. Only changed files are re-encrypted on sync. A private repository's https token is stored like a [secret provider credential](./secrets.md#secret-providers): encrypted on the database under an encryption key, or read from a file on the Core host; public repositories need no credential at all.
 
+Core keeps a bare clone of each synced repository under `repo_cache_path` (default `/repo-cache`, env `CICADA_REPO_CACHE_PATH`). It is purely a cache: safe to clear at any time, and a tmpfs mount works — anything missing is refetched on the next sync.
+
 Deleting a provider archives it: syncing stops, but the sources keep their filesystems locked so half-stale trees aren't edited by accident. Restoring resumes syncing. Permanently deleting the provider from the archive releases the sources — the synced files remain, and become editable again.
 
 ## Deleting is archiving

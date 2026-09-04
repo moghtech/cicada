@@ -1,56 +1,70 @@
 use cicada_client::api::read::{
   ArchiveItem, ListArchive, ListArchivedEncryptionKeys,
-  ListArchivedEnvironments, ListArchivedFilesystemProviders,
-  ListArchivedFilesystems, ListArchivedKeyProviders,
-  ListArchivedNodes, ListArchivedSecretProviders,
-  ListArchivedSecrets,
+  ListArchivedFilesystemProviders, ListArchivedKeyProviders,
+  ListArchivedSecretProviders,
 };
 use cicada_client::entities::Iso8601Timestamp;
 use mogh_resolver::Resolve;
 
-use crate::api::read::ReadArgs;
+use crate::{
+  api::read::{ReadArgs, environment::mark_archived_access},
+  db::{
+    query,
+    sql::{Page, ids_uuid},
+  },
+  permission::{client_filesystem_access, client_secret_access},
+};
 
-/// The whole archive in one request: delegates to the per-kind
-/// ListArchived* resolvers, so each kind keeps its exact
-/// permission behavior, and merges most recently archived first.
+/// The whole archive in one request, merged most recently archived
+/// first. The policy scoped kinds (filesystems, nodes,
+/// environments, secrets) are listed with exactly the narrowing of
+/// their ListArchived* resolvers, from the client's filesystem /
+/// secret access resolved once each instead of once per resolver;
+/// the admin-only kinds delegate to theirs.
 impl Resolve<ReadArgs> for ListArchive {
   async fn resolve(
     self,
     args: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    let client = &args.client;
     // Like the other cross-family aggregate reads (Search,
     // GetCounts): a user surface, not for devices.
-    args.client.users_only()?;
+    client.users_only()?;
+    // Non admin clients only see the archives of filesystems /
+    // environments their policies grant them (see
+    // ListArchivedFilesystems, ListArchivedNodes,
+    // ListArchivedEnvironments and ListArchivedSecrets).
+    let (filesystem_access, secret_access) = tokio::try_join!(
+      client_filesystem_access(client),
+      client_secret_access(client),
+    )?;
+    let filesystems = filesystem_access.granted();
+    let environments = secret_access
+      .granted()
+      .as_deref()
+      .map(ids_uuid)
+      .transpose()?;
     // Unpaginated: the archive page renders and filters the whole
     // listing client side.
-    let all = Some(0);
-    let (filesystems, nodes, environments, secrets) = tokio::try_join!(
-      ListArchivedFilesystems {
-        terms: Vec::new(),
-        limit: all,
-        page: None,
-      }
-      .resolve(args),
-      ListArchivedNodes {
-        filesystem: None,
-        terms: Vec::new(),
-        limit: all,
-        page: None,
-      }
-      .resolve(args),
-      ListArchivedEnvironments {
-        terms: Vec::new(),
-        limit: all,
-        page: None,
-      }
-      .resolve(args),
-      ListArchivedSecrets {
-        terms: Vec::new(),
-        limit: all,
-        page: None,
-      }
-      .resolve(args),
+    let (filesystems, nodes, mut environments, secrets) = tokio::try_join!(
+      query::filesystem::list_archived_filesystems(
+        filesystems.clone(),
+        &[],
+        Page::ALL,
+      ),
+      query::node::list_archived_nodes(filesystems, &[], Page::ALL),
+      query::environment::list_archived_environments(
+        environments.clone(),
+        &[],
+        Page::ALL,
+      ),
+      query::secret::list_archived_secrets(
+        environments,
+        &[],
+        Page::ALL
+      ),
     )?;
+    mark_archived_access(&mut environments, &secret_access);
     let mut items = Vec::new();
     items
       .extend(filesystems.into_iter().map(ArchiveItem::Filesystem));
@@ -60,7 +74,8 @@ impl Resolve<ReadArgs> for ListArchive {
     items.extend(secrets.into_iter().map(ArchiveItem::Secret));
     // The provider / encryption key archives are admin surfaces:
     // omitted for everyone else, not an error.
-    if args.client.is_admin_user() {
+    if client.is_admin_user() {
+      let all = Some(0);
       let (
         secret_providers,
         filesystem_providers,

@@ -95,7 +95,7 @@ spurious diffs — use an admin key.
 | `cicada_secret_provider` | The connection to an external secret manager (`Vault` / OpenBao or `Barbican`): endpoint + credential. The credential is supplied as `credential` (stored encrypted on the Cicada database, write-only) or `token_path` (file on the Core host), exactly one of the two. Creating verifies the credential against the remote store. Only `kind` forces a replacement. |
 | `cicada_secret_mapping`  | One resolution rule on a secret provider (`secret_provider`): which remote location (`mode` + `path`) serves the `environment`, at `position` in its fallback chain. Creating verifies against the remote store. Destroying deletes it permanently. |
 | `cicada_filesystem_provider` | A git host (`endpoint` + credential) filesystems sync their content from; filesystems name the repository with their own `filesystem_provider` + `repo` (+ `git_ref` / `subpath`). The credential is supplied as `credential` (stored encrypted, write-only) or `token_path` (file on the Core host), or omitted for public repositories. Only `kind` forces a replacement. Destroying archives it; sourced filesystems keep their last synced content until it is permanently deleted. |
-| `cicada_policy`          | `groups` / `filesystems` / `environments` are sets.                                                                     |
+| `cicada_policy`          | `groups` / `filesystems` / `environments` are sets. `all_filesystems` / `all_environments` grant every filesystem / environment (current and future) and bypass the corresponding set, which is kept. |
 | `cicada_device`          | Register a device with a known public key. Devices are normally onboarded via an onboarding key instead.                |
 | `cicada_key_provider`    | The connection to an external KMS (`OvhKms`, `Barbican` or `Vault` / OpenBao) remote encryption keys live in: endpoint + one credential, supplied as `credential` (stored encrypted on the Cicada database under a local `encryption_key` bootstrap key, write-only) or `token_path` / `certificate_path` (files on the Core host). `Vault` / `Barbican` creation verifies the credential. Only `kind` and `kms_id` force a replacement. Cannot be destroyed while active keys live on it. |
 | `cicada_encryption_key`  | `Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`. Remote kinds set `key_provider` to a `cicada_key_provider` of the matching kind. Only `name`, `default`, `key_provider` and (`Disk` kind) `path` update in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |
@@ -105,6 +105,11 @@ spurious diffs — use an admin key.
 All resources support `import` by id, eg. `tofu import cicada_filesystem.app fs_01m0...`.
 Importing a `cicada_secret` / `cicada_node` never adopts the stored `data` (the provider only tracks a value it
 wrote), so a config that sets `data` plans one write of that value after the import.
+The same goes for the write-only fields the API never returns: `credential` (and `certificate` /
+`certificate_key`) on the secret, filesystem and key providers, `key` on encryption keys, `password` on users
+and `private_key` on onboarding keys. After an import the first plan shows them as additions: the providers
+re-send their credential in place, while `key`, `password` and `private_key` cannot change after creation, so
+a config setting them schedules a replacement — leave them out of an imported resource's config to keep it.
 
 Archiving: destroying an archivable resource (filesystem, node, environment, secret, providers, keys) archives it
 in Cicada. A resource archived outside Terraform reads as gone, so the next plan recreates it; data sources

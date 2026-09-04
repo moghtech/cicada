@@ -16,6 +16,7 @@ use crate::{
   encryption::{Interpolation, decrypt_node},
   permission::{
     client_interpolation, ensure_client_filesystem_permission,
+    granted_filesystems,
   },
 };
 
@@ -158,16 +159,8 @@ impl Resolve<ReadArgs> for ListArchivedNodes {
       )
       .await?;
       Some(vec![filesystem])
-    } else if client.is_admin_user() {
-      None
     } else {
-      Some(
-        query::policy::list_policies_for_client(client)
-          .await?
-          .into_iter()
-          .flat_map(|p| p.filesystems)
-          .collect(),
-      )
+      granted_filesystems(client).await?
     };
     query::node::list_archived_nodes(filesystems, &self.terms, page)
       .await

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -17,16 +18,15 @@ import (
 )
 
 var (
-	_ resource.Resource                = &secretProviderResource{}
-	_ resource.ResourceWithConfigure   = &secretProviderResource{}
-	_ resource.ResourceWithImportState = &secretProviderResource{}
+	_ resource.Resource                   = &secretProviderResource{}
+	_ resource.ResourceWithConfigure      = &secretProviderResource{}
+	_ resource.ResourceWithImportState    = &secretProviderResource{}
+	_ resource.ResourceWithValidateConfig = &secretProviderResource{}
 )
 
 func newSecretProviderResource() resource.Resource { return &secretProviderResource{} }
 
-type secretProviderResource struct {
-	client *client.Client
-}
+type secretProviderResource struct{ baseResource }
 
 type secretProviderModel struct {
 	Id            types.String `tfsdk:"id"`
@@ -156,21 +156,10 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
-}
-
-func (r *secretProviderResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
 }
 
 // credentialEncryptionKeyModifier plans the computed `encryption_key`
@@ -210,24 +199,36 @@ func (credentialEncryptionKeyModifier) PlanModifyString(ctx context.Context, req
 	}
 }
 
-// validateKind rejects config combinations the API would refuse
-// before the create request is sent.
-func validateKind(plan *secretProviderModel, res *resource.CreateResponse) bool {
-	switch plan.Kind.ValueString() {
+// validateSecretProvider rejects the kind-dependent config
+// combinations the API would refuse (or, on update, silently drop),
+// at plan time (ValidateConfig) and again before the create / update
+// request is sent, once every value is known. The kind-independent
+// rules are schema validators.
+func validateSecretProvider(m *secretProviderModel, diags *diag.Diagnostics) {
+	if m.Kind.IsUnknown() {
+		return
+	}
+	switch m.Kind.ValueString() {
 	case "Vault":
-		if !plan.AuthEndpoint.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("auth_endpoint"), "Config is only valid for Barbican secret providers",
+		if !m.AuthEndpoint.IsNull() {
+			diags.AddAttributeError(path.Root("auth_endpoint"), "Config is only valid for Barbican secret providers",
 				"`auth_endpoint` only applies to `Barbican` providers.")
-			return false
 		}
 	case "Barbican":
-		if plan.AuthEndpoint.IsNull() || plan.CredentialId.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("kind"), "Missing Barbican connection config",
+		if m.AuthEndpoint.IsNull() || m.CredentialId.IsNull() {
+			diags.AddAttributeError(path.Root("kind"), "Missing Barbican connection config",
 				"`Barbican` providers require `auth_endpoint` and `credential_id`.")
-			return false
 		}
 	}
-	return true
+}
+
+func (r *secretProviderResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, res *resource.ValidateConfigResponse) {
+	var config secretProviderModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	validateSecretProvider(&config, &res.Diagnostics)
 }
 
 func (r *secretProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -236,7 +237,8 @@ func (r *secretProviderResource) Create(ctx context.Context, req resource.Create
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if !validateKind(&plan, res) {
+	validateSecretProvider(&plan, &res.Diagnostics)
+	if res.Diagnostics.HasError() {
 		return
 	}
 	body := map[string]any{
@@ -280,6 +282,13 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 	if res.Diagnostics.HasError() {
 		return
 	}
+	// The kind-specific fields below are only sent for their kind, so
+	// an invalid combination would otherwise be dropped silently and
+	// fail the apply as inconsistent.
+	validateSecretProvider(&plan, &res.Diagnostics)
+	if res.Diagnostics.HasError() {
+		return
+	}
 	body := map[string]any{
 		"id":             state.Id.ValueString(),
 		"name":           plan.Name.ValueString(),
@@ -318,14 +327,5 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 }
 
 func (r *secretProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state secretProviderModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeleteSecretProvider", state.Id.ValueString(), "secret provider", &res.Diagnostics)
-}
-
-func (r *secretProviderResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeleteSecretProvider", "secret provider", &res.Diagnostics)
 }

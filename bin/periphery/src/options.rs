@@ -1,5 +1,8 @@
 use std::{
-  collections::HashMap, path::PathBuf, str::FromStr, time::Duration,
+  collections::HashMap,
+  path::{Component, Path, PathBuf},
+  str::FromStr,
+  time::Duration,
 };
 
 use anyhow::{Context as _, anyhow};
@@ -216,6 +219,28 @@ fn parse_bool(
   }
 }
 
+/// The `mount=` (or `local=`) parameter. An absolute value is taken
+/// as is. A relative one resolves under the mount root (for
+/// filesystems, under the filesystem's own directory there), so it
+/// must stay inside: `..` would escape it, defeating both the
+/// per-filesystem layout and the stale mount manifest, which
+/// records the top level entry a mountpoint lives in. Only plain
+/// name components are accepted below the root.
+fn validate_relative_mount(mount: &str) -> anyhow::Result<&Path> {
+  let path = Path::new(mount);
+  if path.is_absolute() {
+    return Ok(path);
+  }
+  if path.components().any(|component| {
+    !matches!(component, Component::Normal(_) | Component::CurDir)
+  }) {
+    return Err(anyhow!(
+      "Invalid mount={mount} | a relative mountpoint resolves under the mount root and may not contain '..' | use an absolute path to mount elsewhere"
+    ));
+  }
+  Ok(path)
+}
+
 /// The `uid=` / `gid=` parameters. An omitted gid inherits the uid.
 fn parse_uid_gid(
   kv_map: &HashMap<&str, &str>,
@@ -358,7 +383,7 @@ impl FilesystemMountOptions {
       periphery_config().default_mount_root.join(&filesystem.name);
     let mountpoint = match kv_map.get("mount").or(kv_map.get("local"))
     {
-      Some(mount) => base.join(mount),
+      Some(mount) => base.join(validate_relative_mount(mount)?),
       None => match path.as_ref().and_then(|path| path.file_name()) {
         Some(name) => base.join(name),
         None => base,
@@ -390,9 +415,25 @@ impl FilesystemMountOptions {
         allow
           .split([',', '+'])
           .filter_map(|uid| {
+            // `:rw` / `:ro` (case insensitive), read only by
+            // default. Anything else warns and stays read only, so
+            // a typo never silently grants (or is assumed to grant)
+            // write access.
             let (uid, rw) = uid
               .split_once(':')
-              .map(|(uid, rw)| (uid, rw == "rw"))
+              .map(|(uid, mode)| {
+                let rw = if mode.eq_ignore_ascii_case("rw") {
+                  true
+                } else if mode.eq_ignore_ascii_case("ro") {
+                  false
+                } else {
+                  warn!(
+                    "Invalid filesystem config allow list mode {uid}:{mode} (expected rw or ro) | using ro"
+                  );
+                  false
+                };
+                (uid, rw)
+              })
               .unwrap_or((uid, false));
             Some((
               uid
@@ -547,7 +588,7 @@ impl EnvironmentMountOptions {
     let root = &periphery_config().default_mount_root;
     let local_mountpoint =
       match kv_map.get("mount").or(kv_map.get("local")) {
-        Some(mount) => root.join(mount),
+        Some(mount) => root.join(validate_relative_mount(mount)?),
         None => root.join(format!("{}.env", environments.join("-"))),
       };
 
@@ -662,6 +703,74 @@ mod tests {
     assert_eq!(
       mountpoint("app|path=conf/config.yaml|mount=netbird.yaml"),
       root.join("app/netbird.yaml")
+    );
+  }
+
+  #[test]
+  fn rejects_relative_mountpoints_escaping_the_root() {
+    let filesystems = filesystems();
+    // A relative mountpoint lives under the filesystem's directory
+    // in the mount root: `..` would escape it and confuse the stale
+    // mount manifest, so it is refused at parse time.
+    for spec in [
+      "app|mount=../x",
+      "app|mount=sub/../../x",
+      "app|mount=..",
+      "app|local=../x",
+    ] {
+      let err = FilesystemMountOptions::parse(spec, &filesystems)
+        .unwrap_err();
+      assert!(err.to_string().contains(".."), "spec {spec:?}: {err}");
+    }
+    for spec in ["env1|mount=../x.env", "env1|mount=a/../b.env"] {
+      let err = EnvironmentMountOptions::parse(spec).unwrap_err();
+      assert!(err.to_string().contains(".."), "spec {spec:?}: {err}");
+    }
+    // Plain nested names and absolute paths stay fine.
+    let root = periphery_config().default_mount_root.clone();
+    assert_eq!(
+      FilesystemMountOptions::parse(
+        "app|mount=./sub/dir",
+        &filesystems
+      )
+      .unwrap()
+      .local_mountpoint,
+      root.join("app/sub/dir")
+    );
+    assert_eq!(
+      FilesystemMountOptions::parse(
+        "app|mount=/custom/../app",
+        &filesystems
+      )
+      .unwrap()
+      .local_mountpoint,
+      PathBuf::from("/custom/../app")
+    );
+  }
+
+  #[test]
+  fn allow_list_modes_are_case_insensitive() {
+    let filesystems = filesystems();
+    let allow = |spec: &str| {
+      FilesystemMountOptions::parse(spec, &filesystems)
+        .unwrap()
+        .allow
+    };
+    assert_eq!(
+      allow("app|allow=1001:rw,1002:RW+1003:ro,1004:Ro,1005"),
+      vec![
+        (1001, true),
+        (1002, true),
+        (1003, false),
+        (1004, false),
+        (1005, false)
+      ]
+    );
+    // A garbage suffix warns and falls back to read only; a bad
+    // uid is dropped.
+    assert_eq!(
+      allow("app|allow=1001:write,abc:rw,1002"),
+      vec![(1001, false), (1002, false)]
     );
   }
 

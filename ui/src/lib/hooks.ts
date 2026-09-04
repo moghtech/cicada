@@ -203,11 +203,11 @@ function notifyWriteError(
   e: { result?: { error?: string; trace?: string[] } },
 ) {
   console.log("Write error:", e);
-  const msg = e.result?.error ?? "Unknown error. See console.";
+  const msg = e.result?.error || "Unknown error. See console.";
   const detail = e.result?.trace
     ?.map((msg) => msg[0].toUpperCase() + msg.slice(1))
     .join(" | ");
-  let msg_log = msg ? msg[0].toUpperCase() + msg.slice(1) + " | " : "";
+  let msg_log = msg[0].toUpperCase() + msg.slice(1) + " | ";
   if (detail) {
     msg_log += detail + " | ";
   }

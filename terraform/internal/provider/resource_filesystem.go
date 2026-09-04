@@ -25,9 +25,7 @@ var (
 
 func newFilesystemResource() resource.Resource { return &filesystemResource{} }
 
-type filesystemResource struct {
-	client *client.Client
-}
+type filesystemResource struct{ baseResource }
 
 type filesystemModel struct {
 	Id             types.String `tfsdk:"id"`
@@ -111,7 +109,8 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				MarkdownDescription: "The number of nodes (archived included) still encrypted under a key " +
 					"other than `encryption_key`. Nonzero marks an unfinished / failed key rotation, resolved " +
 					"by saving the filesystem's encryption key again.",
-				Computed: true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{useStateUnlessChanged{deps: []string{"encryption_key"}}},
 			},
 			"filesystem_provider": schema.StringAttribute{
 				MarkdownDescription: "The filesystem provider (git host) this filesystem sources its content " +
@@ -138,7 +137,8 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"link": schema.StringAttribute{
 				MarkdownDescription: "The full URL of the source repository (the provider's endpoint joined " +
 					"with `repo`), eg. `https://github.com/org/configs`. Read-only; null for local filesystems.",
-				Computed: true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{useStateUnlessChanged{deps: []string{"filesystem_provider", "repo"}}},
 			},
 			"git_ref": schema.StringAttribute{
 				MarkdownDescription: "The branch / tag synced from. Defaults to the remote HEAD " +
@@ -160,21 +160,10 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 					stringvalidator.AlsoRequires(path.MatchRoot("filesystem_provider")),
 				},
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
-}
-
-func (r *filesystemResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
 }
 
 func (r *filesystemResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -280,14 +269,5 @@ func (r *filesystemResource) Update(ctx context.Context, req resource.UpdateRequ
 }
 
 func (r *filesystemResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state filesystemModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeleteFilesystem", state.Id.ValueString(), "filesystem", &res.Diagnostics)
-}
-
-func (r *filesystemResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeleteFilesystem", "filesystem", &res.Diagnostics)
 }

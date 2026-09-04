@@ -7,7 +7,12 @@ use serde::{Deserialize, Deserializer};
 /// The loader's configuration, read from the environment (the
 /// `CICADA_...` variables) on the first [crate::load] /
 /// [crate::cicada].
+///
+/// Non-exhaustive: it is only ever built by deserializing the
+/// environment, so new variables can be added without breaking
+/// dependents.
 #[derive(Debug, Deserialize)]
+#[non_exhaustive]
 pub struct Env {
   /// Address of Cicada Core
   pub cicada_core_address: String,

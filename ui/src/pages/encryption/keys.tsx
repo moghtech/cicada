@@ -17,11 +17,11 @@ import {
 } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
-import { Badge, Group, List, Text } from "@mantine/core";
+import { Badge, Group, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
-import ConfirmDelete from "@/components/confirm-delete";
+import BatchDelete from "@/components/batch-delete";
 
 const EncryptionKeysPage = () => {
   useSetTitle("Encryption Keys");
@@ -46,11 +46,6 @@ const EncryptionKeysPage = () => {
   const { data } = useRead("ListEncryptionKeys", params, {
     placeholderData: keepPreviousData,
   });
-  const byId = useMemo(
-    () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
-    [data],
-  );
-
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteEncryptionKeys", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -154,29 +149,11 @@ const EncryptionKeysPage = () => {
       <Group>
         {isAdmin && <CreateEncryptionKey />}
         {isAdmin && (
-          <ConfirmDelete
-            name=""
-            entityType={
-              "Encryption Key" + (selectedIds.length === 1 ? "" : "s")
-            }
-            onConfirm={async () => {
-              if (selectedIds.length) {
-                await batchDelete({ ids: selectedIds });
-              }
-            }}
-            disabled={!selectedIds.length}
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedIds.map((id) => (
-                    <List.Item key={id}>{byId?.[id]}</List.Item>
-                  ))}
-                </List>
-              </>
-            }
+          <BatchDelete
+            entity="Encryption Key"
+            items={data}
+            selectedIds={selectedIds}
+            onDelete={(ids) => batchDelete({ ids })}
             note="The keys move to the Archive, where they can be restored or permanently deleted."
           />
         )}

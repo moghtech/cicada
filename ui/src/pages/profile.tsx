@@ -23,7 +23,7 @@ import {
   useLoginOptions,
   useManageAuth,
 } from "mogh_ui";
-import ApiKeyTable from "@/components/api-key-table";
+import ApiKeyTable from "@/pages/profile/api-keys";
 
 export default function ProfilePage() {
   useSetTitle("Profile");

@@ -33,8 +33,8 @@ import ResourceLink from "@/components/resource-link";
 import { ICONS } from "@/lib/icons";
 import CheckpointingModeSelector from "@/components/checkpointing-mode-selector";
 import CheckpointTable from "@/components/checkpoint-table";
-import ConfirmFileSave from "@/components/confirm-file-save";
-import { EnvironmentNameMultiSelector } from "@/components/environment-selector";
+import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
+import EnvironmentNameMultiSelector from "@/components/environment-name-multi-selector";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
 
 /**
@@ -139,6 +139,14 @@ export default function FilePage({
     },
   });
 
+  const { mutateAsync: updateNodeData } = useWrite("UpdateNodeData", {
+    onSuccess: () => {
+      inv(["FindNode"], ["GetNode"], ["ListCheckpoints"]);
+      notifications.show({ message: "Saved changes to file.", color: "green" });
+      setEdit({ data: undefined });
+    },
+  });
+
   const { mutateAsync: deleteNode, isPending: deleteNodePending } = useWrite(
     "DeleteNode",
     {
@@ -147,6 +155,7 @@ export default function FilePage({
           message: "Moved file to the Archive.",
           color: "green",
         });
+        inv(["ListNodes"], ["ListArchive"]);
         nav(`/filesystems/${node?.filesystem}/${node?.parent}`);
       },
     },
@@ -216,7 +225,14 @@ export default function FilePage({
             >
               Reset
             </Button>
-            <ConfirmFileSave node={node} data={data} setEdit={setEdit} />
+            <ConfirmCheckpointSave
+              name={node?.name}
+              original={node?.data}
+              data={data}
+              onSave={async (save) =>
+                node && (await updateNodeData({ id: node.id, ...save }))
+              }
+            />
           </>
         )}
         <EnvironmentNameMultiSelector

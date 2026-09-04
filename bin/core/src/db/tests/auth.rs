@@ -4,7 +4,11 @@ use super::*;
 /// [crate::auth::middleware::get_client_from_auth]: the device
 /// 401 (unknown — the periphery onboarding trigger) vs 403
 /// (known but disabled) split, and onboarding key enablement /
-/// expiry.
+/// expiry. Then the client-type gates of the resolvers: an
+/// unscoped (all_filesystems / all_environments) non-admin gets
+/// the admin's counts but never the policies, and the admin-only
+/// writes refuse non-admin users and devices before touching
+/// anything.
 pub(super) async fn auth_client_suite() {
   use axum::http::{HeaderMap, HeaderValue, StatusCode};
   use cicada_client::api::write::CreateDevice;
@@ -142,6 +146,198 @@ pub(super) async fn auth_client_suite() {
   .err()
   .unwrap();
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+
+  // ==== unscoped non-admin: admin's counts, never the policies ====
+
+  {
+    use cicada_client::api::read::{GetCounts, Search};
+    use mogh_resolver::Resolve as _;
+
+    let admin =
+      user_client("auth-suite-admin", true, Vec::new()).await;
+    let unscoped = user_client(
+      "auth-suite-unscoped",
+      false,
+      vec![String::from("auth-suite-all")],
+    )
+    .await;
+    query::policy::create_policy(CreatePolicy {
+      name: String::from("auth-suite-all-policy"),
+      enabled: true,
+      groups: Some(vec![String::from("auth-suite-all")]),
+      filesystems: None,
+      all_filesystems: true,
+      environments: None,
+      all_environments: true,
+      filesystem_write: false,
+      secret_write: false,
+    })
+    .await
+    .unwrap();
+    // Every filesystem and environment granted: the scoped
+    // counts collapse to the admin's.
+    let admin_counts = GetCounts {}
+      .resolve(&read_args(admin.clone()))
+      .await
+      .unwrap();
+    let counts = GetCounts {}
+      .resolve(&read_args(unscoped.clone()))
+      .await
+      .unwrap();
+    assert_eq!(counts.filesystems, admin_counts.filesystems);
+    assert_eq!(counts.secret_mappings, admin_counts.secret_mappings);
+    // Policies are an admin surface regardless of scope.
+    let search = async |client: Client| {
+      Search {
+        keyword: String::from("auth-suite-all"),
+      }
+      .resolve(&read_args(client))
+      .await
+    };
+    let results = search(admin.clone()).await.unwrap();
+    assert!(
+      results
+        .policies
+        .iter()
+        .any(|p| p.name == "auth-suite-all-policy")
+    );
+    let results = search(unscoped.clone()).await.unwrap();
+    assert!(results.policies.is_empty());
+  }
+
+  // ==== admin-only writes: gated before any lookup ====
+
+  {
+    use cicada_client::{
+      api::write::{
+        BatchDeleteApiKeys, DeletePolicy, RefreshFilesystem,
+        RefreshFilesystemProvider, RotateEncryptionKey,
+        RotateFilesystemProviderEnvelopeKey,
+        RotateKeyProviderEnvelopeKey,
+        RotateSecretProviderEnvelopeKey, TestFilesystemProvider,
+        TestKeyProvider, TestSecretMapping, TestSecretProvider,
+        UpdateApiKey, UpdateFilesystemProviderEncryptionKey,
+        UpdateKeyProviderEncryptionKey, UpdateOnboardingKey,
+        UpdateSecretProviderEncryptionKey,
+      },
+      entities::{
+        api_key::ApiKeyId, encryption_key::EncryptionKeyId,
+        filesystem::FilesystemId,
+        filesystem_provider::FilesystemProviderId,
+        key_provider::KeyProviderId, onboarding_key::OnboardingKeyId,
+        policy::PolicyId, secret_mapping::SecretMappingId,
+        secret_provider::SecretProviderId,
+      },
+    };
+    use mogh_resolver::Resolve as _;
+
+    use crate::api::write::{WriteRequest, WriteRequestMethod};
+
+    let user =
+      user_client("auth-suite-user", false, Vec::new()).await;
+    let device_client = Client::Device(device.clone());
+    // None of these ids exist: the admin gate must fire before the
+    // lookup would 404 (a 404 here would be an existence oracle).
+    let key = || EncryptionKeyId::from_u128(1);
+    let requests = vec![
+      WriteRequest::UpdateOnboardingKey(UpdateOnboardingKey {
+        id: OnboardingKeyId::from_u128(1),
+        name: Some(String::from("x")),
+        public_key: None,
+        enabled: None,
+        groups: None,
+      }),
+      WriteRequest::UpdateApiKey(UpdateApiKey {
+        id: ApiKeyId::from_u128(1),
+        name: None,
+        enabled: Some(false),
+      }),
+      WriteRequest::BatchDeleteApiKeys(BatchDeleteApiKeys {
+        ids: vec![ApiKeyId::from_u128(1)],
+      }),
+      WriteRequest::DeletePolicy(DeletePolicy {
+        id: PolicyId::from_u128(1),
+      }),
+      WriteRequest::RotateEncryptionKey(RotateEncryptionKey {
+        from: key(),
+        to: EncryptionKeyId::from_u128(2),
+      }),
+      WriteRequest::UpdateSecretProviderEncryptionKey(
+        UpdateSecretProviderEncryptionKey {
+          id: SecretProviderId::from_u128(1),
+          encryption_key: key(),
+        },
+      ),
+      WriteRequest::RotateSecretProviderEnvelopeKey(
+        RotateSecretProviderEnvelopeKey {
+          id: SecretProviderId::from_u128(1),
+        },
+      ),
+      WriteRequest::TestSecretProvider(TestSecretProvider {
+        id: SecretProviderId::from_u128(1),
+      }),
+      WriteRequest::UpdateKeyProviderEncryptionKey(
+        UpdateKeyProviderEncryptionKey {
+          id: KeyProviderId::from_u128(1),
+          encryption_key: key(),
+        },
+      ),
+      WriteRequest::RotateKeyProviderEnvelopeKey(
+        RotateKeyProviderEnvelopeKey {
+          id: KeyProviderId::from_u128(1),
+        },
+      ),
+      WriteRequest::TestKeyProvider(TestKeyProvider {
+        id: KeyProviderId::from_u128(1),
+      }),
+      WriteRequest::UpdateFilesystemProviderEncryptionKey(
+        UpdateFilesystemProviderEncryptionKey {
+          id: FilesystemProviderId::from_u128(1),
+          encryption_key: key(),
+        },
+      ),
+      WriteRequest::RotateFilesystemProviderEnvelopeKey(
+        RotateFilesystemProviderEnvelopeKey {
+          id: FilesystemProviderId::from_u128(1),
+        },
+      ),
+      WriteRequest::RefreshFilesystemProvider(
+        RefreshFilesystemProvider {
+          id: FilesystemProviderId::from_u128(1),
+        },
+      ),
+      WriteRequest::TestFilesystemProvider(TestFilesystemProvider {
+        id: FilesystemProviderId::from_u128(1),
+        repo: String::from("org/repo"),
+      }),
+      WriteRequest::RefreshFilesystem(RefreshFilesystem {
+        id: FilesystemId::from_u128(1),
+      }),
+      WriteRequest::TestSecretMapping(TestSecretMapping {
+        id: SecretMappingId::from_u128(1),
+      }),
+    ];
+    for request in requests {
+      let method: WriteRequestMethod = (&request).into();
+      for (label, client) in
+        [("user", &user), ("device", &device_client)]
+      {
+        let err = match request
+          .clone()
+          .resolve(&write_args(client.clone()))
+          .await
+        {
+          Ok(_) => panic!("{method} must refuse a {label}"),
+          Err(e) => e,
+        };
+        assert_eq!(
+          err.status,
+          StatusCode::FORBIDDEN,
+          "{method} as {label}"
+        );
+      }
+    }
+  }
 }
 
 /// The instance-metadata read tier (secret / key providers,
@@ -281,6 +477,8 @@ pub(super) async fn metadata_read_suite() {
 
   let env_granted = environment("meta-env-granted").await;
   let env_other = environment("meta-env-other").await;
+  let fs_granted = filesystem("meta-fs-granted").await;
+  let fs_other = filesystem("meta-fs-other").await;
   let mapping = |name: &str, env: &EnvironmentId, position| {
     query::secret_mapping::CreateSecretMappingQuery {
       id: crate::db::sql::new_id(),
@@ -304,10 +502,12 @@ pub(super) async fn metadata_read_suite() {
   .await
   .unwrap();
   query::policy::create_policy(CreatePolicy {
+    all_filesystems: false,
+    all_environments: false,
     name: String::from("meta-policy"),
     enabled: true,
     groups: Some(vec![String::from("meta-readers")]),
-    filesystems: None,
+    filesystems: Some(vec![fs_granted.id.clone()]),
     environments: Some(vec![env_granted.clone()]),
     filesystem_write: false,
     secret_write: false,
@@ -611,17 +811,46 @@ pub(super) async fn metadata_read_suite() {
     "search must not surface ungranted environments' mappings"
   );
 
-  // The mapping count matches the scoped listing, not the table.
+  // Non-admins never see policies, not even their own.
+  assert!(results.policies.is_empty());
+  let results = cicada_client::api::read::Search {
+    keyword: String::from("meta-"),
+  }
+  .resolve(&args(&admin))
+  .await
+  .unwrap();
+  assert!(results.policies.iter().any(|p| p.name == "meta-policy"));
+
+  // The mapping and filesystem counts match the scoped listings,
+  // not the tables; the admin's match the unscoped listing.
   let counts = cicada_client::api::read::GetCounts {}
     .resolve(&args(&user))
     .await
     .unwrap();
   assert_eq!(counts.secret_mappings, 1);
+  assert_eq!(counts.filesystems, 1);
   let admin_counts = cicada_client::api::read::GetCounts {}
     .resolve(&args(&admin))
     .await
     .unwrap();
-  assert!(admin_counts.secret_mappings >= 2);
+  let all_mappings = ListSecretMappings {
+    terms: Vec::new(),
+    limit: Some(0),
+    page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
+    provider: None,
+    environment: None,
+  }
+  .resolve(&args(&admin))
+  .await
+  .unwrap();
+  assert!(all_mappings.len() >= 2);
+  assert_eq!(
+    admin_counts.secret_mappings as usize,
+    all_mappings.len()
+  );
+  assert!(admin_counts.filesystems >= 2);
 
   // ==== admins: everything, unredacted ====
 
@@ -655,6 +884,10 @@ pub(super) async fn metadata_read_suite() {
   .await
   .unwrap();
   assert!(mappings.iter().any(|m| m.id.0 == mapping_other.id.0));
+
+  // The filesystems were only here for the counts.
+  purge_fs(&fs_granted.id).await;
+  purge_fs(&fs_other.id).await;
 }
 
 /// Api key header authentication through `get_client_from_auth`:

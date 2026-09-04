@@ -27,7 +27,10 @@ pub struct UserListItem {
   pub groups: Vec<String>,
   /// User has full API access as an administrator.
   pub admin: bool,
-  /// User can elevate or demote other users admin and super_admin properties.
+  /// User can grant and revoke other users' `admin` and
+  /// `super_admin` flags, and is the only kind of user who can
+  /// edit or delete a super admin. Users cannot change their own
+  /// flags. The first user to sign up is one.
   pub super_admin: bool,
   // ===============
   // = TIMESTAMPS =
@@ -74,7 +77,10 @@ pub struct UserEntity {
   pub groups: Vec<String>,
   /// User has full API access as an administrator.
   pub admin: bool,
-  /// User can elevate or demote other users admin and super_admin properties.
+  /// User can grant and revoke other users' `admin` and
+  /// `super_admin` flags, and is the only kind of user who can
+  /// edit or delete a super admin. Users cannot change their own
+  /// flags. The first user to sign up is one.
   pub super_admin: bool,
   // ===============
   // = TIMESTAMPS =
@@ -121,7 +127,10 @@ pub struct UserRecord {
   pub groups: Vec<String>,
   /// User has full API access as an administrator.
   pub admin: bool,
-  /// User can elevate other users to admin
+  /// User can grant and revoke other users' `admin` and
+  /// `super_admin` flags, and is the only kind of user who can
+  /// edit or delete a super admin. Users cannot change their own
+  /// flags. The first user to sign up is one.
   pub super_admin: bool,
   // ===============
   // = TIMESTAMPS =

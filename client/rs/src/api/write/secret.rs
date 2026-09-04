@@ -280,9 +280,10 @@ pub fn batch_delete_secrets() {}
 /// semantics as [DeleteSecret] applied to each secret.
 /// Response: [BatchDeleteSecretsResponse].
 ///
-/// The whole request is refused (403) if any listed secret is in
-/// an environment the client cannot write. Ids matching no secret
-/// are ignored.
+/// Secrets in environments the client cannot write are filtered
+/// out of the batch rather than refusing it (the response only
+/// holds what was deleted). An id matching no secret fails the
+/// whole request (404), like [DeleteSecret] would.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -352,11 +353,12 @@ pub fn batch_restore_secrets() {}
 /// Batch restore archived secrets.
 /// Response: [BatchRestoreSecretsResponse].
 ///
-/// The whole request is refused (403) before anything is restored
-/// if any listed secret is in an environment the client cannot
-/// write. Restores then apply per id in order (see
-/// [RestoreSecret]), all or nothing: any failure — an unknown id,
-/// or one that is not archived — rolls back the whole batch.
+/// Secrets in environments the client cannot write are filtered
+/// out of the batch rather than refusing it; an unknown id fails
+/// the whole request (404) before anything is restored. Restores
+/// then apply per id in order (see [RestoreSecret]), all or
+/// nothing: any failure — eg. an id that is not archived — rolls
+/// back the whole batch.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

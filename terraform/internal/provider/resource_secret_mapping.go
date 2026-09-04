@@ -4,8 +4,6 @@ import (
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
@@ -26,9 +24,7 @@ var (
 
 func newSecretMappingResource() resource.Resource { return &secretMappingResource{} }
 
-type secretMappingResource struct {
-	client *client.Client
-}
+type secretMappingResource struct{ baseResource }
 
 type secretMappingModel struct {
 	Id              types.String `tfsdk:"id"`
@@ -44,7 +40,7 @@ type secretMappingModel struct {
 	UpdatedAt       types.String `tfsdk:"updated_at"`
 }
 
-func (m *secretMappingModel) fromApi(_ context.Context, sm *client.SecretMapping, _ *diag.Diagnostics) {
+func (m *secretMappingModel) fromApi(sm *client.SecretMapping) {
 	m.Id = types.StringValue(sm.Id)
 	m.Name = types.StringValue(sm.Name)
 	m.Environment = types.StringValue(sm.Environment)
@@ -91,6 +87,7 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 			"environment_name": schema.StringAttribute{
 				MarkdownDescription: "The name of the environment the mapping serves. Read-only.",
 				Computed:            true,
+				PlanModifiers:       []planmodifier.String{useStateUnlessChanged{deps: []string{"environment"}}},
 			},
 			"position": schema.Int64Attribute{
 				MarkdownDescription: "The mapping's place in the environment's fallback chain: local " +
@@ -130,21 +127,10 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 					"fetched KV secret holding the value. Defaults to `value`.",
 				Optional: true,
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
-}
-
-func (r *secretMappingResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
 }
 
 func (r *secretMappingResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -167,7 +153,7 @@ func (r *secretMappingResource) Create(ctx context.Context, req resource.CreateR
 		res.Diagnostics.AddError("Failed to create secret mapping", err.Error())
 		return
 	}
-	plan.fromApi(ctx, &mapping, &res.Diagnostics)
+	plan.fromApi(&mapping)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
@@ -181,7 +167,7 @@ func (r *secretMappingResource) Read(ctx context.Context, req resource.ReadReque
 	if !ok {
 		return
 	}
-	state.fromApi(ctx, mapping, &res.Diagnostics)
+	state.fromApi(mapping)
 	res.Diagnostics.Append(res.State.Set(ctx, &state)...)
 }
 
@@ -223,19 +209,10 @@ func (r *secretMappingResource) Update(ctx context.Context, req resource.UpdateR
 		res.Diagnostics.AddError("Failed to update secret mapping", err.Error())
 		return
 	}
-	plan.fromApi(ctx, &mapping, &res.Diagnostics)
+	plan.fromApi(&mapping)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
 func (r *secretMappingResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state secretMappingModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeleteSecretMapping", state.Id.ValueString(), "secret mapping", &res.Diagnostics)
-}
-
-func (r *secretMappingResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeleteSecretMapping", "secret mapping", &res.Diagnostics)
 }

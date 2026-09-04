@@ -3,7 +3,6 @@ package provider
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
@@ -22,9 +21,7 @@ var (
 
 func newSecretResource() resource.Resource { return &secretResource{} }
 
-type secretResource struct {
-	client *client.Client
-}
+type secretResource struct{ baseResource }
 
 type secretModel struct {
 	Id              types.String `tfsdk:"id"`
@@ -107,7 +104,8 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"environment_name": schema.StringAttribute{
 				MarkdownDescription: "The name of the environment the secret belongs to. Read-only; " +
 					"may be null until the next refresh after a create.",
-				Computed: true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{useStateUnlessChanged{deps: []string{"environment"}}},
 			},
 			"description": schema.StringAttribute{
 				MarkdownDescription: "An optional description.",
@@ -128,21 +126,10 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
-}
-
-func (r *secretResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
 }
 
 func (r *secretResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -232,19 +219,18 @@ func (r *secretResource) Update(ctx context.Context, req resource.UpdateRequest,
 		secret.EnvironmentName = envName
 	}
 
+	data := plan.Data
 	plan.fromApi(&secret)
+	if !dataChanged {
+		// Nothing was written: keep the planned value rather than the
+		// UpdateSecret response's, which may have drifted since the
+		// refresh or be unreadable (uninitialized key) — either would
+		// fail the apply as inconsistent; the next refresh reports it.
+		plan.Data = data
+	}
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
 func (r *secretResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state secretModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeleteSecret", state.Id.ValueString(), "secret", &res.Diagnostics)
-}
-
-func (r *secretResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeleteSecret", "secret", &res.Diagnostics)
 }

@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -24,9 +23,7 @@ var (
 
 func newPolicyResource() resource.Resource { return &policyResource{} }
 
-type policyResource struct {
-	client *client.Client
-}
+type policyResource struct{ baseResource }
 
 type policyModel struct {
 	Id              types.String `tfsdk:"id"`
@@ -34,7 +31,9 @@ type policyModel struct {
 	Enabled         types.Bool   `tfsdk:"enabled"`
 	Groups          types.Set    `tfsdk:"groups"`
 	Filesystems     types.Set    `tfsdk:"filesystems"`
+	AllFilesystems  types.Bool   `tfsdk:"all_filesystems"`
 	Environments    types.Set    `tfsdk:"environments"`
+	AllEnvironments types.Bool   `tfsdk:"all_environments"`
 	FilesystemWrite types.Bool   `tfsdk:"filesystem_write"`
 	SecretWrite     types.Bool   `tfsdk:"secret_write"`
 	CreatedAt       types.String `tfsdk:"created_at"`
@@ -47,7 +46,9 @@ func (m *policyModel) fromApi(ctx context.Context, p *client.Policy, diags *diag
 	m.Enabled = types.BoolValue(p.Enabled)
 	m.Groups = stringSetValue(ctx, p.Groups, diags)
 	m.Filesystems = stringSetValue(ctx, p.Filesystems, diags)
+	m.AllFilesystems = types.BoolValue(p.AllFilesystems)
 	m.Environments = stringSetValue(ctx, p.Environments, diags)
+	m.AllEnvironments = types.BoolValue(p.AllEnvironments)
 	m.FilesystemWrite = types.BoolValue(p.FilesystemWrite)
 	m.SecretWrite = types.BoolValue(p.SecretWrite)
 	m.CreatedAt = types.StringValue(p.CreatedAt)
@@ -86,18 +87,30 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:             setdefault.StaticValue(emptyStringSet()),
 			},
 			"filesystems": schema.SetAttribute{
-				MarkdownDescription: "Filesystem ids (`fs_...`) the groups can access.",
+				MarkdownDescription: "Filesystem ids (`fs_...`) the groups can access. Ignored while `all_filesystems` is set.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
 			},
+			"all_filesystems": schema.BoolAttribute{
+				MarkdownDescription: "Grant every filesystem, current and future, instead of `filesystems`. Defaults to `false`.",
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(false),
+			},
 			"environments": schema.SetAttribute{
-				MarkdownDescription: "Secret environment ids (`env_...`) the groups can interpolate into files.",
+				MarkdownDescription: "Secret environment ids (`env_...`) the groups can interpolate into files. Ignored while `all_environments` is set.",
 				ElementType:         types.StringType,
 				Optional:            true,
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
+			},
+			"all_environments": schema.BoolAttribute{
+				MarkdownDescription: "Grant every secret environment, current and future, instead of `environments`. Defaults to `false`.",
+				Optional:            true,
+				Computed:            true,
+				Default:             booldefault.StaticBool(false),
 			},
 			"filesystem_write": schema.BoolAttribute{
 				MarkdownDescription: "Grant write access to the filesystems. Otherwise access is read only. Defaults to `false`.",
@@ -112,21 +125,10 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
-}
-
-func (r *policyResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
 }
 
 func (r *policyResource) body(ctx context.Context, m *policyModel, diags *diag.Diagnostics) map[string]any {
@@ -135,7 +137,9 @@ func (r *policyResource) body(ctx context.Context, m *policyModel, diags *diag.D
 		"enabled":          m.Enabled.ValueBool(),
 		"groups":           stringSetToSlice(ctx, m.Groups, diags),
 		"filesystems":      stringSetToSlice(ctx, m.Filesystems, diags),
+		"all_filesystems":  m.AllFilesystems.ValueBool(),
 		"environments":     stringSetToSlice(ctx, m.Environments, diags),
+		"all_environments": m.AllEnvironments.ValueBool(),
 		"filesystem_write": m.FilesystemWrite.ValueBool(),
 		"secret_write":     m.SecretWrite.ValueBool(),
 	}
@@ -198,14 +202,5 @@ func (r *policyResource) Update(ctx context.Context, req resource.UpdateRequest,
 }
 
 func (r *policyResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state policyModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeletePolicy", state.Id.ValueString(), "policy", &res.Diagnostics)
-}
-
-func (r *policyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeletePolicy", "policy", &res.Diagnostics)
 }

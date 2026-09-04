@@ -10,12 +10,12 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { updatedAtColumn, useListPage } from "@/lib/list";
-import { Badge, Group, List, Text } from "@mantine/core";
+import { Badge, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
-import ConfirmDelete from "@/components/confirm-delete";
+import BatchDelete from "@/components/batch-delete";
 
 const EnvironmentsPage = () => {
   useSetTitle("Environments");
@@ -40,11 +40,6 @@ const EnvironmentsPage = () => {
   const { data } = useRead("ListEnvironments", params, {
     placeholderData: keepPreviousData,
   });
-  const byId = useMemo(
-    () => data && Object.fromEntries(data.map((e) => [e.id, e.name])),
-    [data],
-  );
-
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteEnvironments", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -147,28 +142,12 @@ const EnvironmentsPage = () => {
       <Group>
         {isAdmin && <CreateEnvironment />}
         {isAdmin && (
-          <ConfirmDelete
-            name=""
-            entityType={"Environment" + (selectedIds.length === 1 ? "" : "s")}
+          <BatchDelete
+            entity="Environment"
+            items={data}
+            selectedIds={selectedIds}
+            onDelete={(ids) => batchDelete({ ids })}
             note="The environments move to the Archive, where they can be restored or permanently deleted. An archived environment stops resolving; its secrets stay put."
-            onConfirm={async () => {
-              if (selectedIds.length) {
-                await batchDelete({ ids: selectedIds });
-              }
-            }}
-            disabled={!selectedIds.length}
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedIds.map((id) => (
-                    <List.Item key={id}>{byId?.[id]}</List.Item>
-                  ))}
-                </List>
-              </>
-            }
           />
         )}
         <SearchInput value={search} onSearch={setSearch} />

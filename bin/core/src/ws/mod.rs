@@ -4,9 +4,7 @@
 //! are identical), and Core pushes change events and commands
 //! back. See [cicada_client::api::ws] for the wire protocol.
 
-use std::{
-  collections::HashSet, net::SocketAddr, sync::Arc, time::Duration,
-};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
   Extension, Router,
@@ -30,8 +28,8 @@ use crate::{
   auth::middleware::Client,
   db::query::{
     environment::get_environment, filesystem::get_filesystem,
-    policy::list_policies_for_client,
   },
+  permission::client_access,
   ws::registry::{DeviceConnection, Interest},
 };
 
@@ -613,40 +611,31 @@ async fn send_message(
 /// device's policies. Never fails — resolution errors just narrow
 /// the subscription (the periodic reconcile sync stays the
 /// correctness backstop).
-async fn resolve_interest(
+pub(crate) async fn resolve_interest(
   client: &Client,
   mounts: &[MountInfo],
 ) -> Interest {
-  let policies = match list_policies_for_client(client).await {
-    Ok(policies) => policies,
-    Err(e) => {
-      warn!(
-        "Failed to resolve device policies for ws interest: {:#}",
-        e.error
-      );
-      return Interest::default();
-    }
-  };
-  let permitted_filesystems = policies
-    .iter()
-    .flat_map(|p| p.filesystems.iter())
-    .map(|id| id.0.clone())
-    .collect::<HashSet<_>>();
-  let permitted_environments = policies
-    .iter()
-    .flat_map(|p| p.environments.iter())
-    .map(|id| id.0.clone())
-    .collect::<HashSet<_>>();
+  let (filesystem_access, secret_access) =
+    match client_access(client).await {
+      Ok(access) => access,
+      Err(e) => {
+        warn!(
+          "Failed to resolve device policies for ws interest: {:#}",
+          e.error
+        );
+        return Interest::none();
+      }
+    };
 
   let mut interest = Interest {
-    permitted_environments,
+    permitted_environments: secret_access.read,
     ..Default::default()
   };
   for mount in mounts {
     if let Some(filesystem) = &mount.filesystem {
       match get_filesystem(filesystem.clone()).await {
         Ok(filesystem)
-          if permitted_filesystems.contains(&filesystem.id.0) =>
+          if filesystem_access.can_read(&filesystem.id) =>
         {
           interest.filesystems.insert(filesystem.id.0);
         }
@@ -663,16 +652,23 @@ async fn resolve_interest(
     for environment in &mount.environments {
       match get_environment(environment).await {
         Ok(environment) => {
-          if interest
-            .permitted_environments
-            .contains(&environment.id.0)
-          {
+          if interest.permitted_environments.as_ref().is_none_or(
+            |permitted| permitted.contains(&environment.id.0),
+          ) {
             interest.environments.insert(environment.id.0);
           }
         }
-        // Does not resolve (yet): match any permitted environment
-        // rather than missing its later creation.
-        Err(_) => interest.env_wildcard = true,
+        // Does not exist (yet): match any permitted environment
+        // rather than missing its later creation. A transient
+        // failure must not widen the subscription; the periodic
+        // refresh retries.
+        Err(e) if e.status == StatusCode::NOT_FOUND => {
+          interest.env_wildcard = true
+        }
+        Err(e) => debug!(
+          "Failed to resolve environment '{environment}' for ws interest: {:#}",
+          e.error
+        ),
       }
     }
   }

@@ -1,12 +1,10 @@
-use std::collections::HashSet;
-
 use cicada_client::api::read::Search;
 use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::query::{self, policy::list_policies_for_client},
-  permission::client_secret_access,
+  db::query,
+  permission::{client_filesystem_access, client_secret_access},
 };
 
 impl Resolve<ReadArgs> for Search {
@@ -21,25 +19,22 @@ impl Resolve<ReadArgs> for Search {
     // nodes their policies grant, and no policies at all. The
     // narrowing happens inside the search queries, before the per
     // category limit, so permitted matches are never crowded out.
-    let (filesystems, include_policies) = if client.is_admin_user() {
-      (None, true)
-    } else {
-      let filesystems = list_policies_for_client(client)
-        .await?
-        .into_iter()
-        .flat_map(|p| p.filesystems)
-        .collect::<HashSet<_>>();
-      (Some(filesystems.into_iter().collect()), false)
-    };
+    let include_policies = client.is_admin_user();
+    // Each access is resolved once: the filesystem grants scope
+    // the search, the secret access fills the environment flags
+    // and narrows the mappings below.
+    let (filesystem_access, access) = tokio::try_join!(
+      client_filesystem_access(client),
+      client_secret_access(client),
+    )?;
     let mut response = query::search::search(
       self.keyword,
-      filesystems,
+      filesystem_access.granted(),
       include_policies,
     )
     .await?;
     // The per-client environment flags are filled by the api
     // layer, like ListEnvironments.
-    let access = client_secret_access(client).await?;
     for environment in &mut response.environments {
       environment.read = access.can_read(&environment.id);
       environment.write = access.can_write(&environment.id);

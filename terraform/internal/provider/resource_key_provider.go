@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -16,16 +17,23 @@ import (
 )
 
 var (
-	_ resource.Resource                = &keyProviderResource{}
-	_ resource.ResourceWithConfigure   = &keyProviderResource{}
-	_ resource.ResourceWithImportState = &keyProviderResource{}
+	_ resource.Resource                   = &keyProviderResource{}
+	_ resource.ResourceWithConfigure      = &keyProviderResource{}
+	_ resource.ResourceWithImportState    = &keyProviderResource{}
+	_ resource.ResourceWithValidateConfig = &keyProviderResource{}
+
+	// An inline credential cannot be combined with the credential
+	// file paths on the Core host.
+	keyProviderFilePaths = []path.Expression{
+		path.MatchRoot("token_path"),
+		path.MatchRoot("certificate_path"),
+		path.MatchRoot("certificate_key_path"),
+	}
 )
 
 func newKeyProviderResource() resource.Resource { return &keyProviderResource{} }
 
-type keyProviderResource struct {
-	client *client.Client
-}
+type keyProviderResource struct{ baseResource }
 
 type keyProviderModel struct {
 	Id                 types.String `tfsdk:"id"`
@@ -137,15 +145,18 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"credential secret. `Vault` kind: the token, or the AppRole secret id when `credential_id` " +
 					"is set. Write-only: never read back from the API. Cannot be combined with the " +
 					"credential file path fields.",
-				Optional:  true,
-				Sensitive: true,
+				Optional:   true,
+				Sensitive:  true,
+				Validators: []validator.String{stringvalidator.ConflictsWith(keyProviderFilePaths...)},
 			},
 			"certificate": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind only: the mTLS access certificate PEM, stored on the " +
 					"Cicada database encrypted under `encryption_key`. May also hold the private key " +
-					"(combined PEM) when `certificate_key` is not set. Write-only.",
-				Optional:  true,
-				Sensitive: true,
+					"(combined PEM) when `certificate_key` is not set. Write-only. Cannot be combined " +
+					"with the credential file path fields.",
+				Optional:   true,
+				Sensitive:  true,
+				Validators: []validator.String{stringvalidator.ConflictsWith(keyProviderFilePaths...)},
 			},
 			"certificate_key": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind only: the private key PEM for `certificate`, when it is " +
@@ -183,81 +194,75 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"host containing the private key for the mTLS access certificate, when it is not " +
 					"combined into `certificate_path`.",
 				Optional: true,
+				Validators: []validator.String{
+					stringvalidator.AlsoRequires(path.MatchRoot("certificate_path")),
+				},
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
 }
 
-func (r *keyProviderResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
-}
-
-// validateKeyProvider rejects config combinations the API would
-// refuse before the create request is sent.
-func validateKeyProvider(plan *keyProviderModel, res *resource.CreateResponse) bool {
-	inline := !plan.Credential.IsNull() || !plan.Certificate.IsNull()
-	files := !plan.TokenPath.IsNull() || !plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull()
-	if inline && files {
-		res.Diagnostics.AddAttributeError(path.Root("credential"), "Inline credential cannot be combined with credential file paths",
-			"Use `credential` / `certificate` (stored encrypted on the Cicada database), or the `*_path` fields (files on the Core host), not both.")
-		return false
-	}
+// validateKeyProvider rejects the config combinations the API would
+// refuse (or, on update, silently drop) that the schema validators
+// cannot express: the bootstrap key going with an inline credential,
+// and the kind-dependent fields. Runs at plan time (ValidateConfig)
+// and again before the create / update request is sent, once every
+// value is known.
+func validateKeyProvider(m *keyProviderModel, diags *diag.Diagnostics) {
+	inline := !m.Credential.IsNull() || !m.Certificate.IsNull()
+	files := !m.TokenPath.IsNull() || !m.CertificatePath.IsNull() || !m.CertificateKeyPath.IsNull()
 	if !inline && !files {
-		res.Diagnostics.AddAttributeError(path.Root("credential"), "Missing credential",
+		diags.AddAttributeError(path.Root("credential"), "Missing credential",
 			"Key providers require a credential: `credential` (stored encrypted on the Cicada database under `encryption_key`) or `token_path` / `certificate_path` (files on the Core host).")
-		return false
 	}
-	if inline && plan.EncryptionKey.IsNull() {
-		res.Diagnostics.AddAttributeError(path.Root("encryption_key"), "Inline credentials require a bootstrap key",
+	if inline && m.EncryptionKey.IsNull() {
+		diags.AddAttributeError(path.Root("encryption_key"), "Inline credentials require a bootstrap key",
 			"Set `encryption_key` to a local `Disk` or `Memory` kind key to encrypt the credential under.")
-		return false
 	}
-	if !inline && !plan.EncryptionKey.IsNull() {
-		res.Diagnostics.AddAttributeError(path.Root("encryption_key"), "Bootstrap key only applies to inline credentials",
+	if !inline && !m.EncryptionKey.IsNull() {
+		diags.AddAttributeError(path.Root("encryption_key"), "Bootstrap key only applies to inline credentials",
 			"`encryption_key` requires `credential` / `certificate`.")
-		return false
 	}
-	switch plan.Kind.ValueString() {
+	if m.Kind.IsUnknown() {
+		return
+	}
+	switch m.Kind.ValueString() {
 	case "OvhKms":
-		if plan.KmsId.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("kms_id"), "Missing OvhKms connection config",
+		if m.KmsId.IsNull() {
+			diags.AddAttributeError(path.Root("kms_id"), "Missing OvhKms connection config",
 				"`OvhKms` providers require `kms_id`.")
-			return false
 		}
-		if !plan.AuthEndpoint.IsNull() || !plan.CredentialId.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("kind"), "Config is not valid for OvhKms key providers",
+		if !m.AuthEndpoint.IsNull() || !m.CredentialId.IsNull() {
+			diags.AddAttributeError(path.Root("kind"), "Config is not valid for OvhKms key providers",
 				"`auth_endpoint` and `credential_id` do not apply to `OvhKms` providers.")
-			return false
 		}
 	case "Barbican":
-		if plan.AuthEndpoint.IsNull() || plan.CredentialId.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("kind"), "Missing Barbican connection config",
+		if m.AuthEndpoint.IsNull() || m.CredentialId.IsNull() {
+			diags.AddAttributeError(path.Root("kind"), "Missing Barbican connection config",
 				"`Barbican` providers require `auth_endpoint` and `credential_id`.")
-			return false
 		}
 		fallthrough
 	case "Vault":
-		if !plan.KmsId.IsNull() || !plan.Certificate.IsNull() || !plan.CertificatePath.IsNull() || !plan.CertificateKeyPath.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("kind"), "Config is only valid for OvhKms key providers",
+		if !m.KmsId.IsNull() || !m.Certificate.IsNull() || !m.CertificatePath.IsNull() || !m.CertificateKeyPath.IsNull() {
+			diags.AddAttributeError(path.Root("kind"), "Config is only valid for OvhKms key providers",
 				"`kms_id`, `certificate`, `certificate_path` and `certificate_key_path` only apply to `OvhKms` providers.")
-			return false
 		}
-		if plan.Kind.ValueString() == "Vault" && !plan.AuthEndpoint.IsNull() {
-			res.Diagnostics.AddAttributeError(path.Root("auth_endpoint"), "Config is only valid for Barbican key providers",
+		if m.Kind.ValueString() == "Vault" && !m.AuthEndpoint.IsNull() {
+			diags.AddAttributeError(path.Root("auth_endpoint"), "Config is only valid for Barbican key providers",
 				"`auth_endpoint` only applies to `Barbican` providers.")
-			return false
 		}
 	}
-	return true
+}
+
+func (r *keyProviderResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, res *resource.ValidateConfigResponse) {
+	var config keyProviderModel
+	res.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	validateKeyProvider(&config, &res.Diagnostics)
 }
 
 func (r *keyProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -266,7 +271,8 @@ func (r *keyProviderResource) Create(ctx context.Context, req resource.CreateReq
 	if res.Diagnostics.HasError() {
 		return
 	}
-	if !validateKeyProvider(&plan, res) {
+	validateKeyProvider(&plan, &res.Diagnostics)
+	if res.Diagnostics.HasError() {
 		return
 	}
 	body := map[string]any{
@@ -311,6 +317,13 @@ func (r *keyProviderResource) Update(ctx context.Context, req resource.UpdateReq
 	var plan, state keyProviderModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	// The kind-specific fields below are only sent for their kind, so
+	// an invalid combination would otherwise be dropped silently and
+	// fail the apply as inconsistent.
+	validateKeyProvider(&plan, &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
@@ -359,14 +372,5 @@ func (r *keyProviderResource) Update(ctx context.Context, req resource.UpdateReq
 }
 
 func (r *keyProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state keyProviderModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeleteKeyProvider", state.Id.ValueString(), "key provider", &res.Diagnostics)
-}
-
-func (r *keyProviderResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeleteKeyProvider", "key provider", &res.Diagnostics)
 }

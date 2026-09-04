@@ -116,7 +116,8 @@ pub struct UpdateFilesystem {
   /// onto the key. A failure part way leaves the remaining nodes
   /// on their previous keys — surfaced by the record's
   /// `unrotated_nodes` count — and sending the key again (even
-  /// unchanged) rotates the remainder.
+  /// unchanged) rotates the remainder. Requires admin (like the
+  /// environment-wide key), not just filesystem write permission.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
   /// Move the source onto this filesystem provider (or, together

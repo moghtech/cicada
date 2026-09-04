@@ -832,21 +832,39 @@ export interface PolicyRecord {
 	enabled: boolean;
 	/** The groups to which this policy applies. */
 	groups: string[];
-	/** Filesystems the groups can access. */
-	filesystems: FilesystemId[];
-	/** Secret environments the groups can interpolate into files. */
+	/**
+	 * Secret environments the groups can interpolate into files.
+	 * Bypassed by `all_environments`.
+	 */
 	environments: EnvironmentId[];
 	/**
-	 * Give the groups write access to configured filesystems.
-	 * Otherwise access is read only.
+	 * Grant every environment, current and future, instead of the
+	 * `environments` list. The list is kept (but ignored) while
+	 * this is on, so turning it back off restores it.
 	 */
-	filesystem_write: boolean;
+	all_environments: boolean;
 	/**
 	 * Give the groups write access to secrets in the configured
 	 * environments (create / update / delete).
 	 * Otherwise secrets can only be interpolated.
 	 */
 	secret_write: boolean;
+	/**
+	 * Filesystems the groups can access.
+	 * Bypassed by `all_filesystems`.
+	 */
+	filesystems: FilesystemId[];
+	/**
+	 * Grant every filesystem, current and future, instead of the
+	 * `filesystems` list. The list is kept (but ignored) while
+	 * this is on, so turning it back off restores it.
+	 */
+	all_filesystems: boolean;
+	/**
+	 * Give the groups write access to configured filesystems.
+	 * Otherwise access is read only.
+	 */
+	filesystem_write: boolean;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -1138,7 +1156,12 @@ export interface UserRecord {
 	groups: string[];
 	/** User has full API access as an administrator. */
 	admin: boolean;
-	/** User can elevate other users to admin */
+	/**
+	 * User can grant and revoke other users' `admin` and
+	 * `super_admin` flags, and is the only kind of user who can
+	 * edit or delete a super admin. Users cannot change their own
+	 * flags. The first user to sign up is one.
+	 */
 	super_admin: boolean;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
@@ -1570,7 +1593,12 @@ export interface UserEntity {
 	groups: string[];
 	/** User has full API access as an administrator. */
 	admin: boolean;
-	/** User can elevate or demote other users admin and super_admin properties. */
+	/**
+	 * User can grant and revoke other users' `admin` and
+	 * `super_admin` flags, and is the only kind of user who can
+	 * edit or delete a super admin. Users cannot change their own
+	 * flags. The first user to sign up is one.
+	 */
 	super_admin: boolean;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
@@ -1898,7 +1926,12 @@ export interface UserListItem {
 	groups: string[];
 	/** User has full API access as an administrator. */
 	admin: boolean;
-	/** User can elevate or demote other users admin and super_admin properties. */
+	/**
+	 * User can grant and revoke other users' `admin` and
+	 * `super_admin` flags, and is the only kind of user who can
+	 * edit or delete a super admin. Users cannot change their own
+	 * flags. The first user to sign up is one.
+	 */
 	super_admin: boolean;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
@@ -2163,9 +2196,10 @@ export interface BatchDeleteSecretProviders {
  * semantics as [DeleteSecret] applied to each secret.
  * Response: [BatchDeleteSecretsResponse].
  * 
- * The whole request is refused (403) if any listed secret is in
- * an environment the client cannot write. Ids matching no secret
- * are ignored.
+ * Secrets in environments the client cannot write are filtered
+ * out of the batch rather than refusing it (the response only
+ * holds what was deleted). An id matching no secret fails the
+ * whole request (404), like [DeleteSecret] would.
  */
 export interface BatchDeleteSecrets {
 	/** The secret IDs */
@@ -2289,11 +2323,12 @@ export interface BatchRestoreSecretProviders {
  * Batch restore archived secrets.
  * Response: [BatchRestoreSecretsResponse].
  * 
- * The whole request is refused (403) before anything is restored
- * if any listed secret is in an environment the client cannot
- * write. Restores then apply per id in order (see
- * [RestoreSecret]), all or nothing: any failure — an unknown id,
- * or one that is not archived — rolls back the whole batch.
+ * Secrets in environments the client cannot write are filtered
+ * out of the batch rather than refusing it; an unknown id fails
+ * the whole request (404) before anything is restored. Restores
+ * then apply per id in order (see [RestoreSecret]), all or
+ * nothing: any failure — eg. an id that is not archived — rolls
+ * back the whole batch.
  */
 export interface BatchRestoreSecrets {
 	/** The secret IDs */
@@ -2793,8 +2828,18 @@ export interface CreatePolicy {
 	groups?: string[];
 	/** Filesystems the groups can access. */
 	filesystems?: FilesystemId[];
+	/**
+	 * Grant every filesystem, current and future, bypassing
+	 * `filesystems`.
+	 */
+	all_filesystems?: boolean;
 	/** Secret environments the groups can interpolate into files. */
 	environments?: EnvironmentId[];
+	/**
+	 * Grant every environment, current and future, bypassing
+	 * `environments`.
+	 */
+	all_environments?: boolean;
 	/**
 	 * Give the groups write access to configured filesystems.
 	 * Otherwise access is read only.
@@ -2944,9 +2989,17 @@ export interface CreateUser {
 	enabled: boolean;
 	/** The groups to assign to user */
 	groups?: string[];
-	/** User has full API access as an administrator. */
+	/**
+	 * User has full API access as an administrator.
+	 * Only a super admin can create a user with this set.
+	 */
 	admin?: boolean;
-	/** User can elevate or demote other users admin and super_admin properties. */
+	/**
+	 * User can grant and revoke other users' `admin` and
+	 * `super_admin` flags, and is the only kind of user who can
+	 * edit or delete a super admin.
+	 * Only a super admin can create a user with this set.
+	 */
 	super_admin?: boolean;
 }
 
@@ -3078,11 +3131,7 @@ export interface DeleteOnboardingKey {
 	id: OnboardingKeyId;
 }
 
-/**
- * Delete a policy. Response: [DeletePolicyResponse].
- * 
- * WARNING. This will also delete all nodes on the policy.
- */
+/** Delete a policy. Response: [DeletePolicyResponse]. */
 export interface DeletePolicy {
 	/** The policy ID */
 	id: PolicyId;
@@ -5275,7 +5324,8 @@ export interface UpdateFilesystem {
 	 * onto the key. A failure part way leaves the remaining nodes
 	 * on their previous keys — surfaced by the record's
 	 * `unrotated_nodes` count — and sending the key again (even
-	 * unchanged) rotates the remainder.
+	 * unchanged) rotates the remainder. Requires admin (like the
+	 * environment-wide key), not just filesystem write permission.
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
@@ -5583,8 +5633,18 @@ export interface UpdatePolicy {
 	groups?: string[];
 	/** Filesystems the groups can access. */
 	filesystems?: FilesystemId[];
+	/**
+	 * Grant every filesystem, current and future, bypassing
+	 * `filesystems`.
+	 */
+	all_filesystems?: boolean;
 	/** Secret environments the groups can interpolate into files. */
 	environments?: EnvironmentId[];
+	/**
+	 * Grant every environment, current and future, bypassing
+	 * `environments`.
+	 */
+	all_environments?: boolean;
 	/**
 	 * Give the groups write access to configured filesystems.
 	 * Otherwise access is read only.
@@ -5715,7 +5775,14 @@ export interface UpdateSecretProviderEncryptionKey {
 	encryption_key: EncryptionKeyId;
 }
 
-/** Update a user. Response: [UpdateUserResponse]. */
+/**
+ * Update a user. Response: [UpdateUserResponse].
+ * 
+ * Requires admin. Users cannot disable themselves or change their
+ * own `admin` / `super_admin` flags (those fields are ignored on
+ * a self update); changing them on another user requires super
+ * admin (403 otherwise).
+ */
 export interface UpdateUser {
 	/** The user ID */
 	id: UserId;
@@ -5725,9 +5792,18 @@ export interface UpdateUser {
 	enabled?: boolean;
 	/** The groups to assign to user */
 	groups?: string[];
-	/** User has full API access as an administrator. */
+	/**
+	 * User has full API access as an administrator.
+	 * Only a super admin can change this on another user.
+	 */
 	admin?: boolean;
-	/** User can elevate or demote other users admin and super_admin properties. */
+	/**
+	 * User can grant and revoke other users' `admin` and
+	 * `super_admin` flags, and is the only kind of user who can
+	 * edit or delete a super admin (any update of a super admin by
+	 * a plain admin is refused, disabling included).
+	 * Only a super admin can change this on another user.
+	 */
 	super_admin?: boolean;
 }
 

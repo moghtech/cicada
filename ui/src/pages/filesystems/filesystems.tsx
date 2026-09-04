@@ -6,9 +6,9 @@ import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
 import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
-import ConfirmDelete from "@/components/confirm-delete";
+import BatchDelete from "@/components/batch-delete";
 import { notifications } from "@mantine/notifications";
-import { Badge, Group, List, Text } from "@mantine/core";
+import { Badge, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
 import { Link } from "react-router-dom";
@@ -35,11 +35,6 @@ export default function FilesystemsPage() {
   const { data } = useRead("ListFilesystems", params, {
     placeholderData: keepPreviousData,
   });
-  const byId = useMemo(
-    () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
-    [data],
-  );
-
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteFilesystems", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -122,28 +117,12 @@ export default function FilesystemsPage() {
     <>
       <Group>
         <CreateFilesystem />
-        <ConfirmDelete
-          name=""
-          entityType={"Filesystem" + (selectedIds.length === 1 ? "" : "s")}
+        <BatchDelete
+          entity="Filesystem"
+          items={data}
+          selectedIds={selectedIds}
+          onDelete={(ids) => batchDelete({ ids })}
           note="The filesystems move to the Archive, where they can be restored or permanently deleted."
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
         />
         <SearchInput value={search} onSearch={setSearch} />
 

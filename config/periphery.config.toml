@@ -90,7 +90,7 @@ private_key = "file:/config/keys/cperiphery.key"
 # device_name = "my-device"
 
 ## Specify the filesystems to mount using `filesystem_name|kind=tmpfs|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
-## Parameters taking a list (`env=`, `allow=`) use `,` as separator.
+## Parameters taking a list (`env=`, `allow=`) use `,` or `+` as separator.
 ##
 ## After the `filesystem_name`, the order of the parameters does not matter.
 ##

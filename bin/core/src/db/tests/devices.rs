@@ -442,6 +442,8 @@ pub(super) async fn devices_suite() {
   assert_eq!(
     crate::ws::events::change_events(&WriteRequest::CreatePolicy(
       CreatePolicy {
+        all_filesystems: false,
+        all_environments: false,
         name: String::from("device-events-policy"),
         enabled: true,
         groups: None,

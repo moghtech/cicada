@@ -1,10 +1,10 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import ConfirmDelete from "@/components/confirm-delete";
+import BatchDelete from "@/components/batch-delete";
 import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
-import { Badge, Group, List, Text } from "@mantine/core";
+import { Badge, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import { useMemo } from "react";
@@ -33,19 +33,13 @@ export default function DevicesPage() {
   const { data } = useRead("ListDevices", params, {
     placeholderData: keepPreviousData,
   });
-  const byId = useMemo(
-    () =>
-      data &&
-      Object.fromEntries(data.map((device) => [device.id, device.name])),
-    [data],
-  );
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteDevices", {
     onSuccess: (deleted) => {
       notifications.show({
         message: `Deleted ${deleted.length} device${deleted.length === 1 ? "" : "s"}.`,
         color: "green",
       });
-      inv(["ListDevices"]);
+      inv(["ListDevices"], ["ListGroups"]);
       setSelected({});
     },
   });
@@ -55,7 +49,7 @@ export default function DevicesPage() {
         message: `Updated device '${device.name}'.`,
         color: "green",
       });
-      inv(["ListDevices"]);
+      inv(["ListDevices"], ["ListGroups"]);
     },
   });
   // Memoized on the (debounced) query result: search keystrokes
@@ -146,27 +140,11 @@ export default function DevicesPage() {
     <>
       <Group>
         <CreateDevice />
-        <ConfirmDelete
-          name=""
-          entityType={"Device" + (selectedIds.length === 1 ? "" : "s")}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
+        <BatchDelete
+          entity="Device"
+          items={data}
+          selectedIds={selectedIds}
+          onDelete={(ids) => batchDelete({ ids })}
         />
         <SearchInput value={search} onSearch={setSearch} />
 

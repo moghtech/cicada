@@ -111,9 +111,8 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     // keyless and adopts the default on its first file write.
     if self.encryption_key.is_none() {
       self.encryption_key =
-        query::encryption_key::default_encryption_key()
-          .await
-          .ok()
+        query::encryption_key::maybe_default_encryption_key()
+          .await?
           .map(|key| key.id);
     }
     // Normalize and verify the source fields: a source is the
@@ -182,9 +181,12 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
       );
     }
     // Source changes control repository access and lock / unlock
-    // the node tree: they take an admin, not just filesystem
-    // write permission.
-    if clear_source || source_fields {
+    // the node tree, and a key change rotates every node and
+    // checkpoint onto the chosen key (like the environment-wide
+    // key): they take an admin, not just filesystem write
+    // permission.
+    if clear_source || source_fields || self.encryption_key.is_some()
+    {
       client.admin_only()?;
     }
     ensure_client_filesystem_permission(

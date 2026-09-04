@@ -65,13 +65,13 @@ curl https://cicada.example.com/read/ListSecrets \
 |---|---|
 | `ListFilesystems` | `Name`, `Repo` (source repository, local filesystems last), `CreatedAt`, `UpdatedAt` |
 | `ListNodes` | `Name`, `Kind`, `Size` (plaintext bytes, largest first), `CreatedAt`, `UpdatedAt` — folders group before files under every sort; `Kind` is the one that controls the grouping (descending, its default, folders first) |
-| `ListEnvironments` | `Name`, `UpdatedAt` |
+| `ListEnvironments` | `Name`, `CreatedAt`, `UpdatedAt` |
 | `ListSecrets` | `Name`, `Environment`, `CreatedAt`, `UpdatedAt` |
 | `ListSecretMappings` | `Position` (interpolation precedence: grouped by environment, chain order within it), `Name`, `Mode`, `Path`, `UpdatedAt` |
 | `ListCheckpoints` | `CreatedAt` (newest first), `Name`, `Description`, `UpdatedAt` |
-| `ListSecretProviders` | `CreatedAt` (oldest first), `Name`, `Kind`, `Endpoint` |
+| `ListSecretProviders` | `CreatedAt` (oldest first), `Name`, `Kind`, `Endpoint`, `UpdatedAt` |
 | `ListFilesystemProviders` | `CreatedAt` (oldest first), `Name`, `Endpoint`, `UpdatedAt` |
-| `ListKeyProviders` | `CreatedAt` (oldest first), `Name`, `Kind`, `Endpoint` |
+| `ListKeyProviders` | `CreatedAt` (oldest first), `Name`, `Kind`, `Endpoint`, `UpdatedAt` |
 | `ListEncryptionKeys` | `CreatedAt` (oldest first), `Name`, `Kind`, `UpdatedAt` |
 | `ListUsers` | `Username`, `Enabled`, `Admin`, `SuperAdmin`, `CreatedAt`, `UpdatedAt` |
 | `ListDevices` | `Name`, `Enabled`, `CreatedAt`, `UpdatedAt` |
@@ -85,6 +85,17 @@ curl https://cicada.example.com/read/ListSecrets \
 ## Batch requests
 
 Every kind with a multi-select in the UI has a `BatchDelete*` write taking `ids` — `BatchDeleteUsers`, `BatchDeleteDevices`, `BatchDeleteOnboardingKeys`, `BatchDeleteApiKeys`, `BatchDeletePolicies`, `BatchDeleteSecretMappings`, `BatchDeleteCheckpoints`, which delete outright, and the archive-aware `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteSecretProviders`, `BatchDeleteFilesystemProviders`, `BatchDeleteKeyProviders`, `BatchDeleteEncryptionKeys`, which archive active ids and purge archived ones. The archivable kinds pair those with `BatchRestore*` requests. Semantics, ordering, and the permission rules are in [Batch restore and delete](../checkpoints.md#batch-restore-and-delete). Each affected resource gets its own [audit log](../audit-logs.md) record.
+
+## Other requests worth knowing
+
+- `Search` — one `keyword`, matched against names across every kind at once (filesystems, nodes, environments, secrets, secret mappings, providers, encryption keys, policies), narrowed to what the client may see.
+- `GetCounts` — counts of active resources for dashboards, cheaper than listing; the filesystem count covers only granted filesystems.
+- `SendDeviceCommand` — delivers a command (currently `ForceSync`) over a device's websocket. Best-effort: a device that is not connected gets nothing queued, and the response says so with `delivered: false`; the device's reconcile sync is the durable path.
+- `CopyNode` — copies a file or folder (recursively, server side, re-encrypting each file since envelopes bind to node ids). Not transactional: a failure part way leaves the nodes copied so far in place.
+- `UpdateNodeDataBytes` — writes `data` at an `offset` into a file by filesystem + inode instead of resending the whole contents; what FUSE writes use.
+- `GetEncryptionKeyUsage` — admin only; everything encrypted under a key, including archived items still holding ciphertext.
+
+`Search`, `GetCounts`, and `ListArchive` are user-only surfaces: device clients are rejected.
 
 ## Plain endpoints
 

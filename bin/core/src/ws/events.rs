@@ -149,7 +149,18 @@ pub async fn change_events(
       environment_ref_event(r.environment.to_string()).await
     }
     UpdateSecret(r) => {
-      secret_events(std::slice::from_ref(&r.id)).await
+      // Source environment, plus the destination when the update
+      // moves the secret (like MoveNode across filesystems).
+      let mut events =
+        secret_events(std::slice::from_ref(&r.id)).await;
+      if let Some(environment) = &r.environment {
+        for event in environment_events(vec![environment.clone()]) {
+          if !events.contains(&event) {
+            events.push(event);
+          }
+        }
+      }
+      events
     }
     UpdateSecretData(r) => {
       secret_events(std::slice::from_ref(&r.id)).await

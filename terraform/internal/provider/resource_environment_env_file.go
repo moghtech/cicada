@@ -25,9 +25,7 @@ var (
 
 func newEnvironmentEnvFileResource() resource.Resource { return &environmentEnvFileResource{} }
 
-type environmentEnvFileResource struct {
-	client *client.Client
-}
+type environmentEnvFileResource struct{ baseResource }
 
 type environmentEnvFileModel struct {
 	Environment    types.String `tfsdk:"environment"`
@@ -90,10 +88,6 @@ func (r *environmentEnvFileResource) Schema(_ context.Context, _ resource.Schema
 			},
 		},
 	}
-}
-
-func (r *environmentEnvFileResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
 }
 
 // apply pushes the model's env file to the API, then reads the

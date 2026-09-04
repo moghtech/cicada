@@ -273,23 +273,39 @@ fn ensure_onboarded(
   .build()
   .context("Failed to build the onboarding client")?;
 
-  onboarding_client
-    .write(CreateDevice {
-      name: device_name.to_string(),
-      enabled: true,
-      public_key: cperiphery_keys(&env.cicada_private_key)?
-        .load()
-        .public
-        .clone()
-        .into_inner(),
-      groups: Vec::new(),
-    })
-    .context("Failed to create device")?;
-
-  info!(
-    device_name = env.cicada_device_name,
-    "Device onboarded successfully"
-  );
-
-  Ok(())
+  match onboarding_client.write(CreateDevice {
+    name: device_name.to_string(),
+    enabled: true,
+    public_key: cperiphery_keys(&env.cicada_private_key)?
+      .load()
+      .public
+      .clone()
+      .into_inner(),
+    groups: Vec::new(),
+  }) {
+    Ok(_) => {
+      info!(
+        device_name = env.cicada_device_name,
+        "Device onboarded successfully"
+      );
+      Ok(())
+    }
+    // Conflict: the device already exists — a concurrent first
+    // [load] from another thread onboarded it (the caller's
+    // contract asks for one at a time, but the loser of the race
+    // must not fail), or the name is taken by a different key. Not
+    // an error either way: the stored client's requests resolve
+    // which (they authenticate, or 401 again).
+    Err(e)
+      if e.downcast_ref::<cicada_client::reqwest::StatusCode>()
+        == Some(&cicada_client::reqwest::StatusCode::CONFLICT) =>
+    {
+      info!(
+        device_name = env.cicada_device_name,
+        "Device already exists on Cicada Core (onboarded concurrently, or the name is taken)"
+      );
+      Ok(())
+    }
+    Err(e) => Err(e.context("Failed to create device")),
+  }
 }

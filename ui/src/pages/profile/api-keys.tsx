@@ -1,4 +1,4 @@
-import { TablePagination } from "./pagination";
+import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
 import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
@@ -6,14 +6,13 @@ import { timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
-import { Group, List, Stack, Text } from "@mantine/core";
+import { Group, Stack } from "@mantine/core";
 import CreateApiKey from "@/create/api-key";
-import ConfirmDelete from "./confirm-delete";
-import ExpiresIn from "./expires-in";
+import BatchDelete from "@/components/batch-delete";
+import ExpiresIn from "@/components/expires-in";
 
-export interface ApiKeyTableProps {}
-
-export default function ApiKeyTable({}: ApiKeyTableProps) {
+/** The profile page's api keys list: the current user's keys. */
+export default function ApiKeyTable() {
   const inv = useInvalidate();
 
   const {
@@ -33,11 +32,6 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
   const { data } = useRead("ListApiKeys", params, {
     placeholderData: keepPreviousData,
   });
-
-  const byId = useMemo(
-    () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
-    [data],
-  );
 
   const { mutate: update } = useWrite("UpdateApiKey", {
     onSuccess: () => {
@@ -94,6 +88,7 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
                 onCheckedChange={(enabled) =>
                   update({ id: row.original.id, enabled })
                 }
+                redDisabled={false}
               />
             ),
           },
@@ -118,27 +113,11 @@ export default function ApiKeyTable({}: ApiKeyTableProps) {
     <Stack>
       <Group>
         <CreateApiKey />
-        <ConfirmDelete
-          name=""
-          entityType={selectedIds.length === 1 ? "Api Key" : "Api Keys"}
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
+        <BatchDelete
+          entity="Api Key"
+          items={data}
+          selectedIds={selectedIds}
+          onDelete={(ids) => batchDelete({ ids })}
         />
 
         <SearchInput value={search} onSearch={setSearch} />

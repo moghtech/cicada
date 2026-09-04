@@ -2,10 +2,10 @@ package provider
 
 import (
 	"context"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
-	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -28,9 +28,7 @@ var (
 
 func newOnboardingKeyResource() resource.Resource { return &onboardingKeyResource{} }
 
-type onboardingKeyResource struct {
-	client *client.Client
-}
+type onboardingKeyResource struct{ baseResource }
 
 type onboardingKeyModel struct {
 	Id         types.String `tfsdk:"id"`
@@ -52,9 +50,31 @@ func (m *onboardingKeyModel) fromApi(ctx context.Context, k *client.OnboardingKe
 	m.PublicKey = types.StringValue(k.PublicKey)
 	m.Enabled = types.BoolValue(k.Enabled)
 	m.ExpiresAt = stringPtrValue(k.ExpiresAt)
+	m.Expires = expiresValue(k.ExpiresAt, m.Expires, diags)
 	m.Groups = stringSetValue(ctx, k.Groups, diags)
 	m.CreatedAt = types.StringValue(k.CreatedAt)
 	m.UpdatedAt = types.StringValue(k.UpdatedAt)
+}
+
+// expiresValue is the `expires` (unix ms) spelling of the record's
+// `expires_at`, which the API only keeps to the second. The prior
+// (config / state) value is kept while it denotes the same second, so
+// a millisecond remainder never produces a diff; without one (import)
+// it is derived, `0` for no expiry.
+func expiresValue(expiresAt *string, prior types.Int64, diags *diag.Diagnostics) types.Int64 {
+	if expiresAt == nil {
+		return types.Int64Value(0)
+	}
+	t, err := time.Parse(time.RFC3339Nano, *expiresAt)
+	if err != nil {
+		diags.AddError("Invalid onboarding key expiry", "Cannot parse expires_at "+*expiresAt+": "+err.Error())
+		return prior
+	}
+	secs := t.Unix()
+	if !prior.IsNull() && !prior.IsUnknown() && prior.ValueInt64()/1000 == secs {
+		return prior
+	}
+	return types.Int64Value(secs * 1000)
 }
 
 func (r *onboardingKeyResource) Metadata(_ context.Context, req resource.MetadataRequest, res *resource.MetadataResponse) {
@@ -97,8 +117,8 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Default:             booldefault.StaticBool(true),
 			},
 			"expires": schema.Int64Attribute{
-				MarkdownDescription: "Expiry as a unix timestamp in milliseconds. `0` (default) means no expiry. " +
-					"Cannot be changed after creation.",
+				MarkdownDescription: "Expiry as a unix timestamp in milliseconds (kept to the second). " +
+					"`0` (default) means no expiry. Cannot be changed after creation.",
 				Optional:      true,
 				Computed:      true,
 				Default:       int64default.StaticInt64(0),
@@ -117,21 +137,10 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
-}
-
-func (r *onboardingKeyResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
 }
 
 func (r *onboardingKeyResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -201,14 +210,5 @@ func (r *onboardingKeyResource) Update(ctx context.Context, req resource.UpdateR
 }
 
 func (r *onboardingKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state onboardingKeyModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeleteOnboardingKey", state.Id.ValueString(), "onboarding key", &res.Diagnostics)
-}
-
-func (r *onboardingKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeleteOnboardingKey", "onboarding key", &res.Diagnostics)
 }

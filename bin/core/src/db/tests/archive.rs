@@ -955,6 +955,8 @@ pub(super) async fn batch_restore_families_suite() {
     ("brf-readers", "brf-readers", false),
   ] {
     query::policy::create_policy(CreatePolicy {
+      all_filesystems: false,
+      all_environments: false,
       name: String::from(name),
       enabled: true,
       groups: Some(vec![String::from(group)]),
@@ -983,12 +985,14 @@ pub(super) async fn batch_restore_families_suite() {
       .unwrap();
   }
 
-  // Read-only access: the whole request is refused, nothing moves.
-  let err = BatchRestoreSecrets { ids: ids() }
+  // Read-only access: like the other batch writes, the ids the
+  // client cannot write are filtered out (see filter_permitted)
+  // rather than refusing the request — nothing moves.
+  let restored = BatchRestoreSecrets { ids: ids() }
     .resolve(&reader)
     .await
-    .unwrap_err();
-  assert_eq!(err.status, StatusCode::FORBIDDEN);
+    .unwrap();
+  assert!(restored.is_empty());
   assert!(archived(&secrets[0].id).await);
   assert!(archived(&secrets[1].id).await);
 
@@ -1351,6 +1355,8 @@ pub(super) async fn batch_permission_filter_suite() {
   let granted = filesystem("bpf-granted").await;
   let denied = filesystem("bpf-denied").await;
   query::policy::create_policy(CreatePolicy {
+    all_filesystems: false,
+    all_environments: false,
     name: String::from("bpf-policy"),
     enabled: true,
     groups: Some(vec![String::from("bpf-group")]),
@@ -1783,6 +1789,8 @@ pub(super) async fn batch_delete_suite() {
   for name in ["bd-p1", "bd-p2"] {
     policies.push(
       query::policy::create_policy(CreatePolicy {
+        all_filesystems: false,
+        all_environments: false,
         name: String::from(name),
         enabled: true,
         groups: None,
@@ -2065,6 +2073,17 @@ pub(super) async fn archive_visibility_suite() {
     user_client("av-member", false, vec![String::from("av-group")])
       .await,
   );
+  // A non-admin granted everything (all_filesystems +
+  // all_environments): unscoped on the content archives, still
+  // shut out of the admin sections.
+  let unscoped = read_args(
+    user_client(
+      "av-unscoped",
+      false,
+      vec![String::from("av-all-group")],
+    )
+    .await,
+  );
 
   // Fixtures: a granted and an ungranted active filesystem (each
   // with an archived node — archived nodes only list on active
@@ -2097,11 +2116,26 @@ pub(super) async fn archive_visibility_suite() {
     );
   }
   query::policy::create_policy(CreatePolicy {
+    all_filesystems: false,
+    all_environments: false,
     name: String::from("av-policy"),
     enabled: true,
     groups: Some(vec![String::from("av-group")]),
     filesystems: Some(vec![fs_g.id.clone(), fs_xg.id.clone()]),
     environments: Some(vec![env_g.clone(), env_x.clone()]),
+    filesystem_write: false,
+    secret_write: false,
+  })
+  .await
+  .unwrap();
+  query::policy::create_policy(CreatePolicy {
+    name: String::from("av-all-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("av-all-group")]),
+    filesystems: None,
+    all_filesystems: true,
+    environments: None,
+    all_environments: true,
     filesystem_write: false,
     secret_write: false,
   })
@@ -2337,6 +2371,80 @@ pub(super) async fn archive_visibility_suite() {
     page: None,
   }
   .resolve(&member)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+  // Unscoped non-admin: every content section (granted and
+  // "ungranted" alike — there is no list to be absent from), and
+  // still none of the admin sections.
+  let items = list(unscoped.client.clone()).await;
+  for (kind, id) in [
+    ("fs", &fs_xg.id.0),
+    ("fs", &fs_xd.id.0),
+    ("node", &n_g.id.0),
+    ("node", &n_d.id.0),
+    ("env", &env_x.0),
+    ("secret", &secrets[0].0),
+    ("secret", &secrets[1].0),
+  ] {
+    assert!(has(&items, kind, id), "unscoped misses {kind} {id}");
+  }
+  assert!(
+    !items
+      .iter()
+      .any(|(kind, _)| matches!(*kind, "sp" | "fp" | "kp" | "key"))
+  );
+  // The per-kind resolvers go unscoped the same way (the terms
+  // and page still apply), including the explicit filesystem the
+  // list-scoped member is refused.
+  let listed = ListArchivedFilesystems {
+    terms: vec![String::from("av-fs")],
+    limit: Some(0),
+    page: None,
+  }
+  .resolve(&unscoped)
+  .await
+  .unwrap();
+  let mut ids = listed
+    .iter()
+    .map(|i| i.filesystem.id.0.as_str())
+    .collect::<Vec<_>>();
+  ids.sort();
+  let mut expected = [fs_xg.id.0.as_str(), fs_xd.id.0.as_str()];
+  expected.sort();
+  assert_eq!(ids, expected);
+  let listed = ListArchivedNodes {
+    filesystem: Some(fs_d.id.clone()),
+    terms: Vec::new(),
+    limit: Some(0),
+    page: None,
+  }
+  .resolve(&unscoped)
+  .await
+  .unwrap();
+  assert_eq!(
+    listed
+      .iter()
+      .map(|i| i.node.id.0.as_str())
+      .collect::<Vec<_>>(),
+    [n_d.id.0.as_str()]
+  );
+  let listed = ListArchivedSecrets {
+    terms: vec![String::from("av-s")],
+    limit: Some(0),
+    page: None,
+  }
+  .resolve(&unscoped)
+  .await
+  .unwrap();
+  assert_eq!(listed.len(), 2);
+  let err = ListArchivedSecretProviders {
+    terms: Vec::new(),
+    limit: Some(0),
+    page: None,
+  }
+  .resolve(&unscoped)
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);

@@ -140,7 +140,7 @@ export default function ResourceLink({
           ? "Critical"
           : "Good"
         : ["Device", "OnboardingKey"].includes(type)
-          ? (resource as Types.DeviceRecord).enabled
+          ? (resource as Types.DeviceRecord)?.enabled
             ? "Good"
             : "Critical"
           : type === "Filesystem"

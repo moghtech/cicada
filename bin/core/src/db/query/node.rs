@@ -259,6 +259,11 @@ pub async fn create_node(
   body: CreateNodeQuery,
 ) -> mogh_error::Result<NodeRecord> {
   let filesystem = id_uuid(&body.filesystem)?;
+  // The parent gets the same validation as a reparent: a node
+  // created under a missing inode, a file, or an archived folder
+  // would be unreachable from every root walk.
+  ensure_active_folder_destination(filesystem, body.parent as i64)
+    .await?;
   let inode = allocate_inode(filesystem, pool()).await?;
   let mut insert = InsertBuilder::new("nodes");
   set_fields!(insert, body: {
@@ -500,9 +505,9 @@ pub async fn update_node_data_if(
   )
 }
 
-/// The destination of a reparent must be an active folder on the
-/// target filesystem. Inode 1 is the root, which has no row and is
-/// always valid.
+/// The destination of a reparent (or the parent of a new node)
+/// must be an active folder on the target filesystem. Inode 1 is
+/// the root, which has no row and is always valid.
 async fn ensure_active_folder_destination(
   filesystem: sqlx::types::Uuid,
   new_parent: i64,
@@ -633,16 +638,17 @@ pub async fn move_node(
     .await
     .context("Failed to begin database transaction")?;
 
-  let orig =
-    sqlx::query("SELECT * FROM nodes WHERE id = $1 FOR UPDATE")
-      .bind(id)
-      .fetch_optional(&mut *tx)
-      .await
-      .context("Failed to query database for node")?
-      .as_ref()
-      .map(node_list_item)
-      .context("No node found at given id")
-      .status_code(StatusCode::NOT_FOUND)??;
+  let orig = query_dyn(format!(
+    "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = $1 FOR UPDATE"
+  ))
+  .bind(id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to query database for node")?
+  .as_ref()
+  .map(node_list_item)
+  .context("No node found at given id")
+  .status_code(StatusCode::NOT_FOUND)??;
 
   // Allocating inside the transaction locks the target
   // filesystem's counter row, so concurrent creates cannot race

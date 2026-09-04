@@ -651,9 +651,19 @@ CREATE TABLE policies (
   name              TEXT NOT NULL UNIQUE,
   enabled           BOOLEAN NOT NULL DEFAULT TRUE,
   groups            TEXT[] NOT NULL DEFAULT '{}',
+  -- Grant every filesystem (current and future) instead of the
+  -- ones listed in policy_filesystems below; the list is kept so
+  -- turning the toggle back off restores it.
+  all_filesystems   BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Let the groups create / update / delete nodes on the granted
+  -- filesystems (policy_filesystems below, or all_filesystems).
+  -- Otherwise the filesystems are read only.
   filesystem_write  BOOLEAN NOT NULL DEFAULT FALSE,
-  -- Let the groups create / update / delete secrets in the
-  -- environments granted through policy_environments below.
+  -- Likewise for environments, over policy_environments.
+  all_environments  BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Let the groups create / update / delete secrets in the granted
+  -- environments (policy_environments below, or all_environments).
+  -- Otherwise the secrets can only be interpolated.
   secret_write      BOOLEAN NOT NULL DEFAULT FALSE,
   created_at        TIMESTAMPTZ NOT NULL,
   updated_at        TIMESTAMPTZ NOT NULL
@@ -661,12 +671,21 @@ CREATE TABLE policies (
 
 CREATE INDEX policies_name_trgm
   ON policies USING GIN (name gin_trgm_ops);
+-- Every non-admin request resolves its policies by group overlap
+-- (groups && $1).
+CREATE INDEX policies_groups
+  ON policies USING GIN (groups);
 
 CREATE TABLE policy_filesystems (
   policy_id      UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
   filesystem_id  UUID NOT NULL REFERENCES filesystems(id) ON DELETE CASCADE,
   PRIMARY KEY (policy_id, filesystem_id)
 );
+
+-- The primary key only serves policy-first lookups: the cascade on
+-- a filesystem delete looks up by filesystem.
+CREATE INDEX policy_filesystems_filesystem
+  ON policy_filesystems (filesystem_id);
 
 -- Secret environments the groups may interpolate into files (and,
 -- with secret_write, manage secrets in). Referencing by id, a
@@ -676,6 +695,10 @@ CREATE TABLE policy_environments (
   environment_id  UUID NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
   PRIMARY KEY (policy_id, environment_id)
 );
+
+-- Likewise, for the cascade on an environment delete.
+CREATE INDEX policy_environments_environment
+  ON policy_environments (environment_id);
 
 -- Secret providers: external secret managers (Vault / OpenBao,
 -- OpenStack Barbican) resolved during file interpolation. A

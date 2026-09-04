@@ -71,7 +71,9 @@ export default function DevicePage() {
     },
   );
 
-  // The policies which apply to this device through its groups.
+  // The policies of this device's groups. Only the enabled ones
+  // grant access; the disabled ones are listed (flagged) so an
+  // admin sees why a policy does not apply.
   const { data: policies } = useRead("ListPolicies", { limit: 0 });
   const appliedPolicies = useMemo(
     () =>
@@ -218,7 +220,7 @@ export default function DevicePage() {
             icon={<ICONS.Policy size="1.3rem" />}
             description={
               appliedPolicies.length
-                ? "All the policies applied to this device through its groups."
+                ? "All the policies applied to this device through its groups. Only enabled policies grant access."
                 : "No policies apply to this device. Add it to a group with a policy."
             }
           >
@@ -231,6 +233,21 @@ export default function DevicePage() {
                     header: "Policy",
                     id: "name",
                     accessorKey: "name",
+                    cell: ({ row: { original: policy } }) => (
+                      <Group gap="xs" wrap="nowrap">
+                        <Text>{policy.name}</Text>
+                        {!policy.enabled && (
+                          <Badge
+                            variant="light"
+                            color="gray"
+                            size="sm"
+                            tt="none"
+                          >
+                            Disabled
+                          </Badge>
+                        )}
+                      </Group>
+                    ),
                   },
                   {
                     header: "Matched Groups",
@@ -255,14 +272,17 @@ export default function DevicePage() {
                     id: "filesystems",
                     cell: ({ row: { original: policy } }) => (
                       <Group>
-                        {policy.filesystems.length ? (
+                        {policy.all_filesystems ? (
+                          <Text>All filesystems</Text>
+                        ) : policy.filesystems.length ? (
                           policy.filesystems.map((id) => (
                             <ResourceLink key={id} type="Filesystem" id={id} />
                           ))
                         ) : (
                           <Text c="dimmed">None</Text>
                         )}
-                        {policy.filesystems.length > 0 && (
+                        {(policy.all_filesystems ||
+                          policy.filesystems.length > 0) && (
                           <AccessBadge write={policy.filesystem_write} />
                         )}
                       </Group>
@@ -273,7 +293,9 @@ export default function DevicePage() {
                     id: "environments",
                     cell: ({ row: { original: policy } }) => (
                       <Group>
-                        {policy.environments.length ? (
+                        {policy.all_environments ? (
+                          <Text>All environments</Text>
+                        ) : policy.environments.length ? (
                           <Group gap={4}>
                             {policy.environments.map((environment) => (
                               <EnvironmentLink
@@ -285,7 +307,8 @@ export default function DevicePage() {
                         ) : (
                           <Text c="dimmed">None</Text>
                         )}
-                        {policy.environments.length > 0 && (
+                        {(policy.all_environments ||
+                          policy.environments.length > 0) && (
                           <AccessBadge write={policy.secret_write} />
                         )}
                       </Group>

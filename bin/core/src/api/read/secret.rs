@@ -5,9 +5,7 @@ use cicada_client::api::read::{
   GetEnvironmentsFingerprint, GetEnvironmentsFingerprintResponse,
   GetSecret, GetSecretInfo, ListArchivedSecrets, ListSecrets,
 };
-use cicada_client::entities::environment::{
-  EnvironmentId, EnvironmentRecord,
-};
+use cicada_client::entities::environment::EnvironmentRecord;
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
@@ -18,14 +16,13 @@ use crate::{
   auth::middleware::Client,
   db::{
     query,
-    sql::parse_id,
-    sql::{Page, Sort},
+    sql::{Page, Sort, ids_uuid},
   },
   encryption::decrypt_secret,
   env_file::EnvFileEntry,
   permission::{
-    client_secret_access, ensure_client_secret_permission,
-    ensure_client_secret_permissions,
+    ensure_client_secret_permission,
+    ensure_client_secret_permissions, granted_environments,
   },
 };
 
@@ -361,15 +358,10 @@ impl Resolve<ReadArgs> for ListArchivedSecrets {
   ) -> Result<Self::Response, Self::Error> {
     // Non admin clients only see archived secrets in environments
     // their policies grant them.
-    let access = client_secret_access(client).await?;
-    let environments = access
-      .read
-      .map(|environments| {
-        environments
-          .iter()
-          .map(|id| parse_id::<EnvironmentId>(id))
-          .collect::<mogh_error::Result<Vec<_>>>()
-      })
+    let environments = granted_environments(client)
+      .await?
+      .as_deref()
+      .map(ids_uuid)
       .transpose()?;
     query::secret::list_archived_secrets(
       environments,

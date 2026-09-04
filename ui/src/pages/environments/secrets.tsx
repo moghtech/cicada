@@ -11,10 +11,10 @@ import EditSecretModal from "@/components/edit-secret-modal";
 import EnvFileModal from "@/components/env-file-modal";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
-import { Button, Group, List, Text } from "@mantine/core";
+import { Button, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
-import ConfirmDelete from "@/components/confirm-delete";
+import BatchDelete from "@/components/batch-delete";
 import { notifications } from "@mantine/notifications";
 import ResourceLink from "@/components/resource-link";
 import { TablePagination } from "@/components/pagination";
@@ -56,11 +56,6 @@ export default function SecretsTable({
   const { data: environmentAccess } = useRead("ListEnvironments", { limit: 0 });
   const canWrite = (environment: string) =>
     environmentAccess?.find((e) => e.id === environment)?.write ?? false;
-  const byId = useMemo(
-    () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
-    [data],
-  );
-
   const { mutate: updateSecret } = useWrite("UpdateSecret", {
     onSuccess: (secret) => {
       notifications.show({ message: "Updated secret.", color: "green" });
@@ -203,28 +198,12 @@ export default function SecretsTable({
     <>
       <Group>
         <CreateSecret environment={environment} />
-        <ConfirmDelete
-          name=""
-          entityType="Secrets"
+        <BatchDelete
+          entity="Secret"
+          items={data}
+          selectedIds={selectedIds}
+          onDelete={(ids) => batchDelete({ ids })}
           note="The secrets move to the Archive, where they can be restored or permanently deleted."
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
         />
 
         <EnvFileModal environment={environment} write={canWrite(environment)} />

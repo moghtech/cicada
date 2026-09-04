@@ -48,7 +48,7 @@ function CreateUserForm({ close }: { close: () => void }) {
   const { mutate, isPending } = useWrite("CreateUser", {
     onSuccess: () => {
       notifications.show({ message: "Created user.", color: "green" });
-      inv(["ListUsers"]);
+      inv(["ListUsers"], ["ListGroups"]);
       close();
     },
   });

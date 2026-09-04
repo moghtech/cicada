@@ -305,9 +305,17 @@ pub async fn probe_repo(
 pub async fn sync_provider(
   provider_id: &FilesystemProviderId,
 ) -> mogh_error::Result<()> {
-  let lock = sync_lock(&provider_id.0);
-  let _guard = lock.lock().await;
+  let guard = sync_lock(&provider_id.0).lock_owned().await;
+  sync_provider_locked(provider_id, guard).await
+}
 
+/// [sync_provider] with the provider's sync lock already held: the
+/// poll loop takes it with `try_lock` so a provider still syncing
+/// is skipped rather than queued.
+async fn sync_provider_locked(
+  provider_id: &FilesystemProviderId,
+  _guard: tokio::sync::OwnedMutexGuard<()>,
+) -> mogh_error::Result<()> {
   let provider =
     match query::filesystem_provider::get_filesystem_provider(
       &provider_id.0,
@@ -724,13 +732,25 @@ pub async fn poll_loop() {
           continue;
         }
       };
-    // Different providers sync concurrently; sync_provider's
-    // per-provider lock covers overlap with manual refreshes.
-    let syncs = due.iter().map(|provider| async {
-      // Errors are recorded on the source statuses and already
-      // logged.
-      let _ = sync_provider(&provider.id).await;
-    });
-    futures_util::future::join_all(syncs).await;
+    // Each due provider syncs on its own task, so one slow remote
+    // never delays the others (or the next tick). A provider whose
+    // sync lock is held — a manual refresh, or its previous poll
+    // still running — is skipped: it stays due until that sync
+    // stamps `last_sync`, and the next tick picks it up.
+    for provider in due {
+      let Ok(guard) = sync_lock(&provider.id.0).try_lock_owned()
+      else {
+        debug!(
+          "Filesystem provider '{}' sync already in flight, skipping",
+          provider.name
+        );
+        continue;
+      };
+      tokio::spawn(async move {
+        // Errors are recorded on the source statuses and already
+        // logged.
+        let _ = sync_provider_locked(&provider.id, guard).await;
+      });
+    }
   }
 }

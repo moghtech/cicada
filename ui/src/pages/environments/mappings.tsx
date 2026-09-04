@@ -4,12 +4,12 @@ import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateSecretMapping from "@/create/secret-mapping";
 import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
 import { updatedAtColumn, useListPage } from "@/lib/list";
-import { Group, List, Text } from "@mantine/core";
+import { Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
-import ConfirmDelete from "@/components/confirm-delete";
+import BatchDelete from "@/components/batch-delete";
 
 /** One environment's external mapping fallback chain (the
  * environment page's mappings section): the filter is fixed to the
@@ -40,11 +40,6 @@ const SecretMappingsTable = ({ environment }: { environment: string }) => {
       placeholderData: keepPreviousData,
     },
   );
-  const byId = useMemo(
-    () => data && Object.fromEntries(data.map((m) => [m.id, m.name])),
-    [data],
-  );
-
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteSecretMappings", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -132,29 +127,11 @@ const SecretMappingsTable = ({ environment }: { environment: string }) => {
       <Group>
         {isAdmin && <CreateSecretMapping environment={environment} />}
         {isAdmin && (
-          <ConfirmDelete
-            name=""
-            entityType={
-              "Secret Mapping" + (selectedIds.length === 1 ? "" : "s")
-            }
-            onConfirm={async () => {
-              if (selectedIds.length) {
-                await batchDelete({ ids: selectedIds });
-              }
-            }}
-            disabled={!selectedIds.length}
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedIds.map((id) => (
-                    <List.Item key={id}>{byId?.[id]}</List.Item>
-                  ))}
-                </List>
-              </>
-            }
+          <BatchDelete
+            entity="Secret Mapping"
+            items={data}
+            selectedIds={selectedIds}
+            onDelete={(ids) => batchDelete({ ids })}
             note="The mappings are deleted immediately; their environments fall back to the remaining chain. This cannot be undone."
           />
         )}

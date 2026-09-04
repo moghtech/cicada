@@ -88,6 +88,25 @@ fn ts(t: &Iso8601Timestamp) -> String {
   t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
+/// The served value of a decrypted secret / checkpoint. Strict,
+/// like the env file export: an uninitialized encryption key (data
+/// None) is a 409, never a blank — a 200 with "" would propagate
+/// into downstream consumers (eg. External Secrets Operator) as an
+/// empty value. Shared by the Path mode reads and the Map mode read.
+fn strict_value(
+  data: Option<String>,
+  name: &str,
+  environment: &str,
+) -> mogh_error::Result<String> {
+  data
+    .with_context(|| {
+      format!(
+        "Encryption key not initialized for secret '{name}' in environment '{environment}'"
+      )
+    })
+    .status_code(StatusCode::CONFLICT)
+}
+
 /// The active environment at the path's first segment. The Vault
 /// surface never creates environments implicitly: unknown names
 /// 404 (create the environment over the native api first).
@@ -234,11 +253,12 @@ async fn read_current(
   .await?;
   let (version, created_at) =
     query::checkpoint::current_version(&target(&secret.id)).await?;
-  Ok((
-    secret.data.unwrap_or_default(),
-    version,
-    ts(&created_at.unwrap_or(secret.updated_at)),
-  ))
+  let value = strict_value(
+    secret.data,
+    &secret.name,
+    &secret.environment_name,
+  )?;
+  Ok((value, version, ts(&created_at.unwrap_or(secret.updated_at))))
 }
 
 async fn read_version(
@@ -269,11 +289,8 @@ async fn read_version(
   .context("No such version")
   .status_code(StatusCode::NOT_FOUND)?;
   let checkpoint = decrypt_checkpoint(checkpoint).await?;
-  Ok((
-    checkpoint.data.unwrap_or_default(),
-    version,
-    ts(&checkpoint.created_at),
-  ))
+  let value = strict_value(checkpoint.data, name, &environment.name)?;
+  Ok((value, version, ts(&checkpoint.created_at)))
 }
 
 /// Map mode read: every secret in the environment as one
@@ -318,24 +335,15 @@ async fn read_environment_map(
         .status_code(StatusCode::NOT_FOUND),
     );
   }
-  // Decrypt strictly, like the env file export: a 200 with a
-  // secret silently omitted (unreachable KMS) or blanked
-  // (uninitialized key) would propagate into downstream consumers
-  // (eg. External Secrets Operator) as a delete or an empty value.
+  // Decrypt strictly (see [strict_value]): a 200 with a secret
+  // silently omitted (unreachable KMS) or blanked (uninitialized
+  // key) would read downstream as a delete or an empty value.
   let mut updated_at = None;
   let mut map = serde_json::Map::with_capacity(secrets.len());
   for secret in secrets {
     let secret = decrypt_secret(secret).await?;
-    let Some(value) = secret.data else {
-      return Err(
-        anyhow!(
-          "Encryption key not initialized for secret '{}' in environment '{}'",
-          secret.name,
-          environment.name
-        )
-        .status_code(StatusCode::CONFLICT),
-      );
-    };
+    let value =
+      strict_value(secret.data, &secret.name, &environment.name)?;
     updated_at = updated_at.max(Some(secret.updated_at));
     map.insert(secret.name, Value::String(value));
   }
@@ -531,6 +539,20 @@ async fn archive_secret(
 ) -> Result<Response, VaultError> {
   let (environment_id, secret) =
     find_any(&client, &environment, &name, active_only).await?;
+  archive_found_secret(client, environment_id, secret, method).await
+}
+
+/// [archive_secret] for a secret already resolved by [find_any]
+/// (environment resolved, write permission checked): archives it,
+/// audits under `method` and publishes the environment's change
+/// event. `POST delete/` resolves the secret itself to check the
+/// requested versions first, then hands it here.
+async fn archive_found_secret(
+  client: Client,
+  environment_id: EnvironmentId,
+  secret: SecretRecord,
+  method: &'static str,
+) -> Result<Response, VaultError> {
   let res = DeleteSecret {
     id: secret.id.clone(),
   }
@@ -631,7 +653,7 @@ pub async fn delete_versions(
       "no version number provided",
     ));
   }
-  let (_, secret) =
+  let (environment_id, secret) =
     find_any(&client, &environment, &name, true).await?;
   let (current, _) =
     query::checkpoint::current_version(&target(&secret.id)).await?;
@@ -646,8 +668,13 @@ pub async fn delete_versions(
        old versions permanently)",
     ));
   }
-  archive_secret(client, environment, name, true, "VaultKvDelete")
-    .await
+  archive_found_secret(
+    client,
+    environment_id,
+    secret,
+    "VaultKvDelete",
+  )
+  .await
 }
 
 /// `POST undelete/<path>`: restores the archived secret. If an

@@ -128,6 +128,13 @@ impl CoreLink {
   }
 }
 
+/// Whether the link is connected right now. For blocking threads
+/// (the mount loops) polling for a reconnect without the runtime;
+/// false before [init].
+pub fn is_connected() -> bool {
+  LINK.get().is_some_and(|link| *link.connected.borrow())
+}
+
 /// Resolves once the link is connected (used at startup: mounts
 /// wait for the first connection). Errors on shutdown.
 pub async fn wait_connected() -> anyhow::Result<()> {

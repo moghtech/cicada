@@ -269,7 +269,9 @@ async fn client_for_request(
 
   let hash: [u8; 32] = sha2::Sha256::digest(token).into();
   let cached = {
-    let cache = TOKEN_CACHE.lock().unwrap();
+    // Poison tolerant: the cache is a plain map, so a panic while
+    // holding the lock cannot leave an entry torn.
+    let cache = TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     cache.get(&hash).and_then(|(user_id, verified)| {
       (verified.elapsed() < TOKEN_CACHE_TTL).then(|| user_id.clone())
     })
@@ -291,7 +293,8 @@ async fn client_for_request(
   .await?;
 
   if let Client::User(user) = &client {
-    let mut cache = TOKEN_CACHE.lock().unwrap();
+    let mut cache =
+      TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     // The cache stays tiny in practice (one entry per distinct
     // token); drop stale entries opportunistically.
     cache.retain(|_, (_, verified)| {

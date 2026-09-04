@@ -32,7 +32,8 @@ mkdir -p .dev/keys
 Add `.dev/core.config.toml` with the following contents:
 
 ```toml
-host = "http://localhost:9120"
+host = "http://localhost:9220"
+port = 9220
 jwt_secret = "a_random_secret"
 private_key = "file:.dev/keys/core.key"
 
@@ -49,7 +50,7 @@ cors_allow_credentials = true
 Add `.dev/periphery.config.toml`:
 
 ```toml
-core_address = "http://localhost:9120"
+core_address = "http://localhost:9220"
 core_public_key = "file:.dev/keys/core.pub"
 private_key = "file:.dev/keys/periphery.key"
 device_name = "local"
@@ -58,7 +59,7 @@ device_name = "local"
 Create `ui/.env.development` with the following:
 
 ```
-VITE_CICADA_HOST=http://localhost:9120
+VITE_CICADA_HOST=http://localhost:9220
 ```
 
 Make sure your Rust toolchain is up to date and install the CLI tools:
@@ -116,4 +117,4 @@ DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada
 
 ## Docsite Development
 
-Use `run dev-docsite` to start the [Docusaurus](https://docusaurus.io/) Cicada docs site in development mode. Changes made to files in `./docsite` will be automatically reloaded by the server.
+From `docsite/` (it has its own `runfile.toml`), use `run dev-docsite` to start the [Docusaurus](https://docusaurus.io/) Cicada docs site in development mode. Changes made to files in `./docsite` will be automatically reloaded by the server.

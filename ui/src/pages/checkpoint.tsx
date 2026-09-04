@@ -16,10 +16,9 @@ import {
 } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import ResourceSelector from "@/components/resource-selector";
-import ConfirmFileSave from "@/components/confirm-file-save";
+import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
 import { useState } from "react";
 import CheckpointTable from "@/components/checkpoint-table";
-import ConfirmSecretSave from "@/components/confirm-secret-save";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
 
 export default function CheckpointPage() {
@@ -68,6 +67,23 @@ export default function CheckpointPage() {
       inv(["ListCheckpoints"], ["GetCheckpoint"]);
       notifications.show({
         message: "Saved changes to checkpoint.",
+        color: "green",
+      });
+    },
+  });
+
+  // A restore writes the checkpoint contents back to its target.
+  const { mutateAsync: updateNodeData } = useWrite("UpdateNodeData", {
+    onSuccess: () => {
+      inv(["FindNode"], ["GetNode"], ["ListCheckpoints"]);
+      notifications.show({ message: "Saved changes to file.", color: "green" });
+    },
+  });
+  const { mutateAsync: updateSecretData } = useWrite("UpdateSecretData", {
+    onSuccess: () => {
+      inv(["FindSecret"], ["GetSecret"], ["ListCheckpoints"]);
+      notifications.show({
+        message: "Saved changes to secret.",
         color: "green",
       });
     },
@@ -188,18 +204,26 @@ export default function CheckpointPage() {
           <Group>
             {checkpoint.data &&
               (checkpoint.target.type === "Node" ? (
-                <ConfirmFileSave
-                  node={target as Types.NodeEntity}
+                <ConfirmCheckpointSave
+                  name={target?.name}
+                  original={target?.data}
                   data={checkpoint.data}
+                  onSave={(save) =>
+                    updateNodeData({ id: checkpoint.target.id, ...save })
+                  }
                   initName="Restore checkpoint"
                   initDescription={`Restored contents at checkpoint "${checkpoint.name || checkpoint.id}"`}
                   disabled={target?.data === checkpoint.data}
                   restore
                 />
               ) : (
-                <ConfirmSecretSave
-                  secret={target as Types.SecretEntity}
+                <ConfirmCheckpointSave
+                  name={target?.name}
+                  original={target?.data}
                   data={checkpoint.data}
+                  onSave={(save) =>
+                    updateSecretData({ id: checkpoint.target.id, ...save })
+                  }
                   initName="Restore checkpoint"
                   initDescription={`Restored contents at checkpoint "${checkpoint.name || checkpoint.id}"`}
                   disabled={target?.data === checkpoint.data}

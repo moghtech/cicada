@@ -25,9 +25,7 @@ var (
 
 func newEncryptionKeyResource() resource.Resource { return &encryptionKeyResource{} }
 
-type encryptionKeyResource struct {
-	client *client.Client
-}
+type encryptionKeyResource struct{ baseResource }
 
 type encryptionKeyModel struct {
 	Id          types.String `tfsdk:"id"`
@@ -182,21 +180,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Computed:      true,
 				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
-}
-
-func (r *encryptionKeyResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
 }
 
 func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -321,14 +308,5 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 }
 
 func (r *encryptionKeyResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state encryptionKeyModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeleteEncryptionKey", state.Id.ValueString(), "encryption key", &res.Diagnostics)
-}
-
-func (r *encryptionKeyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeleteEncryptionKey", "encryption key", &res.Diagnostics)
 }

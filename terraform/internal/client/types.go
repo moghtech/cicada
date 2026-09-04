@@ -77,7 +77,9 @@ type Policy struct {
 	Enabled         bool     `json:"enabled"`
 	Groups          []string `json:"groups"`
 	Filesystems     []string `json:"filesystems"`
+	AllFilesystems  bool     `json:"all_filesystems"`
 	Environments    []string `json:"environments"`
+	AllEnvironments bool     `json:"all_environments"`
 	FilesystemWrite bool     `json:"filesystem_write"`
 	SecretWrite     bool     `json:"secret_write"`
 	CreatedAt       string   `json:"created_at"`

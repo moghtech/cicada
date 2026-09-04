@@ -6,6 +6,8 @@ use cicada_client::entities::{
   environment::EnvironmentId,
   filesystem::{FilesystemId, FilesystemRecord, FilesystemSortBy},
   filesystem_provider::FilesystemProviderId,
+  policy::PolicyRecord,
+  typeid::ResourceId,
 };
 use futures_util::StreamExt as _;
 use mogh_error::AddStatusCodeError as _;
@@ -22,6 +24,158 @@ use crate::{
   encryption::Interpolation,
 };
 
+/// The filesystems a client can read / write. `None` means every
+/// filesystem: admins, or an enabled policy with `all_filesystems`
+/// (and, for `write`, `filesystem_write` too).
+pub struct FilesystemAccess {
+  pub read: Option<HashSet<String>>,
+  pub write: Option<HashSet<String>>,
+}
+
+impl FilesystemAccess {
+  pub fn can_read(&self, filesystem: &FilesystemId) -> bool {
+    self
+      .read
+      .as_ref()
+      .is_none_or(|read| read.contains(&filesystem.0))
+  }
+  pub fn can_write(&self, filesystem: &FilesystemId) -> bool {
+    self
+      .write
+      .as_ref()
+      .is_none_or(|write| write.contains(&filesystem.0))
+  }
+  /// The readable filesystems as ids, for the scoped list surfaces
+  /// (see [granted_filesystems]): `None` when unscoped.
+  pub fn granted(&self) -> Option<Vec<FilesystemId>> {
+    self
+      .read
+      .as_ref()
+      .map(|read| read.iter().cloned().map(FilesystemId).collect())
+  }
+}
+
+/// Filesystem access is granted per filesystem. Admins have all
+/// access. Otherwise, reading a filesystem needs an enabled policy
+/// granting it (by list, or `all_filesystems`), and writing needs
+/// one with `filesystem_write` as well.
+pub async fn client_filesystem_access(
+  client: &Client,
+) -> mogh_error::Result<FilesystemAccess> {
+  if let Client::User(user) = client
+    && user.admin
+  {
+    return Ok(FilesystemAccess {
+      read: None,
+      write: None,
+    });
+  }
+  let policies = list_policies_for_client(client).await?;
+  Ok(filesystem_access_from(&policies))
+}
+
+/// Both accesses from one policy listing, for callers needing
+/// filesystem and secret scopes at once (eg. ws interest
+/// resolution).
+pub async fn client_access(
+  client: &Client,
+) -> mogh_error::Result<(FilesystemAccess, SecretAccess)> {
+  if let Client::User(user) = client
+    && user.admin
+  {
+    return Ok((
+      FilesystemAccess {
+        read: None,
+        write: None,
+      },
+      SecretAccess {
+        read: None,
+        write: None,
+      },
+    ));
+  }
+  let policies = list_policies_for_client(client).await?;
+  Ok((
+    filesystem_access_from(&policies),
+    secret_access_from(&policies),
+  ))
+}
+
+fn filesystem_access_from(
+  policies: &[PolicyRecord],
+) -> FilesystemAccess {
+  FilesystemAccess {
+    read: granted_set(
+      policies.iter(),
+      |p| &p.filesystems,
+      |p| p.all_filesystems,
+    ),
+    write: granted_set(
+      policies.iter().filter(|p| p.filesystem_write),
+      |p| &p.filesystems,
+      |p| p.all_filesystems,
+    ),
+  }
+}
+
+fn secret_access_from(policies: &[PolicyRecord]) -> SecretAccess {
+  SecretAccess {
+    read: granted_set(
+      policies.iter(),
+      |p| &p.environments,
+      |p| p.all_environments,
+    ),
+    write: granted_set(
+      policies.iter().filter(|p| p.secret_write),
+      |p| &p.environments,
+      |p| p.all_environments,
+    ),
+  }
+}
+
+/// Unions the ids the policies grant, `None` as soon as one of
+/// them grants everything.
+fn granted_set<'a, Id: ResourceId + 'a>(
+  policies: impl Iterator<Item = &'a PolicyRecord>,
+  ids: impl Fn(&'a PolicyRecord) -> &'a Vec<Id>,
+  all: impl Fn(&PolicyRecord) -> bool,
+) -> Option<HashSet<String>> {
+  let mut granted = HashSet::new();
+  for policy in policies {
+    if all(policy) {
+      return None;
+    }
+    granted
+      .extend(ids(policy).iter().map(|id| id.id_str().to_string()));
+  }
+  Some(granted)
+}
+
+/// The filesystems the client's policies grant reads on, for the
+/// surfaces scoped in SQL (the filesystem listing, archived
+/// listings, counts, search): `None` when unscoped (admin /
+/// `all_filesystems`). A shortcut for
+/// [FilesystemAccess::granted] when nothing else about the access
+/// is needed — otherwise load it once with
+/// [client_filesystem_access].
+pub async fn granted_filesystems(
+  client: &Client,
+) -> mogh_error::Result<Option<Vec<FilesystemId>>> {
+  Ok(client_filesystem_access(client).await?.granted())
+}
+
+/// The environments the client's policies grant secret reads in,
+/// for the surfaces scoped in SQL (archived listings, secret
+/// mapping listing, counts): `None` when unscoped (admin /
+/// `all_environments`). A shortcut for [SecretAccess::granted]
+/// when nothing else about the access is needed — otherwise load
+/// it once with [client_secret_access].
+pub async fn granted_environments(
+  client: &Client,
+) -> mogh_error::Result<Option<Vec<EnvironmentId>>> {
+  Ok(client_secret_access(client).await?.granted())
+}
+
 pub async fn list_filesystems_for_client(
   client: &Client,
   terms: &[String],
@@ -29,21 +183,11 @@ pub async fn list_filesystems_for_client(
   sort: Sort<FilesystemSortBy>,
   provider: Option<&FilesystemProviderId>,
 ) -> mogh_error::Result<Vec<FilesystemRecord>> {
-  if let Client::User(user) = client
-    && user.admin
-  {
+  let Some(filesystems) = granted_filesystems(client).await? else {
     return list_all_filesystems(terms, page, sort, provider).await;
-  }
-
-  let filesystem_ids = list_policies_for_client(client)
-    .await?
-    .into_iter()
-    .flat_map(|p| p.filesystems)
-    .map(|id| crate::db::sql::id_uuid(&id))
-    .collect::<mogh_error::Result<HashSet<_>>>()?;
-
+  };
   crate::db::query::filesystem::list_filesystems_by_ids(
-    filesystem_ids.into_iter().collect(),
+    crate::db::sql::ids_uuid(&filesystems)?,
     terms,
     page,
     sort,
@@ -57,27 +201,15 @@ pub async fn ensure_client_filesystem_permission(
   filesystem: FilesystemId,
   write_required: bool,
 ) -> mogh_error::Result<()> {
-  if let Client::User(user) = client
-    && user.admin
-  {
+  let access = client_filesystem_access(client).await?;
+  let permitted = if write_required {
+    access.can_write(&filesystem)
+  } else {
+    access.can_read(&filesystem)
+  };
+  if permitted {
     return Ok(());
   }
-
-  let policies = list_policies_for_client(client).await?;
-
-  // Check if any policy grants access to the whole filesystem
-  if policies.iter().any(|policy| {
-    let fs_access =
-      policy.filesystems.iter().any(|fs| fs.0 == filesystem.0);
-    if write_required {
-      fs_access && policy.filesystem_write
-    } else {
-      fs_access
-    }
-  }) {
-    return Ok(());
-  }
-
   Err(
     mogh_error::anyhow::anyhow!("Permission denied")
       .status_code(StatusCode::FORBIDDEN),
@@ -127,9 +259,10 @@ where
 /// order kept), and the client must be granted every requested
 /// environment by policy.
 ///
-/// The check only applies when interpolating. For admins, names
-/// with no active environment simply resolve to nothing; for other
-/// clients they are denied (no policy can grant them).
+/// The check only applies when interpolating. For clients granted
+/// every environment (admins, `all_environments`), names with no
+/// active environment simply resolve to nothing; for other clients
+/// they are denied (no policy can grant them).
 pub async fn client_interpolation(
   client: &Client,
   interpolated: bool,
@@ -152,14 +285,8 @@ pub async fn client_interpolation(
     .map(|environment| (environment.name, environment.id))
     .collect();
 
-  let admin = matches!(client, Client::User(user) if user.admin);
-  if !admin {
-    let allowed = list_policies_for_client(client)
-      .await?
-      .into_iter()
-      .flat_map(|p| p.environments)
-      .map(|id| id.0)
-      .collect::<HashSet<_>>();
+  // Unscoped (admin / `all_environments`) clients skip the check.
+  if let Some(allowed) = client_secret_access(client).await?.read {
     let denied = environments
       .iter()
       .filter(|name| {
@@ -186,8 +313,9 @@ pub async fn client_interpolation(
   })
 }
 
-/// The environments a client can read / write secrets in.
-/// `None` means all environments (admin).
+/// The environments a client can read / write secrets in. `None`
+/// means every environment: admins, or an enabled policy with
+/// `all_environments` (and, for `write`, `secret_write` too).
 pub struct SecretAccess {
   pub read: Option<HashSet<String>>,
   pub write: Option<HashSet<String>>,
@@ -206,12 +334,20 @@ impl SecretAccess {
       .as_ref()
       .is_none_or(|write| write.contains(&environment.0))
   }
+  /// The readable environments as ids, for the scoped list
+  /// surfaces (see [granted_environments]): `None` when unscoped.
+  pub fn granted(&self) -> Option<Vec<EnvironmentId>> {
+    self
+      .read
+      .as_ref()
+      .map(|read| read.iter().cloned().map(EnvironmentId).collect())
+  }
 }
 
 /// Secret access is granted per environment. Admins have all access.
 /// Otherwise, reading a secret needs an enabled policy granting the
-/// environment, and writing (create / update / delete) needs one
-/// with `secret_write` as well.
+/// environment (by list, or `all_environments`), and writing
+/// (create / update / delete) needs one with `secret_write` as well.
 pub async fn client_secret_access(
   client: &Client,
 ) -> mogh_error::Result<SecretAccess> {
@@ -224,21 +360,7 @@ pub async fn client_secret_access(
     });
   }
   let policies = list_policies_for_client(client).await?;
-  let read = policies
-    .iter()
-    .flat_map(|p| p.environments.iter())
-    .map(|id| id.0.clone())
-    .collect::<HashSet<_>>();
-  let write = policies
-    .into_iter()
-    .filter(|p| p.secret_write)
-    .flat_map(|p| p.environments)
-    .map(|id| id.0)
-    .collect::<HashSet<_>>();
-  Ok(SecretAccess {
-    read: Some(read),
-    write: Some(write),
-  })
+  Ok(secret_access_from(&policies))
 }
 
 /// Ensures the client can read (or write, with `write = true`)
@@ -265,7 +387,7 @@ pub async fn ensure_client_secret_permissions(
 ) -> mogh_error::Result<()> {
   let access = client_secret_access(client).await?;
   let allowed = match if write { access.write } else { access.read } {
-    // Admin
+    // Unscoped: admin / `all_environments`.
     None => return Ok(()),
     Some(allowed) => allowed,
   };

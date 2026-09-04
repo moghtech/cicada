@@ -12,7 +12,6 @@ import { useCallback, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 const ITEM_LIMIT = 7;
-let count = 0;
 
 export function useOmniSearch(): {
   search: string;
@@ -228,8 +227,7 @@ export function useOmniSearch(): {
   }, [data, filesystems, nav, searchTerms]);
 
   // LIMIT the action count for performance.
-  // Reset count on render before creating actual actions.
-  count = 0;
+  let count = 0;
   const actions: SpotlightActionGroupData[] = [];
   for (const group of _actions) {
     const groupActions = [];

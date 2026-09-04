@@ -107,10 +107,20 @@ impl FuseFs {
     {
       let node = crate::api(transport).read(FindNodeWithPath {
         filesystem: id.clone(),
-        path,
+        path: path.clone(),
         interpolated,
         environments: environments.clone(),
       })?;
+      // The root is served as a directory (readdir / lookup go
+      // through it), so a file there would be a broken session.
+      // Retrying cannot fix the configuration: give up. A single
+      // file is served by a tmpfs mount (`kind=tmpfs|path=<file>`).
+      if !matches!(node.kind, NodeKind::Folder) {
+        return Err(anyhow::anyhow!(
+          "path={path:?} is a file | FUSE mount roots must be folders, use kind=tmpfs to deliver a single file"
+        ))
+        .context(crate::filesystem::Unrecoverable);
+      }
       node_to_file_attr(&node, uid, gid)
     } else {
       let mounted_at = SystemTime::now();

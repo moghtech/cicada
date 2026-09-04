@@ -29,9 +29,7 @@ var (
 
 func newNodeResource() resource.Resource { return &nodeResource{} }
 
-type nodeResource struct {
-	client *client.Client
-}
+type nodeResource struct{ baseResource }
 
 type nodeModel struct {
 	Id            types.String `tfsdk:"id"`
@@ -170,15 +168,8 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
 }
@@ -203,10 +194,6 @@ func (r *nodeResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRe
 	}
 }
 
-func (r *nodeResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
-}
-
 func (r *nodeResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
 	var plan nodeModel
 	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -224,10 +211,13 @@ func (r *nodeResource) Create(ctx context.Context, req resource.CreateRequest, r
 		"parent":        plan.Parent.ValueInt64(),
 		"name":          plan.Name.ValueString(),
 		"kind":          plan.Kind.ValueString(),
-		"perm":          permToInt(plan.Perm),
+		"perm":          permBody(plan.Perm, &res.Diagnostics),
 		"checkpointing": optString(plan.Checkpointing),
 		"interpolation": optString(plan.Interpolation),
 		"data":          optString(plan.Data),
+	}
+	if res.Diagnostics.HasError() {
+		return
 	}
 	var node client.Node
 	if err := r.client.Write(ctx, "CreateNode", body, &node); err != nil {
@@ -278,9 +268,12 @@ func (r *nodeResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		"id":            id,
 		"parent":        plan.Parent.ValueInt64(),
 		"name":          plan.Name.ValueString(),
-		"perm":          permToInt(plan.Perm),
+		"perm":          permBody(plan.Perm, &res.Diagnostics),
 		"checkpointing": optString(plan.Checkpointing),
 		"interpolation": optString(plan.Interpolation),
+	}
+	if res.Diagnostics.HasError() {
+		return
 	}
 	if err := r.client.Write(ctx, "UpdateNode", body, &node); err != nil {
 		res.Diagnostics.AddError("Failed to update node", err.Error())
@@ -302,19 +295,18 @@ func (r *nodeResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		}
 	}
 
+	data := plan.Data
 	plan.fromApi(&node)
+	if !dataChanged {
+		// Nothing was written: keep the planned contents rather than
+		// the UpdateNode response's, which may have drifted since the
+		// refresh or be unreadable (uninitialized key) — either would
+		// fail the apply as inconsistent; the next refresh reports it.
+		plan.Data = data
+	}
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
 func (r *nodeResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state nodeModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeleteNode", state.Id.ValueString(), "node", &res.Diagnostics)
-}
-
-func (r *nodeResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeleteNode", "node", &res.Diagnostics)
 }

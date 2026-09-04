@@ -19,7 +19,7 @@ import { ICONS } from "@/lib/icons";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import CheckpointTable from "@/components/checkpoint-table";
-import ConfirmSecretSave from "@/components/confirm-secret-save";
+import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
 
 export default function SecretPage() {
   const { secret: _secret } = useParams() as {
@@ -62,6 +62,17 @@ export default function SecretPage() {
   );
 
   const [newEnvironment, setNewEnvironment] = useState<string>();
+
+  const { mutateAsync: updateSecretData } = useWrite("UpdateSecretData", {
+    onSuccess: () => {
+      inv(["FindSecret"], ["GetSecret"], ["ListCheckpoints"]);
+      notifications.show({
+        message: "Saved changes to secret.",
+        color: "green",
+      });
+      setEdit({ data: undefined });
+    },
+  });
 
   const { mutateAsync: updateSecret } = useWrite("UpdateSecret", {
     onSuccess: () => {
@@ -145,10 +156,11 @@ export default function SecretPage() {
               >
                 Reset
               </Button>
-              <ConfirmSecretSave
-                secret={secret}
+              <ConfirmCheckpointSave
+                name={secret.name}
+                original={secret.data}
                 data={data}
-                setEdit={setEdit}
+                onSave={(save) => updateSecretData({ id: secret.id, ...save })}
               />
               <ResourceSelector
                 type="Environment"

@@ -13,8 +13,9 @@ import {
   type WriteAny,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import BatchDelete from "@/components/batch-delete";
 import ConfirmDelete from "@/components/confirm-delete";
-import { Box, Button, Group, List, Menu, Text } from "@mantine/core";
+import { Box, Button, Group, Menu, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { RowSelectionState } from "@tanstack/react-table";
 import { Types, type WriteResponses } from "cicada_client";
@@ -569,25 +570,13 @@ export default function ArchivePage() {
           >
             Restore
           </Button>
-          <ConfirmDelete
+          <BatchDelete
             action="Permanently Delete"
-            entityType={selectedRows.length === 1 ? "Item" : "Items"}
-            name=""
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedRows.map((row) => (
-                    <List.Item key={row.id}>
-                      {row.type}: {row.name}
-                    </List.Item>
-                  ))}
-                </List>
-              </>
-            }
-            onConfirm={() =>
+            entity="Item"
+            items={selectedRows}
+            selectedIds={selectedRows.map((row) => row.id)}
+            label={(row) => `${row.type}: ${row.name}`}
+            onDelete={() =>
               batch(
                 "batchDelete",
                 (count) =>
@@ -595,7 +584,6 @@ export default function ArchivePage() {
               )
             }
             loading={batchPending}
-            disabled={!selectedRows.length}
           />
           <SearchInput value={search} onSearch={setSearch} />
         </Group>

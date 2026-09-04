@@ -21,6 +21,8 @@ services:
       # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
     environment:
       CICADA_CORE_ADDRESS: https://cicada.example.com
+      # Must equal the host path bound above, so mounts land on the host
+      CICADA_DEFAULT_MOUNT_ROOT: /cicada
       CICADA_FILESYSTEMS: "my-filesystem|kind=fuse|envs=base,prod|uid=1000"
       CICADA_ONBOARDING_KEY: my-onboarding-key
       CICADA_DEVICE_NAME: my-device-name

@@ -271,6 +271,13 @@ impl BarbicanSession {
   /// payloads are read. `name_filter` narrows the listing server
   /// side (Barbican matches it as a substring), callers still
   /// filter exactly.
+  ///
+  /// Paging runs until the listing reports itself complete — by
+  /// `total` (the matching count across pages) or the absence of a
+  /// `next` href — not until a short page: the server may clamp
+  /// `limit` below what was asked (Barbican's `max_limit_paging`),
+  /// and a clamped full page read as the last one would truncate
+  /// the listing silently.
   pub async fn list_meta(
     &self,
     name_filter: Option<&str>,
@@ -310,10 +317,20 @@ impl BarbicanSession {
           meta.push((name, secret.secret_ref));
         }
       }
-      if count < LIMIT {
+      offset += count;
+      // An empty page is always terminal, whatever the server
+      // reports: it guards against looping on a stale `total`.
+      let complete = count == 0
+        || match (res.total, res.next.is_some()) {
+          (Some(total), _) => offset >= total,
+          (None, true) => false,
+          // Neither reported: the short-page heuristic is all
+          // that is left.
+          (None, false) => count < LIMIT,
+        };
+      if complete {
         return Ok(meta);
       }
-      offset += count;
     }
   }
 
@@ -346,6 +363,13 @@ impl BarbicanSession {
 struct ListSecretsResponse {
   #[serde(default)]
   secrets: Vec<ListSecretsEntry>,
+  /// The number of secrets matching the listing filter across all
+  /// pages.
+  #[serde(default)]
+  total: Option<usize>,
+  /// Href of the next page; absent on the last.
+  #[serde(default)]
+  next: Option<String>,
 }
 
 #[derive(Deserialize)]

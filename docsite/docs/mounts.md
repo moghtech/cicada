@@ -35,7 +35,7 @@ A spec starts with the filesystem **name or id**, followed by `|`-separated `key
 | `gid=` | | same as `uid` | Owner gid for delivered files. |
 | `allow=` | | none | Extra uids granted access (FUSE only), separated with `,` or `+`. Read-only unless suffixed `:rw`, e.g. `allow=1001:rw,1002`. |
 | `sync=` | `interval=` | `default_sync_interval` (`300s`) | Tmpfs reconcile interval — the maximum staleness bound, since changes normally arrive pushed over the Core websocket: `90` (seconds), `30s`, `5m`, `2h`, `1d`. |
-| `transport=` | | `default_transport` (`ws`) | `ws` or `http`: which transport this mount's Core requests ride. See [Device connection](./setup/connect-devices.mdx#device-connection). |
+| `transport=` | `websocket` for `ws` | `default_transport` (`ws`) | `ws` or `http`: which transport this mount's Core requests ride. See [Device connection](./setup/connect-devices.mdx#device-connection). |
 | `clear=` | | `true` | Clear tmpfs contents (truncate files) on Periphery shutdown. |
 
 Mountpoint resolution: with no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `path=` is given, its last component is appended — `netbird|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`.

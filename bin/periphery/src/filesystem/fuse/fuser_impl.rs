@@ -246,9 +246,15 @@ impl Filesystem for FuseFs {
           .min(bytes.len() as u64) as usize;
         reply.data(&bytes[start..end]);
       }
+      // The node exists but its contents could not be produced
+      // (typically an encryption key awaiting initialization): an
+      // I/O failure rather than a missing file. The kernel reads in
+      // chunks, so this is once per `read` call, not per file.
       None => {
-        error!("READ FAILED: No data found for node | inode: {ino}");
-        reply.error(Errno::ENOENT);
+        warn!(
+          "READ FAILED: No data available for node (encryption key not initialized?) | inode: {ino}"
+        );
+        reply.error(Errno::EIO);
       }
     }
   }
@@ -272,6 +278,30 @@ impl Filesystem for FuseFs {
       reply.opened(FileHandle(0), FopenFlags::empty());
       return;
     }
+    // A writing open starts without a snapshot (the first read
+    // after a write fetches afresh), so it only needs to know the
+    // node exists: a metadata read, which fetches no contents and
+    // leaves no audit record.
+    if writing {
+      match self.api.read(FindNodeMetadata::with_inode(
+        self.filesystem.clone(),
+        ino,
+        self.interpolated,
+        self.environments.clone(),
+      )) {
+        Ok(_) => {
+          let fh = self.open_handle(ino, None);
+          reply.opened(fh, FopenFlags::empty());
+        }
+        Err(e) => {
+          debug!(
+            "OPEN FAILED: Could not find node | inode: {ino} | {e:#}"
+          );
+          reply.error(errno_for(&e, Errno::ENOENT));
+        }
+      }
+      return;
+    }
     // Verifies the node exists, and is the one fetch a read-only
     // open pays: every read of this handle is served from it.
     match self.api.read(FindNode::with_inode(
@@ -281,7 +311,7 @@ impl Filesystem for FuseFs {
       self.environments.clone(),
     )) {
       Ok(node) => {
-        let fh = self.open_handle(ino, (!writing).then_some(node));
+        let fh = self.open_handle(ino, Some(node));
         reply.opened(fh, FopenFlags::empty());
       }
       Err(e) => {

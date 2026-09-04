@@ -279,7 +279,9 @@ pub async fn create_policy(
     name,
     enabled,
     groups => body.groups.unwrap_or_default(),
+    all_filesystems,
     filesystem_write,
+    all_environments,
     secret_write,
   });
   let row = insert
@@ -314,7 +316,9 @@ pub async fn update_policy(
     name,
     enabled,
     groups,
+    all_filesystems,
     filesystem_write,
+    all_environments,
     secret_write,
   });
   let row = update

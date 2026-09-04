@@ -1,14 +1,13 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import ConfirmDelete from "@/components/confirm-delete";
+import BatchDelete from "@/components/batch-delete";
 import { DataTable, SortableHeader } from "mogh_ui";
 import CreateOnboardingKey from "@/create/onboarding-key";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
-import { Group, List, Text } from "@mantine/core";
+import { Group } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
-import { useMemo } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
 import ExpiresIn from "@/components/expires-in";
@@ -33,12 +32,8 @@ export default function OnboardingKeysPage() {
   const { data } = useRead("ListOnboardingKeys", params, {
     placeholderData: keepPreviousData,
   });
-  const byId = useMemo(
-    () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
-    [data],
-  );
   const { mutate: updateOnboardingKey } = useWrite("UpdateOnboardingKey", {
-    onSuccess: () => inv(["ListOnboardingKeys"]),
+    onSuccess: () => inv(["ListOnboardingKeys"], ["ListGroups"]),
   });
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteOnboardingKeys", {
     onSuccess: (deleted) => {
@@ -46,7 +41,7 @@ export default function OnboardingKeysPage() {
         message: `Deleted ${deleted.length} onboarding key${deleted.length === 1 ? "" : "s"}.`,
         color: "green",
       });
-      inv(["ListOnboardingKeys"]);
+      inv(["ListOnboardingKeys"], ["ListGroups"]);
       setSelected({});
     },
   });
@@ -54,27 +49,11 @@ export default function OnboardingKeysPage() {
     <>
       <Group>
         <CreateOnboardingKey />
-        <ConfirmDelete
-          name=""
-          entityType={"Onboarding Key" + (selectedIds.length === 1 ? "" : "s")}
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
+        <BatchDelete
+          entity="Onboarding Key"
+          items={data}
+          selectedIds={selectedIds}
+          onDelete={(ids) => batchDelete({ ids })}
         />
 
         <TablePagination page={page} setPage={setPage} count={data?.length} />

@@ -43,7 +43,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
         message: "Created device.",
         color: "green",
       });
-      inv(["ListDevices"]);
+      inv(["ListDevices"], ["ListGroups"]);
       close();
     },
   });
@@ -89,21 +89,6 @@ function CreateDeviceForm({ close }: { close: () => void }) {
         comboboxProps={{ withinPortal: false }}
         key={form.key("groups")}
       />
-      {/* <Group justify="end">
-        <EnableSwitch
-          {...form.getInputProps("enabled", { type: "checkbox" })}
-          label="Enabled"
-          key={form.key("enabled")}
-          mt="md"
-          onKeyDown={(e) => {
-            e.stopPropagation();
-            if (e.key === "Enter") {
-              e.preventDefault();
-              form.setFieldValue("enabled", !form.values.enabled);
-            }
-          }}
-        />
-      </Group> */}
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"

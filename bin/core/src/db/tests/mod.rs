@@ -38,6 +38,7 @@ mod devices;
 mod encryption;
 mod encryption_keys;
 mod filesystem_providers;
+mod guards;
 mod key_providers;
 mod listing;
 mod logs;
@@ -46,6 +47,7 @@ mod policies;
 mod secret_providers;
 mod tokens;
 mod users;
+mod ws;
 
 use archive::*;
 use auth::*;
@@ -54,6 +56,7 @@ use devices::*;
 use encryption::*;
 use encryption_keys::*;
 use filesystem_providers::*;
+use guards::*;
 use key_providers::*;
 use listing::*;
 use logs::*;
@@ -62,6 +65,7 @@ use policies::*;
 use secret_providers::*;
 use tokens::*;
 use users::*;
+use ws::*;
 
 fn encrypted_data(tag: &str) -> EncryptedData {
   EncryptedData {
@@ -254,6 +258,11 @@ async fn purge_key(
 ///   in that order: each starts on the empty logs table the
 ///   previous one leaves, and audit rows are counted per method
 ///   name, so a suite must not reuse another's.
+/// - `ws_interest_suite` after `permissions_suite` (the interest
+///   is the permission layer applied to declared mounts) and
+///   `resolver_guards_suite` after `metadata_read_suite`: both
+///   purge their own fixtures, and the guards suite counts
+///   nothing, so they only need the audit suites out of the way.
 /// - `sorting_suite` runs late: it exercises whole-table listings
 ///   and relies on the rows every earlier suite left.
 /// - `vault_kv_suite` last, from the vault module (it purges its
@@ -299,10 +308,12 @@ async fn full_db_suite(pool: PgPool) {
   logs_retention_suite().await;
   audit_enrich_suite().await;
   permissions_suite().await;
+  ws_interest_suite().await;
   token_auth_suite().await;
   auth_client_suite().await;
   api_key_auth_suite().await;
   metadata_read_suite().await;
+  resolver_guards_suite().await;
   encryption_suite().await;
   secret_move_rotation_suite().await;
   fingerprint_suite(&encryption_key).await;

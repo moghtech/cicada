@@ -45,6 +45,13 @@ impl Mount {
     }
   }
 
+  fn transport(&self) -> crate::options::Transport {
+    match self {
+      Mount::Filesystem(options) => options.transport,
+      Mount::Environment(options) => options.transport,
+    }
+  }
+
   /// Mounts and blocks until unmounted (fuse) or shutdown
   /// (tmpfs, environment files). The token is marked ready on the
   /// first successful sync (tmpfs, environment files) or once the
@@ -376,6 +383,21 @@ fn manifest_name(fingerprint: &str) -> String {
   format!("{MOUNTS_MANIFEST}.{fingerprint}")
 }
 
+/// A manifest line is a single top level entry name under the
+/// root. Anything else (`..`, `a/b`, an absolute path, `.`) is
+/// not something [prune_stale_mounts] ever writes, so a line like
+/// that is a tampered or corrupted manifest: it is dropped rather
+/// than joined to the root, where it could name a path outside it.
+fn manifest_entry(line: &str) -> Option<std::ffi::OsString> {
+  let mut components = Path::new(line).components();
+  match (components.next(), components.next()) {
+    (Some(std::path::Component::Normal(name)), None) => {
+      Some(name.to_os_string())
+    }
+    _ => None,
+  }
+}
+
 /// The top level entry under `root` that `path` lives in, if any.
 fn root_entry(
   root: &Path,
@@ -418,7 +440,15 @@ fn prune_stale_mounts(
     Ok(contents) => contents
       .lines()
       .filter(|line| !line.is_empty())
-      .map(std::ffi::OsString::from)
+      .filter_map(|line| {
+        let entry = manifest_entry(line);
+        if entry.is_none() {
+          warn!(
+            "Ignoring manifest line {line:?} in {manifest:?} | not a top level entry name"
+          );
+        }
+        entry
+      })
       .collect::<std::collections::BTreeSet<_>>(),
     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
       Default::default()
@@ -516,11 +546,12 @@ fn other_manifest_entries(
     let Ok(contents) = std::fs::read_to_string(entry.path()) else {
       continue;
     };
-    for line in contents.lines().filter(|line| !line.is_empty()) {
-      others
-        .entry(std::ffi::OsString::from(line))
-        .or_default()
-        .push(name.to_string());
+    for entry in contents
+      .lines()
+      .filter(|line| !line.is_empty())
+      .filter_map(manifest_entry)
+    {
+      others.entry(entry).or_default().push(name.to_string());
     }
   }
   others
@@ -532,13 +563,26 @@ fn remove_stale_mount(
 ) -> anyhow::Result<()> {
   use std::os::unix::fs::MetadataExt as _;
 
+  // Never follow a symlink: the entry itself is what was recorded,
+  // and a link (placed there since, or by something else sharing
+  // the root) could point anywhere. A symlink is never a mount,
+  // so the link itself is unlinked and its target left alone.
+  // Metadata failing (ENOTCONN) is what a dead FUSE mount looks like.
+  let metadata = path.symlink_metadata().ok();
+  if metadata.as_ref().is_some_and(|m| m.is_symlink()) {
+    warn!(
+      "Stale mount entry {path:?} is a symlink, removing the link only"
+    );
+    return std::fs::remove_file(path)
+      .with_context(|| format!("Failed to remove symlink {path:?}"));
+  }
+
   // A leftover mount (FUSE, or a tmpfs mounted by an earlier run)
   // must be detached before its directory can go. Lazy detach, so
   // anything still holding files inside keeps working until closed.
-  let is_mount = match (path.metadata(), root.metadata()) {
-    (Ok(m), Ok(r)) => m.dev() != r.dev(),
-    // Metadata failing (ENOTCONN) is what a dead FUSE mount looks like.
-    (Err(_), _) => true,
+  let is_mount = match (&metadata, root.metadata()) {
+    (Some(m), Ok(r)) => m.dev() != r.dev(),
+    (None, _) => true,
     _ => false,
   };
   if is_mount {
@@ -611,6 +655,33 @@ fn resolve_group(group: &str) -> anyhow::Result<u32> {
       "Unknown default_mount_root_group {group:?}, expected a group name or numeric gid"
     )
   })
+}
+
+/// [crate::sleep_unless_shutdown] that also ends early (with
+/// `false`) once the websocket link is connected, so a mount whose
+/// setup failed on a disconnected link retries on the reconnect
+/// instead of sitting out a backoff of up to [MAX_BACKOFF]. Only
+/// for websocket transport mounts: with http, a connected link
+/// says nothing about the failure, and the plain backoff applies.
+fn sleep_unless_shutdown_or_connected(duration: Duration) -> bool {
+  let deadline = Instant::now() + duration;
+  // Only a false -> true transition cuts the wait short: the link
+  // flag can still read connected for a moment after the
+  // connection that just failed the mount went away, and
+  // returning on that would skip the backoff entirely.
+  let mut was_connected = crate::ws::is_connected();
+  while Instant::now() < deadline {
+    if crate::should_shutdown() {
+      return true;
+    }
+    let connected = crate::ws::is_connected();
+    if connected && !was_connected {
+      return false;
+    }
+    was_connected = connected;
+    std::thread::sleep(Duration::from_millis(250));
+  }
+  crate::should_shutdown()
 }
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -698,6 +769,11 @@ pub async fn mounts() -> anyhow::Result<()> {
       loop {
         let mounted_at = Instant::now();
 
+        // A mount that failed because Core was unreachable over the
+        // websocket (before its first sync: afterwards the sync loop
+        // rides out disconnections itself) is retried as soon as the
+        // supervisor reconnects, not after the full backoff.
+        let mut wait_for_link = false;
         if let Err(e) = mount.run(ready) {
           if e
             .downcast_ref::<crate::filesystem::Unrecoverable>()
@@ -707,7 +783,13 @@ pub async fn mounts() -> anyhow::Result<()> {
             crate::ready::given_up();
             return true;
           }
-          error!("Failed to mount {label} | {e:#}")
+          if crate::api::core_unreachable(&e) {
+            warn!("Core is unreachable, cannot mount {label} | {e:#}");
+            wait_for_link =
+              mount.transport() == crate::options::Transport::Ws;
+          } else {
+            error!("Failed to mount {label} | {e:#}")
+          }
         } else if !crate::SHOULD_SHUTDOWN.load(Ordering::SeqCst) {
           warn!("Mount of {label} has finished unexpectedly")
         }
@@ -722,10 +804,19 @@ pub async fn mounts() -> anyhow::Result<()> {
           backoff = INITIAL_BACKOFF;
         }
 
-        info!("Remounting {label} in {}s", backoff.as_secs());
-
-        if crate::sleep_unless_shutdown(backoff) {
-          return false;
+        if wait_for_link {
+          info!(
+            "Remounting {label} once Core is reachable again (or in {}s)",
+            backoff.as_secs()
+          );
+          if sleep_unless_shutdown_or_connected(backoff) {
+            return false;
+          }
+        } else {
+          info!("Remounting {label} in {}s", backoff.as_secs());
+          if crate::sleep_unless_shutdown(backoff) {
+            return false;
+          }
         }
 
         backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -875,6 +966,60 @@ mod tests {
     assert!(root.join("app1").is_dir());
 
     std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn manifest_lines_must_be_single_entry_names() {
+    assert_eq!(
+      manifest_entry("app1"),
+      Some(std::ffi::OsString::from("app1"))
+    );
+    assert_eq!(
+      manifest_entry("app.env"),
+      Some(std::ffi::OsString::from("app.env"))
+    );
+    for line in ["..", ".", "/", "/etc", "a/b", "../x", "./app1"] {
+      assert_eq!(manifest_entry(line), None, "line {line:?}");
+    }
+  }
+
+  #[test]
+  fn tampered_manifest_lines_never_escape_the_root() {
+    let root = std::env::temp_dir().join(format!(
+      "cicada-mount-root-tampered-{}",
+      std::process::id()
+    ));
+    let outside = std::env::temp_dir().join(format!(
+      "cicada-mount-root-outside-{}",
+      std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&outside);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(outside.join("victim")).unwrap();
+
+    // Lines pointing outside the root, plus a symlink inside it
+    // pointing outside: neither may reach the target directory.
+    let outside_name = outside.file_name().unwrap().to_str().unwrap();
+    std::fs::write(
+      root.join(manifest_name("aaaa")),
+      format!("../{outside_name}\n../{outside_name}/victim\nlink\n"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+    prune_stale_mounts(&root, "aaaa", &mounts(vec![]));
+    assert!(outside.join("victim").is_dir());
+    // The link itself is stale and goes, its target stays.
+    assert!(root.join("link").symlink_metadata().is_err());
+    assert_eq!(
+      std::fs::read_to_string(root.join(manifest_name("aaaa")))
+        .unwrap(),
+      ""
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+    std::fs::remove_dir_all(&outside).unwrap();
   }
 
   #[test]

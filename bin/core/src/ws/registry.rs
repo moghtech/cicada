@@ -41,6 +41,10 @@ const LAST_SEEN_FLUSH_INTERVAL: std::time::Duration =
 /// are filtered by, resolved from the declared mounts intersected
 /// with the device's policies. Refreshed alongside the periodic
 /// device recheck so policy changes take effect mid-session.
+///
+/// The derived `Default` is the blank value resolution starts
+/// from: with `permitted_environments: None` (every environment)
+/// it is NOT "no access". Failure paths use [Interest::none].
 #[derive(Default)]
 pub struct Interest {
   /// Declared + permitted filesystem ids.
@@ -52,11 +56,22 @@ pub struct Interest {
   /// environment rather than silently missing its creation.
   pub env_wildcard: bool,
   /// Every environment id the device's policies grant, for
-  /// [Self::env_wildcard] matching.
-  pub permitted_environments: HashSet<String>,
+  /// [Self::env_wildcard] matching. `None` when the policies
+  /// grant every environment (`all_environments`).
+  pub permitted_environments: Option<HashSet<String>>,
 }
 
 impl Interest {
+  /// No subscription at all (only [ChangeEvent::AllChanged]
+  /// matches): the fallback when the device's policies could not
+  /// be resolved.
+  pub fn none() -> Interest {
+    Interest {
+      permitted_environments: Some(HashSet::new()),
+      ..Default::default()
+    }
+  }
+
   /// Whether an event should be delivered to a connection holding
   /// this interest.
   pub fn matches(&self, event: &ChangeEvent) -> bool {
@@ -72,7 +87,10 @@ impl Interest {
           ids.iter().any(|id| {
             self.environments.contains(&id.0)
               || (self.env_wildcard
-                && self.permitted_environments.contains(&id.0))
+                && self
+                  .permitted_environments
+                  .as_ref()
+                  .is_none_or(|permitted| permitted.contains(&id.0)))
           })
         }
       }
@@ -407,7 +425,7 @@ mod tests {
     filesystems: &[&str],
     environments: &[&str],
     env_wildcard: bool,
-    permitted_environments: &[&str],
+    permitted_environments: Option<&[&str]>,
   ) -> Interest {
     Interest {
       filesystems: filesystems
@@ -419,10 +437,9 @@ mod tests {
         .map(|s| s.to_string())
         .collect(),
       env_wildcard,
-      permitted_environments: permitted_environments
-        .iter()
-        .map(|s| s.to_string())
-        .collect(),
+      permitted_environments: permitted_environments.map(
+        |permitted| permitted.iter().map(|s| s.to_string()).collect(),
+      ),
     }
   }
 
@@ -443,7 +460,8 @@ mod tests {
 
   #[test]
   fn interest_routes_events() {
-    let subscribed = interest(&["fs1"], &["env1"], false, &["env1"]);
+    let subscribed =
+      interest(&["fs1"], &["env1"], false, Some(&["env1"]));
     assert!(subscribed.matches(&fs_event("fs1")));
     assert!(!subscribed.matches(&fs_event("fs2")));
     assert!(subscribed.matches(&env_event(&["env1", "env2"])));
@@ -453,17 +471,34 @@ mod tests {
     assert!(subscribed.matches(&ChangeEvent::AllChanged));
 
     // No env interest at all: coarse env events don't match.
-    let fs_only = interest(&["fs1"], &[], false, &[]);
+    let fs_only = interest(&["fs1"], &[], false, Some(&[]));
     assert!(!fs_only.matches(&env_event(&[])));
     assert!(!fs_only.matches(&env_event(&["env1"])));
     assert!(fs_only.matches(&ChangeEvent::AllChanged));
 
     // Wildcard: any permitted environment matches, unpermitted
     // ones don't.
-    let wildcard = interest(&[], &[], true, &["env1"]);
+    let wildcard = interest(&[], &[], true, Some(&["env1"]));
     assert!(wildcard.matches(&env_event(&["env1"])));
     assert!(!wildcard.matches(&env_event(&["env2"])));
     assert!(wildcard.matches(&env_event(&[])));
+
+    // Wildcard over every environment (all_environments): any
+    // environment event matches.
+    let unscoped = interest(&[], &[], true, None);
+    assert!(unscoped.matches(&env_event(&["env2"])));
+    assert!(unscoped.matches(&env_event(&[])));
+    // ...but without the wildcard, only the declared ones do.
+    let declared = interest(&[], &["env1"], false, None);
+    assert!(declared.matches(&env_event(&["env1"])));
+    assert!(!declared.matches(&env_event(&["env2"])));
+
+    // The failure fallback matches nothing but AllChanged.
+    let none = Interest::none();
+    assert!(!none.matches(&fs_event("fs1")));
+    assert!(!none.matches(&env_event(&["env1"])));
+    assert!(!none.matches(&env_event(&[])));
+    assert!(none.matches(&ChangeEvent::AllChanged));
   }
 
   #[test]

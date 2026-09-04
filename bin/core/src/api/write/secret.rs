@@ -10,13 +10,13 @@ use cicada_client::{
   entities::{
     checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
-    environment::{EnvironmentId, EnvironmentRecord},
+    environment::EnvironmentRecord,
     log::{LogOperation, LogTargetKind},
-    secret::SecretEntity,
+    secret::{SecretEntity, SecretId},
   },
 };
 use mogh_error::{
-  AddStatusCodeError as _, StatusCode,
+  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use mogh_resolver::Resolve;
@@ -26,6 +26,7 @@ use crate::{
     audit::{self, AuditTarget},
     write::{WriteArgs, WriteRequestMethod, restore_all_in_tx},
   },
+  auth::middleware::Client,
   db::query::{
     self, checkpoint::CreateCheckpointQuery,
     secret::CreateSecretQuery,
@@ -36,7 +37,8 @@ use crate::{
   },
   env_file,
   permission::{
-    ensure_client_secret_permission, ensure_client_secret_permissions,
+    ensure_client_secret_permission,
+    ensure_client_secret_permissions, filter_permitted,
   },
 };
 
@@ -544,20 +546,44 @@ impl Resolve<WriteArgs> for BatchDeleteSecrets {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secrets =
-      query::secret::list_secrets_by_ids(&self.ids).await?;
-    let environments = secrets
-      .iter()
-      .map(|s| s.environment.clone())
-      .collect::<std::collections::HashSet<EnvironmentId>>()
-      .into_iter()
-      .collect::<Vec<_>>();
-    ensure_client_secret_permissions(client, &environments, true)
-      .await?;
-    let deleted =
-      query::secret::batch_delete_secrets(self.ids).await?;
+    let ids = permitted_secret_ids(client, self.ids).await?;
+    if ids.is_empty() {
+      return Ok(Vec::new());
+    }
+    let deleted = query::secret::batch_delete_secrets(ids).await?;
     Ok(decrypt_secrets_lossy(deleted).await)
   }
+}
+
+/// The secret ids (request order kept) the client can write, for
+/// the batch delete / restore: ids in environments the client
+/// cannot write are filtered out, while an unknown id fails the
+/// batch (as the single id request would) — see
+/// [filter_permitted].
+async fn permitted_secret_ids(
+  client: &Client,
+  ids: Vec<SecretId>,
+) -> mogh_error::Result<Vec<SecretId>> {
+  // One listing for the whole batch: the gate only needs each
+  // secret's environment.
+  let environments = query::secret::list_secrets_by_ids(&ids)
+    .await?
+    .into_iter()
+    .map(|secret| (secret.id.0, secret.environment))
+    .collect::<HashMap<_, _>>();
+  filter_permitted(ids, |id| {
+    let environments = &environments;
+    async move {
+      let environment = environments
+        .get(&id.0)
+        .context("Secret not found")
+        .status_code(StatusCode::NOT_FOUND)?;
+      ensure_client_secret_permission(client, environment, true)
+        .await?;
+      Ok(id)
+    }
+  })
+  .await
 }
 
 //
@@ -586,17 +612,8 @@ impl Resolve<WriteArgs> for BatchRestoreSecrets {
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    let secrets =
-      query::secret::list_secrets_by_ids(&self.ids).await?;
-    let environments = secrets
-      .iter()
-      .map(|s| s.environment.clone())
-      .collect::<std::collections::HashSet<EnvironmentId>>()
-      .into_iter()
-      .collect::<Vec<_>>();
-    ensure_client_secret_permissions(client, &environments, true)
-      .await?;
-    let restored = restore_all_in_tx(self.ids, |tx, id| {
+    let ids = permitted_secret_ids(client, self.ids).await?;
+    let restored = restore_all_in_tx(ids, |tx, id| {
       Box::pin(query::secret::restore_secret_on(tx, id))
     })
     .await?;

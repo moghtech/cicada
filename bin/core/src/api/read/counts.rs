@@ -1,14 +1,10 @@
-use std::collections::HashSet;
-
 use cicada_client::api::read::{GetCounts, GetCountsResponse};
 use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
-  db::{
-    query::{self, policy::list_policies_for_client},
-    sql::ids_uuid,
-  },
+  db::{query, sql::ids_uuid},
+  permission::{granted_environments, granted_filesystems},
 };
 
 impl Resolve<ReadArgs> for GetCounts {
@@ -25,19 +21,14 @@ impl Resolve<ReadArgs> for GetCounts {
     // the secret mappings of their granted environments, matching
     // ListSecretMappings (a global count would be an oracle
     // against the scoped listing).
-    let filesystems = if client.is_admin_user() {
-      None
-    } else {
-      let ids = list_policies_for_client(client)
-        .await?
-        .into_iter()
-        .flat_map(|p| p.filesystems)
-        .collect::<HashSet<_>>();
-      Some(ids_uuid(&ids.into_iter().collect::<Vec<_>>())?)
-    };
+    let (filesystems, environments) = tokio::try_join!(
+      granted_filesystems(client),
+      granted_environments(client),
+    )?;
+    let filesystems =
+      filesystems.as_deref().map(ids_uuid).transpose()?;
     let granted_environments =
-      crate::api::read::secret_mapping::granted_environments(client)
-        .await?;
+      environments.as_deref().map(ids_uuid).transpose()?;
     let (
       filesystems,
       environments,

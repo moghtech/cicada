@@ -18,8 +18,8 @@ import { timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
-import { Group, List, Text } from "@mantine/core";
-import ConfirmDelete from "@/components/confirm-delete";
+import { Group } from "@mantine/core";
+import BatchDelete from "@/components/batch-delete";
 import { notifications } from "@mantine/notifications";
 import CreateUser from "@/create/user";
 
@@ -46,23 +46,18 @@ export default function UsersPage() {
   const { data } = useRead("ListUsers", params, {
     placeholderData: keepPreviousData,
   });
-  const byId = useMemo(
-    () =>
-      data && Object.fromEntries(data.map((user) => [user.id, user.username])),
-    [data],
-  );
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteUsers", {
     onSuccess: (deleted) => {
       notifications.show({
         message: `Deleted ${deleted.length} user${deleted.length === 1 ? "" : "s"}.`,
         color: "green",
       });
-      inv(["ListUsers"]);
+      inv(["ListUsers"], ["ListGroups"]);
       setSelected({});
     },
   });
   const { mutate: updateUser } = useWrite("UpdateUser", {
-    onSuccess: () => inv(["ListUsers"]),
+    onSuccess: () => inv(["ListUsers"], ["ListGroups"]),
   });
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
@@ -162,27 +157,12 @@ export default function UsersPage() {
       <Group>
         {loginOptions?.local && <CreateUser />}
 
-        <ConfirmDelete
-          name=""
-          entityType={"User" + (selectedIds.length === 1 ? "" : "s")}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
+        <BatchDelete
+          entity="User"
+          items={data}
+          selectedIds={selectedIds}
+          label={(user) => user.username}
+          onDelete={(ids) => batchDelete({ ids })}
         />
 
         <SearchInput value={search} onSearch={setSearch} />

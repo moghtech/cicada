@@ -22,8 +22,7 @@ export default function HomePage() {
       icon: ICONS.Environment,
       path: "/environments",
       count: counts?.environments,
-      description:
-        "Manage secret environments and external secret providers",
+      description: "Manage secret environments and external secret providers",
     },
     {
       title: "Filesystems",

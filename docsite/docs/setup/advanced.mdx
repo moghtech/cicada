@@ -9,6 +9,7 @@ Core and Periphery read configuration from environment variables and config file
 - `CICADA_CONFIG_PATHS` — files or folders to load config from (Core default: `/config`). TOML, JSON, and YAML are all supported.
 - `CICADA_CONFIG_KEYWORDS` — when folders are given, only files matching these wildcard patterns are loaded (default `*config.*`).
 - `CICADA_MERGE_NESTED_CONFIG` / `CICADA_EXTEND_CONFIG_ARRAYS` — control how multiple config files combine (both default `true`).
+- `CICADA_CONFIG_DEBUG=true` (Core only) — print extra logs on startup to debug config loading issues.
 
 A `.env` file in the working directory is also loaded.
 
@@ -32,6 +33,8 @@ google_oauth.enabled = true
 google_oauth.client_id = "..."
 google_oauth.client_secret = "..."
 ```
+
+OIDC has a few extra knobs: `oidc.redirect_host` when the URL users' browsers reach the provider on differs from `oidc.provider` (host only, no path); `oidc.use_full_email = true` to keep the `@domain` in usernames instead of stripping it; `oidc.additional_audiences` for providers that stamp audiences beyond the client id (the `Invalid audiences` error); and `oidc.auto_redirect = true` to send unauthenticated users straight to the provider instead of the login page. For GitHub and Google, `client_id` / `client_secret` can also be written `id` / `secret` (env `CICADA_GITHUB_OAUTH_ID`, `CICADA_GITHUB_OAUTH_SECRET`, and the Google equivalents).
 
 Users can additionally enroll **passkeys** and **TOTP** two-factor from their profile once signed in.
 

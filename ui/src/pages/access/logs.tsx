@@ -11,9 +11,7 @@ import { Badge, Group, MultiSelect, Text, Tooltip } from "@mantine/core";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import DeviceMultiSelector from "@/components/device-multi-selector";
-import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
-import UserMultiSelector from "@/components/user-multi-selector";
+import IdMultiSelector from "@/components/id-multi-selector";
 import { TablePagination } from "@/components/pagination";
 import { useRead, useSetTitle } from "@/lib/hooks";
 import { useListPage } from "@/lib/list";
@@ -334,19 +332,22 @@ export default function LogsPage() {
           }}
           maw={{ base: "100%", xs: 300 }}
         />
-        <UserMultiSelector
+        <IdMultiSelector
+          type="User"
           value={users}
           onChange={setUsers}
           placeholder="All users"
           maw={{ base: "100%", xs: 300 }}
         />
-        <DeviceMultiSelector
+        <IdMultiSelector
+          type="Device"
           value={devices}
           onChange={setDevices}
           placeholder="All devices"
           maw={{ base: "100%", xs: 300 }}
         />
-        <FilesystemMultiSelector
+        <IdMultiSelector
+          type="Filesystem"
           value={filesystems}
           onChange={setFilesystems}
           placeholder="All filesystems"

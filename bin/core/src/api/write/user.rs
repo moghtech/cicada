@@ -1,5 +1,10 @@
-use cicada_client::api::write::{
-  BatchDeleteUsers, CreateUser, DeleteUser, UpdateUser,
+use std::collections::HashSet;
+
+use cicada_client::{
+  api::write::{
+    BatchDeleteUsers, CreateUser, DeleteUser, UpdateUser,
+  },
+  entities::user::UserEntity,
 };
 use mogh_auth_server::AuthImpl;
 use mogh_error::{AddStatusCodeError, StatusCode, anyhow::anyhow};
@@ -7,12 +12,54 @@ use mogh_resolver::Resolve;
 
 use crate::{api::write::WriteArgs, auth::CicadaAuthImpl, db::query};
 
+/// Only a super admin may delete a super admin (as only a super
+/// admin may grant or revoke the flag): FORBIDDEN otherwise.
+fn ensure_super_admin_deletable(
+  caller: &UserEntity,
+  target_super_admin: bool,
+) -> mogh_error::Result<()> {
+  if target_super_admin && !caller.super_admin {
+    return Err(
+      anyhow!("Only a super admin can delete a super admin")
+        .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+  Ok(())
+}
+
+/// Granting the admin / super admin flags is the super admin's
+/// privilege, on creation as on update: FORBIDDEN otherwise.
+fn ensure_can_grant_flags(
+  caller: &UserEntity,
+  admin: Option<bool>,
+  super_admin: Option<bool>,
+) -> mogh_error::Result<()> {
+  if (admin == Some(true) || super_admin == Some(true))
+    && !caller.super_admin
+  {
+    return Err(
+      anyhow!(
+        "Only a super admin can grant the admin or super admin flags"
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+  Ok(())
+}
+
 impl Resolve<WriteArgs> for CreateUser {
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    // Otherwise a plain admin mints a super admin and acts
+    // through it.
+    ensure_can_grant_flags(
+      client.as_user()?,
+      self.admin,
+      self.super_admin,
+    )?;
 
     let password = self.password.unwrap_or_default();
 
@@ -37,11 +84,37 @@ impl Resolve<WriteArgs> for UpdateUser {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    // Make sure user can't un-enable or un-admin themselves
-    if self.id == client.as_user()?.id {
+    let caller = client.as_user()?;
+    if self.id == caller.id {
+      // Users cannot disable themselves or change their own admin
+      // / super admin flags: silently dropped, the rest applies.
       self.enabled = None;
       self.admin = None;
       self.super_admin = None;
+    } else if !caller.super_admin {
+      // Granting and revoking another user's admin / super admin
+      // flags is the super admin's privilege...
+      if self.admin.is_some() || self.super_admin.is_some() {
+        return Err(
+          anyhow!(
+            "Only a super admin can change another user's admin or \
+            super admin flags"
+          )
+          .status_code(StatusCode::FORBIDDEN),
+        );
+      }
+      // ...and so is any edit of a super admin at all: disabling
+      // (or renaming / regrouping) one would otherwise be a
+      // lockout by the back door. The last super admin can only
+      // be demoted or disabled by another super admin, and never
+      // by themselves (self edits strip the flags above).
+      let target = query::user::get_user(&self.id.0).await?;
+      if target.super_admin {
+        return Err(
+          anyhow!("Only a super admin can update a super admin")
+            .status_code(StatusCode::FORBIDDEN),
+        );
+      }
     }
     query::user::update_user(self).await
   }
@@ -55,12 +128,15 @@ impl Resolve<WriteArgs> for DeleteUser {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    if client.as_user()?.id == self.id {
+    let caller = client.as_user()?;
+    if caller.id == self.id {
       return Err(
         anyhow!("User not allowed to delete self")
           .status_code(StatusCode::FORBIDDEN),
       );
     }
+    let target = query::user::get_user(&self.id.0).await?;
+    ensure_super_admin_deletable(caller, target.super_admin)?;
     query::user::delete_user(self.id).await
   }
 }
@@ -73,11 +149,34 @@ impl Resolve<WriteArgs> for BatchDeleteUsers {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    let user = client.as_user()?;
-    query::user::batch_delete_users(
-      // Ensure user doesn't delete self
-      self.ids.into_iter().filter(|id| *id != user.id).collect(),
-    )
-    .await
+    let caller = client.as_user()?;
+    // Ensure user doesn't delete self
+    let ids = self
+      .ids
+      .into_iter()
+      .filter(|id| *id != caller.id)
+      .collect::<Vec<_>>();
+    // Like the other batch deletes, ids the caller cannot delete —
+    // super admins, for a caller who is not one — are filtered out
+    // rather than refusing the batch. Ids matching no user stay
+    // ignored by the delete.
+    let ids = if caller.super_admin {
+      ids
+    } else {
+      let protected = query::user::list_users_by_ids(&ids)
+        .await?
+        .into_iter()
+        .filter(|user| {
+          ensure_super_admin_deletable(caller, user.super_admin)
+            .is_err()
+        })
+        .map(|user| user.id.0)
+        .collect::<HashSet<_>>();
+      ids
+        .into_iter()
+        .filter(|id| !protected.contains(&id.0))
+        .collect()
+    };
+    query::user::batch_delete_users(ids).await
   }
 }

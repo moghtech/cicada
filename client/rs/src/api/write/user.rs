@@ -42,8 +42,12 @@ pub struct CreateUser {
   /// The groups to assign to user
   pub groups: Option<Vec<String>>,
   /// User has full API access as an administrator.
+  /// Only a super admin can create a user with this set.
   pub admin: Option<bool>,
-  /// User can elevate or demote other users admin and super_admin properties.
+  /// User can grant and revoke other users' `admin` and
+  /// `super_admin` flags, and is the only kind of user who can
+  /// edit or delete a super admin.
+  /// Only a super admin can create a user with this set.
   #[serde(default)]
   pub super_admin: Option<bool>,
 }
@@ -72,6 +76,11 @@ pub type CreateUserResponse = UserRecord;
 pub fn update_user() {}
 
 /// Update a user. Response: [UpdateUserResponse].
+///
+/// Requires admin. Users cannot disable themselves or change their
+/// own `admin` / `super_admin` flags (those fields are ignored on
+/// a self update); changing them on another user requires super
+/// admin (403 otherwise).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -91,9 +100,14 @@ pub struct UpdateUser {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
   /// User has full API access as an administrator.
+  /// Only a super admin can change this on another user.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub admin: Option<bool>,
-  /// User can elevate or demote other users admin and super_admin properties.
+  /// User can grant and revoke other users' `admin` and
+  /// `super_admin` flags, and is the only kind of user who can
+  /// edit or delete a super admin (any update of a super admin by
+  /// a plain admin is refused, disabling included).
+  /// Only a super admin can change this on another user.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub super_admin: Option<bool>,
 }

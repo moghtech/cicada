@@ -1,13 +1,12 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import ConfirmDelete from "@/components/confirm-delete";
-import FilesystemMultiSelector from "@/components/filesystem-multi-selector";
-import { EnvironmentMultiSelector } from "@/components/environment-selector";
+import BatchDelete from "@/components/batch-delete";
+import IdMultiSelector from "@/components/id-multi-selector";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { DataTable, EnableSwitch, SearchInput, SortableHeader } from "mogh_ui";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
-import { Group, List, Text, TextInput } from "@mantine/core";
+import { Group, TextInput } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import { useEffect, useMemo, useState } from "react";
@@ -34,29 +33,28 @@ export default function PoliciesPage() {
   const { data } = useRead("ListPolicies", params, {
     placeholderData: keepPreviousData,
   });
-  const byId = useMemo(
-    () => data && Object.fromEntries(data.map((ok) => [ok.id, ok.name])),
-    [data],
-  );
   const { mutateAsync: batchDelete } = useWrite("BatchDeletePolicies", {
     onSuccess: (deleted) => {
       notifications.show({
         message: `Deleted ${deleted.length} ${deleted.length === 1 ? "policy" : "policies"}.`,
         color: "green",
       });
-      inv(["ListPolicies"], ["ListEnvironments"]);
+      inv(["ListPolicies"], ["ListGroups"]);
       setSelected({});
     },
   });
-  const { mutate: updatePolicy } = useWrite("UpdatePolicy", {
-    onSuccess: (policy) => {
-      notifications.show({
-        message: `Updated policy '${policy.name}'.`,
-        color: "green",
-      });
-      inv(["ListPolicies"], ["ListEnvironments"]);
+  const { mutate: updatePolicy, mutateAsync: updatePolicyAsync } = useWrite(
+    "UpdatePolicy",
+    {
+      onSuccess: (policy) => {
+        notifications.show({
+          message: `Updated policy '${policy.name}'.`,
+          color: "green",
+        });
+        inv(["ListPolicies"], ["ListGroups"]);
+      },
     },
-  });
+  );
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
   // rows or selection change.
@@ -74,27 +72,14 @@ export default function PoliciesPage() {
             ),
             id: Types.PolicySortBy.Name,
             accessorKey: "name",
-            cell: ({ row }) => {
-              const [name, setName] = useState(row.original.name);
-              useEffect(() => setName(row.original.name), [row.original.name]);
-              return (
-                <TextInput
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  onBlur={(e) =>
-                    e.target.value &&
-                    e.target.value !== row.original.name &&
-                    updatePolicy({ id: row.original.id, name: e.target.value })
-                  }
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.currentTarget.blur();
-                    }
-                  }}
-                  onClick={(e) => e.stopPropagation()}
-                />
-              );
-            },
+            cell: ({ row }) => (
+              <PolicyNameCell
+                policy={row.original}
+                onRename={(name) =>
+                  updatePolicyAsync({ id: row.original.id, name })
+                }
+              />
+            ),
           },
           {
             header: ({ column }) => (
@@ -130,20 +115,40 @@ export default function PoliciesPage() {
             header: "Environments",
             accessorKey: "environments",
             cell: ({ row }) => (
-              <EnvironmentMultiSelector
-                value={row.original.environments}
-                onChange={(environments) =>
-                  updatePolicy({ id: row.original.id, environments })
-                }
+              <Group
+                gap="sm"
+                wrap="nowrap"
                 onClick={(e) => e.stopPropagation()}
-              />
+              >
+                <IdMultiSelector
+                  type="Environment"
+                  value={row.original.environments}
+                  onChange={(environments) =>
+                    updatePolicy({ id: row.original.id, environments })
+                  }
+                  disabled={row.original.all_environments}
+                  placeholder={
+                    row.original.all_environments
+                      ? "All environments"
+                      : "Select environments"
+                  }
+                />
+                <EnableSwitch
+                  checked={row.original.all_environments}
+                  onCheckedChange={(all_environments) =>
+                    updatePolicy({ id: row.original.id, all_environments })
+                  }
+                  label="All environments"
+                  redDisabled={false}
+                />
+              </Group>
             ),
           },
           {
             header: ({ column }) => (
               <SortableHeader
                 column={column}
-                title="Env Write"
+                title="Secret Write"
                 sortDescFirst
               />
             ),
@@ -164,13 +169,33 @@ export default function PoliciesPage() {
             header: "Filesystems",
             accessorKey: "filesystems",
             cell: ({ row }) => (
-              <FilesystemMultiSelector
-                value={row.original.filesystems}
-                onChange={(filesystems) =>
-                  updatePolicy({ id: row.original.id, filesystems })
-                }
+              <Group
+                gap="sm"
+                wrap="nowrap"
                 onClick={(e) => e.stopPropagation()}
-              />
+              >
+                <IdMultiSelector
+                  type="Filesystem"
+                  value={row.original.filesystems}
+                  onChange={(filesystems) =>
+                    updatePolicy({ id: row.original.id, filesystems })
+                  }
+                  disabled={row.original.all_filesystems}
+                  placeholder={
+                    row.original.all_filesystems
+                      ? "All filesystems"
+                      : "Select filesystems"
+                  }
+                />
+                <EnableSwitch
+                  checked={row.original.all_filesystems}
+                  onCheckedChange={(all_filesystems) =>
+                    updatePolicy({ id: row.original.id, all_filesystems })
+                  }
+                  label="All filesystems"
+                  redDisabled={false}
+                />
+              </Group>
             ),
           },
           {
@@ -204,27 +229,12 @@ export default function PoliciesPage() {
     <>
       <Group>
         <CreatePolicy />
-        <ConfirmDelete
-          name=""
-          entityType={selectedIds.length === 1 ? "Policy" : "Policies"}
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
-          }}
-          disabled={!selectedIds.length}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => (
-                  <List.Item key={id}>{byId?.[id]}</List.Item>
-                ))}
-              </List>
-            </>
-          }
+        <BatchDelete
+          entity="Policy"
+          plural="Policies"
+          items={data}
+          selectedIds={selectedIds}
+          onDelete={(ids) => batchDelete({ ids })}
         />
         <SearchInput value={search} onSearch={setSearch} />
 
@@ -232,5 +242,36 @@ export default function PoliciesPage() {
       </Group>
       {Table}
     </>
+  );
+}
+
+/** The inline rename of a policy row. The draft follows the server
+ * name, and reverts to it when a rename fails. */
+function PolicyNameCell({
+  policy,
+  onRename,
+}: {
+  policy: Types.PolicyRecord;
+  onRename: (name: string) => Promise<unknown>;
+}) {
+  const [name, setName] = useState(policy.name);
+  useEffect(() => setName(policy.name), [policy.name]);
+  return (
+    <TextInput
+      value={name}
+      onChange={(e) => setName(e.target.value)}
+      onBlur={(e) => {
+        const name = e.target.value;
+        if (name && name !== policy.name) {
+          onRename(name).catch(() => setName(policy.name));
+        }
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          e.currentTarget.blur();
+        }
+      }}
+      onClick={(e) => e.stopPropagation()}
+    />
   );
 }

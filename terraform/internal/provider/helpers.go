@@ -7,12 +7,15 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -44,6 +47,94 @@ func configureDataSource(req datasource.ConfigureRequest, diags *diag.Diagnostic
 		return nil
 	}
 	return c
+}
+
+// baseResource holds the client for every resource, with the shared
+// Configure, ImportState (id passthrough) and delete-by-id plumbing.
+// A resource importing by another attribute overrides ImportState.
+type baseResource struct {
+	client *client.Client
+}
+
+func (r *baseResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
+	r.client = configureResource(req, &res.Diagnostics)
+}
+
+func (r *baseResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
+	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+}
+
+// deleteByID sends the `{"id": <state id>}` delete write for Delete
+// (see deleteEntity).
+func (r *baseResource) deleteByID(ctx context.Context, req resource.DeleteRequest, reqType, label string, diags *diag.Diagnostics) {
+	var id types.String
+	diags.Append(req.State.GetAttribute(ctx, path.Root("id"), &id)...)
+	if diags.HasError() {
+		return
+	}
+	deleteEntity(ctx, r.client, reqType, id.ValueString(), label, diags)
+}
+
+// createdAtAttr is the `created_at` schema attribute shared by every
+// resource: fixed once created, so the state value is planned.
+func createdAtAttr() schema.StringAttribute {
+	return schema.StringAttribute{
+		MarkdownDescription: "Creation time (ISO 8601).",
+		Computed:            true,
+		PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+	}
+}
+
+// updatedAtAttr is the `updated_at` schema attribute shared by every
+// resource: any update bumps it, so it plans as unknown.
+func updatedAtAttr() schema.StringAttribute {
+	return schema.StringAttribute{
+		MarkdownDescription: "Last update time (ISO 8601).",
+		Computed:            true,
+	}
+}
+
+// useStateUnlessChanged plans a computed attribute from state (like
+// UseStateForUnknown) unless one of the named string attributes it
+// derives from is changing, in which case the server recomputes it and
+// it stays unknown. A null state value is not planned either: the
+// server may fill it in on the next write.
+type useStateUnlessChanged struct{ deps []string }
+
+func (m useStateUnlessChanged) Description(context.Context) string {
+	return "Keeps the state value unless " + strings.Join(m.deps, " / ") + " changes."
+}
+
+func (m useStateUnlessChanged) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+// keepState reports whether the state value should be planned.
+func (m useStateUnlessChanged) keepState(ctx context.Context, plan tfsdk.Plan, state tfsdk.State, planValue, stateValue, configValue attr.Value, diags *diag.Diagnostics) bool {
+	if state.Raw.IsNull() || stateValue.IsNull() || !planValue.IsUnknown() || configValue.IsUnknown() {
+		return false
+	}
+	for _, dep := range m.deps {
+		var planned, prior types.String
+		diags.Append(plan.GetAttribute(ctx, path.Root(dep), &planned)...)
+		diags.Append(state.GetAttribute(ctx, path.Root(dep), &prior)...)
+		if diags.HasError() || !planned.Equal(prior) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m useStateUnlessChanged) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	if m.keepState(ctx, req.Plan, req.State, req.PlanValue, req.StateValue, req.ConfigValue, &res.Diagnostics) {
+		res.PlanValue = req.StateValue
+	}
+}
+
+func (m useStateUnlessChanged) PlanModifyInt64(ctx context.Context, req planmodifier.Int64Request, res *planmodifier.Int64Response) {
+	if m.keepState(ctx, req.Plan, req.State, req.PlanValue, req.StateValue, req.ConfigValue, &res.Diagnostics) {
+		res.PlanValue = req.StateValue
+	}
 }
 
 // optString returns a *string for a request body: nil when the value is null / unknown.
@@ -129,18 +220,28 @@ func emptyStringSet() types.Set {
 // permRegex validates file permissions: 3 or 4 octal digits.
 var permRegex = regexp.MustCompile(`^[0-7]{3,4}$`)
 
-// permToInt parses an octal permission string for a request body:
-// nil when the value is null / unknown.
-func permToInt(v types.String) *int64 {
+// permToInt parses an octal permission string: nil when the value is
+// null / unknown, an error when it is not octal (permRegex normally
+// rules that out before it gets here).
+func permToInt(v types.String) (*int64, error) {
 	if v.IsNull() || v.IsUnknown() {
-		return nil
+		return nil, nil
 	}
-	// Validated by permRegex, so this cannot fail.
 	i, err := strconv.ParseInt(v.ValueString(), 8, 64)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("%q is not an octal permission: %w", v.ValueString(), err)
 	}
-	return &i
+	return &i, nil
+}
+
+// permBody is permToInt for a request body, reporting a parse error
+// on `perm`.
+func permBody(v types.String, diags *diag.Diagnostics) *int64 {
+	i, err := permToInt(v)
+	if err != nil {
+		diags.AddAttributeError(path.Root("perm"), "Invalid permission", err.Error())
+	}
+	return i
 }
 
 // permString converts an API permission value to an octal string. The prior
@@ -150,7 +251,7 @@ func permString(perm *uint16, prior types.String) types.String {
 	if perm == nil {
 		return types.StringNull()
 	}
-	if p := permToInt(prior); p != nil && *p == int64(*perm) {
+	if p, err := permToInt(prior); err == nil && p != nil && *p == int64(*perm) {
 		return prior
 	}
 	return types.StringValue(fmt.Sprintf("%04o", *perm))
@@ -170,8 +271,9 @@ func (m permSpellingInsensitive) MarkdownDescription(ctx context.Context) string
 }
 
 func (permSpellingInsensitive) PlanModifyString(_ context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
-	state := permToInt(req.StateValue)
-	config := permToInt(req.ConfigValue)
+	// A non-octal config value is left for the regex validator.
+	state, _ := permToInt(req.StateValue)
+	config, _ := permToInt(req.ConfigValue)
 	if state != nil && config != nil && *state == *config {
 		res.PlanValue = req.StateValue
 	}

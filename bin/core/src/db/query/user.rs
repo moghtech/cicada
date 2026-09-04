@@ -157,6 +157,21 @@ pub async fn get_user(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// The users among `ids` (unknown ids are simply absent), for the
+/// batch delete's permission narrowing.
+pub async fn list_users_by_ids(
+  ids: &[UserId],
+) -> mogh_error::Result<Vec<UserRecord>> {
+  sqlx::query("SELECT * FROM users WHERE id = ANY($1)")
+    .bind(ids_uuid(ids)?)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query database for users")?
+    .iter()
+    .map(user_record)
+    .collect()
+}
+
 pub async fn no_users_exist() -> mogh_error::Result<bool> {
   let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
     .fetch_one(pool())

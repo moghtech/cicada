@@ -90,7 +90,15 @@ pub(super) async fn encryption_suite() {
   let missing: Option<Vec<u8>> =
     decrypt_data(&cold.id.0, data.clone(), &ad).await.unwrap();
   assert!(missing.is_none());
-  assert!(encrypt_data(&cold.id.0, b"x", &ad).await.is_err());
+  // Encrypting has no "absent" outcome: the uninitialized key is
+  // a plain error (no status of its own, so 500 at the api), and
+  // it is recognizable as the not-initialized case.
+  let err = encrypt_data(&cold.id.0, b"x", &ad).await.unwrap_err();
+  assert_eq!(
+    err.status,
+    mogh_error::StatusCode::INTERNAL_SERVER_ERROR
+  );
+  assert!(crate::encryption::is_not_initialized(&err));
 
   // Purge the keys (rows and process map) so later suites see an
   // unchanged db.
@@ -486,6 +494,50 @@ pub(super) async fn env_file_suite() {
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   let err = export(user).await.unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+  // A secret whose name env syntax cannot represent (created
+  // outside the env file path) makes the whole export a CONFLICT:
+  // the secret exists, it just cannot round trip, and silently
+  // dropping it would corrupt a later import.
+  let odd =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("ODD=NAME"),
+      environment: env.id.clone(),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  let err = export(admin.clone()).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  query::secret::delete_secret(odd.id.0.clone())
+    .await
+    .unwrap();
+  query::secret::delete_secret(odd.id.0).await.unwrap();
+  export(admin.clone()).await.unwrap();
+
+  // The environment's key awaiting initialization (its material
+  // gone from the process map, as after a restart): the current
+  // values cannot be diffed, so an import is a CONFLICT — never a
+  // spurious rewrite of hidden values — and so is the export.
+  crate::encryption::encryption_keys().remove(&key.id.0);
+  let err =
+    update(admin.clone(), "DB_URL=postgres://db/app3\n", false)
+      .await
+      .unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  let err = export(admin.clone()).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  crate::encryption::encryption_keys()
+    .insert(key.id.0.clone(), [71; 32]);
+  let file = export(admin.clone()).await.unwrap().env_file;
+  assert_eq!(
+    entries(&file),
+    [(
+      "DB_URL".into(),
+      "postgres://db/app2".into(),
+      "The database url".into()
+    )]
+  );
 
   purge_env(&env.id).await;
   purge_key(&key.id).await;

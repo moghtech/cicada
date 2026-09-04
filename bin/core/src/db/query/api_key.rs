@@ -8,7 +8,9 @@ use cicada_client::{
 };
 use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
 
-use crate::db::sql::{id_uuid, ids_uuid};
+use crate::db::sql::{
+  conflict_on_unique_violation, id_uuid, ids_uuid,
+};
 use crate::db::{
   pool,
   row::{api_key_record, api_key_record_no_secret},
@@ -120,10 +122,13 @@ pub async fn create_api_key(
     enabled,
     expires_at => query.expires_at,
   });
+  // Reached from the /auth surface, outside the write dispatcher's
+  // central mapping: a taken name (per user) or key is a conflict.
   insert
     .fetch_created(pool())
     .await
     .context("Failed to create ApiKey on database")
+    .map_err(|e| conflict_on_unique_violation(e.into()))
     .map(|row| api_key_record(&row))?
 }
 

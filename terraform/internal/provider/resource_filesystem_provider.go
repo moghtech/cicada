@@ -38,9 +38,7 @@ var (
 
 func newFilesystemProviderResource() resource.Resource { return &filesystemProviderResource{} }
 
-type filesystemProviderResource struct {
-	client *client.Client
-}
+type filesystemProviderResource struct{ baseResource }
 
 type filesystemProviderModel struct {
 	Id               types.String `tfsdk:"id"`
@@ -145,21 +143,10 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 					"on use so it can be rotated externally. At most one of `credential` / `token_path`.",
 				Optional: true,
 			},
-			"created_at": schema.StringAttribute{
-				MarkdownDescription: "Creation time (ISO 8601).",
-				Computed:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
-			},
-			"updated_at": schema.StringAttribute{
-				MarkdownDescription: "Last update time (ISO 8601).",
-				Computed:            true,
-			},
+			"created_at": createdAtAttr(),
+			"updated_at": updatedAtAttr(),
 		},
 	}
-}
-
-func (r *filesystemProviderResource) Configure(_ context.Context, req resource.ConfigureRequest, res *resource.ConfigureResponse) {
-	r.client = configureResource(req, &res.Diagnostics)
 }
 
 func (r *filesystemProviderResource) Create(ctx context.Context, req resource.CreateRequest, res *resource.CreateResponse) {
@@ -236,14 +223,5 @@ func (r *filesystemProviderResource) Update(ctx context.Context, req resource.Up
 }
 
 func (r *filesystemProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
-	var state filesystemProviderModel
-	res.Diagnostics.Append(req.State.Get(ctx, &state)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	deleteEntity(ctx, r.client, "DeleteFilesystemProvider", state.Id.ValueString(), "filesystem provider", &res.Diagnostics)
-}
-
-func (r *filesystemProviderResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
+	r.deleteByID(ctx, req, "DeleteFilesystemProvider", "filesystem provider", &res.Diagnostics)
 }

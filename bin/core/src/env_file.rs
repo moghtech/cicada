@@ -352,10 +352,11 @@ mod tests {
   #[test]
   fn rejects_unrepresentable_names() {
     for name in ["", " PAD ", "#NAME", "A=B", "NEW\nLINE"] {
-      assert!(
-        serialize([entry(name, "v", "")]).is_err(),
-        "{name:?} should not serialize"
-      );
+      let err = serialize([entry(name, "v", "")])
+        .expect_err(&format!("{name:?} should not serialize"));
+      // The export surfaces it as a CONFLICT: the secret exists,
+      // it just cannot be represented in this format.
+      assert_eq!(err.status, StatusCode::CONFLICT, "{name:?}");
     }
   }
 }

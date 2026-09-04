@@ -1,4 +1,5 @@
 import FilesystemSourceLink from "@/components/filesystem-source-link";
+import BatchDelete from "@/components/batch-delete";
 import ConfirmDelete from "@/components/confirm-delete";
 import {
   Config,
@@ -13,16 +14,7 @@ import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { formatBytes } from "@/lib/format";
 import { ICONS } from "@/lib/icons";
-import {
-  Alert,
-  Badge,
-  Button,
-  Flex,
-  Group,
-  List,
-  Select,
-  Text,
-} from "@mantine/core";
+import { Alert, Badge, Button, Flex, Group, Select, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -124,7 +116,6 @@ const FolderPage = ({
 
   // Drop ids whose nodes are gone from the listing (deleted / moved
   // via the context menu, which doesn't touch the selection state).
-  // The confirm modal's info list renders them by byId lookup.
   const selectedIds = useMemo(
     () => Object.keys(selected).filter((id) => byId?.[id]),
     [selected, byId],
@@ -243,37 +234,23 @@ const FolderPage = ({
               parent={node?.inode ?? 1}
             />
           ))}
-        <ConfirmDelete
-          name=""
-          entityType="Files"
-          note="The files move to the Archive, where they can be restored or permanently deleted."
-          onConfirm={async () => {
-            if (selectedIds.length) {
-              await batchDelete({ ids: selectedIds });
-            }
+        <BatchDelete
+          entity="File"
+          items={children}
+          selectedIds={selectedIds}
+          label={(node) => {
+            const Icon = ICONS[node.kind];
+            return (
+              <Flex align="center" gap="0.4rem">
+                <Icon size="1rem" />
+                <Text fw="bold">{node.name}</Text>
+                <Text opacity={0.6}>({node.kind})</Text>
+              </Flex>
+            );
           }}
-          disabled={managed || !selectedIds.length}
-          info={
-            <>
-              <Text fw="bold" fz="lg">
-                To Delete:
-              </Text>
-              <List>
-                {selectedIds.map((id) => {
-                  const Icon = byId?.[id] && ICONS[byId?.[id].kind];
-                  return (
-                    <List.Item key={id}>
-                      <Flex align="center" gap="0.4rem">
-                        <Icon size="1rem" />
-                        <Text fw="bold">{byId?.[id]?.name}</Text>
-                        <Text opacity={0.6}>({byId?.[id].kind})</Text>
-                      </Flex>
-                    </List.Item>
-                  );
-                })}
-              </List>
-            </>
-          }
+          note="The files move to the Archive, where they can be restored or permanently deleted."
+          onDelete={(ids) => batchDelete({ ids })}
+          disabled={managed}
         />
 
         <TablePagination

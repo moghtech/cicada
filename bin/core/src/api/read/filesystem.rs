@@ -10,7 +10,8 @@ use crate::{
     sql::{Page, Sort},
   },
   permission::{
-    ensure_client_filesystem_permission, list_filesystems_for_client,
+    ensure_client_filesystem_permission, granted_filesystems,
+    list_filesystems_for_client,
   },
 };
 
@@ -55,17 +56,7 @@ impl Resolve<ReadArgs> for ListArchivedFilesystems {
     let page = Page::api(self.limit, self.page);
     // Non admin clients only see archived filesystems their
     // policies grant them.
-    let ids = if client.is_admin_user() {
-      None
-    } else {
-      Some(
-        query::policy::list_policies_for_client(client)
-          .await?
-          .into_iter()
-          .flat_map(|p| p.filesystems)
-          .collect(),
-      )
-    };
+    let ids = granted_filesystems(client).await?;
     query::filesystem::list_archived_filesystems(
       ids,
       &self.terms,

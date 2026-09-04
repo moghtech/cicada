@@ -14,7 +14,7 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 
 - **enabled** — disabled users cannot log in and have no API access. New sign-ups start disabled until an admin enables them (unless `enable_new_users` is set).
 - **admin** — full API access; admins bypass policy checks entirely.
-- **super admin** — can grant and revoke *other* users' admin and super admin flags. Users cannot change their own.
+- **super admin** — can grant and revoke *other* users' admin and super admin flags (on creation or update), and is the only kind of user who can edit or delete a super admin. Users cannot change their own flags.
 
 The first user to sign up on a fresh installation automatically becomes an enabled super admin.
 
@@ -37,9 +37,13 @@ A **policy** grants its groups access to resources:
 | Field | Grants |
 |---|---|
 | `filesystems` | Read access to these filesystems' contents |
+| `all_filesystems` | Read access to *every* filesystem, current and future, bypassing the `filesystems` list |
 | `filesystem_write` | Also create, edit, move, and delete files in them |
 | `environments` | Read secrets in these environments and interpolate them into files |
+| `all_environments` | Read secrets in *every* environment, current and future, bypassing the `environments` list |
 | `secret_write` | Also create, update, and delete secrets in them |
+
+The `all_*` toggles keep the list they bypass, so switching one off restores the previous selection. `filesystem_write` and `secret_write` apply across an `all_*` grant exactly as they do across a list.
 
 Access to secrets is scoped by environment on both axes: a group granted `environments: ["base", "prod"]` without `secret_write` can resolve and read those secrets but never modify them, and no policy combination gives it so much as a listing of secrets in any other environment.
 

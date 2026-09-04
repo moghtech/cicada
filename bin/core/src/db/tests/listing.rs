@@ -592,6 +592,8 @@ pub(super) async fn sorting_suite() {
     ("sort-pol-c", true),
   ] {
     query::policy::create_policy(CreatePolicy {
+      all_filesystems: false,
+      all_environments: false,
       name: String::from(name),
       enabled,
       groups: None,
@@ -1185,4 +1187,184 @@ pub(super) async fn sorting_suite() {
     fp_names(listed(member.client.clone()).await.unwrap()),
     ["sort-fp-a", "sort-fp-b", "sort-fp-c"]
   );
+
+  // ==== archived listings of the admin families ====
+
+  // Archive the a / b rows of each family, then list them with
+  // terms and a page of one: the terms narrow, the whole listing
+  // (limit 0) holds exactly the two, and the pages walk it in the
+  // same order (most recently archived first).
+  let sort_ids = |names: Vec<String>, ids: Vec<String>| {
+    names
+      .into_iter()
+      .zip(ids)
+      .filter(|(name, _)| {
+        name.ends_with("-a") || name.ends_with("-b")
+      })
+      .map(|(_, id)| id)
+      .collect::<Vec<_>>()
+  };
+  let providers = sp::list_all_secret_providers(
+    &[String::from("sort-sp")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  for id in sort_ids(
+    providers.iter().map(|p| p.name.clone()).collect(),
+    providers.iter().map(|p| p.id.0.clone()).collect(),
+  ) {
+    sp::delete_secret_provider(id).await.unwrap();
+  }
+  let providers = kp::list_all_key_providers(
+    &[String::from("sort-kp")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  for id in sort_ids(
+    providers.iter().map(|p| p.name.clone()).collect(),
+    providers.iter().map(|p| p.id.0.clone()).collect(),
+  ) {
+    kp::delete_key_provider(id).await.unwrap();
+  }
+  let providers = fp::list_all_filesystem_providers(
+    &[String::from("sort-fp")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  for id in sort_ids(
+    providers.iter().map(|p| p.name.clone()).collect(),
+    providers.iter().map(|p| p.id.0.clone()).collect(),
+  ) {
+    fp::delete_filesystem_provider(id).await.unwrap();
+  }
+  let keys = query::encryption_key::list_all_encryption_keys(
+    &[String::from("sort-key")],
+    Page::ALL,
+    Default::default(),
+    None,
+  )
+  .await
+  .unwrap();
+  for id in sort_ids(
+    keys.iter().map(|k| k.name.clone()).collect(),
+    keys.iter().map(|k| k.id.0.clone()).collect(),
+  ) {
+    query::encryption_key::delete_encryption_key(id)
+      .await
+      .unwrap();
+  }
+
+  /// Checks one family's archived listing: `list(terms, page)`
+  /// returns the listed names.
+  async fn check_archived(
+    family: &str,
+    term: &str,
+    list: impl AsyncFn(
+      Vec<String>,
+      Option<u32>,
+      Option<u32>,
+    ) -> Vec<String>,
+  ) {
+    let all = list(vec![String::from(term)], Some(0), None).await;
+    let mut sorted = all.clone();
+    sorted.sort();
+    assert_eq!(
+      sorted,
+      [format!("{term}-a"), format!("{term}-b")],
+      "{family}: whole listing"
+    );
+    let first =
+      list(vec![String::from(term)], Some(1), Some(0)).await;
+    let second =
+      list(vec![String::from(term)], Some(1), Some(1)).await;
+    assert_eq!(first.len(), 1, "{family}: first page");
+    assert_eq!(second.len(), 1, "{family}: second page");
+    assert_eq!(
+      [first[0].clone(), second[0].clone()],
+      [all[0].clone(), all[1].clone()],
+      "{family}: paging walks the listing in order"
+    );
+    // A term matching nothing archived (the c row is active).
+    let none = list(vec![format!("{term}-c")], Some(0), None).await;
+    assert!(none.is_empty(), "{family}: active rows never list");
+  }
+  let admin = admin.client.clone();
+  check_archived(
+    "secret providers",
+    "sort-sp",
+    async |terms, limit, page| {
+      cicada_client::api::read::ListArchivedSecretProviders {
+        terms,
+        limit,
+        page,
+      }
+      .resolve(&read_args(admin.clone()))
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|p| p.name)
+      .collect()
+    },
+  )
+  .await;
+  check_archived(
+    "key providers",
+    "sort-kp",
+    async |terms, limit, page| {
+      cicada_client::api::read::ListArchivedKeyProviders {
+        terms,
+        limit,
+        page,
+      }
+      .resolve(&read_args(admin.clone()))
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|p| p.name)
+      .collect()
+    },
+  )
+  .await;
+  check_archived(
+    "filesystem providers",
+    "sort-fp",
+    async |terms, limit, page| {
+      cicada_client::api::read::ListArchivedFilesystemProviders {
+        terms,
+        limit,
+        page,
+      }
+      .resolve(&read_args(admin.clone()))
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|p| p.name)
+      .collect()
+    },
+  )
+  .await;
+  check_archived(
+    "encryption keys",
+    "sort-key",
+    async |terms, limit, page| {
+      cicada_client::api::read::ListArchivedEncryptionKeys {
+        terms,
+        limit,
+        page,
+      }
+      .resolve(&read_args(admin.clone()))
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|k| k.name)
+      .collect()
+    },
+  )
+  .await;
 }

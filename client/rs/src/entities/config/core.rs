@@ -24,7 +24,7 @@ use crate::entities::{
 #[derive(Debug, Clone, Deserialize)]
 pub struct Env {
   /// Specify a custom config path for the core config toml.
-  /// Default: `/config/config.toml`
+  /// Default: `/config`
   #[serde(
     default = "default_core_config_paths",
     alias = "cicada_config_path"

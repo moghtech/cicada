@@ -5,10 +5,10 @@ use crate::{
   api::read::ReadArgs,
   db::{
     query,
-    sql::{Page, Sort},
+    sql::{Page, Sort, ids_uuid},
   },
   permission::{
-    client_secret_access, ensure_client_secret_permission,
+    ensure_client_secret_permission, granted_environments,
   },
 };
 
@@ -21,7 +21,11 @@ impl Resolve<ReadArgs> for ListSecretMappings {
     // Mappings hang off environments: non-admins see exactly the
     // mappings of environments their policies grant, scoped in
     // SQL before paging and terms.
-    let granted = granted_environments(client).await?;
+    let granted = granted_environments(client)
+      .await?
+      .as_deref()
+      .map(ids_uuid)
+      .transpose()?;
     query::secret_mapping::list_all_secret_mappings(
       &self.terms,
       Page::api(self.limit, self.page),
@@ -32,27 +36,6 @@ impl Resolve<ReadArgs> for ListSecretMappings {
     )
     .await
   }
-}
-
-/// The environments the client's policies grant secret reads in,
-/// as database ids — None for admins (no scoping). Shared by the
-/// scoped mapping surfaces (list, counts, search).
-pub(crate) async fn granted_environments(
-  client: &crate::auth::middleware::Client,
-) -> mogh_error::Result<Option<Vec<uuid::Uuid>>> {
-  let access = client_secret_access(client).await?;
-  let Some(read) = access.read else {
-    return Ok(None);
-  };
-  let granted = read
-    .iter()
-    .map(|id| {
-      crate::db::sql::parse_id::<
-        cicada_client::entities::environment::EnvironmentId,
-      >(id)
-    })
-    .collect::<mogh_error::Result<Vec<_>>>()?;
-  Ok(Some(granted))
 }
 
 impl Resolve<ReadArgs> for GetSecretMapping {

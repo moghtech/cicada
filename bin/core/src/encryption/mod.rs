@@ -1,7 +1,9 @@
 //! Application level encryption: master keys ([keys]), the data
 //! envelopes under them ([envelope]), the entity decrypt helpers
-//! ([entities]) and the key rotations ([rotation]). Everything is
-//! re-exported here, so callers use `crate::encryption::*` paths.
+//! ([entities]) and the key rotations ([rotation]). The public
+//! surface is re-exported here explicitly, so callers use
+//! `crate::encryption::<item>` paths; add to the lists below when a
+//! new item needs to be reachable from outside the module.
 
 mod entities;
 mod envelope;
@@ -9,7 +11,23 @@ pub mod key_provider;
 mod keys;
 mod rotation;
 
-pub use entities::*;
-pub use envelope::*;
-pub use keys::*;
-pub use rotation::*;
+pub use entities::{
+  Interpolation, decrypt_checkpoint, decrypt_checkpoints_lossy,
+  decrypt_node, decrypt_nodes_lossy, decrypt_secret,
+  decrypt_secrets_lossy,
+};
+pub use envelope::{
+  decrypt_data, encrypt_data, rotate_encryption_key,
+  rotate_envelope_key,
+};
+#[cfg(test)]
+pub use keys::is_not_initialized;
+pub use keys::{
+  base64url_to_array, convert_encryption_key, encryption_keys,
+  initialize_encryption_keys, verify_master_key,
+};
+pub use rotation::{
+  rotate_environment_encryption_key,
+  rotate_filesystem_encryption_key, rotate_key_contents,
+  rotate_secret_onto_key,
+};

@@ -75,6 +75,34 @@ pub fn resolve_secret_values(
   values
 }
 
+/// The names a mapping can still contribute, in the order given:
+/// those no local secret holds in the mapping's environment or any
+/// later one (later environments win, and within an environment
+/// local beats the chain — see [resolve_secret_values]). A local
+/// secret in an earlier environment does not exclude a name: the
+/// mapping outranks it. Mappings with no residual names are never
+/// queried.
+fn residual_names(
+  names: &[String],
+  environments: &[EnvironmentId],
+  local: &HashMap<(String, String), String>,
+  mapping_environment: &EnvironmentId,
+) -> Vec<String> {
+  let from = environments
+    .iter()
+    .position(|environment| environment == mapping_environment)
+    .unwrap_or(0);
+  names
+    .iter()
+    .filter(|name| {
+      !environments[from..].iter().any(|environment| {
+        local.contains_key(&((*name).clone(), environment.0.clone()))
+      })
+    })
+    .cloned()
+    .collect()
+}
+
 /// The replacement for a captured name that resolved to no value,
 /// per its `:` missing-behavior suffix: `-default` substitutes the
 /// default, `?message` and no suffix record an interpolation error
@@ -230,19 +258,39 @@ pub async fn interpolate_secrets(
   for (mapping, provider) in chains.values().flatten() {
     mappings.insert(&mapping.id.0, (mapping, provider));
   }
-  let secret_names_ref = &secret_names;
+  // Each mapping is asked only for the names it can still decide
+  // (see [residual_names]); one every name resolves locally is
+  // never hit. A mapping that does fail still fails the whole
+  // interpolation: a silently skipped provider would serve the
+  // missing behaviors (or an earlier environment's value) in place
+  // of the values it holds.
   let mapping_values = mappings
     .into_values()
-    .map(|(mapping, provider)| async move {
+    .filter_map(|(mapping, provider)| {
+      let names = residual_names(
+        &secret_names,
+        environments,
+        &local,
+        &mapping.environment,
+      );
+      if names.is_empty() {
+        trace!(
+          id = mapping.id.0,
+          name = mapping.name,
+          "Every name resolves locally, skipping secret mapping"
+        );
+        return None;
+      }
+      Some((mapping, provider, names))
+    })
+    .map(|(mapping, provider, names)| async move {
       trace!(
         id = mapping.id.0,
         name = mapping.name,
         "Resolving names against secret mapping"
       );
       let values = crate::providers::resolve_mapping_names(
-        mapping,
-        provider,
-        secret_names_ref,
+        mapping, provider, &names,
       )
       .await
       .map_err(|e| {
@@ -539,6 +587,59 @@ mod tests {
     assert_eq!(values["C"], "C@p1");
     // Missing everywhere: absent (missing behaviors apply).
     assert!(!values.contains_key("D"));
+  }
+
+  #[test]
+  fn names_satisfied_locally_never_hit_a_mapping() {
+    let environments = envs(&["base", "prod"]);
+    let local = secrets_by_name_environment(
+      vec![secret("A", "prod"), secret("B", "base")],
+      &environments,
+    );
+    let all = names(&["A", "B", "C"]);
+    // A mapping on prod (the last environment): A is local there,
+    // so the mapping is never asked for it; B is local only in the
+    // earlier base, which the mapping outranks; C is unresolved.
+    assert_eq!(
+      residual_names(
+        &all,
+        &environments,
+        &local,
+        &EnvironmentId("prod".into())
+      ),
+      names(&["B", "C"])
+    );
+    // A mapping on base: A (local in the later prod) and B (local
+    // in base itself) are both settled above it.
+    assert_eq!(
+      residual_names(
+        &all,
+        &environments,
+        &local,
+        &EnvironmentId("base".into())
+      ),
+      names(&["C"])
+    );
+    // Every name local: nothing residual, the mapping is skipped.
+    assert!(
+      residual_names(
+        &names(&["A", "B"]),
+        &environments,
+        &local,
+        &EnvironmentId("base".into())
+      )
+      .is_empty()
+    );
+    // Order preserving.
+    assert_eq!(
+      residual_names(
+        &names(&["C", "B"]),
+        &environments,
+        &local,
+        &EnvironmentId("prod".into())
+      ),
+      names(&["C", "B"])
+    );
   }
 
   #[test]

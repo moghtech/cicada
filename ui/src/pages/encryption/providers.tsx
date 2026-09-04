@@ -11,11 +11,11 @@ import {
 } from "@/lib/hooks";
 import { createdAtColumn, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
-import { Badge, Group, List, Text } from "@mantine/core";
+import { Badge, Group, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
 import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
-import ConfirmDelete from "@/components/confirm-delete";
+import BatchDelete from "@/components/batch-delete";
 import { kindLabel } from "@/kinds/key-provider";
 
 const KeyProvidersPage = () => {
@@ -41,11 +41,6 @@ const KeyProvidersPage = () => {
   const { data } = useRead("ListKeyProviders", params, {
     placeholderData: keepPreviousData,
   });
-  const byId = useMemo(
-    () => data && Object.fromEntries(data.map((p) => [p.id, p.name])),
-    [data],
-  );
-
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteKeyProviders", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -129,27 +124,11 @@ const KeyProvidersPage = () => {
       <Group>
         {isAdmin && <CreateKeyProvider />}
         {isAdmin && (
-          <ConfirmDelete
-            name=""
-            entityType={"Key Provider" + (selectedIds.length === 1 ? "" : "s")}
-            onConfirm={async () => {
-              if (selectedIds.length) {
-                await batchDelete({ ids: selectedIds });
-              }
-            }}
-            disabled={!selectedIds.length}
-            info={
-              <>
-                <Text fw="bold" fz="lg">
-                  To Delete:
-                </Text>
-                <List>
-                  {selectedIds.map((id) => (
-                    <List.Item key={id}>{byId?.[id]}</List.Item>
-                  ))}
-                </List>
-              </>
-            }
+          <BatchDelete
+            entity="Key Provider"
+            items={data}
+            selectedIds={selectedIds}
+            onDelete={(ids) => batchDelete({ ids })}
             note="The providers move to the Archive, where they can be restored or permanently deleted. A provider with encryption keys on it cannot be deleted."
           />
         )}

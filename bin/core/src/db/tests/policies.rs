@@ -6,6 +6,8 @@ pub(super) async fn policies_suite(
   let base_env = environment("base").await;
   let prod_env = environment("prod").await;
   let policy = query::policy::create_policy(CreatePolicy {
+    all_filesystems: false,
+    all_environments: false,
     name: String::from("dev-access"),
     enabled: true,
     groups: Some(vec![String::from("devs")]),
@@ -30,6 +32,8 @@ pub(super) async fn policies_suite(
 
   // A None filesystem list leaves the join table untouched
   let updated = query::policy::update_policy(UpdatePolicy {
+    all_filesystems: None,
+    all_environments: None,
     id: policy.id.clone(),
     name: None,
     enabled: None,
@@ -59,12 +63,22 @@ pub(super) async fn policies_suite(
 /// filesystem listing.
 pub(super) async fn permissions_suite() {
   use cicada_client::{
-    api::write::CreateFilesystem, entities::device::DeviceRecord,
+    api::write::{CreateFilesystem, UpdateFilesystem},
+    entities::{
+      device::DeviceRecord,
+      filesystem_provider::{
+        FilesystemProviderId, FilesystemProviderKind,
+      },
+    },
   };
   use mogh_error::StatusCode;
 
   use crate::{
     auth::middleware::Client,
+    db::query::{
+      filesystem::SourceChange, filesystem_provider as fp,
+      filesystem_source as fs_source,
+    },
     encryption::Interpolation,
     permission::{
       client_interpolation, ensure_client_filesystem_permission,
@@ -115,6 +129,8 @@ pub(super) async fn permissions_suite() {
   let env_b = environment("perm-env-b").await;
 
   let policy = query::policy::create_policy(CreatePolicy {
+    all_filesystems: false,
+    all_environments: false,
     name: String::from("perm-policy"),
     enabled: true,
     groups: Some(vec![String::from("perm-devs")]),
@@ -128,6 +144,8 @@ pub(super) async fn permissions_suite() {
   let set_policy = |enabled: Option<bool>,
                     secret_write: Option<bool>| {
     UpdatePolicy {
+      all_filesystems: None,
+      all_environments: None,
       id: policy.id.clone(),
       name: None,
       enabled,
@@ -206,6 +224,118 @@ pub(super) async fn permissions_suite() {
   query::policy::update_policy(set_policy(Some(true), None))
     .await
     .unwrap();
+
+  // all_filesystems / all_environments bypass the lists: the
+  // ungranted filesystem and environment open up, the write flags
+  // still gate writes, the scoped listing goes unscoped, and
+  // unknown interpolation names resolve to nothing, as for admins.
+  let set_all = |all_filesystems: Option<bool>,
+                 all_environments: Option<bool>,
+                 filesystem_write: Option<bool>| {
+    UpdatePolicy {
+      id: policy.id.clone(),
+      name: None,
+      enabled: None,
+      groups: None,
+      filesystems: None,
+      all_filesystems,
+      environments: None,
+      all_environments,
+      filesystem_write,
+      secret_write: None,
+    }
+  };
+  query::policy::update_policy(set_all(
+    Some(true),
+    Some(true),
+    Some(false),
+  ))
+  .await
+  .unwrap();
+  ensure_client_filesystem_permission(&user, fs_b.id.clone(), false)
+    .await
+    .unwrap();
+  let err = ensure_client_filesystem_permission(
+    &device,
+    fs_b.id.clone(),
+    true,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  query::policy::update_policy(set_all(None, None, Some(true)))
+    .await
+    .unwrap();
+  ensure_client_filesystem_permission(&device, fs_b.id.clone(), true)
+    .await
+    .unwrap();
+  // secret_write is on since above: reads and writes everywhere.
+  ensure_client_secret_permission(&user, &env_b, true)
+    .await
+    .unwrap();
+  let unscoped = list_filesystems_for_client(
+    &user,
+    &[],
+    Page::ALL,
+    Default::default(),
+    None,
+  )
+  .await
+  .unwrap();
+  assert!(unscoped.iter().any(|f| f.id.0 == fs_a.id.0));
+  assert!(unscoped.iter().any(|f| f.id.0 == fs_b.id.0));
+  match client_interpolation(
+    &user,
+    true,
+    vec![
+      String::from("perm-env-b"),
+      String::from("perm-no-such-env"),
+    ],
+  )
+  .await
+  .unwrap()
+  {
+    Interpolation::Enabled { environments } => {
+      assert_eq!(
+        environments.iter().map(|e| &e.0).collect::<Vec<_>>(),
+        vec![&env_b.0],
+      );
+    }
+    other => panic!("expected enabled interpolation, got {other:?}"),
+  }
+  // The bypassed lists are kept, and switching the toggles off
+  // restores the previous scope.
+  let record = query::policy::get_policy(policy.id.0.clone())
+    .await
+    .unwrap();
+  assert!(record.all_filesystems && record.all_environments);
+  assert_eq!(
+    record.filesystems.iter().map(|f| &f.0).collect::<Vec<_>>(),
+    vec![&fs_a.id.0]
+  );
+  assert_eq!(
+    record.environments.iter().map(|e| &e.0).collect::<Vec<_>>(),
+    vec![&env_a.0]
+  );
+  query::policy::update_policy(set_all(
+    Some(false),
+    Some(false),
+    None,
+  ))
+  .await
+  .unwrap();
+  let err = ensure_client_filesystem_permission(
+    &user,
+    fs_b.id.clone(),
+    false,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = ensure_client_secret_permission(&user, &env_b, false)
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
 
   // Interpolation: disabled requests skip resolution entirely.
   assert!(matches!(
@@ -304,6 +434,128 @@ pub(super) async fn permissions_suite() {
   assert!(all.iter().any(|f| f.id.0 == fs_a.id.0));
   assert!(all.iter().any(|f| f.id.0 == fs_b.id.0));
 
+  // The scoped listing (list_filesystems_by_ids) honors the same
+  // terms / page / sort / provider filters as the admin one, on
+  // top of the id narrowing: granted both filesystems, terms pick
+  // one, a name-sorted page of one lands on the second, the
+  // descending sort reverses, and the provider filter keeps the
+  // sourced one.
+  query::policy::update_policy(UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    filesystems: Some(vec![fs_a.id.clone(), fs_b.id.clone()]),
+    all_filesystems: None,
+    environments: None,
+    all_environments: None,
+    filesystem_write: None,
+    secret_write: None,
+  })
+  .await
+  .unwrap();
+  let ids = |filesystems: Vec<
+    cicada_client::entities::filesystem::FilesystemRecord,
+  >| {
+    filesystems.into_iter().map(|f| f.id.0).collect::<Vec<_>>()
+  };
+  let name_sort = |desc| Sort {
+    by: cicada_client::entities::filesystem::FilesystemSortBy::Name,
+    desc,
+  };
+  let listed = list_filesystems_for_client(
+    &user,
+    &[String::from("perm-fs-b")],
+    Page::ALL,
+    name_sort(None),
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(ids(listed), [fs_b.id.0.as_str()]);
+  let listed = list_filesystems_for_client(
+    &user,
+    &[],
+    Page { limit: 1, page: 1 },
+    name_sort(None),
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(ids(listed), [fs_b.id.0.as_str()]);
+  let listed = list_filesystems_for_client(
+    &user,
+    &[String::from("perm-fs")],
+    Page::ALL,
+    name_sort(Some(true)),
+    None,
+  )
+  .await
+  .unwrap();
+  assert_eq!(ids(listed), [fs_b.id.0.as_str(), fs_a.id.0.as_str()]);
+  // Source fs_b from a provider, so the provider filter has a hit.
+  let provider = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      id: crate::db::sql::new_id(),
+      name: String::from("perm-fp"),
+      kind: FilesystemProviderKind::Git,
+      endpoint: String::from("https://example.com"),
+      poll_interval_secs: 300,
+      token_path: None,
+      encryption_key: None,
+      credential: None,
+    },
+  )
+  .await
+  .unwrap();
+  query::filesystem::update_filesystem(
+    &UpdateFilesystem {
+      id: fs_b.id.clone(),
+      name: None,
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+      clear_source: None,
+    },
+    SourceChange::Set(fs_source::Source {
+      filesystem: fs_b.id.clone(),
+      provider: provider.id.clone(),
+      repo: String::from("org/perm"),
+      git_ref: None,
+      subpath: String::new(),
+      synced_commit: None,
+    }),
+  )
+  .await
+  .unwrap();
+  let listed = list_filesystems_for_client(
+    &user,
+    &[],
+    Page::ALL,
+    name_sort(None),
+    Some(&provider.id),
+  )
+  .await
+  .unwrap();
+  assert_eq!(ids(listed), [fs_b.id.0.as_str()]);
+  let other_provider = FilesystemProviderId::from_u128(
+    crate::db::sql::new_id().as_u128(),
+  );
+  let listed = list_filesystems_for_client(
+    &user,
+    &[],
+    Page::ALL,
+    name_sort(None),
+    Some(&other_provider),
+  )
+  .await
+  .unwrap();
+  assert!(listed.is_empty());
+
   // Purge the fixtures so later suites see an unchanged db.
   query::policy::delete_policy(policy.id.clone())
     .await
@@ -314,6 +566,10 @@ pub(super) async fn permissions_suite() {
       .unwrap();
     query::filesystem::delete_filesystem(fs).await.unwrap();
   }
+  fp::delete_filesystem_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+  fp::delete_filesystem_provider(provider.id.0).await.unwrap();
   for env in [env_a, env_b] {
     query::environment::delete_environment(env.clone())
       .await
