@@ -6,7 +6,6 @@ import {
   kindInitializable,
   kindProviderKind,
 } from "@/kinds/encryption-key";
-import CheckpointLink from "@/components/checkpoint-link";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import {
@@ -415,17 +414,7 @@ function EncryptionKeyUsage({
         }
       >
         <UsageTable
-          title="Filesystems (filesystem key)"
-          tableKey="enckey-usage-filesystems-v1"
-          data={usage.filesystems}
-          link={(filesystem) => ({
-            to: `/filesystems/${filesystem.id}`,
-            icon: <ICONS.Filesystem size="1rem" />,
-          })}
-        />
-
-        <UsageTable
-          title="Environments (environment key)"
+          title="Environments"
           tableKey="enckey-usage-environments-v1"
           data={usage.environments}
           link={(environment) => ({
@@ -435,83 +424,14 @@ function EncryptionKeyUsage({
         />
 
         <UsageTable
-          title="Files"
-          tableKey="enckey-usage-nodes-v1"
-          data={usage.nodes}
-          link={(node) => ({
-            to: `/filesystems/${node.filesystem}/${node.inode}`,
-            icon:
-              node.kind === Types.NodeKind.Folder ? (
-                <ICONS.Folder size="1rem" />
-              ) : (
-                <ICONS.File size="1rem" />
-              ),
+          title="Filesystems"
+          tableKey="enckey-usage-filesystems-v1"
+          data={usage.filesystems}
+          link={(filesystem) => ({
+            to: `/filesystems/${filesystem.id}`,
+            icon: <ICONS.Filesystem size="1rem" />,
           })}
-          extra={[
-            {
-              header: ({ column }) => (
-                <SortableHeader column={column} title="Filesystem" />
-              ),
-              accessorKey: "filesystem",
-              cell: ({ row }) => (
-                <FilesystemName id={row.original.filesystem} />
-              ),
-            },
-          ]}
         />
-
-        <UsageTable
-          title="Secrets"
-          tableKey="enckey-usage-secrets-v1"
-          data={usage.secrets}
-          link={(secret) => ({
-            to: `/secrets/${secret.id}`,
-            icon: <ICONS.Secret size="1rem" />,
-          })}
-          extra={[
-            {
-              header: ({ column }) => (
-                <SortableHeader column={column} title="Environment" />
-              ),
-              accessorKey: "environment_name",
-            },
-          ]}
-        />
-
-        {usage.checkpoints.length > 0 && (
-          <UsageSection title="Checkpoints" count={usage.checkpoints.length}>
-            <DataTable
-              tableKey="enckey-usage-checkpoints-v1"
-              data={usage.checkpoints}
-              columns={[
-                {
-                  header: ({ column }) => (
-                    <SortableHeader column={column} title="Name" />
-                  ),
-                  accessorKey: "name",
-                  cell: ({ row }) => (
-                    <CheckpointLink
-                      id={row.original.id}
-                      checkpoint={row.original}
-                    />
-                  ),
-                },
-                {
-                  header: "Target",
-                  accessorKey: "target.type",
-                },
-                {
-                  header: ({ column }) => (
-                    <SortableHeader column={column} title="Created At" />
-                  ),
-                  accessorKey: "created_at",
-                  cell: ({ row }) =>
-                    new Date(row.original.created_at).toLocaleString(),
-                },
-              ]}
-            />
-          </UsageSection>
-        )}
 
         <UsageTable
           title="Key Provider Credentials (bootstrapped)"
@@ -683,17 +603,6 @@ function UsageLink({
       {icon}
       {name}
     </Group>
-  );
-}
-
-function FilesystemName({ id }: { id: string }) {
-  const filesystem = useRead("GetFilesystem", { id }).data;
-  return (
-    <UsageLink
-      to={`/filesystems/${id}`}
-      icon={<ICONS.Filesystem size="1rem" />}
-      name={filesystem?.name ?? "Unknown"}
-    />
   );
 }
 
