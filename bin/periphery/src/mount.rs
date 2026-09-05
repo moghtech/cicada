@@ -18,7 +18,8 @@ use crate::{
 };
 
 /// One configured mount of either kind, as loaded into the static
-/// option slices: filesystems (tmpfs / fuse) and environment files.
+/// option slices: filesystems (tmpfs / fuse) and environment mounts
+/// (env file / secret directory).
 #[derive(Clone, Copy)]
 enum Mount {
   Filesystem(&'static FilesystemMountOptions),
@@ -33,7 +34,7 @@ impl Mount {
         format!("filesystem {}", options.name)
       }
       Mount::Environment(options) => {
-        format!("environment file {}", options.name)
+        format!("{} {}", options.format.label(), options.name)
       }
     }
   }

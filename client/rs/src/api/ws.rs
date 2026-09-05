@@ -143,7 +143,8 @@ pub struct MountInfo {
   /// The mounted filesystem (id or name), for filesystem mounts.
   pub filesystem: Option<String>,
   /// The environments (id or name, in application order) the
-  /// mount interpolates with, or serves as an env file.
+  /// mount interpolates with, or serves as an env file / secret
+  /// directory.
   #[serde(default)]
   pub environments: Vec<String>,
   /// How the mount serves its content.
@@ -167,6 +168,9 @@ pub enum MountKind {
   Fuse,
   /// Environments exported as a .env file.
   EnvFile,
+  /// Environments exported as a directory holding one file per
+  /// secret.
+  SecretDir,
 }
 
 /// An invalidation pushed to subscribed devices: something that

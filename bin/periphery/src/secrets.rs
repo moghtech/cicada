@@ -1,7 +1,7 @@
 //! Cheap change detection for secret-dependent mount contents.
 //!
 //! The reads that return secret values (GetEnvironmentEnvFile,
-//! interpolated GetNode) are audited by Core as content reads, so
+//! GetEnvironmentSecrets, interpolated GetNode) are audited by Core as content reads, so
 //! the sync loops only make them when something they depend on
 //! moved: Core's GetEnvironmentsFingerprint hashes the
 //! environments' secret material — the resolved environment ids,

@@ -86,7 +86,7 @@ The connectivity probe (provider create, **Test Provider**) only calls `auth/tok
 Missing capabilities degrade predictably:
 
 - Interpolation and Map mode value reads work with the value capabilities alone.
-- A Path mode mapping without `list` fails environment file exports — and environment file mounts — on its environment, with an error naming the mapping.
+- A Path mode mapping without `list` fails environment exports — and environment mounts, env file or secret directory — on its environment, with an error naming the mapping.
 - Without the change-metadata capabilities, mounts still work but Core reports the environments' fingerprint as volatile: periphery falls back to re-reading contents every reconcile sync (each read audited as a content read), instead of only when something changed. Since the default reconcile interval is `300s`, environments with such unfingerprintable external secrets may want a shorter per-mount `sync=`.
 
 Creating a provider verifies the credentials against the remote store first, and the **Test Provider** action re-checks connectivity any time. Creating a mapping (and **Test Mapping**) verifies the remote location in Map mode by fetching the map and listing its names; in Path mode only authentication is verified — a wrong `path` simply resolves no names.
@@ -103,7 +103,7 @@ Periphery only re-fetches secret contents when something changed: Core exposes a
 
 ## Rotation
 
-Because values are resolved at delivery time, rotating a secret is a single update in Cicada. The change is pushed to every tmpfs and environment file mount interpolating that secret over the device websocket — the new value typically lands within a second — and FUSE mounts serve it on the very next read. Nothing needs to be redeployed or re-provisioned. The exception is a value rotated directly in an external store whose change metadata Cicada cannot fingerprint: that only lands at the mount's reconcile interval (`300s` by default, `sync=` per mount).
+Because values are resolved at delivery time, rotating a secret is a single update in Cicada. The change is pushed to every tmpfs and environment mount (env file or secret directory) interpolating that secret over the device websocket — the new value typically lands within a second — and FUSE mounts serve it on the very next read. Nothing needs to be redeployed or re-provisioned. The exception is a value rotated directly in an external store whose change metadata Cicada cannot fingerprint: that only lands at the mount's reconcile interval (`300s` by default, `sync=` per mount).
 
 ## History and deletion
 

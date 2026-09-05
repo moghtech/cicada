@@ -56,6 +56,7 @@ export type ReadResponses = {
   GetSecretInfo: Types.GetSecretInfoResponse;
   FindSecret: Types.FindSecretResponse;
   GetEnvironmentEnvFile: Types.GetEnvironmentEnvFileResponse;
+  GetEnvironmentSecrets: Types.GetEnvironmentSecretsResponse;
   GetEnvironmentsFingerprint: Types.GetEnvironmentsFingerprintResponse;
   ListArchivedSecrets: Types.ListArchivedSecretsResponse;
 

@@ -485,7 +485,8 @@ pub(super) async fn fingerprint_suite(
 pub(super) async fn env_file_suite() {
   use axum::http::StatusCode;
   use cicada_client::api::{
-    read::GetEnvironmentEnvFile, write::UpdateEnvironmentEnvFile,
+    read::{GetEnvironmentEnvFile, GetEnvironmentSecrets},
+    write::UpdateEnvironmentEnvFile,
   };
   use mogh_resolver::Resolve as _;
 
@@ -524,6 +525,22 @@ pub(super) async fn env_file_suite() {
     .resolve(&read_args(client))
     .await
   };
+  // The structured export of the same environment, as
+  // (name, value, description) in the order served.
+  let export_secrets = |client: crate::auth::middleware::Client| async move {
+    GetEnvironmentSecrets {
+      environments: vec![String::from("envfile-env")],
+      local_only: true,
+    }
+    .resolve(&read_args(client))
+    .await
+    .map(|entries| {
+      entries
+        .into_iter()
+        .map(|e| (e.name, e.value, e.description))
+        .collect::<Vec<_>>()
+    })
+  };
   // Parsed entries as (name, value, description), name ordered.
   let entries = |file: &str| {
     let mut entries = crate::env_file::parse(file)
@@ -558,6 +575,12 @@ pub(super) async fn env_file_suite() {
         "The database url".into()
       ),
     ]
+  );
+  // The structured export serves the same entries, name ordered,
+  // values verbatim.
+  assert_eq!(
+    export_secrets(admin.clone()).await.unwrap(),
+    entries(&file)
   );
   // Feeding the export back is a no-op.
   let res = update(admin.clone(), &file, true).await.unwrap();
@@ -602,8 +625,18 @@ pub(super) async fn env_file_suite() {
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
   let err = update(user.clone(), "X=1\n", false).await.unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  let err = export(user).await.unwrap_err();
+  let err = export(user.clone()).await.unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = export_secrets(user).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = GetEnvironmentSecrets {
+    environments: Vec::new(),
+    local_only: false,
+  }
+  .resolve(&read_args(admin.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
 
   // A secret whose name env syntax cannot represent (created
   // outside the env file path) makes the whole export a CONFLICT:
@@ -636,6 +669,8 @@ pub(super) async fn env_file_suite() {
       .unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);
   let err = export(admin.clone()).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  let err = export_secrets(admin.clone()).await.unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);
   crate::encryption::encryption_keys().insert(
     key.id.0.clone(),

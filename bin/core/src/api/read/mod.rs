@@ -128,6 +128,7 @@ pub(crate) enum ReadRequest {
   GetSecretInfo(GetSecretInfo),
   FindSecret(FindSecret),
   GetEnvironmentEnvFile(GetEnvironmentEnvFile),
+  GetEnvironmentSecrets(GetEnvironmentSecrets),
   GetEnvironmentsFingerprint(GetEnvironmentsFingerprint),
   ListArchivedSecrets(ListArchivedSecrets),
 
@@ -239,23 +240,15 @@ impl ReadRequest {
       // Content reads: the response carries decrypted secret
       // values or file / checkpoint contents.
       GetSecret(r) => AuditTarget::id(Secret, &r.id),
-      // The env file export carries every decrypted secret value
-      // of every listed environment: one record per environment,
-      // by id when the reference is one, by name otherwise.
+      // The environment exports carry every decrypted secret
+      // value of every listed environment: one record per
+      // environment, by id when the reference is one, by name
+      // otherwise.
       GetEnvironmentEnvFile(r) => {
-        use cicada_client::entities::environment::EnvironmentId;
-        return Some(
-          r.environments
-            .iter()
-            .filter_map(|environment| {
-              AuditTarget::id(
-                Environment,
-                &EnvironmentId(environment.clone()),
-              )
-              .or_else(|| AuditTarget::name(Environment, environment))
-            })
-            .collect(),
-        );
+        return Some(environment_targets(&r.environments));
+      }
+      GetEnvironmentSecrets(r) => {
+        return Some(environment_targets(&r.environments));
       }
       FindSecret(r) => {
         return Some(
@@ -282,6 +275,25 @@ impl ReadRequest {
     };
     Some(target.into_iter().collect())
   }
+}
+
+/// Audit targets for an environment export: one per listed
+/// environment, by id when the reference is one, by name
+/// otherwise.
+fn environment_targets(environments: &[String]) -> Vec<AuditTarget> {
+  use cicada_client::entities::environment::EnvironmentId;
+  environments
+    .iter()
+    .filter_map(|environment| {
+      AuditTarget::id(
+        LogTargetKind::Environment,
+        &EnvironmentId(environment.clone()),
+      )
+      .or_else(|| {
+        AuditTarget::name(LogTargetKind::Environment, environment)
+      })
+    })
+    .collect()
 }
 
 pub fn router() -> Router {

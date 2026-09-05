@@ -241,6 +241,68 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub core_public_key: String,
 
+  /// Specify environment mounts: the secrets of one or more
+  /// environments written to a file in `.env` syntax, or to a
+  /// directory holding one file per secret, using
+  /// `environment_names|mount=/path/to/file|uid=$UID|sync=60` syntax.
+  ///
+  /// Before the first `|`, one or more environments (by name or id)
+  /// separated by `,`. They are merged by Core in order, so when
+  /// several hold the same secret name, the later environment wins.
+  /// Entries resolved through the environments' secret mappings are
+  /// included, local secrets taking priority. The device must be
+  /// granted read on every listed environment by a policy.
+  ///
+  /// After the environments, the order of the parameters does not
+  /// matter:
+  /// - `kind` (or `format`): the layout. `env` (default) writes one
+  ///   file in `.env` syntax, secret descriptions as `#` comments
+  ///   above their entries. `dir` writes a directory with one file
+  ///   per secret, named after the secret and holding its value
+  ///   verbatim (no trailing newline, descriptions dropped): the
+  ///   layout of docker secrets and Kubernetes secret volumes.
+  ///   Secrets whose name is not a plain file name (contains `/`,
+  ///   is `.` or `..`) are skipped with a warning.
+  /// - `mount` (or `local`): the file to write, or with `kind=dir`
+  ///   the directory. Relative paths are relative to
+  ///   `$default_mount_root`; when omitted the target is
+  ///   `$default_mount_root/<names joined with '-'>.env`, or
+  ///   `$default_mount_root/<names joined with '-'>/` with
+  ///   `kind=dir`. When the target is not RAM backed (tmpfs), a
+  ///   warning is logged, as the secrets are then written to
+  ///   persistent storage.
+  /// - `uid` / `gid`: owner of the file(s). Defaults to the
+  ///   periphery user, `gid` inherits `uid`.
+  /// - `mode` (or `perm`): octal mode of the file(s), default
+  ///   `0600`. With `kind=dir` the directory gets `0700`, opened
+  ///   to `0750` / `0755` when the mode lets the group / others
+  ///   read the files (eg. `mode=0444` for docker-secrets-like
+  ///   files).
+  /// - `sync` (or `interval`): how often the secrets are
+  ///   re-fetched, like the filesystem `sync` parameter
+  ///   (default: `default_sync_interval`).
+  /// - `clear`: whether the file contents are cleared (truncated)
+  ///   on shutdown, like the filesystem `clear` parameter. Set
+  ///   `clear=false` to keep the secrets available across periphery
+  ///   restarts (default: `true`).
+  ///
+  /// When passing environment mounts through the
+  /// `CICADA_ENVIRONMENTS` env var, separate the specs with `;`
+  /// (or newlines).
+  ///
+  /// Example:
+  ///
+  /// ```toml
+  /// environments = [
+  ///   "env1|mount=app1.env",      # writes env1 secrets to /run/cicada/app1.env
+  ///   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
+  ///   "env4|uid=1000|sync=30",    # /run/cicada/env4.env owned by 1000:1000, re-fetched every 30s
+  ///   "env5|kind=dir|mount=app5", # one file per secret under /run/cicada/app5/
+  /// ]
+  /// ```
+  #[serde(default)]
+  pub environments: Vec<String>,
+
   /// Specify the filesystems to mount using `filesystem_name|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
   ///
   /// After the `filesystem_name`, the order of the parameters does not matter.
@@ -298,51 +360,6 @@ pub struct PeripheryConfig {
   /// ```
   #[serde(default)]
   pub filesystems: Vec<String>,
-
-  /// Specify environment file mounts: the secrets of one or more
-  /// environments written to a file in `.env` syntax, using
-  /// `environment_names|mount=/path/to/file|uid=$UID|sync=60` syntax.
-  ///
-  /// Before the first `|`, one or more environments (by name or id)
-  /// separated by `,`. They are merged by Core in order, so when
-  /// several hold the same secret name, the later environment wins.
-  /// Entries resolved through the environments' secret mappings are
-  /// included, local secrets taking priority. Secret descriptions
-  /// are written as `#` comments above their entries. The device
-  /// must be granted read on every listed environment by a policy.
-  ///
-  /// After the environments, the order of the parameters does not
-  /// matter:
-  /// - `mount` (or `local`): the file to write. Relative paths are
-  ///   relative to `$default_mount_root`; when omitted the file is
-  ///   `$default_mount_root/<names joined with '-'>.env`. When the
-  ///   file is not RAM backed (tmpfs), a warning is logged, as the
-  ///   secrets are then written to persistent storage.
-  /// - `uid` / `gid`: owner of the file. Defaults to the periphery
-  ///   user, `gid` inherits `uid`. The file mode is `0600`.
-  /// - `sync` (or `interval`): how often the file is re-fetched,
-  ///   like the filesystem `sync` parameter
-  ///   (default: `default_sync_interval`).
-  /// - `clear`: whether the file contents are cleared (truncated)
-  ///   on shutdown, like the filesystem `clear` parameter. Set
-  ///   `clear=false` to keep the secrets available across periphery
-  ///   restarts (default: `true`).
-  ///
-  /// When passing environment file mounts through the
-  /// `CICADA_ENVIRONMENTS` env var, separate the specs with `;`
-  /// (or newlines).
-  ///
-  /// Example:
-  ///
-  /// ```toml
-  /// environments = [
-  ///   "env1|mount=app1.env",      # writes env1 secrets to /run/cicada/app1.env
-  ///   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
-  ///   "env4|uid=1000|sync=30",    # /run/cicada/env4.env owned by 1000:1000, re-fetched every 30s
-  /// ]
-  /// ```
-  #[serde(default)]
-  pub environments: Vec<String>,
 
   /// The reconcile interval for tmpfs and environment file mounts
   /// which do not specify their own `sync` parameter: the maximum

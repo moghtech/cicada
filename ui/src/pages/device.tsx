@@ -159,7 +159,9 @@ export default function DevicePage() {
                       <Badge variant="outline" color="gray" size="sm">
                         {row.original.kind === "EnvFile"
                           ? "Env File"
-                          : row.original.kind}
+                          : row.original.kind === "SecretDir"
+                            ? "Secret Dir"
+                            : row.original.kind}
                       </Badge>
                     ),
                   },

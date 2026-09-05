@@ -81,6 +81,11 @@ export enum MountKind {
 	Fuse = "Fuse",
 	/** Environments exported as a .env file. */
 	EnvFile = "EnvFile",
+	/**
+	 * Environments exported as a directory holding one file per
+	 * secret.
+	 */
+	SecretDir = "SecretDir",
 }
 
 /**
@@ -92,7 +97,8 @@ export interface MountInfo {
 	filesystem?: string;
 	/**
 	 * The environments (id or name, in application order) the
-	 * mount interpolates with, or serves as an env file.
+	 * mount interpolates with, or serves as an env file / secret
+	 * directory.
 	 */
 	environments?: string[];
 	/** How the mount serves its content. */
@@ -1531,6 +1537,22 @@ export type GetEncryptionKeyResponse = EncryptionKeyEntity;
 
 /** Response for [GetEnvironment]. */
 export type GetEnvironmentResponse = EnvironmentRecord;
+
+/** One merged entry of [GetEnvironmentSecrets]. */
+export interface EnvironmentSecretEntry {
+	/** The secret name. */
+	name: string;
+	/** The secret value, verbatim. */
+	value: string;
+	/**
+	 * The secret's description, or for a mapping resolved entry a
+	 * note naming the mapping.
+	 */
+	description: string;
+}
+
+/** Response for [GetEnvironmentSecrets]. */
+export type GetEnvironmentSecretsResponse = EnvironmentSecretEntry[];
 
 /** Response for [GetFilesystemProvider]. */
 export type GetFilesystemProviderResponse = FilesystemProviderRecord;
@@ -3467,6 +3489,33 @@ export interface GetEnvironmentEnvFile {
 export interface GetEnvironmentEnvFileResponse {
 	/** The environments' secrets in .env syntax. */
 	env_file: string;
+}
+
+/**
+ * Export the merged secrets of one or more environments as
+ * structured entries, one per secret name, ordered by name: the
+ * same merge as [GetEnvironmentEnvFile] (mapping entries
+ * included, local secrets outranking them, later environments
+ * winning collisions) without the `.env` rendering, so values
+ * arrive verbatim. For consumers that deliver secrets as
+ * individual files (the periphery secret directory mount) or
+ * otherwise need name / value pairs rather than a dotenv file.
+ * Audited as a content read of every listed environment, like
+ * the env file export. Response: [GetEnvironmentSecretsResponse].
+ */
+export interface GetEnvironmentSecrets {
+	/**
+	 * The environments to export, each by id or name, applied in
+	 * order: later environments win on secret name collisions.
+	 * Must not be empty.
+	 */
+	environments: string[];
+	/**
+	 * Only export the environments' local secrets, leaving out
+	 * entries resolved through their secret mappings.
+	 * Default: `false`.
+	 */
+	local_only?: boolean;
 }
 
 /**
@@ -5980,6 +6029,7 @@ export type ReadRequest =
 	| { type: "GetSecretInfo", params: GetSecretInfo }
 	| { type: "FindSecret", params: FindSecret }
 	| { type: "GetEnvironmentEnvFile", params: GetEnvironmentEnvFile }
+	| { type: "GetEnvironmentSecrets", params: GetEnvironmentSecrets }
 	| { type: "GetEnvironmentsFingerprint", params: GetEnvironmentsFingerprint }
 	| { type: "ListArchivedSecrets", params: ListArchivedSecrets }
 	| { type: "ListSecretMappings", params: ListSecretMappings }

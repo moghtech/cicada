@@ -28,7 +28,7 @@ mod push;
 
 pub use base::base_file_path;
 pub(crate) use fs::{
-  Dir, Kind, truncate_file, write_preserving_inode,
+  Dir, Kind, set_owner_perm, truncate_file, write_preserving_inode,
 };
 
 use fetch::ContentCache;

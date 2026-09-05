@@ -244,6 +244,68 @@ pub struct GetEnvironmentEnvFileResponse {
 #[cfg(feature = "utoipa")]
 #[utoipa::path(
   post,
+  path = "/read/GetEnvironmentSecrets",
+  description = "Export the merged secrets of one or more environments as structured entries",
+  request_body(content = GetEnvironmentSecrets),
+  responses(
+    (status = 200, description = "The merged entries", body = GetEnvironmentSecretsResponse),
+    (status = 404, description = "Failed to find an environment", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror),
+  ),
+)]
+pub fn get_environment_secrets() {}
+
+/// Export the merged secrets of one or more environments as
+/// structured entries, one per secret name, ordered by name: the
+/// same merge as [GetEnvironmentEnvFile] (mapping entries
+/// included, local secrets outranking them, later environments
+/// winning collisions) without the `.env` rendering, so values
+/// arrive verbatim. For consumers that deliver secrets as
+/// individual files (the periphery secret directory mount) or
+/// otherwise need name / value pairs rather than a dotenv file.
+/// Audited as a content read of every listed environment, like
+/// the env file export. Response: [GetEnvironmentSecretsResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetEnvironmentSecretsResponse)]
+#[error(mogh_error::Error)]
+pub struct GetEnvironmentSecrets {
+  /// The environments to export, each by id or name, applied in
+  /// order: later environments win on secret name collisions.
+  /// Must not be empty.
+  pub environments: Vec<String>,
+  /// Only export the environments' local secrets, leaving out
+  /// entries resolved through their secret mappings.
+  /// Default: `false`.
+  #[serde(default)]
+  pub local_only: bool,
+}
+
+/// Response for [GetEnvironmentSecrets].
+#[typeshare]
+pub type GetEnvironmentSecretsResponse = Vec<EnvironmentSecretEntry>;
+
+/// One merged entry of [GetEnvironmentSecrets].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct EnvironmentSecretEntry {
+  /// The secret name.
+  pub name: String,
+  /// The secret value, verbatim.
+  pub value: String,
+  /// The secret's description, or for a mapping resolved entry a
+  /// note naming the mapping.
+  pub description: String,
+}
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
   path = "/read/GetEnvironmentsFingerprint",
   description = "Cheap change detection over environments' secret material, remote mappings included",
   request_body(content = GetEnvironmentsFingerprint),

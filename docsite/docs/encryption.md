@@ -151,7 +151,7 @@ Both use the same 32-byte master key, so switching cipher never touches the key 
 
 Loaded master keys, unwrapped data keys, decrypted file and secret contents, provider credentials and the values fetched from remote stores are all held in buffers that are **wiped when they are dropped** (via `zeroize`), and never appear in log output. A master key lives in exactly one buffer for the whole process, shared by reference, so uninitializing it (or archiving its key) wipes the material as soon as the last request using it completes. Plaintext stays wrapped through interpolation and env file assembly, and is only handed over unwrapped where it becomes an API response body.
 
-Periphery does the same for what it holds long term: the merged env file kept in memory for an environment file mount (to repair the file without a fetch) and the contents snapshot behind each open file on a FUSE mount are wiped when refreshed, closed or dropped. What Periphery has already written to a tmpfs, and what the kernel keeps in its page cache after a read, are the host's to protect.
+Periphery does the same for what it holds long term: the merged secrets kept in memory for an environment mount, env file or secret directory (to repair the files without a fetch) and the contents snapshot behind each open file on a FUSE mount are wiped when refreshed, closed or dropped. What Periphery has already written to a tmpfs, and what the kernel keeps in its page cache after a read, are the host's to protect.
 
 This protects against secrets lingering in freed memory on the Core and Periphery hosts. It does not protect a process image taken while a request is in flight: keep swap encrypted or disabled and core dumps off, exactly as you would for any process that decrypts data.
 

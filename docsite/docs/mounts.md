@@ -69,7 +69,7 @@ With `rw=true`, local changes are pushed back to Cicada on each sync — turning
 
 ## Environment file mounts
 
-Besides filesystems, Periphery can keep the secrets of one or more [environments](./secrets.md) written to a single file in `.env` syntax — for `env_file:` in compose, systemd `EnvironmentFile=`, or anything else that reads dotenv files. Environment file mounts are declared in the `environments` config field (or the `CICADA_ENVIRONMENTS` env var, specs separated by `;` or newlines):
+Besides filesystems, Periphery can keep the secrets of one or more [environments](./secrets.md) written to a single file in `.env` syntax — for `env_file:` in compose, systemd `EnvironmentFile=`, or anything else that reads dotenv files — or, with `kind=dir`, to a [directory with one file per secret](#secret-directory-mounts). Environment mounts are declared in the `environments` config field (or the `CICADA_ENVIRONMENTS` env var, specs separated by `;` or newlines):
 
 ```toml
 environments = [
@@ -83,13 +83,31 @@ A spec starts with one or more environments (name or id, `,`- or `+`-separated) 
 
 | Parameter | Aliases | Default | Meaning |
 |---|---|---|---|
-| `mount=` | `local=` | `$default_mount_root/<names joined with '-'>.env` | The file to write. Relative paths resolve under `$default_mount_root`. |
-| `uid=` / `gid=` | | periphery user / same as `uid` | Owner of the file. The file mode is always `0600`. |
+| `kind=` | `format=` | `env` | The layout: `env` for one `.env` file, `dir` for a [secret directory](#secret-directory-mounts). |
+| `mount=` | `local=` | `$default_mount_root/<names joined with '-'>.env` | The file to write (the directory, with `kind=dir`, defaulting to `$default_mount_root/<names joined with '-'>/`). Relative paths resolve under `$default_mount_root`. |
+| `uid=` / `gid=` | | periphery user / same as `uid` | Owner of the file(s). |
+| `mode=` | `perm=` | `0600` | Octal mode of the file(s), e.g. `0644`. |
 | `sync=` | `interval=` | `default_sync_interval` (`300s`) | Reconcile interval, same syntax and semantics as filesystem `sync=` (changes normally arrive pushed). |
 | `transport=` | | `default_transport` (`ws`) | `ws` or `http`, like the filesystem `transport=` parameter. |
-| `clear=` | | `true` | Truncate the file on Periphery shutdown; `clear=false` keeps the secrets available across restarts. |
+| `clear=` | | `true` | Truncate the file(s) on Periphery shutdown; `clear=false` keeps the secrets available across restarts. |
 
 The file is written atomically (temp file + rename) and, like tmpfs mounts, updated in place so bind mounts of it stay valid. Keep the target under a tmpfs — Periphery warns when it isn't, since the secrets are then written to persistent storage. Like tmpfs syncing, changes arrive pushed over the websocket, and the file is only re-fetched when the environments' secret material actually changed.
+
+### Secret directory mounts
+
+`kind=dir` writes the same merged secrets as a **directory with one file per secret** — each file is named after the secret and holds its value verbatim (no trailing newline added), the layout docker secrets (`/run/secrets/<name>`) and Kubernetes secret volumes use. Anything that reads a secret from a file path works unchanged: compose `secrets:` with `file:` entries, `*_FILE` env vars (`POSTGRES_PASSWORD_FILE=/run/cicada/app/POSTGRES_PASSWORD`), or an application walking the directory.
+
+```toml
+environments = [
+  "app|kind=dir",                              # /run/cicada/app/<SECRET_NAME>, one file per secret
+  "base,prod|kind=dir|mount=/run/secrets",     # merged, prod winning collisions, at docker's default path
+  "app|kind=dir|mount=app|uid=1000|mode=0444", # readable by anyone (docker-secrets style), owned by 1000
+]
+```
+
+Every sync brings the directory to hold exactly the current secrets: removed secrets have their files deleted, and stale entries of another kind (a subdirectory, a symlink) are removed. Files are rewritten in place through their inode, so a container bind mounting an individual file (`-v /run/cicada/app/DB_PASSWORD:/run/secrets/db_password:ro`) keeps seeing updates; mounting the whole directory picks up added and removed secrets too. A rotation touching several secrets is not atomic across files — a reader can briefly see one secret updated and another not yet. Secret descriptions have no place in this layout and are dropped. A secret whose name is not a plain file name (it contains `/`, or is `.` or `..`) is skipped with a warning.
+
+The directory is created with mode `0700`, opened to `0750` / `0755` when `mode=` lets the group / others read the files. On shutdown (`clear=true`) the files are truncated in place, like tmpfs mounts. Since the directory is emptied of anything that is not a current secret, an absolute `mount=` outside `default_mount_root` is refused at startup when it already holds subdirectories or symlinks — things this mount never creates, so the path most likely belongs to something else. Point it at an empty directory, or one holding only a previous run's secret files.
 
 ## Local file permissions
 

@@ -537,22 +537,123 @@ pub fn preliminary_mount_infos()
   mounts
 }
 
-/// An environment file mount: the merged secrets of one or
-/// more environments, kept written to a file in `.env` syntax.
+/// How an environment mount lays its secrets out on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentFormat {
+  /// One file in `.env` syntax holding every secret.
+  EnvFile,
+  /// A directory holding one file per secret, named after the
+  /// secret and containing its value verbatim: the layout of
+  /// docker secrets and Kubernetes secret volumes.
+  Dir,
+}
+
+impl EnvironmentFormat {
+  /// The default file mode: `0600` for the env file (one file
+  /// carrying every secret), the same for each secret file.
+  pub const DEFAULT_MODE: u32 = 0o600;
+
+  /// Lowercase label for logs, eg. `environment file`.
+  pub fn label(self) -> &'static str {
+    match self {
+      EnvironmentFormat::EnvFile => "environment file",
+      EnvironmentFormat::Dir => "secret directory",
+    }
+  }
+
+  /// Sentence case label for logs, eg. `Environment file`.
+  pub fn title(self) -> &'static str {
+    match self {
+      EnvironmentFormat::EnvFile => "Environment file",
+      EnvironmentFormat::Dir => "Secret directory",
+    }
+  }
+}
+
+impl From<EnvironmentFormat> for cicada_client::api::ws::MountKind {
+  fn from(format: EnvironmentFormat) -> Self {
+    match format {
+      EnvironmentFormat::EnvFile => {
+        cicada_client::api::ws::MountKind::EnvFile
+      }
+      EnvironmentFormat::Dir => {
+        cicada_client::api::ws::MountKind::SecretDir
+      }
+    }
+  }
+}
+
+impl FromStr for EnvironmentFormat {
+  type Err = anyhow::Error;
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    match s.to_ascii_lowercase().as_str() {
+      "env" | "envfile" | "env-file" | "env_file" | "file" => {
+        Ok(EnvironmentFormat::EnvFile)
+      }
+      "dir" | "directory" | "files" | "secrets" => {
+        Ok(EnvironmentFormat::Dir)
+      }
+      other => Err(anyhow!(
+        "Unexpected environment mount kind: {other} | expected env or dir"
+      )),
+    }
+  }
+}
+
+/// The `kind=` (or `format=`) parameter of an environment spec.
+/// Default: env file.
+fn parse_environment_format(
+  kv_map: &HashMap<&str, &str>,
+) -> anyhow::Result<EnvironmentFormat> {
+  kv_map
+    .get("kind")
+    .or(kv_map.get("format"))
+    .map(|kind| kind.parse())
+    .unwrap_or(Ok(EnvironmentFormat::EnvFile))
+}
+
+/// The `mode=` (or `perm=`) parameter: the octal mode of the
+/// written file(s), eg. `0644` or `0o444`. Falls back to `0600`
+/// with a warning on a value that does not parse; set-id and
+/// sticky bits are rejected the same way.
+fn parse_file_mode(kv_map: &HashMap<&str, &str>) -> u32 {
+  let Some(mode) = kv_map.get("mode").or(kv_map.get("perm")) else {
+    return EnvironmentFormat::DEFAULT_MODE;
+  };
+  match u32::from_str_radix(mode.trim_start_matches("0o"), 8) {
+    Ok(parsed) if parsed <= 0o777 => parsed,
+    _ => {
+      warn!(
+        "Invalid mount spec parameter mode={mode} (expected an octal mode like 0644) | using {:04o}",
+        EnvironmentFormat::DEFAULT_MODE
+      );
+      EnvironmentFormat::DEFAULT_MODE
+    }
+  }
+}
+
+/// An environment mount: the merged secrets of one or more
+/// environments, kept written to a file in `.env` syntax or to a
+/// directory holding one file per secret (see [EnvironmentFormat]).
 /// See the `environments` field of the periphery config.
 #[derive(Debug, Clone)]
 pub struct EnvironmentMountOptions {
   /// Display name for logs: the environments as configured,
   /// joined with `,`.
   pub name: String,
-  /// The environments merged into the file, each by name or id,
+  /// The environments merged into the mount, each by name or id,
   /// passed to Core in order: later environments win on secret
   /// name collisions.
   pub environments: Vec<String>,
-  /// The file the merged env file is written to.
+  /// The layout the secrets are written in.
+  pub format: EnvironmentFormat,
+  /// The file the merged env file is written to, or the
+  /// directory the secret files are written into.
   pub local_mountpoint: PathBuf,
   pub uid: Option<u32>,
   pub gid: Option<u32>,
+  /// The mode of the written file(s), default `0600`.
+  pub file_mode: u32,
   /// How often the file is re-fetched from Core.
   pub sync_interval: Duration,
   /// Whether the file contents are cleared (truncated) on shutdown.
@@ -582,14 +683,21 @@ impl EnvironmentMountOptions {
     }
 
     let kv_map = parse_kv_map(rest);
+    let format = parse_environment_format(&kv_map)?;
 
     // Relative mountpoints resolve under the mount root. Without a
-    // mountpoint, the file is named after the environments.
+    // mountpoint, the file (or directory) is named after the
+    // environments.
     let root = &periphery_config().default_mount_root;
     let local_mountpoint =
       match kv_map.get("mount").or(kv_map.get("local")) {
         Some(mount) => root.join(validate_relative_mount(mount)?),
-        None => root.join(format!("{}.env", environments.join("-"))),
+        None => match format {
+          EnvironmentFormat::EnvFile => {
+            root.join(format!("{}.env", environments.join("-")))
+          }
+          EnvironmentFormat::Dir => root.join(environments.join("-")),
+        },
       };
 
     let (uid, gid) = parse_uid_gid(&kv_map);
@@ -597,9 +705,11 @@ impl EnvironmentMountOptions {
     Ok(EnvironmentMountOptions {
       name: environments.join(","),
       environments,
+      format,
       local_mountpoint,
       uid,
       gid,
+      file_mode: parse_file_mode(&kv_map),
       sync_interval: parse_sync_interval(&kv_map),
       clear_on_shutdown: parse_clear_on_shutdown(&kv_map),
       transport: parse_transport(&kv_map),
@@ -611,7 +721,7 @@ impl EnvironmentMountOptions {
     cicada_client::api::ws::MountInfo {
       filesystem: None,
       environments: self.environments.clone(),
-      kind: cicada_client::api::ws::MountKind::EnvFile,
+      kind: self.format.into(),
       mountpoint: self.local_mountpoint.display().to_string(),
       rw: false,
     }
@@ -931,5 +1041,58 @@ mod tests {
 
     assert!(EnvironmentMountOptions::parse("").is_err());
     assert!(EnvironmentMountOptions::parse("|mount=x.env").is_err());
+  }
+
+  #[test]
+  fn parses_secret_directory_specs() {
+    let root = periphery_config().default_mount_root.clone();
+
+    let options = EnvironmentMountOptions::parse("env1").unwrap();
+    assert_eq!(options.format, EnvironmentFormat::EnvFile);
+    assert_eq!(options.file_mode, 0o600);
+    assert_eq!(
+      options.mount_info().kind,
+      cicada_client::api::ws::MountKind::EnvFile
+    );
+
+    // Default directory: the joined names, no extension.
+    let options =
+      EnvironmentMountOptions::parse("base,prod|kind=dir").unwrap();
+    assert_eq!(options.format, EnvironmentFormat::Dir);
+    assert_eq!(options.local_mountpoint, root.join("base-prod"));
+    assert_eq!(options.file_mode, 0o600);
+    assert_eq!(
+      options.mount_info().kind,
+      cicada_client::api::ws::MountKind::SecretDir
+    );
+
+    let options = EnvironmentMountOptions::parse(
+      "env1|format=Directory|mount=app1|mode=0644|uid=1000",
+    )
+    .unwrap();
+    assert_eq!(options.format, EnvironmentFormat::Dir);
+    assert_eq!(options.local_mountpoint, root.join("app1"));
+    assert_eq!(options.file_mode, 0o644);
+    assert_eq!(options.uid, Some(1000));
+
+    // mode= applies to the env file too, and accepts the 0o form.
+    let options =
+      EnvironmentMountOptions::parse("env1|mode=0o640").unwrap();
+    assert_eq!(options.format, EnvironmentFormat::EnvFile);
+    assert_eq!(options.file_mode, 0o640);
+
+    // Invalid modes fall back to the default rather than failing.
+    let options =
+      EnvironmentMountOptions::parse("env1|kind=dir|mode=rwx")
+        .unwrap();
+    assert_eq!(options.file_mode, 0o600);
+    let options =
+      EnvironmentMountOptions::parse("env1|kind=dir|mode=4755")
+        .unwrap();
+    assert_eq!(options.file_mode, 0o600);
+
+    assert!(
+      EnvironmentMountOptions::parse("env1|kind=fuse").is_err()
+    );
   }
 }

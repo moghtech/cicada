@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use cicada_client::api::read::{
-  FindSecret, GetEnvironmentEnvFile, GetEnvironmentEnvFileResponse,
+  EnvironmentSecretEntry, FindSecret, GetEnvironmentEnvFile,
+  GetEnvironmentEnvFileResponse, GetEnvironmentSecrets,
   GetEnvironmentsFingerprint, GetEnvironmentsFingerprintResponse,
   GetSecret, GetSecretInfo, ListArchivedSecrets, ListSecrets,
 };
@@ -174,109 +175,155 @@ impl Resolve<ReadArgs> for GetEnvironmentEnvFile {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if self.environments.is_empty() {
-      return Err(
-        anyhow!("No environments given")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-    let environments =
-      resolve_permitted_environments(client, &self.environments)
-        .await?;
-    let chains = if self.local_only {
-      HashMap::new()
-    } else {
-      query::secret_mapping::mappings_for_environments(
-        &environments
-          .iter()
-          .map(|environment| environment.id.clone())
-          .collect::<Vec<_>>(),
-      )
-      .await?
-    };
-    let mut sources = Vec::with_capacity(environments.len());
-    for environment in &environments {
-      // The mapping chain in ascending position order, one entry
-      // list per mapping.
-      let mut chain_entries = Vec::new();
-      if let Some(chain) = chains.get(&environment.id.0) {
-        for (mapping, provider) in chain {
-          let values =
-            crate::secret_providers::fetch_mapping_entries(
-              mapping, provider,
-            )
-            .await
-            .map_err(|e| {
-              e.error.context(format!(
-                "Secret mapping '{}' failed to enumerate",
-                mapping.name
-              ))
-            })?;
-          let mut entries = Vec::with_capacity(values.len());
-          for (name, value) in values {
-            // Remote stores allow names env syntax cannot round
-            // trip; one such name must not fail the whole export.
-            if !crate::env_file::representable_name(&name) {
-              warn!(
-                "Skipping entry {name:?} from secret mapping '{}': not representable in env file syntax",
-                mapping.name
-              );
-              continue;
-            }
-            entries.push(EnvFileEntry {
-              name,
-              value: into_plain(value),
-              description: format!(
-                "via secret mapping '{}'",
-                mapping.name
-              ),
-            });
-          }
-          chain_entries.push(entries);
-        }
-      }
-      let secrets =
-        query::secret::list_environment_secrets(&environment.id)
-          .await?;
-      let mut locals = Vec::with_capacity(secrets.len());
-      for secret in secrets {
-        let secret = decrypt_secret(secret).await?;
-        // Decrypt strictly: silently exporting a secret without
-        // its value (its encryption key awaiting initialization)
-        // would corrupt a later import round trip, and write
-        // empty values into mounted env files.
-        let Some(value) = secret.data else {
-          return Err(
-            anyhow!(
-              "Encryption key not initialized for secret '{}' in environment '{}'",
-              secret.name,
-              environment.name
-            )
-            .status_code(StatusCode::CONFLICT),
-          );
-        };
-        locals.push(EnvFileEntry {
-          name: secret.name,
-          value,
-          description: secret.description,
-        });
-      }
-      sources.push((chain_entries, locals));
-    }
-    let merged = merge_entries(sources);
-    // The same (LOWER(name), name) order a single environment's
-    // secrets list uses.
-    let mut entries = merged.into_values().collect::<Vec<_>>();
-    entries.sort_by(|a, b| {
-      a.name
-        .to_lowercase()
-        .cmp(&b.name.to_lowercase())
-        .then_with(|| a.name.cmp(&b.name))
-    });
+    let entries = merged_environment_entries(
+      client,
+      &self.environments,
+      self.local_only,
+    )
+    .await?;
     Ok(GetEnvironmentEnvFileResponse {
       env_file: crate::env_file::serialize(entries)?,
     })
   }
+}
+
+impl Resolve<ReadArgs> for GetEnvironmentSecrets {
+  async fn resolve(
+    self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    // The env file export's merge, handed over unrendered. Names
+    // env syntax cannot carry are already dropped by the merge;
+    // what a consumer can do with a name (eg. use it as a file
+    // name) is its own concern.
+    Ok(
+      merged_environment_entries(
+        client,
+        &self.environments,
+        self.local_only,
+      )
+      .await?
+      .into_iter()
+      .map(|entry| EnvironmentSecretEntry {
+        name: entry.name,
+        value: entry.value,
+        description: entry.description,
+      })
+      .collect(),
+    )
+  }
+}
+
+/// The merged secret entries of `references` (environment ids or
+/// names, applied in order), sorted by name, after resolving the
+/// environments and checking the client is granted every one.
+/// Shared by the env file export and the structured export, so
+/// both serve the same entries: mapping-resolved ones included
+/// unless `local_only`, local secrets outranking the mapping chain
+/// within an environment, later environments winning collisions.
+async fn merged_environment_entries(
+  client: &Client,
+  references: &[String],
+  local_only: bool,
+) -> mogh_error::Result<Vec<EnvFileEntry>> {
+  if references.is_empty() {
+    return Err(
+      anyhow!("No environments given")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  let environments =
+    resolve_permitted_environments(client, references).await?;
+  let chains = if local_only {
+    HashMap::new()
+  } else {
+    query::secret_mapping::mappings_for_environments(
+      &environments
+        .iter()
+        .map(|environment| environment.id.clone())
+        .collect::<Vec<_>>(),
+    )
+    .await?
+  };
+  let mut sources = Vec::with_capacity(environments.len());
+  for environment in &environments {
+    // The mapping chain in ascending position order, one entry
+    // list per mapping.
+    let mut chain_entries = Vec::new();
+    if let Some(chain) = chains.get(&environment.id.0) {
+      for (mapping, provider) in chain {
+        let values = crate::secret_providers::fetch_mapping_entries(
+          mapping, provider,
+        )
+        .await
+        .map_err(|e| {
+          e.error.context(format!(
+            "Secret mapping '{}' failed to enumerate",
+            mapping.name
+          ))
+        })?;
+        let mut entries = Vec::with_capacity(values.len());
+        for (name, value) in values {
+          // Remote stores allow names env syntax cannot round
+          // trip; one such name must not fail the whole export.
+          if !crate::env_file::representable_name(&name) {
+            warn!(
+              "Skipping entry {name:?} from secret mapping '{}': not representable in env file syntax",
+              mapping.name
+            );
+            continue;
+          }
+          entries.push(EnvFileEntry {
+            name,
+            value: into_plain(value),
+            description: format!(
+              "via secret mapping '{}'",
+              mapping.name
+            ),
+          });
+        }
+        chain_entries.push(entries);
+      }
+    }
+    let secrets =
+      query::secret::list_environment_secrets(&environment.id)
+        .await?;
+    let mut locals = Vec::with_capacity(secrets.len());
+    for secret in secrets {
+      let secret = decrypt_secret(secret).await?;
+      // Decrypt strictly: silently exporting a secret without
+      // its value (its encryption key awaiting initialization)
+      // would corrupt a later import round trip, and write
+      // empty values into mounted env files.
+      let Some(value) = secret.data else {
+        return Err(
+          anyhow!(
+            "Encryption key not initialized for secret '{}' in environment '{}'",
+            secret.name,
+            environment.name
+          )
+          .status_code(StatusCode::CONFLICT),
+        );
+      };
+      locals.push(EnvFileEntry {
+        name: secret.name,
+        value,
+        description: secret.description,
+      });
+    }
+    sources.push((chain_entries, locals));
+  }
+  let merged = merge_entries(sources);
+  // The same (LOWER(name), name) order a single environment's
+  // secrets list uses.
+  let mut entries = merged.into_values().collect::<Vec<_>>();
+  entries.sort_by(|a, b| {
+    a.name
+      .to_lowercase()
+      .cmp(&b.name.to_lowercase())
+      .then_with(|| a.name.cmp(&b.name))
+  });
+  Ok(entries)
 }
 
 impl Resolve<ReadArgs> for GetEnvironmentsFingerprint {
