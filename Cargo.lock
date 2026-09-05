@@ -3437,6 +3437,8 @@ dependencies = [
 [[package]]
 name = "mogh_encryption"
 version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b852ab6693916d61572253e409daaaa9d0e7b429638e8567148f992febeec94"
 dependencies = [
  "aes-gcm",
  "anyhow",

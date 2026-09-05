@@ -92,8 +92,6 @@ ulid = "3.0.0"
 [patch.crates-io]
 cicada_client = { path = "client/rs" }
 cicada_loader = { path = "lib/loader" }
-# Unpublished 1.0.0 (zeroizing Key, ciphers): drop once released.
-mogh_encryption = { path = "../lib/crates/encryption" }
 
 [profile.release]
 strip = "debuginfo"
