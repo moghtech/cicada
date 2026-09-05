@@ -202,7 +202,7 @@ export default function UserPage() {
                     },
                     super_admin: {
                       description:
-                        "Super admins grant and revoke admin flags, and are the only users who can edit or delete another super admin." +
+                        "Super admins grant and revoke admin flags, and are the only users who can edit or delete another super admin. The last super admin cannot be demoted, disabled or deleted." +
                         (isSelf
                           ? " You cannot change your own flags."
                           : callerSuperAdmin

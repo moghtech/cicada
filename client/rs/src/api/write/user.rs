@@ -95,7 +95,8 @@ pub struct UpdateUser {
   /// The username of the user
   #[serde(skip_serializing_if = "Option::is_none")]
   pub username: Option<String>,
-  /// Whether user is enabled
+  /// Whether user is enabled. Disabling the last enabled super
+  /// admin is refused (409 Conflict).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
   /// The groups to assign to user
@@ -103,6 +104,8 @@ pub struct UpdateUser {
   pub groups: Option<Vec<String>>,
   /// User has full API access as an administrator.
   /// Only a super admin can change this on another user.
+  /// Revoking it from the last enabled super admin is refused
+  /// (409 Conflict).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub admin: Option<bool>,
   /// User can grant and revoke other users' `admin` and
@@ -110,6 +113,8 @@ pub struct UpdateUser {
   /// edit or delete a super admin (any update of a super admin by
   /// a plain admin is refused, disabling included).
   /// Only a super admin can change this on another user.
+  /// The last enabled admin holding it cannot be demoted or
+  /// disabled (409 Conflict).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub super_admin: Option<bool>,
 }
@@ -135,6 +140,9 @@ pub type UpdateUserResponse = UserEntity;
 pub fn delete_user() {}
 
 /// Delete a user. Response: [DeleteUserResponse].
+///
+/// Deleting the last enabled super admin is refused (409
+/// Conflict).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -166,6 +174,9 @@ pub type DeleteUserResponse = UserEntity;
 pub fn batch_delete_users() {}
 
 /// Batch delete users. Response: [BatchDeleteUsersResponse].
+///
+/// A batch containing the last enabled super admin is refused
+/// whole (409 Conflict), nothing in it is deleted.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

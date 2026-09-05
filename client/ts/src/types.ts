@@ -2198,7 +2198,12 @@ export interface BatchDeleteSecrets {
 	ids: SecretId[];
 }
 
-/** Batch delete users. Response: [BatchDeleteUsersResponse]. */
+/**
+ * Batch delete users. Response: [BatchDeleteUsersResponse].
+ * 
+ * A batch containing the last enabled super admin is refused
+ * whole (409 Conflict), nothing in it is deleted.
+ */
 export interface BatchDeleteUsers {
 	/** The user IDs */
 	ids: UserId[];
@@ -3177,7 +3182,12 @@ export interface DeleteSecretProvider {
 	id: SecretProviderId;
 }
 
-/** Delete a user. Response: [DeleteUserResponse]. */
+/**
+ * Delete a user. Response: [DeleteUserResponse].
+ * 
+ * Deleting the last enabled super admin is refused (409
+ * Conflict).
+ */
 export interface DeleteUser {
 	/** The user ID */
 	id: UserId;
@@ -5834,13 +5844,18 @@ export interface UpdateUser {
 	id: UserId;
 	/** The username of the user */
 	username?: string;
-	/** Whether user is enabled */
+	/**
+	 * Whether user is enabled. Disabling the last enabled super
+	 * admin is refused (409 Conflict).
+	 */
 	enabled?: boolean;
 	/** The groups to assign to user */
 	groups?: string[];
 	/**
 	 * User has full API access as an administrator.
 	 * Only a super admin can change this on another user.
+	 * Revoking it from the last enabled super admin is refused
+	 * (409 Conflict).
 	 */
 	admin?: boolean;
 	/**
@@ -5849,6 +5864,8 @@ export interface UpdateUser {
 	 * edit or delete a super admin (any update of a super admin by
 	 * a plain admin is refused, disabling included).
 	 * Only a super admin can change this on another user.
+	 * The last enabled admin holding it cannot be demoted or
+	 * disabled (409 Conflict).
 	 */
 	super_admin?: boolean;
 }

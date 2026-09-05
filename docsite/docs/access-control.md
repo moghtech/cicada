@@ -14,7 +14,7 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 
 - **enabled** — disabled users cannot log in and have no API access. New sign-ups start disabled until an admin enables them (unless `enable_new_users` is set).
 - **admin** — full API access; admins bypass policy checks entirely.
-- **super admin** — can grant and revoke *other* users' admin and super admin flags (on creation or update), and is the only kind of user who can edit or delete a super admin. Users cannot change their own flags.
+- **super admin** — can grant and revoke *other* users' admin and super admin flags (on creation or update), and is the only kind of user who can edit or delete a super admin. Users cannot change their own flags, and the last super admin (enabled, with both flags) can never be demoted, disabled or deleted — such a write is refused with `409 Conflict` (a batch delete containing them is refused whole) — so an installation always keeps someone who can grant the flags.
 
 The first user to sign up on a fresh installation automatically becomes an enabled super admin. Admins can also create users directly (`CreateUser`, or the Users tab), optionally without a password: such a user can only log in through an external provider until they set one from their profile page.
 

@@ -8,7 +8,11 @@ use cicada_client::{
   },
 };
 use mogh_auth_client::passkey::Passkey;
-use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
+use mogh_error::{
+  AddStatusCode, AddStatusCodeError, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
+use sqlx::{Postgres, Transaction};
 
 use crate::db::sql::{
   conflict_on_unique_violation, id_uuid, ids_uuid, maybe_id, parse_id,
@@ -388,6 +392,83 @@ pub async fn create_user(
     .map(|row| user_record(&row))?
 }
 
+/// The writes that can stand a super admin down — [update_user]
+/// (demoting, disabling), [delete_user] and [batch_delete_users]
+/// — run inside this guard, which refuses to commit a write that
+/// took the number of *acting* super admins (enabled, admin — the
+/// gate every write sits behind — and super admin) from some to
+/// none: with none left, nobody could grant the flags again. The
+/// resolvers already keep a caller from standing themselves
+/// down, so this catches the remaining way there: two super
+/// admins demoting or deleting each other at once. An advisory
+/// lock serializes the guarded writes, otherwise each would see
+/// the other still standing and both would commit.
+///
+/// [update_user_fields] (the auth surface's own-profile edits)
+/// never touches the flags or `enabled`, so it stays unguarded.
+struct SuperAdminGuard {
+  tx: Transaction<'static, Postgres>,
+  /// Acting super admins before the write.
+  before: i64,
+}
+
+impl SuperAdminGuard {
+  /// Any constant: the key only has to be the same for every
+  /// guarded write.
+  const LOCK: i64 = 0x5375_7065_7241_646d;
+
+  async fn begin() -> mogh_error::Result<SuperAdminGuard> {
+    let mut tx = pool()
+      .begin()
+      .await
+      .context("Failed to begin database transaction")?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+      .bind(Self::LOCK)
+      .execute(&mut *tx)
+      .await
+      .context("Failed to lock super admin writes")?;
+    let before = Self::acting_super_admins(&mut tx).await?;
+    Ok(SuperAdminGuard { tx, before })
+  }
+
+  async fn acting_super_admins(
+    tx: &mut Transaction<'static, Postgres>,
+  ) -> mogh_error::Result<i64> {
+    let count = sqlx::query_scalar(
+      "SELECT COUNT(*) FROM users
+       WHERE enabled AND admin AND super_admin",
+    )
+    .fetch_one(&mut **tx)
+    .await
+    .context("Failed to count super admins")?;
+    Ok(count)
+  }
+
+  /// Commits, unless the write stood the last super admin down:
+  /// CONFLICT, and the write rolls back with the dropped
+  /// transaction.
+  async fn commit(mut self) -> mogh_error::Result<()> {
+    if self.before > 0
+      && Self::acting_super_admins(&mut self.tx).await? == 0
+    {
+      return Err(
+        anyhow!(
+          "Refusing to remove the last super admin: at least one \
+          enabled admin with the super admin flag must remain"
+        )
+        .status_code(StatusCode::CONFLICT),
+      );
+    }
+    self
+      .tx
+      .commit()
+      .await
+      .context("Failed to commit user write")?;
+    Ok(())
+  }
+}
+
+/// Guarded: see [SuperAdminGuard].
 pub async fn update_user(
   body: UpdateUser,
 ) -> mogh_error::Result<UserRecord> {
@@ -399,40 +480,55 @@ pub async fn update_user(
     admin,
     super_admin,
   });
-  update
-    .fetch_updated(id_uuid(&body.id)?, pool())
+  let mut guard = SuperAdminGuard::begin().await?;
+  let user = update
+    .fetch_updated(id_uuid(&body.id)?, &mut *guard.tx)
     .await
     .context("Failed to update user")?
     .as_ref()
     .map(user_record)
     .context("Failed to find user with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)??;
+  guard.commit().await?;
+  Ok(user)
 }
 
+/// Guarded: see [SuperAdminGuard].
 pub async fn delete_user(
   id: UserId,
 ) -> mogh_error::Result<UserRecord> {
-  sqlx::query("DELETE FROM users WHERE id = $1 RETURNING *")
-    .bind(id_uuid(&id)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to delete user")?
-    .as_ref()
-    .map(user_record)
-    .context("No User matching given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+  let mut guard = SuperAdminGuard::begin().await?;
+  let user =
+    sqlx::query("DELETE FROM users WHERE id = $1 RETURNING *")
+      .bind(id_uuid(&id)?)
+      .fetch_optional(&mut *guard.tx)
+      .await
+      .context("Failed to delete user")?
+      .as_ref()
+      .map(user_record)
+      .context("No User matching given ID")
+      .status_code(StatusCode::NOT_FOUND)??;
+  guard.commit().await?;
+  Ok(user)
 }
 
+/// Guarded: see [SuperAdminGuard]. A batch holding the last super
+/// admin is refused whole (nothing is deleted), like the other
+/// all-or-nothing batch refusals.
 pub async fn batch_delete_users(
   ids: Vec<UserId>,
 ) -> mogh_error::Result<Vec<UserRecord>> {
   let ids = ids_uuid(&ids)?;
-  sqlx::query("DELETE FROM users WHERE id = ANY($1) RETURNING *")
-    .bind(ids)
-    .fetch_all(pool())
-    .await
-    .context("Failed to delete users")?
-    .iter()
-    .map(user_record)
-    .collect()
+  let mut guard = SuperAdminGuard::begin().await?;
+  let users =
+    sqlx::query("DELETE FROM users WHERE id = ANY($1) RETURNING *")
+      .bind(ids)
+      .fetch_all(&mut *guard.tx)
+      .await
+      .context("Failed to delete users")?
+      .iter()
+      .map(user_record)
+      .collect::<mogh_error::Result<Vec<_>>>()?;
+  guard.commit().await?;
+  Ok(users)
 }

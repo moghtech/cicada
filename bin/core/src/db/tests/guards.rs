@@ -224,7 +224,131 @@ pub(super) async fn resolver_guards_suite() {
     .await
     .unwrap();
   assert!(!demoted.admin);
-  for id in [plain.id, minted.id, super_record.id] {
+
+  // ==== users: the last super admin stays ====
+
+  // Demoting, disabling or deleting the last acting super admin
+  // (enabled, admin and super admin) is refused at the query
+  // layer with CONFLICT, whoever asks and however: with none left
+  // nobody could grant the flags again. Other suites' super
+  // admins are stood down for the check and restored after.
+  let others = sqlx::query_scalar::<_, uuid::Uuid>(
+    "SELECT id FROM users
+     WHERE enabled AND admin AND super_admin AND id <> $1",
+  )
+  .bind(crate::db::sql::id_uuid(&super_record.id).unwrap())
+  .fetch_all(crate::db::pool())
+  .await
+  .unwrap()
+  .into_iter()
+  .map(|id| UserId::from_u128(id.as_u128()))
+  .collect::<Vec<_>>();
+  let set_enabled = |id: &UserId, enabled: bool| UpdateUser {
+    id: id.clone(),
+    username: None,
+    enabled: Some(enabled),
+    groups: None,
+    admin: None,
+    super_admin: None,
+  };
+  for id in &others {
+    query::user::update_user(set_enabled(id, false))
+      .await
+      .unwrap();
+  }
+  let stand_down =
+    |enabled: Option<bool>,
+     admin: Option<bool>,
+     super_admin: Option<bool>| UpdateUser {
+      id: super_record.id.clone(),
+      username: None,
+      enabled,
+      groups: None,
+      admin,
+      super_admin,
+    };
+  for body in [
+    stand_down(Some(false), None, None),
+    stand_down(None, Some(false), None),
+    stand_down(None, None, Some(false)),
+  ] {
+    let err = query::user::update_user(body).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::CONFLICT);
+  }
+  let err = query::user::delete_user(super_record.id.clone())
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  // A batch holding the last one is refused whole: the plain
+  // user in it survives too.
+  let err = query::user::batch_delete_users(vec![
+    plain.id.clone(),
+    super_record.id.clone(),
+  ])
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  query::user::get_user(&plain.id.0).await.unwrap();
+  // The refused writes rolled back, and a harmless edit of the
+  // last super admin still goes through.
+  let still =
+    query::user::get_user(&super_record.id.0).await.unwrap();
+  assert!(still.enabled && still.admin && still.super_admin);
+  let renamed = query::user::update_user(UpdateUser {
+    id: super_record.id.clone(),
+    username: Some(String::from("guard-super-renamed")),
+    enabled: None,
+    groups: None,
+    admin: None,
+    super_admin: None,
+  })
+  .await
+  .unwrap();
+  assert_eq!(renamed.username, "guard-super-renamed");
+  // With a second super admin standing, the first may go (here
+  // through the api: a super admin deleting a super admin), and
+  // then the second is the last.
+  let second = query::user::create_user(CreateUser {
+    username: String::from("guard-super-2"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(true),
+    super_admin: Some(true),
+  })
+  .await
+  .unwrap();
+  let second_client = Client::User(
+    query::user::get_user_entity(second.id.0.clone())
+      .await
+      .unwrap(),
+  );
+  DeleteUser {
+    id: super_record.id.clone(),
+  }
+  .resolve(&wargs(&second_client))
+  .await
+  .unwrap();
+  let err = query::user::delete_user(second.id.clone())
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  // Restore the other suites' super admins; with none, the
+  // second is stood down behind the guard's back for cleanup.
+  for id in &others {
+    query::user::update_user(set_enabled(id, true))
+      .await
+      .unwrap();
+  }
+  if others.is_empty() {
+    sqlx::query("UPDATE users SET super_admin = FALSE WHERE id = $1")
+      .bind(crate::db::sql::id_uuid(&second.id).unwrap())
+      .execute(crate::db::pool())
+      .await
+      .unwrap();
+  }
+  for id in [plain.id, minted.id, second.id] {
     query::user::delete_user(id).await.unwrap();
   }
 
