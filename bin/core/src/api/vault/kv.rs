@@ -49,7 +49,7 @@ use crate::{
   permission::{
     client_secret_access, ensure_client_secret_permission,
   },
-  providers::DEFAULT_VAULT_FIELD,
+  secret_providers::DEFAULT_VAULT_FIELD,
 };
 
 use super::{VaultError, kv_err, respond, respond_with_warnings};

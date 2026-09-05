@@ -1,11 +1,12 @@
 use cicada_client::{
-  api::read::SearchResponse, entities::filesystem::FilesystemId,
+  api::read::SearchResponse,
+  entities::{environment::EnvironmentId, filesystem::FilesystemId},
 };
 use mogh_error::anyhow::Context as _;
-use sqlx::postgres::PgRow;
 
 use crate::db::{
   pool,
+  query::policy::hydrate_policies,
   row::{
     NODE_LIST_COLS, SECRET_LIST_COLS, device_record,
     encryption_key_record, environment_record, filesystem_record,
@@ -21,14 +22,17 @@ use crate::db::{
 /// trigram-similar to it (typo tolerance); substring matches rank
 /// first, then by similarity. Archived rows never appear.
 ///
-/// `filesystems` narrows filesystem / node results for non admin
-/// clients (None: no narrowing); applied in SQL, before the per
-/// category limit, so permitted matches are never crowded out by
-/// unpermitted ones. The admin-only categories (policies, devices,
-/// onboarding keys, users) are searched only when `include_admin`.
+/// `filesystems` narrows filesystem / node results and
+/// `environments` the environment / secret / secret mapping
+/// results for non admin clients (None: no narrowing); applied in
+/// SQL, before the per category limit, so permitted matches are
+/// never crowded out by unpermitted ones. The admin-only
+/// categories (policies, devices, onboarding keys, users) are
+/// searched only when `include_admin`.
 pub async fn search(
   keyword: String,
   filesystems: Option<Vec<FilesystemId>>,
+  environments: Option<Vec<EnvironmentId>>,
   include_admin: bool,
 ) -> mogh_error::Result<SearchResponse> {
   let keyword = keyword.trim().to_string();
@@ -52,6 +56,8 @@ pub async fn search(
   let pattern = like_pattern(&keyword);
   let filesystem_ids =
     filesystems.as_deref().map(ids_uuid).transpose()?;
+  let environment_ids =
+    environments.as_deref().map(ids_uuid).transpose()?;
 
   // Batches of at most five: one search must not hold every pool
   // connection at once (the pool is small) while requests behind
@@ -84,12 +90,14 @@ pub async fn search(
     query_dyn(format!(
       "SELECT {} FROM environments
          WHERE archived IS NULL
+           AND ($3::uuid[] IS NULL OR id = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}",
       crate::db::query::environment::record_cols("environments")
     ))
     .bind(pattern.clone())
     .bind(keyword.clone())
+    .bind(environment_ids.clone())
     .fetch_all(pool()),
     query_dyn(format!(
       "SELECT * FROM secret_providers
@@ -116,7 +124,8 @@ pub async fn search(
     tokio::try_join!(
       query_dyn(format!(
         "SELECT *, {} FROM secret_mappings
-         WHERE (name ILIKE $1 OR name % $2)
+         WHERE ($3::uuid[] IS NULL OR environment_id = ANY($3))
+           AND (name ILIKE $1 OR name % $2)
          {RANKING}",
         crate::db::query::secret_mapping::environment_name_col(
           "secret_mappings",
@@ -124,16 +133,19 @@ pub async fn search(
       ))
       .bind(pattern.clone())
       .bind(keyword.clone())
+      .bind(environment_ids.clone())
       .fetch_all(pool()),
       query_dyn(format!(
         "SELECT {SECRET_LIST_COLS}, {} FROM secrets
          WHERE archived IS NULL
+           AND ($3::uuid[] IS NULL OR environment = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}",
         crate::db::query::secret::environment_name_col("secrets")
       ))
       .bind(pattern.clone())
       .bind(keyword.clone())
+      .bind(environment_ids.clone())
       .fetch_all(pool()),
       query_dyn(format!(
         "SELECT {} FROM filesystems
@@ -243,7 +255,13 @@ pub async fn search(
       .iter()
       .map(node_list_item)
       .collect::<mogh_error::Result<Vec<_>>>()?,
-    policies: hydrate_policies(policies).await?,
+    policies: {
+      let mut conn = pool()
+        .acquire()
+        .await
+        .context("Failed to acquire database connection")?;
+      hydrate_policies(&mut conn, policies).await?
+    },
     devices: devices
       .iter()
       .map(device_record)
@@ -269,17 +287,3 @@ const RANKING: &str = "ORDER BY name ILIKE $1 DESC,
 const USERNAME_RANKING: &str = "ORDER BY username ILIKE $1 DESC,
    similarity(username, $2) DESC, username
  LIMIT 5";
-
-/// Assemble [PolicyRecord]s from matched rows, with filesystem /
-/// environment id vecs hydrated from the policy join tables.
-async fn hydrate_policies(
-  rows: Vec<PgRow>,
-) -> mogh_error::Result<
-  Vec<cicada_client::entities::policy::PolicyRecord>,
-> {
-  let mut conn = pool()
-    .acquire()
-    .await
-    .context("Failed to acquire database connection")?;
-  crate::db::query::policy::hydrate_policies(&mut conn, rows).await
-}

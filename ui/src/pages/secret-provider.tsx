@@ -1,5 +1,8 @@
-import InfoRow from "@/components/info-row";
-import { KIND_MODULES, kindDescription } from "@/kinds/secret-provider";
+import {
+  KIND_MODULES,
+  kindDescription,
+  kindLabel,
+} from "@/kinds/secret-provider";
 import {
   useInvalidate,
   useRead,
@@ -8,7 +11,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Button, PasswordInput, Stack, Text } from "@mantine/core";
+import { Button, PasswordInput, Stack } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -16,13 +19,17 @@ import {
   ConfigItem,
   EntityHeader,
   EntityPage,
-  fmtUpperCamelcase,
   PageGuard,
   Section,
 } from "mogh_ui";
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
+import {
+  ArchiveStatusRow,
+  CredentialRow,
+  TimestampRows,
+} from "@/components/record-details";
 import ResourceSelector from "@/components/resource-selector";
 import SecretMappingsTable from "@/pages/environments/mappings";
 
@@ -176,7 +183,7 @@ export default function SecretProviderPage() {
           <EntityHeader
             name={provider.name}
             state="Secret Provider"
-            status={fmtUpperCamelcase(provider.kind)}
+            status={kindLabel(provider.kind)}
             icon={ICONS.SecretProvider}
             intent={archived ? "Critical" : "Good"}
             onRename={
@@ -210,59 +217,27 @@ export default function SecretProviderPage() {
             description={kindDescription(provider.kind)}
           >
             <Stack gap="xs">
-              <InfoRow label="Status" align="center">
-                {archived ? (
-                  <Badge color="orange" variant="light">
-                    Archived
-                  </Badge>
-                ) : (
-                  <Badge color="green.8" variant="light">
-                    Active
-                  </Badge>
-                )}
-                {isAdmin &&
-                  (archived ? (
-                    <Button
-                      leftSection={<ICONS.Restore size="1rem" />}
-                      onClick={() => restore({ id: provider.id })}
-                      loading={restorePending}
-                      variant="light"
-                    >
-                      Restore
-                    </Button>
-                  ) : (
-                    <Button
-                      leftSection={<ICONS.Search size="1rem" />}
-                      onClick={() => test({ id: provider.id })}
-                      loading={testPending}
-                      variant="light"
-                    >
-                      Test Provider
-                    </Button>
-                  ))}
-              </InfoRow>
-              <InfoRow label="Credential">
-                {provider.credential_set ? (
-                  "Encrypted on database"
-                ) : provider.token_path ? (
-                  `File on the Core host: ${provider.token_path}`
-                ) : (
-                  <Text c="dimmed" span>
-                    None set
-                  </Text>
-                )}
-              </InfoRow>
-              {provider.archived && (
-                <InfoRow label="Archived At">
-                  {new Date(provider.archived).toLocaleString()}
-                </InfoRow>
-              )}
-              <InfoRow label="Created At">
-                {new Date(provider.created_at).toLocaleString()}
-              </InfoRow>
-              <InfoRow label="Updated At">
-                {new Date(provider.updated_at).toLocaleString()}
-              </InfoRow>
+              <ArchiveStatusRow
+                archived={archived}
+                isAdmin={isAdmin}
+                onRestore={() => restore({ id: provider.id })}
+                restorePending={restorePending}
+                actions={
+                  <Button
+                    leftSection={<ICONS.Search size="1rem" />}
+                    onClick={() => test({ id: provider.id })}
+                    loading={testPending}
+                    variant="light"
+                  >
+                    Test Provider
+                  </Button>
+                }
+              />
+              <CredentialRow
+                credentialSet={provider.credential_set}
+                paths={[provider.token_path]}
+              />
+              <TimestampRows record={provider} />
             </Stack>
           </Section>
 
@@ -307,7 +282,8 @@ function ProviderConfig({
   onSave: () => Promise<unknown>;
 }) {
   const vault = provider.kind === Types.SecretProviderKind.Vault;
-  const module = KIND_MODULES[provider.kind];
+  const { labels } = KIND_MODULES[provider.kind];
+  const credentialId = labels.credentialId;
   const original: ProviderConfig = {
     ...provider,
     auth_endpoint: provider.auth_endpoint ?? "",
@@ -330,13 +306,9 @@ function ProviderConfig({
             label: "Connection",
             fields: {
               endpoint: {
-                label: vault ? "Vault Address" : "Key Manager Endpoint",
-                placeholder: vault
-                  ? "https://vault.example.com:8200"
-                  : "https://keymanager.example.com:9311",
-                description: vault
-                  ? "The Vault / OpenBao server address."
-                  : "The OpenStack Key Manager (Barbican) endpoint.",
+                label: labels.endpoint,
+                placeholder: labels.endpointPlaceholder,
+                description: labels.endpointDescription,
               },
               auth_endpoint: {
                 label: "Keystone Auth Endpoint",
@@ -347,14 +319,11 @@ function ProviderConfig({
                 hidden: vault,
               },
               credential_id: {
-                label: vault ? "AppRole Role ID" : "Application Credential ID",
-                placeholder: vault
-                  ? "Log in via AppRole instead of a static token"
-                  : "The Keystone application credential id (UUID)",
-                description: vault
-                  ? "Optional. When set, the credential is the AppRole secret id and the provider logs in through auth/approle/login. Empty: a static token."
-                  : "Required for Barbican providers.",
+                label: credentialId?.label,
+                placeholder: credentialId?.placeholder,
+                description: credentialId?.description,
                 type: "string",
+                hidden: !credentialId,
               },
             },
           },
@@ -388,21 +357,21 @@ function ProviderConfig({
                 ) : null,
               credential: (_, set) => (
                 <ConfigItem
-                  label={`New ${module.credential.inline}`}
+                  label={`New ${labels.credential}`}
                   description="Stored encrypted under the encryption key selected above. Leave empty to keep the current credential."
                 >
                   <PasswordInput
                     value={update.credential ?? ""}
                     onChange={(e) => set({ credential: e.currentTarget.value })}
-                    placeholder={module.credential.inlinePlaceholder}
+                    placeholder={labels.credentialPlaceholder}
                     disabled={disabled}
                     w={{ base: "100%", sm: 400 }}
                   />
                 </ConfigItem>
               ),
               token_path: {
-                label: module.credential.file,
-                placeholder: module.credential.filePlaceholder,
+                label: labels.tokenPath,
+                placeholder: labels.tokenPathPlaceholder,
                 description:
                   "Read the credential from this file on the Core host instead of the database.",
                 type: "string",

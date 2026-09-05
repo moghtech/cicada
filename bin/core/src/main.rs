@@ -15,7 +15,7 @@ mod env_file;
 mod filesystem_providers;
 mod interpolate;
 mod permission;
-mod providers;
+mod secret_providers;
 mod ws;
 
 async fn app() -> mogh_error::Result<()> {

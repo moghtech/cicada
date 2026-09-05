@@ -285,7 +285,7 @@ pub(super) async fn key_providers_suite() {
 
   // Providers turn up in search by name; archived ones do not.
   let found =
-    query::search::search(String::from("vault-prov"), None, true)
+    query::search::search(String::from("vault-prov"), None, None, true)
       .await
       .unwrap()
       .key_providers;
@@ -305,7 +305,7 @@ pub(super) async fn key_providers_suite() {
       .unwrap();
   assert!(archived[0].archived.is_some());
   assert!(
-    !query::search::search(String::from("vault-prov-2"), None, true)
+    !query::search::search(String::from("vault-prov-2"), None, None, true)
       .await
       .unwrap()
       .key_providers

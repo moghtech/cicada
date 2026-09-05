@@ -88,14 +88,14 @@ Every kind with a multi-select in the UI has a `BatchDelete*` write taking `ids`
 
 ## Other requests worth knowing
 
-- `Search` — one `keyword`, matched against names across every kind at once (filesystems, nodes, environments, secrets, secret mappings, providers, encryption keys, policies), narrowed to what the client may see.
+- `Search` — one `keyword`, matched against names across every kind at once (filesystems, nodes, environments, secrets, secret mappings, providers, encryption keys), narrowed to what the client may see: granted filesystems for filesystems and nodes, granted environments for environments, secrets and mappings, both applied before the per-kind limit. The admin-only kinds — policies, devices, onboarding keys, and users (by username) — come back for admins and empty for everyone else.
 - `GetCounts` — counts of active resources for dashboards, cheaper than listing; the filesystem count covers only granted filesystems.
 - `SendDeviceCommand` — delivers a command (currently `ForceSync`) over a device's websocket. Best-effort: a device that is not connected gets nothing queued, and the response says so with `delivered: false`; the device's reconcile sync is the durable path.
 - `CopyNode` — copies a file or folder (recursively, server side, re-encrypting each file since envelopes bind to node ids). Not transactional: a failure part way leaves the nodes copied so far in place.
 - `UpdateNodeDataBytes` — writes `data` at an `offset` into a file by filesystem + inode instead of resending the whole contents; what FUSE writes use.
 - `GetEncryptionKeyUsage` — admin only; everything encrypted under a key, including archived items still holding ciphertext.
 
-`Search`, `GetCounts`, and `ListArchive` are user-only surfaces: device clients are rejected.
+`Search`, `GetCounts`, `ListArchive`, `ListSecrets`, `GetSecretInfo`, and `GetUsername` are user-only surfaces: device clients are rejected. `ListGroups` is admin-only.
 
 ## Plain endpoints
 

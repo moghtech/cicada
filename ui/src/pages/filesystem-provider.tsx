@@ -8,7 +8,6 @@ import {
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
-  Badge,
   Button,
   Group,
   PasswordInput,
@@ -30,6 +29,11 @@ import {
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
+import {
+  ArchiveStatusRow,
+  CredentialRow,
+  TimestampRows,
+} from "@/components/record-details";
 import ResourceSelector from "@/components/resource-selector";
 import { FilesystemsTable } from "@/pages/filesystems/filesystems";
 
@@ -235,67 +239,36 @@ export default function FilesystemProviderPage() {
             description="The git host filesystems source their repositories from: the base URL and the access token. Each filesystem names its repository on its own page."
           >
             <Stack gap="xs">
-              <InfoRow label="Status" align="center">
-                {archived ? (
-                  <Badge color="orange" variant="light">
-                    Archived
-                  </Badge>
-                ) : (
-                  <Badge color="green.8" variant="light">
-                    Active
-                  </Badge>
-                )}
-                {isAdmin &&
-                  (archived ? (
+              <ArchiveStatusRow
+                archived={archived}
+                isAdmin={isAdmin}
+                onRestore={() => restore({ id: provider.id })}
+                restorePending={restorePending}
+                actions={
+                  <>
+                    <TestRepository provider={provider} />
                     <Button
                       leftSection={<ICONS.Restore size="1rem" />}
-                      onClick={() => restore({ id: provider.id })}
-                      loading={restorePending}
+                      onClick={() => refresh({ id: provider.id })}
+                      loading={refreshPending}
                       variant="light"
                     >
-                      Restore
+                      Refresh
                     </Button>
-                  ) : (
-                    <>
-                      <TestRepository provider={provider} />
-                      <Button
-                        leftSection={<ICONS.Restore size="1rem" />}
-                        onClick={() => refresh({ id: provider.id })}
-                        loading={refreshPending}
-                        variant="light"
-                      >
-                        Refresh
-                      </Button>
-                    </>
-                  ))}
-              </InfoRow>
-              <InfoRow label="Credential">
-                {provider.credential_set ? (
-                  "Encrypted on database"
-                ) : provider.token_path ? (
-                  `File on the Core host: ${provider.token_path}`
-                ) : (
-                  <Text c="dimmed" span>
-                    None (public repositories)
-                  </Text>
-                )}
-              </InfoRow>
+                  </>
+                }
+              />
+              <CredentialRow
+                credentialSet={provider.credential_set}
+                paths={[provider.token_path]}
+                none="None (public repositories)"
+              />
               {provider.last_sync && (
                 <InfoRow label="Last Sync">
                   {new Date(provider.last_sync).toLocaleString()}
                 </InfoRow>
               )}
-              {provider.archived && (
-                <InfoRow label="Archived At">
-                  {new Date(provider.archived).toLocaleString()}
-                </InfoRow>
-              )}
-              <InfoRow label="Created At">
-                {new Date(provider.created_at).toLocaleString()}
-              </InfoRow>
-              <InfoRow label="Updated At">
-                {new Date(provider.updated_at).toLocaleString()}
-              </InfoRow>
+              <TimestampRows record={provider} />
             </Stack>
           </Section>
 

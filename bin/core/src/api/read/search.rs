@@ -23,8 +23,9 @@ impl Resolve<ReadArgs> for Search {
     // category limit, so permitted matches are never crowded out.
     let include_admin = client.is_admin_user();
     // Each access is resolved once: the filesystem grants scope
-    // the search, the secret access fills the environment flags
-    // and narrows the mappings below.
+    // the filesystem / node search, the secret grants the
+    // environment / secret / mapping search (all in SQL), and the
+    // secret access fills the environment flags below.
     let (filesystem_access, access) = tokio::try_join!(
       client_filesystem_access(client),
       client_secret_access(client),
@@ -32,6 +33,7 @@ impl Resolve<ReadArgs> for Search {
     let mut response = query::search::search(
       self.keyword,
       filesystem_access.granted(),
+      access.granted(),
       include_admin,
     )
     .await?;
@@ -40,15 +42,15 @@ impl Resolve<ReadArgs> for Search {
       registry::overlay_connection(device);
     }
     // The per-client environment flags are filled by the api
-    // layer, like ListEnvironments.
+    // layer, like ListEnvironments: every returned environment
+    // passed the read narrowing.
     for environment in &mut response.environments {
-      environment.read = access.can_read(&environment.id);
+      environment.read = true;
       environment.write = access.can_write(&environment.id);
     }
     // The same tier the direct reads apply: non-admins get the
-    // metadata families with connection config redacted, and only
-    // the mappings of their granted environments. Search results
-    // must never serve more than the list endpoints do.
+    // metadata families with connection config redacted. Search
+    // results must never serve more than the list endpoints do.
     if !client.is_admin_user() {
       for key in &mut response.encryption_keys {
         key.redact_config();
@@ -62,9 +64,6 @@ impl Resolve<ReadArgs> for Search {
       for provider in &mut response.filesystem_providers {
         provider.redact_config();
       }
-      response
-        .secret_mappings
-        .retain(|mapping| access.can_read(&mapping.environment));
     }
     Ok(response)
   }

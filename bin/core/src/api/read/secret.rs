@@ -5,7 +5,9 @@ use cicada_client::api::read::{
   GetEnvironmentsFingerprint, GetEnvironmentsFingerprintResponse,
   GetSecret, GetSecretInfo, ListArchivedSecrets, ListSecrets,
 };
-use cicada_client::entities::environment::EnvironmentRecord;
+use cicada_client::entities::environment::{
+  EnvironmentId, EnvironmentRecord,
+};
 use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
@@ -21,7 +23,7 @@ use crate::{
   encryption::decrypt_secret,
   env_file::EnvFileEntry,
   permission::{
-    ensure_client_secret_permission,
+    client_secret_access, ensure_client_secret_permission,
     ensure_client_secret_permissions, granted_environments,
   },
 };
@@ -76,10 +78,37 @@ fn merge_entries(
 impl Resolve<ReadArgs> for ListSecrets {
   async fn resolve(
     self,
-    ReadArgs { .. }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // A UI listing: periphery reads rendered content (env files,
+    // interpolated nodes), never the secret inventory.
+    client.users_only()?;
+    // Non admin clients only list secrets in the environments
+    // their policies grant: a request naming environments is
+    // narrowed to the granted ones, a request naming none lists
+    // the granted ones (and nothing when there are none — an
+    // empty filter would mean every environment).
+    let environments = match client_secret_access(client).await?.read
+    {
+      None => self.environments,
+      Some(granted) => {
+        let environments = if self.environments.is_empty() {
+          granted.into_iter().map(EnvironmentId).collect()
+        } else {
+          self
+            .environments
+            .into_iter()
+            .filter(|environment| granted.contains(&environment.0))
+            .collect::<Vec<_>>()
+        };
+        if environments.is_empty() {
+          return Ok(Vec::new());
+        }
+        environments
+      }
+    };
     query::secret::list_secrets(
-      &self.environments,
+      &environments,
       &self.terms,
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
@@ -91,11 +120,16 @@ impl Resolve<ReadArgs> for ListSecrets {
 impl Resolve<ReadArgs> for GetSecretInfo {
   async fn resolve(
     self,
-    ReadArgs { .. }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // Secret metadata (no data envelope) is visible to any
-    // authenticated client, matching ListSecrets.
-    query::secret::get_secret_list_item(&self.id.0).await
+    // Secret metadata (no data envelope), scoped like ListSecrets:
+    // users only, granted environments only.
+    client.users_only()?;
+    let secret =
+      query::secret::get_secret_list_item(&self.id.0).await?;
+    ensure_client_secret_permission(client, &secret.environment, false)
+      .await?;
+    Ok(secret)
   }
 }
 
@@ -163,7 +197,7 @@ impl Resolve<ReadArgs> for GetEnvironmentEnvFile {
       let mut chain_entries = Vec::new();
       if let Some(chain) = chains.get(&environment.id.0) {
         for (mapping, provider) in chain {
-          let values = crate::providers::fetch_mapping_entries(
+          let values = crate::secret_providers::fetch_mapping_entries(
             mapping, provider,
           )
           .await
@@ -308,7 +342,7 @@ pub(crate) async fn environments_fingerprint(
           provider.updated_at
         )
         .ok();
-        match crate::providers::mapping_remote_state(
+        match crate::secret_providers::mapping_remote_state(
           mapping, provider,
         )
         .await

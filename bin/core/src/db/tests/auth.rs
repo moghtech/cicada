@@ -203,6 +203,12 @@ pub(super) async fn auth_client_suite() {
     );
     let results = search(unscoped.clone()).await.unwrap();
     assert!(results.policies.is_empty());
+    // As are the other admin-only categories, whatever the scope.
+    assert!(
+      results.devices.is_empty()
+        && results.onboarding_keys.is_empty()
+        && results.users.is_empty()
+    );
   }
 
   // ==== admin-only writes: gated before any lookup ====
@@ -349,10 +355,12 @@ pub(super) async fn auth_client_suite() {
 pub(super) async fn metadata_read_suite() {
   use cicada_client::{
     api::read::{
-      GetEncryptionKey, GetFilesystemProvider, GetKeyProvider,
-      GetSecretMapping, GetSecretProvider, ListEncryptionKeys,
-      ListFilesystemProviders, ListKeyProviders, ListSecretMappings,
-      ListSecretProviders,
+      GetEncryptionKey, GetEnvironment, GetFilesystemProvider,
+      GetKeyProvider, GetSecretInfo, GetSecretMapping,
+      GetSecretProvider, GetUsername, ListEncryptionKeys,
+      ListEnvironments, ListFilesystemProviders, ListGroups,
+      ListKeyProviders, ListSecretMappings, ListSecretProviders,
+      ListSecrets,
     },
     entities::{
       encryption_key::EncryptionKeyKind,
@@ -851,6 +859,207 @@ pub(super) async fn metadata_read_suite() {
     all_mappings.len()
   );
   assert!(admin_counts.filesystems >= 2);
+
+  // ==== environments and secrets scope to the grants ====
+
+  // The environment listing / lookup, the secret inventory, the
+  // search and the counts all narrow to the granted environments
+  // for non-admins: an ungranted environment is invisible in
+  // listings and FORBIDDEN on direct lookup, exactly like its
+  // secrets. Admins see everything.
+  let list_environments = || ListEnvironments {
+    terms: Vec::new(),
+    limit: Some(0),
+    page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
+  };
+  let environments =
+    list_environments().resolve(&args(&user)).await.unwrap();
+  let granted = environments
+    .iter()
+    .find(|e| e.id == env_granted)
+    .expect("granted environment must be listed");
+  assert!(granted.read && !granted.write);
+  assert!(
+    !environments.iter().any(|e| e.id == env_other),
+    "ungranted environment must not be listed"
+  );
+  let environments =
+    list_environments().resolve(&args(&admin)).await.unwrap();
+  assert!(environments.iter().any(|e| e.id == env_other));
+  assert!(environments.iter().all(|e| e.read && e.write));
+  GetEnvironment {
+    environment: env_granted.0.clone(),
+  }
+  .resolve(&args(&user))
+  .await
+  .unwrap();
+  let err = GetEnvironment {
+    environment: env_other.0.clone(),
+  }
+  .resolve(&args(&user))
+  .await
+  .err()
+  .unwrap();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "GetEnvironment");
+  GetEnvironment {
+    environment: env_other.0.clone(),
+  }
+  .resolve(&args(&admin))
+  .await
+  .unwrap();
+
+  let secret_granted =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("meta-secret-granted"),
+      environment: env_granted.clone(),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  let secret_other =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("meta-secret-other"),
+      environment: env_other.clone(),
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  let list_secrets = |environments: Vec<EnvironmentId>| ListSecrets {
+    environments,
+    terms: Vec::new(),
+    limit: Some(0),
+    page: None,
+    sort_by: Default::default(),
+    sort_desc: None,
+  };
+  // No environments named: the granted ones, never every one.
+  let secrets = list_secrets(Vec::new())
+    .resolve(&args(&user))
+    .await
+    .unwrap();
+  assert_eq!(
+    secrets.iter().map(|s| s.id.0.as_str()).collect::<Vec<_>>(),
+    vec![secret_granted.id.0.as_str()]
+  );
+  // Naming an ungranted environment narrows to nothing rather
+  // than listing it.
+  let secrets = list_secrets(vec![env_other.clone()])
+    .resolve(&args(&user))
+    .await
+    .unwrap();
+  assert!(secrets.is_empty());
+  let secrets = list_secrets(vec![env_other.clone(), env_granted.clone()])
+    .resolve(&args(&user))
+    .await
+    .unwrap();
+  assert_eq!(secrets.len(), 1);
+  let secrets = list_secrets(Vec::new())
+    .resolve(&args(&admin))
+    .await
+    .unwrap();
+  assert!(secrets.iter().any(|s| s.id.0 == secret_other.id.0));
+  GetSecretInfo {
+    id: secret_granted.id.clone(),
+  }
+  .resolve(&args(&user))
+  .await
+  .unwrap();
+  let err = GetSecretInfo {
+    id: secret_other.id.clone(),
+  }
+  .resolve(&args(&user))
+  .await
+  .err()
+  .unwrap();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "GetSecretInfo");
+
+  // Search narrows environments and secrets the same way.
+  let results = cicada_client::api::read::Search {
+    keyword: String::from("meta-"),
+  }
+  .resolve(&args(&user))
+  .await
+  .unwrap();
+  assert!(results.environments.iter().any(|e| e.id == env_granted));
+  assert!(!results.environments.iter().any(|e| e.id == env_other));
+  assert!(results.environments.iter().all(|e| e.read));
+  assert!(
+    results
+      .secrets
+      .iter()
+      .any(|s| s.id.0 == secret_granted.id.0)
+  );
+  assert!(!results.secrets.iter().any(|s| s.id.0 == secret_other.id.0));
+  let results = cicada_client::api::read::Search {
+    keyword: String::from("meta-secret"),
+  }
+  .resolve(&args(&admin))
+  .await
+  .unwrap();
+  assert!(results.secrets.iter().any(|s| s.id.0 == secret_other.id.0));
+
+  // The environment and secret counts match the scoped listings.
+  let counts = cicada_client::api::read::GetCounts {}
+    .resolve(&args(&user))
+    .await
+    .unwrap();
+  assert_eq!(counts.environments, 1);
+  assert_eq!(counts.secrets, 1);
+  let admin_counts = cicada_client::api::read::GetCounts {}
+    .resolve(&args(&admin))
+    .await
+    .unwrap();
+  assert!(admin_counts.environments >= 2);
+  assert!(admin_counts.secrets >= 2);
+
+  // ==== the user-only and admin-only metadata reads ====
+
+  // Devices consume rendered content, never the secret inventory,
+  // usernames or groups; groups are an admin surface (a non-admin
+  // user is refused too).
+  for client in [&device, &onboarding] {
+    let err = list_secrets(Vec::new())
+      .resolve(&args(client))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "ListSecrets");
+    let err = GetSecretInfo {
+      id: secret_granted.id.clone(),
+    }
+    .resolve(&args(client))
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "GetSecretInfo");
+    let err = GetUsername {
+      user_id: String::from("user_none"),
+    }
+    .resolve(&args(client))
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "GetUsername");
+  }
+  let list_groups = || ListGroups {
+    terms: Vec::new(),
+    limit: Some(0),
+    page: None,
+  };
+  for client in [&device, &onboarding, &user] {
+    let err = list_groups().resolve(&args(client)).await.err().unwrap();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "ListGroups");
+  }
+  assert!(
+    list_groups()
+      .resolve(&args(&admin))
+      .await
+      .unwrap()
+      .iter()
+      .any(|g| g.name == "meta-readers")
+  );
 
   // ==== admins: everything, unredacted ====
 

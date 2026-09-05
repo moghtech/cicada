@@ -4,7 +4,7 @@ use typeshare::typeshare;
 
 use crate::{
   api::write::CicadaWriteRequest,
-  entities::user::{UserId, UserRecord},
+  entities::user::{UserEntity, UserId},
 };
 
 //
@@ -32,7 +32,9 @@ pub fn create_user() {}
 pub struct CreateUser {
   /// The username of the user
   pub username: String,
-  /// The password of the user.
+  /// The password of the user. Without one (absent or empty),
+  /// the user can only log in through an external provider until
+  /// they set a password from their profile.
   pub password: Option<String>,
   /// An avatar url for user icon.
   pub avatar: Option<String>,
@@ -58,7 +60,7 @@ fn default_enabled() -> bool {
 
 /// Response for [CreateUser].
 #[typeshare]
-pub type CreateUserResponse = UserRecord;
+pub type CreateUserResponse = UserEntity;
 
 //
 
@@ -114,7 +116,7 @@ pub struct UpdateUser {
 
 /// Response for [UpdateUser].
 #[typeshare]
-pub type UpdateUserResponse = UserRecord;
+pub type UpdateUserResponse = UserEntity;
 
 //
 
@@ -146,7 +148,7 @@ pub struct DeleteUser {
 
 /// Response for [DeleteUser].
 #[typeshare]
-pub type DeleteUserResponse = UserRecord;
+pub type DeleteUserResponse = UserEntity;
 
 //
 
@@ -177,4 +179,4 @@ pub struct BatchDeleteUsers {
 
 /// Response for [BatchDeleteUsers].
 #[typeshare]
-pub type BatchDeleteUsersResponse = Vec<UserRecord>;
+pub type BatchDeleteUsersResponse = Vec<UserEntity>;

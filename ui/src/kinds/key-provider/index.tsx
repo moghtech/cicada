@@ -7,7 +7,10 @@ import { Vault } from "./vault";
 
 export type { CredentialSource } from "@/lib/kind-modules";
 import type { CredentialSource } from "@/lib/kind-modules";
-import { mergeKindValidators } from "@/lib/kind-modules";
+import {
+  mergeKindValidators,
+  type ProviderKindLabels,
+} from "@/lib/kind-modules";
 
 /** All create form values are strings, except the selected kind
  * and credential source. The provider is the connection: the
@@ -64,18 +67,8 @@ export interface KeyProviderKindModule {
   /** Form fields holding secret material, stripped from the
    * localStorage draft by the create form. */
   secretFields: string[];
-  /** Labels for the provider page's config inputs (the kind
-   * determines what the endpoint and credential actually are). */
-  labels: {
-    endpoint: string;
-    endpointPlaceholder: string;
-    /** Inline credential input label, eg. "Vault Token". */
-    credential: string;
-    credentialPlaceholder: string;
-    /** Credential file path input label. */
-    tokenPath: string;
-    tokenPathPlaceholder: string;
-  };
+  /** Labels for the provider page's config inputs. */
+  labels: ProviderKindLabels;
 }
 
 export const KIND_MODULES: Record<

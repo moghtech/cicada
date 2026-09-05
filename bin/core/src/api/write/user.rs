@@ -61,18 +61,26 @@ impl Resolve<WriteArgs> for CreateUser {
       self.super_admin,
     )?;
 
-    let password = self.password.unwrap_or_default();
-
     CicadaAuthImpl.validate_username(&self.username)?;
-    CicadaAuthImpl.validate_password(&password)?;
 
-    self.password = bcrypt::hash(
-      password.as_bytes(),
-      CicadaAuthImpl.local_auth_bcrypt_cost(),
-    )?
-    .into();
+    // Without a password the user can only log in through an
+    // external provider (the empty hash means password login is
+    // not set up), until they set one from their profile.
+    self.password =
+      match self.password.take().filter(|password| !password.is_empty())
+      {
+        Some(password) => {
+          CicadaAuthImpl.validate_password(&password)?;
+          Some(bcrypt::hash(
+            password.as_bytes(),
+            CicadaAuthImpl.local_auth_bcrypt_cost(),
+          )?)
+        }
+        None => None,
+      };
 
-    query::user::create_user(self).await
+    let user = query::user::create_user(self).await?;
+    query::user::user_entity(user).await
   }
 }
 
@@ -116,7 +124,8 @@ impl Resolve<WriteArgs> for UpdateUser {
         );
       }
     }
-    query::user::update_user(self).await
+    let user = query::user::update_user(self).await?;
+    query::user::user_entity(user).await
   }
 }
 
@@ -137,7 +146,8 @@ impl Resolve<WriteArgs> for DeleteUser {
     }
     let target = query::user::get_user(&self.id.0).await?;
     ensure_super_admin_deletable(caller, target.super_admin)?;
-    query::user::delete_user(self.id).await
+    let user = query::user::delete_user(self.id).await?;
+    Ok(query::user::deleted_user_entity(user))
   }
 }
 
@@ -177,6 +187,12 @@ impl Resolve<WriteArgs> for BatchDeleteUsers {
         .filter(|id| !protected.contains(&id.0))
         .collect()
     };
-    query::user::batch_delete_users(ids).await
+    let users = query::user::batch_delete_users(ids).await?;
+    Ok(
+      users
+        .into_iter()
+        .map(query::user::deleted_user_entity)
+        .collect(),
+    )
   }
 }

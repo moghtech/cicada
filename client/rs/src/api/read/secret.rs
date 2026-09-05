@@ -26,6 +26,10 @@ use crate::{
 pub fn list_secrets() {}
 
 /// List secrets. Response: [ListSecretsResponse].
+/// Users only (devices are refused). Non admin users only see the
+/// environments their policies grant: `environments` is narrowed
+/// to the granted ones, and an empty `environments` lists the
+/// granted ones.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -112,6 +116,8 @@ pub fn get_secret_info() {}
 /// id, without fetching or decrypting its data, for rendering
 /// references cheaply. Visible to any authenticated client, like
 /// [ListSecrets]. Response: [GetSecretInfoResponse].
+/// Users only (devices are refused); FORBIDDEN unless the client
+/// may read secrets in the secret's environment.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -34,6 +34,7 @@ import {
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
+import { TimestampRows } from "@/components/record-details";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 
 export default function SecretMappingPage() {
@@ -340,12 +341,7 @@ function Config({
               <ResourceLink type="SecretProvider" id={mapping.provider} />
             </InfoRow>
           )}
-          <InfoRow label="Created At">
-            {new Date(mapping.created_at).toLocaleString()}
-          </InfoRow>
-          <InfoRow label="Updated At">
-            {new Date(mapping.updated_at).toLocaleString()}
-          </InfoRow>
+          <TimestampRows record={mapping} />
         </Stack>
       </Stack>
     </Section>

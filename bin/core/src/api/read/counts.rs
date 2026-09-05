@@ -18,9 +18,9 @@ impl Resolve<ReadArgs> for GetCounts {
     client.users_only()?;
     // Non admin clients only count the filesystems their policies
     // grant, matching what ListFilesystems shows them — and only
-    // the secret mappings of their granted environments, matching
-    // ListSecretMappings (a global count would be an oracle
-    // against the scoped listing).
+    // the environments, secrets and secret mappings of their
+    // granted environments, matching the scoped listings (a
+    // global count would be an oracle against them).
     let (filesystems, environments) = tokio::try_join!(
       granted_filesystems(client),
       granted_environments(client),
@@ -40,8 +40,10 @@ impl Resolve<ReadArgs> for GetCounts {
       key_providers,
     ) = tokio::try_join!(
       query::filesystem::count_filesystems(filesystems),
-      query::environment::count_environments(),
-      query::secret::count_secrets(),
+      query::environment::count_environments(
+        granted_environments.clone()
+      ),
+      query::secret::count_secrets(granted_environments.clone()),
       query::secret_provider::count_secret_providers(),
       query::filesystem_provider::count_filesystem_providers(),
       query::secret_mapping::count_secret_mappings(

@@ -9,8 +9,12 @@ use crate::{
 impl Resolve<ReadArgs> for ListGroups {
   async fn resolve(
     self,
-    ReadArgs { .. }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // Groups are the access model's wiring (which users, devices
+    // and policies share a name): an admin surface, like the
+    // users, devices and policies they join.
+    client.admin_only()?;
     query::group::list_groups(
       &self.terms,
       Page::api(self.limit, self.page),

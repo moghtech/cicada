@@ -143,14 +143,21 @@ pub async fn get_secret_list_item(
 }
 
 /// Active secret count (in active environments).
-pub async fn count_secrets() -> mogh_error::Result<i64> {
+/// Active secrets in active environments, optionally only in the
+/// given environments (the permission narrowing of non admin
+/// clients).
+pub async fn count_secrets(
+  environments: Option<Vec<uuid::Uuid>>,
+) -> mogh_error::Result<i64> {
   Ok(
     sqlx::query_scalar::<_, i64>(
       "SELECT COUNT(*) FROM secrets
        WHERE archived IS NULL
+         AND ($1::uuid[] IS NULL OR environment = ANY($1))
          AND EXISTS(SELECT 1 FROM environments e
            WHERE e.id = environment AND e.archived IS NULL)",
     )
+    .bind(environments)
     .fetch_one(pool())
     .await
     .context("Failed to count secrets")?,

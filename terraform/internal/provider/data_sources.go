@@ -1193,7 +1193,8 @@ func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 }
 
 func (d *environmentsDataSource) Read(ctx context.Context, _ datasource.ReadRequest, res *datasource.ReadResponse) {
-	// limit 0 disables pagination: the data source exposes every environment.
+	// limit 0 disables pagination: the data source exposes every environment
+	// the api key's user may read (all of them for an admin).
 	var envs []client.Environment
 	if err := d.client.Read(ctx, "ListEnvironments", map[string]any{"limit": 0}, &envs); err != nil {
 		res.Diagnostics.AddError("Failed to list environments", err.Error())

@@ -59,6 +59,13 @@ export const Vault: KeyProviderKindModule = {
   labels: {
     endpoint: "Vault Address",
     endpointPlaceholder: "https://vault.example.com:8200",
+    endpointDescription: "The Vault / OpenBao server address.",
+    credentialId: {
+      label: "AppRole Role ID",
+      placeholder: "Log in via AppRole instead of a static token",
+      description:
+        "Optional. When set, the credential is the AppRole secret id and the provider logs in through auth/approle/login. Empty: a static token.",
+    },
     credential: "Token / Secret ID",
     credentialPlaceholder: "Vault token (or AppRole secret id)",
     tokenPath: "Token / Secret ID File Path",

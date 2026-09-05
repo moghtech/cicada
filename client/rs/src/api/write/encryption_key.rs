@@ -131,7 +131,7 @@ pub struct UpdateEncryptionKey {
 
 /// Response for [UpdateEncryptionKey].
 #[typeshare]
-pub type UpdateEncryptionKeyResponse = EncryptionKeyRecord;
+pub type UpdateEncryptionKeyResponse = EncryptionKeyEntity;
 
 //
 

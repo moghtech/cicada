@@ -101,6 +101,39 @@ pub async fn list_all_environments(
   .collect()
 }
 
+/// The active environments among the given ids: the listing of a
+/// client whose policies grant specific environments (see
+/// [crate::permission::granted_environments]).
+pub async fn list_environments_by_ids(
+  ids: Vec<uuid::Uuid>,
+  terms: &[String],
+  page: Page,
+  sort: Sort<EnvironmentSortBy>,
+) -> mogh_error::Result<Vec<EnvironmentRecord>> {
+  let (limit, offset) = page.binds();
+  let order = sort.order();
+  let terms_sql = terms_clause("name", 4, terms);
+  let cols = record_cols("environments");
+  bind_terms(
+    query_dyn(format!(
+      "SELECT {cols} FROM environments
+       WHERE id = ANY($1) AND archived IS NULL{terms_sql}
+       ORDER BY {order}
+       LIMIT NULLIF($2, 0) OFFSET $3"
+    ))
+    .bind(ids)
+    .bind(limit)
+    .bind(offset),
+    terms,
+  )
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for environments")?
+  .iter()
+  .map(environment_record)
+  .collect()
+}
+
 /// Archived environments, optionally only the given ids
 /// (permission narrowing for non admin clients). Each comes with
 /// the count of all the secrets in it (archived or not; all of
@@ -140,11 +173,18 @@ pub async fn list_archived_environments(
 }
 
 /// Active environment count.
-pub async fn count_environments() -> mogh_error::Result<i64> {
+/// Active environments, optionally only the given ids (the
+/// permission narrowing of non admin clients).
+pub async fn count_environments(
+  ids: Option<Vec<uuid::Uuid>>,
+) -> mogh_error::Result<i64> {
   Ok(
     sqlx::query_scalar::<_, i64>(
-      "SELECT COUNT(*) FROM environments WHERE archived IS NULL",
+      "SELECT COUNT(*) FROM environments
+       WHERE archived IS NULL
+         AND ($1::uuid[] IS NULL OR id = ANY($1))",
     )
+    .bind(ids)
     .fetch_one(pool())
     .await
     .context("Failed to count environments")?,

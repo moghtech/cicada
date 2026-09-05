@@ -1,4 +1,5 @@
 import { TablePagination } from "@/components/pagination";
+import { kindLabel } from "@/kinds/secret-provider";
 import { keepPreviousData } from "@tanstack/react-query";
 import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
 import CreateSecretProvider from "@/create/secret-provider";
@@ -86,6 +87,7 @@ const SecretProvidersPage = () => {
             ),
             id: Types.SecretProviderSortBy.Kind,
             accessorKey: "kind",
+            cell: ({ row }) => kindLabel(row.original.kind),
           },
           {
             header: ({ column }) => (

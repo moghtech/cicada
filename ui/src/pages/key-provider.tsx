@@ -8,14 +8,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import {
-  Badge,
-  Button,
-  PasswordInput,
-  Stack,
-  Text,
-  Textarea,
-} from "@mantine/core";
+import { Button, PasswordInput, Stack, Textarea } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -30,6 +23,11 @@ import {
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
+import {
+  ArchiveStatusRow,
+  CredentialRow,
+  TimestampRows,
+} from "@/components/record-details";
 import ResourceSelector from "@/components/resource-selector";
 import { EncryptionKeysTable } from "@/pages/encryption/keys";
 
@@ -249,70 +247,36 @@ export default function KeyProviderPage() {
             description={kindDescription(provider.kind)}
           >
             <Stack gap="xs">
-              <InfoRow label="Status" align="center">
-                {archived ? (
-                  <Badge color="orange" variant="light">
-                    Archived
-                  </Badge>
-                ) : (
-                  <Badge color="green.8" variant="light">
-                    Active
-                  </Badge>
-                )}
-                {isAdmin &&
-                  (archived ? (
-                    <Button
-                      leftSection={<ICONS.Restore size="1rem" />}
-                      onClick={() => restore({ id: provider.id })}
-                      loading={restorePending}
-                      variant="light"
-                    >
-                      Restore
-                    </Button>
-                  ) : (
-                    <Button
-                      leftSection={<ICONS.Search size="1rem" />}
-                      onClick={() => test({ id: provider.id })}
-                      loading={testPending}
-                      variant="light"
-                    >
-                      Test Provider
-                    </Button>
-                  ))}
-              </InfoRow>
+              <ArchiveStatusRow
+                archived={archived}
+                isAdmin={isAdmin}
+                onRestore={() => restore({ id: provider.id })}
+                restorePending={restorePending}
+                actions={
+                  <Button
+                    leftSection={<ICONS.Search size="1rem" />}
+                    onClick={() => test({ id: provider.id })}
+                    loading={testPending}
+                    variant="light"
+                  >
+                    Test Provider
+                  </Button>
+                }
+              />
               {provider.kms_id && (
                 <InfoRow label="KMS ID">
                   <CopyText content={provider.kms_id} />
                 </InfoRow>
               )}
-              <InfoRow label="Credential">
-                {provider.credential_set ? (
-                  "Encrypted on database"
-                ) : provider.token_path || provider.certificate_path ? (
-                  `Files on the Core host: ${[
-                    provider.token_path,
-                    provider.certificate_path,
-                    provider.certificate_key_path,
-                  ]
-                    .filter(Boolean)
-                    .join(", ")}`
-                ) : (
-                  <Text c="dimmed" span>
-                    None set
-                  </Text>
-                )}
-              </InfoRow>
-              {provider.archived && (
-                <InfoRow label="Archived At">
-                  {new Date(provider.archived).toLocaleString()}
-                </InfoRow>
-              )}
-              <InfoRow label="Created At">
-                {new Date(provider.created_at).toLocaleString()}
-              </InfoRow>
-              <InfoRow label="Updated At">
-                {new Date(provider.updated_at).toLocaleString()}
-              </InfoRow>
+              <CredentialRow
+                credentialSet={provider.credential_set}
+                paths={[
+                  provider.token_path,
+                  provider.certificate_path,
+                  provider.certificate_key_path,
+                ]}
+              />
+              <TimestampRows record={provider} />
             </Stack>
           </Section>
 
@@ -356,6 +320,7 @@ function ProviderConfig({
   const ovh = kind === Types.KeyProviderKind.OvhKms;
   const barbican = kind === Types.KeyProviderKind.Barbican;
   const { labels } = KIND_MODULES[kind];
+  const credentialId = labels.credentialId;
   const original: ProviderConfig = {
     ...provider,
     auth_endpoint: provider.auth_endpoint ?? "",
@@ -426,17 +391,11 @@ function ProviderConfig({
                 hidden: !barbican,
               },
               credential_id: {
-                label: barbican
-                  ? "Application Credential ID"
-                  : "AppRole Role ID",
-                placeholder: barbican
-                  ? "The Keystone application credential id (UUID)"
-                  : "Log in via AppRole instead of a static token",
-                description: barbican
-                  ? "Required for Barbican providers."
-                  : "Optional. When set, the credential is the AppRole secret id and the provider logs in through auth/approle/login. Empty: a static token.",
+                label: credentialId?.label,
+                placeholder: credentialId?.placeholder,
+                description: credentialId?.description,
                 type: "string",
-                hidden: ovh,
+                hidden: !credentialId,
               },
             },
           },

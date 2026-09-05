@@ -14,6 +14,29 @@ export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
     File: "The credential is read from a file on the Core host.",
   };
 
+/** Labels of a provider page's config inputs, shared by every
+ * provider kind module: what the endpoint and credential actually
+ * are depends on the kind. */
+export interface ProviderKindLabels {
+  endpoint: string;
+  endpointPlaceholder: string;
+  endpointDescription?: string;
+  /** The credential id input (AppRole role id, application
+   * credential id). Absent for kinds without one: the input is
+   * hidden. */
+  credentialId?: {
+    label: string;
+    placeholder: string;
+    description: string;
+  };
+  /** Inline credential input label, eg. "Vault Token". */
+  credential: string;
+  credentialPlaceholder: string;
+  /** Credential file path input label. */
+  tokenPath: string;
+  tokenPathPlaceholder: string;
+}
+
 type Validator<Values> = (value: string, values: Values) => string | null;
 
 /** Merge per-kind module validators, gated on their kind being

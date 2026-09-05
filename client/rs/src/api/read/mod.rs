@@ -138,6 +138,7 @@ pub fn get_username() {}
 
 /// Gets the username of a specific user.
 /// Response: [GetUsernameResponse].
+/// Users only (devices are refused).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

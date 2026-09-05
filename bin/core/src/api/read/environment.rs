@@ -2,6 +2,9 @@ use cicada_client::api::read::{
   GetEnvironment, ListArchivedEnvironments, ListEnvironments,
 };
 use cicada_client::entities::environment::ArchivedEnvironmentListItem;
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
+};
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -18,15 +21,33 @@ impl Resolve<ReadArgs> for ListEnvironments {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // Non admin clients only see the environments their policies
+    // grant (all of them with `all_environments`): every listed
+    // environment is readable, write follows the access.
     let access = client_secret_access(client).await?;
-    let mut environments = query::environment::list_all_environments(
-      &self.terms,
-      Page::api(self.limit, self.page),
-      Sort::api(self.sort_by, self.sort_desc),
-    )
-    .await?;
+    let page = Page::api(self.limit, self.page);
+    let sort = Sort::api(self.sort_by, self.sort_desc);
+    let mut environments = match access.granted() {
+      None => {
+        query::environment::list_all_environments(
+          &self.terms,
+          page,
+          sort,
+        )
+        .await?
+      }
+      Some(ids) => {
+        query::environment::list_environments_by_ids(
+          ids_uuid(&ids)?,
+          &self.terms,
+          page,
+          sort,
+        )
+        .await?
+      }
+    };
     for environment in &mut environments {
-      environment.read = access.can_read(&environment.id);
+      environment.read = true;
       environment.write = access.can_write(&environment.id);
     }
     Ok(environments)
@@ -41,7 +62,15 @@ impl Resolve<ReadArgs> for GetEnvironment {
     let access = client_secret_access(client).await?;
     let mut environment =
       query::environment::get_environment(&self.environment).await?;
-    environment.read = access.can_read(&environment.id);
+    // An environment the client is not granted is FORBIDDEN, like
+    // its secrets are: the record (name, description, key) is
+    // only served to clients that may read in it.
+    if !access.can_read(&environment.id) {
+      return Err(
+        anyhow!("Permission denied").status_code(StatusCode::FORBIDDEN),
+      );
+    }
+    environment.read = true;
     environment.write = access.can_write(&environment.id);
     Ok(environment)
   }

@@ -22,6 +22,7 @@ use crate::{
 pub fn list_groups() {}
 
 /// List groups. Response: [ListGroupsResponse].
+/// Admin users only.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

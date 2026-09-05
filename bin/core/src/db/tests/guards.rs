@@ -148,6 +148,40 @@ pub(super) async fn resolver_guards_suite() {
     .await
     .unwrap();
   assert!(minted.admin && !minted.super_admin);
+  // No password (absent or empty) is accepted: the user has no
+  // password login until they set one, external logins only.
+  for password in [None, Some(String::new())] {
+    let passwordless = CreateUser {
+      username: format!(
+        "guard-passwordless-{}",
+        password.is_some()
+      ),
+      password,
+      avatar: None,
+      enabled: true,
+      groups: None,
+      admin: None,
+      super_admin: None,
+    }
+    .resolve(&wargs(&super_admin))
+    .await
+    .unwrap();
+    assert!(!passwordless.password);
+  }
+  // A short password is still rejected.
+  let err = CreateUser {
+    username: String::from("guard-short-password"),
+    password: Some(String::from("short")),
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: None,
+    super_admin: None,
+  }
+  .resolve(&wargs(&super_admin))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
   let flag_update = |id: &UserId, admin: Option<bool>| UpdateUser {
     id: id.clone(),
     username: None,

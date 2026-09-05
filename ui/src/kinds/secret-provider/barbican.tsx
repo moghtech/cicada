@@ -7,11 +7,19 @@ import { type SecretProviderKindModule } from ".";
 export const Barbican: SecretProviderKindModule = {
   description:
     "The connection to an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential. Mappings configure which remote secrets serve which environments.",
-  credential: {
-    inline: "Application Credential Secret",
-    inlinePlaceholder: "The Keystone application credential secret",
-    file: "Credential Secret File Path",
-    filePlaceholder:
+  labels: {
+    endpoint: "Key Manager Endpoint",
+    endpointPlaceholder: "https://keymanager.example.com:9311",
+    endpointDescription: "The OpenStack Key Manager (Barbican) endpoint.",
+    credentialId: {
+      label: "Application Credential ID",
+      placeholder: "The Keystone application credential id (UUID)",
+      description: "Required for Barbican providers.",
+    },
+    credential: "Application Credential Secret",
+    credentialPlaceholder: "The Keystone application credential secret",
+    tokenPath: "Credential Secret File Path",
+    tokenPathPlaceholder:
       "Path to application credential secret file on the Core host",
   },
   validate: {

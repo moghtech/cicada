@@ -32,6 +32,7 @@ import {
 import { ReactNode, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
+import { RestoreButton, TimestampRows } from "@/components/record-details";
 
 export default function EncryptionKeyPage() {
   const { encryptionKey: _encryptionKey } = useParams() as {
@@ -163,14 +164,10 @@ export default function EncryptionKeyPage() {
             actions={
               isAdmin &&
               (archived ? (
-                <Button
-                  leftSection={<ICONS.Restore size="1rem" />}
+                <RestoreButton
                   onClick={() => restore({ id: encryptionKey.id })}
                   loading={restorePending}
-                  variant="light"
-                >
-                  Restore
-                </Button>
+                />
               ) : (
                 manageable &&
                 (encryptionKey.initialized ? (
@@ -275,14 +272,7 @@ export default function EncryptionKeyPage() {
                   </Group>
                 </InfoRow>
               )}
-              {encryptionKey.archived && (
-                <InfoRow label="Archived At">
-                  {new Date(encryptionKey.archived).toLocaleString()}
-                </InfoRow>
-              )}
-              <InfoRow label="Created At">
-                {new Date(encryptionKey.created_at).toLocaleString()}
-              </InfoRow>
+              <TimestampRows record={encryptionKey} />
             </Stack>
           </Section>
 

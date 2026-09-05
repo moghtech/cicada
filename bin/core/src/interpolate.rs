@@ -289,7 +289,7 @@ pub async fn interpolate_secrets(
         name = mapping.name,
         "Resolving names against secret mapping"
       );
-      let values = crate::providers::resolve_mapping_names(
+      let values = crate::secret_providers::resolve_mapping_names(
         mapping, provider, &names,
       )
       .await

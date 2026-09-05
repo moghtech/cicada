@@ -74,6 +74,12 @@ export const Barbican: KeyProviderKindModule = {
   labels: {
     endpoint: "Key Manager Endpoint",
     endpointPlaceholder: "https://keymanager.example.com:9311",
+    endpointDescription: "The OpenStack Key Manager (Barbican) endpoint.",
+    credentialId: {
+      label: "Application Credential ID",
+      placeholder: "The Keystone application credential id (UUID)",
+      description: "Required for Barbican providers.",
+    },
     credential: "Application Credential Secret",
     credentialPlaceholder: "The Keystone application credential secret",
     tokenPath: "Credential Secret File Path",

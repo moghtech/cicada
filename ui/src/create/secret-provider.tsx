@@ -1,9 +1,10 @@
-import { fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
+import { useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
   CreateSecretProviderValues,
   CredentialSource,
   KIND_MODULES,
+  kindLabel,
   kindValidators,
 } from "@/kinds/secret-provider";
 import ResourceSelector from "@/components/resource-selector";
@@ -193,11 +194,6 @@ function CreateSecretProviderForm({
           </ActionIcon>
         </Tooltip>
       </Group>
-      {/* <Text size="sm" c="dimmed">
-        The provider is the connection: endpoint and credential. Which
-        remote locations serve which environments is configured per
-        Mapping, created after the provider.
-      </Text> */}
       <TextInput
         {...form.getInputProps("name")}
         withAsterisk
@@ -219,15 +215,12 @@ function CreateSecretProviderForm({
         key={form.key("kind")}
         data={Object.values(Types.SecretProviderKind).map((value) => ({
           value,
-          label:
-            value === Types.SecretProviderKind.Vault
-              ? "Vault / OpenBao"
-              : fmtUpperCamelcase(value),
+          label: kindLabel(value),
         }))}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />
-      {KindModule && <KindModule.Fields form={form} />}
+      <KindModule.Fields form={form} />
       <Select
         {...form.getInputProps("credential_source")}
         onChange={(value) => {
@@ -251,8 +244,8 @@ function CreateSecretProviderForm({
           <PasswordInput
             {...form.getInputProps("credential")}
             withAsterisk
-            label={KindModule?.credential.inline}
-            placeholder={KindModule?.credential.inlinePlaceholder}
+            label={KindModule.labels.credential}
+            placeholder={KindModule.labels.credentialPlaceholder}
             key={form.key("credential")}
           />
           <ResourceSelector
@@ -268,8 +261,8 @@ function CreateSecretProviderForm({
         <TextInput
           {...form.getInputProps("token_path")}
           withAsterisk
-          label={KindModule?.credential.file}
-          placeholder={KindModule?.credential.filePlaceholder}
+          label={KindModule.labels.tokenPath}
+          placeholder={KindModule.labels.tokenPathPlaceholder}
           key={form.key("token_path")}
         />
       )}

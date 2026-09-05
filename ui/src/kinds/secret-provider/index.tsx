@@ -6,7 +6,10 @@ import { Vault } from "./vault";
 
 export type { CredentialSource } from "@/lib/kind-modules";
 import type { CredentialSource } from "@/lib/kind-modules";
-import { mergeKindValidators } from "@/lib/kind-modules";
+import {
+  mergeKindValidators,
+  type ProviderKindLabels,
+} from "@/lib/kind-modules";
 
 /** All create form values are strings, except the selected kind
  * and credential source. Kind specific fields are listed
@@ -31,16 +34,9 @@ export type CreateSecretProviderValues = {
 export interface SecretProviderKindModule {
   /** One line explanation of the kind, shown on the provider's page. */
   description: string;
-  /** Labels for the credential inputs shared by the create form
-   * (the kind determines what the credential actually is). */
-  credential: {
-    /** Inline credential input label, eg. "Vault Token". */
-    inline: string;
-    inlinePlaceholder: string;
-    /** Credential file path input label. */
-    file: string;
-    filePlaceholder: string;
-  };
+  /** Labels for the create form's credential inputs and the
+   * provider page's config inputs. */
+  labels: ProviderKindLabels;
   /** Validators for the kind specific fields.
    * Only run while the kind is selected. */
   validate: Record<
@@ -66,6 +62,16 @@ export function kindDescription(
   kind: Types.SecretProviderKind,
 ): string | undefined {
   return KIND_MODULES[kind]?.description;
+}
+
+/** Display label for a provider kind. */
+export function kindLabel(kind: Types.SecretProviderKind): string {
+  switch (kind) {
+    case Types.SecretProviderKind.Vault:
+      return "Vault / OpenBao";
+    case Types.SecretProviderKind.Barbican:
+      return "Barbican";
+  }
 }
 
 /** How a secret mapping maps variable names onto the provider's

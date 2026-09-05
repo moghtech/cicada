@@ -16,7 +16,7 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 - **admin** — full API access; admins bypass policy checks entirely.
 - **super admin** — can grant and revoke *other* users' admin and super admin flags (on creation or update), and is the only kind of user who can edit or delete a super admin. Users cannot change their own flags.
 
-The first user to sign up on a fresh installation automatically becomes an enabled super admin.
+The first user to sign up on a fresh installation automatically becomes an enabled super admin. Admins can also create users directly (`CreateUser`, or the Users tab), optionally without a password: such a user can only log in through an external provider until they set one from their profile page.
 
 The UI keeps the login tokens of every account you sign in to on a browser, so the user menu can **switch accounts** without re-entering credentials, and log any of them out individually.
 
@@ -28,7 +28,7 @@ A device is a machine running the Periphery agent, authenticated by its public k
 
 ## Groups
 
-A group is just a name — there is nothing to create. Assign the same group name to users, devices, onboarding keys, and policies, and it connects them. The Groups page in the UI shows every group with the users, devices, policies, and onboarding keys attached to it.
+A group is just a name — there is nothing to create. Assign the same group name to users, devices, onboarding keys, and policies, and it connects them. The Groups page in the UI shows every group with the users, devices, policies, and onboarding keys attached to it, and a user's or device's page lists the policies reaching it through its groups (disabled ones flagged, since only enabled policies grant anything).
 
 ## Policies
 
@@ -45,13 +45,15 @@ A **policy** grants its groups access to resources:
 
 The `all_*` toggles keep the list they bypass, so switching one off restores the previous selection. `filesystem_write` and `secret_write` apply across an `all_*` grant exactly as they do across a list.
 
-Access to secrets is scoped by environment on both axes: a group granted `environments: ["base", "prod"]` without `secret_write` can resolve and read those secrets but never modify them, and no policy combination gives it so much as a listing of secrets in any other environment.
+Policy records are read back with `filesystem_names` and `environment_names` next to the id lists — the current names of the granted resources, index aligned, resolved at read time so they follow renames. They are informational: grants are written by id, and the name lists are ignored on write.
+
+Access to secrets is scoped by environment on both axes: a group granted `environments: ["base", "prod"]` without `secret_write` can resolve and read those secrets but never modify them, and no policy combination gives it so much as a listing of secrets — or of the environments themselves — outside its grants. `ListEnvironments`, `GetEnvironment`, `ListSecrets`, `GetSecretInfo`, `ListSecretMappings`, the archive listings, `GetCounts` and `Search` are all narrowed to the granted environments for non-admins, exactly as the filesystem listings are narrowed to the granted filesystems.
 
 Policies are additive — a client's effective access is the union of all enabled policies covering its groups. There are no deny rules. Disabling a policy instantly revokes what it granted.
 
 Everything *not* covered by policies — managing users, devices, policies themselves, onboarding keys, [encryption keys](./encryption.md), and [checkpoints](./checkpoints.md) — is reserved for admins.
 
-Instance metadata — encryption keys, key providers, secret providers, and filesystem providers — sits in a middle read tier. Any **user** can list them and resolve their names (a filesystem's key selector, a mapping's provider link), but non-admins see identity and status only: connection config (endpoints, credential references, key file paths) comes back blank, and the full records are admin-only. [Secret mappings](./secrets.md) instead follow their environment: a user sees exactly the mappings of environments their policies grant. Devices and onboarding keys can read none of this — periphery consumes rendered content, never provider topology. The one deliberate exception: a *granted* sourced filesystem's record carries its repo link (provider endpoint + repo path) — metadata of an entity the client was explicitly granted, and never a credential.
+Instance metadata — encryption keys, key providers, secret providers, and filesystem providers — sits in a middle read tier. Any **user** can list them and resolve their names (a filesystem's key selector, a mapping's provider link), but non-admins see identity and status only: connection config (endpoints, credential references, key file paths) comes back blank, and the full records are admin-only. [Secret mappings](./secrets.md) instead follow their environment: a user sees exactly the mappings of environments their policies grant. Devices and onboarding keys can read none of this — periphery consumes rendered content (interpolated files, environment files, change fingerprints), never provider topology, secret inventories (`ListSecrets`, `GetSecretInfo`), usernames, or groups; those are user-only surfaces, and `ListGroups` is admin-only like the users, devices and policies it joins. The one deliberate exception: a *granted* sourced filesystem's record carries its repo link (provider endpoint + repo path) — metadata of an entity the client was explicitly granted, and never a credential.
 
 ## Example: separating duties
 

@@ -26,7 +26,7 @@ use crate::{
   encryption::{
     encrypt_data, rotate_encryption_key, rotate_envelope_key,
   },
-  providers::{invalidate_provider_mappings, probe_provider},
+  secret_providers::{invalidate_provider_mappings, probe_provider},
 };
 
 /// The default TTL for provider value caching, in seconds.

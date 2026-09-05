@@ -134,7 +134,7 @@ pub(super) async fn pagination_suite() {
 
   // Counts match the unpaginated lists.
   assert_eq!(
-    query::secret::count_secrets().await.unwrap() as usize,
+    query::secret::count_secrets(None).await.unwrap() as usize,
     query::secret::list_secrets(
       &[],
       &[],
@@ -313,7 +313,7 @@ pub(super) async fn search_suite() {
     .unwrap();
 
   // Substring match, case insensitive.
-  let res = query::search::search(String::from("ALPHA"), None, true)
+  let res = query::search::search(String::from("ALPHA"), None, None, true)
     .await
     .unwrap();
   assert_eq!(res.filesystems.len(), 1);
@@ -323,7 +323,7 @@ pub(super) async fn search_suite() {
 
   // Typo tolerance via trigram similarity (no substring match).
   let res =
-    query::search::search(String::from("alpha-cofnig"), None, true)
+    query::search::search(String::from("alpha-cofnig"), None, None, true)
       .await
       .unwrap();
   assert_eq!(
@@ -336,6 +336,7 @@ pub(super) async fn search_suite() {
   let res = query::search::search(
     String::from("srch-node"),
     Some(vec![fs_a.id.clone()]),
+    None,
     false,
   )
   .await
@@ -346,7 +347,7 @@ pub(super) async fn search_suite() {
   );
   assert!(res.policies.is_empty());
   let unrestricted =
-    query::search::search(String::from("srch-node"), None, true)
+    query::search::search(String::from("srch-node"), None, None, true)
       .await
       .unwrap();
   assert_eq!(unrestricted.nodes.len(), 5);
@@ -397,7 +398,7 @@ pub(super) async fn search_suite() {
   .await
   .unwrap();
   let res =
-    query::search::search(String::from("srch-admin"), None, true)
+    query::search::search(String::from("srch-admin"), None, None, true)
       .await
       .unwrap();
   assert_eq!(
@@ -421,7 +422,7 @@ pub(super) async fn search_suite() {
     vec!["srch-admin-user"],
   );
   let res =
-    query::search::search(String::from("srch-admin"), None, false)
+    query::search::search(String::from("srch-admin"), None, None, false)
       .await
       .unwrap();
   assert!(
@@ -441,11 +442,11 @@ pub(super) async fn search_suite() {
   query::secret::delete_secret(secret.id.0.clone())
     .await
     .unwrap();
-  let res = query::search::search(String::from("alpha"), None, true)
+  let res = query::search::search(String::from("alpha"), None, None, true)
     .await
     .unwrap();
   assert!(res.secrets.is_empty());
-  let res = query::search::search(String::from("  "), None, true)
+  let res = query::search::search(String::from("  "), None, None, true)
     .await
     .unwrap();
   assert!(res.filesystems.is_empty() && res.nodes.is_empty());

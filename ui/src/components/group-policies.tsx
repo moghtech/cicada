@@ -93,8 +93,13 @@ export function GroupPoliciesSection({
                   {policy.all_filesystems ? (
                     <Text>All filesystems</Text>
                   ) : policy.filesystems.length ? (
-                    policy.filesystems.map((id) => (
-                      <ResourceLink key={id} type="Filesystem" id={id} />
+                    policy.filesystems.map((id, i) => (
+                      <ResourceLink
+                        key={id}
+                        type="Filesystem"
+                        id={id}
+                        resource={{ name: policy.filesystem_names[i] }}
+                      />
                     ))
                   ) : (
                     <Text c="dimmed">None</Text>
@@ -115,8 +120,12 @@ export function GroupPoliciesSection({
                     <Text>All environments</Text>
                   ) : policy.environments.length ? (
                     <Group gap={4}>
-                      {policy.environments.map((environment) => (
-                        <EnvironmentLink key={environment} id={environment} />
+                      {policy.environments.map((environment, i) => (
+                        <EnvironmentLink
+                          key={environment}
+                          id={environment}
+                          name={policy.environment_names[i]}
+                        />
                       ))}
                     </Group>
                   ) : (

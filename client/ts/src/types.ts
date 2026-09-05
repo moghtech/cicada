@@ -1135,10 +1135,43 @@ export interface SecretEntity {
 /** Response for [BatchDeleteSecrets]. */
 export type BatchDeleteSecretsResponse = SecretEntity[];
 
-export type JsonValue = any;
+export type ExternalLoginId = string;
 
-/** Users on the database */
-export interface UserRecord {
+/** The available kinds external of user logins. */
+export enum ExternalLoginKind {
+	Oidc = "Oidc",
+	Github = "Github",
+	Google = "Google",
+}
+
+/** Stores external user logins */
+export interface ExternalLoginRecord {
+	/** The unique user login id */
+	id: ExternalLoginId;
+	/** The user which this method logs in */
+	user: UserId;
+	/**
+	 * The type of login.
+	 * - **Oidc**
+	 * - **Github**
+	 * - **Google**
+	 */
+	kind: ExternalLoginKind;
+	/**
+	 * The login method external id.
+	 * - **Oidc**: The OIDC user subject identifier
+	 * - **Github**: The Github user id
+	 * - **Google**: The Google user id
+	 */
+	external_id: string;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Users queryable from the API */
+export interface UserEntity {
 	/** The unique user id */
 	id: UserId;
 	/** The name of the user, ie username */
@@ -1150,18 +1183,14 @@ export interface UserRecord {
 	 * Disabled users cannot log in and have no API access.
 	 */
 	enabled: boolean;
-	/**
-	 * Hashed user password.
-	 * Empty if local login is not set.
-	 */
-	password: string;
-	/** User passkey config for 2fa */
-	passkey?: JsonValue;
-	/**
-	 * User totp secret.
-	 * TODO: encryption
-	 */
-	totp_secret: string;
+	/** Whether user has password set. */
+	password: boolean;
+	/** The external login methods the user has set. */
+	external_logins: ExternalLoginRecord[];
+	/** Whether user is enrolled in passkey 2fa */
+	passkey: boolean;
+	/** Whether user is enrolled in TOTP 2fa */
+	totp: boolean;
 	/** Allow external logins to skip 2fa. */
 	external_skip_2fa: boolean;
 	/** The groups to which this user belongs. */
@@ -1182,7 +1211,7 @@ export interface UserRecord {
 }
 
 /** Response for [BatchDeleteUsers]. */
-export type BatchDeleteUsersResponse = UserRecord[];
+export type BatchDeleteUsersResponse = UserEntity[];
 
 /** Response for [BatchRestoreEncryptionKeys]. */
 export type BatchRestoreEncryptionKeysResponse = EncryptionKeyEntity[];
@@ -1324,7 +1353,7 @@ export type CreateSecretProviderResponse = SecretProviderRecord;
 export type CreateSecretResponse = SecretEntity;
 
 /** Response for [CreateUser]. */
-export type CreateUserResponse = UserRecord;
+export type CreateUserResponse = UserEntity;
 
 /** Response for [DeleteCheckpoint]. */
 export type DeleteCheckpointResponse = CheckpointEntity;
@@ -1366,9 +1395,7 @@ export type DeleteSecretProviderResponse = SecretProviderRecord;
 export type DeleteSecretResponse = SecretEntity;
 
 /** Response for [DeleteUser]. */
-export type DeleteUserResponse = UserRecord;
-
-export type ExternalLoginId = string;
+export type DeleteUserResponse = UserEntity;
 
 export interface NodeListItem {
 	/** The unique node id */
@@ -1545,79 +1572,6 @@ export type GetSecretProviderResponse = SecretProviderRecord;
 /** Response for [GetSecret]. */
 export type GetSecretResponse = SecretEntity;
 
-/** The available kinds external of user logins. */
-export enum ExternalLoginKind {
-	Oidc = "Oidc",
-	Github = "Github",
-	Google = "Google",
-}
-
-/** Stores external user logins */
-export interface ExternalLoginRecord {
-	/** The unique user login id */
-	id: ExternalLoginId;
-	/** The user which this method logs in */
-	user: UserId;
-	/**
-	 * The type of login.
-	 * - **Oidc**
-	 * - **Github**
-	 * - **Google**
-	 */
-	kind: ExternalLoginKind;
-	/**
-	 * The login method external id.
-	 * - **Oidc**: The OIDC user subject identifier
-	 * - **Github**: The Github user id
-	 * - **Google**: The Google user id
-	 */
-	external_id: string;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
-}
-
-/** Users queryable from the API */
-export interface UserEntity {
-	/** The unique user id */
-	id: UserId;
-	/** The name of the user, ie username */
-	username: string;
-	/** Link for user avatar, or empty string. */
-	avatar: string;
-	/**
-	 * Whether user is enabled.
-	 * Disabled users cannot log in and have no API access.
-	 */
-	enabled: boolean;
-	/** Whether user has password set. */
-	password: boolean;
-	/** The external login methods the user has set. */
-	external_logins: ExternalLoginRecord[];
-	/** Whether user is enrolled in passkey 2fa */
-	passkey: boolean;
-	/** Whether user is enrolled in TOTP 2fa */
-	totp: boolean;
-	/** Allow external logins to skip 2fa. */
-	external_skip_2fa: boolean;
-	/** The groups to which this user belongs. */
-	groups: string[];
-	/** User has full API access as an administrator. */
-	admin: boolean;
-	/**
-	 * User can grant and revoke other users' `admin` and
-	 * `super_admin` flags, and is the only kind of user who can
-	 * edit or delete a super admin. Users cannot change their own
-	 * flags. The first user to sign up is one.
-	 */
-	super_admin: boolean;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
-}
-
 /** Response for [GetUser]. */
 export type GetUserResponse = UserEntity;
 
@@ -1629,6 +1583,8 @@ export interface NoData {
 
 /** Response for [InitializeEncryptionKey]. */
 export type InitializeEncryptionKeyResponse = NoData;
+
+export type JsonValue = any;
 
 /** Response for [ListApiKeys]. */
 export type ListApiKeysResponse = ApiKeyRecord[];
@@ -2021,7 +1977,7 @@ export type UpdateCheckpointResponse = CheckpointEntity;
 export type UpdateDeviceResponse = DeviceRecord;
 
 /** Response for [UpdateEncryptionKey]. */
-export type UpdateEncryptionKeyResponse = EncryptionKeyRecord;
+export type UpdateEncryptionKeyResponse = EncryptionKeyEntity;
 
 /** Response for [UpdateEnvironment]. */
 export type UpdateEnvironmentResponse = EnvironmentRecord;
@@ -2072,7 +2028,7 @@ export type UpdateSecretProviderResponse = SecretProviderRecord;
 export type UpdateSecretResponse = SecretEntity;
 
 /** Response for [UpdateUser]. */
-export type UpdateUserResponse = UserRecord;
+export type UpdateUserResponse = UserEntity;
 
 /** Batch delete api keys. Response: [BatchDeleteApiKeysResponse]. */
 export interface BatchDeleteApiKeys {
@@ -2993,7 +2949,11 @@ export interface CreateSecretProvider {
 export interface CreateUser {
 	/** The username of the user */
 	username: string;
-	/** The password of the user. */
+	/**
+	 * The password of the user. Without one (absent or empty),
+	 * the user can only log in through an external provider until
+	 * they set a password from their profile.
+	 */
 	password?: string;
 	/** An avatar url for user icon. */
 	avatar?: string;
@@ -3421,6 +3381,8 @@ export interface GetEncryptionKeyUsageResponse {
  * Get a secret environment by id or name, including the calling
  * client's read / write access to it.
  * Response: [GetEnvironmentResponse].
+ * An active environment by id or name. FORBIDDEN (403) unless the
+ * client may read secrets in it. Response: [GetEnvironmentResponse].
  */
 export interface GetEnvironment {
 	/** Environment id or name */
@@ -3563,6 +3525,8 @@ export interface GetSecret {
  * id, without fetching or decrypting its data, for rendering
  * references cheaply. Visible to any authenticated client, like
  * [ListSecrets]. Response: [GetSecretInfoResponse].
+ * Users only (devices are refused); FORBIDDEN unless the client
+ * may read secrets in the secret's environment.
  */
 export interface GetSecretInfo {
 	/** The secret id */
@@ -3593,6 +3557,7 @@ export interface GetUser {
 /**
  * Gets the username of a specific user.
  * Response: [GetUsernameResponse].
+ * Users only (devices are refused).
  */
 export interface GetUsername {
 	/** The id of the user */
@@ -4018,6 +3983,10 @@ export enum EnvironmentSortBy {
 /**
  * List secret environments, each with the calling client's read /
  * write access to it. Response: [ListEnvironmentsResponse].
+ * Lists the active environments the client may read secrets in:
+ * every environment for admins, the policy-granted ones for
+ * everyone else (`read` is always true on a listed environment,
+ * `write` follows the policies). Response: [ListEnvironmentsResponse].
  */
 export interface ListEnvironments {
 	/**
@@ -4143,7 +4112,10 @@ export interface ListFilesystems {
 	provider?: FilesystemProviderId;
 }
 
-/** List groups. Response: [ListGroupsResponse]. */
+/**
+ * List groups. Response: [ListGroupsResponse].
+ * Admin users only.
+ */
 export interface ListGroups {
 	/**
 	 * Only list entries whose name contains every term as a
@@ -4542,7 +4514,13 @@ export enum SecretSortBy {
 	UpdatedAt = "UpdatedAt",
 }
 
-/** List secrets. Response: [ListSecretsResponse]. */
+/**
+ * List secrets. Response: [ListSecretsResponse].
+ * Users only (devices are refused). Non admin users only see the
+ * environments their policies grant: `environments` is narrowed
+ * to the granted ones, and an empty `environments` lists the
+ * granted ones.
+ */
 export interface ListSecrets {
 	/**
 	 * Only list secrets in these environments (by id).
@@ -5836,6 +5814,50 @@ export interface UpdateUser {
 	 * Only a super admin can change this on another user.
 	 */
 	super_admin?: boolean;
+}
+
+/** Users on the database */
+export interface UserRecord {
+	/** The unique user id */
+	id: UserId;
+	/** The name of the user, ie username */
+	username: string;
+	/** Link for user avatar, or empty string. */
+	avatar: string;
+	/**
+	 * Whether user is enabled.
+	 * Disabled users cannot log in and have no API access.
+	 */
+	enabled: boolean;
+	/**
+	 * Hashed user password.
+	 * Empty if local login is not set.
+	 */
+	password: string;
+	/** User passkey config for 2fa */
+	passkey?: JsonValue;
+	/**
+	 * User totp secret.
+	 * TODO: encryption
+	 */
+	totp_secret: string;
+	/** Allow external logins to skip 2fa. */
+	external_skip_2fa: boolean;
+	/** The groups to which this user belongs. */
+	groups: string[];
+	/** User has full API access as an administrator. */
+	admin: boolean;
+	/**
+	 * User can grant and revoke other users' `admin` and
+	 * `super_admin` flags, and is the only kind of user who can
+	 * edit or delete a super admin. Users cannot change their own
+	 * flags. The first user to sign up is one.
+	 */
+	super_admin: boolean;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
 }
 
 /**

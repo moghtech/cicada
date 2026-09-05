@@ -394,8 +394,11 @@ impl Resolve<ReadArgs> for GetCoreInfo {
 impl Resolve<ReadArgs> for GetUsername {
   async fn resolve(
     self,
-    ReadArgs { .. }: &ReadArgs,
+    ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
+    // Backs the UI's account switcher (a user naming the logins
+    // stored in its browser): devices have no use for usernames.
+    client.users_only()?;
     let username = get_user(&self.user_id).await?.username;
     Ok(GetUsernameResponse {
       username,

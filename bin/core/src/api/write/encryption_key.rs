@@ -358,7 +358,12 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       )
       .await?;
     }
-    query::encryption_key::update_encryption_key(self).await
+    // The record carries the key material of Database kind keys:
+    // only the create response (the one chance to back it up)
+    // returns it, updates answer with the entity like reads do.
+    let key =
+      query::encryption_key::update_encryption_key(self).await?;
+    Ok(convert_encryption_key(key))
   }
 }
 

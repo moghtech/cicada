@@ -26,6 +26,10 @@ pub fn list_environments() {}
 
 /// List secret environments, each with the calling client's read /
 /// write access to it. Response: [ListEnvironmentsResponse].
+/// Lists the active environments the client may read secrets in:
+/// every environment for admins, the policy-granted ones for
+/// everyone else (`read` is always true on a listed environment,
+/// `write` follows the policies). Response: [ListEnvironmentsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -75,6 +79,8 @@ pub fn get_environment() {}
 /// Get a secret environment by id or name, including the calling
 /// client's read / write access to it.
 /// Response: [GetEnvironmentResponse].
+/// An active environment by id or name. FORBIDDEN (403) unless the
+/// client may read secrets in it. Response: [GetEnvironmentResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

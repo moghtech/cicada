@@ -17,7 +17,7 @@ use crate::{
     query::{self, secret_mapping::CreateSecretMappingQuery},
     sql::{id_uuid, new_id},
   },
-  providers::{provider_cache, test_mapping},
+  secret_providers::{provider_cache, test_mapping},
 };
 
 /// Kind / mode specific requirements on the final (merged)

@@ -101,17 +101,15 @@ const EnvironmentsPage = () => {
             accessorKey: "id",
             enableSorting: false,
             cell: ({ row }) =>
+              // Only granted environments are listed, so every
+              // row is at least readable.
               row.original.write ? (
                 <Badge variant="light" color="green">
                   Read / Write
                 </Badge>
-              ) : row.original.read ? (
+              ) : (
                 <Badge variant="light" color="blue">
                   Read
-                </Badge>
-              ) : (
-                <Badge variant="light" color="gray">
-                  None
                 </Badge>
               ),
           },

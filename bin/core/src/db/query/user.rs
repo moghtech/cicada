@@ -113,7 +113,11 @@ pub async fn find_user_entity(
   user_entity(user).await
 }
 
-async fn user_entity(
+/// The api shape of a user row — no password hash, 2FA secret
+/// or passkey config, only whether each is set — with the
+/// external logins attached. Every user leaving the api goes
+/// through here (or [deleted_user_entity]).
+pub(crate) async fn user_entity(
   user: UserRecord,
 ) -> mogh_error::Result<UserEntity> {
   let external_logins =
@@ -125,7 +129,20 @@ async fn user_entity(
       .iter()
       .map(external_login_record)
       .collect::<mogh_error::Result<Vec<ExternalLoginRecord>>>()?;
-  Ok(UserEntity {
+  Ok(entity(user, external_logins))
+}
+
+/// [user_entity] for a row already deleted: its external logins
+/// cascaded away with it.
+pub(crate) fn deleted_user_entity(user: UserRecord) -> UserEntity {
+  entity(user, Vec::new())
+}
+
+fn entity(
+  user: UserRecord,
+  external_logins: Vec<ExternalLoginRecord>,
+) -> UserEntity {
+  UserEntity {
     id: user.id,
     username: user.username,
     avatar: user.avatar,
@@ -140,7 +157,7 @@ async fn user_entity(
     super_admin: user.super_admin,
     created_at: user.created_at,
     updated_at: user.updated_at,
-  })
+  }
 }
 
 pub async fn get_user(

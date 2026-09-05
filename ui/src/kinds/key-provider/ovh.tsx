@@ -122,6 +122,7 @@ export const OvhKms: KeyProviderKindModule = {
   labels: {
     endpoint: "KMS Rest Endpoint",
     endpointPlaceholder: "https://eu-west-rbx.okms.ovh.net",
+    endpointDescription: "The OVHcloud KMS REST endpoint of the domain.",
     credential: "Bearer Token",
     credentialPlaceholder:
       "Personal Access Token or service account access token",
