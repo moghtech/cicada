@@ -15,6 +15,10 @@ use crate::entities::{
 pub struct EncryptionKeyEntity {
   /// The unique encryption key id
   pub id: EncryptionKeyId,
+  /// The AEAD cipher new data under this key is encrypted with.
+  /// Existing data keeps the cipher it was written with (recorded
+  /// on the ciphertext) until its envelope is rotated.
+  pub cipher: EncryptionKeyCipher,
   /// The name of the encryption key. Must be unique.
   pub name: String,
   /// The kind of encryption key.
@@ -80,6 +84,8 @@ impl EncryptionKeyEntity {
 pub struct EncryptionKeyRecord {
   /// The unique encryption key id
   pub id: EncryptionKeyId,
+  /// The AEAD cipher new data under this key is encrypted with.
+  pub cipher: EncryptionKeyCipher,
   /// The name of the encryption key. Must be unique.
   pub name: String,
   /// The kind of encryption key.
@@ -141,6 +147,35 @@ pub struct EncryptionKeyRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EncryptionKeyId(pub String);
+
+/// The AEAD cipher an encryption key encrypts new data with. Both
+/// use the same 32 byte master key; the choice is recorded on
+/// every ciphertext, so a key's data can mix ciphers and decrypts
+/// regardless of the key's current setting.
+#[typeshare]
+#[derive(
+  Debug,
+  Clone,
+  Copy,
+  PartialEq,
+  Eq,
+  Hash,
+  Default,
+  Serialize,
+  Deserialize,
+  Display,
+  EnumString,
+  AsRefStr,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub enum EncryptionKeyCipher {
+  /// XChaCha20-Poly1305: the default. 192 bit random nonces, fast
+  /// in software everywhere.
+  #[default]
+  XChaCha20Poly1305,
+  /// AES-256-GCM: hardware accelerated where AES-NI is available.
+  Aes256Gcm,
+}
 
 crate::resource_id!(EncryptionKeyId, "enckey");
 

@@ -31,6 +31,7 @@ type encryptionKeyModel struct {
 	Id          types.String `tfsdk:"id"`
 	Name        types.String `tfsdk:"name"`
 	Kind        types.String `tfsdk:"kind"`
+	Cipher      types.String `tfsdk:"cipher"`
 	Key         types.String `tfsdk:"key"`
 	Path        types.String `tfsdk:"path"`
 	KeyProvider types.String `tfsdk:"key_provider"`
@@ -47,6 +48,7 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.Id = types.StringValue(k.Id)
 	m.Name = types.StringValue(k.Name)
 	m.Kind = types.StringValue(k.Kind)
+	m.Cipher = types.StringValue(k.Cipher)
 	// Vault keys keep the KV location in the API's `key` column, never
 	// returned; the configured `path` in state stays authoritative.
 	if k.Kind != "Vault" {
@@ -96,7 +98,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"`Vault` `cicada_key_provider`, keeping only the KV location on the database row.\n\n" +
 			"Remote kinds set `key_provider` to a key provider of the matching kind; the provider holds the KMS " +
 			"connection and credential (see `cicada_key_provider`).\n\n" +
-			"Only `name`, `path` (on `Disk` keys), `key_provider` and `default` can be changed in place; changing " +
+			"Only `name`, `path` (on `Disk` keys), `key_provider`, `cipher` and `default` can be changed in place; changing " +
 			"`kind`, `key` or `key_id` (or `path` on a `Vault` key, whose KV location is fixed at creation) " +
 			"replaces the key.\n\n" +
 			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
@@ -123,6 +125,15 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 				Validators:          []validator.String{stringvalidator.OneOf("Memory", "Disk", "Database", "OvhKms", "Barbican", "Vault")},
+			},
+			"cipher": schema.StringAttribute{
+				MarkdownDescription: "The AEAD cipher new data under the key is encrypted with: `XChaCha20Poly1305` " +
+					"(the default) or `Aes256Gcm`. Changeable in place: existing data keeps the cipher it was written " +
+					"with (recorded on each ciphertext) until its envelope is rotated.",
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+				Validators:    []validator.String{stringvalidator.OneOf("XChaCha20Poly1305", "Aes256Gcm")},
 			},
 			"key": schema.StringAttribute{
 				MarkdownDescription: "`Disk` / `Database` / `Barbican` / `Vault` kinds only: the base64url encoded 32 byte master key. " +
@@ -237,6 +248,7 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 	body := map[string]any{
 		"name":     plan.Name.ValueString(),
 		"kind":     kind,
+		"cipher":   optString(plan.Cipher),
 		"key":      optString(plan.Key),
 		"path":     optString(plan.Path),
 		"provider": optString(plan.KeyProvider),
@@ -284,6 +296,7 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 		"id":      state.Id.ValueString(),
 		"name":    plan.Name.ValueString(),
 		"default": plan.Default.ValueBool(),
+		"cipher":  optString(plan.Cipher),
 	}
 	kind := plan.Kind.ValueString()
 	// `path` can only be sent for Disk kind keys.

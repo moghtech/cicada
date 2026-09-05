@@ -30,6 +30,7 @@ pub(super) async fn key_providers_suite() {
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      cipher: Default::default(),
       default: false,
     }
   }
@@ -242,6 +243,7 @@ pub(super) async fn key_providers_suite() {
   let remote = ek::create_encryption_key(remote_query).await.unwrap();
   let moved = ek::update_encryption_key(
     cicada_client::api::write::UpdateEncryptionKey {
+      cipher: None,
       id: remote.id.clone(),
       name: None,
       path: None,
@@ -284,11 +286,15 @@ pub(super) async fn key_providers_suite() {
   );
 
   // Providers turn up in search by name; archived ones do not.
-  let found =
-    query::search::search(String::from("vault-prov"), None, None, true)
-      .await
-      .unwrap()
-      .key_providers;
+  let found = query::search::search(
+    String::from("vault-prov"),
+    None,
+    None,
+    true,
+  )
+  .await
+  .unwrap()
+  .key_providers;
   assert!(found.iter().any(|p| p.id.0 == provider.id.0));
   assert!(found.iter().any(|p| p.id.0 == provider2.id.0));
 
@@ -305,12 +311,17 @@ pub(super) async fn key_providers_suite() {
       .unwrap();
   assert!(archived[0].archived.is_some());
   assert!(
-    !query::search::search(String::from("vault-prov-2"), None, None, true)
-      .await
-      .unwrap()
-      .key_providers
-      .iter()
-      .any(|p| p.id.0 == provider2.id.0)
+    !query::search::search(
+      String::from("vault-prov-2"),
+      None,
+      None,
+      true
+    )
+    .await
+    .unwrap()
+    .key_providers
+    .iter()
+    .any(|p| p.id.0 == provider2.id.0)
   );
   assert_eq!(
     kp::list_archived_key_providers(&[], Page::ALL)

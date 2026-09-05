@@ -102,10 +102,11 @@ type Device struct {
 }
 
 type EncryptionKey struct {
-	Id   string  `json:"id"`
-	Name string  `json:"name"`
-	Kind string  `json:"kind"`
-	Path *string `json:"path"`
+	Id     string  `json:"id"`
+	Name   string  `json:"name"`
+	Kind   string  `json:"kind"`
+	Cipher string  `json:"cipher"`
+	Path   *string `json:"path"`
 	// Remote kinds: the key provider holding the KMS connection.
 	Provider    *string `json:"provider"`
 	KeyId       *string `json:"key_id"`

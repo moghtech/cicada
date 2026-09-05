@@ -7,8 +7,8 @@ use crate::{
   api::write::CicadaWriteRequest,
   entities::{
     encryption_key::{
-      EncryptionKeyEntity, EncryptionKeyId, EncryptionKeyKind,
-      EncryptionKeyRecord,
+      EncryptionKeyCipher, EncryptionKeyEntity, EncryptionKeyId,
+      EncryptionKeyKind, EncryptionKeyRecord,
     },
     key_provider::KeyProviderId,
   },
@@ -75,6 +75,11 @@ pub struct CreateEncryptionKey {
   /// recently created active key is used.
   #[serde(default)]
   pub default: bool,
+  /// The AEAD cipher data under the key is encrypted with.
+  /// Default: XChaCha20-Poly1305. Changeable later with
+  /// [UpdateEncryptionKey].
+  #[serde(default)]
+  pub cipher: Option<EncryptionKeyCipher>,
 }
 
 /// Response for [CreateEncryptionKey].
@@ -127,6 +132,12 @@ pub struct UpdateEncryptionKey {
   /// the most-recently-created fallback.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub default: Option<bool>,
+  /// Switch the cipher new data under the key is encrypted with.
+  /// Existing data keeps its cipher (recorded on each ciphertext)
+  /// and still decrypts; the envelope key rotations re-encrypt
+  /// it under the new cipher.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cipher: Option<EncryptionKeyCipher>,
 }
 
 /// Response for [UpdateEncryptionKey].

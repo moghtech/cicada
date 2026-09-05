@@ -498,6 +498,7 @@ pub(super) async fn archive_suite() {
         verification: String::from("verification"),
         verification_encrypted: String::from("verification-encrypted"),
         verification_nonce: String::from("verification-nonce"),
+        cipher: Default::default(),
       default: false,
       },
     )

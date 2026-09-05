@@ -7,10 +7,11 @@ use std::{
 };
 
 use cicada_client::entities::encryption_key::{
-  EncryptionKeyEntity, EncryptionKeyKind, EncryptionKeyRecord,
+  EncryptionKeyCipher, EncryptionKeyEntity, EncryptionKeyKind,
+  EncryptionKeyRecord,
 };
 use dashmap::DashMap;
-use mogh_encryption::{BASE64URL, xchacha20poly1305};
+use mogh_encryption::{BASE64URL, Cipher, Key, Zeroizing, aead};
 use mogh_error::anyhow::{Context as _, anyhow};
 use tokio::sync::Mutex;
 
@@ -37,6 +38,7 @@ pub fn convert_encryption_key(
     id: key.id,
     name: key.name,
     kind: key.kind,
+    cipher: key.cipher,
     path: key.path,
     provider: key.provider,
     key_id: key.key_id,
@@ -70,11 +72,35 @@ pub fn is_not_initialized(e: &mogh_error::Error) -> bool {
 /// cost one round trip per row).
 const FAILURE_TTL: Duration = Duration::from_secs(5);
 
+/// The api's cipher choice as the encryption crate's.
+pub fn cipher_of(cipher: EncryptionKeyCipher) -> Cipher {
+  match cipher {
+    EncryptionKeyCipher::XChaCha20Poly1305 => {
+      Cipher::XChaCha20Poly1305
+    }
+    EncryptionKeyCipher::Aes256Gcm => Cipher::Aes256Gcm,
+  }
+}
+
+/// A loaded master key with the cipher new data under it uses.
+/// The key is shared by reference (one buffer per key in the
+/// process); the cipher follows the record's current setting.
+#[derive(Clone)]
+pub struct LoadedKey {
+  pub key: Arc<Key>,
+  pub cipher: Cipher,
+}
+
 #[derive(Default)]
 pub struct EncryptionKeys {
-  /// The loaded keys. `None` marks a Memory key known to await
-  /// initialization, so its lookups skip the database.
-  keys: DashMap<String, Option<[u8; 32]>>,
+  /// The loaded keys, shared out by reference: one buffer per
+  /// key in the process, wiped when the last user drops it after
+  /// [EncryptionKeys::remove]. `None` marks a Memory key known to
+  /// await initialization, so its lookups skip the database.
+  keys: DashMap<String, Option<Arc<Key>>>,
+  /// The cipher of each key in `keys`, refreshed by
+  /// [EncryptionKeys::set_cipher] when the record changes.
+  ciphers: DashMap<String, Cipher>,
   /// Per-key load locks: concurrent users of a cold key await one
   /// load (single flight) instead of each fetching and unwrapping
   /// it.
@@ -88,7 +114,7 @@ impl EncryptionKeys {
   pub async fn get_or_insert(
     &self,
     id: &str,
-  ) -> mogh_error::Result<[u8; 32]> {
+  ) -> mogh_error::Result<LoadedKey> {
     if let Some(key) = self.cached(id)? {
       return Ok(key);
     }
@@ -118,17 +144,39 @@ impl EncryptionKeys {
 
   /// The key if already loaded (or known to await initialization,
   /// an error without a db query).
-  fn cached(&self, id: &str) -> mogh_error::Result<Option<[u8; 32]>> {
+  fn cached(
+    &self,
+    id: &str,
+  ) -> mogh_error::Result<Option<LoadedKey>> {
     match self.keys.get(id) {
       Some(entry) => match entry.value() {
-        Some(key) => Ok(Some(*key)),
+        Some(key) => Ok(Some(LoadedKey {
+          key: key.clone(),
+          cipher: self.cipher(id),
+        })),
         None => Err(anyhow!(KEY_NOT_INITIALIZED).into()),
       },
       None => Ok(None),
     }
   }
 
-  async fn load(&self, id: &str) -> mogh_error::Result<[u8; 32]> {
+  /// The cipher recorded for the key (XChaCha20-Poly1305 for a
+  /// key never loaded, which cannot encrypt anyway).
+  fn cipher(&self, id: &str) -> Cipher {
+    self
+      .ciphers
+      .get(id)
+      .map(|cipher| *cipher)
+      .unwrap_or_default()
+  }
+
+  /// Follow a record's cipher change for a loaded key: new data
+  /// under it uses the new cipher from here on.
+  pub fn set_cipher(&self, id: &str, cipher: EncryptionKeyCipher) {
+    self.ciphers.insert(id.to_string(), cipher_of(cipher));
+  }
+
+  async fn load(&self, id: &str) -> mogh_error::Result<LoadedKey> {
     let encryption_key =
       query::encryption_key::get_encryption_key(id)
         .await
@@ -140,6 +188,7 @@ impl EncryptionKeys {
       return Err(anyhow!("Encryption key is archived").into());
     }
 
+    self.set_cipher(id, encryption_key.cipher);
     if let EncryptionKeyKind::Memory = encryption_key.kind {
       // Insert None on the map if key is known to be in memory.
       // It needs to be initialized via API call after every app
@@ -150,13 +199,17 @@ impl EncryptionKeys {
 
     match load_material(&encryption_key).await {
       Ok(key) => {
-        self.keys.insert(id.to_string(), Some(key));
+        let key = Arc::new(key);
+        self.keys.insert(id.to_string(), Some(key.clone()));
         self.failures.remove(id);
         info!(
           "Encryption key '{}' (kind: {}) has been initialized",
           encryption_key.name, encryption_key.kind
         );
-        Ok(key)
+        Ok(LoadedKey {
+          key,
+          cipher: cipher_of(encryption_key.cipher),
+        })
       }
       Err(e) => {
         // A remote load that failed for real (not one waiting on
@@ -183,15 +236,22 @@ impl EncryptionKeys {
       .unwrap_or_default()
   }
 
-  pub fn insert(&self, id: String, key: [u8; 32]) {
+  pub fn insert(
+    &self,
+    id: String,
+    key: Key,
+    cipher: EncryptionKeyCipher,
+  ) {
     self.failures.remove(&id);
-    self.keys.insert(id, Some(key));
+    self.set_cipher(&id, cipher);
+    self.keys.insert(id, Some(Arc::new(key)));
   }
 
   /// Returns true if key exists
   pub fn remove(&self, id: &str) -> bool {
     self.failures.remove(id);
     self.loads.remove(id);
+    self.ciphers.remove(id);
     self.keys.remove(id).is_some()
   }
 }
@@ -200,8 +260,8 @@ impl EncryptionKeys {
 /// them against the stored verification blob.
 async fn load_material(
   encryption_key: &EncryptionKeyRecord,
-) -> mogh_error::Result<[u8; 32]> {
-  let key: [u8; 32] = match encryption_key.kind {
+) -> mogh_error::Result<Key> {
+  let key = match encryption_key.kind {
     EncryptionKeyKind::Memory => {
       return Err(anyhow!(KEY_NOT_INITIALIZED).into());
     }
@@ -210,17 +270,19 @@ async fn load_material(
         .path
         .as_deref()
         .context("Disk encryption key missing key file path")?;
-      let contents = tokio::fs::read_to_string(path)
-        .await
-        .context("Failed to read Disk encryption key file")?;
-      base64url_to_array(contents.trim().as_bytes())?
+      let contents = Zeroizing::new(
+        tokio::fs::read_to_string(path)
+          .await
+          .context("Failed to read Disk encryption key file")?,
+      );
+      Key::from_base64url(contents.trim().as_bytes())?
     }
     EncryptionKeyKind::Database => {
       let key = encryption_key
         .key
         .as_deref()
         .context("Database encryption key missing stored key")?;
-      base64url_to_array(key.as_bytes())?
+      Key::from_base64url(key.as_bytes())?
     }
     EncryptionKeyKind::OvhKms => {
       let provider = key_provider_for(encryption_key).await?;
@@ -234,13 +296,14 @@ async fn load_material(
         .key
         .as_deref()
         .context("OvhKms encryption key missing wrapped key")?;
-      let key = okms
-        .decrypt_datakey(wrapped)
-        .await
-        .context("Failed to unwrap OvhKms encryption key")?;
-      key.try_into().map_err(|_| {
-        anyhow!("OVH KMS returned invalid master key length")
-      })?
+      let raw = Zeroizing::new(
+        okms
+          .decrypt_datakey(wrapped)
+          .await
+          .context("Failed to unwrap OvhKms encryption key")?,
+      );
+      Key::from_slice(&raw)
+        .context("OVH KMS returned invalid master key length")?
     }
     EncryptionKeyKind::Barbican => {
       let provider = key_provider_for(encryption_key).await?;
@@ -256,7 +319,7 @@ async fn load_material(
         .fetch_secret(secret_ref)
         .await
         .context("Failed to fetch Barbican encryption key")?;
-      base64url_to_array(contents.trim().as_bytes())?
+      Key::from_base64url(contents.trim().as_bytes())?
     }
     EncryptionKeyKind::Vault => {
       let provider = key_provider_for(encryption_key).await?;
@@ -275,7 +338,7 @@ async fn load_material(
         .context(
           "Vault holds no key secret at the stored KV location",
         )?;
-      base64url_to_array(contents.trim().as_bytes())?
+      Key::from_base64url(contents.trim().as_bytes())?
     }
   };
 
@@ -286,7 +349,7 @@ async fn load_material(
     &encryption_key.verification,
     encryption_key.verification_encrypted.clone(),
     encryption_key.verification_nonce.clone(),
-    key,
+    &key,
   )
   .with_context(|| {
     format!(
@@ -360,9 +423,9 @@ pub fn verify_master_key(
   verification: &str,
   verification_encrypted: String,
   verification_nonce: String,
-  key: [u8; 32],
+  key: &Key,
 ) -> mogh_error::anyhow::Result<()> {
-  let decrypted = xchacha20poly1305::decrypt(
+  let decrypted = aead::decrypt(
     &mogh_encryption::EncryptedData {
       data: verification_encrypted,
       nonce: verification_nonce,
@@ -375,15 +438,4 @@ pub fn verify_master_key(
     return Err(anyhow!("Encryption key failed verification"));
   }
   Ok(())
-}
-
-pub fn base64url_to_array<const LENGTH: usize>(
-  base64url: &[u8],
-) -> mogh_error::Result<[u8; LENGTH]> {
-  let vec = BASE64URL
-    .decode(base64url)
-    .context("Invalid base64url encoding")?;
-  vec.try_into().map_err(|_| {
-    anyhow!("Invalid decoded base64url bytes length").into()
-  })
 }

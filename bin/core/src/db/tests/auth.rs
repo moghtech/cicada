@@ -461,6 +461,7 @@ pub(super) async fn metadata_read_suite() {
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      cipher: Default::default(),
       default: false,
     },
   )
@@ -950,10 +951,11 @@ pub(super) async fn metadata_read_suite() {
     .await
     .unwrap();
   assert!(secrets.is_empty());
-  let secrets = list_secrets(vec![env_other.clone(), env_granted.clone()])
-    .resolve(&args(&user))
-    .await
-    .unwrap();
+  let secrets =
+    list_secrets(vec![env_other.clone(), env_granted.clone()])
+      .resolve(&args(&user))
+      .await
+      .unwrap();
   assert_eq!(secrets.len(), 1);
   let secrets = list_secrets(Vec::new())
     .resolve(&args(&admin))
@@ -991,14 +993,18 @@ pub(super) async fn metadata_read_suite() {
       .iter()
       .any(|s| s.id.0 == secret_granted.id.0)
   );
-  assert!(!results.secrets.iter().any(|s| s.id.0 == secret_other.id.0));
+  assert!(
+    !results.secrets.iter().any(|s| s.id.0 == secret_other.id.0)
+  );
   let results = cicada_client::api::read::Search {
     keyword: String::from("meta-secret"),
   }
   .resolve(&args(&admin))
   .await
   .unwrap();
-  assert!(results.secrets.iter().any(|s| s.id.0 == secret_other.id.0));
+  assert!(
+    results.secrets.iter().any(|s| s.id.0 == secret_other.id.0)
+  );
 
   // The environment and secret counts match the scoped listings.
   let counts = cicada_client::api::read::GetCounts {}
@@ -1049,7 +1055,8 @@ pub(super) async fn metadata_read_suite() {
     page: None,
   };
   for client in [&device, &onboarding, &user] {
-    let err = list_groups().resolve(&args(client)).await.err().unwrap();
+    let err =
+      list_groups().resolve(&args(client)).await.err().unwrap();
     assert_eq!(err.status, StatusCode::FORBIDDEN, "ListGroups");
   }
   assert!(

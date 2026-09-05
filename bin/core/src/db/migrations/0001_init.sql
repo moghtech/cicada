@@ -40,6 +40,11 @@ CREATE TABLE encryption_keys (
   name                    TEXT NOT NULL,
   kind                    TEXT NOT NULL CHECK (kind IN
     ('Memory', 'Disk', 'Database', 'OvhKms', 'Barbican', 'Vault')),
+  -- The AEAD cipher new data under the key is encrypted with. Each
+  -- ciphertext records its own cipher in a format marker, so this
+  -- only steers new writes (and envelope rotations).
+  cipher                  TEXT NOT NULL DEFAULT 'XChaCha20Poly1305'
+    CHECK (cipher IN ('XChaCha20Poly1305', 'Aes256Gcm')),
   key                     TEXT,
   verification            TEXT NOT NULL,
   verification_encrypted  TEXT NOT NULL,

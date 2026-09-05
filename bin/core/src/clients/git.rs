@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mogh_error::anyhow::{Context as _, anyhow};
+use secrecy::{ExposeSecret as _, SecretString};
 
 /// A file in the synced tree: its path relative to the source
 /// subpath (`/` joined), blob id, and executable bit.
@@ -99,7 +100,7 @@ pub struct Git {
   /// Token sent as the basic-auth password, resolved by the
   /// caller from the provider's credential source. None for
   /// public repositories.
-  token: Option<String>,
+  token: Option<SecretString>,
   /// The repository's bare cache directory.
   cache_dir: PathBuf,
 }
@@ -107,7 +108,7 @@ pub struct Git {
 impl Git {
   pub fn new(
     endpoint: &str,
-    token: Option<String>,
+    token: Option<SecretString>,
     cache_dir: PathBuf,
   ) -> Git {
     Git {
@@ -234,7 +235,7 @@ fn open_cache(
 // this exact `protocol::Result` signature.
 #[allow(clippy::result_large_err)]
 fn credentials(
-  token: Option<String>,
+  token: Option<SecretString>,
 ) -> impl FnMut(
   gix::credentials::helper::Action,
 ) -> gix::credentials::protocol::Result {
@@ -244,7 +245,7 @@ fn credentials(
         gix::credentials::protocol::Outcome {
           identity: gix::sec::identity::Account {
             username: String::from("cicada"),
-            password: token.clone(),
+            password: token.expose_secret().to_string(),
             oauth_refresh_token: None,
           },
           next: context.into(),
@@ -258,7 +259,7 @@ fn credentials(
 
 fn ls_remote_blocking(
   endpoint: &str,
-  token: Option<String>,
+  token: Option<SecretString>,
   cache_dir: &Path,
 ) -> mogh_error::anyhow::Result<Vec<(String, String)>> {
   let repo = open_cache(cache_dir)?;
@@ -299,7 +300,7 @@ fn ls_remote_blocking(
 
 fn fetch_blocking(
   endpoint: &str,
-  token: Option<String>,
+  token: Option<SecretString>,
   cache_dir: &Path,
   refs: Vec<GitRef>,
   interrupt: &AtomicBool,

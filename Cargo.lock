@@ -525,6 +525,27 @@ dependencies = [
 [[package]]
 name = "cicada_client"
 version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c9f82e6d8d75c51123b43298bdf472c43ff1f102a14ea9512de7392d9a46096"
+dependencies = [
+ "async_timing_util",
+ "chrono",
+ "http",
+ "mogh_auth_client",
+ "mogh_error",
+ "mogh_pki",
+ "mogh_resolver",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "strum",
+ "tracing",
+ "typeshare",
+]
+
+[[package]]
+name = "cicada_client"
+version = "0.16.0"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -557,7 +578,7 @@ dependencies = [
  "axum",
  "bcrypt",
  "chrono",
- "cicada_client",
+ "cicada_client 0.16.0",
  "colored",
  "dashmap",
  "data-encoding",
@@ -580,6 +601,7 @@ dependencies = [
  "regex",
  "reqwest 0.13.4",
  "rustls",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -597,9 +619,23 @@ dependencies = [
 [[package]]
 name = "cicada_loader"
 version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "335b8c30e110b6075a92b5444fe7a0983737f4c3516e2e47f1372acf93a8ead8"
 dependencies = [
  "anyhow",
- "cicada_client",
+ "cicada_client 0.15.0",
+ "envy",
+ "mogh_pki",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "cicada_loader"
+version = "0.16.0"
+dependencies = [
+ "anyhow",
+ "cicada_client 0.16.0",
  "envy",
  "mogh_pki",
  "serde",
@@ -611,7 +647,7 @@ name = "cicada_periphery"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "cicada_client",
+ "cicada_client 0.16.0",
  "colored",
  "dotenvy",
  "envy",
@@ -631,6 +667,7 @@ dependencies = [
  "sha2 0.11.0",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -1944,7 +1981,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c91d8cffac8849493a82233811bd02b2b183b8cf39bf704de0fa0841b737595"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.16.1",
 ]
 
 [[package]]
@@ -3420,7 +3457,7 @@ version = "1.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a4ea6cfc401f637c7e56d6e4c52016c47de93085bca05e977dbe3493a6ba2a5"
 dependencies = [
- "cicada_loader",
+ "cicada_loader 0.15.0",
  "colored",
  "indexmap 2.14.1",
  "regex",
@@ -3434,14 +3471,15 @@ dependencies = [
 
 [[package]]
 name = "mogh_encryption"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b47084ecbc208d1abc8169b02dc4444c1cab4ea96a33da30c50103cd27f9a055"
+version = "1.0.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "chacha20poly1305",
  "data-encoding",
  "rand 0.10.2",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -4786,6 +4824,16 @@ dependencies = [
  "generic-array",
  "pkcs8",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
+ "serde",
  "zeroize",
 ]
 

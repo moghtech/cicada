@@ -209,6 +209,10 @@ pub fn encryption_key_record(
       .try_get::<String, _>("kind")?
       .parse()
       .context("Invalid EncryptionKeyKind in database")?,
+    cipher: r
+      .try_get::<String, _>("cipher")?
+      .parse()
+      .context("Invalid EncryptionKeyCipher in database")?,
     key: r.try_get("key")?,
     path: r.try_get("path")?,
     provider: get_opt_id::<KeyProviderId>(r, "provider")?,

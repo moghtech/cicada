@@ -8,7 +8,7 @@ use cicada_client::{
     key_provider::{KeyProviderId, KeyProviderRecord},
   },
 };
-use mogh_encryption::{BASE64URL, xchacha20poly1305};
+use mogh_encryption::{BASE64URL, Key, Zeroizing, aead};
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
@@ -17,7 +17,7 @@ use crate::{
   api::write::{WriteArgs, restore_all_in_tx, trimmed},
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
-    base64url_to_array, convert_encryption_key, encryption_keys,
+    convert_encryption_key, encryption_keys, into_plain,
     key_provider::{
       ensure_bootstrap_kind, resolve_provider_credential,
     },
@@ -81,13 +81,13 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
 
     // Parse or generate key
     let provided_key = trimmed(self.key.take());
-    let (mut key, mut encoded_key) = if let Some(key) = &provided_key
-    {
-      (base64url_to_array::<32>(key.as_bytes())?, key.clone())
-    } else {
-      let key = rand::random::<[u8; 32]>();
-      (key, BASE64URL.encode(&key))
+    let cipher = self.cipher.unwrap_or_default();
+    let mut key = match &provided_key {
+      Some(key) => Key::from_base64url(key.as_bytes())
+        .status_code(StatusCode::BAD_REQUEST)?,
+      None => Key::generate(),
     };
+    let mut encoded_key = key.to_base64url();
 
     let mut path = trimmed(self.path.take());
     let mut key_id = trimmed(self.key_id.take());
@@ -110,7 +110,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
 
       EncryptionKeyKind::Database => {
         path = None;
-        self.key = Some(encoded_key.clone());
+        self.key = Some(encoded_key.to_string());
       }
 
       EncryptionKeyKind::OvhKms => {
@@ -149,10 +149,10 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           .generate_datakey(&self.name)
           .await
           .context("Failed to generate data key with OVH KMS")?;
-        key = kms_key.try_into().map_err(|_| {
-          anyhow!("OVH KMS returned invalid key length")
-        })?;
-        encoded_key = BASE64URL.encode(&key);
+        let kms_key = Zeroizing::new(kms_key);
+        key = Key::from_slice(&kms_key)
+          .context("OVH KMS returned invalid key length")?;
+        encoded_key = key.to_base64url();
         self.key = Some(wrapped);
       }
 
@@ -201,9 +201,10 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           Some(existing) => {
             // An existing key secret at the location is the
             // source of truth, mirroring Disk key files.
-            let existing_encoded = existing.trim().to_string();
+            let existing_encoded =
+              Zeroizing::new(existing.trim().to_string());
             let existing_key =
-              base64url_to_array::<32>(existing_encoded.as_bytes())?;
+              Key::from_base64url(existing_encoded.as_bytes())?;
             if provided_key.is_some() && existing_key != key {
               return Err(
                 anyhow!(
@@ -232,9 +233,11 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
         match tokio::fs::read_to_string(path).await {
           Ok(contents) => {
             // An existing key file is the source of truth.
-            let file_encoded = contents.trim().to_string();
+            let contents = Zeroizing::new(contents);
+            let file_encoded =
+              Zeroizing::new(contents.trim().to_string());
             let file_key =
-              base64url_to_array::<32>(contents.trim().as_bytes())?;
+              Key::from_base64url(file_encoded.as_bytes())?;
             if provided_key.is_some() && file_key != key {
               return Err(
                 anyhow!(
@@ -262,16 +265,18 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     let mogh_encryption::EncryptedData {
       data: verification_encrypted,
       nonce: verification_nonce,
-    } = xchacha20poly1305::EncryptionProvider::default().encrypt(
+    } = aead::EncryptionProvider::default().encrypt(
       &verification,
-      key,
+      &key,
       &(),
+      crate::encryption::cipher_of(cipher),
     )?;
     let mut encryption_key =
       query::encryption_key::create_encryption_key(
         CreateEncryptionKeyQuery {
           name: self.name,
           kind: self.kind,
+          cipher,
           key: self.key,
           path,
           provider: provider
@@ -287,10 +292,14 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       )
       .await?;
     // Insert the key into the in memory map for immediate usage.
-    encryption_keys().insert(encryption_key.id.0.clone(), key);
+    encryption_keys().insert(
+      encryption_key.id.0.clone(),
+      key,
+      cipher,
+    );
     // This response always includes the encoded key,
     // if in memory key then this is only time it is made available to user.
-    encryption_key.key = Some(encoded_key);
+    encryption_key.key = Some(into_plain(encoded_key));
     Ok(encryption_key)
   }
 }
@@ -358,11 +367,17 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       )
       .await?;
     }
+    let cipher = self.cipher;
     // The record carries the key material of Database kind keys:
     // only the create response (the one chance to back it up)
     // returns it, updates answer with the entity like reads do.
     let key =
       query::encryption_key::update_encryption_key(self).await?;
+    // A loaded key follows the change at once: new data under it
+    // uses the new cipher, existing data decrypts by its marker.
+    if let Some(cipher) = cipher {
+      encryption_keys().set_cipher(&key.id.0, cipher);
+    }
     Ok(convert_encryption_key(key))
   }
 }
@@ -397,19 +412,24 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
     }
 
     // Get the decoded master key
-    let key = base64url_to_array::<32>(self.key.as_bytes())?;
+    let key = Key::from_base64url(self.key.as_bytes())
+      .status_code(StatusCode::BAD_REQUEST)?;
 
     // Test verification decrypt
     crate::encryption::verify_master_key(
       &encryption_key.verification,
       encryption_key.verification_encrypted,
       encryption_key.verification_nonce,
-      key,
+      &key,
     )
     .status_code(StatusCode::BAD_REQUEST)?;
 
     // After verified, insert the key for active use.
-    encryption_keys().insert(encryption_key.id.0, key);
+    encryption_keys().insert(
+      encryption_key.id.0,
+      key,
+      encryption_key.cipher,
+    );
 
     info!(
       "Encryption key '{}' (kind: {}) has been initialized",

@@ -14,10 +14,12 @@ use cicada_client::entities::{
 };
 use dashmap::DashMap;
 use futures_util::{StreamExt as _, TryStreamExt as _, stream};
+use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
+use secrecy::SecretString;
 
 use crate::clients::{ProviderCredential, barbican::Barbican, vault};
-use crate::encryption::decrypt_data;
+use crate::encryption::decrypt_string;
 
 /// The default `field` read from each KV secret in Vault Path mode.
 pub const DEFAULT_VAULT_FIELD: &str = "value";
@@ -43,7 +45,7 @@ async fn resolve_credential(
       )
       .await?
       .context("Secret provider inline credential missing from database")?;
-    let value: String = decrypt_data(
+    let value = decrypt_string(
       &encryption_key.0,
       data,
       &provider.id.0,
@@ -52,7 +54,9 @@ async fn resolve_credential(
     .context(
       "Secret provider credential encryption key is not initialized",
     )?;
-    Ok(ProviderCredential::Inline(value))
+    Ok(ProviderCredential::Inline(SecretString::from(
+      value.to_string(),
+    )))
   } else {
     let token_path = provider.token_path.clone().context(
       "Secret provider has no credential (neither an inline credential nor 'token_path' is set)",
@@ -61,15 +65,21 @@ async fn resolve_credential(
   }
 }
 
+/// The fetched values, wiped when dropped (from the caches on
+/// invalidation / expiry, from the resolution maps when the
+/// interpolation is done).
+pub type SecretValue = Zeroizing<String>;
+
 /// TTL cache of mapping fetches: whole maps for Map mode
 /// mappings, per-name values for Path mode ones. Path mode also
 /// caches misses (None), so a file referencing a missing name
 /// does not hit the store on every read.
 #[derive(Default)]
 pub struct ProviderCache {
-  maps: DashMap<String, (HashMap<String, String>, Instant)>,
+  maps: DashMap<String, (HashMap<String, SecretValue>, Instant)>,
   /// Path mode values by mapping id, then name.
-  values: DashMap<String, HashMap<String, (Option<String>, Instant)>>,
+  values:
+    DashMap<String, HashMap<String, (Option<SecretValue>, Instant)>>,
   /// Path mode name enumerations (env file export).
   listings: DashMap<String, (Vec<String>, Instant)>,
   /// Remote state descriptions (change detection), see
@@ -140,7 +150,7 @@ pub async fn resolve_mapping_names(
   mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
   names: &[String],
-) -> mogh_error::Result<HashMap<String, String>> {
+) -> mogh_error::Result<HashMap<String, SecretValue>> {
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
   match mapping.mode {
     SecretMappingMode::Map => {
@@ -214,7 +224,7 @@ pub async fn resolve_mapping_names(
 pub async fn fetch_mapping_entries(
   mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
-) -> mogh_error::Result<HashMap<String, String>> {
+) -> mogh_error::Result<HashMap<String, SecretValue>> {
   let ttl = Duration::from_secs(provider.cache_ttl_secs);
   match mapping.mode {
     SecretMappingMode::Map => {
@@ -384,7 +394,7 @@ async fn cached_map(
   mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
   ttl: Duration,
-) -> mogh_error::Result<HashMap<String, String>> {
+) -> mogh_error::Result<HashMap<String, SecretValue>> {
   let cache = provider_cache();
   if let Some(entry) = cache.maps.get(&mapping.id.0)
     && entry.value().1.elapsed() < ttl
@@ -410,7 +420,7 @@ pub async fn fetch_map(
   mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
   credential: ProviderCredential,
-) -> mogh_error::Result<HashMap<String, String>> {
+) -> mogh_error::Result<HashMap<String, SecretValue>> {
   match provider.kind {
     SecretProviderKind::Vault => Ok(
       vault::Vault::from_provider(
@@ -443,7 +453,7 @@ async fn fetch_values(
   provider: &SecretProviderRecord,
   names: &[String],
   credential: ProviderCredential,
-) -> mogh_error::Result<Vec<(String, Option<String>)>> {
+) -> mogh_error::Result<Vec<(String, Option<SecretValue>)>> {
   match provider.kind {
     SecretProviderKind::Vault => {
       let vault = vault::Vault::from_provider(
@@ -500,7 +510,7 @@ async fn fetch_values(
 /// provider's stored credential source.
 pub async fn probe_provider(
   provider: &SecretProviderRecord,
-  credential_override: Option<String>,
+  credential_override: Option<SecretString>,
 ) -> mogh_error::Result<()> {
   let overridden = credential_override.is_some();
   let credential = match credential_override {
@@ -558,7 +568,7 @@ pub async fn test_mapping(
 /// lines (`#` comments and blank lines skipped).
 fn parse_map(
   payload: &str,
-) -> mogh_error::Result<HashMap<String, String>> {
+) -> mogh_error::Result<HashMap<String, SecretValue>> {
   if let Ok(map) = serde_json::from_str::<
     HashMap<String, serde_json::Value>,
   >(payload)
@@ -571,7 +581,7 @@ fn parse_map(
             serde_json::Value::String(s) => s,
             v => v.to_string(),
           };
-          (k, v)
+          (k, Zeroizing::new(v))
         })
         .collect(),
     );
@@ -587,7 +597,10 @@ fn parse_map(
         "Invalid map payload line (expected JSON object or KEY=VALUE lines): {line}"
       )
     })?;
-    map.insert(key.trim().to_string(), value.trim().to_string());
+    map.insert(
+      key.trim().to_string(),
+      Zeroizing::new(value.trim().to_string()),
+    );
   }
   if map.is_empty() {
     return Err(
@@ -632,14 +645,14 @@ mod tests {
   fn map_payloads_parse_json_and_env_lines() {
     let json = r#"{"A": "1", "B": 2, "C": {"nested": true}}"#;
     let map = parse_map(json).unwrap();
-    assert_eq!(map["A"], "1");
-    assert_eq!(map["B"], "2");
-    assert_eq!(map["C"], r#"{"nested":true}"#);
+    assert_eq!(*map["A"], "1");
+    assert_eq!(*map["B"], "2");
+    assert_eq!(*map["C"], r#"{"nested":true}"#);
 
     let env = "# comment\nA=1\n\nB = spaced value \n";
     let map = parse_map(env).unwrap();
-    assert_eq!(map["A"], "1");
-    assert_eq!(map["B"], "spaced value");
+    assert_eq!(*map["A"], "1");
+    assert_eq!(*map["B"], "spaced value");
 
     assert!(parse_map("not a map").is_err());
     assert!(parse_map("").is_err());

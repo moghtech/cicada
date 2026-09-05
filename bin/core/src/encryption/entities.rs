@@ -11,11 +11,12 @@ use cicada_client::entities::{
   secret::{SecretEntity, SecretRecord},
 };
 use futures_util::{StreamExt as _, stream::FuturesOrdered};
+use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
 
 use crate::db::query;
 
-use super::envelope::decrypt_data;
+use super::envelope::{decrypt_string, into_plain};
 
 /// Whether (and with which secret environments) to interpolate
 /// secrets into decrypted file contents.
@@ -74,7 +75,7 @@ async fn decrypt_node_with(
       .encryption_key
       .as_ref()
       .context("Node with data missing encryption key")?;
-    match decrypt_data(&encryption_key.0, data, &node.id.0).await? {
+    match decrypt_string(&encryption_key.0, data, &node.id.0).await? {
       Some(data) => {
         if let Interpolation::Enabled { environments } = interpolation
         {
@@ -94,7 +95,7 @@ async fn decrypt_node_with(
             .await?,
           )
         } else {
-          Some(data)
+          Some(into_plain(data))
         }
       }
       None => None,
@@ -179,12 +180,13 @@ pub async fn decrypt_nodes_lossy(
 pub async fn decrypt_checkpoint(
   checkpoint: CheckpointRecord,
 ) -> mogh_error::Result<CheckpointEntity> {
-  let data = decrypt_data(
+  let data = decrypt_string(
     &checkpoint.encryption_key.0,
     checkpoint.data,
     checkpoint.target.associated_data(),
   )
-  .await?;
+  .await?
+  .map(into_plain);
   Ok(CheckpointEntity {
     id: checkpoint.id,
     target: checkpoint.target,
@@ -204,18 +206,26 @@ pub async fn decrypt_checkpoints_lossy(
   decrypt_lossy(checkpoints, "checkpoint", decrypt_checkpoint).await
 }
 
+/// The secret's decrypted value, wiped on drop, for consumers
+/// that are not api responses (interpolation): None when the
+/// secret holds no data or its key awaits initialization.
+pub async fn decrypt_secret_value(
+  secret: &mut SecretRecord,
+) -> mogh_error::Result<Option<Zeroizing<String>>> {
+  let Some(data) = secret.data.take() else {
+    return Ok(None);
+  };
+  let encryption_key = secret
+    .encryption_key
+    .as_ref()
+    .context("Secret with data missing encryption key")?;
+  decrypt_string(&encryption_key.0, data, &secret.id.0).await
+}
+
 pub async fn decrypt_secret(
   mut secret: SecretRecord,
 ) -> mogh_error::Result<SecretEntity> {
-  let data = if let Some(data) = secret.data.take() {
-    let encryption_key = secret
-      .encryption_key
-      .as_ref()
-      .context("Secret with data missing encryption key")?;
-    decrypt_data(&encryption_key.0, data, &secret.id.0).await?
-  } else {
-    None
-  };
+  let data = decrypt_secret_value(&mut secret).await?.map(into_plain);
   Ok(secret.into_entity(data))
 }
 

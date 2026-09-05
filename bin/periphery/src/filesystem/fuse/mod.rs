@@ -15,6 +15,7 @@ use cicada_client::{
     node::{NodeEntity, NodeKind, NodeListItem},
   },
 };
+use zeroize::Zeroizing;
 
 use crate::options::FilesystemMountOptions;
 
@@ -69,7 +70,30 @@ pub struct FuseFs {
 /// record. Only `open` and `read` (and a truncate) fetch contents.
 struct OpenFile {
   ino: u64,
-  node: Option<Arc<NodeEntity>>,
+  snapshot: Option<Arc<Snapshot>>,
+}
+
+/// An open handle's contents snapshot: the node's attributes and
+/// its bytes, taken out of the fetched entity so the handle holds
+/// only what `read` and `getattr` serve, in a buffer wiped when
+/// the last handle referencing it closes (or a write drops it).
+/// The kernel keeps its own copy in the page cache after a reply;
+/// that is the host's to protect, like a tmpfs.
+struct Snapshot {
+  attr: fuser::FileAttr,
+  /// None when the node exists but its contents could not be
+  /// produced (typically an encryption key awaiting initialization).
+  data: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl Snapshot {
+  fn new(node: NodeEntity, uid: u32, gid: u32) -> Snapshot {
+    let attr = node_to_file_attr(&node, uid, gid);
+    Snapshot {
+      attr,
+      data: node.data.map(|data| Zeroizing::new(data.into_bytes())),
+    }
+  }
 }
 
 impl FuseFs {
@@ -235,43 +259,47 @@ impl FuseFs {
       fh,
       OpenFile {
         ino,
-        node: node.map(Arc::new),
+        snapshot: node.map(|node| Arc::new(self.snapshot(node))),
       },
     );
     fuser::FileHandle(fh)
   }
 
+  fn snapshot(&self, node: NodeEntity) -> Snapshot {
+    Snapshot::new(node, self.root.uid, self.root.gid)
+  }
+
   /// The contents snapshot of an open handle, if it holds one.
-  fn handle_node(
+  fn handle_snapshot(
     &self,
     fh: fuser::FileHandle,
-  ) -> Option<Arc<NodeEntity>> {
+  ) -> Option<Arc<Snapshot>> {
     self
       .handles
       .lock()
       .expect("handles lock poisoned")
       .get(&fh.0)
-      .and_then(|open| open.node.clone())
+      .and_then(|open| open.snapshot.clone())
   }
 
   /// Stores freshly fetched contents on an open handle (a handle
   /// opened for writing, or one whose snapshot a write dropped).
   /// Unknown handles (the root's 0) are left alone.
-  fn cache_node(
+  fn cache_snapshot(
     &self,
     fh: fuser::FileHandle,
     node: NodeEntity,
-  ) -> Arc<NodeEntity> {
-    let node = Arc::new(node);
+  ) -> Arc<Snapshot> {
+    let snapshot = Arc::new(self.snapshot(node));
     if let Some(open) = self
       .handles
       .lock()
       .expect("handles lock poisoned")
       .get_mut(&fh.0)
     {
-      open.node = Some(node.clone());
+      open.snapshot = Some(snapshot.clone());
     }
-    node
+    snapshot
   }
 
   /// Drops every handle's snapshot of `ino`: its contents changed.
@@ -283,7 +311,7 @@ impl FuseFs {
       .values_mut()
     {
       if open.ino == ino {
-        open.node = None;
+        open.snapshot = None;
       }
     }
   }

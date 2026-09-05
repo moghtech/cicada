@@ -3,8 +3,8 @@ use cicada_client::{
   entities::{
     checkpoint::{CheckpointListItem, CheckpointRecord},
     encryption_key::{
-      EncryptionKeyId, EncryptionKeyKind, EncryptionKeyRecord,
-      EncryptionKeySortBy,
+      EncryptionKeyCipher, EncryptionKeyId, EncryptionKeyKind,
+      EncryptionKeyRecord, EncryptionKeySortBy,
     },
     filesystem::FilesystemRecord,
     key_provider::KeyProviderId,
@@ -203,6 +203,7 @@ pub async fn get_encryption_key(
 pub struct CreateEncryptionKeyQuery {
   pub name: String,
   pub kind: EncryptionKeyKind,
+  pub cipher: EncryptionKeyCipher,
   pub key: Option<String>,
   pub path: Option<String>,
   /// Remote kinds: the key provider (database CHECK: exactly the
@@ -222,6 +223,7 @@ pub async fn create_encryption_key(
   set_fields!(insert, body: {
     name,
     kind => body.kind.as_ref().to_string(),
+    cipher => body.cipher.as_ref().to_string(),
     key,
     path,
     provider,
@@ -288,6 +290,7 @@ pub async fn update_encryption_key(
     name,
     path,
     provider => body.provider.as_ref().map(id_uuid).transpose()?,
+    cipher => body.cipher.map(|cipher| cipher.as_ref().to_string()),
   });
   let encryption_key = update
     .fetch_updated(id, &mut *tx)

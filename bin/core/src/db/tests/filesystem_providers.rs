@@ -315,6 +315,7 @@ pub(super) async fn filesystem_providers_suite() {
         verification: String::from("v"),
         verification_encrypted: String::from("ve"),
         verification_nonce: String::from("vn"),
+        cipher: Default::default(),
         default: false,
       },
     )

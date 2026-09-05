@@ -727,10 +727,9 @@ async fn copy_node(
   else {
     return Ok(node);
   };
-  let bytes =
-    decrypt_data::<_, Vec<u8>>(&encryption_key.0, data, &source.id.0)
-      .await?
-      .context("Cannot copy file: encryption key unavailable")?;
+  let bytes = decrypt_data(&encryption_key.0, data, &source.id.0)
+    .await?
+    .context("Cannot copy file: encryption key unavailable")?;
   let size = bytes.len() as u64;
   let data =
     encrypt_data(&encryption_key.0, &bytes, &node.id.0).await?;

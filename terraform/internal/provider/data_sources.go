@@ -436,6 +436,7 @@ type encryptionKeyDataSourceModel struct {
 	Id          types.String `tfsdk:"id"`
 	Name        types.String `tfsdk:"name"`
 	Kind        types.String `tfsdk:"kind"`
+	Cipher      types.String `tfsdk:"cipher"`
 	Path        types.String `tfsdk:"path"`
 	KeyProvider types.String `tfsdk:"key_provider"`
 	KeyId       types.String `tfsdk:"key_id"`
@@ -456,6 +457,7 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"id":           lookupString("The encryption key id (`enckey_...`)."),
 			"name":         lookupString("The encryption key name."),
 			"kind":         computedString("`Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`."),
+			"cipher":       computedString("The AEAD cipher new data under the key is encrypted with: `XChaCha20Poly1305` or `Aes256Gcm`."),
 			"path":         computedString("`Disk` kind only: path to the key file on the Cicada Core host."),
 			"key_provider": computedString("`OvhKms` / `Barbican` / `Vault` kinds only: the key provider (`keyprov_...`) holding the KMS connection and credential."),
 			"key_id":       computedString("`OvhKms` kind only: the service key id (UUID) wrapping the master key."),
@@ -513,6 +515,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Id = types.StringValue(key.Id)
 	m.Name = types.StringValue(key.Name)
 	m.Kind = types.StringValue(key.Kind)
+	m.Cipher = types.StringValue(key.Cipher)
 	m.Path = types.StringPointerValue(key.Path)
 	m.KeyProvider = types.StringPointerValue(key.Provider)
 	m.KeyId = types.StringPointerValue(key.KeyId)

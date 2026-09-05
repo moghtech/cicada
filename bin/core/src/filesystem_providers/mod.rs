@@ -29,6 +29,7 @@ use cicada_client::entities::{
 use dashmap::DashMap;
 use mogh_error::AddStatusCodeError;
 use mogh_error::anyhow::{Context as _, anyhow};
+use secrecy::SecretString;
 
 use crate::{
   clients::{
@@ -39,7 +40,7 @@ use crate::{
   db::query::{
     self, filesystem_source::Source, node::CreateNodeQuery,
   },
-  encryption::{decrypt_data, encrypt_data, encryption_keys},
+  encryption::{decrypt_string, encrypt_data, encryption_keys},
 };
 
 mod reconcile;
@@ -89,7 +90,7 @@ pub fn sync_lock(provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 /// the token file's contents, or None (anonymous).
 pub async fn resolve_token(
   provider: &FilesystemProviderRecord,
-) -> mogh_error::Result<Option<String>> {
+) -> mogh_error::Result<Option<SecretString>> {
   if provider.credential_set {
     let encryption_key = provider.encryption_key.as_ref().context(
       "Filesystem provider has an inline credential but no encryption key",
@@ -102,13 +103,13 @@ pub async fn resolve_token(
       .context(
         "Filesystem provider inline credential missing from database",
       )?;
-    let token: String =
-      decrypt_data(&encryption_key.0, data, &provider.id.0)
+    let token =
+      decrypt_string(&encryption_key.0, data, &provider.id.0)
         .await?
         .context(
           "Filesystem provider credential encryption key is not initialized",
         )?;
-    return Ok(Some(token.trim().to_string()));
+    return Ok(Some(SecretString::from(token.trim().to_string())));
   }
   match &provider.token_path {
     Some(token_path) => Ok(Some(
@@ -255,7 +256,7 @@ fn repo_cache_dir(
 pub fn git_client(
   provider: &FilesystemProviderRecord,
   repo: &str,
-  token: Option<String>,
+  token: Option<SecretString>,
 ) -> Git {
   Git::new(
     &repo_url(&provider.endpoint, repo),
@@ -462,7 +463,7 @@ async fn fetch_and_sync(
 async fn sync_repo_group(
   provider: &FilesystemProviderRecord,
   repo: &str,
-  token: Option<String>,
+  token: Option<SecretString>,
   group: Vec<&Source>,
 ) -> mogh_error::Result<Vec<String>> {
   let mut failures = Vec::new();

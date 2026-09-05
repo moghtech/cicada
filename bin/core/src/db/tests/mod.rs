@@ -162,6 +162,7 @@ fn disk_key_query(
     verification: String::from("verification"),
     verification_encrypted: String::from("verification-encrypted"),
     verification_nonce: String::from("verification-nonce"),
+    cipher: Default::default(),
     default: false,
   }
 }
@@ -365,12 +366,16 @@ async fn seeded_memory_key(
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      cipher: Default::default(),
       default: false,
     },
   )
   .await
   .unwrap();
-  crate::encryption::encryption_keys()
-    .insert(key.id.0.clone(), [byte; 32]);
+  crate::encryption::encryption_keys().insert(
+    key.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [byte; 32]),
+    Default::default(),
+  );
   key
 }

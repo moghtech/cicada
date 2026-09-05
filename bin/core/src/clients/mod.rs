@@ -7,7 +7,9 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 
 pub mod barbican;
@@ -20,22 +22,32 @@ pub mod vault;
 /// token): the path of a file on the Core host, read on use, or a
 /// value held inline (decrypted from the database, or supplied
 /// directly when testing a candidate config).
+///
+/// Values are [SecretString]s: wiped when dropped, redacted by
+/// `Debug`, read through `expose_secret` at the call that sends
+/// them.
 pub enum ProviderCredential {
   File(String),
-  Inline(String),
+  Inline(SecretString),
 }
 
 impl ProviderCredential {
   /// The credential value: the inline value, or the trimmed
   /// contents of the file.
-  pub async fn value(&self) -> mogh_error::anyhow::Result<String> {
+  pub async fn value(
+    &self,
+  ) -> mogh_error::anyhow::Result<SecretString> {
     match self {
-      Self::Inline(value) => Ok(value.trim().to_string()),
+      Self::Inline(value) => Ok(SecretString::from(
+        value.expose_secret().trim().to_string(),
+      )),
       Self::File(path) => {
-        let contents = tokio::fs::read_to_string(path)
-          .await
-          .context("Failed to read provider credential file")?;
-        Ok(contents.trim().to_string())
+        let contents = Zeroizing::new(
+          tokio::fs::read_to_string(path)
+            .await
+            .context("Failed to read provider credential file")?,
+        );
+        Ok(SecretString::from(contents.trim().to_string()))
       }
     }
   }
@@ -43,17 +55,40 @@ impl ProviderCredential {
 
 /// The decrypted inline credential of a key provider, stored
 /// JSON-serialized in the provider's credential envelope. Each
-/// kind uses the parts it needs.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// kind uses the parts it needs. The parts are [SecretString]s
+/// (wiped on drop, redacted by `Debug`); serializing exposes them
+/// only into the buffer that is encrypted right after.
+#[derive(Debug, Clone, Deserialize)]
 pub struct KeyCredential {
   /// OvhKms bearer token / Vault token (or AppRole secret id) /
   /// Barbican application credential secret.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub token: Option<String>,
+  #[serde(default)]
+  pub token: Option<SecretString>,
   /// OvhKms mTLS access certificate PEM, with its private key
   /// appended.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  pub certificate: Option<String>,
+  #[serde(default)]
+  pub certificate: Option<SecretString>,
+}
+
+impl Serialize for KeyCredential {
+  fn serialize<S: serde::Serializer>(
+    &self,
+    serializer: S,
+  ) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct as _;
+    let mut fields =
+      serializer.serialize_struct("KeyCredential", 2)?;
+    if let Some(token) = &self.token {
+      fields.serialize_field("token", token.expose_secret())?;
+    }
+    if let Some(certificate) = &self.certificate {
+      fields.serialize_field(
+        "certificate",
+        certificate.expose_secret(),
+      )?;
+    }
+    fields.end()
+  }
 }
 
 /// A key provider's token-shaped credential source: the decrypted

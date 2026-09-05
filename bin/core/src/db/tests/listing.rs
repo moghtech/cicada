@@ -313,19 +313,24 @@ pub(super) async fn search_suite() {
     .unwrap();
 
   // Substring match, case insensitive.
-  let res = query::search::search(String::from("ALPHA"), None, None, true)
-    .await
-    .unwrap();
+  let res =
+    query::search::search(String::from("ALPHA"), None, None, true)
+      .await
+      .unwrap();
   assert_eq!(res.filesystems.len(), 1);
   assert_eq!(res.filesystems[0].name, "srch-fs-alpha");
   assert_eq!(res.secrets.len(), 1);
   assert_eq!(res.secrets[0].name, "alpha-config");
 
   // Typo tolerance via trigram similarity (no substring match).
-  let res =
-    query::search::search(String::from("alpha-cofnig"), None, None, true)
-      .await
-      .unwrap();
+  let res = query::search::search(
+    String::from("alpha-cofnig"),
+    None,
+    None,
+    true,
+  )
+  .await
+  .unwrap();
   assert_eq!(
     res.secrets.iter().map(|s| &s.name).collect::<Vec<_>>(),
     vec!["alpha-config"],
@@ -346,10 +351,14 @@ pub(super) async fn search_suite() {
     vec!["srch-node-mine"],
   );
   assert!(res.policies.is_empty());
-  let unrestricted =
-    query::search::search(String::from("srch-node"), None, None, true)
-      .await
-      .unwrap();
+  let unrestricted = query::search::search(
+    String::from("srch-node"),
+    None,
+    None,
+    true,
+  )
+  .await
+  .unwrap();
   assert_eq!(unrestricted.nodes.len(), 5);
 
   // The admin-only categories (policies, devices, onboarding keys,
@@ -397,10 +406,14 @@ pub(super) async fn search_suite() {
   })
   .await
   .unwrap();
-  let res =
-    query::search::search(String::from("srch-admin"), None, None, true)
-      .await
-      .unwrap();
+  let res = query::search::search(
+    String::from("srch-admin"),
+    None,
+    None,
+    true,
+  )
+  .await
+  .unwrap();
   assert_eq!(
     res.devices.iter().map(|d| &d.name).collect::<Vec<_>>(),
     vec!["srch-admin-device"],
@@ -421,10 +434,14 @@ pub(super) async fn search_suite() {
     res.users.iter().map(|u| &u.username).collect::<Vec<_>>(),
     vec!["srch-admin-user"],
   );
-  let res =
-    query::search::search(String::from("srch-admin"), None, None, false)
-      .await
-      .unwrap();
+  let res = query::search::search(
+    String::from("srch-admin"),
+    None,
+    None,
+    false,
+  )
+  .await
+  .unwrap();
   assert!(
     res.devices.is_empty()
       && res.onboarding_keys.is_empty()
@@ -442,13 +459,15 @@ pub(super) async fn search_suite() {
   query::secret::delete_secret(secret.id.0.clone())
     .await
     .unwrap();
-  let res = query::search::search(String::from("alpha"), None, None, true)
-    .await
-    .unwrap();
+  let res =
+    query::search::search(String::from("alpha"), None, None, true)
+      .await
+      .unwrap();
   assert!(res.secrets.is_empty());
-  let res = query::search::search(String::from("  "), None, None, true)
-    .await
-    .unwrap();
+  let res =
+    query::search::search(String::from("  "), None, None, true)
+      .await
+      .unwrap();
   assert!(res.filesystems.is_empty() && res.nodes.is_empty());
 
   // Purge everything so later suites see an unchanged db.

@@ -7,7 +7,9 @@ use cicada_client::entities::{
   secret_provider::SecretProviderRecord,
 };
 use dashmap::DashMap;
+use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -24,7 +26,7 @@ const TOKEN_HEADER: &str = "X-Vault-Token";
 /// secret provider until its lease runs out (see
 /// [Vault::token]).
 struct CachedToken {
-  token: String,
+  token: SecretString,
   /// None for a token without a lease (never expires by itself;
   /// dropped when Vault rejects it, or on [forget_token]).
   expires_at: Option<Instant>,
@@ -77,7 +79,7 @@ pub struct Vault {
   /// The token used for calls when AppRole tokens are not shared
   /// (static token clients, and AppRole clients without a
   /// [Vault::token_cache_key]): acquired once per client.
-  token: tokio::sync::OnceCell<String>,
+  token: tokio::sync::OnceCell<SecretString>,
   /// The [APPROLE_TOKENS] slot this client's AppRole logins are
   /// shared through (the secret provider id). None for clients
   /// whose credential may not be the provider's stored one.
@@ -173,7 +175,8 @@ impl Vault {
   /// name -> value map. Non-string values are kept as compact JSON.
   pub async fn fetch_map(
     &self,
-  ) -> mogh_error::anyhow::Result<HashMap<String, String>> {
+  ) -> mogh_error::anyhow::Result<HashMap<String, Zeroizing<String>>>
+  {
     if self.location.is_empty() {
       return Err(anyhow!(
         "Vault Map mode 'path' needs the full location of the map secret (`mount/sub/path`)"
@@ -211,7 +214,7 @@ impl Vault {
     &self,
     name: &str,
     field: &str,
-  ) -> mogh_error::anyhow::Result<Option<String>> {
+  ) -> mogh_error::anyhow::Result<Option<Zeroizing<String>>> {
     Ok(
       self
         .read_kv(&self.value_path(Some(name)))
@@ -251,7 +254,7 @@ impl Vault {
   /// `key` field on it) exists there.
   pub async fn fetch_key(
     &self,
-  ) -> mogh_error::anyhow::Result<Option<String>> {
+  ) -> mogh_error::anyhow::Result<Option<Zeroizing<String>>> {
     Ok(
       self
         .read_kv(&self.location)
@@ -398,16 +401,29 @@ impl Vault {
   ) -> mogh_error::anyhow::Result<reqwest::Response> {
     let client = http_client("Vault")?;
     let token = self.token().await?;
-    let response =
-      dispatch(&client, method.clone(), &url, body, &token).await?;
+    let response = dispatch(
+      &client,
+      method.clone(),
+      &url,
+      body,
+      token.expose_secret(),
+    )
+    .await?;
     if response.status() == reqwest::StatusCode::FORBIDDEN
-      && self.forget_reused_token(&token).await
+      && self.forget_reused_token(token.expose_secret()).await
     {
       debug!(
         "Vault rejected a reused AppRole token, logging in again"
       );
       let token = self.token().await?;
-      return dispatch(&client, method, &url, body, &token).await;
+      return dispatch(
+        &client,
+        method,
+        &url,
+        body,
+        token.expose_secret(),
+      )
+      .await;
     }
     Ok(response)
   }
@@ -431,7 +447,7 @@ impl Vault {
   /// moment earlier (Vault does not revoke issued tokens when a
   /// secret id is rotated), and a destroyed secret id fails the
   /// login instead.
-  async fn token(&self) -> mogh_error::anyhow::Result<String> {
+  async fn token(&self) -> mogh_error::anyhow::Result<SecretString> {
     let Some(slot) = self.token_slot() else {
       return self
         .token
@@ -462,7 +478,10 @@ impl Vault {
       return false;
     };
     let mut slot = slot.lock().await;
-    if slot.as_ref().is_some_and(|cached| cached.token == token) {
+    if slot
+      .as_ref()
+      .is_some_and(|cached| cached.token.expose_secret() == token)
+    {
       *slot = None;
     }
     true
@@ -473,7 +492,7 @@ impl Vault {
   /// otherwise the credential itself.
   async fn acquire_token(
     &self,
-  ) -> mogh_error::anyhow::Result<String> {
+  ) -> mogh_error::anyhow::Result<SecretString> {
     if self.role_id.is_none() {
       return self
         .credential
@@ -488,7 +507,7 @@ impl Vault {
   /// lease duration in seconds (0 when it has none).
   async fn approle_login(
     &self,
-  ) -> mogh_error::anyhow::Result<(String, u64)> {
+  ) -> mogh_error::anyhow::Result<(SecretString, u64)> {
     let role_id = self
       .role_id
       .as_ref()
@@ -502,7 +521,7 @@ impl Vault {
       .post(format!("{}/v1/auth/approle/login", self.endpoint))
       .json(&json!({
         "role_id": role_id,
-        "secret_id": secret_id,
+        "secret_id": secret_id.expose_secret(),
       }))
       .send()
       .await
@@ -536,12 +555,13 @@ async fn dispatch(
 }
 
 /// KV values are strings in practice; anything else is kept as
-/// its compact JSON representation.
-fn json_value(value: serde_json::Value) -> String {
-  match value {
+/// its compact JSON representation. Wiped on drop: these are the
+/// secret values.
+fn json_value(value: serde_json::Value) -> Zeroizing<String> {
+  Zeroizing::new(match value {
     serde_json::Value::String(s) => s,
     value => value.to_string(),
-  }
+  })
 }
 
 #[derive(Deserialize)]
@@ -551,7 +571,7 @@ struct ApproleLoginResponse {
 
 #[derive(Deserialize)]
 struct ApproleLoginAuth {
-  client_token: String,
+  client_token: SecretString,
   /// Seconds the token is valid for; 0 when it has no lease.
   #[serde(default)]
   lease_duration: u64,
@@ -654,16 +674,19 @@ mod tests {
     let shared = vault(Some("test-provider"), Some("r"));
     let slot = shared.token_slot().unwrap();
     *slot.lock().await = Some(CachedToken {
-      token: "t".into(),
+      token: SecretString::from(String::from("t")),
       expires_at: None,
     });
     // Another client of the provider sees the token; a rejected
     // stale token leaves a newer one in place, a rejected current
     // one is dropped for a fresh login.
     let other = vault(Some("test-provider"), Some("r"));
-    assert_eq!(other.token().await.unwrap(), "t");
+    assert_eq!(other.token().await.unwrap().expose_secret(), "t");
     assert!(other.forget_reused_token("stale").await);
-    assert_eq!(slot.lock().await.as_ref().unwrap().token, "t");
+    assert_eq!(
+      slot.lock().await.as_ref().unwrap().token.expose_secret(),
+      "t"
+    );
     assert!(other.forget_reused_token("t").await);
     assert!(slot.lock().await.is_none());
     // Provider writes drop the slot itself.

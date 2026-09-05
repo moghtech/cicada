@@ -1,6 +1,8 @@
 use cicada_client::entities::key_provider::KeyProviderRecord;
 use data_encoding::BASE64;
+use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::clients::{
@@ -15,15 +17,18 @@ pub enum CertificateSource {
     certificate_path: String,
     key_path: Option<String>,
   },
-  Inline(String),
+  Inline(SecretString),
 }
 
 impl CertificateSource {
   /// The identity PEM bytes: certificate blocks with the private
   /// key appended, as `reqwest::Identity::from_pem` expects.
-  async fn pem(&self) -> mogh_error::anyhow::Result<Vec<u8>> {
-    match self {
-      Self::Inline(pem) => Ok(pem.clone().into_bytes()),
+  /// Wiped on drop (the private key is in there).
+  async fn pem(
+    &self,
+  ) -> mogh_error::anyhow::Result<Zeroizing<Vec<u8>>> {
+    Ok(Zeroizing::new(match self {
+      Self::Inline(pem) => pem.expose_secret().as_bytes().to_vec(),
       Self::Files {
         certificate_path,
         key_path,
@@ -39,9 +44,9 @@ impl CertificateSource {
           pem.push(b'\n');
           pem.extend_from_slice(&key);
         }
-        Ok(pem)
+        pem
       }
-    }
+    }))
   }
 }
 
@@ -185,7 +190,7 @@ impl Okms {
           .value()
           .await
           .context("Failed to read OVH KMS bearer token")?;
-        Ok(request.bearer_auth(token))
+        Ok(request.bearer_auth(token.expose_secret()))
       }
       None => Ok(request),
     }

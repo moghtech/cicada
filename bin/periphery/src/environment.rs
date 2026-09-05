@@ -12,6 +12,7 @@ use std::path::Path;
 
 use anyhow::Context as _;
 use cicada_client::api::read::GetEnvironmentEnvFile;
+use zeroize::Zeroizing;
 
 use crate::{
   config::periphery_config, options::EnvironmentMountOptions,
@@ -25,13 +26,15 @@ use crate::{
 /// [crate::secrets::fingerprint]). Local drift (the file edited
 /// or truncated underneath the mount) is repaired from the copy
 /// held here, without a fetch. In memory only: the first sync of
-/// a process fetches.
+/// a process fetches. The copy is every secret of the mounted
+/// environments for the life of the process, so it is wiped when
+/// replaced by a refresh and when the mount shuts down.
 #[derive(Default)]
 struct Cache {
   /// None until the first fetch — and with a volatile
   /// fingerprint, which fetches every sync.
   fingerprint: Option<String>,
-  env_file: String,
+  env_file: Zeroizing<String>,
   /// Whether the last sync saw a volatile fingerprint, to log
   /// the fallback once.
   volatile: bool,
@@ -154,19 +157,21 @@ fn sync(
   cache.volatile = volatile;
 
   if volatile || cache.fingerprint.as_ref() != Some(&fingerprint) {
-    cache.env_file = crate::api(options.transport)
-      .read(GetEnvironmentEnvFile {
-        environments: options.environments.clone(),
-        // Mapping-resolved entries belong in the mounted file.
-        local_only: false,
-      })
-      .with_context(|| {
-        format!(
-          "Failed to fetch env file for environments {}",
-          options.name
-        )
-      })?
-      .env_file;
+    cache.env_file = Zeroizing::new(
+      crate::api(options.transport)
+        .read(GetEnvironmentEnvFile {
+          environments: options.environments.clone(),
+          // Mapping-resolved entries belong in the mounted file.
+          local_only: false,
+        })
+        .with_context(|| {
+          format!(
+            "Failed to fetch env file for environments {}",
+            options.name
+          )
+        })?
+        .env_file,
+    );
     cache.fingerprint = (!volatile).then_some(fingerprint);
   }
   let env_file = &cache.env_file;

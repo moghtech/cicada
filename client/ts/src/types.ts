@@ -149,6 +149,22 @@ export interface DeviceRecord {
 /** Response for [BatchDeleteDevices]. */
 export type BatchDeleteDevicesResponse = DeviceRecord[];
 
+/**
+ * The AEAD cipher an encryption key encrypts new data with. Both
+ * use the same 32 byte master key; the choice is recorded on
+ * every ciphertext, so a key's data can mix ciphers and decrypts
+ * regardless of the key's current setting.
+ */
+export enum EncryptionKeyCipher {
+	/**
+	 * XChaCha20-Poly1305: the default. 192 bit random nonces, fast
+	 * in software everywhere.
+	 */
+	XChaCha20Poly1305 = "XChaCha20Poly1305",
+	/** AES-256-GCM: hardware accelerated where AES-NI is available. */
+	Aes256Gcm = "Aes256Gcm",
+}
+
 /** The available kinds external of encryption keys. */
 export enum EncryptionKeyKind {
 	/**
@@ -208,6 +224,12 @@ export type KeyProviderId = string;
 export interface EncryptionKeyEntity {
 	/** The unique encryption key id */
 	id: EncryptionKeyId;
+	/**
+	 * The AEAD cipher new data under this key is encrypted with.
+	 * Existing data keeps the cipher it was written with (recorded
+	 * on the ciphertext) until its envelope is rotated.
+	 */
+	cipher: EncryptionKeyCipher;
 	/** The name of the encryption key. Must be unique. */
 	name: string;
 	/**
@@ -1251,6 +1273,8 @@ export type CreateDeviceResponse = DeviceRecord;
 export interface EncryptionKeyRecord {
 	/** The unique encryption key id */
 	id: EncryptionKeyId;
+	/** The AEAD cipher new data under this key is encrypted with. */
+	cipher: EncryptionKeyCipher;
 	/** The name of the encryption key. Must be unique. */
 	name: string;
 	/**
@@ -2476,6 +2500,12 @@ export interface CreateEncryptionKey {
 	 * recently created active key is used.
 	 */
 	default?: boolean;
+	/**
+	 * The AEAD cipher data under the key is encrypted with.
+	 * Default: XChaCha20-Poly1305. Changeable later with
+	 * [UpdateEncryptionKey].
+	 */
+	cipher?: EncryptionKeyCipher;
 }
 
 /**
@@ -5239,6 +5269,13 @@ export interface UpdateEncryptionKey {
 	 * the most-recently-created fallback.
 	 */
 	default?: boolean;
+	/**
+	 * Switch the cipher new data under the key is encrypted with.
+	 * Existing data keeps its cipher (recorded on each ciphertext)
+	 * and still decrypts; the envelope key rotations re-encrypt
+	 * it under the new cipher.
+	 */
+	cipher?: EncryptionKeyCipher;
 }
 
 /**

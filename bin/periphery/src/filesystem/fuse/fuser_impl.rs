@@ -169,8 +169,9 @@ impl Filesystem for FuseFs {
     }
     // fstat on an open file: the snapshot it reads from is what
     // it should be sized by, and costs no fetch.
-    if let Some(node) = fh.and_then(|fh| self.handle_node(fh)) {
-      reply.attr(&FuseFs::TTL, &self.node_to_file_attr(&node));
+    if let Some(snapshot) = fh.and_then(|fh| self.handle_snapshot(fh))
+    {
+      reply.attr(&FuseFs::TTL, &snapshot.attr);
       return;
     }
     // No handle (`ls -l`, `stat`): attributes only, see lookup.
@@ -216,15 +217,15 @@ impl Filesystem for FuseFs {
     }
     // The snapshot taken at open, fetched (once) when the handle
     // has none: opened for writing, or dropped by a write since.
-    let node = match self.handle_node(fh) {
-      Some(node) => node,
+    let snapshot = match self.handle_snapshot(fh) {
+      Some(snapshot) => snapshot,
       None => match self.api.read(FindNode::with_inode(
         self.filesystem.clone(),
         ino,
         self.interpolated,
         self.environments.clone(),
       )) {
-        Ok(node) => self.cache_node(fh, node),
+        Ok(node) => self.cache_snapshot(fh, node),
         Err(e) => {
           debug!(
             "READ FAILED: Could not find node | inode: {ino} | {e:#}"
@@ -234,12 +235,11 @@ impl Filesystem for FuseFs {
         }
       },
     };
-    match &node.data {
-      Some(data) => {
+    match &snapshot.data {
+      Some(bytes) => {
         // Reply with exactly the requested range. The kernel reads
         // in chunks, so replying with the full contents corrupts
         // any read at a nonzero offset.
-        let bytes = data.as_bytes();
         let start = offset.min(bytes.len() as u64) as usize;
         let end = offset
           .saturating_add(size as u64)

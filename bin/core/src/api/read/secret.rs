@@ -20,7 +20,7 @@ use crate::{
     query,
     sql::{Page, Sort, ids_uuid},
   },
-  encryption::decrypt_secret,
+  encryption::{decrypt_secret, into_plain},
   env_file::EnvFileEntry,
   permission::{
     client_secret_access, ensure_client_secret_permission,
@@ -127,8 +127,12 @@ impl Resolve<ReadArgs> for GetSecretInfo {
     client.users_only()?;
     let secret =
       query::secret::get_secret_list_item(&self.id.0).await?;
-    ensure_client_secret_permission(client, &secret.environment, false)
-      .await?;
+    ensure_client_secret_permission(
+      client,
+      &secret.environment,
+      false,
+    )
+    .await?;
     Ok(secret)
   }
 }
@@ -197,16 +201,17 @@ impl Resolve<ReadArgs> for GetEnvironmentEnvFile {
       let mut chain_entries = Vec::new();
       if let Some(chain) = chains.get(&environment.id.0) {
         for (mapping, provider) in chain {
-          let values = crate::secret_providers::fetch_mapping_entries(
-            mapping, provider,
-          )
-          .await
-          .map_err(|e| {
-            e.error.context(format!(
-              "Secret mapping '{}' failed to enumerate",
-              mapping.name
-            ))
-          })?;
+          let values =
+            crate::secret_providers::fetch_mapping_entries(
+              mapping, provider,
+            )
+            .await
+            .map_err(|e| {
+              e.error.context(format!(
+                "Secret mapping '{}' failed to enumerate",
+                mapping.name
+              ))
+            })?;
           let mut entries = Vec::with_capacity(values.len());
           for (name, value) in values {
             // Remote stores allow names env syntax cannot round
@@ -220,7 +225,7 @@ impl Resolve<ReadArgs> for GetEnvironmentEnvFile {
             }
             entries.push(EnvFileEntry {
               name,
-              value,
+              value: into_plain(value),
               description: format!(
                 "via secret mapping '{}'",
                 mapping.name

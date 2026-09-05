@@ -104,7 +104,10 @@ fn inline_credential(
   if token.is_none() && certificate.is_none() {
     return Ok(None);
   }
-  Ok(Some(KeyCredential { token, certificate }))
+  Ok(Some(KeyCredential {
+    token: token.map(secrecy::SecretString::from),
+    certificate: certificate.map(secrecy::SecretString::from),
+  }))
 }
 
 /// The inline-credential request checks shared by create and

@@ -2,7 +2,9 @@ use cicada_client::entities::{
   key_provider::KeyProviderRecord,
   secret_provider::SecretProviderRecord,
 };
+use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::Context as _;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -89,7 +91,7 @@ impl Barbican {
     let token = self.token(&client).await?;
     let response = client
       .post(format!("{}/v1/secrets", self.endpoint))
-      .header("X-Auth-Token", token)
+      .header("X-Auth-Token", token.expose_secret())
       .json(&StoreSecretRequest {
         name,
         payload,
@@ -113,13 +115,13 @@ impl Barbican {
   pub async fn fetch_secret(
     &self,
     secret_ref: &str,
-  ) -> mogh_error::anyhow::Result<String> {
+  ) -> mogh_error::anyhow::Result<Zeroizing<String>> {
     let id = secret_id(secret_ref)?;
     let client = http_client("Barbican")?;
     let token = self.token(&client).await?;
     let response = client
       .get(format!("{}/v1/secrets/{id}/payload", self.endpoint))
-      .header("X-Auth-Token", token)
+      .header("X-Auth-Token", token.expose_secret())
       .header("Accept", "text/plain")
       .send()
       .await
@@ -130,6 +132,7 @@ impl Barbican {
     response
       .text()
       .await
+      .map(Zeroizing::new)
       .context("Failed to read Barbican secret payload")
   }
 
@@ -151,7 +154,7 @@ impl Barbican {
   async fn token(
     &self,
     client: &reqwest::Client,
-  ) -> mogh_error::anyhow::Result<String> {
+  ) -> mogh_error::anyhow::Result<SecretString> {
     let secret = self.credential_secret.value().await.context(
       "Failed to read Barbican application credential secret",
     )?;
@@ -163,7 +166,7 @@ impl Barbican {
             "methods": ["application_credential"],
             "application_credential": {
               "id": self.credential_id,
-              "secret": secret,
+              "secret": secret.expose_secret(),
             }
           }
         }
@@ -178,7 +181,7 @@ impl Barbican {
       .headers()
       .get("X-Subject-Token")
       .and_then(|token| token.to_str().ok())
-      .map(ToString::to_string)
+      .map(|token| SecretString::from(token.to_string()))
       .context("Keystone response missing X-Subject-Token header")
   }
 }
@@ -220,7 +223,7 @@ fn secret_id(secret_ref: &str) -> mogh_error::anyhow::Result<&str> {
 /// A Key Manager session holding one Keystone token for many calls.
 pub struct BarbicanSession {
   client: reqwest::Client,
-  token: String,
+  token: SecretString,
   endpoint: String,
 }
 
@@ -234,7 +237,7 @@ impl BarbicanSession {
   pub async fn fetch_secret_by_name(
     &self,
     name: &str,
-  ) -> mogh_error::anyhow::Result<Option<String>> {
+  ) -> mogh_error::anyhow::Result<Option<Zeroizing<String>>> {
     // list_meta returns newest first, so the first exact match is
     // the served version.
     let Some((_, secret_ref)) = self
@@ -249,7 +252,7 @@ impl BarbicanSession {
     let response = self
       .client
       .get(format!("{}/v1/secrets/{id}/payload", self.endpoint))
-      .header("X-Auth-Token", &self.token)
+      .header("X-Auth-Token", self.token.expose_secret())
       .header("Accept", "text/plain")
       .send()
       .await
@@ -263,7 +266,7 @@ impl BarbicanSession {
       .text()
       .await
       .context("Failed to read Barbican secret payload")
-      .map(Some)
+      .map(|payload| Some(Zeroizing::new(payload)))
   }
 
   /// (name, secret_ref) of every secret, paged through the full
@@ -300,7 +303,7 @@ impl BarbicanSession {
         .client
         .get(format!("{}/v1/secrets", self.endpoint))
         .query(&query)
-        .header("X-Auth-Token", &self.token)
+        .header("X-Auth-Token", self.token.expose_secret())
         .send()
         .await
         .context("Failed to reach Barbican endpoint")?;
@@ -350,7 +353,7 @@ impl BarbicanSession {
       .client
       .get(format!("{}/v1/secrets", self.endpoint))
       .query(&[("limit", "1")])
-      .header("X-Auth-Token", &self.token)
+      .header("X-Auth-Token", self.token.expose_secret())
       .send()
       .await
       .context("Failed to reach Barbican endpoint")?;

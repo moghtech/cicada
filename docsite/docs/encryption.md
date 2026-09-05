@@ -136,6 +136,25 @@ Database keys store the base64-encoded master key in the database row itself and
 Database keys are an **unsafe development convenience, not for production**. The master key sits next to the data it encrypts, so database access means plaintext access.
 :::
 
+## Ciphers
+
+Every key encrypts with one of two AEAD ciphers, chosen per key as `cipher` (create, or change later with `UpdateEncryptionKey`, the key page, or terraform):
+
+| `cipher` | Notes |
+|---|---|
+| `XChaCha20Poly1305` (default) | 192-bit random nonces, fast in software on every CPU. |
+| `Aes256Gcm` | AES-256-GCM, hardware accelerated where AES-NI is available. Its 96-bit random nonces bound one key to roughly 2^32 encryptions; every file, secret and checkpoint is one wrap of the master key, so rotate the master key (`RotateEncryptionKey` onto a fresh key) before a single key approaches billions of writes. |
+
+Both use the same 32-byte master key, so switching cipher never touches the key material. Every ciphertext Cicada writes carries a **format marker** naming the cipher it was produced with (`$aes256gcm$…` in front of the base64 payload), and decryption follows the marker, not the key's current setting. Changing a key's cipher therefore applies to new writes only: existing files, secrets, checkpoints and provider credentials keep decrypting as they are, and the envelope key rotations (`RotateNodeEnvelopeKey`, `RotateSecretEnvelopeKey`, the filesystem / environment wide rotations, and `RotateEncryptionKey` for the wrapping layer) re-encrypt them under the new cipher when you want the switch to be complete. Ciphertexts written before markers existed carry none and are read as XChaCha20-Poly1305.
+
+## Key material in memory
+
+Loaded master keys, unwrapped data keys, decrypted file and secret contents, provider credentials and the values fetched from remote stores are all held in buffers that are **wiped when they are dropped** (via `zeroize`), and never appear in log output. A master key lives in exactly one buffer for the whole process, shared by reference, so uninitializing it (or archiving its key) wipes the material as soon as the last request using it completes. Plaintext stays wrapped through interpolation and env file assembly, and is only handed over unwrapped where it becomes an API response body.
+
+Periphery does the same for what it holds long term: the merged env file kept in memory for an environment file mount (to repair the file without a fetch) and the contents snapshot behind each open file on a FUSE mount are wiped when refreshed, closed or dropped. What Periphery has already written to a tmpfs, and what the kernel keeps in its page cache after a read, are the host's to protect.
+
+This protects against secrets lingering in freed memory on the Core and Periphery hosts. It does not protect a process image taken while a request is in flight: keep swap encrypted or disabled and core dumps off, exactly as you would for any process that decrypts data.
+
 ## Rotation
 
 Rotating a resource to a different encryption key re-encrypts only the wrapped data keys, not the data itself, so rotation is cheap. A resource's checkpoints are rotated along with it, so history is never stranded on an old key. Both the old and new key must be initialized to rotate.

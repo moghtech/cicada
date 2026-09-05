@@ -8,7 +8,7 @@ use cicada_client::entities::{
   encryption_key::{EncryptionKeyKind, EncryptionKeyRecord},
   key_provider::{KeyProviderKind, KeyProviderRecord},
 };
-use mogh_encryption::{EnvelopeEncryptedData, xchacha20poly1305};
+use mogh_encryption::{EnvelopeEncryptedData, Key, Zeroizing, aead};
 use mogh_error::{
   AddStatusCodeError,
   anyhow::{Context as _, anyhow},
@@ -131,12 +131,9 @@ pub fn resolve_provider_credential<'a>(
         nonce: data.data_nonce,
       },
     };
-    let bytes = xchacha20poly1305::envelope_decrypt(
-      &data,
-      master,
-      &provider.id.0,
-    )
-    .context("Failed to decrypt key provider credential")?;
+    let bytes =
+      aead::envelope_decrypt(&data, &master.key, &provider.id.0)
+        .context("Failed to decrypt key provider credential")?;
     serde_json::from_slice(&bytes)
       .context("Invalid key provider credential payload")
       .map(Some)
@@ -184,27 +181,28 @@ pub async fn probe_key_provider(
         "OvhKms providers are verified through their keys: create a key on the provider first (its creation exercises the KMS)",
       )?;
       let wrapped = key.key.as_deref().context("unreachable")?;
-      let raw = Okms::from_provider(
-        provider,
-        key.key_id.clone(),
-        credential,
-      )?
-      .decrypt_datakey(wrapped)
-      .await
-      .with_context(|| {
-        format!(
-          "Failed to unwrap key '{}' through the provider",
-          key.name
-        )
-      })?;
-      let raw: [u8; 32] = raw.try_into().map_err(|_| {
-        anyhow!("OVH KMS returned invalid master key length")
-      })?;
+      let raw = Zeroizing::new(
+        Okms::from_provider(
+          provider,
+          key.key_id.clone(),
+          credential,
+        )?
+        .decrypt_datakey(wrapped)
+        .await
+        .with_context(|| {
+          format!(
+            "Failed to unwrap key '{}' through the provider",
+            key.name
+          )
+        })?,
+      );
+      let raw = Key::from_slice(&raw)
+        .context("OVH KMS returned invalid master key length")?;
       crate::encryption::verify_master_key(
         &key.verification,
         key.verification_encrypted,
         key.verification_nonce,
-        raw,
+        &raw,
       )
       .with_context(|| {
         format!(

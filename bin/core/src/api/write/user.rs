@@ -66,18 +66,20 @@ impl Resolve<WriteArgs> for CreateUser {
     // Without a password the user can only log in through an
     // external provider (the empty hash means password login is
     // not set up), until they set one from their profile.
-    self.password =
-      match self.password.take().filter(|password| !password.is_empty())
-      {
-        Some(password) => {
-          CicadaAuthImpl.validate_password(&password)?;
-          Some(bcrypt::hash(
-            password.as_bytes(),
-            CicadaAuthImpl.local_auth_bcrypt_cost(),
-          )?)
-        }
-        None => None,
-      };
+    self.password = match self
+      .password
+      .take()
+      .filter(|password| !password.is_empty())
+    {
+      Some(password) => {
+        CicadaAuthImpl.validate_password(&password)?;
+        Some(bcrypt::hash(
+          password.as_bytes(),
+          CicadaAuthImpl.local_auth_bcrypt_cost(),
+        )?)
+      }
+      None => None,
+    };
 
     let user = query::user::create_user(self).await?;
     query::user::user_entity(user).await

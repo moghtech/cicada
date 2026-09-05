@@ -330,6 +330,7 @@ pub(super) async fn secret_providers_suite() {
       verification: String::from("v"),
       verification_encrypted: String::from("ve"),
       verification_nonce: String::from("vn"),
+      cipher: Default::default(),
     },
   )
   .await

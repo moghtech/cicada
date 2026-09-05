@@ -6,7 +6,7 @@ use super::*;
 /// an error — and never a silent write).
 pub(super) async fn encryption_suite() {
   use crate::encryption::{
-    decrypt_data, encrypt_data, encryption_keys,
+    decrypt_data, decrypt_string, encrypt_data, encryption_keys,
     rotate_encryption_key, rotate_envelope_key,
   };
 
@@ -18,19 +18,18 @@ pub(super) async fn encryption_suite() {
     .await
     .unwrap();
   assert_ne!(data.data.as_bytes(), b"enc-suite-plaintext");
-  let round: Option<String> =
-    decrypt_data(&k1.id.0, data.clone(), &ad).await.unwrap();
-  assert_eq!(round.as_deref(), Some("enc-suite-plaintext"));
+  let round =
+    decrypt_string(&k1.id.0, data.clone(), &ad).await.unwrap();
+  assert_eq!(
+    round.as_deref().map(String::as_str),
+    Some("enc-suite-plaintext")
+  );
 
   // The wrong master key or associated data fails loudly: silent
   // misdecryption would look like data corruption.
+  assert!(decrypt_data(&k2.id.0, data.clone(), &ad).await.is_err());
   assert!(
-    decrypt_data::<_, Vec<u8>>(&k2.id.0, data.clone(), &ad)
-      .await
-      .is_err()
-  );
-  assert!(
-    decrypt_data::<_, Vec<u8>>(
+    decrypt_data(
       &k1.id.0,
       data.clone(),
       &String::from("enc-suite-other-ad"),
@@ -49,14 +48,14 @@ pub(super) async fn encryption_suite() {
   assert_eq!(rotated.data, data.data);
   assert_eq!(rotated.data_nonce, data.data_nonce);
   assert_ne!(rotated.key, data.key);
-  let round: Option<String> =
-    decrypt_data(&k2.id.0, rotated.clone(), &ad).await.unwrap();
-  assert_eq!(round.as_deref(), Some("enc-suite-plaintext"));
-  assert!(
-    decrypt_data::<_, Vec<u8>>(&k1.id.0, rotated, &ad)
-      .await
-      .is_err()
+  let round = decrypt_string(&k2.id.0, rotated.clone(), &ad)
+    .await
+    .unwrap();
+  assert_eq!(
+    round.as_deref().map(String::as_str),
+    Some("enc-suite-plaintext")
   );
+  assert!(decrypt_data(&k1.id.0, rotated, &ad).await.is_err());
 
   // Envelope key rotation re-encrypts the data itself under a
   // fresh envelope key on the same master.
@@ -64,9 +63,11 @@ pub(super) async fn encryption_suite() {
     .await
     .unwrap();
   assert_ne!(refreshed.data, data.data);
-  let round: Option<String> =
-    decrypt_data(&k1.id.0, refreshed, &ad).await.unwrap();
-  assert_eq!(round.as_deref(), Some("enc-suite-plaintext"));
+  let round = decrypt_string(&k1.id.0, refreshed, &ad).await.unwrap();
+  assert_eq!(
+    round.as_deref().map(String::as_str),
+    Some("enc-suite-plaintext")
+  );
 
   // An uninitialized Memory key reads as absent data (Ok(None),
   // not Err), and refuses to encrypt anything.
@@ -82,12 +83,13 @@ pub(super) async fn encryption_suite() {
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      cipher: Default::default(),
       default: false,
     },
   )
   .await
   .unwrap();
-  let missing: Option<Vec<u8>> =
+  let missing =
     decrypt_data(&cold.id.0, data.clone(), &ad).await.unwrap();
   assert!(missing.is_none());
   // Encrypting has no "absent" outcome: the uninitialized key is
@@ -100,9 +102,117 @@ pub(super) async fn encryption_suite() {
   );
   assert!(crate::encryption::is_not_initialized(&err));
 
+  // ==== ciphers and format markers ====
+
+  // Every ciphertext carries the cipher it was written with, so a
+  // key's data can mix ciphers: the key's setting steers new
+  // writes (and the wrapping layer of a master rotation), and
+  // decryption follows the marker.
+  use cicada_client::entities::encryption_key::EncryptionKeyCipher;
+  let aes = query::encryption_key::create_encryption_key(
+    query::encryption_key::CreateEncryptionKeyQuery {
+      name: String::from("enc-suite-aes"),
+      kind:
+        cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
+      cipher: EncryptionKeyCipher::Aes256Gcm,
+      key: None,
+      path: None,
+      provider: None,
+      key_id: None,
+      verification: String::from("verification"),
+      verification_encrypted: String::from("verification-encrypted"),
+      verification_nonce: String::from("verification-nonce"),
+      default: false,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(aes.cipher, EncryptionKeyCipher::Aes256Gcm);
+  encryption_keys().insert(
+    aes.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [33; 32]),
+    EncryptionKeyCipher::Aes256Gcm,
+  );
+  assert!(data.data.starts_with("$xchacha20poly1305$"));
+  let aes_data = encrypt_data(&aes.id.0, b"enc-suite-aes", &ad)
+    .await
+    .unwrap();
+  assert!(aes_data.data.starts_with("$aes256gcm$"));
+  assert!(aes_data.key.starts_with("$aes256gcm$"));
+  let round = decrypt_string(&aes.id.0, aes_data.clone(), &ad)
+    .await
+    .unwrap();
+  assert_eq!(
+    round.as_deref().map(String::as_str),
+    Some("enc-suite-aes")
+  );
+  // A master rotation rewraps with the target key's cipher; the
+  // data layer keeps its own.
+  let onto_aes =
+    rotate_encryption_key(&k1.id.0, data.clone(), &ad, &aes.id.0)
+      .await
+      .unwrap();
+  assert!(onto_aes.key.starts_with("$aes256gcm$"));
+  assert!(onto_aes.data.starts_with("$xchacha20poly1305$"));
+  let round = decrypt_string(&aes.id.0, onto_aes.clone(), &ad)
+    .await
+    .unwrap();
+  assert_eq!(
+    round.as_deref().map(String::as_str),
+    Some("enc-suite-plaintext")
+  );
+  // Switching the key's cipher applies to new writes and envelope
+  // rotations; the mixed row still reads.
+  let updated = query::encryption_key::update_encryption_key(
+    cicada_client::api::write::UpdateEncryptionKey {
+      id: aes.id.clone(),
+      cipher: Some(EncryptionKeyCipher::XChaCha20Poly1305),
+      name: None,
+      path: None,
+      provider: None,
+      default: None,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(updated.cipher, EncryptionKeyCipher::XChaCha20Poly1305);
+  encryption_keys().set_cipher(&aes.id.0, updated.cipher);
+  let refreshed =
+    rotate_envelope_key(&aes.id.0, onto_aes.clone(), &ad)
+      .await
+      .unwrap();
+  assert!(refreshed.key.starts_with("$xchacha20poly1305$"));
+  assert!(refreshed.data.starts_with("$xchacha20poly1305$"));
+  for row in [onto_aes, refreshed] {
+    let round = decrypt_string(&aes.id.0, row, &ad).await.unwrap();
+    assert_eq!(
+      round.as_deref().map(String::as_str),
+      Some("enc-suite-plaintext")
+    );
+  }
+  // Unmarked ciphertext (written before markers) reads as
+  // XChaCha20-Poly1305.
+  let legacy = cicada_client::entities::EncryptedData {
+    key: data
+      .key
+      .trim_start_matches("$xchacha20poly1305$")
+      .to_string(),
+    key_nonce: data.key_nonce.clone(),
+    data: data
+      .data
+      .trim_start_matches("$xchacha20poly1305$")
+      .to_string(),
+    data_nonce: data.data_nonce.clone(),
+  };
+  let round = decrypt_string(&k1.id.0, legacy, &ad).await.unwrap();
+  assert_eq!(
+    round.as_deref().map(String::as_str),
+    Some("enc-suite-plaintext")
+  );
+
   // Purge the keys (rows and process map) so later suites see an
   // unchanged db.
-  for key in [k1.id, k2.id, cold.id] {
+  for key in [k1.id, k2.id, cold.id, aes.id] {
     query::encryption_key::delete_encryption_key(key.0.clone())
       .await
       .unwrap();
@@ -527,8 +637,11 @@ pub(super) async fn env_file_suite() {
   assert_eq!(err.status, StatusCode::CONFLICT);
   let err = export(admin.clone()).await.unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);
-  crate::encryption::encryption_keys()
-    .insert(key.id.0.clone(), [71; 32]);
+  crate::encryption::encryption_keys().insert(
+    key.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [71; 32]),
+    Default::default(),
+  );
   let file = export(admin.clone()).await.unwrap().env_file;
   assert_eq!(
     entries(&file),

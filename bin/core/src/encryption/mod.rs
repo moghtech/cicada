@@ -11,19 +11,20 @@ pub mod key_provider;
 mod keys;
 mod rotation;
 
+pub use entities::decrypt_secret_value;
 pub use entities::{
   Interpolation, decrypt_checkpoint, decrypt_checkpoints_lossy,
   decrypt_node, decrypt_nodes_lossy, decrypt_secret,
   decrypt_secrets_lossy,
 };
 pub use envelope::{
-  decrypt_data, encrypt_data, rotate_encryption_key,
-  rotate_envelope_key,
+  decrypt_data, decrypt_string, encrypt_data, into_plain,
+  rotate_encryption_key, rotate_envelope_key,
 };
 #[cfg(test)]
 pub use keys::is_not_initialized;
 pub use keys::{
-  base64url_to_array, convert_encryption_key, encryption_keys,
+  cipher_of, convert_encryption_key, encryption_keys,
   initialize_encryption_keys, verify_master_key,
 };
 pub use rotation::{

@@ -2,17 +2,48 @@ use std::collections::HashMap;
 
 use cicada_client::entities::{
   InterpolationMode, environment::EnvironmentId,
-  secret::SecretEntity, secret_mapping::SecretMappingRecord,
+  secret::SecretRecord, secret_mapping::SecretMappingRecord,
   secret_provider::SecretProviderRecord,
 };
 use futures_util::{TryStreamExt, stream::FuturesUnordered};
+use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{self, anyhow};
 
 use crate::{
   db::query::secret::list_secrets_matching,
   db::query::secret_mapping::mappings_for_environments,
-  encryption::decrypt_secret,
+  encryption::{decrypt_secret_value, into_plain},
+  secret_providers::SecretValue,
 };
+
+/// A local secret as interpolation sees it: its name, environment
+/// and decrypted value (None when its key awaits initialization),
+/// wiped on drop.
+#[derive(Clone)]
+pub struct LocalSecret {
+  pub name: String,
+  pub environment: EnvironmentId,
+  pub data: Option<SecretValue>,
+}
+
+impl LocalSecret {
+  async fn decrypt(
+    mut secret: SecretRecord,
+  ) -> mogh_error::Result<LocalSecret> {
+    let data = decrypt_secret_value(&mut secret).await?;
+    Ok(LocalSecret {
+      name: secret.name,
+      environment: secret.environment,
+      data,
+    })
+  }
+}
+
+/// The resolved values by name, wiped on drop.
+pub type SecretValues = HashMap<String, SecretValue>;
+
+/// The local secrets by (name, environment id), wiped on drop.
+pub type LocalValues = HashMap<(String, String), SecretValue>;
 
 /// The per-environment mapping fallback chains, keyed by
 /// environment id, each in resolution order (see
@@ -27,9 +58,9 @@ type MappingChains =
 /// the name falls through to the environment's mapping chain and
 /// the missing behaviors, rather than serving an empty string.
 pub fn secrets_by_name_environment(
-  secrets: Vec<SecretEntity>,
+  secrets: Vec<LocalSecret>,
   environments: &[EnvironmentId],
-) -> HashMap<(String, String), String> {
+) -> LocalValues {
   secrets
     .into_iter()
     .filter(|secret| environments.contains(&secret.environment))
@@ -48,10 +79,10 @@ pub fn secrets_by_name_environment(
 pub fn resolve_secret_values(
   names: &[String],
   environments: &[EnvironmentId],
-  local: &HashMap<(String, String), String>,
+  local: &LocalValues,
   chains: &MappingChains,
-  mapping_values: &HashMap<String, HashMap<String, String>>,
-) -> HashMap<String, String> {
+  mapping_values: &HashMap<String, SecretValues>,
+) -> SecretValues {
   let mut values = HashMap::new();
   for name in names {
     for environment in environments.iter().rev() {
@@ -85,7 +116,7 @@ pub fn resolve_secret_values(
 fn residual_names(
   names: &[String],
   environments: &[EnvironmentId],
-  local: &HashMap<(String, String), String>,
+  local: &LocalValues,
   mapping_environment: &EnvironmentId,
 ) -> Vec<String> {
   let from = environments
@@ -170,7 +201,7 @@ fn opener(mode: InterpolationMode) -> &'static str {
 /// see [crate::permission::client_interpolation] (which also
 /// resolves the requested names to the ids passed here).
 pub async fn interpolate_secrets(
-  data: String,
+  data: Zeroizing<String>,
   mode: InterpolationMode,
   environments: &[EnvironmentId],
 ) -> mogh_error::Result<String> {
@@ -186,7 +217,7 @@ pub async fn interpolate_secrets(
     InterpolationMode::EnvVar => {
       regex::Regex::new(r"\$(\$)?\{([^}]+)\}").unwrap()
     }
-    InterpolationMode::Disabled => return Ok(data),
+    InterpolationMode::Disabled => return Ok(into_plain(data)),
     //
     InterpolationMode::Inherit => {
       return Err(anyhow!(
@@ -221,7 +252,7 @@ pub async fn interpolate_secrets(
 
   if secret_names.is_empty() && !needs_replacement {
     // No captures to interpolate, early return
-    return Ok(data);
+    return Ok(into_plain(data));
   }
 
   trace!(
@@ -238,7 +269,7 @@ pub async fn interpolate_secrets(
   let secrets = list_secrets_matching(&secret_names, environments)
     .await?
     .into_iter()
-    .map(decrypt_secret)
+    .map(LocalSecret::decrypt)
     .collect::<FuturesUnordered<_>>()
     .try_collect::<Vec<_>>()
     .await?;
@@ -355,7 +386,7 @@ pub async fn interpolate_secrets(
 
     if let Some(value) = secrets.get(secret_name) {
       trace!(name = secret_name, "Found secret");
-      return value.clone();
+      return value.to_string();
     }
 
     trace!(name = secret_name, "Did not find matching secret");
@@ -383,21 +414,16 @@ mod tests {
 
   use super::*;
 
-  fn secret(name: &str, environment: &str) -> SecretEntity {
-    SecretEntity {
-      id: cicada_client::entities::secret::SecretId(format!(
-        "{name}-{environment}"
-      )),
+  fn secret(name: &str, environment: &str) -> LocalSecret {
+    LocalSecret {
       name: name.into(),
       environment: EnvironmentId(environment.into()),
-      environment_name: environment.into(),
-      description: String::new(),
-      encryption_key: None,
-      data: Some(format!("{name}@{environment}")),
-      archived: None,
-      created_at: Default::default(),
-      updated_at: Default::default(),
+      data: Some(Zeroizing::new(format!("{name}@{environment}"))),
     }
+  }
+
+  fn value(value: &str) -> SecretValue {
+    Zeroizing::new(value.to_string())
   }
 
   fn claim(
@@ -466,8 +492,8 @@ mod tests {
       &MappingChains::new(),
       &HashMap::new(),
     );
-    assert_eq!(values["A"], "A@prod");
-    assert_eq!(values["B"], "B@base");
+    assert_eq!(*values["A"], "A@prod");
+    assert_eq!(*values["B"], "B@base");
     // Not in requested environments
     assert!(!values.contains_key("C"));
 
@@ -480,7 +506,7 @@ mod tests {
       &MappingChains::new(),
       &HashMap::new(),
     );
-    assert_eq!(values["A"], "A@base");
+    assert_eq!(*values["A"], "A@base");
   }
 
   #[test]
@@ -510,7 +536,7 @@ mod tests {
       MappingChains::from([("prod".to_string(), vec![mapping])]);
     let mapping_values = HashMap::from([(
       "p1".to_string(),
-      HashMap::from([("A".to_string(), "A@p1".to_string())]),
+      HashMap::from([("A".to_string(), value("A@p1"))]),
     )]);
     let values = resolve_secret_values(
       &names(&["A", "B", "C"]),
@@ -519,9 +545,9 @@ mod tests {
       &chains,
       &mapping_values,
     );
-    assert_eq!(values["A"], "A@p1");
+    assert_eq!(*values["A"], "A@p1");
     assert!(!values.contains_key("B"));
-    assert_eq!(values["C"], "C@prod");
+    assert_eq!(*values["C"], "C@prod");
   }
 
   #[tokio::test]
@@ -533,9 +559,13 @@ mod tests {
       (InterpolationMode::CurlyBrackets, "{{ A:-{{B}} }}"),
       (InterpolationMode::Brackets, "[[A:-[[B]]]]"),
     ] {
-      let error = interpolate_secrets(data.into(), mode, &[])
-        .await
-        .unwrap_err();
+      let error = interpolate_secrets(
+        Zeroizing::new(data.to_string()),
+        mode,
+        &[],
+      )
+      .await
+      .unwrap_err();
       let error = format!("{:#}", error.error);
       assert!(
         error.contains("Nested placeholder"),
@@ -544,7 +574,7 @@ mod tests {
     }
     // Escapes alone still unescape without any lookup.
     let out = interpolate_secrets(
-      "$${NOT_A_SECRET}".into(),
+      Zeroizing::new(String::from("$${NOT_A_SECRET}")),
       InterpolationMode::EnvVar,
       &[],
     )
@@ -567,9 +597,9 @@ mod tests {
     let mapping_values = HashMap::from([(
       "p1".to_string(),
       HashMap::from([
-        ("A".to_string(), "A@p1".to_string()),
-        ("B".to_string(), "B@p1".to_string()),
-        ("C".to_string(), "C@p1".to_string()),
+        ("A".to_string(), value("A@p1")),
+        ("B".to_string(), value("B@p1")),
+        ("C".to_string(), value("C@p1")),
       ]),
     )]);
     let values = resolve_secret_values(
@@ -580,11 +610,11 @@ mod tests {
       &mapping_values,
     );
     // Mapping in the later environment beats local in an earlier one.
-    assert_eq!(values["A"], "A@p1");
+    assert_eq!(*values["A"], "A@p1");
     // Local beats the mapping within the same environment.
-    assert_eq!(values["B"], "B@prod");
+    assert_eq!(*values["B"], "B@prod");
     // Mapping-only name resolves.
-    assert_eq!(values["C"], "C@p1");
+    assert_eq!(*values["C"], "C@p1");
     // Missing everywhere: absent (missing behaviors apply).
     assert!(!values.contains_key("D"));
   }
@@ -656,13 +686,13 @@ mod tests {
     let mapping_values = HashMap::from([
       (
         "p1".to_string(),
-        HashMap::from([("A".to_string(), "A@p1".to_string())]),
+        HashMap::from([("A".to_string(), value("A@p1"))]),
       ),
       (
         "p2".to_string(),
         HashMap::from([
-          ("A".to_string(), "A@p2".to_string()),
-          ("B".to_string(), "B@p2".to_string()),
+          ("A".to_string(), value("A@p2")),
+          ("B".to_string(), value("B@p2")),
         ]),
       ),
     ]);
@@ -673,8 +703,8 @@ mod tests {
       &chains,
       &mapping_values,
     );
-    assert_eq!(values["A"], "A@p1");
-    assert_eq!(values["B"], "B@p2");
+    assert_eq!(*values["A"], "A@p1");
+    assert_eq!(*values["B"], "B@p2");
   }
 
   #[test]
@@ -686,7 +716,7 @@ mod tests {
       MappingChains::from([("prod".to_string(), vec![mapping])]);
     let mapping_values = HashMap::from([(
       "p1".to_string(),
-      HashMap::from([("A".to_string(), "A@p1".to_string())]),
+      HashMap::from([("A".to_string(), value("A@p1"))]),
     )]);
     let values = resolve_secret_values(
       &names(&["A"]),

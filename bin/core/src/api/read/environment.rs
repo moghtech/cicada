@@ -67,7 +67,8 @@ impl Resolve<ReadArgs> for GetEnvironment {
     // only served to clients that may read in it.
     if !access.can_read(&environment.id) {
       return Err(
-        anyhow!("Permission denied").status_code(StatusCode::FORBIDDEN),
+        anyhow!("Permission denied")
+          .status_code(StatusCode::FORBIDDEN),
       );
     }
     environment.read = true;

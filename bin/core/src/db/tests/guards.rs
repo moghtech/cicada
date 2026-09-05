@@ -152,10 +152,7 @@ pub(super) async fn resolver_guards_suite() {
   // password login until they set one, external logins only.
   for password in [None, Some(String::new())] {
     let passwordless = CreateUser {
-      username: format!(
-        "guard-passwordless-{}",
-        password.is_some()
-      ),
+      username: format!("guard-passwordless-{}", password.is_some()),
       password,
       avatar: None,
       enabled: true,

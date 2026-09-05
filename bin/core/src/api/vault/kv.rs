@@ -1115,13 +1115,17 @@ mod test_suite {
           "verification-encrypted",
         ),
         verification_nonce: String::from("verification-nonce"),
+        cipher: Default::default(),
         default: false,
       },
     )
     .await
     .unwrap();
-    crate::encryption::encryption_keys()
-      .insert(key.id.0.clone(), [77; 32]);
+    crate::encryption::encryption_keys().insert(
+      key.id.0.clone(),
+      mogh_encryption::Key::from_bytes(&mut [77; 32]),
+      Default::default(),
+    );
     let env =
       query::environment::create_environment(CreateEnvironment {
         name: String::from("kv-env"),

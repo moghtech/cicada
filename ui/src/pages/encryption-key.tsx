@@ -1,7 +1,9 @@
 import InfoRow from "@/components/info-row";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import {
+  CIPHER_OPTIONS,
   EncryptionKeyKindInfo,
+  cipherLabel,
   kindDescription,
   kindInitializable,
   kindProviderKind,
@@ -16,7 +18,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Button, Group, Stack, Text } from "@mantine/core";
+import { Badge, Button, Group, Select, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -237,6 +239,32 @@ export default function EncryptionKeyPage() {
                   </Group>
                 </InfoRow>
               )}
+              <InfoRow label="Cipher">
+                <Group gap="md" wrap="nowrap" align="center">
+                  {isAdmin && !archived ? (
+                    <Select
+                      value={encryptionKey.cipher}
+                      onChange={(cipher) =>
+                        cipher &&
+                        cipher !== encryptionKey.cipher &&
+                        updateEncryptionKey({
+                          id: encryptionKey.id,
+                          cipher: cipher as Types.EncryptionKeyCipher,
+                        })
+                      }
+                      data={CIPHER_OPTIONS}
+                      allowDeselect={false}
+                      w={{ base: "100%", xs: 260 }}
+                    />
+                  ) : (
+                    <Text>{cipherLabel(encryptionKey.cipher)}</Text>
+                  )}
+                  <Text c="dimmed" size="sm">
+                    New data under the key uses this cipher. Existing data keeps
+                    its own until its envelope is rotated.
+                  </Text>
+                </Group>
+              </InfoRow>
               {encryptionKey.kind === Types.EncryptionKeyKind.Disk &&
                 encryptionKey.path && (
                   <InfoRow label="Key File">{encryptionKey.path}</InfoRow>

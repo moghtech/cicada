@@ -133,12 +133,15 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       created_at: Default::default(),
       updated_at: Default::default(),
     };
-    probe_provider(&candidate, credential.clone())
-      .await
-      .map_err(|e| {
-        e.error.context("Secret provider verification failed")
-      })
-      .status_code(StatusCode::BAD_REQUEST)?;
+    probe_provider(
+      &candidate,
+      credential.clone().map(secrecy::SecretString::from),
+    )
+    .await
+    .map_err(|e| {
+      e.error.context("Secret provider verification failed")
+    })
+    .status_code(StatusCode::BAD_REQUEST)?;
 
     // The id is generated up front so the inline credential can
     // be encrypted (with the id as associated data) and inserted

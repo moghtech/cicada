@@ -45,6 +45,7 @@ pub(super) async fn encryption_keys_suite()
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      cipher: Default::default(),
       default: false,
     }
   }
@@ -178,6 +179,7 @@ pub(super) async fn default_encryption_key_suite(
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      cipher: Default::default(),
       default,
     }
   }
@@ -186,6 +188,7 @@ pub(super) async fn default_encryption_key_suite(
     default: bool,
   ) -> UpdateEncryptionKey {
     UpdateEncryptionKey {
+      cipher: None,
       id: id.clone(),
       name: None,
       path: None,
@@ -298,6 +301,7 @@ pub(super) async fn encryption_key_usage_suite(
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      cipher: Default::default(),
       default: false,
     })
     .await
@@ -457,6 +461,7 @@ pub(super) async fn filesystem_key_rotation_suite(
       verification: String::from("verification"),
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
+      cipher: Default::default(),
       default: false,
     })
     .await
@@ -617,6 +622,7 @@ pub(super) async fn key_initialization_suite() {
     write_args(user_client("init-user", false, Vec::new()).await);
 
   let created = CreateEncryptionKey {
+    cipher: None,
     name: String::from("init-memory"),
     kind: EncryptionKeyKind::Memory,
     key: None,

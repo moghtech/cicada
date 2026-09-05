@@ -1,6 +1,7 @@
 import { CopyButton, fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
+  CIPHER_OPTIONS,
   CreateEncryptionKeyValues,
   KIND_MODULES,
   kindForProviderKind,
@@ -30,6 +31,7 @@ import { useState } from "react";
 const EMPTY_DRAFT: CreateEncryptionKeyValues = {
   name: "",
   kind: Types.EncryptionKeyKind.Memory,
+  cipher: Types.EncryptionKeyCipher.XChaCha20Poly1305,
   key: "",
   path: "",
   provider: "",
@@ -206,7 +208,7 @@ function CreateEncryptionKeyForm({
             // Empty strings mean "not set" and are stripped so
             // optional typed fields (ids) deserialize as null.
             const module = KIND_MODULES[values.kind];
-            const fields = new Set(["name", "kind"]);
+            const fields = new Set(["name", "kind", "cipher"]);
             if (!module?.hideKeyInput) fields.add("key");
             if (
               values.kind === Types.EncryptionKeyKind.Disk ||
@@ -273,6 +275,15 @@ function CreateEncryptionKeyForm({
           comboboxProps={{ withinPortal: false }}
         />
       )}
+      <Select
+        {...form.getInputProps("cipher")}
+        label="Cipher"
+        description="The AEAD cipher data under the key is encrypted with. Changeable later; each ciphertext records its own."
+        key={form.key("cipher")}
+        data={CIPHER_OPTIONS}
+        allowDeselect={false}
+        comboboxProps={{ withinPortal: false }}
+      />
       {kind === Types.EncryptionKeyKind.Disk && (
         <TextInput
           {...form.getInputProps("path")}
