@@ -4998,7 +4998,26 @@ export interface SearchResponse {
 	secret_mappings: SecretMappingRecord[];
 	filesystems: FilesystemRecord[];
 	nodes: NodeListItem[];
+	/**
+	 * Policies whose name matches. Admin users only, empty for
+	 * everyone else.
+	 */
 	policies: PolicyRecord[];
+	/**
+	 * Devices whose name matches. Admin users only, empty for
+	 * everyone else.
+	 */
+	devices: DeviceRecord[];
+	/**
+	 * Onboarding keys whose name matches. Admin users only, empty
+	 * for everyone else.
+	 */
+	onboarding_keys: OnboardingKeyRecord[];
+	/**
+	 * Users whose username matches. Admin users only, empty for
+	 * everyone else.
+	 */
+	users: UserListItem[];
 }
 
 /** Secrets stored on the database, with encrypted data */

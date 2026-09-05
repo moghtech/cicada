@@ -14,6 +14,7 @@ export type ResourceType =
   | "Environment"
   | "FilesystemProvider"
   | "Filesystem"
+  | "User"
   | "Device"
   | "OnboardingKey"
   | "Policy";
@@ -28,10 +29,13 @@ type Resource =
   | Types.EnvironmentRecord
   | Types.FilesystemProviderRecord
   | Types.FilesystemRecord
+  | Types.UserListItem
+  | Types.UserEntity
   | Types.DeviceRecord
   | Types.OnboardingKeyRecord
   | Types.PolicyRecord
-  | { name: string };
+  | { name: string }
+  | { username: string };
 
 export interface ResourceLinkProps {
   type: ResourceType;
@@ -57,6 +61,7 @@ const GET = {
   Environment: "GetEnvironment",
   FilesystemProvider: "GetFilesystemProvider",
   Filesystem: "GetFilesystem",
+  User: "GetUser",
   Device: "GetDevice",
   OnboardingKey: "GetOnboardingKey",
   Policy: "GetPolicy",
@@ -80,6 +85,8 @@ function link(type: ResourceType, id: string) {
       return "/filesystem-providers/" + id;
     case "Filesystem":
       return "/filesystems/" + id;
+    case "User":
+      return "/users/" + id;
     case "Device":
       return "/devices/" + id;
     case "OnboardingKey":
@@ -123,6 +130,12 @@ export function EnvironmentLink({
   );
 }
 
+/** Users are named by `username`, everything else by `name`. */
+function label(resource: Resource | undefined) {
+  if (!resource) return undefined;
+  return "username" in resource ? resource.username : resource.name;
+}
+
 export default function ResourceLink({
   type,
   id,
@@ -144,7 +157,7 @@ export default function ResourceLink({
           )?.initialized
           ? "Critical"
           : "Good"
-        : ["Device", "OnboardingKey", "Policy"].includes(type)
+        : ["User", "Device", "OnboardingKey", "Policy"].includes(type)
           ? (resource as Types.DeviceRecord)?.enabled
             ? "Good"
             : "Critical"
@@ -164,7 +177,7 @@ export default function ResourceLink({
       tt="none"
     >
       <Icon size="1rem" color={hexColorByIntention(intention)} />
-      {resource?.name ?? "Unknown"}
+      {label(resource) ?? "Unknown"}
     </Group>
   );
 }

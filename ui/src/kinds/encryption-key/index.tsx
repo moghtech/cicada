@@ -93,6 +93,19 @@ export function kindProviderKind(
   return KIND_MODULES[kind]?.providerKind;
 }
 
+/** The remote key kind created on a key provider kind: the
+ * inverse of [kindProviderKind]. */
+export function kindForProviderKind(
+  providerKind: Types.KeyProviderKind,
+): Types.EncryptionKeyKind | undefined {
+  return (
+    Object.entries(KIND_MODULES) as [
+      Types.EncryptionKeyKind,
+      EncryptionKeyKindModule,
+    ][]
+  ).find(([, module]) => module.providerKind === providerKind)?.[0];
+}
+
 /** One line explanation of the kind, shown on the key's page. */
 export function kindDescription(
   kind: Types.EncryptionKeyKind,

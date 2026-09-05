@@ -1,4 +1,4 @@
-import { InfoRow } from "@/components/info-row";
+import InfoRow from "@/components/info-row";
 import {
   MODE_DESCRIPTIONS,
   mappingPathInput,

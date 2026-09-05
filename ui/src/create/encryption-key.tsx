@@ -3,6 +3,7 @@ import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
   CreateEncryptionKeyValues,
   KIND_MODULES,
+  kindForProviderKind,
   kindInitialValues,
   kindValidators,
 } from "@/kinds/encryption-key";
@@ -35,13 +36,35 @@ const EMPTY_DRAFT: CreateEncryptionKeyValues = {
   ...kindInitialValues(),
 };
 
-export default function CreateEncryptionKey() {
+/** The kind and provider a key is locked to when created from a
+ * key provider's page. */
+type ProviderLock = {
+  kind: Types.EncryptionKeyKind;
+  provider: string;
+};
+
+export default function CreateEncryptionKey({
+  provider,
+}: {
+  /** Lock the key to this provider (the provider page's keys
+   * list): the kind follows the provider's, and neither input
+   * is shown. */
+  provider?: Types.KeyProviderRecord;
+}) {
   const [opened, { open, close, toggle }] = useDisclosure(false);
   useShiftKeyListener("N", () => open());
+  const lock: ProviderLock | undefined = provider && {
+    kind: kindForProviderKind(provider.kind)!,
+    provider: provider.id,
+  };
   // The dropdown unmounts on close, so the in-progress key
-  // lives here (persisted) and is restored when reopened.
+  // lives here (persisted) and is restored when reopened. A
+  // provider page's draft is its own, so it never carries another
+  // provider's kind specific fields.
   const [draft, setDraft] = useLocalStorage<CreateEncryptionKeyValues>({
-    key: "create-encryption-key-draft-v3",
+    key: provider
+      ? `create-encryption-key-draft-v3-${provider.id}`
+      : "create-encryption-key-draft-v3",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -64,6 +87,7 @@ export default function CreateEncryptionKey() {
           close={close}
           draft={draft}
           setDraft={setDraft}
+          lock={lock}
         />
       </Popover.Dropdown>
     </Popover>
@@ -74,11 +98,15 @@ function CreateEncryptionKeyForm({
   close,
   draft,
   setDraft,
+  lock,
 }: {
   close: () => void;
   draft: CreateEncryptionKeyValues;
   setDraft: (draft: CreateEncryptionKeyValues) => void;
+  lock?: ProviderLock;
 }) {
+  // The locked kind / provider override whatever the draft holds.
+  const empty: CreateEncryptionKeyValues = { ...EMPTY_DRAFT, ...lock };
   const inv = useInvalidate();
   const [created, setCreated] = useState<Types.EncryptionKeyRecord | null>(
     null,
@@ -92,7 +120,7 @@ function CreateEncryptionKeyForm({
           color: "green",
         });
         inv(["ListEncryptionKeys"]);
-        setDraft(EMPTY_DRAFT);
+        setDraft(empty);
         if (
           key &&
           (key.kind === Types.EncryptionKeyKind.Memory ||
@@ -105,11 +133,11 @@ function CreateEncryptionKeyForm({
       },
     },
   );
-  const [kind, setKind] = useState(draft.kind);
+  const [kind, setKind] = useState(lock?.kind ?? draft.kind);
   const moduleValidators = kindValidators();
   const form = useForm<CreateEncryptionKeyValues>({
     mode: "uncontrolled",
-    initialValues: { ...EMPTY_DRAFT, ...draft },
+    initialValues: { ...EMPTY_DRAFT, ...draft, ...lock },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
       kind: (kind: string) =>
@@ -136,10 +164,10 @@ function CreateEncryptionKeyForm({
     onValuesChange: (values) => setDraft({ ...values, key: "" }),
   });
   const clear = () => {
-    form.setValues(EMPTY_DRAFT);
-    form.resetDirty(EMPTY_DRAFT);
-    setDraft(EMPTY_DRAFT);
-    setKind(EMPTY_DRAFT.kind);
+    form.setValues(empty);
+    form.resetDirty(empty);
+    setDraft(empty);
+    setKind(empty.kind);
   };
 
   if (created?.key) {
@@ -222,27 +250,29 @@ function CreateEncryptionKeyForm({
         placeholder="Enter name"
         key={form.key("name")}
       />
-      <Select
-        {...form.getInputProps("kind")}
-        onChange={(value) => {
-          if (value) {
-            form.setFieldValue("kind", value as Types.EncryptionKeyKind);
-            setKind(value as Types.EncryptionKeyKind);
-            // Providers are kind specific: a provider picked under
-            // the previous kind would fail the server's kind check.
-            form.setFieldValue("provider", "");
-          }
-        }}
-        label="Kind"
-        placeholder="Choose key kind"
-        key={form.key("kind")}
-        data={Object.values(Types.EncryptionKeyKind).map((value) => ({
-          value,
-          label: fmtUpperCamelcase(value),
-        }))}
-        allowDeselect={false}
-        comboboxProps={{ withinPortal: false }}
-      />
+      {!lock && (
+        <Select
+          {...form.getInputProps("kind")}
+          onChange={(value) => {
+            if (value) {
+              form.setFieldValue("kind", value as Types.EncryptionKeyKind);
+              setKind(value as Types.EncryptionKeyKind);
+              // Providers are kind specific: a provider picked under
+              // the previous kind would fail the server's kind check.
+              form.setFieldValue("provider", "");
+            }
+          }}
+          label="Kind"
+          placeholder="Choose key kind"
+          key={form.key("kind")}
+          data={Object.values(Types.EncryptionKeyKind).map((value) => ({
+            value,
+            label: fmtUpperCamelcase(value),
+          }))}
+          allowDeselect={false}
+          comboboxProps={{ withinPortal: false }}
+        />
+      )}
       {kind === Types.EncryptionKeyKind.Disk && (
         <TextInput
           {...form.getInputProps("path")}
@@ -254,17 +284,19 @@ function CreateEncryptionKeyForm({
       )}
       {KindModule && (
         <>
-          <ResourceSelector
-            type="KeyProvider"
-            label="Key Provider"
-            kind={KindModule.providerKind}
-            selected={form.getValues().provider || undefined}
-            onSelect={(id) => form.setFieldValue("provider", id)}
-            autoSelect="first"
-            placeholder={`Select ${KindModule.providerKind} provider`}
-            emptyText={`No ${KindModule.providerKind} providers.`}
-            withinPortal={false}
-          />
+          {!lock && (
+            <ResourceSelector
+              type="KeyProvider"
+              label="Key Provider"
+              kind={KindModule.providerKind}
+              selected={form.getValues().provider || undefined}
+              onSelect={(id) => form.setFieldValue("provider", id)}
+              autoSelect="first"
+              placeholder={`Select ${KindModule.providerKind} provider`}
+              emptyText={`No ${KindModule.providerKind} providers.`}
+              withinPortal={false}
+            />
+          )}
           {KindModule.Fields && <KindModule.Fields form={form} />}
         </>
       )}

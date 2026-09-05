@@ -1,10 +1,9 @@
 import { PasswordInput, TextInput } from "@mantine/core";
-import { CredentialInfo, type KeyProviderKindModule } from ".";
-import { InfoRow } from "@/components/info-row";
+import { type KeyProviderKindModule } from ".";
 
 /** Everything HashiCorp Vault / OpenBao specific in the frontend:
  * create form fields + validation, and the provider page config
- * summary. The KV locations of the keys live on the encryption
+ * labels. The KV locations of the keys live on the encryption
  * keys. */
 export const Vault: KeyProviderKindModule = {
   description:
@@ -57,16 +56,13 @@ export const Vault: KeyProviderKindModule = {
         key={form.key("token_path")}
       />
     ),
-  Info: ({ provider }) => (
-    <>
-      <InfoRow label="Vault Address">{provider.endpoint}</InfoRow>
-      {provider.credential_id && (
-        <InfoRow label="AppRole Role ID">{provider.credential_id}</InfoRow>
-      )}
-      <CredentialInfo
-        provider={provider}
-        fileLabel={provider.credential_id ? "Secret ID File" : "Token File"}
-      />
-    </>
-  ),
+  labels: {
+    endpoint: "Vault Address",
+    endpointPlaceholder: "https://vault.example.com:8200",
+    credential: "Token / Secret ID",
+    credentialPlaceholder: "Vault token (or AppRole secret id)",
+    tokenPath: "Token / Secret ID File Path",
+    tokenPathPlaceholder:
+      "Path to Vault token (or AppRole secret id) file on the Core host",
+  },
 };

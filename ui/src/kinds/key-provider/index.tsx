@@ -1,4 +1,3 @@
-import { InfoRow } from "@/components/info-row";
 import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
@@ -65,37 +64,18 @@ export interface KeyProviderKindModule {
   /** Form fields holding secret material, stripped from the
    * localStorage draft by the create form. */
   secretFields: string[];
-  /** Kind specific config summary, rendered on the provider's page. */
-  Info: (props: { provider: Types.KeyProviderRecord }) => ReactNode;
-}
-
-/** The credential rows on a provider's page: the stored-encrypted
- * marker, or the Core host file paths. */
-export function CredentialInfo({
-  provider,
-  fileLabel,
-}: {
-  provider: Types.KeyProviderRecord;
-  fileLabel: string;
-}) {
-  if (provider.credential_set) {
-    return <InfoRow label="Credential">Encrypted on database</InfoRow>;
-  }
-  return (
-    <>
-      {provider.token_path && (
-        <InfoRow label={fileLabel}>{provider.token_path}</InfoRow>
-      )}
-      {provider.certificate_path && (
-        <InfoRow label="Certificate File">{provider.certificate_path}</InfoRow>
-      )}
-      {provider.certificate_key_path && (
-        <InfoRow label="Certificate Key File">
-          {provider.certificate_key_path}
-        </InfoRow>
-      )}
-    </>
-  );
+  /** Labels for the provider page's config inputs (the kind
+   * determines what the endpoint and credential actually are). */
+  labels: {
+    endpoint: string;
+    endpointPlaceholder: string;
+    /** Inline credential input label, eg. "Vault Token". */
+    credential: string;
+    credentialPlaceholder: string;
+    /** Credential file path input label. */
+    tokenPath: string;
+    tokenPathPlaceholder: string;
+  };
 }
 
 export const KIND_MODULES: Record<
@@ -106,16 +86,6 @@ export const KIND_MODULES: Record<
   [Types.KeyProviderKind.Barbican]: Barbican,
   [Types.KeyProviderKind.Vault]: Vault,
 };
-
-/** Kind specific config summary on the key provider page. */
-export function KeyProviderKindInfo({
-  provider,
-}: {
-  provider: Types.KeyProviderRecord;
-}) {
-  const Info = KIND_MODULES[provider.kind]?.Info;
-  return Info ? <Info provider={provider} /> : null;
-}
 
 /** One line explanation of the kind, shown on the provider's page. */
 export function kindDescription(

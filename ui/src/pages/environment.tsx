@@ -14,7 +14,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
-import { InfoRow } from "@/components/info-row";
+import InfoRow from "@/components/info-row";
 import SecretsTable from "@/pages/environments/secrets";
 import SecretMappingsTable from "@/pages/environments/mappings";
 import { useState } from "react";
@@ -104,15 +104,6 @@ export default function EnvironmentPage() {
             }
           />
 
-          <Config
-            environment={environment}
-            editable={isAdmin}
-            onSave={async (update) =>
-              await updateEnvironment({ id: environment.id, ...update })
-            }
-            saving={updatePending}
-          />
-
           <Section
             title="Secrets"
             icon={<ICONS.Secret size="1.3rem" />}
@@ -130,6 +121,15 @@ export default function EnvironmentPage() {
           >
             <SecretMappingsTable environment={environment.id} />
           </Section>
+
+          <Config
+            environment={environment}
+            editable={isAdmin}
+            onSave={async (update) =>
+              await updateEnvironment({ id: environment.id, ...update })
+            }
+            saving={updatePending}
+          />
         </EntityPage>
       )}
     </PageGuard>

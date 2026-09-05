@@ -1,10 +1,8 @@
 import { PasswordInput, Textarea, TextInput } from "@mantine/core";
-import { CopyText } from "mogh_ui";
-import { CredentialInfo, type KeyProviderKindModule } from ".";
-import { InfoRow } from "@/components/info-row";
+import { type KeyProviderKindModule } from ".";
 
 /** Everything OVHcloud KMS specific in the frontend: create form
- * fields + validation, and the provider page config summary. The
+ * fields + validation, and the provider page config labels. The
  * service key wrapping each master key lives on the encryption
  * key. */
 export const OvhKms: KeyProviderKindModule = {
@@ -121,15 +119,13 @@ export const OvhKms: KeyProviderKindModule = {
         />
       </>
     ),
-  Info: ({ provider }) => (
-    <>
-      <InfoRow label="KMS Endpoint">{provider.endpoint}</InfoRow>
-      {provider.kms_id && (
-        <InfoRow label="KMS ID">
-          <CopyText content={provider.kms_id} />
-        </InfoRow>
-      )}
-      <CredentialInfo provider={provider} fileLabel="Token File" />
-    </>
-  ),
+  labels: {
+    endpoint: "KMS Rest Endpoint",
+    endpointPlaceholder: "https://eu-west-rbx.okms.ovh.net",
+    credential: "Bearer Token",
+    credentialPlaceholder:
+      "Personal Access Token or service account access token",
+    tokenPath: "Token File Path",
+    tokenPathPlaceholder: "Path to bearer token file on the Core host",
+  },
 };

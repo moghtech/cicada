@@ -25,10 +25,24 @@ import BatchDelete from "@/components/batch-delete";
 
 const EncryptionKeysPage = () => {
   useSetTitle("Encryption Keys");
+  return <EncryptionKeysTable />;
+};
 
+export default EncryptionKeysPage;
+
+/** The encryption keys list, optionally narrowed to the ones on
+ * one key provider (the provider page's keys section). */
+export function EncryptionKeysTable({
+  provider,
+}: {
+  provider?: Types.KeyProviderRecord;
+}) {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
+  const tableKey = provider
+    ? "provider-encryption-keys-table-v1"
+    : "encryption-keys-table-v2";
   const {
     search,
     setSearch,
@@ -40,12 +54,16 @@ const EncryptionKeysPage = () => {
     selectedIds,
     selectOptions,
   } = useListPage({
-    tableKey: "encryption-keys-table-v2",
+    tableKey,
     sortKeys: Object.values(Types.EncryptionKeySortBy),
   });
-  const { data } = useRead("ListEncryptionKeys", params, {
-    placeholderData: keepPreviousData,
-  });
+  const { data } = useRead(
+    "ListEncryptionKeys",
+    { ...params, provider: provider?.id },
+    {
+      placeholderData: keepPreviousData,
+    },
+  );
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteEncryptionKeys", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -63,7 +81,7 @@ const EncryptionKeysPage = () => {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="encryption-keys-table-v2"
+        tableKey={tableKey}
         data={data ?? []}
         {...tableSortProps}
         selectOptions={selectOptions}
@@ -93,18 +111,31 @@ const EncryptionKeysPage = () => {
             accessorKey: "kind",
             cell: ({ row }) => fmtUpperCamelcase(row.original.kind),
           },
-          {
-            header: "Provider",
-            accessorKey: "provider",
-            cell: ({ row }) =>
-              row.original.provider ? (
-                <ResourceLink type="KeyProvider" id={row.original.provider} />
-              ) : (
-                <Text size="sm" c="dimmed">
-                  Local
-                </Text>
-              ),
-          },
+          // The provider column says nothing on a provider's own
+          // page.
+          ...(provider
+            ? []
+            : [
+                {
+                  header: "Provider",
+                  accessorKey: "provider",
+                  cell: ({
+                    row,
+                  }: {
+                    row: { original: Types.EncryptionKeyEntity };
+                  }) =>
+                    row.original.provider ? (
+                      <ResourceLink
+                        type="KeyProvider"
+                        id={row.original.provider}
+                      />
+                    ) : (
+                      <Text size="sm" c="dimmed">
+                        Local
+                      </Text>
+                    ),
+                },
+              ]),
           {
             // Initialized comes from Core's in-memory key cache,
             // not a database column: no server sort key.
@@ -141,13 +172,13 @@ const EncryptionKeysPage = () => {
         ]}
       />
     ),
-    [data, selectOptions, tableSortProps],
+    [data, provider, selectOptions, tableKey, tableSortProps],
   );
 
   return (
     <>
       <Group>
-        {isAdmin && <CreateEncryptionKey />}
+        {isAdmin && <CreateEncryptionKey provider={provider} />}
         {isAdmin && (
           <BatchDelete
             entity="Encryption Key"
@@ -164,6 +195,4 @@ const EncryptionKeysPage = () => {
       {Table}
     </>
   );
-};
-
-export default EncryptionKeysPage;
+}

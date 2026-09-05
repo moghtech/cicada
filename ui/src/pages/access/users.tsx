@@ -22,6 +22,7 @@ import { Group } from "@mantine/core";
 import BatchDelete from "@/components/batch-delete";
 import { notifications } from "@mantine/notifications";
 import CreateUser from "@/create/user";
+import ResourceLink from "@/components/resource-link";
 
 export default function UsersPage() {
   useSetTitle("Users");
@@ -76,6 +77,13 @@ export default function UsersPage() {
             ),
             id: Types.UserSortBy.Username,
             accessorKey: "username",
+            cell: ({ row }) => (
+              <ResourceLink
+                type="User"
+                id={row.original.id}
+                resource={row.original}
+              />
+            ),
           },
           {
             header: ({ column }) => (

@@ -5,6 +5,7 @@ use crate::{
   api::read::ReadArgs,
   db::query,
   permission::{client_filesystem_access, client_secret_access},
+  ws::registry,
 };
 
 impl Resolve<ReadArgs> for Search {
@@ -16,10 +17,11 @@ impl Resolve<ReadArgs> for Search {
     // metadata devices are refused on — a UI surface, users only.
     client.users_only()?;
     // Admins search everything. Others only see filesystems /
-    // nodes their policies grant, and no policies at all. The
+    // nodes their policies grant, and none of the admin-only
+    // categories (policies, devices, onboarding keys, users). The
     // narrowing happens inside the search queries, before the per
     // category limit, so permitted matches are never crowded out.
-    let include_policies = client.is_admin_user();
+    let include_admin = client.is_admin_user();
     // Each access is resolved once: the filesystem grants scope
     // the search, the secret access fills the environment flags
     // and narrows the mappings below.
@@ -30,9 +32,13 @@ impl Resolve<ReadArgs> for Search {
     let mut response = query::search::search(
       self.keyword,
       filesystem_access.granted(),
-      include_policies,
+      include_admin,
     )
     .await?;
+    // Live connection state, like ListDevices.
+    for device in &mut response.devices {
+      registry::overlay_connection(device);
+    }
     // The per-client environment flags are filled by the api
     // layer, like ListEnvironments.
     for environment in &mut response.environments {

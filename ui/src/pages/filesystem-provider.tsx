@@ -1,5 +1,4 @@
-import { InfoRow } from "@/components/info-row";
-import FilesystemSourceSyncStatus from "@/components/filesystem-source-sync-status";
+import InfoRow from "@/components/info-row";
 import {
   useInvalidate,
   useRead,
@@ -12,6 +11,7 @@ import {
   Badge,
   Button,
   Group,
+  PasswordInput,
   Popover,
   Stack,
   Text,
@@ -19,12 +19,28 @@ import {
 } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import { EntityHeader, EntityPage, PageGuard, Section } from "mogh_ui";
+import {
+  Config,
+  ConfigItem,
+  EntityHeader,
+  EntityPage,
+  PageGuard,
+  Section,
+} from "mogh_ui";
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import ResourceSelector from "@/components/resource-selector";
-import ResourceLink from "@/components/resource-link";
+import { FilesystemsTable } from "@/pages/filesystems/filesystems";
+
+/** The record plus the write-only fields UpdateFilesystemProvider
+ * takes, so the Config can edit them next to the stored ones. */
+type ProviderConfig = Types.FilesystemProviderRecord & {
+  /** A new inline https token to store (never returned by the API). */
+  credential: string;
+  /** Drop the credential entirely (public repositories). */
+  clear_credential: boolean;
+};
 
 export default function FilesystemProviderPage() {
   const { filesystemProvider: _filesystemProvider } = useParams() as {
@@ -44,6 +60,10 @@ export default function FilesystemProviderPage() {
 
   const archived = !!provider?.archived;
 
+  // Not persisted like the other pages' config drafts: the draft
+  // may hold a credential, which must not land in localStorage.
+  const [update, setUpdate] = useState<Partial<ProviderConfig>>({});
+
   const invalidate = () =>
     inv(
       ["ListFilesystemProviders"],
@@ -57,6 +77,7 @@ export default function FilesystemProviderPage() {
   const { mutateAsync: updateProvider } = useWrite("UpdateFilesystemProvider", {
     onSuccess: () => {
       invalidate();
+      inv(["GetEncryptionKeyUsage"]);
       notifications.show({
         message: "Saved changes to filesystem provider.",
         color: "green",
@@ -64,19 +85,19 @@ export default function FilesystemProviderPage() {
     },
   });
 
-  const {
-    mutate: updateProviderEncryptionKey,
-    isPending: updateEncryptionKeyPending,
-  } = useWrite("UpdateFilesystemProviderEncryptionKey", {
-    onSuccess: () => {
-      invalidate();
-      inv(["GetEncryptionKeyUsage"]);
-      notifications.show({
-        message: "Moved the stored credential to the encryption key.",
-        color: "green",
-      });
+  const { mutateAsync: updateProviderEncryptionKey } = useWrite(
+    "UpdateFilesystemProviderEncryptionKey",
+    {
+      onSuccess: () => {
+        invalidate();
+        inv(["GetEncryptionKeyUsage"]);
+        notifications.show({
+          message: "Moved the stored credential to the encryption key.",
+          color: "green",
+        });
+      },
     },
-  });
+  );
 
   const { mutate: refresh, isPending: refreshPending } = useWrite(
     "RefreshFilesystemProvider",
@@ -122,6 +143,54 @@ export default function FilesystemProviderPage() {
     },
   );
 
+  /** Translate the config draft into the update requests: a new
+   * token (with its key), a new token path, or clearing the
+   * credential, only one of them. An encryption key change without
+   * a new token moves the stored token to that key, its own
+   * request. */
+  const save = async () => {
+    if (!provider) return;
+    const {
+      credential,
+      encryption_key,
+      token_path,
+      clear_credential,
+      ...rest
+    } = update;
+    if ([credential, token_path, clear_credential].filter(Boolean).length > 1) {
+      notifications.show({
+        message:
+          "Set a new token, a token file path, or clear the credential, not more than one.",
+        color: "red",
+      });
+      throw new Error("Conflicting credential update");
+    }
+    const moveKey =
+      !credential &&
+      !token_path &&
+      !clear_credential &&
+      provider.credential_set &&
+      encryption_key !== undefined;
+    if (
+      Object.keys(rest).length ||
+      credential ||
+      token_path ||
+      clear_credential
+    ) {
+      await updateProvider({
+        id: provider.id,
+        ...rest,
+        ...(credential ? { credential, encryption_key } : {}),
+        ...(token_path ? { token_path } : {}),
+        ...(clear_credential ? { clear_credential } : {}),
+      });
+    }
+    if (moveKey) {
+      await updateProviderEncryptionKey({ id: provider.id, encryption_key });
+    }
+    setUpdate({});
+  };
+
   return (
     <PageGuard
       isPending={isPending}
@@ -164,34 +233,9 @@ export default function FilesystemProviderPage() {
             title="Details"
             icon={<ICONS.Info size="1.3rem" />}
             description="The git host filesystems source their repositories from: the base URL and the access token. Each filesystem names its repository on its own page."
-            actions={
-              isAdmin &&
-              (archived ? (
-                <Button
-                  leftSection={<ICONS.Restore size="1rem" />}
-                  onClick={() => restore({ id: provider.id })}
-                  loading={restorePending}
-                  variant="light"
-                >
-                  Restore
-                </Button>
-              ) : (
-                <>
-                  <TestRepository provider={provider} />
-                  <Button
-                    leftSection={<ICONS.Restore size="1rem" />}
-                    onClick={() => refresh({ id: provider.id })}
-                    loading={refreshPending}
-                    variant="light"
-                  >
-                    Refresh
-                  </Button>
-                </>
-              ))
-            }
           >
             <Stack gap="xs">
-              <InfoRow label="Status">
+              <InfoRow label="Status" align="center">
                 {archived ? (
                   <Badge color="orange" variant="light">
                     Archived
@@ -201,46 +245,41 @@ export default function FilesystemProviderPage() {
                     Active
                   </Badge>
                 )}
+                {isAdmin &&
+                  (archived ? (
+                    <Button
+                      leftSection={<ICONS.Restore size="1rem" />}
+                      onClick={() => restore({ id: provider.id })}
+                      loading={restorePending}
+                      variant="light"
+                    >
+                      Restore
+                    </Button>
+                  ) : (
+                    <>
+                      <TestRepository provider={provider} />
+                      <Button
+                        leftSection={<ICONS.Restore size="1rem" />}
+                        onClick={() => refresh({ id: provider.id })}
+                        loading={refreshPending}
+                        variant="light"
+                      >
+                        Refresh
+                      </Button>
+                    </>
+                  ))}
               </InfoRow>
-              <InfoRow label="Endpoint">{provider.endpoint}</InfoRow>
-              <InfoRow label="Poll Interval">
-                {provider.poll_interval_secs === 0
-                  ? "Manual Refresh only"
-                  : `${provider.poll_interval_secs} second${provider.poll_interval_secs === 1 ? "" : "s"}`}
-              </InfoRow>
-              {provider.credential_set ? (
-                <InfoRow label="Credential">Encrypted on database</InfoRow>
-              ) : provider.token_path ? (
-                <InfoRow label="Token File Path">{provider.token_path}</InfoRow>
-              ) : (
-                <InfoRow label="Credential">
+              <InfoRow label="Credential">
+                {provider.credential_set ? (
+                  "Encrypted on database"
+                ) : provider.token_path ? (
+                  `File on the Core host: ${provider.token_path}`
+                ) : (
                   <Text c="dimmed" span>
                     None (public repositories)
                   </Text>
-                </InfoRow>
-              )}
-              {provider.credential_set && (
-                <InfoRow label="Credential Encryption Key">
-                  {isAdmin && !archived ? (
-                    <ResourceSelector
-                      type="EncryptionKey"
-                      selected={provider.encryption_key ?? undefined}
-                      onSelect={(encryption_key) =>
-                        updateProviderEncryptionKey({
-                          id: provider.id,
-                          encryption_key,
-                        })
-                      }
-                      targetProps={{
-                        w: { base: "100%", xs: 260 },
-                        loading: updateEncryptionKeyPending,
-                      }}
-                    />
-                  ) : (
-                    <Text>{provider.encryption_key}</Text>
-                  )}
-                </InfoRow>
-              )}
+                )}
+              </InfoRow>
               {provider.last_sync && (
                 <InfoRow label="Last Sync">
                   {new Date(provider.last_sync).toLocaleString()}
@@ -254,13 +293,149 @@ export default function FilesystemProviderPage() {
               <InfoRow label="Created At">
                 {new Date(provider.created_at).toLocaleString()}
               </InfoRow>
+              <InfoRow label="Updated At">
+                {new Date(provider.updated_at).toLocaleString()}
+              </InfoRow>
             </Stack>
           </Section>
 
-          <SourcedFilesystems provider={provider} />
+          <Section
+            title="Filesystems"
+            icon={<ICONS.Filesystem size="1.3rem" />}
+            description="The filesystems populated from this provider's repositories. Each filesystem configures its source on its own page; while sourced, its files change through commits, not the API."
+          >
+            <FilesystemsTable provider={provider.id} />
+          </Section>
+
+          <ProviderConfig
+            provider={provider}
+            update={update}
+            setUpdate={setUpdate}
+            disabled={!isAdmin || archived}
+            onSave={save}
+          />
         </EntityPage>
       )}
     </PageGuard>
+  );
+}
+
+/** The connection, credential and sync settings. */
+function ProviderConfig({
+  provider,
+  update,
+  setUpdate,
+  disabled,
+  onSave,
+}: {
+  provider: Types.FilesystemProviderRecord;
+  update: Partial<ProviderConfig>;
+  setUpdate: React.Dispatch<React.SetStateAction<Partial<ProviderConfig>>>;
+  disabled: boolean;
+  onSave: () => Promise<unknown>;
+}) {
+  const original: ProviderConfig = {
+    ...provider,
+    token_path: provider.token_path ?? "",
+    credential: "",
+    clear_credential: false,
+  };
+  // The credential inputs are exclusive: setting one greys the
+  // others out.
+  const clearing = !!update.clear_credential;
+  return (
+    <Config
+      title="Config"
+      icon={<ICONS.Config size="1.2rem" />}
+      original={original}
+      update={update}
+      setUpdate={setUpdate}
+      onSave={onSave}
+      disabled={disabled}
+      groups={{
+        "": [
+          {
+            label: "Connection",
+            fields: {
+              endpoint: {
+                label: "Endpoint",
+                placeholder: "https://github.com",
+                description:
+                  "The base https URL of the git host. Filesystems name their repository (appended to this URL) on their own page.",
+              },
+            },
+          },
+          {
+            label: "Credential",
+            description:
+              "The https token is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a token file on the Core host, or clear the credential for public repositories. Setting one clears the others.",
+            fields: {
+              encryption_key: (_, set) => (
+                <ConfigItem
+                  label="Encryption Key"
+                  description={
+                    update.credential
+                      ? "The key the new token is encrypted under. Empty: the provider's current key, else the instance default."
+                      : "The key the stored token is encrypted under. Changing it re-encrypts the token under the new key."
+                  }
+                >
+                  <ResourceSelector
+                    type="EncryptionKey"
+                    selected={
+                      update.encryption_key ??
+                      provider.encryption_key ??
+                      undefined
+                    }
+                    onSelect={(encryption_key) => set({ encryption_key })}
+                    disabled={disabled || clearing || !!update.token_path}
+                    targetProps={{ w: { base: "100%", sm: 400 } }}
+                  />
+                </ConfigItem>
+              ),
+              credential: (_, set) => (
+                <ConfigItem
+                  label="New Https Token"
+                  description="Stored encrypted under the encryption key selected above. Leave empty to keep the current credential."
+                >
+                  <PasswordInput
+                    value={update.credential ?? ""}
+                    onChange={(e) => set({ credential: e.currentTarget.value })}
+                    placeholder="github_pat_..."
+                    disabled={disabled || clearing || !!update.token_path}
+                    w={{ base: "100%", sm: 400 }}
+                  />
+                </ConfigItem>
+              ),
+              token_path: {
+                label: "Token File Path",
+                placeholder: "/path/to/token",
+                description:
+                  "Read the token from this file on the Core host instead of the database.",
+                type: "string",
+                disabled: clearing || !!update.credential,
+              },
+              clear_credential: {
+                label: "Clear Credential",
+                description:
+                  "Drop the stored token and the token file path: the repositories are public.",
+                hidden: !provider.credential_set && !provider.token_path,
+                disabled: !!update.credential || !!update.token_path,
+              },
+            },
+          },
+          {
+            label: "Sync",
+            fields: {
+              poll_interval_secs: {
+                label: "Poll Interval (seconds)",
+                description:
+                  "How often the sourced filesystems sync from their repositories. 0 syncs only on manual Refresh.",
+              },
+            },
+          },
+        ],
+      }}
+    />
   );
 }
 
@@ -332,50 +507,5 @@ function TestRepository({
         </Stack>
       </Popover.Dropdown>
     </Popover>
-  );
-}
-
-/** The filesystems sourcing a repository from the provider.
- * Read-only here: each filesystem configures its source on its
- * own page. */
-function SourcedFilesystems({
-  provider,
-}: {
-  provider: Types.FilesystemProviderRecord;
-}) {
-  // Server-side filter: only the filesystems sourced from this
-  // provider come over the wire.
-  const { data: filesystems } = useRead("ListFilesystems", {
-    limit: 0,
-    provider: provider.id,
-  });
-  const sourced = filesystems ?? [];
-  return (
-    <Section
-      title="Filesystems"
-      icon={<ICONS.Filesystem size="1.3rem" />}
-      description="The filesystems populated from this provider's repositories. Each filesystem configures its source on its own page; while sourced, its files change through commits, not the API."
-    >
-      <Stack gap="xs">
-        {sourced.length === 0 && (
-          <Text c="dimmed">No filesystems source from this provider.</Text>
-        )}
-        {sourced.map((filesystem) => (
-          <Group key={filesystem.id} gap="md" wrap="wrap" align="center">
-            <ResourceLink
-              type="Filesystem"
-              id={filesystem.id}
-              resource={filesystem}
-            />
-            <Text size="sm" c="dimmed">
-              {filesystem.repo}
-              {filesystem.git_ref ? ` @ ${filesystem.git_ref}` : ""}
-              {filesystem.subpath ? ` — /${filesystem.subpath}` : ""}
-            </Text>
-            <FilesystemSourceSyncStatus source={filesystem} />
-          </Group>
-        ))}
-      </Stack>
-    </Section>
   );
 }

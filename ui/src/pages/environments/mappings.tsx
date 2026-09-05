@@ -6,19 +6,28 @@ import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
 import { updatedAtColumn, useListPage } from "@/lib/list";
 import { Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
-import ResourceLink from "@/components/resource-link";
+import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import BatchDelete from "@/components/batch-delete";
 
-/** One environment's external mapping fallback chain (the
- * environment page's mappings section): the filter is fixed to the
- * environment, and creates are locked to it. */
-const SecretMappingsTable = ({ environment }: { environment: string }) => {
+/** The mappings of one environment (its fallback chain, on the
+ * environment page: creates are locked to it) or of one provider
+ * (the provider page). The filter is fixed to the given one, and
+ * the table shows the other as a column. */
+const SecretMappingsTable = ({
+  environment,
+  provider,
+}: {
+  environment?: string;
+  provider?: string;
+}) => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
 
-  const tableKey = "environment-mappings-table-v2";
+  const tableKey = environment
+    ? "environment-mappings-table-v2"
+    : "provider-mappings-table-v1";
   const {
     search,
     setSearch,
@@ -35,7 +44,7 @@ const SecretMappingsTable = ({ environment }: { environment: string }) => {
   });
   const { data } = useRead(
     "ListSecretMappings",
-    { ...params, environment },
+    { ...params, environment, provider },
     {
       placeholderData: keepPreviousData,
     },
@@ -76,24 +85,29 @@ const SecretMappingsTable = ({ environment }: { environment: string }) => {
               />
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Position" />
-            ),
-            id: Types.SecretMappingSortBy.Position,
-            accessorKey: "position",
-            cell: ({ row }) => (
-              <Text size="sm">{String(row.original.position)}</Text>
-            ),
-          },
-          {
-            header: "Provider",
-            accessorKey: "provider",
-            enableSorting: false,
-            cell: ({ row }) => (
-              <ResourceLink type="SecretProvider" id={row.original.provider} />
-            ),
-          },
+          environment
+            ? {
+                header: "Provider",
+                accessorKey: "provider",
+                enableSorting: false,
+                cell: ({ row }) => (
+                  <ResourceLink
+                    type="SecretProvider"
+                    id={row.original.provider}
+                  />
+                ),
+              }
+            : {
+                header: "Environment",
+                accessorKey: "environment",
+                enableSorting: false,
+                cell: ({ row }) => (
+                  <EnvironmentLink
+                    id={row.original.environment}
+                    name={row.original.environment_name}
+                  />
+                ),
+              },
           {
             header: ({ column }) => (
               <SortableHeader column={column} title="Mode" />
@@ -113,13 +127,23 @@ const SecretMappingsTable = ({ environment }: { environment: string }) => {
               </Text>
             ),
           },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Position" />
+            ),
+            id: Types.SecretMappingSortBy.Position,
+            accessorKey: "position",
+            cell: ({ row }) => (
+              <Text size="sm">{String(row.original.position)}</Text>
+            ),
+          },
           updatedAtColumn<Types.SecretMappingRecord>(
             Types.SecretMappingSortBy.UpdatedAt,
           ),
         ]}
       />
     ),
-    [data, selectOptions, tableSortProps],
+    [data, environment, selectOptions, tableSortProps],
   );
 
   return (

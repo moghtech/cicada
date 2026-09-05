@@ -7,9 +7,10 @@ use sqlx::postgres::PgRow;
 use crate::db::{
   pool,
   row::{
-    NODE_LIST_COLS, SECRET_LIST_COLS, encryption_key_record,
-    environment_record, filesystem_record, key_provider_record,
-    node_list_item, secret_list_item, secret_provider_record,
+    NODE_LIST_COLS, SECRET_LIST_COLS, device_record,
+    encryption_key_record, environment_record, filesystem_record,
+    key_provider_record, node_list_item, onboarding_key_record,
+    secret_list_item, secret_provider_record, user_list_item,
   },
   sql::{ids_uuid, like_pattern, query_dyn},
 };
@@ -23,12 +24,12 @@ use crate::db::{
 /// `filesystems` narrows filesystem / node results for non admin
 /// clients (None: no narrowing); applied in SQL, before the per
 /// category limit, so permitted matches are never crowded out by
-/// unpermitted ones. Policies are searched only for admins
-/// (`include_policies`).
+/// unpermitted ones. The admin-only categories (policies, devices,
+/// onboarding keys, users) are searched only when `include_admin`.
 pub async fn search(
   keyword: String,
   filesystems: Option<Vec<FilesystemId>>,
-  include_policies: bool,
+  include_admin: bool,
 ) -> mogh_error::Result<SearchResponse> {
   let keyword = keyword.trim().to_string();
   if keyword.is_empty() {
@@ -43,13 +44,16 @@ pub async fn search(
       filesystems: Vec::new(),
       nodes: Vec::new(),
       policies: Vec::new(),
+      devices: Vec::new(),
+      onboarding_keys: Vec::new(),
+      users: Vec::new(),
     });
   }
   let pattern = like_pattern(&keyword);
   let filesystem_ids =
     filesystems.as_deref().map(ids_uuid).transpose()?;
 
-  // Two batches of five: one search must not hold every pool
+  // Batches of at most five: one search must not hold every pool
   // connection at once (the pool is small) while requests behind
   // it queue for one.
   let (
@@ -108,7 +112,7 @@ pub async fn search(
   )
   .context("Failed to query database for search")?;
 
-  let (secret_mappings, secrets, filesystem_rows, nodes, policies) =
+  let (secret_mappings, secrets, filesystem_rows, nodes) =
     tokio::try_join!(
       query_dyn(format!(
         "SELECT *, {} FROM secret_mappings
@@ -154,23 +158,50 @@ pub async fn search(
       .bind(keyword.clone())
       .bind(filesystem_ids.clone())
       .fetch_all(pool()),
-      async {
-        if include_policies {
-          query_dyn(format!(
-            "SELECT * FROM policies
-             WHERE name ILIKE $1 OR name % $2
-             {RANKING}"
-          ))
-          .bind(pattern.clone())
-          .bind(keyword.clone())
-          .fetch_all(pool())
-          .await
-        } else {
-          Ok(Vec::new())
-        }
-      },
     )
     .context("Failed to query database for search")?;
+
+  // The admin-only categories. Policies carry no `archived`
+  // (deleted outright), nor do devices, onboarding keys or users.
+  let (policies, devices, onboarding_keys, users) = if include_admin {
+    tokio::try_join!(
+      query_dyn(format!(
+        "SELECT * FROM policies
+         WHERE name ILIKE $1 OR name % $2
+         {RANKING}"
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .fetch_all(pool()),
+      query_dyn(format!(
+        "SELECT * FROM devices
+         WHERE name ILIKE $1 OR name % $2
+         {RANKING}"
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .fetch_all(pool()),
+      query_dyn(format!(
+        "SELECT * FROM onboarding_keys
+         WHERE name ILIKE $1 OR name % $2
+         {RANKING}"
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .fetch_all(pool()),
+      query_dyn(format!(
+        "SELECT * FROM users
+         WHERE username ILIKE $1 OR username % $2
+         {USERNAME_RANKING}"
+      ))
+      .bind(pattern.clone())
+      .bind(keyword.clone())
+      .fetch_all(pool()),
+    )
+    .context("Failed to query database for search")?
+  } else {
+    Default::default()
+  };
 
   Ok(SearchResponse {
     encryption_keys: encryption_keys
@@ -213,6 +244,18 @@ pub async fn search(
       .map(node_list_item)
       .collect::<mogh_error::Result<Vec<_>>>()?,
     policies: hydrate_policies(policies).await?,
+    devices: devices
+      .iter()
+      .map(device_record)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
+    onboarding_keys: onboarding_keys
+      .iter()
+      .map(onboarding_key_record)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
+    users: users
+      .iter()
+      .map(user_list_item)
+      .collect::<mogh_error::Result<Vec<_>>>()?,
   })
 }
 
@@ -220,6 +263,11 @@ pub async fn search(
 /// most trigram-similar, name as a deterministic tiebreak.
 const RANKING: &str = "ORDER BY name ILIKE $1 DESC,
    similarity(name, $2) DESC, name
+ LIMIT 5";
+
+/// [RANKING] over the users table, whose name column is `username`.
+const USERNAME_RANKING: &str = "ORDER BY username ILIKE $1 DESC,
+   similarity(username, $2) DESC, username
  LIMIT 5";
 
 /// Assemble [PolicyRecord]s from matched rows, with filesystem /

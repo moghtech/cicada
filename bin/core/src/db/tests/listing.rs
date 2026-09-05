@@ -259,7 +259,9 @@ pub(super) async fn pagination_suite() {
 /// typo-tolerant similarity matches, archived exclusion, and the
 /// filesystem narrowing applied before the per category limit.
 pub(super) async fn search_suite() {
-  use cicada_client::api::write::CreateFilesystem;
+  use cicada_client::api::write::{
+    CreateDevice, CreateFilesystem, CreatePolicy, CreateUser,
+  };
   use cicada_client::entities::node::NodeKind;
 
   let create_fs = async |name: &str| {
@@ -348,6 +350,92 @@ pub(super) async fn search_suite() {
       .await
       .unwrap();
   assert_eq!(unrestricted.nodes.len(), 5);
+
+  // The admin-only categories (policies, devices, onboarding keys,
+  // users) match for admins, and are empty for everyone else.
+  let device = query::device::create_device(CreateDevice {
+    name: String::from("srch-admin-device"),
+    public_key: String::from("srch-admin-device-pk"),
+    enabled: true,
+    groups: Vec::new(),
+  })
+  .await
+  .unwrap();
+  let onboarding_key = query::onboarding_key::create_onboarding_key(
+    query::onboarding_key::CreateOnboardingKeyQuery {
+      name: String::from("srch-admin-onboarding"),
+      public_key: String::from("srch-admin-onboarding-pk"),
+      enabled: true,
+      expires_at: None,
+      groups: None,
+    },
+  )
+  .await
+  .unwrap();
+  let policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("srch-admin-policy"),
+    enabled: true,
+    groups: None,
+    filesystems: None,
+    all_filesystems: false,
+    environments: None,
+    all_environments: false,
+    filesystem_write: false,
+    secret_write: false,
+  })
+  .await
+  .unwrap();
+  let user = query::user::create_user(CreateUser {
+    username: String::from("srch-admin-user"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: None,
+    super_admin: None,
+  })
+  .await
+  .unwrap();
+  let res =
+    query::search::search(String::from("srch-admin"), None, true)
+      .await
+      .unwrap();
+  assert_eq!(
+    res.devices.iter().map(|d| &d.name).collect::<Vec<_>>(),
+    vec!["srch-admin-device"],
+  );
+  assert_eq!(
+    res
+      .onboarding_keys
+      .iter()
+      .map(|k| &k.name)
+      .collect::<Vec<_>>(),
+    vec!["srch-admin-onboarding"],
+  );
+  assert_eq!(
+    res.policies.iter().map(|p| &p.name).collect::<Vec<_>>(),
+    vec!["srch-admin-policy"],
+  );
+  assert_eq!(
+    res.users.iter().map(|u| &u.username).collect::<Vec<_>>(),
+    vec!["srch-admin-user"],
+  );
+  let res =
+    query::search::search(String::from("srch-admin"), None, false)
+      .await
+      .unwrap();
+  assert!(
+    res.devices.is_empty()
+      && res.onboarding_keys.is_empty()
+      && res.policies.is_empty()
+      && res.users.is_empty()
+  );
+  query::device::delete_device(device.id.0).await.unwrap();
+  query::onboarding_key::delete_onboarding_key(onboarding_key.id.0)
+    .await
+    .unwrap();
+  query::policy::delete_policy(policy.id).await.unwrap();
+  query::user::delete_user(user.id).await.unwrap();
 
   // Archived rows never match; empty keywords match nothing.
   query::secret::delete_secret(secret.id.0.clone())

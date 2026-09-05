@@ -18,6 +18,7 @@ const Login = lazy(() => import("@/pages/login"));
 const Profile = lazy(() => import("@/pages/profile"));
 const Home = lazy(() => import("@/pages/home"));
 const Access = lazy(() => import("@/pages/access"));
+const User = lazy(() => import("@/pages/user"));
 const Device = lazy(() => import("@/pages/device"));
 const Policy = lazy(() => import("@/pages/policy"));
 const OnboardingKey = lazy(() => import("@/pages/onboarding-key"));
@@ -82,6 +83,7 @@ export const Router = () => {
             <Route path="checkpoints/:checkpoint" element={<Checkpoint />} />
             <Route path="profile" element={<Profile />} />
             <Route path="access" element={<Access />} />
+            <Route path="users/:user" element={<User />} />
             <Route path="devices/:device" element={<Device />} />
             <Route path="policies/:policy" element={<Policy />} />
             <Route

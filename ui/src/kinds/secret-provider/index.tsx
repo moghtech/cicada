@@ -1,4 +1,3 @@
-import { InfoRow } from "@/components/info-row";
 import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
@@ -52,23 +51,6 @@ export interface SecretProviderKindModule {
   Fields: (props: {
     form: UseFormReturnType<CreateSecretProviderValues>;
   }) => ReactNode;
-  /** Kind specific config summary, rendered on the provider's page. */
-  Info?: (props: { provider: Types.SecretProviderRecord }) => ReactNode;
-}
-
-/** The credential row on a provider's page: the stored-encrypted
- * marker, or the Core host file path. */
-export function CredentialInfo({
-  provider,
-  fileLabel,
-}: {
-  provider: Types.SecretProviderRecord;
-  fileLabel: string;
-}) {
-  if (provider.credential_set) {
-    return <InfoRow label="Credential">Encrypted on database</InfoRow>;
-  }
-  return <InfoRow label={fileLabel}>{provider.token_path}</InfoRow>;
 }
 
 export const KIND_MODULES: Record<
@@ -78,16 +60,6 @@ export const KIND_MODULES: Record<
   [Types.SecretProviderKind.Vault]: Vault,
   [Types.SecretProviderKind.Barbican]: Barbican,
 };
-
-/** Kind specific config summary on the secret provider page. */
-export function SecretProviderKindInfo({
-  provider,
-}: {
-  provider: Types.SecretProviderRecord;
-}) {
-  const Info = KIND_MODULES[provider.kind]?.Info;
-  return Info ? <Info provider={provider} /> : null;
-}
 
 /** One line explanation of the kind, shown on the provider's page. */
 export function kindDescription(

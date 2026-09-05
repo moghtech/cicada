@@ -15,9 +15,17 @@ import { Link } from "react-router-dom";
 
 export default function FilesystemsPage() {
   useSetTitle("Filesystems");
+  return <FilesystemsTable />;
+}
 
+/** The filesystems list, optionally narrowed to the ones sourced
+ * from one provider (the provider page's filesystems section). */
+export function FilesystemsTable({ provider }: { provider?: string }) {
   const inv = useInvalidate();
 
+  const tableKey = provider
+    ? "provider-filesystems-table-v1"
+    : "filesystems-table-v2";
   const {
     search,
     setSearch,
@@ -29,12 +37,16 @@ export default function FilesystemsPage() {
     selectedIds,
     selectOptions,
   } = useListPage({
-    tableKey: "filesystems-table-v2",
+    tableKey,
     sortKeys: Object.values(Types.FilesystemSortBy),
   });
-  const { data } = useRead("ListFilesystems", params, {
-    placeholderData: keepPreviousData,
-  });
+  const { data } = useRead(
+    "ListFilesystems",
+    { ...params, provider },
+    {
+      placeholderData: keepPreviousData,
+    },
+  );
   const { mutateAsync: batchDelete } = useWrite("BatchDeleteFilesystems", {
     onSuccess: (deleted) => {
       notifications.show({
@@ -52,7 +64,7 @@ export default function FilesystemsPage() {
   const Table = useMemo(
     () => (
       <DataTable
-        tableKey="filesystems-table-v2"
+        tableKey={tableKey}
         data={data ?? []}
         {...tableSortProps}
         selectOptions={selectOptions}
@@ -110,7 +122,7 @@ export default function FilesystemsPage() {
         ]}
       />
     ),
-    [data, selectOptions, tableSortProps],
+    [data, selectOptions, tableKey, tableSortProps],
   );
 
   return (

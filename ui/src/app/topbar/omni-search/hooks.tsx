@@ -1,4 +1,4 @@
-import { useRead } from "@/lib/hooks";
+import { useRead, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
   spotlight,
@@ -49,6 +49,9 @@ export function useOmniSearch(): {
   );
 
   const filesystems = useRead("ListFilesystems", { limit: 0 }).data;
+  // The access pages (and their search categories) are admin only,
+  // like the sidebar link.
+  const isAdmin = useUser().data?.admin ?? false;
 
   const _actions = useMemo(() => {
     return [
@@ -97,6 +100,42 @@ export function useOmniSearch(): {
             leftSection: <ICONS.KeyProvider size="1.3rem" />,
             onClick: () => nav("/encryption-keys?tab=providers"),
           },
+          isAdmin && {
+            id: "Access",
+            label: "Access",
+            leftSection: <ICONS.Access size="1.3rem" />,
+            onClick: () => nav("/access"),
+          },
+          isAdmin && {
+            id: "Users",
+            label: "Users",
+            leftSection: <ICONS.User size="1.3rem" />,
+            onClick: () => nav("/access?tab=users"),
+          },
+          isAdmin && {
+            id: "Devices",
+            label: "Devices",
+            leftSection: <ICONS.Device size="1.3rem" />,
+            onClick: () => nav("/access?tab=devices"),
+          },
+          isAdmin && {
+            id: "Onboarding Keys",
+            label: "Onboarding Keys",
+            leftSection: <ICONS.OnboardingKey size="1.3rem" />,
+            onClick: () => nav("/access?tab=onboarding"),
+          },
+          isAdmin && {
+            id: "Policies",
+            label: "Policies",
+            leftSection: <ICONS.Policy size="1.3rem" />,
+            onClick: () => nav("/access?tab=policies"),
+          },
+          isAdmin && {
+            id: "Logs",
+            label: "Logs",
+            leftSection: <ICONS.Log size="1.3rem" />,
+            onClick: () => nav("/access?tab=logs"),
+          },
           {
             id: "Archive",
             label: "Archive",
@@ -104,10 +143,10 @@ export function useOmniSearch(): {
             onClick: () => nav("/archive"),
           },
           {
-            id: "Logs",
-            label: "Logs",
-            leftSection: <ICONS.Log size="1.3rem" />,
-            onClick: () => nav("/access?tab=logs"),
+            id: "Profile",
+            label: "Profile",
+            leftSection: <ICONS.User size="1.3rem" />,
+            onClick: () => nav("/profile"),
           },
         ].filter((item) => {
           if (!item) return;
@@ -223,8 +262,54 @@ export function useOmniSearch(): {
             leftSection: <ICONS.KeyProvider size="1.3rem" />,
           })) ?? [],
       },
+
+      // The admin only categories: the server returns them empty
+      // for everyone else.
+      {
+        group: "Devices",
+        actions:
+          data?.devices?.map((device) => ({
+            id: device.id,
+            label: device.name,
+            onClick: () => nav(`/devices/${device.id}`),
+            leftSection: <ICONS.Device size="1.3rem" />,
+          })) ?? [],
+      },
+
+      {
+        group: "Onboarding Keys",
+        actions:
+          data?.onboarding_keys?.map((key) => ({
+            id: key.id,
+            label: key.name,
+            onClick: () => nav(`/onboarding-keys/${key.id}`),
+            leftSection: <ICONS.OnboardingKey size="1.3rem" />,
+          })) ?? [],
+      },
+
+      {
+        group: "Policies",
+        actions:
+          data?.policies?.map((policy) => ({
+            id: policy.id,
+            label: policy.name,
+            onClick: () => nav(`/policies/${policy.id}`),
+            leftSection: <ICONS.Policy size="1.3rem" />,
+          })) ?? [],
+      },
+
+      {
+        group: "Users",
+        actions:
+          data?.users?.map((user) => ({
+            id: user.id,
+            label: user.username,
+            onClick: () => nav(`/users/${user.id}`),
+            leftSection: <ICONS.User size="1.3rem" />,
+          })) ?? [],
+      },
     ];
-  }, [data, filesystems, nav, searchTerms]);
+  }, [data, filesystems, isAdmin, nav, searchTerms]);
 
   // LIMIT the action count for performance.
   let count = 0;

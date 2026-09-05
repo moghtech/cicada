@@ -1,4 +1,5 @@
 import ConfirmDelete from "@/components/confirm-delete";
+import { AccessBadge, GroupPoliciesSection } from "@/components/group-policies";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
@@ -16,7 +17,6 @@ import {
   PageGuard,
   Section,
 } from "mogh_ui";
-import { useMemo } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
 export default function DevicePage() {
@@ -69,18 +69,6 @@ export default function DevicePage() {
         });
       },
     },
-  );
-
-  // The policies of this device's groups. Only the enabled ones
-  // grant access; the disabled ones are listed (flagged) so an
-  // admin sees why a policy does not apply.
-  const { data: policies } = useRead("ListPolicies", { limit: 0 });
-  const appliedPolicies = useMemo(
-    () =>
-      policies?.filter((policy) =>
-        policy.groups.some((group) => device?.groups.includes(group)),
-      ) ?? [],
-    [policies, device?.groups],
   );
 
   return (
@@ -215,113 +203,11 @@ export default function DevicePage() {
             )}
           </Section>
 
-          <Section
-            title="Access"
-            icon={<ICONS.Policy size="1.3rem" />}
-            description={
-              appliedPolicies.length
-                ? "All the policies applied to this device through its groups. Only enabled policies grant access."
-                : "No policies apply to this device. Add it to a group with a policy."
-            }
-          >
-            {appliedPolicies.length > 0 && (
-              <DataTable
-                tableKey={`${device.id}-policy-table-v1`}
-                data={appliedPolicies}
-                columns={[
-                  {
-                    header: "Policy",
-                    id: "name",
-                    accessorKey: "name",
-                    cell: ({ row: { original: policy } }) => (
-                      <Group gap="xs" wrap="nowrap">
-                        <ResourceLink
-                          type="Policy"
-                          id={policy.id}
-                          resource={policy}
-                        />
-                        {!policy.enabled && (
-                          <Badge
-                            variant="light"
-                            color="gray"
-                            size="sm"
-                            tt="none"
-                          >
-                            Disabled
-                          </Badge>
-                        )}
-                      </Group>
-                    ),
-                  },
-                  {
-                    header: "Matched Groups",
-                    id: "groups",
-                    cell: ({ row: { original: policy } }) =>
-                      policy.groups
-                        .filter((g) => device.groups.includes(g))
-                        .map((group) => (
-                          <Badge
-                            key={group}
-                            variant="light"
-                            size="sm"
-                            fz="sm"
-                            tt="none"
-                          >
-                            {group}
-                          </Badge>
-                        )),
-                  },
-                  {
-                    header: "Filesystems",
-                    id: "filesystems",
-                    cell: ({ row: { original: policy } }) => (
-                      <Group>
-                        {policy.all_filesystems ? (
-                          <Text>All filesystems</Text>
-                        ) : policy.filesystems.length ? (
-                          policy.filesystems.map((id) => (
-                            <ResourceLink key={id} type="Filesystem" id={id} />
-                          ))
-                        ) : (
-                          <Text c="dimmed">None</Text>
-                        )}
-                        {(policy.all_filesystems ||
-                          policy.filesystems.length > 0) && (
-                          <AccessBadge write={policy.filesystem_write} />
-                        )}
-                      </Group>
-                    ),
-                  },
-                  {
-                    header: "Secret Environments",
-                    id: "environments",
-                    cell: ({ row: { original: policy } }) => (
-                      <Group>
-                        {policy.all_environments ? (
-                          <Text>All environments</Text>
-                        ) : policy.environments.length ? (
-                          <Group gap={4}>
-                            {policy.environments.map((environment) => (
-                              <EnvironmentLink
-                                key={environment}
-                                id={environment}
-                              />
-                            ))}
-                          </Group>
-                        ) : (
-                          <Text c="dimmed">None</Text>
-                        )}
-                        {(policy.all_environments ||
-                          policy.environments.length > 0) && (
-                          <AccessBadge write={policy.secret_write} />
-                        )}
-                      </Group>
-                    ),
-                  },
-                ]}
-              />
-            )}
-          </Section>
+          <GroupPoliciesSection
+            tableKey={`${device.id}-policy-table-v1`}
+            groups={device.groups}
+            entity="device"
+          />
 
           <Config
             title="Config"
@@ -376,18 +262,5 @@ export default function DevicePage() {
         </EntityPage>
       )}
     </PageGuard>
-  );
-}
-
-function AccessBadge({ write }: { write: boolean }) {
-  return (
-    <Badge
-      variant="outline"
-      color={write ? "orange" : "gray"}
-      size="xs"
-      w="fit-content"
-    >
-      {write ? "Read / Write" : "Read only"}
-    </Badge>
   );
 }

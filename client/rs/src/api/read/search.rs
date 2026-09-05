@@ -5,13 +5,13 @@ use typeshare::typeshare;
 use crate::{
   api::read::CicadaReadRequest,
   entities::{
-    encryption_key::EncryptionKeyEntity,
+    device::DeviceRecord, encryption_key::EncryptionKeyEntity,
     environment::EnvironmentRecord, filesystem::FilesystemRecord,
     filesystem_provider::FilesystemProviderRecord,
     key_provider::KeyProviderRecord, node::NodeListItem,
-    policy::PolicyRecord, secret::SecretListItem,
-    secret_mapping::SecretMappingRecord,
-    secret_provider::SecretProviderRecord,
+    onboarding_key::OnboardingKeyRecord, policy::PolicyRecord,
+    secret::SecretListItem, secret_mapping::SecretMappingRecord,
+    secret_provider::SecretProviderRecord, user::UserListItem,
   },
 };
 
@@ -62,5 +62,16 @@ pub struct SearchResponse {
   pub secret_mappings: Vec<SecretMappingRecord>,
   pub filesystems: Vec<FilesystemRecord>,
   pub nodes: Vec<NodeListItem>,
+  /// Policies whose name matches. Admin users only, empty for
+  /// everyone else.
   pub policies: Vec<PolicyRecord>,
+  /// Devices whose name matches. Admin users only, empty for
+  /// everyone else.
+  pub devices: Vec<DeviceRecord>,
+  /// Onboarding keys whose name matches. Admin users only, empty
+  /// for everyone else.
+  pub onboarding_keys: Vec<OnboardingKeyRecord>,
+  /// Users whose username matches. Admin users only, empty for
+  /// everyone else.
+  pub users: Vec<UserListItem>,
 }

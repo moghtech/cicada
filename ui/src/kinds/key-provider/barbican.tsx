@@ -1,11 +1,9 @@
 import { PasswordInput, TextInput } from "@mantine/core";
-import { CopyText } from "mogh_ui";
-import { CredentialInfo, type KeyProviderKindModule } from ".";
-import { InfoRow } from "@/components/info-row";
+import { type KeyProviderKindModule } from ".";
 
 /** Everything OpenStack Key Manager (Barbican) specific in the
  * frontend: create form fields + validation, and the provider
- * page config summary. */
+ * page config labels. */
 export const Barbican: KeyProviderKindModule = {
   description:
     "The connection to an OpenStack Key Manager (Barbican), authenticated against Keystone with an application credential. Keys created on it are stored as Key Manager secrets.",
@@ -73,20 +71,13 @@ export const Barbican: KeyProviderKindModule = {
         key={form.key("token_path")}
       />
     ),
-  Info: ({ provider }) => (
-    <>
-      <InfoRow label="Key Manager Endpoint">{provider.endpoint}</InfoRow>
-      {provider.auth_endpoint && (
-        <InfoRow label="Keystone Auth Endpoint">
-          {provider.auth_endpoint}
-        </InfoRow>
-      )}
-      {provider.credential_id && (
-        <InfoRow label="App Credential ID">
-          <CopyText content={provider.credential_id} />
-        </InfoRow>
-      )}
-      <CredentialInfo provider={provider} fileLabel="Credential Secret File" />
-    </>
-  ),
+  labels: {
+    endpoint: "Key Manager Endpoint",
+    endpointPlaceholder: "https://keymanager.example.com:9311",
+    credential: "Application Credential Secret",
+    credentialPlaceholder: "The Keystone application credential secret",
+    tokenPath: "Credential Secret File Path",
+    tokenPathPlaceholder:
+      "Path to application credential secret file on the Core host",
+  },
 };

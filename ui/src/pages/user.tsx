@@ -1,0 +1,241 @@
+import ConfirmDelete from "@/components/confirm-delete";
+import { GroupPoliciesSection } from "@/components/group-policies";
+import GroupMultiSelector from "@/components/group-multi-selector";
+import {
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useUser,
+  useWrite,
+} from "@/lib/hooks";
+import { ICONS } from "@/lib/icons";
+import { Badge, Group, Text } from "@mantine/core";
+import { useLocalStorage } from "@mantine/hooks";
+import { notifications } from "@mantine/notifications";
+import { KeyRound } from "lucide-react";
+import {
+  Config,
+  ConfigItem,
+  EntityHeader,
+  EntityPage,
+  PageGuard,
+  Section,
+} from "mogh_ui";
+import { useNavigate, useParams } from "react-router-dom";
+
+export default function UserPage() {
+  const { user: _user } = useParams() as {
+    user: string;
+  };
+  const inv = useInvalidate();
+  const nav = useNavigate();
+
+  const client = useUser().data;
+  const { data: user, isPending } = useRead("GetUser", { id: _user });
+
+  const [update, setUpdate] = useLocalStorage({
+    key: `${user?.id}-update-v1`,
+    defaultValue: {},
+  });
+
+  useSetTitle(user ? user.username + " | User" : undefined);
+
+  const { mutateAsync: updateUser } = useWrite("UpdateUser", {
+    onSuccess: () => {
+      inv(["ListUsers"], ["GetUser"], ["ListGroups"]);
+      notifications.show({
+        message: "User updated.",
+        color: "green",
+      });
+    },
+  });
+
+  const { mutateAsync: deleteUser, isPending: deleteUserPending } = useWrite(
+    "DeleteUser",
+    {
+      onSuccess: () => {
+        notifications.show({
+          message: "User deleted.",
+          color: "green",
+        });
+        inv(["ListUsers"], ["ListGroups"]);
+        nav("/access?tab=users");
+      },
+    },
+  );
+
+  // The server side rules, mirrored so the controls read as they
+  // behave: users cannot disable / demote / delete themselves,
+  // only a super admin can change admin flags, and only a super
+  // admin can edit or delete a super admin at all.
+  const isSelf = !!user && client?.id === user.id;
+  const callerSuperAdmin = client?.super_admin ?? false;
+  const locked = !!user?.super_admin && !callerSuperAdmin && !isSelf;
+
+  return (
+    <PageGuard
+      isPending={isPending}
+      error={!user ? "404: No user found" : undefined}
+    >
+      {user && (
+        <EntityPage backTo="/access?tab=users">
+          <EntityHeader
+            name={user.username}
+            state="User"
+            status={new Date(user.created_at).toLocaleString()}
+            icon={ICONS.User}
+            intent={user.enabled ? "Good" : "Critical"}
+            onRename={
+              locked
+                ? undefined
+                : (username) => updateUser({ id: user.id, username })
+            }
+            action={
+              <ConfirmDelete
+                entityType="User"
+                name={user.username}
+                onConfirm={async () => deleteUser({ id: user.id })}
+                loading={deleteUserPending}
+                disabled={isSelf || locked}
+                iconOnly
+              />
+            }
+          />
+
+          <Section
+            title="Login"
+            icon={<KeyRound size="1.3rem" />}
+            description={
+              user.enabled
+                ? "The login methods and two factor enrollment of this user. Users manage these on their profile page."
+                : "This user is disabled: they cannot log in and have no API access."
+            }
+          >
+            <Group gap="xs">
+              <Badge
+                variant="light"
+                color={user.password ? "green" : "gray"}
+                tt="none"
+              >
+                {user.password ? "Password set" : "No password"}
+              </Badge>
+              {user.external_logins.map((login) => (
+                <Badge key={login.id} variant="light" color="blue" tt="none">
+                  {login.kind}
+                </Badge>
+              ))}
+              <Badge
+                variant="light"
+                color={user.passkey ? "green" : "gray"}
+                tt="none"
+              >
+                {user.passkey ? "Passkey 2FA" : "No passkey"}
+              </Badge>
+              <Badge
+                variant="light"
+                color={user.totp ? "green" : "gray"}
+                tt="none"
+              >
+                {user.totp ? "TOTP 2FA" : "No TOTP"}
+              </Badge>
+              {user.external_skip_2fa && (
+                <Badge variant="light" color="yellow" tt="none">
+                  External logins skip 2FA
+                </Badge>
+              )}
+            </Group>
+            {user.external_logins.length === 0 && !user.password && (
+              <Text c="dimmed" fz="sm">
+                This user has no way to log in.
+              </Text>
+            )}
+          </Section>
+
+          <GroupPoliciesSection
+            tableKey={`${user.id}-policy-table-v1`}
+            groups={user.groups}
+            entity="user"
+            description={
+              user.admin
+                ? `This user is ${
+                    user.super_admin ? "a super admin" : "an admin"
+                  } with full access. The policies of their groups are listed for reference only.`
+                : undefined
+            }
+          />
+
+          <Config
+            title="Config"
+            icon={<ICONS.Config size="1.2rem" />}
+            original={user}
+            update={update}
+            setUpdate={setUpdate}
+            onSave={() => updateUser({ id: user.id, ...update })}
+            disabled={locked}
+            groups={{
+              "": [
+                {
+                  label: "Enabled",
+                  labelHidden: true,
+                  fields: {
+                    enabled: {
+                      description:
+                        "Disabled users cannot log in and have no API access." +
+                        (isSelf ? " You cannot disable yourself." : ""),
+                      disabled: isSelf,
+                    },
+                  },
+                },
+                {
+                  label: "Permissions",
+                  labelHidden: true,
+                  fields: {
+                    admin: {
+                      description:
+                        "Admins have full API access, regardless of policies." +
+                        (isSelf
+                          ? " You cannot change your own flags."
+                          : callerSuperAdmin
+                            ? ""
+                            : " Only a super admin can change this."),
+                      disabled: isSelf || !callerSuperAdmin,
+                    },
+                    super_admin: {
+                      description:
+                        "Super admins grant and revoke admin flags, and are the only users who can edit or delete another super admin." +
+                        (isSelf
+                          ? " You cannot change your own flags."
+                          : callerSuperAdmin
+                            ? ""
+                            : " Only a super admin can change this."),
+                      disabled: isSelf || !callerSuperAdmin,
+                    },
+                  },
+                },
+                {
+                  label: "Groups",
+                  labelHidden: true,
+                  fields: {
+                    groups: (groups, set) => (
+                      <ConfigItem
+                        label="Groups"
+                        description="Add the user to a group to inherit its filesystem and secret access policies."
+                      >
+                        <GroupMultiSelector
+                          value={groups}
+                          onChange={(groups) => set({ groups })}
+                          w={{ base: "100%", sm: "400" }}
+                          disabled={locked}
+                        />
+                      </ConfigItem>
+                    ),
+                  },
+                },
+              ],
+            }}
+          />
+        </EntityPage>
+      )}
+    </PageGuard>
+  );
+}
