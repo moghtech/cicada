@@ -14,8 +14,13 @@
 
 use std::{
   path::{Path, PathBuf},
-  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  sync::{
+    LazyLock,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+  },
 };
+
+use tokio::sync::Notify;
 
 use crate::config::periphery_config;
 
@@ -85,12 +90,36 @@ pub fn given_up() {
   clear_marker();
 }
 
+/// Set once every mount first reported ready, and never reset:
+/// a mount giving up later still leaves the contents which were
+/// served (see [wait_ready]).
+static READY: AtomicBool = AtomicBool::new(false);
+static READY_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
+
 fn write_marker() {
   let path = marker_path();
   if let Err(e) = write_marker_at(&path) {
     warn!("Failed to write ready marker {path:?} | {e}");
   } else {
     info!("All mounts are ready | wrote ready marker {path:?}");
+  }
+  READY.store(true, Ordering::SeqCst);
+  READY_NOTIFY.notify_waiters();
+}
+
+/// Resolves once every configured mount has reported ready for the
+/// first time (the point the ready marker is written), whether or
+/// not the marker file itself could be written. Drives the
+/// `auto_shutdown` timer.
+pub async fn wait_ready() {
+  loop {
+    // Register before checking, so a ready between the check and
+    // the await is never missed.
+    let notified = READY_NOTIFY.notified();
+    if READY.load(Ordering::SeqCst) {
+      return;
+    }
+    notified.await;
   }
 }
 

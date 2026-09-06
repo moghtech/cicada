@@ -260,6 +260,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       ready_marker: env
         .cicada_ready_marker
         .unwrap_or(config.ready_marker),
+      auto_shutdown: env
+        .cicada_auto_shutdown
+        .unwrap_or(config.auto_shutdown),
       default_sync_interval: env
         .cicada_default_sync_interval
         .unwrap_or(config.default_sync_interval),

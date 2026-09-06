@@ -2,11 +2,11 @@ services:
 
   cicada-periphery:
     image: ghcr.io/moghtech/cicada-periphery:0
-    restart: unless-stopped
+    restart: on-failure
     volumes:
       # Store the auto generated key pair
       - keys:/config/keys
-      # Use existing tmpfs under /run
+      # Mount existing tmpfs under /run
       - /run/cicada:/run/cicada
       # Optional: Mount an additional root CA to trust
       # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
@@ -15,6 +15,8 @@ services:
       CICADA_FILESYSTEMS: "my-filesystem|envs=base,prod|uid=1000"
       CICADA_ONBOARDING_KEY: my-onboarding-key
       CICADA_DEVICE_NAME: my-device-name
+      ## Shutdown / clear secrets from tmpfs after configured time period
+      # CICADA_AUTO_SHUTDOWN: 30s
 
 volumes:
   keys:

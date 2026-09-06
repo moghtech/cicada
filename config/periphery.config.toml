@@ -283,6 +283,19 @@ default_mount_root = "/run/cicada"
 ## Default: empty (`$default_mount_root/.cicada-ready`)
 # ready_marker = "/run/cicada/.cicada-ready"
 
+## Shut Periphery down on its own this long after every configured
+## mount is ready (the moment the ready marker is written). The
+## shutdown is the same as on SIGTERM: mounts with `clear=true` (the
+## default) truncate their contents, so the secrets are gone from the
+## tmpfs / env files afterwards. Meant for apps which read their
+## config once on startup and never again: give them time to start,
+## after which nothing needs to stay on disk. The timer never starts
+## while a mount is still failing its first sync.
+## Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
+## Env: CICADA_AUTO_SHUTDOWN
+## Default: empty (disabled)
+# auto_shutdown = "30s"
+
 ###########
 # LOGGING #
 ###########

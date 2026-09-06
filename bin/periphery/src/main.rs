@@ -6,6 +6,7 @@ use std::{
   time::Duration,
 };
 
+use anyhow::Context as _;
 use cicada_client::CicadaClient;
 use tracing::Instrument;
 
@@ -140,6 +141,37 @@ async fn app() -> anyhow::Result<()> {
   res
 }
 
+/// The parsed `auto_shutdown` config: `None` when empty (disabled).
+fn auto_shutdown_duration(
+  config: &str,
+) -> anyhow::Result<Option<Duration>> {
+  if config.trim().is_empty() {
+    return Ok(None);
+  }
+  let duration =
+    options::parse_duration(config).with_context(|| {
+      format!("Invalid auto_shutdown in periphery config: '{config}'")
+    })?;
+  Ok(Some(duration))
+}
+
+/// Resolves `duration` after every configured mount first reported
+/// ready (see [ready::wait_ready]); never, when disabled. The delay
+/// is counted from readiness rather than process start, so a slow
+/// first sync (Core unreachable, onboarding pending) can never eat
+/// into the window the consuming app gets to read its config.
+async fn auto_shutdown_after(duration: Option<Duration>) {
+  let Some(duration) = duration else {
+    return std::future::pending().await;
+  };
+  ready::wait_ready().await;
+  info!(
+    "All mounts are ready | auto shutdown in {}s",
+    duration.as_secs()
+  );
+  tokio::time::sleep(duration).await;
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
   dotenvy::dotenv().ok();
@@ -154,10 +186,18 @@ async fn main() -> anyhow::Result<()> {
     tokio::signal::unix::SignalKind::interrupt(),
   )?;
 
+  // A malformed value must fail here, at startup, rather than
+  // silently never shutting down.
+  let auto_shutdown = auto_shutdown_duration(&config.auto_shutdown)?;
+
   let shutdown = async {
     tokio::select! {
       _ = sigterm.recv() => warn!("Received SIGTERM, unmounting filesystems..."),
       _ = sigint.recv() => warn!("Received SIGINT, unmounting filesystems..."),
+      _ = auto_shutdown_after(auto_shutdown) => warn!(
+        "Auto shutdown: {} elapsed since all mounts became ready, unmounting filesystems...",
+        config.auto_shutdown.trim()
+      ),
     }
   };
 
@@ -194,5 +234,30 @@ async fn main() -> anyhow::Result<()> {
       }
       Ok(())
     },
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn auto_shutdown_config_parses() {
+    assert_eq!(auto_shutdown_duration("").unwrap(), None);
+    assert_eq!(auto_shutdown_duration("  ").unwrap(), None);
+    assert_eq!(
+      auto_shutdown_duration("30s").unwrap(),
+      Some(Duration::from_secs(30))
+    );
+    assert_eq!(
+      auto_shutdown_duration("1m").unwrap(),
+      Some(Duration::from_secs(60))
+    );
+    assert_eq!(
+      auto_shutdown_duration("90").unwrap(),
+      Some(Duration::from_secs(90))
+    );
+    assert!(auto_shutdown_duration("1x").is_err());
+    assert!(auto_shutdown_duration("soon").is_err());
   }
 }

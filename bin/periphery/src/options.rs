@@ -148,7 +148,7 @@ fn default_sync_interval() -> Duration {
 
 /// Parses durations like `60`, `60s`, `5m`, `2h`, `1d`.
 /// Bare numbers are seconds.
-fn parse_duration(input: &str) -> anyhow::Result<Duration> {
+pub fn parse_duration(input: &str) -> anyhow::Result<Duration> {
   let input = input.trim();
   let (value, unit) = match input.find(|c: char| !c.is_ascii_digit())
   {

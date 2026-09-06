@@ -116,6 +116,8 @@ pub struct Env {
   pub cicada_default_mount_root_group: Option<String>,
   /// Override `ready_marker`
   pub cicada_ready_marker: Option<PathBuf>,
+  /// Override `auto_shutdown`
+  pub cicada_auto_shutdown: Option<String>,
 
   // LOGGING
   /// Override `logging.level`
@@ -444,6 +446,22 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub ready_marker: PathBuf,
 
+  /// Shut Periphery down on its own this long after every
+  /// configured mount is ready (the moment the ready marker is
+  /// written). Shutdown is the same as on SIGTERM: mounts with
+  /// `clear=true` (the default) truncate their contents, so the
+  /// secrets are gone from the tmpfs / env files afterwards. For
+  /// apps which read their config once on startup and never again:
+  /// give them time to start, after which nothing needs to stay
+  /// on disk. Never fires while a mount is still failing to sync
+  /// for the first time.
+  ///
+  /// Supports `90` (seconds), `30s`, `5m`, `2h`, `1d` syntax.
+  ///
+  /// Default: empty (disabled)
+  #[serde(default)]
+  pub auto_shutdown: String,
+
   /// Logging configuration
   #[serde(default)]
   pub logging: LogConfig,
@@ -517,6 +535,7 @@ impl Default for PeripheryConfig {
       default_mount_root_user: Default::default(),
       default_mount_root_group: Default::default(),
       ready_marker: Default::default(),
+      auto_shutdown: Default::default(),
       default_sync_interval: default_sync_interval(),
       filesystems: Default::default(),
       environments: Default::default(),
@@ -556,6 +575,7 @@ impl PeripheryConfig {
       default_mount_root_user: self.default_mount_root_user.clone(),
       default_mount_root_group: self.default_mount_root_group.clone(),
       ready_marker: self.ready_marker.clone(),
+      auto_shutdown: self.auto_shutdown.clone(),
       default_sync_interval: self.default_sync_interval.clone(),
       filesystems: self.filesystems.clone(),
       environments: self.environments.clone(),

@@ -53,6 +53,8 @@ sudo apparmor_parser -r -W /etc/apparmor.d/docker-cicada
 
 The Periphery images ship a built-in healthcheck: the container reports healthy once **every** configured mount — tmpfs, FUSE, and [environment file](../mounts.md#environment-file-mounts) — has completed its first successful sync. Point dependent containers at it with `depends_on: condition: service_healthy` so they only start once all their config files exist. The check tests a ready marker file that the images keep on a container-local path (`CICADA_READY_MARKER=/run/cperiphery/ready`), not under the shared mount root, so several Periphery containers bound to the same `/run/cicada` each report their own state. With `read_only: true` on the container, give that path a writable tmpfs (`tmpfs: [/run/cperiphery]`). Core connectivity is deliberately not part of the healthcheck, since mounts keep serving their last-synced contents through an outage; device liveness is visible in the UI.
 
+For apps which read their config once on startup and never again, Periphery can take itself down afterwards so nothing stays on disk: set `auto_shutdown` (`CICADA_AUTO_SHUTDOWN`) to a duration like `30s` or `5m`. The timer starts the moment every mount is ready — the same point the healthcheck turns healthy — and the shutdown is the same as on SIGTERM, so mounts with `clear=true` (the default) truncate their contents. With docker compose, leave the Periphery container without a `restart` policy, or use `restart: on-failure`, since the auto shutdown exits cleanly.
+
 ## Run the binary directly
 
 Periphery is a single static-config binary, `cperiphery`. Configure it with `CICADA_*` environment variables, or point `CICADA_CONFIG_PATH` at a TOML config file:
