@@ -102,7 +102,7 @@ async fn app() -> anyhow::Result<()> {
     ws::init();
     ws::seed_mounts(options::preliminary_mount_infos());
     tokio::spawn(
-      ws::supervisor().instrument(info_span!("CoreLink")),
+      ws::supervisor().instrument(info_span!("CoreConnection")),
     );
 
     if options::any_ws_transport() {

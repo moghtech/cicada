@@ -3,7 +3,7 @@
 //! and [crate::api]), plus the pushed change events and commands
 //! that drive every mount's sync loop.
 //!
-//! - [CoreLink] is the blocking request facade the (synchronous)
+//! - [CoreConnection] is the blocking request facade the (synchronous)
 //!   sync loops and FUSE handlers call — the same generic
 //!   `read` / `write` shape the old HTTP client had. While the
 //!   socket is down requests fail fast with
@@ -40,23 +40,23 @@ const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// instead (compare `mount::BACKOFF_RESET_AFTER`).
 const HEALTHY_AFTER: Duration = Duration::from_secs(15);
 
-// =============
-// = CORE LINK =
-// =============
+// ===================
+// = CORE CONNECTION =
+// ===================
 
-pub struct CoreLink {
+pub struct CoreConnection {
   handle: tokio::runtime::Handle,
   connection: RwLock<Option<WsConnection>>,
   connected: tokio::sync::watch::Sender<bool>,
   request_timeout: Duration,
 }
 
-static LINK: OnceLock<CoreLink> = OnceLock::new();
+static LINK: OnceLock<CoreConnection> = OnceLock::new();
 
 /// Initializes the link. Called from async context (captures the
 /// runtime handle) before anything can request.
-pub fn init() -> &'static CoreLink {
-  LINK.get_or_init(|| CoreLink {
+pub fn init() -> &'static CoreConnection {
+  LINK.get_or_init(|| CoreConnection {
     handle: tokio::runtime::Handle::current(),
     connection: RwLock::new(None),
     connected: tokio::sync::watch::channel(false).0,
@@ -66,13 +66,13 @@ pub fn init() -> &'static CoreLink {
   })
 }
 
-pub fn link() -> &'static CoreLink {
+pub fn link() -> &'static CoreConnection {
   LINK
     .get()
     .expect("Core link used before it was initialized")
 }
 
-impl CoreLink {
+impl CoreConnection {
   fn connection(&self) -> Option<WsConnection> {
     self
       .connection

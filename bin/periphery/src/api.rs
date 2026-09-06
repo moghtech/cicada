@@ -1,5 +1,5 @@
 //! Transport dispatch for Core requests: each mount rides either
-//! the supervised websocket ([crate::ws::CoreLink] — the default,
+//! the supervised websocket ([crate::ws::CoreConnection] — the default,
 //! with pushed change events and fail-fast while disconnected) or
 //! plain signed HTTP requests (for deployments whose proxies
 //! cannot carry websockets), selected by `default_transport` and
