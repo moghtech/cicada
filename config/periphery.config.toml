@@ -175,7 +175,7 @@ filesystems = []
 ## - `mount` (or `local`): the file to write, or with `kind=dir` the
 ##   directory. Relative paths are relative to `$default_mount_root`;
 ##   when omitted the target is
-##   `$default_mount_root/<names joined with '-'>.env`, or
+##   `$default_mount_root/<names joined with '-'>/.env`, or
 ##   `$default_mount_root/<names joined with '-'>/` with `kind=dir`.
 ##   When the target is not RAM backed (tmpfs), a warning is logged, as
 ##   the secrets are then written to persistent storage.
@@ -200,7 +200,7 @@ filesystems = []
 ## environments = [
 ##   "env1|mount=app1.env",      # writes env1 secrets to /run/cicada/app1.env
 ##   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
-##   "env4|uid=1000|sync=30",    # /run/cicada/env4.env owned by 1000:1000, re-fetched every 30s
+##   "env4|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
 ##   "env5|kind=dir|mount=app5", # one file per secret under /run/cicada/app5/
 ## ]
 ## ```

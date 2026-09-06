@@ -75,7 +75,7 @@ Besides filesystems, Periphery can keep the secrets of one or more [environments
 environments = [
   "env1|mount=app1.env",      # env1's secrets at /run/cicada/app1.env
   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 winning collisions
-  "env4|uid=1000|sync=30",    # /run/cicada/env4.env owned by 1000:1000, re-fetched every 30s
+  "env4|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
 ]
 ```
 
@@ -84,7 +84,7 @@ A spec starts with one or more environments (name or id, `,`- or `+`-separated) 
 | Parameter | Aliases | Default | Meaning |
 |---|---|---|---|
 | `kind=` | `format=` | `env` | The layout: `env` for one `.env` file, `dir` for a [secret directory](#secret-directory-mounts). |
-| `mount=` | `local=` | `$default_mount_root/<names joined with '-'>.env` | The file to write (the directory, with `kind=dir`, defaulting to `$default_mount_root/<names joined with '-'>/`). Relative paths resolve under `$default_mount_root`. |
+| `mount=` | `local=` | `$default_mount_root/<names joined with '-'>/.env` | The file to write (the directory, with `kind=dir`, defaulting to `$default_mount_root/<names joined with '-'>/`). Relative paths resolve under `$default_mount_root`. |
 | `uid=` / `gid=` | | periphery user / same as `uid` | Owner of the file(s). |
 | `mode=` | `perm=` | `0600` | Octal mode of the file(s), e.g. `0644`. |
 | `sync=` | `interval=` | `default_sync_interval` (`300s`) | Reconcile interval, same syntax and semantics as filesystem `sync=` (changes normally arrive pushed). |
@@ -129,6 +129,6 @@ services:
       - /run/cicada/app1/config.yaml:/etc/app/config.yaml:ro
 ```
 
-Because the tmpfs survives Periphery restarts, the container's view of the file stays stable. The Periphery images ship a built-in healthcheck that reports healthy once **every** configured mount — tmpfs, FUSE, and environment file — has completed its first successful sync, so dependent containers can gate their startup with `depends_on: condition: service_healthy` on the Periphery container. Outside a container, wait for the ready marker file itself: `$default_mount_root/.cicada-ready` by default, or the path set with `ready_marker`.
+Because the tmpfs survives Periphery restarts, the container's view of the file stays stable. The Periphery images ship a built-in healthcheck that reports healthy once **every** configured mount — tmpfs, FUSE, and environment file — has completed its first successful sync, so dependent containers can gate their startup with `depends_on: condition: service_healthy` on the Periphery container. When running periphery outside of a container, wait for the ready marker file itself: `$default_mount_root/.cicada-ready` by default, or the path set with `ready_marker`.
 
 Periphery itself also runs fine as a container. In tmpfs mode, bind the host's mount root into the container (`/run/cicada:/run/cicada`) — since `/run` is already a tmpfs, no privileges are needed. FUSE mode needs more: the `/dev/fuse` device, `CAP_SYS_ADMIN`, an AppArmor profile allowing fuse mounts, and an `rshared` bind of the mount root so mounts propagate back to the host. See [Connect Devices](./setup/connect-devices.mdx) for ready-made compose files for both modes.
