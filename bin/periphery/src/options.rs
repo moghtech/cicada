@@ -694,7 +694,7 @@ impl EnvironmentMountOptions {
         Some(mount) => root.join(validate_relative_mount(mount)?),
         None => match format {
           EnvironmentFormat::EnvFile => {
-            root.join(format!("{}.env", environments.join("-")))
+            root.join(format!("{}/.env", environments.join("-")))
           }
           EnvironmentFormat::Dir => root.join(environments.join("-")),
         },
