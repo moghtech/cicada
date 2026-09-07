@@ -112,7 +112,7 @@ export function GroupPoliciesSection({
               ),
             },
             {
-              header: "Secret Environments",
+              header: "Environments",
               id: "environments",
               cell: ({ row: { original: policy } }) => (
                 <Group>

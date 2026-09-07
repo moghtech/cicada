@@ -191,7 +191,7 @@ function CreatePolicyForm({
       <IdMultiSelector
         type="Environment"
         {...form.getInputProps("environments")}
-        label="Secret Environments"
+        label="Environments"
         description="Select secret environments which groups can interpolate."
         placeholder={
           draft.all_environments ? "All environments" : "Select environments"
