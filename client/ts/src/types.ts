@@ -2131,6 +2131,63 @@ export type UpdateSecretResponse = SecretEntity;
 /** Response for [UpdateUser]. */
 export type UpdateUserResponse = UserEntity;
 
+/**
+ * The access control counts of [GetCountsResponse], an admin
+ * only surface.
+ */
+export interface AccessCounts {
+	/** All users. */
+	users: number;
+	/** Users with `enabled` set (able to log in). */
+	enabled_users: number;
+	/** All devices. */
+	devices: number;
+	/** Devices with `enabled` set. */
+	enabled_devices: number;
+	/** Devices with a live websocket connection to this Core. */
+	connected_devices: number;
+	/** Onboarding keys, expired ones included. */
+	onboarding_keys: number;
+	/** All policies. */
+	policies: number;
+	/** Policies with `enabled` set. */
+	enabled_policies: number;
+	/** Api keys across all users. */
+	api_keys: number;
+}
+
+/** One day of [GetActivityResponse::buckets]. */
+export interface ActivityBucket {
+	/** The day as `YYYY-MM-DD` in the response time zone. */
+	date: string;
+	/**
+	 * Successful content reads (see [LogRecord] for which reads
+	 * are audited).
+	 */
+	reads: U64;
+	/** Successful writes (creates, updates, archives, deletes). */
+	writes: U64;
+	/** Failed requests of any operation. */
+	errors: U64;
+}
+
+/**
+ * The request total of one client, see
+ * [GetActivityResponse::actors].
+ */
+export interface ActorActivity {
+	/** The kind of client: User / Device / OnboardingKey. */
+	kind: ClientType;
+	/** The client id (a user / device / onboarding key id). */
+	id: string;
+	/** The client's name as of its latest request. */
+	name: string;
+	/** Requests in the window, failed ones included. */
+	requests: U64;
+	/** The failed requests among them. */
+	errors: U64;
+}
+
 /** Batch delete api keys. Response: [BatchDeleteApiKeysResponse]. */
 export interface BatchDeleteApiKeys {
 	/** The api key IDs */
@@ -3381,6 +3438,118 @@ export interface FindSecret {
 }
 
 /**
+ * Summarize the audit logs of the last `days` days for
+ * dashboards: a per-day time series, the busiest actors, methods,
+ * filesystems and environments, and the operation mix. Every
+ * figure counts audit records: a deduped read record counts as
+ * its `count`, and a request addressing several resources (a
+ * batch delete, a secret create recorded against the secret and
+ * its environment) counts once per resource. Failed requests are
+ * counted separately as errors. Admin only, like [ListLogs].
+ * Response: [GetActivityResponse].
+ */
+export interface GetActivity {
+	/**
+	 * The window: today and the `days - 1` days before it.
+	 * Default: `7`. Clamped to `1..=90`.
+	 */
+	days?: number;
+	/**
+	 * The IANA time zone (`Europe/Berlin`) the days are cut in,
+	 * so the buckets line up with the viewer's calendar.
+	 * Default: `UTC`. An unknown zone is a bad request.
+	 */
+	timezone?: string;
+	/**
+	 * How many entries the ranked lists (actors, methods,
+	 * filesystems, environments) carry. Default: `10`.
+	 * Clamped to `1..=100`.
+	 */
+	top?: number;
+}
+
+/**
+ * The request total of one operation class, see
+ * [GetActivityResponse::operations].
+ */
+export interface OperationActivity {
+	/** The operation class. */
+	operation: LogOperation;
+	/** Requests of the class in the window, failed ones included. */
+	requests: U64;
+}
+
+/**
+ * The request total of one api method, see
+ * [GetActivityResponse::methods].
+ */
+export interface MethodActivity {
+	/** The api method, eg. `GetNode`. */
+	method: string;
+	/** Requests in the window, failed ones included. */
+	requests: U64;
+	/** The failed requests among them. */
+	errors: U64;
+}
+
+/**
+ * The request total of one filesystem / environment, see
+ * [GetActivityResponse::filesystems] and
+ * [GetActivityResponse::environments].
+ */
+export interface ResourceActivity {
+	/** The resource id. */
+	id: string;
+	/**
+	 * The resource's current name; null when it has since been
+	 * permanently deleted.
+	 */
+	name?: string;
+	/** Whether the resource is currently archived. */
+	archived: boolean;
+	/** Successful content reads addressing it. */
+	reads: U64;
+	/** Successful writes addressing it. */
+	writes: U64;
+	/** Failed requests addressing it. */
+	errors: U64;
+}
+
+/** Response for [GetActivity]. */
+export interface GetActivityResponse {
+	/** The window the summary covers, in days. */
+	days: number;
+	/** The time zone the days were cut in. */
+	timezone: string;
+	/**
+	 * One bucket per day of the window, oldest first; days without
+	 * activity are present with zero counts.
+	 */
+	buckets: ActivityBucket[];
+	/**
+	 * The request totals of the window per operation class.
+	 * Operations with no requests are omitted.
+	 */
+	operations: OperationActivity[];
+	/** The busiest api methods of the window, most requests first. */
+	methods: MethodActivity[];
+	/** The busiest clients of the window, most requests first. */
+	actors: ActorActivity[];
+	/**
+	 * The most accessed filesystems of the window (requests
+	 * addressing the filesystem or any of its nodes), most requests
+	 * first.
+	 */
+	filesystems: ResourceActivity[];
+	/**
+	 * The most accessed environments of the window (requests
+	 * addressing the environment, plus the file reads interpolated
+	 * with it), most requests first.
+	 */
+	environments: ResourceActivity[];
+}
+
+/**
  * The expiry of the short lived api token the request
  * authenticated with (`X-API-TOKEN`).
  * Response: [GetApiTokenInfoResponse].
@@ -3431,8 +3600,10 @@ export interface GetCoreInfoResponse {
 
 /**
  * Get counts of active (non archived) resources, for dashboards;
- * cheaper than listing. The filesystem count only includes
- * filesystems the client's policies grant.
+ * cheaper than listing. The filesystem, file, environment, secret
+ * and mapping counts only cover what the client's policies grant.
+ * The access counts (users, devices, ...) are admin only: null
+ * for everyone else.
  * Response: [GetCountsResponse].
  */
 export interface GetCounts {
@@ -3442,6 +3613,11 @@ export interface GetCounts {
 export interface GetCountsResponse {
 	/** Active filesystems the client can access. */
 	filesystems: number;
+	/**
+	 * Active files (not folders) across the filesystems the client
+	 * can access.
+	 */
+	files: number;
 	/** Active secret environments. */
 	environments: number;
 	/** Active secrets. */
@@ -3456,6 +3632,8 @@ export interface GetCountsResponse {
 	encryption_keys: number;
 	/** Active key providers. */
 	key_providers: number;
+	/** The access control counts. Admin only: null for other clients. */
+	access?: AccessCounts;
 }
 
 /** Get a device by id. Response: [DeviceRecord]. */
@@ -6163,7 +6341,8 @@ export type ReadRequest =
 	| { type: "GetEncryptionKeyUsage", params: GetEncryptionKeyUsage }
 	| { type: "ListApiKeys", params: ListApiKeys }
 	| { type: "GetApiTokenInfo", params: GetApiTokenInfo }
-	| { type: "ListLogs", params: ListLogs };
+	| { type: "ListLogs", params: ListLogs }
+	| { type: "GetActivity", params: GetActivity };
 
 export enum Timelength {
 	/** `1-sec` */

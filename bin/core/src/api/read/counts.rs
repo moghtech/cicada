@@ -5,6 +5,7 @@ use crate::{
   api::read::ReadArgs,
   db::{query, sql::ids_uuid},
   permission::{granted_environments, granted_filesystems},
+  ws::registry,
 };
 
 impl Resolve<ReadArgs> for GetCounts {
@@ -29,8 +30,20 @@ impl Resolve<ReadArgs> for GetCounts {
       filesystems.as_deref().map(ids_uuid).transpose()?;
     let granted_environments =
       environments.as_deref().map(ids_uuid).transpose()?;
+    // The access control counts are an admin surface (the lists
+    // they summarize are admin only).
+    let access = async {
+      if client.is_admin_user() {
+        query::dashboard::access_counts(&registry::connected_ids())
+          .await
+          .map(Some)
+      } else {
+        Ok(None)
+      }
+    };
     let (
       filesystems,
+      files,
       environments,
       secrets,
       secret_providers,
@@ -38,8 +51,10 @@ impl Resolve<ReadArgs> for GetCounts {
       secret_mappings,
       encryption_keys,
       key_providers,
+      access,
     ) = tokio::try_join!(
-      query::filesystem::count_filesystems(filesystems),
+      query::filesystem::count_filesystems(filesystems.clone()),
+      query::dashboard::count_files(filesystems),
       query::environment::count_environments(
         granted_environments.clone()
       ),
@@ -51,9 +66,11 @@ impl Resolve<ReadArgs> for GetCounts {
       ),
       query::encryption_key::count_encryption_keys(),
       query::key_provider::count_key_providers(),
+      access,
     )?;
     Ok(GetCountsResponse {
       filesystems: filesystems as u32,
+      files: files as u32,
       environments: environments as u32,
       secrets: secrets as u32,
       secret_providers: secret_providers as u32,
@@ -61,6 +78,7 @@ impl Resolve<ReadArgs> for GetCounts {
       secret_mappings: secret_mappings as u32,
       encryption_keys: encryption_keys as u32,
       key_providers: key_providers as u32,
+      access,
     })
   }
 }

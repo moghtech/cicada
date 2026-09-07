@@ -263,6 +263,96 @@ pub(super) async fn logs_suite() {
     None
   );
 
+  // ==== GetActivity: the dashboard summary over the same rows ====
+  {
+    use cicada_client::api::read::GetActivity;
+    use mogh_resolver::Resolve as _;
+
+    let admin =
+      super::user_client("logs-activity-admin", true, Vec::new())
+        .await;
+    let member =
+      super::user_client("logs-activity-member", false, Vec::new())
+        .await;
+    // Admin only, like ListLogs.
+    let err = GetActivity::default()
+      .resolve(&super::read_args(member))
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
+    // An unknown time zone is a bad request, not a server error.
+    let err = GetActivity {
+      timezone: Some(String::from("Mars/Olympus_Mons")),
+      ..Default::default()
+    }
+    .resolve(&super::read_args(admin.clone()))
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
+
+    let activity = GetActivity {
+      days: Some(3),
+      timezone: Some(String::from("Europe/Berlin")),
+      top: Some(1),
+    }
+    .resolve(&super::read_args(admin))
+    .await
+    .unwrap();
+    assert_eq!(activity.days, 3);
+    assert_eq!(activity.timezone, "Europe/Berlin");
+    // Every day of the window is present, oldest first, and the
+    // four seed rows (all created just now) land in today's
+    // bucket: two successful reads, one successful create, one
+    // failed delete.
+    assert_eq!(activity.buckets.len(), 3);
+    assert!(
+      activity.buckets.windows(2).all(|w| w[0].date < w[1].date),
+      "{:?}",
+      activity.buckets
+    );
+    let today = activity.buckets.last().unwrap();
+    assert_eq!((today.reads, today.writes, today.errors), (2, 1, 1));
+    assert!(
+      activity.buckets[..2]
+        .iter()
+        .all(|b| (b.reads, b.writes, b.errors) == (0, 0, 0))
+    );
+    // The operation mix counts failed requests too.
+    let requests = |op| {
+      activity
+        .operations
+        .iter()
+        .find(|o| o.operation == op)
+        .map(|o| o.requests)
+    };
+    assert_eq!(requests(LogOperation::Read), Some(2));
+    assert_eq!(requests(LogOperation::Create), Some(1));
+    assert_eq!(requests(LogOperation::Delete), Some(1));
+    assert_eq!(requests(LogOperation::Update), None);
+    // The ranked lists honour `top`: alice made 3 of the 4
+    // requests (one failed), so she outranks the device.
+    assert_eq!(activity.actors.len(), 1);
+    let top_actor = &activity.actors[0];
+    assert_eq!(top_actor.kind, ClientType::User);
+    assert_eq!(decode_any(&top_actor.id).unwrap(), alice.as_u128());
+    assert_eq!(top_actor.name, "alice");
+    assert_eq!((top_actor.requests, top_actor.errors), (3, 1));
+    assert_eq!(activity.methods.len(), 1);
+    assert_eq!(activity.methods[0].requests, 1);
+    // The device's filesystem read ranks the filesystem, which
+    // no row of the filesystems table backs (nameless).
+    assert_eq!(activity.filesystems.len(), 1);
+    let top_fs = &activity.filesystems[0];
+    assert_eq!(decode_any(&top_fs.id).unwrap(), filesystem.as_u128());
+    assert_eq!(top_fs.name, None);
+    assert_eq!(
+      (top_fs.reads, top_fs.writes, top_fs.errors),
+      (1, 0, 0)
+    );
+    // No environment was addressed.
+    assert!(activity.environments.is_empty());
+  }
+
   // Repeated successful reads of the same resource by the same
   // client within the dedupe window collapse into one row with an
   // incremented count; updated_at tracks the latest read while

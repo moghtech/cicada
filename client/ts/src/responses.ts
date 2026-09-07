@@ -93,6 +93,7 @@ export type ReadResponses = {
 
   // ==== LOG ====
   ListLogs: Types.ListLogsResponse;
+  GetActivity: Types.GetActivityResponse;
 };
 
 export type WriteResponses = {

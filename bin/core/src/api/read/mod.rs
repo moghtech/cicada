@@ -165,6 +165,7 @@ pub(crate) enum ReadRequest {
 
   // ==== LOG ====
   ListLogs(ListLogs),
+  GetActivity(GetActivity),
 }
 
 impl ReadRequest {
@@ -235,7 +236,8 @@ impl ReadRequest {
       | ListApiKeys(_)
       | GetApiTokenInfo(_)
       | GetEnvironmentsFingerprint(_)
-      | ListLogs(_) => return None,
+      | ListLogs(_)
+      | GetActivity(_) => return None,
 
       // Content reads: the response carries decrypted secret
       // values or file / checkpoint contents.

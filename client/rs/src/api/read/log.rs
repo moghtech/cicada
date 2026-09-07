@@ -4,8 +4,9 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::log::{
-    LogOperation, LogRecord, LogSortBy, LogTargetKind,
+  entities::{
+    ClientType, U64,
+    log::{LogOperation, LogRecord, LogSortBy, LogTargetKind},
   },
 };
 
@@ -76,3 +77,158 @@ pub struct ListLogs {
 /// Response for [ListLogs].
 #[typeshare]
 pub type ListLogsResponse = Vec<LogRecord>;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/GetActivity",
+  description = "Summarize recent activity from the audit logs. Admin only.",
+  request_body(content = GetActivity),
+  responses(
+    (status = 200, description = "The activity summary", body = GetActivityResponse),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn get_activity() {}
+
+/// Summarize the audit logs of the last `days` days for
+/// dashboards: a per-day time series, the busiest actors, methods,
+/// filesystems and environments, and the operation mix. Every
+/// figure counts audit records: a deduped read record counts as
+/// its `count`, and a request addressing several resources (a
+/// batch delete, a secret create recorded against the secret and
+/// its environment) counts once per resource. Failed requests are
+/// counted separately as errors. Admin only, like [ListLogs].
+/// Response: [GetActivityResponse].
+#[typeshare]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetActivityResponse)]
+#[error(mogh_error::Error)]
+pub struct GetActivity {
+  /// The window: today and the `days - 1` days before it.
+  /// Default: `7`. Clamped to `1..=90`.
+  pub days: Option<u32>,
+  /// The IANA time zone (`Europe/Berlin`) the days are cut in,
+  /// so the buckets line up with the viewer's calendar.
+  /// Default: `UTC`. An unknown zone is a bad request.
+  pub timezone: Option<String>,
+  /// How many entries the ranked lists (actors, methods,
+  /// filesystems, environments) carry. Default: `10`.
+  /// Clamped to `1..=100`.
+  pub top: Option<u32>,
+}
+
+/// Response for [GetActivity].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct GetActivityResponse {
+  /// The window the summary covers, in days.
+  pub days: u32,
+  /// The time zone the days were cut in.
+  pub timezone: String,
+  /// One bucket per day of the window, oldest first; days without
+  /// activity are present with zero counts.
+  pub buckets: Vec<ActivityBucket>,
+  /// The request totals of the window per operation class.
+  /// Operations with no requests are omitted.
+  pub operations: Vec<OperationActivity>,
+  /// The busiest api methods of the window, most requests first.
+  pub methods: Vec<MethodActivity>,
+  /// The busiest clients of the window, most requests first.
+  pub actors: Vec<ActorActivity>,
+  /// The most accessed filesystems of the window (requests
+  /// addressing the filesystem or any of its nodes), most requests
+  /// first.
+  pub filesystems: Vec<ResourceActivity>,
+  /// The most accessed environments of the window (requests
+  /// addressing the environment, plus the file reads interpolated
+  /// with it), most requests first.
+  pub environments: Vec<ResourceActivity>,
+}
+
+/// One day of [GetActivityResponse::buckets].
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ActivityBucket {
+  /// The day as `YYYY-MM-DD` in the response time zone.
+  pub date: String,
+  /// Successful content reads (see [LogRecord] for which reads
+  /// are audited).
+  pub reads: U64,
+  /// Successful writes (creates, updates, archives, deletes).
+  pub writes: U64,
+  /// Failed requests of any operation.
+  pub errors: U64,
+}
+
+/// The request total of one operation class, see
+/// [GetActivityResponse::operations].
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct OperationActivity {
+  /// The operation class.
+  pub operation: LogOperation,
+  /// Requests of the class in the window, failed ones included.
+  pub requests: U64,
+}
+
+/// The request total of one api method, see
+/// [GetActivityResponse::methods].
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct MethodActivity {
+  /// The api method, eg. `GetNode`.
+  pub method: String,
+  /// Requests in the window, failed ones included.
+  pub requests: U64,
+  /// The failed requests among them.
+  pub errors: U64,
+}
+
+/// The request total of one client, see
+/// [GetActivityResponse::actors].
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ActorActivity {
+  /// The kind of client: User / Device / OnboardingKey.
+  pub kind: ClientType,
+  /// The client id (a user / device / onboarding key id).
+  pub id: String,
+  /// The client's name as of its latest request.
+  pub name: String,
+  /// Requests in the window, failed ones included.
+  pub requests: U64,
+  /// The failed requests among them.
+  pub errors: U64,
+}
+
+/// The request total of one filesystem / environment, see
+/// [GetActivityResponse::filesystems] and
+/// [GetActivityResponse::environments].
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ResourceActivity {
+  /// The resource id.
+  pub id: String,
+  /// The resource's current name; null when it has since been
+  /// permanently deleted.
+  pub name: Option<String>,
+  /// Whether the resource is currently archived.
+  pub archived: bool,
+  /// Successful content reads addressing it.
+  pub reads: U64,
+  /// Successful writes addressing it.
+  pub writes: U64,
+  /// Failed requests addressing it.
+  pub errors: U64,
+}

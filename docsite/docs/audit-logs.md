@@ -32,7 +32,7 @@ The task runs once at startup and then hourly, deleting in batches of 10,000 row
 
 ## Viewing the trail
 
-The logs are **admin-only**, in the **Logs** tab of the Access page in the UI, or over the `ListLogs` API. Both filter by operation, actor, target (a filesystem matching its files, an environment the file reads interpolated with it), and target kind, with term search over the method, actor name, and target name, and the usual [pagination and sorting](./ecosystem/api.md#pagination-search-and-sorting) (`sort_by`: `CreatedAt`, the default, most recent first, or `Method`).
+The logs are **admin-only**, in the **Logs** tab of the Access page in the UI (the dashboard also charts them per day and ranks the busiest clients, methods, filesystems and environments, via the `GetActivity` API), or over the `ListLogs` API. Both filter by operation, actor, target (a filesystem matching its files, an environment the file reads interpolated with it), and target kind, with term search over the method, actor name, and target name, and the usual [pagination and sorting](./ecosystem/api.md#pagination-search-and-sorting) (`sort_by`: `CreatedAt`, the default, most recent first, or `Method`).
 
 ```bash
 curl https://cicada.example.com/read \

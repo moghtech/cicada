@@ -35,6 +35,7 @@ export default function Sidebar({ close }: { close: () => void }) {
     location.pathname.startsWith("/filesystems") ||
     location.pathname.startsWith("/filesystem-providers");
   const archivePage = location.pathname.startsWith("/archive");
+  const dashboardPage = location.pathname === "/";
   const { filesystem: selectedFilesystem, inode: _selectedInode } =
     useParams() as {
       filesystem?: string;
@@ -64,6 +65,14 @@ export default function Sidebar({ close }: { close: () => void }) {
       {/* TOP AREA (scrolling) */}
       <ScrollArea>
         <Stack gap="0.15rem" mr="md">
+          <SidebarLink
+            selected={dashboardPage}
+            to="/"
+            icon={ICONS.Dashboard}
+            close={close}
+          >
+            Dashboard
+          </SidebarLink>
           <SidebarLink
             selected={environmentPage}
             to="/environments"

@@ -32,9 +32,15 @@ import {
   Waypoints,
   SquareMenu,
   ShieldCheck,
+  LayoutDashboard,
+  Activity,
+  HeartPulse,
 } from "lucide-react";
 
 export const ICONS = {
+  Dashboard: LayoutDashboard,
+  Activity,
+  Health: HeartPulse,
   Access: Lock,
   User,
   Device: Server,

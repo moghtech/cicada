@@ -423,19 +423,31 @@ export default function FilePage({
                 label: "Checkpointing",
                 labelHidden: true,
                 fields: {
-                  checkpointing: (checkpointing, set) => (
-                    <ConfigItem
-                      label="Checkpointing"
-                      description="Whether to save checkpoints of this file as it changes. Inherit uses the filesystem default."
-                    >
-                      <CheckpointingModeSelector
-                        value={checkpointing}
-                        onChange={(checkpointing) => set({ checkpointing })}
-                        inherit={filesystem?.checkpointing}
-                        w={{ base: "100%", sm: "400" }}
-                      />
-                    </ConfigItem>
-                  ),
+                  // A managed filesystem's files change through the
+                  // repository, and the sync writes no checkpoints:
+                  // git is the history. The mode is not editable.
+                  checkpointing: managed
+                    ? () => (
+                        <ConfigItem
+                          label="Checkpointing"
+                          description="Files sourced from a git repository are not checkpointed: the repository is the history. The checkpointing mode applies again if the filesystem returns to Local."
+                        >
+                          <Text c="dimmed">Disabled while sourced</Text>
+                        </ConfigItem>
+                      )
+                    : (checkpointing, set) => (
+                        <ConfigItem
+                          label="Checkpointing"
+                          description="Whether to save checkpoints of this file as it changes. Inherit uses the filesystem default."
+                        >
+                          <CheckpointingModeSelector
+                            value={checkpointing}
+                            onChange={(checkpointing) => set({ checkpointing })}
+                            inherit={filesystem?.checkpointing}
+                            w={{ base: "100%", sm: "400" }}
+                          />
+                        </ConfigItem>
+                      ),
                 },
               },
               {

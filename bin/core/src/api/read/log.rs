@@ -1,5 +1,6 @@
 use cicada_client::{
-  api::read::ListLogs, entities::typeid::decode_any,
+  api::read::{GetActivity, ListLogs},
+  entities::typeid::decode_any,
 };
 use mogh_resolver::Resolve;
 use uuid::Uuid;
@@ -46,6 +47,24 @@ impl Resolve<ReadArgs> for ListLogs {
       Sort::api(self.sort_by, self.sort_desc),
     )
     .await
+  }
+}
+
+impl Resolve<ReadArgs> for GetActivity {
+  async fn resolve(
+    self,
+    ReadArgs { client, .. }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    client.admin_only()?;
+    let days = self.days.unwrap_or(7).clamp(1, 90);
+    let top = self.top.unwrap_or(10).clamp(1, 100);
+    let timezone = self
+      .timezone
+      .filter(|tz| !tz.trim().is_empty())
+      .unwrap_or_else(|| String::from("UTC"));
+    let window =
+      query::dashboard::activity_window(days, timezone).await?;
+    query::dashboard::activity(window, top).await
   }
 }
 

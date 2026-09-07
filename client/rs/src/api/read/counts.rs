@@ -20,8 +20,10 @@ use crate::api::read::CicadaReadRequest;
 pub fn get_counts() {}
 
 /// Get counts of active (non archived) resources, for dashboards;
-/// cheaper than listing. The filesystem count only includes
-/// filesystems the client's policies grant.
+/// cheaper than listing. The filesystem, file, environment, secret
+/// and mapping counts only cover what the client's policies grant.
+/// The access counts (users, devices, ...) are admin only: null
+/// for everyone else.
 /// Response: [GetCountsResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -38,6 +40,9 @@ pub struct GetCounts {}
 pub struct GetCountsResponse {
   /// Active filesystems the client can access.
   pub filesystems: u32,
+  /// Active files (not folders) across the filesystems the client
+  /// can access.
+  pub files: u32,
   /// Active secret environments.
   pub environments: u32,
   /// Active secrets.
@@ -52,4 +57,32 @@ pub struct GetCountsResponse {
   pub encryption_keys: u32,
   /// Active key providers.
   pub key_providers: u32,
+  /// The access control counts. Admin only: null for other clients.
+  pub access: Option<AccessCounts>,
+}
+
+/// The access control counts of [GetCountsResponse], an admin
+/// only surface.
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccessCounts {
+  /// All users.
+  pub users: u32,
+  /// Users with `enabled` set (able to log in).
+  pub enabled_users: u32,
+  /// All devices.
+  pub devices: u32,
+  /// Devices with `enabled` set.
+  pub enabled_devices: u32,
+  /// Devices with a live websocket connection to this Core.
+  pub connected_devices: u32,
+  /// Onboarding keys, expired ones included.
+  pub onboarding_keys: u32,
+  /// All policies.
+  pub policies: u32,
+  /// Policies with `enabled` set.
+  pub enabled_policies: u32,
+  /// Api keys across all users.
+  pub api_keys: u32,
 }

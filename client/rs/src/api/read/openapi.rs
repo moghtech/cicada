@@ -80,6 +80,7 @@ use crate::api::read;
     read::get_user,
     // LOG
     read::list_logs,
+    read::get_activity,
   ),
 )]
 pub struct CicadaReadApi;

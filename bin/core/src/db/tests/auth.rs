@@ -191,7 +191,15 @@ pub(super) async fn auth_client_suite() {
       .await
       .unwrap();
     assert_eq!(counts.filesystems, admin_counts.filesystems);
+    assert_eq!(counts.files, admin_counts.files);
     assert_eq!(counts.secret_mappings, admin_counts.secret_mappings);
+    // The access counts are an admin surface regardless of scope.
+    assert!(counts.access.is_none());
+    let access = admin_counts.access.unwrap();
+    assert!(access.users >= 2, "{access:?}");
+    assert!(access.enabled_users <= access.users);
+    assert!(access.enabled_policies <= access.policies);
+    assert!(access.connected_devices <= access.devices);
     // Policies are an admin surface regardless of scope.
     let search = async |client: Client| {
       Search {
