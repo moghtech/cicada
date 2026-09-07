@@ -546,8 +546,8 @@ async fn sync_source(
     return Ok(());
   }
   let filesystem_id = &source.filesystem;
-  // Excludes archived filesystems, which therefore surface as a
-  // source error instead of syncing.
+  // Excludes archived filesystems: the provider sync never lists
+  // them, and an explicit refresh of one surfaces a source error.
   let filesystem =
     query::filesystem::get_filesystem(filesystem_id.0.clone())
       .await

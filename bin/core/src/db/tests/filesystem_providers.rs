@@ -120,6 +120,28 @@ pub(super) async fn filesystem_providers_suite() {
   assert_eq!(sources[0].repo, "org/configs");
   assert_eq!(sources[1].repo, "org/other");
 
+  // An archived filesystem keeps its source but leaves the
+  // provider's sync list until restored.
+  query::filesystem::delete_filesystem(fs_b.id.clone())
+    .await
+    .unwrap();
+  assert!(fs_source::get_source(&fs_b.id).await.unwrap().is_some());
+  let sources = fs_source::list_provider_sources(&provider.id)
+    .await
+    .unwrap();
+  assert_eq!(sources.len(), 1);
+  assert_eq!(sources[0].filesystem.0, fs_a.id.0);
+  query::filesystem::restore_filesystem(fs_b.id.clone())
+    .await
+    .unwrap();
+  assert_eq!(
+    fs_source::list_provider_sources(&provider.id)
+      .await
+      .unwrap()
+      .len(),
+    2
+  );
+
   // Sync status round trips: provider last_sync, per-source
   // commit / error.
   fp::mark_synced(&provider.id).await.unwrap();

@@ -143,14 +143,17 @@ pub async fn get_source(
   .transpose()
 }
 
-/// Every filesystem sourced from the provider, ordered for
-/// deterministic sync runs.
+/// Every active filesystem sourced from the provider, ordered for
+/// deterministic sync runs. Archived filesystems keep their source
+/// (it resumes on restore) but are skipped: syncing them would only
+/// fail on every poll.
 pub async fn list_provider_sources(
   provider: &FilesystemProviderId,
 ) -> mogh_error::Result<Vec<Source>> {
   query_dyn(format!(
     "SELECT {SOURCE_COLS} FROM filesystems \
-    WHERE provider = $1 ORDER BY repo, subpath, id",
+    WHERE provider = $1 AND archived IS NULL \
+    ORDER BY repo, subpath, id",
   ))
   .bind(id_uuid(provider)?)
   .fetch_all(pool())
