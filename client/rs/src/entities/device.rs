@@ -69,6 +69,9 @@ pub enum DeviceSortBy {
   Name,
   /// Sort by enabled, enabled devices first.
   Enabled,
+  /// Sort by live connection, connected devices first, then by
+  /// last seen (most recent first, never connected last).
+  Connected,
   /// Sort by creation time, newest first.
   CreatedAt,
   /// Sort by last update time, most recent first.

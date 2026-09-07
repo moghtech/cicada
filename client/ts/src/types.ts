@@ -3970,6 +3970,11 @@ export enum DeviceSortBy {
 	Name = "Name",
 	/** Sort by enabled, enabled devices first. */
 	Enabled = "Enabled",
+	/**
+	 * Sort by live connection, connected devices first, then by
+	 * last seen (most recent first, never connected last).
+	 */
+	Connected = "Connected",
 	/** Sort by creation time, newest first. */
 	CreatedAt = "CreatedAt",
 	/** Sort by last update time, most recent first. */

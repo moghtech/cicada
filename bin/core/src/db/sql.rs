@@ -683,8 +683,8 @@ pub fn restored_name(name: &str, attempt: u32) -> String {
 #[cfg(test)]
 mod tests {
   use cicada_client::entities::{
-    filesystem::FilesystemId, log::LogSortBy, node::NodeId,
-    user::UserSortBy,
+    device::DeviceSortBy, filesystem::FilesystemId, log::LogSortBy,
+    node::NodeId, user::UserSortBy,
   };
 
   use super::*;
@@ -726,6 +726,16 @@ mod tests {
     assert_eq!(
       Sort::api(LogSortBy::Method, Some(true)).order(),
       "method DESC, created_at DESC, id DESC"
+    );
+    // Device Connected: the derived column, natural desc, with
+    // a pre-directed last seen tiebreak.
+    assert_eq!(
+      Sort::api(DeviceSortBy::Connected, None).order(),
+      "connected DESC, last_seen_at DESC NULLS LAST, LOWER(name), name"
+    );
+    assert_eq!(
+      Sort::api(DeviceSortBy::Connected, Some(false)).order(),
+      "connected, last_seen_at DESC NULLS LAST, LOWER(name), name"
     );
     // The default sort is the listing's previous fixed ordering.
     assert_eq!(

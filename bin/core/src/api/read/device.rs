@@ -18,6 +18,7 @@ impl Resolve<ReadArgs> for ListDevices {
     client.admin_only()?;
     let mut devices = query::device::list_all_devices(
       &self.terms,
+      &registry::connected_ids(),
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
     )

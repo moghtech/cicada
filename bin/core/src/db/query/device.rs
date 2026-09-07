@@ -28,6 +28,15 @@ impl SortWhitelist for DeviceSortBy {
         tiebreak: &["LOWER(name)", "name"],
         natural_desc: true,
       },
+      // Live state, not a table column: the `connected` output
+      // column [list_all_devices] derives from the registry's id
+      // set. Within each group, most recently seen first, never
+      // connected last.
+      DeviceSortBy::Connected => SortKeys {
+        keys: &["connected"],
+        tiebreak: &["last_seen_at DESC NULLS LAST", "LOWER(name)", "name"],
+        natural_desc: true,
+      },
       DeviceSortBy::CreatedAt => SortKeys {
         keys: &["created_at", "id"],
         tiebreak: &[],
@@ -42,22 +51,32 @@ impl SortWhitelist for DeviceSortBy {
   }
 }
 
+/// `connected` is the live websocket registry's device id set
+/// (see `crate::ws::registry`), selected as a derived `connected`
+/// column so [DeviceSortBy::Connected] can order on it server
+/// side, across pages. Callers without live state (tests) pass an
+/// empty slice. The record mapper ignores the column: the read api
+/// overlays the full live state itself.
 pub async fn list_all_devices(
   terms: &[String],
+  connected: &[DeviceId],
   page: Page,
   sort: Sort<DeviceSortBy>,
 ) -> mogh_error::Result<Vec<DeviceRecord>> {
   let (limit, offset) = page.binds();
+  let connected = ids_uuid(connected)?;
   let order = sort.order();
-  let terms_sql = terms_clause("name", 3, terms);
+  let terms_sql = terms_clause("name", 4, terms);
   bind_terms(
     query_dyn(format!(
-      "SELECT * FROM devices WHERE TRUE{terms_sql}
+      "SELECT *, (id = ANY($3)) AS connected FROM devices
+       WHERE TRUE{terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
     ))
     .bind(limit)
-    .bind(offset),
+    .bind(offset)
+    .bind(connected),
     terms,
   )
   .fetch_all(pool())

@@ -14,7 +14,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use cicada_client::{
   api::ws::{ChangeEvent, CoreWsFrame, MountInfo, WsKick},
-  entities::device::DeviceRecord,
+  entities::device::{DeviceId, DeviceRecord},
 };
 use dashmap::DashMap;
 use tokio::sync::{Notify, mpsc};
@@ -285,6 +285,15 @@ pub fn get(device_id: &str) -> Option<Arc<DeviceConnection>> {
 /// Every live connection, for event fan-out.
 pub fn connections() -> Vec<Arc<DeviceConnection>> {
   REGISTRY.iter().map(|entry| entry.value().clone()).collect()
+}
+
+/// The ids of every connected device, for the read api's
+/// server side connected sort (`ListDevices`).
+pub fn connected_ids() -> Vec<DeviceId> {
+  REGISTRY
+    .iter()
+    .map(|entry| entry.value().device.id.clone())
+    .collect()
 }
 
 /// Whether no device is connected — lets the write dispatch skip

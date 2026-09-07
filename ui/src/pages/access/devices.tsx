@@ -78,13 +78,19 @@ export default function DevicesPage() {
             ),
           },
           {
-            // Live websocket state, not a database column: no
-            // server sort key, so not sortable.
+            // Live websocket state: the server derives the sort
+            // column from its connection registry, connected
+            // first, then most recently seen.
             header: ({ column }) => (
-              <SortableHeader column={column} title="Connection" />
+              <SortableHeader
+                column={column}
+                title="Connection"
+                sortDescFirst
+              />
             ),
+            id: Types.DeviceSortBy.Connected,
             accessorKey: "connected",
-            enableSorting: false,
+            sortDescFirst: true,
             cell: ({ row }) =>
               row.original.connected ? (
                 <Badge variant="light" color="green" size="sm" tt="none">

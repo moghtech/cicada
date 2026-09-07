@@ -826,13 +826,14 @@ pub(super) async fn sorting_suite() {
     &[
       DeviceSortBy::Name,
       DeviceSortBy::Enabled,
+      DeviceSortBy::Connected,
       DeviceSortBy::CreatedAt,
       DeviceSortBy::UpdatedAt,
     ],
     true,
     |sort, page| {
       Box::pin(async move {
-        query::device::list_all_devices(&[], page, sort)
+        query::device::list_all_devices(&[], &[], page, sort)
           .await
           .unwrap()
           .into_iter()
