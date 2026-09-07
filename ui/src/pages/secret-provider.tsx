@@ -31,6 +31,7 @@ import {
   TimestampRows,
 } from "@/components/record-details";
 import ResourceSelector from "@/components/resource-selector";
+import LogsSection from "@/components/logs-table";
 import SecretMappingsTable from "@/pages/environments/mappings";
 
 /** The record plus the write-only fields UpdateSecretProvider
@@ -260,6 +261,8 @@ export default function SecretProviderPage() {
             disabled={!isAdmin || archived}
             onSave={save}
           />
+
+          <LogsSection lock={{ target: provider.id }} />
         </EntityPage>
       )}
     </PageGuard>

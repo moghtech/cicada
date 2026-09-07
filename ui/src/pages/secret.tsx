@@ -20,6 +20,7 @@ import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
+import LogsSection from "@/components/logs-table";
 
 export default function SecretPage() {
   const { secret: _secret } = useParams() as {
@@ -219,6 +220,8 @@ export default function SecretPage() {
               <CheckpointTable target={{ type: "Secret", id: secret.id }} />
             </>
           )}
+
+          <LogsSection lock={{ target: secret.id }} />
         </EntityPage>
       )}
     </PageGuard>

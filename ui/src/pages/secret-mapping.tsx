@@ -36,6 +36,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import { TimestampRows } from "@/components/record-details";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
+import LogsSection from "@/components/logs-table";
 
 export default function SecretMappingPage() {
   const { secretMapping: _secretMapping } = useParams() as {
@@ -139,6 +140,8 @@ export default function SecretMappingPage() {
             onTest={isAdmin ? () => test({ id: mapping.id }) : undefined}
             testPending={testPending}
           />
+
+          <LogsSection lock={{ target: mapping.id }} />
         </EntityPage>
       )}
     </PageGuard>

@@ -2,6 +2,7 @@ import ConfirmDelete from "@/components/confirm-delete";
 import { AccessBadge, GroupPoliciesSection } from "@/components/group-policies";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
+import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Badge, Button, Group, Text } from "@mantine/core";
@@ -261,6 +262,8 @@ export default function DevicePage() {
               ],
             }}
           />
+
+          <LogsSection lock={{ actor: device.id }} />
         </EntityPage>
       )}
     </PageGuard>

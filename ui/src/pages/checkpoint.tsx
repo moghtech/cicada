@@ -20,6 +20,7 @@ import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
 import { useState } from "react";
 import CheckpointTable from "@/components/checkpoint-table";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
+import LogsSection from "@/components/logs-table";
 
 export default function CheckpointPage() {
   const { checkpoint: _checkpoint } = useParams() as {
@@ -308,6 +309,8 @@ export default function CheckpointPage() {
           )}
 
           <CheckpointTable target={checkpoint.target} />
+
+          <LogsSection lock={{ target: checkpoint.id }} />
         </EntityPage>
       )}
     </PageGuard>

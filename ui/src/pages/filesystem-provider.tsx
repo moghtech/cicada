@@ -35,6 +35,7 @@ import {
   TimestampRows,
 } from "@/components/record-details";
 import ResourceSelector from "@/components/resource-selector";
+import LogsSection from "@/components/logs-table";
 import { FilesystemsTable } from "@/pages/filesystems/filesystems";
 
 /** The record plus the write-only fields UpdateFilesystemProvider
@@ -287,6 +288,8 @@ export default function FilesystemProviderPage() {
             disabled={!isAdmin || archived}
             onSave={save}
           />
+
+          <LogsSection lock={{ target: provider.id }} />
         </EntityPage>
       )}
     </PageGuard>

@@ -29,6 +29,7 @@ import NodeBreadcrumbs from "@/components/node-breadcrumbs";
 import { useNodeContextMenu } from "@/components/node-context-menu";
 import { nodeDragSourceProps, nodeDropTargetProps } from "@/lib/node-drag";
 import { TablePagination } from "@/components/pagination";
+import LogsSection from "@/components/logs-table";
 import { keepPreviousData } from "@tanstack/react-query";
 
 /** Marks a pending "back to Local" in the filesystem config
@@ -148,6 +149,9 @@ const FolderPage = ({
   // an unfinished / failed filesystem key rotation, an unhealthy
   // state finished by saving the filesystem's key again.
   const unrotated = Number(filesystem?.unrotated_nodes ?? 0);
+  // The page's resource for the logs: the folder, or on the root page
+  // the filesystem itself (whose logs include every node's).
+  const logsTarget = node?.id ?? filesystem?.id;
   // Whether the source config rows show: the draft provider (an
   // explicit null in the update marks a pending "back to Local").
   const showGitSource =
@@ -510,6 +514,8 @@ const FolderPage = ({
           }}
         />
       )}
+
+      {logsTarget && <LogsSection lock={{ target: logsTarget }} />}
     </EntityPage>
   );
 };

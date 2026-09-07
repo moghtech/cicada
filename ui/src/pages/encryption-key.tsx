@@ -35,6 +35,7 @@ import { ReactNode, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import { RestoreButton, TimestampRows } from "@/components/record-details";
+import LogsSection from "@/components/logs-table";
 
 export default function EncryptionKeyPage() {
   const { encryptionKey: _encryptionKey } = useParams() as {
@@ -307,6 +308,8 @@ export default function EncryptionKeyPage() {
           {isAdmin && !archived && (
             <EncryptionKeyUsage encryptionKey={encryptionKey} usage={usage} />
           )}
+
+          <LogsSection lock={{ target: encryptionKey.id }} />
         </EntityPage>
       )}
     </PageGuard>

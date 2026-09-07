@@ -1,4 +1,5 @@
 import ConfirmDelete from "@/components/confirm-delete";
+import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { ActionIcon, Group, Text, TextInput } from "@mantine/core";
@@ -116,6 +117,8 @@ export default function OnboardingKeyPage() {
               redDisabled
             />
           </Group>
+
+          <LogsSection lock={{ actor: onboardingKey.id }} mt="md" />
         </EntityPage>
       )}
     </PageGuard>

@@ -1,6 +1,7 @@
 import ConfirmDelete from "@/components/confirm-delete";
 import { GroupPoliciesSection } from "@/components/group-policies";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import LogsSection from "@/components/logs-table";
 import {
   useInvalidate,
   useRead,
@@ -234,6 +235,8 @@ export default function UserPage() {
               ],
             }}
           />
+
+          <LogsSection lock={{ actor: user.id }} />
         </EntityPage>
       )}
     </PageGuard>

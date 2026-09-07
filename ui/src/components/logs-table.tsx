@@ -1,0 +1,504 @@
+import { keepPreviousData } from "@tanstack/react-query";
+import {
+  ColorIntention,
+  DataTable,
+  fmtUpperCamelcase,
+  SearchInput,
+  Section,
+  SectionProps,
+  SortableHeader,
+  StatusBadge,
+} from "mogh_ui";
+import {
+  Badge,
+  Group,
+  MantineStyleProps,
+  MultiSelect,
+  Text,
+  Tooltip,
+} from "@mantine/core";
+import { Types } from "cicada_client";
+import { useMemo, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
+import IdMultiSelector from "@/components/id-multi-selector";
+import { TablePagination } from "@/components/pagination";
+import { useRead, useUser } from "@/lib/hooks";
+import { useListPage } from "@/lib/list";
+import { ICONS } from "@/lib/icons";
+
+const OPERATION_COLORS: Record<Types.LogOperation, ColorIntention> = {
+  Read: "Neutral",
+  Create: "Good",
+  Update: "Unknown",
+  Archive: "Warning",
+  Delete: "Critical",
+};
+
+const ACTOR_ICONS: Record<Types.ClientType, typeof ICONS.User> = {
+  User: ICONS.User,
+  Device: ICONS.Device,
+  OnboardingKey: ICONS.OnboardingKey,
+};
+
+const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
+  Filesystem: ICONS.Filesystem,
+  Node: ICONS.File,
+  Secret: ICONS.Secret,
+  Environment: ICONS.Environment,
+  SecretProvider: ICONS.SecretProvider,
+  SecretMapping: ICONS.SecretMapping,
+  FilesystemProvider: ICONS.FilesystemProvider,
+  KeyProvider: ICONS.KeyProvider,
+  EncryptionKey: ICONS.EncryptionKey,
+  Checkpoint: ICONS.Checkpoint,
+  Policy: ICONS.Policy,
+  User: ICONS.User,
+  Device: ICONS.Device,
+  OnboardingKey: ICONS.OnboardingKey,
+  ApiKey: ICONS.Access,
+};
+
+/** Where a target links: the resource's own page. Targets without
+ * an id (creates recorded by name, failed finds) can't be routed —
+ * node targets fall back to their owning filesystem, the rest
+ * don't link. The resource may be deleted since; its page then
+ * 404s. */
+function targetLink(target: Types.LogTarget): string | undefined {
+  const { id, name, filesystem } = target;
+  switch (target.kind) {
+    case Types.LogTargetKind.Filesystem:
+      return id ? `/filesystems/${id}` : undefined;
+    case Types.LogTargetKind.Node:
+      return id
+        ? `/nodes/${id}`
+        : filesystem
+          ? `/filesystems/${filesystem}`
+          : undefined;
+    case Types.LogTargetKind.Secret:
+      return id ? `/secrets/${id}` : undefined;
+    case Types.LogTargetKind.Environment:
+      // GetEnvironment resolves by id or name, so either routes.
+      return id
+        ? `/environments/${id}`
+        : name
+          ? `/environments/${encodeURIComponent(name)}`
+          : undefined;
+    case Types.LogTargetKind.SecretProvider:
+      return id ? `/secret-providers/${id}` : undefined;
+    case Types.LogTargetKind.SecretMapping:
+      return id ? `/secret-mappings/${id}` : undefined;
+    case Types.LogTargetKind.FilesystemProvider:
+      return id ? `/filesystem-providers/${id}` : undefined;
+    case Types.LogTargetKind.KeyProvider:
+      return id ? `/key-providers/${id}` : undefined;
+    case Types.LogTargetKind.EncryptionKey:
+      return id ? `/encryption-keys/${id}` : undefined;
+    case Types.LogTargetKind.Checkpoint:
+      return id ? `/checkpoints/${id}` : undefined;
+    case Types.LogTargetKind.Policy:
+      return id ? `/policies/${id}` : undefined;
+    case Types.LogTargetKind.User:
+      return id ? `/users/${id}` : undefined;
+    case Types.LogTargetKind.Device:
+      return id ? `/devices/${id}` : undefined;
+    case Types.LogTargetKind.OnboardingKey:
+      return id ? `/onboarding-keys/${id}` : undefined;
+    // Api keys only appear on their owner's profile.
+    case Types.LogTargetKind.ApiKey:
+      return undefined;
+  }
+}
+
+/** Where an actor links: the user / device / onboarding key page. */
+function actorLink(actor: Types.LogActor): string {
+  switch (actor.kind) {
+    case Types.ClientType.User:
+      return `/users/${actor.id}`;
+    case Types.ClientType.Device:
+      return `/devices/${actor.id}`;
+    case Types.ClientType.OnboardingKey:
+      return `/onboarding-keys/${actor.id}`;
+  }
+}
+
+/** A multi-value filter synced to the url query (`?key=a,b`).
+ * Empty means no filter. */
+function useUrlList(key: string): [string[], (values: string[]) => void] {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const values = useMemo(
+    () => searchParams.get(key)?.split(",").filter(Boolean) ?? [],
+    [searchParams, key],
+  );
+  const setValues = (values: string[]) =>
+    setSearchParams(
+      (params) => {
+        if (values.length) {
+          params.set(key, values.join(","));
+        } else {
+          params.delete(key);
+        }
+        return params;
+      },
+      { replace: true },
+    );
+  return [values, setValues];
+}
+
+/** A multi-value filter: in the url query when `url`, otherwise
+ * component state (an embedded table must not leak its filters
+ * into the page's url, nor read another table's). */
+function useFilterList(
+  key: string,
+  url: boolean,
+): [string[], (values: string[]) => void] {
+  const urlList = useUrlList(key);
+  const localList = useState<string[]>([]);
+  return url ? urlList : localList;
+}
+
+const MULTI_SELECT_STYLES = {
+  pillsList: {
+    flexWrap: "nowrap" as const,
+    overflowX: "auto" as const,
+    scrollbarWidth: "none" as const,
+  },
+  pill: { flexShrink: 0 },
+  inputField: { width: 160 },
+};
+
+/**
+ * Pin the listing to one resource. The lock is applied as the
+ * request's actor / target filter and its selector is hidden; the
+ * remaining filters narrow within the locked set.
+ * - `actor`: the requests this user / device / onboarding key made.
+ * - `target`: the requests that read or changed this resource (a
+ *   filesystem's include its nodes).
+ */
+export type LogsLock = { actor: string } | { target: string };
+
+export interface LogsTableProps {
+  /** Persists the table sort; distinct per lock kind, since the
+   * columns differ. */
+  tableKey: string;
+  lock?: LogsLock;
+  /** Sync the filters with the url query (the logs page, so a
+   * filtered view can be linked). Default: component state. */
+  urlFilters?: boolean;
+  mah?: MantineStyleProps["mah"];
+}
+
+/** The audit log listing with its filter bar: the full logs page,
+ * or embedded on a resource page pinned to that resource. */
+export function LogsTable({
+  tableKey,
+  lock,
+  urlFilters = false,
+  mah,
+}: LogsTableProps) {
+  const lockedActor = lock && "actor" in lock ? lock.actor : undefined;
+  const lockedTarget = lock && "target" in lock ? lock.target : undefined;
+
+  const [operations, setOperations] = useFilterList("operations", urlFilters);
+  const [users, setUsers] = useFilterList("users", urlFilters);
+  const [devices, setDevices] = useFilterList("devices", urlFilters);
+  const [filesystems, setFilesystems] = useFilterList(
+    "filesystems",
+    urlFilters,
+  );
+  const [kinds, setKinds] = useFilterList("kinds", urlFilters);
+
+  const actors = useMemo(
+    () => (lockedActor ? [lockedActor] : [...users, ...devices]),
+    [lockedActor, users, devices],
+  );
+  const targets = useMemo(
+    () => (lockedTarget ? [lockedTarget] : filesystems),
+    [lockedTarget, filesystems],
+  );
+
+  const { search, setSearch, page, setPage, params, tableSortProps } =
+    useListPage({
+      tableKey,
+      sortKeys: Object.values(Types.LogSortBy),
+      deps: [operations, actors, targets, kinds],
+    });
+  const { data } = useRead(
+    "ListLogs",
+    {
+      operations: operations as Types.LogOperation[],
+      actors,
+      targets,
+      target_kinds: kinds as Types.LogTargetKind[],
+      ...params,
+    },
+    { placeholderData: keepPreviousData },
+  );
+
+  // Memoized on the (debounced) query result: search keystrokes
+  // re-render the page, but the table only re-renders when the
+  // rows change.
+  const Table = useMemo(
+    () => (
+      <DataTable
+        tableKey={tableKey}
+        mah={mah}
+        data={data ?? []}
+        {...tableSortProps}
+        columns={[
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Time" sortDescFirst />
+            ),
+            id: Types.LogSortBy.CreatedAt,
+            accessorKey: "created_at",
+            sortDescFirst: true,
+            cell: ({ row }) => (
+              <Group gap="xs" wrap="nowrap">
+                <Text fz="sm">
+                  {new Date(row.original.created_at).toLocaleString()}
+                </Text>
+                {row.original.count > 1 && (
+                  <Tooltip
+                    label={`${row.original.count} requests, latest at ${new Date(
+                      row.original.updated_at,
+                    ).toLocaleString()}`}
+                    openDelay={200}
+                  >
+                    <Badge variant="light" color="gray">
+                      ×{row.original.count}
+                    </Badge>
+                  </Tooltip>
+                )}
+              </Group>
+            ),
+          },
+          {
+            header: "Operation",
+            accessorKey: "operation",
+            cell: ({ row }) => (
+              <StatusBadge
+                variant="light"
+                color={
+                  row.original.error
+                    ? "red"
+                    : OPERATION_COLORS[row.original.operation]
+                }
+                intent={
+                  row.original.error
+                    ? "Critical"
+                    : OPERATION_COLORS[row.original.operation]
+                }
+                text={row.original.operation}
+              />
+            ),
+          },
+          {
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Method" />
+            ),
+            id: Types.LogSortBy.Method,
+            accessorKey: "method",
+            cell: ({ row }) => (
+              <Text ff="monospace" fz="sm">
+                {row.original.method}
+              </Text>
+            ),
+          },
+          {
+            id: "target",
+            header: "Target",
+            accessorFn: (log) => log.target?.name ?? log.target?.id ?? "",
+            cell: ({ row }) => {
+              const target = row.original.target;
+              if (!target) {
+                return (
+                  <Text c="dimmed" fz="sm">
+                    —
+                  </Text>
+                );
+              }
+              const Icon = TARGET_ICONS[target.kind];
+              const link = targetLink(target);
+              return (
+                <Tooltip
+                  label={`${target.kind}${target.id ? ` (${target.id})` : ""}`}
+                  openDelay={500}
+                >
+                  <Group
+                    gap="xs"
+                    wrap="nowrap"
+                    w="fit-content"
+                    className={link ? "hover-underline" : undefined}
+                    renderRoot={
+                      link
+                        ? (props) => <Link to={link} {...props} />
+                        : undefined
+                    }
+                  >
+                    <Icon size="1rem" />
+                    <Text
+                      className="text-ellipsis"
+                      maw={{ base: 150, lg: 250 }}
+                    >
+                      {target.name ?? target.id}
+                    </Text>
+                  </Group>
+                </Tooltip>
+              );
+            },
+          },
+          // Pinned to an actor, every row's actor is the page's:
+          // the column would only repeat its name.
+          ...(lockedActor
+            ? []
+            : [
+                {
+                  id: "actor",
+                  header: "Actor",
+                  accessorFn: (log: Types.LogRecord) => log.actor.name,
+                  cell: ({ row }: { row: { original: Types.LogRecord } }) => {
+                    const Icon = ACTOR_ICONS[row.original.actor.kind];
+                    const link = actorLink(row.original.actor);
+                    return (
+                      <Tooltip label={row.original.actor.id} openDelay={500}>
+                        <Group
+                          gap="0.5rem"
+                          wrap="nowrap"
+                          w="fit-content"
+                          className="hover-underline"
+                          renderRoot={(props) => <Link to={link} {...props} />}
+                        >
+                          <Icon size="1rem" />
+                          <Text>{row.original.actor.name}</Text>
+                        </Group>
+                      </Tooltip>
+                    );
+                  },
+                },
+              ]),
+          {
+            id: "status",
+            header: "Status",
+            accessorFn: (log) => log.error ?? "",
+            cell: ({ row }) =>
+              row.original.error ? (
+                <Tooltip
+                  label={row.original.error}
+                  maw={400}
+                  multiline
+                  openDelay={200}
+                >
+                  <StatusBadge text="Error" intent="Critical" />
+                </Tooltip>
+              ) : (
+                <StatusBadge text="OK" intent="Good">
+                  OK
+                </StatusBadge>
+              ),
+          },
+        ]}
+      />
+    ),
+    [data, tableSortProps, tableKey, mah, lockedActor],
+  );
+
+  return (
+    <>
+      <Group>
+        <MultiSelect
+          data={Object.values(Types.LogOperation)
+            .toSorted()
+            .map((value) => ({
+              value,
+              label: fmtUpperCamelcase(value),
+            }))}
+          value={operations}
+          onChange={setOperations}
+          placeholder="All operations"
+          clearable
+          styles={MULTI_SELECT_STYLES}
+          maw={{ base: "100%", xs: 300 }}
+        />
+        {!lockedActor && (
+          <>
+            <IdMultiSelector
+              type="User"
+              value={users}
+              onChange={setUsers}
+              placeholder="All users"
+              maw={{ base: "100%", xs: 300 }}
+            />
+            <IdMultiSelector
+              type="Device"
+              value={devices}
+              onChange={setDevices}
+              placeholder="All devices"
+              maw={{ base: "100%", xs: 300 }}
+            />
+          </>
+        )}
+        {!lockedTarget && (
+          <IdMultiSelector
+            type="Filesystem"
+            value={filesystems}
+            onChange={setFilesystems}
+            placeholder="All filesystems"
+            maw={{ base: "100%", xs: 300 }}
+          />
+        )}
+        <MultiSelect
+          data={Object.values(Types.LogTargetKind)
+            .toSorted()
+            .map((value) => ({
+              value,
+              label: fmtUpperCamelcase(value),
+            }))}
+          value={kinds}
+          onChange={setKinds}
+          placeholder="All target kinds"
+          searchable
+          clearable
+          styles={MULTI_SELECT_STYLES}
+          maw={{ base: "100%", xs: 300 }}
+        />
+        <SearchInput value={search} onSearch={setSearch} />
+
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
+      {Table}
+    </>
+  );
+}
+
+export interface LogsSectionProps extends SectionProps {
+  lock: LogsLock;
+}
+
+/**
+ * The logs of one resource, as a section of its page. The listing
+ * is admin only (`ListLogs`), so the section renders nothing for
+ * other users rather than an erroring table.
+ */
+export default function LogsSection({ lock, ...props }: LogsSectionProps) {
+  const isAdmin = useUser().data?.admin ?? false;
+  if (!isAdmin) return null;
+  const byActor = "actor" in lock;
+  return (
+    <Section
+      title="Logs"
+      icon={<ICONS.Log size="1.2rem" />}
+      description={
+        byActor
+          ? "Every request this client made, newest first. Filter by operation, filesystem, target kind or search within them."
+          : "Every request that read or changed this resource, newest first. Filter by operation, actor, target kind or search within them."
+      }
+      {...props}
+    >
+      <LogsTable
+        tableKey={byActor ? "logs-actor-table-v1" : "logs-target-table-v1"}
+        lock={lock}
+        mah="max(250px, calc(100vh - 400px))"
+      />
+    </Section>
+  );
+}

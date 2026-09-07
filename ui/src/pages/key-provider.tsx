@@ -29,6 +29,7 @@ import {
   TimestampRows,
 } from "@/components/record-details";
 import ResourceSelector from "@/components/resource-selector";
+import LogsSection from "@/components/logs-table";
 import { EncryptionKeysTable } from "@/pages/encryption/keys";
 
 /** The record plus the write-only fields UpdateKeyProvider takes,
@@ -295,6 +296,8 @@ export default function KeyProviderPage() {
             disabled={!isAdmin || archived}
             onSave={save}
           />
+
+          <LogsSection lock={{ target: provider.id }} />
         </EntityPage>
       )}
     </PageGuard>

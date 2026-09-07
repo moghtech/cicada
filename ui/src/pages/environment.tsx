@@ -15,6 +15,7 @@ import ConfirmDelete from "@/components/confirm-delete";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import InfoRow from "@/components/info-row";
+import LogsSection from "@/components/logs-table";
 import SecretsTable from "@/pages/environments/secrets";
 import SecretMappingsTable from "@/pages/environments/mappings";
 import { useState } from "react";
@@ -130,6 +131,8 @@ export default function EnvironmentPage() {
             }
             saving={updatePending}
           />
+
+          <LogsSection lock={{ target: environment.id }} mt="md" />
         </EntityPage>
       )}
     </PageGuard>

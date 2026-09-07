@@ -36,6 +36,7 @@ import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
 import EnvironmentNameMultiSelector from "@/components/environment-name-multi-selector";
 import NodeBreadcrumbs from "@/components/node-breadcrumbs";
+import LogsSection from "@/components/logs-table";
 
 /**
  * View model for the file Config component.
@@ -488,6 +489,8 @@ export default function FilePage({
           }}
         />
       )}
+
+      {node && <LogsSection lock={{ target: node.id }} />}
     </EntityPage>
   );
 }

@@ -1,6 +1,7 @@
 import ConfirmDelete from "@/components/confirm-delete";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import IdMultiSelector from "@/components/id-multi-selector";
+import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { useLocalStorage } from "@mantine/hooks";
@@ -198,6 +199,8 @@ export default function PolicyPage() {
               ],
             }}
           />
+
+          <LogsSection lock={{ target: policy.id }} />
         </EntityPage>
       )}
     </PageGuard>
