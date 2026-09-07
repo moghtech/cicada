@@ -15,6 +15,7 @@ import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { CircleCheckBig, Plus } from "lucide-react";
 import { useState } from "react";
+import GroupMultiSelector from "@/components/group-multi-selector";
 
 export default function CreateOnboardingKey() {
   const [opened, { open, close, toggle }] = useDisclosure(false);
@@ -24,7 +25,7 @@ export default function CreateOnboardingKey() {
       opened={opened}
       position="bottom-start"
       offset={16}
-      width="400"
+      width="500"
       onChange={toggle}
       trapFocus
     >
@@ -84,15 +85,17 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
   const form = useForm<{
     name: string;
     expires: ExpiresOptions;
-    private_key: string;
+    groups: string[];
     cidr_whitelist: string[];
+    private_key: string;
   }>({
     mode: "uncontrolled",
     initialValues: {
       name: "",
       expires: "1 day",
-      private_key: "",
+      groups: [],
       cidr_whitelist: [],
+      private_key: "",
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
@@ -158,17 +161,24 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
         comboboxProps={{ withinPortal: false }}
         key={form.key("expires")}
       />
+
+      <GroupMultiSelector
+        {...form.getInputProps("groups")}
+        label="Groups"
+        comboboxProps={{ withinPortal: false }}
+        key={form.key("groups")}
+      />
+      <CidrWhitelistInput
+        {...form.getInputProps("cidr_whitelist")}
+        label="Source IP whitelist"
+        description="CIDR ranges or ips the key may onboard devices from. Empty allows all ips."
+        key={form.key("cidr_whitelist")}
+      />
       <TextInput
         {...form.getInputProps("private_key")}
         label="Pre-existing Key (Optional)"
         placeholder="Enter key"
         key={form.key("private_key")}
-      />
-      <CidrWhitelistInput
-        {...form.getInputProps("cidr_whitelist")}
-        label="Source IP whitelist"
-        description="CIDR ranges or ips the key may onboard devices from; onboarded devices inherit it unless they declare their own. Empty allows all ips."
-        key={form.key("cidr_whitelist")}
       />
       <Button
         leftSection={<Plus size="1rem" />}

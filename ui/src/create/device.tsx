@@ -6,6 +6,7 @@ import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 
 export default function CreateDevice() {
   const [opened, { open, close, toggle }] = useDisclosure(false);
@@ -15,7 +16,7 @@ export default function CreateDevice() {
       opened={opened}
       position="bottom-start"
       offset={16}
-      width="400"
+      width="500"
       onChange={toggle}
       trapFocus
     >
@@ -47,13 +48,20 @@ function CreateDeviceForm({ close }: { close: () => void }) {
       close();
     },
   });
-  const form = useForm({
+  const form = useForm<{
+    name: string;
+    enabled: boolean;
+    groups: string[];
+    cidr_whitelist: string[];
+    public_key: string;
+  }>({
     mode: "uncontrolled",
     initialValues: {
       name: "",
-      public_key: "",
       enabled: true,
-      groups: [] as string[],
+      groups: [],
+      cidr_whitelist: [],
+      public_key: "",
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
@@ -88,6 +96,12 @@ function CreateDeviceForm({ close }: { close: () => void }) {
         label="Groups"
         comboboxProps={{ withinPortal: false }}
         key={form.key("groups")}
+      />
+      <CidrWhitelistInput
+        {...form.getInputProps("cidr_whitelist")}
+        label="Source IP whitelist"
+        description="CIDR ranges or ips device may connect from. Empty allows all ips."
+        key={form.key("cidr_whitelist")}
       />
       <Button
         leftSection={<Plus size="1rem" />}

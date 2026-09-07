@@ -1,3 +1,4 @@
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
@@ -23,7 +24,7 @@ export default function CreateUser() {
       opened={opened}
       position="bottom-start"
       offset={16}
-      width="400"
+      width="500"
       onChange={toggle}
       trapFocus
     >
@@ -60,6 +61,7 @@ function CreateUserForm({ close }: { close: () => void }) {
       password: "",
       passwordConfirm: "",
       groups: [],
+      cidr_whitelist: [],
       admin: false,
       super_admin: false,
       enabled: true,
@@ -107,6 +109,12 @@ function CreateUserForm({ close }: { close: () => void }) {
         label="Groups"
         comboboxProps={{ withinPortal: false }}
         key={form.key("groups")}
+      />
+      <CidrWhitelistInput
+        {...form.getInputProps("cidr_whitelist")}
+        label="Source IP whitelist"
+        description="CIDR ranges or ips the user may access Cicada from. Empty allows all ips."
+        key={form.key("cidr_whitelist")}
       />
       <Group justify="space-between">
         <Text>Admin</Text>
