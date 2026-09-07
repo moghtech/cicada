@@ -1829,6 +1829,21 @@ export enum LogTargetKind {
 }
 
 /**
+ * An environment a file read interpolated, see
+ * [LogTarget::environments]. The name is the request's (a
+ * snapshot: records outlive the environment and survive
+ * renames); the id is resolved at record time, and is missing
+ * when no active environment had the name — a non admin request
+ * naming one fails with the attempt recorded, an admin's skips it.
+ */
+export interface LogEnvironment {
+	/** The environment id, when an active environment had the name. */
+	id?: EnvironmentId;
+	/** The environment name as the request gave it. */
+	name: string;
+}
+
+/**
  * The resource an audited request addressed. At least one of
  * `id` / `name` is set: requests referencing a resource by id
  * carry the id, requests referencing one by name carry the name.
@@ -1836,7 +1851,9 @@ export enum LogTargetKind {
  * the response. Node
  * targets also carry their owning filesystem, which the ListLogs
  * `targets` filter matches — filtering by a filesystem surfaces
- * all activity on its nodes.
+ * all activity on its nodes — and, for interpolated file reads,
+ * the environments whose secrets were interpolated into the
+ * contents (the `targets` filter matches those too).
  */
 export interface LogTarget {
 	/** The kind of resource. */
@@ -1847,6 +1864,13 @@ export interface LogTarget {
 	name?: string;
 	/** The owning filesystem, for node targets. */
 	filesystem?: FilesystemId;
+	/**
+	 * The environments interpolated into the contents, in the
+	 * order the request applied them (later environments win on
+	 * name collisions). Only set on interpolated file reads; a
+	 * plain read (or any write) carries none.
+	 */
+	environments: LogEnvironment[];
 }
 
 /**
@@ -1858,8 +1882,9 @@ export interface LogTarget {
  * info lookups, version, counts, search) and folder reads are
  * not recorded. Node reads target the individual node, however the
  * request referenced it (id, inode, parent + name, or path), and
- * carry the owning filesystem on the target. Requests addressing
- * several resources (batch deletes) produce one record per
+ * carry the owning filesystem on the target; interpolated file
+ * reads also carry the environments interpolated in. Requests
+ * addressing several resources (batch deletes) produce one record per
  * resource, so filtering by a target surfaces every operation
  * that touched it. Repeated successful reads of the same resource
  * by the same client within a dedupe window collapse into one record
@@ -4301,7 +4326,9 @@ export interface ListLogs {
 	/**
 	 * Only list logs targeting these resources, as ids of any
 	 * resource type. A filesystem id also matches the records of
-	 * its nodes (via the target's owning filesystem).
+	 * its nodes (via the target's owning filesystem), and an
+	 * environment id also matches the file reads interpolated
+	 * with it (via the target's environments).
 	 * Empty: all targets.
 	 */
 	targets?: string[];

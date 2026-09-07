@@ -8,6 +8,8 @@
 //! task and never fails the request: a failure to record is logged
 //! and dropped.
 
+use std::collections::HashMap;
+
 use cicada_client::{
   api::read::{FindNode, FindNodeWithPath},
   entities::{
@@ -23,9 +25,10 @@ use crate::{
   auth::middleware::Client,
   config::core_config,
   db::query::{
+    environment::resolve_environment_names,
     log::{
-      CreateLogQuery, create_log, node_audit_info, prune_logs_before,
-      target_archived, target_name,
+      AuditEnvironment, CreateLogQuery, create_log, node_audit_info,
+      prune_logs_before, target_archived, target_name,
     },
     node as node_query,
   },
@@ -103,6 +106,13 @@ pub struct AuditTarget {
   /// filesystem target filter surfaces them. Filled by enrichment
   /// for id referenced nodes.
   filesystem: Option<Uuid>,
+  /// The environments an interpolated file read applied, by name
+  /// as the request gave them (in order). Resolved to ids by
+  /// enrichment; see [AuditTarget::interpolating].
+  environments: Vec<String>,
+  /// [environments](Self::environments) resolved, set by
+  /// enrichment.
+  resolved_environments: Vec<AuditEnvironment>,
 }
 
 impl AuditTarget {
@@ -119,6 +129,8 @@ impl AuditTarget {
       operation: None,
       locator: None,
       filesystem: None,
+      environments: Vec::new(),
+      resolved_environments: Vec::new(),
     })
   }
 
@@ -142,6 +154,8 @@ impl AuditTarget {
       operation: None,
       locator: None,
       filesystem: None,
+      environments: Vec::new(),
+      resolved_environments: Vec::new(),
     })
   }
 
@@ -158,6 +172,8 @@ impl AuditTarget {
       operation: None,
       locator: None,
       filesystem: filesystem.to_u128().ok().map(Uuid::from_u128),
+      environments: Vec::new(),
+      resolved_environments: Vec::new(),
     })
   }
 
@@ -165,14 +181,43 @@ impl AuditTarget {
   /// FindNodeWithPath), resolved to the node row when the record
   /// is written.
   pub fn node(locator: NodeLocator) -> Option<AuditTarget> {
-    Some(AuditTarget {
-      kind: LogTargetKind::Node,
-      id: None,
-      name: None,
-      operation: None,
-      locator: Some(locator),
-      filesystem: None,
-    })
+    let (interpolated, environments) = match &locator {
+      NodeLocator::Find(r) => {
+        (r.interpolated, r.environments.clone())
+      }
+      NodeLocator::Path(r) => {
+        (r.interpolated, r.environments.clone())
+      }
+    };
+    Some(
+      AuditTarget {
+        kind: LogTargetKind::Node,
+        id: None,
+        name: None,
+        operation: None,
+        locator: Some(locator),
+        filesystem: None,
+        environments: Vec::new(),
+        resolved_environments: Vec::new(),
+      }
+      .interpolating(interpolated, &environments),
+    )
+  }
+
+  /// Records the environments a file read interpolates into the
+  /// contents (the node reads' `interpolated` + `environments`
+  /// parameters), so the trail shows whose secrets a read
+  /// revealed. Without `interpolated` the server ignores the
+  /// list, and so does the record.
+  pub fn interpolating(
+    mut self,
+    interpolated: bool,
+    environments: &[String],
+  ) -> AuditTarget {
+    if interpolated {
+      self.environments = environments.to_vec();
+    }
+    self
   }
 }
 
@@ -256,7 +301,7 @@ pub fn record(
     // A request addressing no particular resource still gets one
     // (target-less) record.
     let targets = if targets.is_empty() {
-      vec![(operation, None, None, None, None)]
+      vec![(operation, None, None, None, None, Vec::new())]
     } else {
       targets
         .into_iter()
@@ -267,6 +312,7 @@ pub fn record(
             target.id,
             target.name,
             target.filesystem,
+            target.resolved_environments,
           )
         })
         .collect()
@@ -277,6 +323,7 @@ pub fn record(
       target_id,
       target_name,
       target_filesystem,
+      target_environments,
     ) in targets
     {
       let create = CreateLogQuery {
@@ -289,6 +336,7 @@ pub fn record(
         target_id,
         target_name,
         target_filesystem,
+        target_environments,
         error: error.clone(),
         read_dedupe_disabled: core_config()
           .audit_read_dedupe_disabled,
@@ -310,7 +358,11 @@ pub fn record(
 /// node rather than just the filesystem. Node targets get their
 /// owning filesystem filled in (`target_filesystem`), which the
 /// ListLogs target filter matches — filtering by a filesystem
-/// surfaces the operations on its nodes without extra rows.
+/// surfaces the operations on its nodes without extra rows. The
+/// environments an interpolated read applied resolve from the
+/// request's names to ids (the same active-only lookup the read
+/// itself used), keeping the names as snapshots; a name no active
+/// environment has stays name-only.
 ///
 /// Returns None when the request read a folder: folder reads carry
 /// no file contents and are not recorded at all.
@@ -409,6 +461,38 @@ pub(crate) async fn enrich(
         );
       }
     }
+  }
+  for target in &mut targets {
+    if target.environments.is_empty() {
+      continue;
+    }
+    let by_name =
+      match resolve_environment_names(&target.environments).await {
+        Ok(environments) => environments
+          .into_iter()
+          .filter_map(|environment| {
+            let id = environment.id.to_u128().ok()?;
+            Some((environment.name, Uuid::from_u128(id)))
+          })
+          .collect::<HashMap<_, _>>(),
+        // Still worth the record: the names alone say which
+        // environments the read applied.
+        Err(e) => {
+          error!(
+            "Failed to enrich audit log target environments: {:#}",
+            e.error
+          );
+          HashMap::new()
+        }
+      };
+    target.resolved_environments =
+      std::mem::take(&mut target.environments)
+        .into_iter()
+        .map(|name| AuditEnvironment {
+          id: by_name.get(&name).copied(),
+          name,
+        })
+        .collect();
   }
   Some(targets)
 }

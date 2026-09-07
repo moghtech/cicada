@@ -14,6 +14,7 @@ import {
   Group,
   MantineStyleProps,
   MultiSelect,
+  Stack,
   Text,
   Tooltip,
 } from "@mantine/core";
@@ -109,6 +110,52 @@ function targetLink(target: Types.LogTarget): string | undefined {
   }
 }
 
+/** The environments an interpolated file read applied, in the
+ * order the request gave them (later ones win on name collisions),
+ * under the target. Each links to its environment when the name
+ * resolved to an active one at record time; a name that did not
+ * (and so interpolated nothing) renders dimmed. */
+function EnvironmentBadges({
+  environments,
+}: {
+  environments: Types.LogEnvironment[];
+}) {
+  if (!environments.length) return null;
+  return (
+    <Group gap={4} wrap="nowrap">
+      <ICONS.Environment size="0.8rem" />
+      {environments.map((environment, i) => (
+        <Tooltip
+          key={i}
+          label={
+            environment.id
+              ? `Environment (${environment.id})`
+              : "No active environment had this name"
+          }
+          openDelay={500}
+        >
+          <Badge
+            variant="light"
+            color={environment.id ? undefined : "gray"}
+            size="sm"
+            tt="none"
+            className={environment.id ? "hover-underline" : undefined}
+            renderRoot={
+              environment.id
+                ? (props) => (
+                    <Link to={`/environments/${environment.id}`} {...props} />
+                  )
+                : undefined
+            }
+          >
+            {environment.name}
+          </Badge>
+        </Tooltip>
+      ))}
+    </Group>
+  );
+}
+
 /** Where an actor links: the user / device / onboarding key page. */
 function actorLink(actor: Types.LogActor): string {
   switch (actor.kind) {
@@ -172,7 +219,8 @@ const MULTI_SELECT_STYLES = {
  * remaining filters narrow within the locked set.
  * - `actor`: the requests this user / device / onboarding key made.
  * - `target`: the requests that read or changed this resource (a
- *   filesystem's include its nodes).
+ *   filesystem's include its nodes, an environment's the file
+ *   reads interpolated with it).
  */
 export type LogsLock = { actor: string } | { target: string };
 
@@ -205,15 +253,21 @@ export function LogsTable({
     "filesystems",
     urlFilters,
   );
+  const [environments, setEnvironments] = useFilterList(
+    "environments",
+    urlFilters,
+  );
   const [kinds, setKinds] = useFilterList("kinds", urlFilters);
 
   const actors = useMemo(
     () => (lockedActor ? [lockedActor] : [...users, ...devices]),
     [lockedActor, users, devices],
   );
+  // An environment target matches the file reads interpolated
+  // with it, next to its own records.
   const targets = useMemo(
-    () => (lockedTarget ? [lockedTarget] : filesystems),
-    [lockedTarget, filesystems],
+    () => (lockedTarget ? [lockedTarget] : [...filesystems, ...environments]),
+    [lockedTarget, filesystems, environments],
   );
 
   const { search, setSearch, page, setPage, params, tableSortProps } =
@@ -320,30 +374,33 @@ export function LogsTable({
               const Icon = TARGET_ICONS[target.kind];
               const link = targetLink(target);
               return (
-                <Tooltip
-                  label={`${target.kind}${target.id ? ` (${target.id})` : ""}`}
-                  openDelay={500}
-                >
-                  <Group
-                    gap="xs"
-                    wrap="nowrap"
-                    w="fit-content"
-                    className={link ? "hover-underline" : undefined}
-                    renderRoot={
-                      link
-                        ? (props) => <Link to={link} {...props} />
-                        : undefined
-                    }
+                <Stack gap={4}>
+                  <Tooltip
+                    label={`${target.kind}${target.id ? ` (${target.id})` : ""}`}
+                    openDelay={500}
                   >
-                    <Icon size="1rem" />
-                    <Text
-                      className="text-ellipsis"
-                      maw={{ base: 150, lg: 250 }}
+                    <Group
+                      gap="xs"
+                      wrap="nowrap"
+                      w="fit-content"
+                      className={link ? "hover-underline" : undefined}
+                      renderRoot={
+                        link
+                          ? (props) => <Link to={link} {...props} />
+                          : undefined
+                      }
                     >
-                      {target.name ?? target.id}
-                    </Text>
-                  </Group>
-                </Tooltip>
+                      <Icon size="1rem" />
+                      <Text
+                        className="text-ellipsis"
+                        maw={{ base: 150, lg: 250 }}
+                      >
+                        {target.name ?? target.id}
+                      </Text>
+                    </Group>
+                  </Tooltip>
+                  <EnvironmentBadges environments={target.environments} />
+                </Stack>
               );
             },
           },
@@ -438,13 +495,22 @@ export function LogsTable({
           </>
         )}
         {!lockedTarget && (
-          <IdMultiSelector
-            type="Filesystem"
-            value={filesystems}
-            onChange={setFilesystems}
-            placeholder="All filesystems"
-            maw={{ base: "100%", xs: 300 }}
-          />
+          <>
+            <IdMultiSelector
+              type="Filesystem"
+              value={filesystems}
+              onChange={setFilesystems}
+              placeholder="All filesystems"
+              maw={{ base: "100%", xs: 300 }}
+            />
+            <IdMultiSelector
+              type="Environment"
+              value={environments}
+              onChange={setEnvironments}
+              placeholder="All environments"
+              maw={{ base: "100%", xs: 300 }}
+            />
+          </>
         )}
         <MultiSelect
           data={Object.values(Types.LogTargetKind)
@@ -490,7 +556,7 @@ export default function LogsSection({ lock, ...props }: LogsSectionProps) {
       description={
         byActor
           ? "Every request this client made, newest first. Filter by operation, filesystem, target kind or search within them."
-          : "Every request that read or changed this resource, newest first. Filter by operation, actor, target kind or search within them."
+          : "Every request that read or changed this resource, newest first (a filesystem's include its files, an environment's the file reads interpolated with it). Filter by operation, actor, target kind or search within them."
       }
       {...props}
     >

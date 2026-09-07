@@ -16,6 +16,7 @@ Each record carries:
 - **Method** — the request, eg. `CreateSecret` or `VaultKvRead`.
 - **Actor** — the user, device, or onboarding key that made the request, with its name snapshotted at request time, so records outlive the actor and survive renames.
 - **Target** — the resource addressed, by id and a name snapshot. Requests addressing several resources (batch deletes and restores) produce one record per resource. File reads always target the individual file, however the request referenced it (id, inode, parent + name, or path), and carry the owning filesystem — so filtering by a filesystem surfaces the operations on its files too.
+- **Environments** — on interpolated file reads, the environments whose secrets were interpolated into the contents, in the order the request applied them (later environments win on name collisions), each with a name snapshot and the id it resolved to. A read interpolated with different environments reveals different secrets, so it records apart from the plain read and from other environment sets. Filtering by an environment surfaces the file reads interpolated with it alongside its own records.
 
 ## Read dedupe
 
@@ -31,7 +32,7 @@ The task runs once at startup and then hourly, deleting in batches of 10,000 row
 
 ## Viewing the trail
 
-The logs are **admin-only**, in the **Logs** tab of the Access page in the UI, or over the `ListLogs` API. Both filter by operation, actor, target, and target kind, with term search over the method, actor name, and target name, and the usual [pagination and sorting](./ecosystem/api.md#pagination-search-and-sorting) (`sort_by`: `CreatedAt`, the default, most recent first, or `Method`).
+The logs are **admin-only**, in the **Logs** tab of the Access page in the UI, or over the `ListLogs` API. Both filter by operation, actor, target (a filesystem matching its files, an environment the file reads interpolated with it), and target kind, with term search over the method, actor name, and target name, and the usual [pagination and sorting](./ecosystem/api.md#pagination-search-and-sorting) (`sort_by`: `CreatedAt`, the default, most recent first, or `Method`).
 
 ```bash
 curl https://cicada.example.com/read \

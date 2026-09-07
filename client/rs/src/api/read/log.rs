@@ -43,7 +43,9 @@ pub struct ListLogs {
   pub actors: Vec<String>,
   /// Only list logs targeting these resources, as ids of any
   /// resource type. A filesystem id also matches the records of
-  /// its nodes (via the target's owning filesystem).
+  /// its nodes (via the target's owning filesystem), and an
+  /// environment id also matches the file reads interpolated
+  /// with it (via the target's environments).
   /// Empty: all targets.
   #[serde(default)]
   pub targets: Vec<String>,

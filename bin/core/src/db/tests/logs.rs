@@ -26,6 +26,7 @@ pub(super) async fn logs_suite() {
     target_id: None,
     target_name: None,
     target_filesystem: None,
+    target_environments: Vec::new(),
     read_dedupe_disabled: false,
     error: None,
   })
@@ -42,6 +43,7 @@ pub(super) async fn logs_suite() {
     target_id: None,
     target_name: Some(String::from("db-password")),
     target_filesystem: None,
+    target_environments: Vec::new(),
     read_dedupe_disabled: false,
     error: None,
   })
@@ -58,6 +60,7 @@ pub(super) async fn logs_suite() {
     target_id: Some(filesystem),
     target_name: None,
     target_filesystem: None,
+    target_environments: Vec::new(),
     read_dedupe_disabled: false,
     error: None,
   })
@@ -74,6 +77,7 @@ pub(super) async fn logs_suite() {
     target_id: Some(secret),
     target_name: None,
     target_filesystem: None,
+    target_environments: Vec::new(),
     read_dedupe_disabled: false,
     error: Some(String::from("secret is in use")),
   })
@@ -276,6 +280,7 @@ pub(super) async fn logs_suite() {
         target_id: Some(node),
         target_name: Some(String::from("notes.txt")),
         target_filesystem: Some(filesystem),
+        target_environments: Vec::new(),
         read_dedupe_disabled: false,
         error: error.map(String::from),
       })
@@ -312,6 +317,7 @@ pub(super) async fn logs_suite() {
       target_id: Some(node),
       target_name: Some(String::from("notes.txt")),
       target_filesystem: Some(filesystem),
+      target_environments: Vec::new(),
       read_dedupe_disabled: true,
       error: None,
     })
@@ -333,6 +339,7 @@ pub(super) async fn logs_suite() {
       target_id: Some(node),
       target_name: Some(String::from("notes.txt")),
       target_filesystem: Some(filesystem),
+      target_environments: Vec::new(),
       read_dedupe_disabled: false,
       error: None,
     })
@@ -370,6 +377,157 @@ pub(super) async fn logs_suite() {
     read.target.as_ref().unwrap().filesystem.as_ref().unwrap();
   assert!(fs_ref.0.starts_with("fs_"), "{}", fs_ref.0);
   assert_eq!(decode_any(&fs_ref.0).unwrap(), filesystem.as_u128());
+
+  // Interpolated file reads carry the environments applied, in
+  // request order, each with the name snapshot and the resolved
+  // id (None when no active environment had the name). The
+  // environment set is part of the dedupe key: the same file read
+  // with different environments reveals different secrets, so it
+  // records apart from the plain read and from other sets; the
+  // targets filter matches the environment ids.
+  {
+    use crate::db::query::log::AuditEnvironment;
+
+    let prod = new_id();
+    let staging = new_id();
+    let interpolated = |environments: Vec<AuditEnvironment>| {
+      query::log::create_log(CreateLogQuery {
+        operation: LogOperation::Read,
+        method: String::from("ReadFile"),
+        actor_type: ClientType::User,
+        actor_id: alice,
+        actor_name: String::from("alice"),
+        target_type: Some(LogTargetKind::Node),
+        target_id: Some(node),
+        target_name: Some(String::from("notes.txt")),
+        target_filesystem: Some(filesystem),
+        target_environments: environments,
+        read_dedupe_disabled: false,
+        error: None,
+      })
+    };
+    let prod_ghost = || {
+      vec![
+        AuditEnvironment {
+          id: Some(prod),
+          name: String::from("prod"),
+        },
+        AuditEnvironment {
+          id: None,
+          name: String::from("ghost"),
+        },
+      ]
+    };
+    let with_prod = interpolated(prod_ghost()).await.unwrap();
+    // Apart from the plain read of the same file (`first`), which
+    // deduped earlier in this suite.
+    assert_ne!(with_prod.id.0, first.id.0);
+    assert_eq!(with_prod.count, 1);
+    let environments =
+      &with_prod.target.as_ref().unwrap().environments;
+    assert_eq!(environments.len(), 2);
+    assert_eq!(environments[0].name, "prod");
+    let prod_ref = environments[0].id.as_ref().unwrap();
+    assert!(prod_ref.0.starts_with("env_"), "{}", prod_ref.0);
+    assert_eq!(decode_any(&prod_ref.0).unwrap(), prod.as_u128());
+    assert_eq!(environments[1].name, "ghost");
+    assert_eq!(environments[1].id, None);
+    // The same environment set dedupes (unresolved names included).
+    let with_prod_again = interpolated(prod_ghost()).await.unwrap();
+    assert_eq!(with_prod_again.id.0, with_prod.id.0);
+    assert_eq!(with_prod_again.count, 2);
+    // A different set — even the same environments in a different
+    // order, which changes which secret wins a collision — is its
+    // own row.
+    let with_staging = interpolated(vec![
+      AuditEnvironment {
+        id: Some(prod),
+        name: String::from("prod"),
+      },
+      AuditEnvironment {
+        id: Some(staging),
+        name: String::from("staging"),
+      },
+    ])
+    .await
+    .unwrap();
+    assert_ne!(with_staging.id.0, with_prod.id.0);
+    let reordered = interpolated(vec![
+      AuditEnvironment {
+        id: Some(staging),
+        name: String::from("staging"),
+      },
+      AuditEnvironment {
+        id: Some(prod),
+        name: String::from("prod"),
+      },
+    ])
+    .await
+    .unwrap();
+    assert_ne!(reordered.id.0, with_staging.id.0);
+    assert_eq!(reordered.count, 1);
+    // The plain read still dedupes onto its own row.
+    let plain = read_file(alice, "alice", None).await.unwrap();
+    assert_eq!(plain.id.0, first.id.0);
+    assert!(plain.target.as_ref().unwrap().environments.is_empty());
+    // Filtering by an environment surfaces the reads that
+    // interpolated it, and nothing else.
+    let on_staging = query::log::list_logs(
+      LogFilters {
+        targets: vec![staging],
+        ..Default::default()
+      },
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap();
+    let mut staging_rows = on_staging
+      .iter()
+      .map(|log| log.id.0.clone())
+      .collect::<Vec<_>>();
+    staging_rows.sort();
+    let mut expected =
+      vec![with_staging.id.0.clone(), reordered.id.0.clone()];
+    expected.sort();
+    assert_eq!(staging_rows, expected);
+    let on_prod = query::log::list_logs(
+      LogFilters {
+        targets: vec![prod],
+        ..Default::default()
+      },
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(on_prod.len(), 3);
+    assert!(on_prod.iter().all(|log| {
+      log
+        .target
+        .as_ref()
+        .unwrap()
+        .environments
+        .iter()
+        .any(|environment| environment.name == "prod")
+    }));
+    // The filter composes with the other target branches: the
+    // file's own id matches every read of it.
+    let on_node = query::log::list_logs(
+      LogFilters {
+        targets: vec![node],
+        ..Default::default()
+      },
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap();
+    assert!(on_node.len() > on_prod.len());
+  }
 
   // target_archived drives the Delete → Archive refinement in
   // api/audit: true only between the archiving delete and the
@@ -780,6 +938,97 @@ pub(super) async fn audit_enrich_suite() {
     fs_uuid.as_u128()
   );
 
+  // An interpolated read records the environments applied: the
+  // names as the request gave them, in order, resolved to ids
+  // where an active environment has the name and name-only
+  // otherwise. Both the locator path and the id path carry them.
+  let prod = super::environment("audit-enrich-prod").await;
+  let prod_uuid = uuid::Uuid::from_u128(decode_any(&prod.0).unwrap());
+  let environments = || {
+    vec![
+      String::from("audit-enrich-ghost-env"),
+      String::from("audit-enrich-prod"),
+    ]
+  };
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichInterpolatedFind",
+    &client,
+    vec![
+      AuditTarget::node(NodeLocator::Find(
+        FindNode::with_parent_name(
+          fs.id.clone(),
+          folder.inode,
+          "audit-enrich-readme.md",
+          true,
+          environments(),
+        ),
+      ))
+      .unwrap(),
+    ],
+    None,
+  );
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichInterpolatedGet",
+    &client,
+    vec![
+      AuditTarget::id(LogTargetKind::Node, &file.id)
+        .unwrap()
+        .interpolating(true, &environments()),
+    ],
+    None,
+  );
+  for method in
+    ["AuditEnrichInterpolatedFind", "AuditEnrichInterpolatedGet"]
+  {
+    let logs = wait_logs(method, 1).await;
+    let target = logs[0].target.as_ref().unwrap();
+    assert_eq!(
+      decode_any(target.id.as_ref().unwrap()).unwrap(),
+      file_uuid.as_u128(),
+      "{method}"
+    );
+    let recorded = &target.environments;
+    assert_eq!(recorded.len(), 2, "{method}");
+    assert_eq!(recorded[0].name, "audit-enrich-ghost-env");
+    assert_eq!(recorded[0].id, None);
+    assert_eq!(recorded[1].name, "audit-enrich-prod");
+    assert_eq!(
+      decode_any(&recorded[1].id.as_ref().unwrap().0).unwrap(),
+      prod_uuid.as_u128()
+    );
+  }
+  // Filtering by the environment surfaces both interpolated reads.
+  let on_prod = query::log::list_logs(
+    LogFilters {
+      targets: vec![prod_uuid],
+      ..Default::default()
+    },
+    &[],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(on_prod.len(), 2);
+  // Without `interpolated` the server ignores the environment
+  // list, and so does the record.
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichUninterpolatedGet",
+    &client,
+    vec![
+      AuditTarget::id(LogTargetKind::Node, &file.id)
+        .unwrap()
+        .interpolating(false, &environments()),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichUninterpolatedGet", 1).await;
+  assert!(logs[0].target.as_ref().unwrap().environments.is_empty());
+  super::purge_env(&prod).await;
+
   // A failed lookup (the request itself failed the same way)
   // falls back to what the request carried instead of erroring:
   // the name / path plus the filesystem keep the attempt visible.
@@ -946,6 +1195,7 @@ pub(super) async fn logs_retention_suite() {
       target_id: Some(node),
       target_name: Some(String::from("retention.txt")),
       target_filesystem: None,
+      target_environments: Vec::new(),
       read_dedupe_disabled: !dedupe,
       error: None,
     })

@@ -81,7 +81,8 @@ pub async fn list_logs(
   if !filters.targets.is_empty() {
     clauses.push_str(&format!(
       " AND (target_id = ANY(${next}) \
-        OR target_filesystem = ANY(${next}))"
+        OR target_filesystem = ANY(${next}) \
+        OR target_environments && ${next})"
     ));
     next += 1;
   }
@@ -132,11 +133,26 @@ pub struct CreateLogQuery {
   /// matches it, so filtering by a filesystem surfaces the
   /// operations on its nodes.
   pub target_filesystem: Option<Uuid>,
+  /// The environments an interpolated file read applied, in
+  /// request order. Empty for everything else (stored as NULL, so
+  /// the read dedupe treats all uninterpolated reads alike). The
+  /// `targets` filter matches the ids.
+  pub target_environments: Vec<AuditEnvironment>,
   pub error: Option<String>,
   /// Skips the read dedupe window (the `audit_read_dedupe_disabled`
   /// core config, passed in by the api layer): every read gets its
   /// own row.
   pub read_dedupe_disabled: bool,
+}
+
+/// An environment interpolated into a file read, as recorded on
+/// the node target: the name the request gave, and the id it
+/// resolved to at record time (None when no active environment
+/// had the name).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEnvironment {
+  pub id: Option<Uuid>,
+  pub name: String,
 }
 
 /// Successful reads of the same resource by the same client whose
@@ -168,10 +184,24 @@ pub async fn create_log(
   if read_window.is_some() {
     insert.on_conflict(
       "ON CONFLICT (actor_id, method, target_type, target_id, \
-      target_name, read_window) WHERE read_window IS NOT NULL \
+      target_name, target_environments, read_window) \
+      WHERE read_window IS NOT NULL \
       DO UPDATE SET count = logs.count + 1",
     );
   }
+  // Parallel arrays, NULL (not empty) when nothing was
+  // interpolated: see the column comments in the migration.
+  let (environment_ids, environment_names) =
+    if body.target_environments.is_empty() {
+      (None, None)
+    } else {
+      let (ids, names): (Vec<Option<Uuid>>, Vec<String>) = body
+        .target_environments
+        .into_iter()
+        .map(|environment| (environment.id, environment.name))
+        .unzip();
+      (Some(ids), Some(names))
+    };
   insert
     .set("read_window", read_window)
     .set("operation", body.operation.as_ref().to_string())
@@ -186,6 +216,8 @@ pub async fn create_log(
     .set("target_id", body.target_id)
     .set("target_name", body.target_name)
     .set("target_filesystem", body.target_filesystem)
+    .set("target_environments", environment_ids)
+    .set("target_environment_names", environment_names)
     .set("error", body.error);
   insert
     .fetch_created(pool())

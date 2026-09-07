@@ -25,7 +25,10 @@ use cicada_client::entities::{
     FilesystemProviderId, FilesystemProviderRecord,
   },
   key_provider::{KeyProviderId, KeyProviderRecord},
-  log::{LogActor, LogId, LogRecord, LogTarget, actor_id_prefix},
+  log::{
+    LogActor, LogEnvironment, LogId, LogRecord, LogTarget,
+    actor_id_prefix,
+  },
   node::{ArchivedNodeListItem, NodeId, NodeListItem, NodeRecord},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
   policy::{PolicyId, PolicyRecord},
@@ -642,6 +645,34 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
         r.try_get::<Option<Uuid>, _>("target_id")?.and_then(|id| {
           kind.id_prefix().map(|prefix| encode(prefix, id.as_u128()))
         });
+      // The interpolated environments are stored as parallel id /
+      // name arrays (NULL when the read interpolated nothing).
+      let environment_ids = r
+        .try_get::<Option<Vec<Option<Uuid>>>, _>(
+          "target_environments",
+        )?
+        .unwrap_or_default();
+      let environment_names = r
+        .try_get::<Option<Vec<String>>, _>(
+          "target_environment_names",
+        )?
+        .unwrap_or_default();
+      if environment_ids.len() != environment_names.len() {
+        return Err(
+          anyhow!(
+            "Log row target environment ids / names length mismatch"
+          )
+          .into(),
+        );
+      }
+      let environments = environment_names
+        .into_iter()
+        .zip(environment_ids)
+        .map(|(name, id)| LogEnvironment {
+          id: id.map(|id| EnvironmentId::from_u128(id.as_u128())),
+          name,
+        })
+        .collect();
       mogh_error::Result::Ok(LogTarget {
         kind,
         id,
@@ -650,6 +681,7 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
           r,
           "target_filesystem",
         )?,
+        environments,
       })
     })
     .transpose()?;

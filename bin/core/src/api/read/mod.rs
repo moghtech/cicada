@@ -265,8 +265,11 @@ impl ReadRequest {
       // references (inode / parent + name / path) are resolved to
       // the node row in the audit task, which also drops folder
       // reads (only file reads return contents). The owning
-      // filesystem target is appended by enrichment.
-      GetNode(r) => AuditTarget::id(Node, &r.id),
+      // filesystem is filled in by enrichment, and interpolated
+      // reads record the environments whose secrets went into the
+      // contents (the locators carry theirs in the request).
+      GetNode(r) => AuditTarget::id(Node, &r.id)
+        .map(|t| t.interpolating(r.interpolated, &r.environments)),
       FindNode(r) => AuditTarget::node(NodeLocator::Find(r.clone())),
       FindNodeWithPath(r) => {
         AuditTarget::node(NodeLocator::Path(r.clone()))

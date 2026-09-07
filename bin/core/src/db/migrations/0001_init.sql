@@ -849,6 +849,16 @@ CREATE TABLE logs (
   -- targeted row therefore always means the request addressed the
   -- filesystem itself.
   target_filesystem  UUID,
+  -- Interpolated file reads carry the environments interpolated
+  -- into the contents, in request order: the ids (an element is
+  -- NULL when no active environment had the name at record time)
+  -- and, in parallel, the names as the request gave them (a
+  -- snapshot, like target_name). NULL on every other row: a plain
+  -- read or a write interpolates nothing. The ListLogs target
+  -- filter matches the ids, so filtering by an environment
+  -- surfaces the file reads that revealed its secrets.
+  target_environments       UUID[],
+  target_environment_names  TEXT[],
   -- The error message when the request failed.
   error        TEXT,
   -- Windowed read dedupe: repeated successful reads of the same
@@ -878,6 +888,11 @@ CREATE INDEX logs_target ON logs(target_id, created_at DESC)
 CREATE INDEX logs_target_filesystem
   ON logs(target_filesystem, created_at DESC)
   WHERE target_filesystem IS NOT NULL;
+-- Serves the environment id branch of the target filter
+-- (`target_environments && $ids`).
+CREATE INDEX logs_target_environments
+  ON logs USING GIN (target_environments)
+  WHERE target_environments IS NOT NULL;
 -- Serves the server-side Method sort (method, then created_at DESC
 -- / id DESC within a method). Logs is the one table that grows
 -- without bound, so without this every Method-sorted page is a full
@@ -892,9 +907,14 @@ CREATE INDEX logs_search_trgm
 -- The arbiter for create_log's INSERT .. ON CONFLICT upsert.
 -- NULLS NOT DISTINCT makes NULL target columns compare equal
 -- (target-less reads, id-only / name-only references), so those
--- rows dedupe too instead of always inserting.
+-- rows dedupe too instead of always inserting. The interpolated
+-- environments are part of the key: reading the same file with a
+-- different environment set reveals different secrets, so it gets
+-- its own row (array comparison treats NULL elements as equal, so
+-- unresolved names dedupe among themselves too).
 CREATE UNIQUE INDEX logs_read_dedupe ON logs (
-  actor_id, method, target_type, target_id, target_name, read_window
+  actor_id, method, target_type, target_id, target_name,
+  target_environments, read_window
 ) NULLS NOT DISTINCT
 WHERE read_window IS NOT NULL;
 
