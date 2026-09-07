@@ -49,6 +49,10 @@ pub struct CreateOnboardingKey {
   /// Devices which onboard using this key will automatically
   /// get these groups.
   pub groups: Option<Vec<String>>,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which requests presenting this key are accepted.
+  /// Empty / absent means all ips allowed.
+  pub cidr_whitelist: Option<Vec<String>>,
 }
 
 fn default_enabled() -> bool {
@@ -105,6 +109,12 @@ pub struct UpdateOnboardingKey {
   /// get these groups.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which requests presenting this key are accepted.
+  /// Empty means all ips allowed. Invalid entries are refused
+  /// (400 Bad Request).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cidr_whitelist: Option<Vec<String>>,
 }
 
 /// Response for [UpdateOnboardingKey].

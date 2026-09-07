@@ -79,6 +79,8 @@ pub struct Env {
   pub cicada_onboarding_key_file: Option<PathBuf>,
   /// Override `device_name`
   pub cicada_device_name: Option<String>,
+  /// Override `device_cidr_whitelist` (comma separated)
+  pub cicada_device_cidr_whitelist: Option<Vec<String>>,
   /// Override `core_public_key`
   pub cicada_core_public_key: Option<String>,
 
@@ -237,6 +239,14 @@ pub struct PeripheryConfig {
   /// Every device needs a unique name paired with public key.
   #[serde(default)]
   pub device_name: String,
+
+  /// The source ip whitelist to onboard the device with: CIDR
+  /// ranges (`10.0.0.0/8`) or bare ips Core accepts this device's
+  /// requests from. Only used during onboarding, and only when set:
+  /// empty inherits the onboarding key's whitelist. Admins change
+  /// it on Core afterwards.
+  #[serde(default)]
+  pub device_cidr_whitelist: Vec<String>,
 
   /// Specify the core public key to use with authentication signature.
   /// If not specified, will be retreived from the Core '/public_key' route.
@@ -529,6 +539,7 @@ impl Default for PeripheryConfig {
       private_key: default_private_key(),
       onboarding_key: Default::default(),
       device_name: Default::default(),
+      device_cidr_whitelist: Default::default(),
       core_public_key: Default::default(),
       default_mount_root: default_mount_root(),
       default_mount_root_perm: Default::default(),
@@ -569,6 +580,7 @@ impl PeripheryConfig {
         .as_ref()
         .map(|key| empty_or_redacted(key)),
       device_name: self.device_name.clone(),
+      device_cidr_whitelist: self.device_cidr_whitelist.clone(),
       core_public_key: self.core_public_key.clone(),
       default_mount_root: self.default_mount_root.clone(),
       default_mount_root_perm: self.default_mount_root_perm.clone(),

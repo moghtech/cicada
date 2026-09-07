@@ -1,3 +1,4 @@
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import { CopyButton, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
@@ -84,12 +85,14 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
     name: string;
     expires: ExpiresOptions;
     private_key: string;
+    cidr_whitelist: string[];
   }>({
     mode: "uncontrolled",
     initialValues: {
       name: "",
       expires: "1 day",
       private_key: "",
+      cidr_whitelist: [],
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
@@ -160,6 +163,12 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
         label="Pre-existing Key (Optional)"
         placeholder="Enter key"
         key={form.key("private_key")}
+      />
+      <CidrWhitelistInput
+        {...form.getInputProps("cidr_whitelist")}
+        label="Source IP whitelist"
+        description="CIDR ranges or ips the key may onboard devices from; onboarded devices inherit it unless they declare their own. Empty allows all ips."
+        key={form.key("cidr_whitelist")}
       />
       <Button
         leftSection={<Plus size="1rem" />}

@@ -50,6 +50,11 @@ pub struct Env {
   /// Note. This name is only used during onboarding.
   /// Every device needs a unique name paired with public key.
   pub cicada_device_name: Option<String>,
+  /// The source ip whitelist to onboard the device with (CIDR
+  /// ranges / bare ips, comma separated). Only used during
+  /// onboarding; empty inherits the onboarding key's whitelist.
+  #[serde(default, deserialize_with = "deserialize_list")]
+  pub cicada_device_cidr_whitelist: Vec<String>,
   /// The secret environments [crate::load] interpolates with when
   /// given none ([crate::load_from_env]), in order (later
   /// environments win on secret name collisions), comma separated.

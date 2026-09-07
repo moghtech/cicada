@@ -217,6 +217,22 @@ auth_rate_limit_max_attempts = 5
 ## Default: 15
 auth_rate_limit_window_seconds = 15
 
+###################
+# TRUSTED PROXIES #
+###################
+
+## Which socket peers are trusted to set the client IP through the
+## X-FORWARDED-FOR / X-REAL-IP headers. The client IP drives the auth
+## rate limiter and the user / device / api key `cidr_whitelist`
+## checks, so list only the reverse proxies in front of Core.
+## Entries are CIDR ranges or bare IPs, or one of the keywords:
+##  - "private": loopback + RFC 1918 / ULA ranges (the default when empty)
+##  - "none": never trust the headers, the socket peer is the client
+##  - "all": trust every peer (only when Core is unreachable except through the proxy)
+## Env: CICADA_TRUSTED_PROXIES
+## Default: [] (private ranges)
+trusted_proxies = []
+
 ##################
 # CORS / SESSION #
 ##################

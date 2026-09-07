@@ -174,6 +174,9 @@ pub fn core_config() -> &'static CoreConfig {
       auth_rate_limit_window_seconds: env
         .cicada_auth_rate_limit_window_seconds
         .unwrap_or(config.auth_rate_limit_window_seconds),
+      trusted_proxies: env
+        .cicada_trusted_proxies
+        .unwrap_or(config.trusted_proxies),
       cors_allowed_origins: env
         .cicada_cors_allowed_origins
         .unwrap_or(config.cors_allowed_origins),

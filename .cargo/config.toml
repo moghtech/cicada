@@ -1,2 +1,11 @@
 [build]
 rustflags = ["-Wunused-crate-dependencies"]
+
+# Test threads get 16 MiB stacks (the std default is 2 MiB). The db
+# integration suite (`db::tests::full_db_suite`) runs ~50 async
+# suites in one sequential future; in unoptimized builds every
+# level of the poll chain keeps its temporaries alive, and the peak
+# was measured at 2-3 MiB (see the suite's doc comment). Virtual
+# reservation only: untouched stack costs no memory.
+[env]
+RUST_MIN_STACK = "16777216"

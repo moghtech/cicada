@@ -4,7 +4,7 @@
 
 use std::{
   collections::HashSet,
-  net::SocketAddr,
+  net::{IpAddr, SocketAddr},
   sync::{
     Arc, LazyLock, Mutex, MutexGuard,
     atomic::{AtomicBool, AtomicI64, Ordering},
@@ -172,6 +172,10 @@ pub struct DeviceConnection {
   /// The device row as of connect (refreshed checks re-query).
   pub device: DeviceRecord,
   pub remote_addr: Option<SocketAddr>,
+  /// The client request ip at upgrade (forwarding headers from
+  /// trusted proxies honored), re-checked against the device's
+  /// `cidr_whitelist` on every periodic recheck.
+  pub ip: IpAddr,
   pub connected_at: DateTime<Utc>,
   /// Reported by the device's Hello frame.
   pub periphery_version: String,
@@ -194,6 +198,7 @@ impl DeviceConnection {
   pub fn new(
     device: DeviceRecord,
     remote_addr: Option<SocketAddr>,
+    ip: IpAddr,
     periphery_version: String,
     mounts: Vec<MountInfo>,
     interest: Interest,
@@ -202,6 +207,7 @@ impl DeviceConnection {
     Arc::new(Self {
       device,
       remote_addr,
+      ip,
       connected_at: Utc::now(),
       periphery_version,
       mounts: Mutex::new(mounts),

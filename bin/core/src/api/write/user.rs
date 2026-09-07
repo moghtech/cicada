@@ -6,11 +6,15 @@ use cicada_client::{
   },
   entities::user::UserEntity,
 };
-use mogh_auth_server::AuthImpl;
+use mogh_auth_server::{AuthImpl, middleware::check_cidr_whitelist};
 use mogh_error::{AddStatusCodeError, StatusCode, anyhow::anyhow};
 use mogh_resolver::Resolve;
 
-use crate::{api::write::WriteArgs, auth::CicadaAuthImpl, db::query};
+use crate::{
+  api::write::WriteArgs,
+  auth::{CicadaAuthImpl, normalize_cidr_whitelist},
+  db::query,
+};
 
 /// Only a super admin may delete a super admin (as only a super
 /// admin may grant or revoke the flag): FORBIDDEN otherwise.
@@ -62,6 +66,10 @@ impl Resolve<WriteArgs> for CreateUser {
     )?;
 
     CicadaAuthImpl.validate_username(&self.username)?;
+    if let Some(cidr_whitelist) = self.cidr_whitelist.take() {
+      self.cidr_whitelist =
+        Some(normalize_cidr_whitelist(cidr_whitelist)?);
+    }
 
     // Without a password the user can only log in through an
     // external provider (the empty hash means password login is
@@ -91,9 +99,13 @@ impl Resolve<WriteArgs> for CreateUser {
 impl Resolve<WriteArgs> for UpdateUser {
   async fn resolve(
     mut self,
-    WriteArgs { client, .. }: &WriteArgs,
+    WriteArgs { client, ip, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    if let Some(cidr_whitelist) = self.cidr_whitelist.take() {
+      self.cidr_whitelist =
+        Some(normalize_cidr_whitelist(cidr_whitelist)?);
+    }
     let caller = client.as_user()?;
     if self.id == caller.id {
       // Users cannot disable themselves or change their own admin
@@ -101,6 +113,21 @@ impl Resolve<WriteArgs> for UpdateUser {
       self.enabled = None;
       self.admin = None;
       self.super_admin = None;
+      // ...nor whitelist themselves out: the request would be the
+      // last one to get through (no self-lockout, like the flags,
+      // but refused rather than dropped, since a partial list is
+      // not what was asked for).
+      if let Some(cidr_whitelist) = &self.cidr_whitelist
+        && check_cidr_whitelist(*ip, cidr_whitelist).is_err()
+      {
+        return Err(
+          anyhow!(
+            "The whitelist does not include your current ip \
+            ({ip}): refusing to lock you out"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
     } else if !caller.super_admin {
       // Granting and revoking another user's admin / super admin
       // flags is the super admin's privilege...

@@ -240,6 +240,7 @@ pub(super) async fn secret_move_rotation_suite() {
     client: user_client("rot-admin", true, Vec::new()).await,
     api_key: None,
     token: None,
+    ip: TEST_IP,
   };
   let k1 = seeded_memory_key("rot-k1", 31).await;
   let k2 = seeded_memory_key("rot-k2", 32).await;

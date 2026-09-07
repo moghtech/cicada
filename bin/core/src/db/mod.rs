@@ -14,7 +14,7 @@ pub mod query;
 pub mod row;
 pub mod sql;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 static POOL: OnceLock<PgPool> = OnceLock::new();
 

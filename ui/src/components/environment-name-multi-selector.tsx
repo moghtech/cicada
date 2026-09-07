@@ -32,7 +32,7 @@ export default function EnvironmentNameMultiSelector(
           scrollbarWidth: "none",
         },
         pill: { flexShrink: 0 },
-        inputField: { maxWidth: 120 },
+        inputField: { maxWidth: 140 },
       }}
       searchValue={search}
       onSearchChange={(search) => setSearch(search)}

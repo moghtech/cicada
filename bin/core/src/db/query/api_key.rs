@@ -108,6 +108,7 @@ pub struct CreateApiKeyQuery {
   pub secret: String,
   pub enabled: bool,
   pub expires_at: Option<Iso8601Timestamp>,
+  pub cidr_whitelist: Vec<String>,
 }
 
 pub async fn create_api_key(
@@ -121,6 +122,7 @@ pub async fn create_api_key(
     secret,
     enabled,
     expires_at => query.expires_at,
+    cidr_whitelist,
   });
   // Reached from the /auth surface, outside the write dispatcher's
   // central mapping: a taken name (per user) or key is a conflict.
@@ -136,7 +138,7 @@ pub async fn update_api_key(
   body: UpdateApiKey,
 ) -> mogh_error::Result<ApiKeyRecord> {
   let mut update = UpdateBuilder::new("api_keys");
-  set_opt_fields!(update, body: { name, enabled });
+  set_opt_fields!(update, body: { name, enabled, cidr_whitelist });
   update
     .fetch_updated(id_uuid(&body.id)?, pool())
     .await

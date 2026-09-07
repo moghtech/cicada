@@ -58,6 +58,9 @@ pub struct ApiTokenAuth {
   pub max_expires_at: Iso8601Timestamp,
   pub key_enabled: bool,
   pub key_expires: Option<Iso8601Timestamp>,
+  /// The parent key's source ip whitelist, enforced on every
+  /// request presenting one of its tokens.
+  pub key_cidr_whitelist: Vec<String>,
 }
 
 pub async fn find_api_token(
@@ -73,10 +76,11 @@ pub async fn find_api_token(
         Iso8601Timestamp,
         bool,
         Option<Iso8601Timestamp>,
+        Vec<String>,
       ),
     >(
       "SELECT t.id, t.user_id, t.expires_at, t.max_expires_at,
-              k.enabled, k.expires_at
+              k.enabled, k.expires_at, k.cidr_whitelist
        FROM api_tokens t
        JOIN api_keys k ON k.id = t.api_key_id
        WHERE t.token_hash = $1",
@@ -93,6 +97,7 @@ pub async fn find_api_token(
         max_expires_at,
         key_enabled,
         key_expires,
+        key_cidr_whitelist,
       )| ApiTokenAuth {
         id,
         user: UserId::from_u128(user_id.as_u128()),
@@ -100,6 +105,7 @@ pub async fn find_api_token(
         max_expires_at,
         key_enabled,
         key_expires,
+        key_cidr_whitelist,
       },
     ),
   )

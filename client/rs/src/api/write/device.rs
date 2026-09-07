@@ -41,6 +41,11 @@ pub struct CreateDevice {
   /// The groups this device is a member of
   #[serde(default)]
   pub groups: Vec<String>,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which the device's requests are accepted.
+  /// Empty means all ips allowed.
+  #[serde(default)]
+  pub cidr_whitelist: Vec<String>,
 }
 
 fn default_enabled() -> bool {
@@ -88,6 +93,12 @@ pub struct UpdateDevice {
   /// The groups this device is a member of
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which the device's requests are accepted.
+  /// Empty means all ips allowed. Invalid entries are refused
+  /// (400 Bad Request).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cidr_whitelist: Option<Vec<String>>,
 }
 
 /// Response for [UpdateDevice].

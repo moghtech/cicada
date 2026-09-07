@@ -21,13 +21,12 @@ pub async fn encrypt_data<A: AssociatedData>(
 ) -> mogh_error::Result<EncryptedData> {
   let master =
     encryption_keys().get_or_insert(encryption_key_id).await?;
-  let EnvelopeEncryptedData { key, data } =
-    aead::EncryptionProvider::default().envelope_encrypt(
-      data,
-      &master.key,
-      associated_data,
-      master.cipher,
-    )?;
+  let EnvelopeEncryptedData { key, data } = aead::envelope_encrypt(
+    data,
+    &master.key,
+    associated_data,
+    master.cipher,
+  )?;
   Ok(EncryptedData {
     key: key.data,
     key_nonce: key.nonce,
@@ -126,7 +125,7 @@ pub async fn rotate_encryption_key<A: AssociatedData>(
   let mogh_encryption::EncryptedData {
     data: key,
     nonce: key_nonce,
-  } = aead::EncryptionProvider::default().encrypt(
+  } = aead::encrypt(
     &key,
     &new_master.key,
     associated_data,

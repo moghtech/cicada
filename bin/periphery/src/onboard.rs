@@ -138,6 +138,8 @@ pub fn onboard_device() -> anyhow::Result<()> {
     enabled: true,
     public_key: periphery_keys().load().public.clone().into_inner(),
     groups: Vec::new(),
+    // Empty inherits the onboarding key's whitelist on Core.
+    cidr_whitelist: config.device_cidr_whitelist.clone(),
   }) {
     Ok(_) => {
       info!(

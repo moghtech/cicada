@@ -21,6 +21,7 @@ pub(super) async fn auth_client_suite() {
     headers.insert("x-api-type", HeaderValue::from_static(kind));
     get_client_from_auth(
       RequestAuthentication::PublicKey(public_key),
+      TEST_IP,
       true,
       &headers,
     )
@@ -34,6 +35,7 @@ pub(super) async fn auth_client_suite() {
     public_key: String::from("auth-suite-device-pk"),
     enabled: true,
     groups: Vec::new(),
+    cidr_whitelist: Vec::new(),
   })
   .await
   .unwrap();
@@ -76,6 +78,7 @@ pub(super) async fn auth_client_suite() {
       enabled: true,
       expires_at: None,
       groups: None,
+      cidr_whitelist: Vec::new(),
     },
   )
   .await
@@ -95,6 +98,7 @@ pub(super) async fn auth_client_suite() {
         chrono::Utc::now() + chrono::TimeDelta::hours(1),
       ),
       groups: None,
+      cidr_whitelist: Vec::new(),
     },
   )
   .await
@@ -113,6 +117,7 @@ pub(super) async fn auth_client_suite() {
         chrono::Utc::now() - chrono::TimeDelta::hours(1),
       ),
       groups: None,
+      cidr_whitelist: Vec::new(),
     },
   )
   .await
@@ -134,6 +139,7 @@ pub(super) async fn auth_client_suite() {
       enabled: false,
       expires_at: None,
       groups: None,
+      cidr_whitelist: Vec::new(),
     },
   )
   .await
@@ -252,11 +258,13 @@ pub(super) async fn auth_client_suite() {
         public_key: None,
         enabled: None,
         groups: None,
+        cidr_whitelist: None,
       }),
       WriteRequest::UpdateApiKey(UpdateApiKey {
         id: ApiKeyId::from_u128(1),
         name: None,
         enabled: Some(false),
+        cidr_whitelist: None,
       }),
       WriteRequest::BatchDeleteApiKeys(BatchDeleteApiKeys {
         ids: vec![ApiKeyId::from_u128(1)],
@@ -388,6 +396,7 @@ pub(super) async fn metadata_read_suite() {
         public_key: String::from("meta-device-pk"),
         enabled: true,
         groups: vec![String::from("meta-readers")],
+        cidr_whitelist: Vec::new(),
       },
     )
     .await
@@ -401,6 +410,7 @@ pub(super) async fn metadata_read_suite() {
         enabled: true,
         expires_at: None,
         groups: None,
+        cidr_whitelist: Vec::new(),
       },
     )
     .await
@@ -1125,6 +1135,7 @@ pub(super) async fn api_key_auth_suite() {
     groups: None,
     admin: Some(false),
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -1139,6 +1150,7 @@ pub(super) async fn api_key_auth_suite() {
         secret: bcrypt::hash(secret, 4).unwrap(),
         enabled,
         expires_at,
+        cidr_whitelist: Vec::new(),
       },
     )
   };
@@ -1158,10 +1170,14 @@ pub(super) async fn api_key_auth_suite() {
     };
   let headers = HeaderMap::new();
 
-  let (client, session) =
-    get_client_from_auth(auth(&valid.key, secret), true, &headers)
-      .await
-      .unwrap();
+  let (client, session) = get_client_from_auth(
+    auth(&valid.key, secret),
+    TEST_IP,
+    true,
+    &headers,
+  )
+  .await
+  .unwrap();
   match client {
     Client::User(entity) => assert_eq!(entity.id.0, user.id.0),
     _ => panic!("expected a user client"),
@@ -1174,10 +1190,12 @@ pub(super) async fn api_key_auth_suite() {
     ("expired key", auth(&expired.key, secret)),
     ("unknown key", auth("K_aka_unknown_K", secret)),
   ] {
-    let err = match get_client_from_auth(auth, true, &headers).await {
-      Ok(_) => panic!("{label} must not authenticate"),
-      Err(e) => e,
-    };
+    let err =
+      match get_client_from_auth(auth, TEST_IP, true, &headers).await
+      {
+        Ok(_) => panic!("{label} must not authenticate"),
+        Err(e) => e,
+      };
     assert_eq!(err.status, StatusCode::UNAUTHORIZED, "{label}");
   }
 
@@ -1190,11 +1208,13 @@ pub(super) async fn api_key_auth_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
   let err = match get_client_from_auth(
     auth(&valid.key, secret),
+    TEST_IP,
     true,
     &headers,
   )
@@ -1204,10 +1224,14 @@ pub(super) async fn api_key_auth_suite() {
     Err(e) => e,
   };
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-  let (client, session) =
-    get_client_from_auth(auth(&valid.key, secret), false, &headers)
-      .await
-      .unwrap();
+  let (client, session) = get_client_from_auth(
+    auth(&valid.key, secret),
+    TEST_IP,
+    false,
+    &headers,
+  )
+  .await
+  .unwrap();
   assert!(matches!(client, Client::User(entity) if !entity.enabled));
   assert!(session.is_some());
 }

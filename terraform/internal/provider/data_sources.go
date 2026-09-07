@@ -372,6 +372,7 @@ type deviceDataSourceModel struct {
 	PublicKey        types.String `tfsdk:"public_key"`
 	Enabled          types.Bool   `tfsdk:"enabled"`
 	Groups           types.Set    `tfsdk:"groups"`
+	CidrWhitelist    types.Set    `tfsdk:"cidr_whitelist"`
 	Connected        types.Bool   `tfsdk:"connected"`
 	PeripheryVersion types.String `tfsdk:"periphery_version"`
 	LastSeenAt       types.String `tfsdk:"last_seen_at"`
@@ -392,6 +393,7 @@ func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 			"public_key":        computedString("The device public key."),
 			"enabled":           computedBool("Whether the device has access."),
 			"groups":            computedStringSet("The groups the device belongs to."),
+			"cidr_whitelist":    computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the device's requests; empty allows all ips."),
 			"connected":         computedBool("Whether the device's websocket is currently connected to Cicada Core. Live state, refreshed on every read."),
 			"periphery_version": computedString("The Periphery version the connected device reported, or null while disconnected."),
 			"last_seen_at":      computedString("When the device last had a live connection (ISO 8601), or null if it never connected."),
@@ -417,6 +419,7 @@ func (d *deviceDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	m.PublicKey = types.StringValue(device.PublicKey)
 	m.Enabled = types.BoolValue(device.Enabled)
 	m.Groups = stringSetValue(ctx, device.Groups, &res.Diagnostics)
+	m.CidrWhitelist = stringSetValue(ctx, device.CidrWhitelist, &res.Diagnostics)
 	m.Connected = types.BoolValue(device.Connected)
 	m.PeripheryVersion = types.StringPointerValue(device.PeripheryVersion)
 	m.LastSeenAt = types.StringPointerValue(device.LastSeenAt)
@@ -947,14 +950,15 @@ type onboardingKeyDataSource struct{ baseDataSource }
 func newOnboardingKeyDataSource() datasource.DataSource { return &onboardingKeyDataSource{} }
 
 type onboardingKeyDataSourceModel struct {
-	Id        types.String `tfsdk:"id"`
-	Name      types.String `tfsdk:"name"`
-	PublicKey types.String `tfsdk:"public_key"`
-	Enabled   types.Bool   `tfsdk:"enabled"`
-	ExpiresAt types.String `tfsdk:"expires_at"`
-	Groups    types.Set    `tfsdk:"groups"`
-	CreatedAt types.String `tfsdk:"created_at"`
-	UpdatedAt types.String `tfsdk:"updated_at"`
+	Id            types.String `tfsdk:"id"`
+	Name          types.String `tfsdk:"name"`
+	PublicKey     types.String `tfsdk:"public_key"`
+	Enabled       types.Bool   `tfsdk:"enabled"`
+	ExpiresAt     types.String `tfsdk:"expires_at"`
+	Groups        types.Set    `tfsdk:"groups"`
+	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
+	CreatedAt     types.String `tfsdk:"created_at"`
+	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
 
 func (d *onboardingKeyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -965,14 +969,15 @@ func (d *onboardingKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up an onboarding key by `id`. The private key is never readable.",
 		Attributes: map[string]schema.Attribute{
-			"id":         schema.StringAttribute{MarkdownDescription: "The onboarding key id (`onbkey_...`).", Required: true},
-			"name":       computedString("The onboarding key name."),
-			"public_key": computedString("The public key."),
-			"enabled":    computedBool("Whether the key can onboard devices."),
-			"expires_at": computedString("Expiry time (ISO 8601), or null."),
-			"groups":     computedStringSet("Groups given to onboarded devices."),
-			"created_at": computedString("Creation time (ISO 8601)."),
-			"updated_at": computedString("Last update time (ISO 8601)."),
+			"id":             schema.StringAttribute{MarkdownDescription: "The onboarding key id (`onbkey_...`).", Required: true},
+			"name":           computedString("The onboarding key name."),
+			"public_key":     computedString("The public key."),
+			"enabled":        computedBool("Whether the key can onboard devices."),
+			"expires_at":     computedString("Expiry time (ISO 8601), or null."),
+			"groups":         computedStringSet("Groups given to onboarded devices."),
+			"cidr_whitelist": computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for requests presenting the key; empty allows all ips."),
+			"created_at":     computedString("Creation time (ISO 8601)."),
+			"updated_at":     computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -994,6 +999,7 @@ func (d *onboardingKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.Enabled = types.BoolValue(key.Enabled)
 	m.ExpiresAt = stringPtrValue(key.ExpiresAt)
 	m.Groups = stringSetValue(ctx, key.Groups, &res.Diagnostics)
+	m.CidrWhitelist = stringSetValue(ctx, key.CidrWhitelist, &res.Diagnostics)
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -1007,15 +1013,16 @@ type userDataSource struct{ baseDataSource }
 func newUserDataSource() datasource.DataSource { return &userDataSource{} }
 
 type userDataSourceModel struct {
-	Id         types.String `tfsdk:"id"`
-	Username   types.String `tfsdk:"username"`
-	Avatar     types.String `tfsdk:"avatar"`
-	Enabled    types.Bool   `tfsdk:"enabled"`
-	Groups     types.Set    `tfsdk:"groups"`
-	Admin      types.Bool   `tfsdk:"admin"`
-	SuperAdmin types.Bool   `tfsdk:"super_admin"`
-	CreatedAt  types.String `tfsdk:"created_at"`
-	UpdatedAt  types.String `tfsdk:"updated_at"`
+	Id            types.String `tfsdk:"id"`
+	Username      types.String `tfsdk:"username"`
+	Avatar        types.String `tfsdk:"avatar"`
+	Enabled       types.Bool   `tfsdk:"enabled"`
+	Groups        types.Set    `tfsdk:"groups"`
+	Admin         types.Bool   `tfsdk:"admin"`
+	SuperAdmin    types.Bool   `tfsdk:"super_admin"`
+	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
+	CreatedAt     types.String `tfsdk:"created_at"`
+	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
 
 func (d *userDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -1026,15 +1033,16 @@ func (d *userDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a user by `id` or `username`.",
 		Attributes: map[string]schema.Attribute{
-			"id":          lookupString("The user id (`user_...`)."),
-			"username":    lookupString("The username."),
-			"avatar":      computedString("Avatar URL, or empty."),
-			"enabled":     computedBool("Whether the user is enabled."),
-			"groups":      computedStringSet("The groups the user belongs to."),
-			"admin":       computedBool("Whether the user is an admin."),
-			"super_admin": computedBool("Whether the user is a super admin."),
-			"created_at":  computedString("Creation time (ISO 8601)."),
-			"updated_at":  computedString("Last update time (ISO 8601)."),
+			"id":             lookupString("The user id (`user_...`)."),
+			"username":       lookupString("The username."),
+			"avatar":         computedString("Avatar URL, or empty."),
+			"enabled":        computedBool("Whether the user is enabled."),
+			"groups":         computedStringSet("The groups the user belongs to."),
+			"admin":          computedBool("Whether the user is an admin."),
+			"super_admin":    computedBool("Whether the user is a super admin."),
+			"cidr_whitelist": computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the user's logins and API calls; empty allows all ips."),
+			"created_at":     computedString("Creation time (ISO 8601)."),
+			"updated_at":     computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -1065,6 +1073,7 @@ func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	m.Groups = stringSetValue(ctx, user.Groups, &res.Diagnostics)
 	m.Admin = types.BoolValue(user.Admin)
 	m.SuperAdmin = types.BoolValue(user.SuperAdmin)
+	m.CidrWhitelist = stringSetValue(ctx, user.CidrWhitelist, &res.Diagnostics)
 	m.CreatedAt = types.StringValue(user.CreatedAt)
 	m.UpdatedAt = types.StringValue(user.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)

@@ -5,7 +5,7 @@
 //! deletion. Content reads and every write are audited like their
 //! native api counterparts.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, net::IpAddr};
 
 use axum::{
   Extension,
@@ -29,6 +29,7 @@ use cicada_client::{
     secret::{SecretId, SecretRecord},
   },
 };
+use mogh_auth_server::request_ip::RequestIp;
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _,
   anyhow::{Context as _, anyhow},
@@ -165,6 +166,7 @@ fn is_list(method: &Method, query: &KvQuery) -> bool {
 pub async fn data(
   method: Method,
   Extension(client): Extension<Client>,
+  RequestIp(ip): RequestIp,
   Path(path): Path<String>,
   Query(query): Query<KvQuery>,
   body: Bytes,
@@ -186,7 +188,7 @@ pub async fn data(
            data/<environment>/<name>",
         ));
       };
-      write_secret(client, environment, name, &body).await
+      write_secret(client, ip, environment, name, &body).await
     }
     Method::DELETE => {
       let Some(name) = name else {
@@ -194,8 +196,15 @@ pub async fn data(
           "delete targets data/<environment>/<name>",
         ));
       };
-      archive_secret(client, environment, name, true, "VaultKvDelete")
-        .await
+      archive_secret(
+        client,
+        ip,
+        environment,
+        name,
+        true,
+        "VaultKvDelete",
+      )
+      .await
     }
     _ => Err(VaultError::new(
       StatusCode::METHOD_NOT_ALLOWED,
@@ -374,6 +383,7 @@ struct WriteOptions {
 /// map; non-string values are stored as compact JSON.
 async fn write_secret(
   client: Client,
+  ip: IpAddr,
   environment: String,
   name: String,
   body: &[u8],
@@ -447,6 +457,7 @@ async fn write_secret(
       }
       .resolve(&WriteArgs {
         client: client.clone(),
+        ip,
         api_key: None,
         token: None,
       })
@@ -480,6 +491,7 @@ async fn write_secret(
       }
       .resolve(&WriteArgs {
         client: client.clone(),
+        ip,
         api_key: None,
         token: None,
       })
@@ -532,6 +544,7 @@ fn publish_environment_changed(id: EnvironmentId) {
 /// stage delete).
 async fn archive_secret(
   client: Client,
+  ip: IpAddr,
   environment: String,
   name: String,
   active_only: bool,
@@ -539,7 +552,8 @@ async fn archive_secret(
 ) -> Result<Response, VaultError> {
   let (environment_id, secret) =
     find_any(&client, &environment, &name, active_only).await?;
-  archive_found_secret(client, environment_id, secret, method).await
+  archive_found_secret(client, ip, environment_id, secret, method)
+    .await
 }
 
 /// [archive_secret] for a secret already resolved by [find_any]
@@ -549,6 +563,7 @@ async fn archive_secret(
 /// requested versions first, then hands it here.
 async fn archive_found_secret(
   client: Client,
+  ip: IpAddr,
   environment_id: EnvironmentId,
   secret: SecretRecord,
   method: &'static str,
@@ -558,6 +573,7 @@ async fn archive_found_secret(
   }
   .resolve(&WriteArgs {
     client: client.clone(),
+    ip,
     api_key: None,
     token: None,
   })
@@ -635,6 +651,7 @@ impl VersionNumber {
 /// can be targeted.
 pub async fn delete_versions(
   Extension(client): Extension<Client>,
+  RequestIp(ip): RequestIp,
   Path(path): Path<String>,
   body: Bytes,
 ) -> Result<Response, VaultError> {
@@ -670,6 +687,7 @@ pub async fn delete_versions(
   }
   archive_found_secret(
     client,
+    ip,
     environment_id,
     secret,
     "VaultKvDelete",
@@ -682,6 +700,7 @@ pub async fn delete_versions(
 /// with a ` (restored)` suffix, reported as a warning.
 pub async fn undelete(
   Extension(client): Extension<Client>,
+  RequestIp(ip): RequestIp,
   Path(path): Path<String>,
 ) -> Result<Response, VaultError> {
   let (environment, name) = parse_path(&path)?;
@@ -704,6 +723,7 @@ pub async fn undelete(
   }
   .resolve(&WriteArgs {
     client: client.clone(),
+    ip,
     api_key: None,
     token: None,
   })
@@ -815,6 +835,7 @@ pub async fn destroy(
 pub async fn metadata(
   method: Method,
   Extension(client): Extension<Client>,
+  RequestIp(ip): RequestIp,
   Path(path): Path<String>,
   Query(query): Query<KvQuery>,
 ) -> Result<Response, VaultError> {
@@ -839,6 +860,7 @@ pub async fn metadata(
       };
       archive_secret(
         client,
+        ip,
         environment,
         name,
         false,
@@ -975,6 +997,8 @@ pub(crate) use test_suite::vault_kv_suite;
 #[cfg(test)]
 mod test_suite {
   use axum::{body::to_bytes, http::HeaderMap};
+
+  use crate::db::tests::TEST_IP;
   use cicada_client::api::write::{CreateEnvironment, CreateUser};
   use serde_json::Value;
 
@@ -989,6 +1013,7 @@ mod test_suite {
       groups: None,
       admin: Some(admin),
       super_admin: None,
+      cidr_whitelist: None,
     })
     .await
     .unwrap();
@@ -1040,6 +1065,7 @@ mod test_suite {
     data(
       Method::PUT,
       Extension(client.clone()),
+      RequestIp(TEST_IP),
       Path(String::from(path)),
       Query(KvQuery::default()),
       body,
@@ -1055,6 +1081,7 @@ mod test_suite {
     data(
       Method::GET,
       Extension(client.clone()),
+      RequestIp(TEST_IP),
       Path(String::from(path)),
       Query(KvQuery {
         version,
@@ -1072,6 +1099,7 @@ mod test_suite {
     data(
       Method::DELETE,
       Extension(client.clone()),
+      RequestIp(TEST_IP),
       Path(String::from(path)),
       Query(KvQuery::default()),
       Bytes::new(),
@@ -1086,6 +1114,7 @@ mod test_suite {
     metadata(
       Method::DELETE,
       Extension(client.clone()),
+      RequestIp(TEST_IP),
       Path(String::from(path)),
       Query(KvQuery::default()),
     )
@@ -1225,6 +1254,7 @@ mod test_suite {
       metadata(
         Method::from_bytes(b"LIST").unwrap(),
         Extension(admin.clone()),
+        RequestIp(TEST_IP),
         Path(String::from("kv-env")),
         Query(KvQuery::default()),
       )
@@ -1236,6 +1266,7 @@ mod test_suite {
       metadata(
         Method::GET,
         Extension(admin.clone()),
+        RequestIp(TEST_IP),
         Path(String::from("kv-env/app")),
         Query(KvQuery {
           version: None,
@@ -1260,6 +1291,7 @@ mod test_suite {
         err_status(
           delete_versions(
             Extension(outsider.clone()),
+            RequestIp(TEST_IP),
             Path(String::from(path)),
             Bytes::from(r#"{"versions": ["1"]}"#),
           )
@@ -1272,6 +1304,7 @@ mod test_suite {
         err_status(
           undelete(
             Extension(outsider.clone()),
+            RequestIp(TEST_IP),
             Path(String::from(path)),
           )
           .await,
@@ -1330,6 +1363,7 @@ mod test_suite {
     let res = ok(
       undelete(
         Extension(admin.clone()),
+        RequestIp(TEST_IP),
         Path(String::from("kv-env/app/db")),
       )
       .await,
@@ -1380,6 +1414,7 @@ mod test_suite {
       err_status(
         delete_versions(
           Extension(admin.clone()),
+          RequestIp(TEST_IP),
           Path(String::from("kv-env/app/token")),
           versions("[1]"),
         )
@@ -1424,6 +1459,7 @@ mod test_suite {
     let res = ok(
       delete_versions(
         Extension(admin.clone()),
+        RequestIp(TEST_IP),
         Path(String::from("kv-env/app/token")),
         versions(r#"["3"]"#),
       )
@@ -1495,6 +1531,7 @@ mod test_suite {
         secret: bcrypt::hash("kv-secret", 4).unwrap(),
         enabled: true,
         expires_at: None,
+        cidr_whitelist: Vec::new(),
       },
     )
     .await
@@ -1502,15 +1539,20 @@ mod test_suite {
     let minted = crate::auth::token::mint_api_token(
       api_key.key.clone(),
       String::from("kv-secret"),
+      TEST_IP,
       String::from("approle login"),
       None,
     )
     .await
     .unwrap();
     let (token_client, session) =
-      crate::auth::token::resolve_api_token(&minted.token, true)
-        .await
-        .unwrap();
+      crate::auth::token::resolve_api_token(
+        &minted.token,
+        TEST_IP,
+        true,
+      )
+      .await
+      .unwrap();
     let mut headers = HeaderMap::new();
     headers.insert("x-vault-token", minted.token.parse().unwrap());
     let body = body_json(
@@ -1573,9 +1615,13 @@ mod test_suite {
     );
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert!(
-      crate::auth::token::resolve_api_token(&minted.token, true)
-        .await
-        .is_err(),
+      crate::auth::token::resolve_api_token(
+        &minted.token,
+        TEST_IP,
+        true
+      )
+      .await
+      .is_err(),
       "a revoked token must not resolve",
     );
     query::api_key::delete_api_key_with_key(api_key.key.clone())

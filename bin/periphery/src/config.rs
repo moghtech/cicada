@@ -242,6 +242,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       device_name: env
         .cicada_device_name
         .unwrap_or(config.device_name),
+      device_cidr_whitelist: env
+        .cicada_device_cidr_whitelist
+        .unwrap_or(config.device_cidr_whitelist),
       core_public_key: env
         .cicada_core_public_key
         .unwrap_or(config.core_public_key),

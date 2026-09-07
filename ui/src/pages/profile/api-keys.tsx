@@ -10,6 +10,7 @@ import { Group, Stack } from "@mantine/core";
 import CreateApiKey from "@/create/api-key";
 import BatchDelete from "@/components/batch-delete";
 import ExpiresIn from "@/components/expires-in";
+import { CidrWhitelistCell } from "@/components/cidr-whitelist-input";
 
 /** The profile page's api keys list: the current user's keys. */
 export default function ApiKeyTable() {
@@ -102,11 +103,25 @@ export default function ApiKeyTable() {
               <ExpiresIn expires_at={row.original.expires_at} />
             ),
           },
+          {
+            header: "Source IPs",
+            id: "cidr_whitelist",
+            accessorKey: "cidr_whitelist",
+            enableSorting: false,
+            cell: ({ row }) => (
+              <CidrWhitelistCell
+                value={row.original.cidr_whitelist ?? []}
+                onSave={(cidr_whitelist) =>
+                  update({ id: row.original.id, cidr_whitelist })
+                }
+              />
+            ),
+          },
           ...timestampColumns<Types.ApiKeyRecord>(Types.ApiKeySortBy),
         ]}
       />
     ),
-    [data, selectOptions, tableSortProps],
+    [data, selectOptions, tableSortProps, update],
   );
 
   return (

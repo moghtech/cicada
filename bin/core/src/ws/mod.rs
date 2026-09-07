@@ -4,7 +4,11 @@
 //! are identical), and Core pushes change events and commands
 //! back. See [cicada_client::api::ws] for the wire protocol.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+  net::{IpAddr, SocketAddr},
+  sync::Arc,
+  time::Duration,
+};
 
 use axum::{
   Extension, Router,
@@ -76,6 +80,7 @@ pub fn router() -> Router {
 async fn handler(
   Extension(client): Extension<Client>,
   connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+  mogh_auth_server::request_ip::RequestIp(ip): mogh_auth_server::request_ip::RequestIp,
   ws: WebSocketUpgrade,
 ) -> mogh_error::Result<axum::response::Response> {
   let Client::Device(device) = client else {
@@ -92,7 +97,9 @@ async fn handler(
   Ok(ws.on_upgrade(move |socket| {
     async move {
       let device_repr = format!("{} ({})", device.name, device.id.0);
-      if let Err(e) = connection(socket, device, remote_addr).await {
+      if let Err(e) =
+        connection(socket, device, remote_addr, ip).await
+      {
         debug!("DEVICE WS | {device_repr} | closed: {:#}", e.error);
       }
     }
@@ -104,6 +111,7 @@ async fn connection(
   socket: WebSocket,
   device: cicada_client::entities::device::DeviceRecord,
   remote_addr: Option<SocketAddr>,
+  ip: IpAddr,
 ) -> mogh_error::Result<()> {
   let (mut sink, mut stream) = socket.split();
 
@@ -157,6 +165,7 @@ async fn connection(
   let conn = DeviceConnection::new(
     device.clone(),
     remote_addr,
+    ip,
     hello.version,
     hello.mounts,
     interest,
@@ -356,17 +365,26 @@ async fn recheck_device(
   // this session adopt the other row's policies.
   match crate::db::query::device::find_device(&device.id).await {
     Ok(Some(fresh))
-      if fresh.enabled && fresh.public_key == device.public_key =>
+      if fresh.enabled
+        && fresh.public_key == device.public_key
+        && mogh_auth_server::middleware::check_cidr_whitelist(
+          conn.ip,
+          &fresh.cidr_whitelist,
+        )
+        .is_ok() =>
     {
       let client = Client::Device(fresh);
       let mounts = registry::lock(&conn.mounts).clone();
       let interest = resolve_interest(&client, &mounts).await;
       *registry::lock(&conn.interest) = interest;
     }
-    // Removed, disabled, or re-keyed: this session's credentials
-    // no longer stand.
+    // Removed, disabled, re-keyed, or the connection's ip fell
+    // outside a changed whitelist: this session's credentials no
+    // longer stand.
     Ok(_) => {
-      conn.cancel(Some("device disabled or removed"));
+      conn.cancel(Some(
+        "device disabled, removed or outside its ip whitelist",
+      ));
     }
     // Transient failure: keep the session, next tick retries.
     Err(e) => {
@@ -407,6 +425,7 @@ async fn handle_request(
   };
   let client = Client::Device(device.clone());
   let outbound = conn.outbound.clone();
+  let ip = conn.ip;
   let task = async move {
     let res = match channel {
       Channel::Read => match serde_json::from_value(request) {
@@ -420,7 +439,7 @@ async fn handle_request(
       },
       Channel::Write => match serde_json::from_value(request) {
         Ok(request) => {
-          crate::api::write::dispatch(request, client, None, None)
+          crate::api::write::dispatch(request, client, ip, None, None)
             .await
         }
         Err(e) => Err(

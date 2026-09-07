@@ -265,7 +265,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     let mogh_encryption::EncryptedData {
       data: verification_encrypted,
       nonce: verification_nonce,
-    } = aead::EncryptionProvider::default().encrypt(
+    } = aead::encrypt(
       &verification,
       &key,
       &(),

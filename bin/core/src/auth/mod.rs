@@ -1,4 +1,5 @@
 use std::{
+  net::IpAddr,
   sync::{Arc, LazyLock},
   time::Duration,
 };
@@ -20,6 +21,7 @@ use mogh_auth_client::{
 // use cicada_client::entities::user::u
 use mogh_auth_server::{
   AuthImpl,
+  api_key::{AuthApiKey, BoxAuthApiKey},
   provider::{
     jwt::JwtProvider, oidc::SubjectIdentifier,
     passkey::PasskeyProvider,
@@ -128,6 +130,26 @@ impl AuthUserImpl for AuthUser {
   fn external_skip_2fa(&self) -> bool {
     self.0.external_skip_2fa
   }
+
+  /// Enforced by the auth server on every login flow, and by
+  /// [middleware::get_client_from_auth] on every api request.
+  fn cidr_whitelist(&self) -> &[String] {
+    &self.0.cidr_whitelist
+  }
+}
+
+/// Trims a user supplied cidr whitelist (users, devices, api keys)
+/// and refuses invalid entries with 400, so a whitelist that would
+/// fail closed at request time (500) never reaches the database.
+pub fn normalize_cidr_whitelist(
+  cidr_whitelist: Vec<String>,
+) -> mogh_error::Result<Vec<String>> {
+  let cidr_whitelist = cidr_whitelist
+    .into_iter()
+    .map(|entry| entry.trim().to_string())
+    .collect::<Vec<_>>();
+  CicadaAuthImpl.validate_cidr_whitelist(&cidr_whitelist)?;
+  Ok(cidr_whitelist)
 }
 
 pub struct CicadaAuthImpl;
@@ -180,6 +202,7 @@ impl AuthImpl for CicadaAuthImpl {
   fn handle_request_authentication(
     &self,
     auth: mogh_auth_server::RequestAuthentication,
+    ip: IpAddr,
     require_user_enabled: bool,
     mut req: axum::extract::Request,
   ) -> mogh_auth_server::DynFuture<
@@ -188,6 +211,7 @@ impl AuthImpl for CicadaAuthImpl {
     Box::pin(async move {
       let (mut client, api_key) = get_client_from_auth(
         auth,
+        ip,
         require_user_enabled,
         req.headers(),
       )
@@ -254,6 +278,7 @@ impl AuthImpl for CicadaAuthImpl {
         admin: Some(no_users_exist),
         super_admin: Some(no_users_exist),
         groups: None,
+        cidr_whitelist: None,
       })
       .await
       .map(|user| user.id.0)
@@ -351,6 +376,7 @@ impl AuthImpl for CicadaAuthImpl {
           admin: Some(no_users_exist),
           super_admin: Some(no_users_exist),
           groups: None,
+          cidr_whitelist: None,
         },
         ExternalLoginKind::Oidc,
         subject.into(),
@@ -434,6 +460,7 @@ impl AuthImpl for CicadaAuthImpl {
           admin: Some(no_users_exist),
           super_admin: Some(no_users_exist),
           groups: None,
+          cidr_whitelist: None,
         },
         ExternalLoginKind::Github,
         github_id,
@@ -501,6 +528,7 @@ impl AuthImpl for CicadaAuthImpl {
           admin: Some(no_users_exist),
           super_admin: Some(no_users_exist),
           groups: None,
+          cidr_whitelist: None,
         },
         ExternalLoginKind::Google,
         google_id,
@@ -622,15 +650,20 @@ impl AuthImpl for CicadaAuthImpl {
   // = API KEYS =
   // ============
 
-  fn get_api_key_user_id(
+  fn get_api_key(
     &self,
     key: String,
     secret: String,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthApiKey>>
+  {
     Box::pin(async move {
-      find_verify_api_key(key, &secret)
-        .await
-        .map(|key| key.user.0)
+      find_verify_api_key(key, &secret).await.map(|key| {
+        AuthApiKey {
+          user_id: key.user.0,
+          cidr_whitelist: key.cidr_whitelist,
+        }
+        .into()
+      })
     })
   }
 
@@ -654,6 +687,8 @@ impl AuthImpl for CicadaAuthImpl {
         secret: hashed_secret,
         enabled: true,
         expires_at: expires,
+        // Already trimmed + validated by the auth server.
+        cidr_whitelist: body.cidr_whitelist,
       })
       .await
       .map(|_| ())
@@ -667,5 +702,59 @@ impl AuthImpl for CicadaAuthImpl {
     Box::pin(
       async move { delete_api_key_with_key(key).await.map(|_| ()) },
     )
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Entries are trimmed, valid CIDR / bare ip entries (v4 and v6,
+  /// IPv4-mapped included) pass, the empty whitelist passes (all
+  /// ips allowed), and any invalid entry refuses the whole list
+  /// with 400.
+  #[test]
+  fn normalize_cidr_whitelist_trims_and_validates() {
+    assert_eq!(
+      normalize_cidr_whitelist(Vec::new()).unwrap(),
+      Vec::<String>::new()
+    );
+    let normalized = normalize_cidr_whitelist(vec![
+      String::from(" 10.0.0.0/8"),
+      String::from("192.168.1.1 "),
+      String::from("::1"),
+      String::from("fd00::/8"),
+      String::from("::ffff:1.2.3.4/128"),
+    ])
+    .unwrap();
+    assert_eq!(
+      normalized,
+      [
+        "10.0.0.0/8",
+        "192.168.1.1",
+        "::1",
+        "fd00::/8",
+        "::ffff:1.2.3.4/128"
+      ]
+    );
+    for invalid in [
+      "",
+      "  ",
+      "nope",
+      "10.0.0.0/33",
+      "1.2.3",
+      "10.0.0.0/8 10.0.0.0/8",
+    ] {
+      let err = normalize_cidr_whitelist(vec![
+        String::from("10.0.0.0/8"),
+        String::from(invalid),
+      ])
+      .unwrap_err();
+      assert_eq!(
+        err.status,
+        axum::http::StatusCode::BAD_REQUEST,
+        "{invalid:?}"
+      );
+    }
   }
 }

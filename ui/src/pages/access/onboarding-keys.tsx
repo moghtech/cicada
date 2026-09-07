@@ -8,6 +8,7 @@ import { timestampColumns, useListPage } from "@/lib/list";
 import { Group } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
 import ExpiresIn from "@/components/expires-in";
@@ -86,6 +87,21 @@ export default function OnboardingKeysPage() {
                 value={row.original.groups}
                 onChange={(groups) =>
                   updateOnboardingKey({ id: row.original.id, groups })
+                }
+                onClick={(e) => e.stopPropagation()}
+              />
+            ),
+          },
+          {
+            header: "Source IPs",
+            id: "cidr_whitelist",
+            accessorKey: "cidr_whitelist",
+            enableSorting: false,
+            cell: ({ row }) => (
+              <CidrWhitelistInput
+                value={row.original.cidr_whitelist ?? []}
+                onChange={(cidr_whitelist) =>
+                  updateOnboardingKey({ id: row.original.id, cidr_whitelist })
                 }
                 onClick={(e) => e.stopPropagation()}
               />

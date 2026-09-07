@@ -159,6 +159,7 @@ fn entity(
     external_skip_2fa: user.external_skip_2fa,
     admin: user.admin,
     super_admin: user.super_admin,
+    cidr_whitelist: user.cidr_whitelist,
     created_at: user.created_at,
     updated_at: user.updated_at,
   }
@@ -251,6 +252,7 @@ pub async fn sign_up_external_user(
     groups => body.groups.unwrap_or_default(),
     admin => body.admin.unwrap_or_default(),
     super_admin => body.super_admin.unwrap_or_default(),
+    cidr_whitelist => body.cidr_whitelist.unwrap_or_default(),
   });
   // These run outside the /write dispatcher (the /auth surface),
   // so a signup race on the unique columns maps to 409 here.
@@ -383,6 +385,7 @@ pub async fn create_user(
     groups => body.groups.unwrap_or_default(),
     admin => body.admin.unwrap_or_default(),
     super_admin => body.super_admin.unwrap_or_default(),
+    cidr_whitelist => body.cidr_whitelist.unwrap_or_default(),
   });
   insert
     .fetch_created(pool())
@@ -479,6 +482,7 @@ pub async fn update_user(
     groups,
     admin,
     super_admin,
+    cidr_whitelist,
   });
   let mut guard = SuperAdminGuard::begin().await?;
   let user = update

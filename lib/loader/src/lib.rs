@@ -282,6 +282,8 @@ fn ensure_onboarded(
       .clone()
       .into_inner(),
     groups: Vec::new(),
+    // Empty inherits the onboarding key's whitelist on Core.
+    cidr_whitelist: env.cicada_device_cidr_whitelist.clone(),
   }) {
     Ok(_) => {
       info!(

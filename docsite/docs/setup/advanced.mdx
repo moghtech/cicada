@@ -53,7 +53,21 @@ jwt_ttl = "1-day"
 
 With an empty `jwt_secret`, all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
 
-Login attempts are rate limited per client IP (`5` failed attempts per `15` seconds by default) — tune with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or set `auth_rate_limit_disabled = true` behind your own protection. When Core sits behind a reverse proxy, the client IP is taken from `X-Forwarded-For` / `X-Real-IP`.
+Login attempts are rate limited per client IP (`5` failed attempts per `15` seconds by default) — tune with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or set `auth_rate_limit_disabled = true` behind your own protection.
+
+## Client IP and trusted proxies
+
+The client IP drives the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists) on users, devices and API keys. When Core sits behind a reverse proxy, the IP is taken from `X-Forwarded-For` / `X-Real-IP` — but only when the socket peer is a trusted proxy, otherwise anyone could spoof the headers:
+
+```toml
+# CIDR ranges / IPs of the proxies in front of Core, or a keyword:
+# "private" (loopback + RFC 1918 / ULA ranges, the default when empty),
+# "none" (never trust the headers), "all" (trust every peer; only
+# when Core is unreachable except through the proxy).
+trusted_proxies = ["10.0.5.0/24"]
+```
+
+The default trusts private ranges, which covers a proxy on the same host or container network. Set `trusted_proxies = ["none"]` when Core is reached directly, and never `"all"` on a Core exposed without a proxy.
 
 When the UI is hosted on a different origin than Core, add it to `cors_allowed_origins` and set `session_allow_cross_site = true` — this switches the session cookie to `SameSite=None` so the login flows work cross-site.
 

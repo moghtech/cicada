@@ -52,6 +52,10 @@ pub struct CreateUser {
   /// Only a super admin can create a user with this set.
   #[serde(default)]
   pub super_admin: Option<bool>,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which the user's logins and api calls are accepted.
+  /// Empty / absent means all ips allowed.
+  pub cidr_whitelist: Option<Vec<String>>,
 }
 
 fn default_enabled() -> bool {
@@ -117,6 +121,12 @@ pub struct UpdateUser {
   /// disabled (409 Conflict).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub super_admin: Option<bool>,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which the user's logins and api calls are accepted.
+  /// Empty means all ips allowed. Invalid entries are refused
+  /// (400 Bad Request).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cidr_whitelist: Option<Vec<String>>,
 }
 
 /// Response for [UpdateUser].

@@ -38,6 +38,15 @@ async fn app() -> mogh_error::Result<()> {
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", core_keys().load().public);
 
+    // The client ip drives the auth rate limiter and the cidr
+    // whitelists, so an invalid trusted proxy list is a startup
+    // error rather than a silent fallback.
+    let trusted_proxies = mogh_server::TrustedProxies::from_config(
+      &config.trusted_proxies,
+    )
+    .map_err(|e| e.context("Invalid 'trusted_proxies' config"))?;
+    info!("Trusted Proxies: {trusted_proxies:?}");
+
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()
       .map_err(|_| {

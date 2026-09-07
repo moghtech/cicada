@@ -8,6 +8,7 @@ import { Badge, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import { useMemo } from "react";
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink from "@/components/resource-link";
 import CreateDevice from "@/create/device";
@@ -131,6 +132,21 @@ export default function DevicesPage() {
                 value={row.original.groups}
                 onChange={(groups) =>
                   updateDevice({ id: row.original.id, groups })
+                }
+                onClick={(e) => e.stopPropagation()}
+              />
+            ),
+          },
+          {
+            header: "Source IPs",
+            id: "cidr_whitelist",
+            accessorKey: "cidr_whitelist",
+            enableSorting: false,
+            cell: ({ row }) => (
+              <CidrWhitelistInput
+                value={row.original.cidr_whitelist ?? []}
+                onChange={(cidr_whitelist) =>
+                  updateDevice({ id: row.original.id, cidr_whitelist })
                 }
                 onClick={(e) => e.stopPropagation()}
               />

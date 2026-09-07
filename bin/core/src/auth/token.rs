@@ -8,10 +8,14 @@
 //! the parent key and user on every request, so disabling either
 //! cuts tokens off immediately.
 
+use std::net::IpAddr;
+
 use axum::http::StatusCode;
 use cicada_client::entities::{Iso8601Timestamp, user::UserEntity};
 use data_encoding::HEXLOWER;
-use mogh_auth_server::rand::random_string;
+use mogh_auth_server::{
+  middleware::check_cidr_whitelist, rand::random_string,
+};
 use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
 use sha2::Digest as _;
 use uuid::Uuid;
@@ -75,14 +79,20 @@ fn clamp_ttl(ttl_seconds: Option<i64>) -> i64 {
 /// login); the write api's `CreateApiToken` mints from the already
 /// verified [ApiKeySession](super::middleware::ApiKeySession) via
 /// [mint_api_token_for_key].
+///
+/// The login `ip` must be within the key's and the user's
+/// `cidr_whitelist` (403 otherwise), like every other login flow.
 pub async fn mint_api_token(
   key: String,
   secret: String,
+  ip: IpAddr,
   name: String,
   ttl_seconds: Option<i64>,
 ) -> mogh_error::Result<MintedToken> {
   let key = find_verify_api_key(key, &secret).await?;
+  check_cidr_whitelist(ip, &key.cidr_whitelist)?;
   let user = query::user::get_user_entity(key.user.0.clone()).await?;
+  check_cidr_whitelist(ip, &user.cidr_whitelist)?;
   if !user.enabled {
     return Err(
       anyhow!("Invalid client credentials")
@@ -135,10 +145,12 @@ pub async fn mint_api_token_for_key(
 }
 
 /// Resolves a presented token: store lookup by hash, token expiry,
-/// parent key enabled / expiry, user enabled (per the router's
-/// requirement, matching the other auth paths).
+/// parent key enabled / expiry, the parent key's and the user's
+/// `cidr_whitelist` against the request `ip` (403), user enabled
+/// (per the router's requirement, matching the other auth paths).
 pub async fn resolve_api_token(
   token: &str,
+  ip: IpAddr,
   require_user_enabled: bool,
 ) -> mogh_error::Result<(Client, TokenSession)> {
   let invalid = || {
@@ -156,8 +168,10 @@ pub async fn resolve_api_token(
   {
     return Err(invalid());
   }
+  check_cidr_whitelist(ip, &auth.key_cidr_whitelist)?;
 
   let user = query::user::get_user_entity(auth.user.0).await?;
+  check_cidr_whitelist(ip, &user.cidr_whitelist)?;
   if require_user_enabled && !user.enabled {
     return Err(invalid());
   }

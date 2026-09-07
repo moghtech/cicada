@@ -1,5 +1,6 @@
 import ConfirmDelete from "@/components/confirm-delete";
 import { GroupPoliciesSection } from "@/components/group-policies";
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import LogsSection from "@/components/logs-table";
 import {
@@ -225,6 +226,25 @@ export default function UserPage() {
                         <GroupMultiSelector
                           value={groups}
                           onChange={(groups) => set({ groups })}
+                          w={{ base: "100%", sm: "400" }}
+                          disabled={locked}
+                        />
+                      </ConfigItem>
+                    ),
+                  },
+                },
+                {
+                  label: "Source IPs",
+                  labelHidden: true,
+                  fields: {
+                    cidr_whitelist: (cidr_whitelist, set) => (
+                      <ConfigItem
+                        label="Source IP whitelist"
+                        description="CIDR ranges (10.0.0.0/8) or ips the user's logins and API calls are accepted from, on top of their api keys' own whitelists. Empty allows all ips."
+                      >
+                        <CidrWhitelistInput
+                          value={cidr_whitelist}
+                          onChange={(cidr_whitelist) => set({ cidr_whitelist })}
                           w={{ base: "100%", sm: "400" }}
                           disabled={locked}
                         />

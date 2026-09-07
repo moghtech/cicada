@@ -27,6 +27,12 @@ export interface ApiKeyRecord {
 	enabled: boolean;
 	/** Expiry timestamp, or null for no expiry. */
 	expires_at?: Iso8601Timestamp;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which requests using this key are accepted, on top of
+	 * the owning user's whitelist. Empty means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -146,6 +152,12 @@ export interface DeviceRecord {
 	 * frame; flushed periodically while connected).
 	 */
 	last_seen_at?: Iso8601Timestamp;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which this device's requests are accepted.
+	 * Empty means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -839,6 +851,12 @@ export interface OnboardingKeyRecord {
 	groups: string[];
 	/** Expiry timestamp, or null for no expiry. */
 	expires_at?: Iso8601Timestamp;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which requests presenting this key (device onboarding)
+	 * are accepted. Empty means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -1232,6 +1250,12 @@ export interface UserEntity {
 	 * flags. The first user to sign up is one.
 	 */
 	super_admin: boolean;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which this user's logins and api calls are accepted.
+	 * Empty means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -1972,6 +1996,12 @@ export interface UserListItem {
 	 * flags. The first user to sign up is one.
 	 */
 	super_admin: boolean;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which this user's logins and api calls are accepted.
+	 * Empty means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -2499,6 +2529,12 @@ export interface CreateDevice {
 	enabled: boolean;
 	/** The groups this device is a member of */
 	groups?: string[];
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which the device's requests are accepted.
+	 * Empty means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
 }
 
 /**
@@ -2855,6 +2891,12 @@ export interface CreateOnboardingKey {
 	 * get these groups.
 	 */
 	groups?: string[];
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which requests presenting this key are accepted.
+	 * Empty / absent means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
 }
 
 /** Response for [CreateOnboardingKey]. */
@@ -3055,6 +3097,12 @@ export interface CreateUser {
 	 * Only a super admin can create a user with this set.
 	 */
 	super_admin?: boolean;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which the user's logins and api calls are accepted.
+	 * Empty / absent means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
 }
 
 /** Delete a checkpoint. Response: [DeleteCheckpointResponse]. */
@@ -5299,6 +5347,13 @@ export interface UpdateApiKey {
 	name?: string;
 	/** Whether the api key is enabled / can onboard. */
 	enabled?: boolean;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which requests using this key are accepted, on top of
+	 * the owning user's whitelist. Empty means all ips allowed.
+	 * Invalid entries are refused (400 Bad Request).
+	 */
+	cidr_whitelist?: string[];
 }
 
 /** Update a checkpoint. Response: [UpdateCheckpointResponse]. */
@@ -5331,6 +5386,13 @@ export interface UpdateDevice {
 	enabled?: boolean;
 	/** The groups this device is a member of */
 	groups?: string[];
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which the device's requests are accepted.
+	 * Empty means all ips allowed. Invalid entries are refused
+	 * (400 Bad Request).
+	 */
+	cidr_whitelist?: string[];
 }
 
 /** Update an encryption key. Response: [UpdateEncryptionKeyResponse]. */
@@ -5756,6 +5818,13 @@ export interface UpdateOnboardingKey {
 	 * get these groups.
 	 */
 	groups?: string[];
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which requests presenting this key are accepted.
+	 * Empty means all ips allowed. Invalid entries are refused
+	 * (400 Bad Request).
+	 */
+	cidr_whitelist?: string[];
 }
 
 /** Update a policy. Response: [UpdatePolicyResponse]. */
@@ -5949,6 +6018,13 @@ export interface UpdateUser {
 	 * disabled (409 Conflict).
 	 */
 	super_admin?: boolean;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which the user's logins and api calls are accepted.
+	 * Empty means all ips allowed. Invalid entries are refused
+	 * (400 Bad Request).
+	 */
+	cidr_whitelist?: string[];
 }
 
 /** Users on the database */
@@ -5989,6 +6065,12 @@ export interface UserRecord {
 	 * flags. The first user to sign up is one.
 	 */
 	super_admin: boolean;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which this user's logins and api calls are accepted.
+	 * Empty means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */

@@ -1,6 +1,6 @@
 {
   "name": "cicada_client",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Cicada client package",
   "homepage": "https://mogh.tech/cicada",
   "main": "dist/lib.js",
@@ -13,7 +13,7 @@
     "build": "tsc"
   },
   "dependencies": {
-    "mogh_auth_client": "^2.0.0"
+    "mogh_auth_client": "^2.1.0"
   },
   "devDependencies": {
     "typescript": "^7.0.2"

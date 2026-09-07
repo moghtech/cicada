@@ -38,6 +38,12 @@ pub struct UpdateApiKey {
   /// Whether the api key is enabled / can onboard.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which requests using this key are accepted, on top of
+  /// the owning user's whitelist. Empty means all ips allowed.
+  /// Invalid entries are refused (400 Bad Request).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub cidr_whitelist: Option<Vec<String>>,
 }
 
 /// Response for [UpdateApiKey].

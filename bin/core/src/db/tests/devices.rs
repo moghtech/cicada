@@ -27,6 +27,7 @@ pub(super) async fn devices_suite() {
     public_key: String::from("suite-device-public-key"),
     enabled: true,
     groups: Vec::new(),
+    cidr_whitelist: Vec::new(),
   })
   .await
   .unwrap();
@@ -82,6 +83,7 @@ pub(super) async fn devices_suite() {
       client,
       api_key: None,
       token: None,
+      ip: TEST_IP,
     })
     .await
   };
@@ -107,6 +109,7 @@ pub(super) async fn devices_suite() {
   let conn = DeviceConnection::new(
     fetched.clone(),
     None,
+    TEST_IP,
     String::from("9.9.9"),
     vec![MountInfo {
       filesystem: Some(String::from("fs_x")),

@@ -106,6 +106,7 @@ pub struct CreateOnboardingKeyQuery {
   pub enabled: bool,
   pub expires_at: Option<Iso8601Timestamp>,
   pub groups: Option<Vec<String>>,
+  pub cidr_whitelist: Vec<String>,
 }
 
 pub async fn create_onboarding_key(
@@ -118,6 +119,7 @@ pub async fn create_onboarding_key(
     enabled,
     expires_at => query.expires_at,
     groups => query.groups.unwrap_or_default(),
+    cidr_whitelist,
   });
   insert
     .fetch_created(pool())
@@ -130,7 +132,13 @@ pub async fn update_onboarding_key(
   body: UpdateOnboardingKey,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
   let mut update = UpdateBuilder::new("onboarding_keys");
-  set_opt_fields!(update, body: { name, public_key, enabled, groups });
+  set_opt_fields!(update, body: {
+    name,
+    public_key,
+    enabled,
+    groups,
+    cidr_whitelist,
+  });
   update
     .fetch_updated(id_uuid(&body.id)?, pool())
     .await

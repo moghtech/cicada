@@ -31,9 +31,16 @@ use crate::db::{
   sql::{Page, Sort},
 };
 
+/// The request ip the auth suites present when the whitelist is
+/// not under test (every whitelist here is either empty or names
+/// this ip).
+pub(crate) const TEST_IP: std::net::IpAddr =
+  std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3));
+
 mod archive;
 mod auth;
 mod checkpoints;
+mod cidr;
 mod devices;
 mod encryption;
 mod encryption_keys;
@@ -52,6 +59,7 @@ mod ws;
 use archive::*;
 use auth::*;
 use checkpoints::*;
+use cidr::*;
 use devices::*;
 use encryption::*;
 use encryption_keys::*;
@@ -183,6 +191,7 @@ fn write_args(
 ) -> crate::api::write::WriteArgs {
   crate::api::write::WriteArgs {
     client,
+    ip: TEST_IP,
     api_key: None,
     token: None,
   }
@@ -276,6 +285,13 @@ async fn purge_key(
 async fn full_db_suite(pool: PgPool) {
   crate::db::set_pool(pool);
 
+  // Stack: this one future is only ~18 KiB, but in unoptimized
+  // builds every level of the poll chain keeps all of its
+  // temporaries alive, and the peak was measured at 2-3 MiB —
+  // past the 2 MiB test-thread default (boxing each suite here
+  // bought ~1 MiB, no more). `.cargo/config.toml` reserves 16 MiB
+  // per test thread instead, so suites can keep growing.
+
   users_suite().await;
   let encryption_key = encryption_keys_suite().await;
   default_encryption_key_suite(&encryption_key).await;
@@ -313,6 +329,7 @@ async fn full_db_suite(pool: PgPool) {
   token_auth_suite().await;
   auth_client_suite().await;
   api_key_auth_suite().await;
+  cidr_whitelist_suite().await;
   metadata_read_suite().await;
   resolver_guards_suite().await;
   encryption_suite().await;
@@ -321,6 +338,7 @@ async fn full_db_suite(pool: PgPool) {
   env_file_suite().await;
   sorting_suite().await;
   crate::api::vault_kv_suite().await;
+  crate::api::vault_auth_suite().await;
 }
 
 /// A user client for the permission / resolver suites: a freshly
@@ -339,6 +357,7 @@ async fn user_client(
     groups: Some(groups),
     admin: Some(admin),
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();

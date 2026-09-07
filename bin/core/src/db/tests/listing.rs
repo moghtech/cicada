@@ -368,6 +368,7 @@ pub(super) async fn search_suite() {
     public_key: String::from("srch-admin-device-pk"),
     enabled: true,
     groups: Vec::new(),
+    cidr_whitelist: Vec::new(),
   })
   .await
   .unwrap();
@@ -378,6 +379,7 @@ pub(super) async fn search_suite() {
       enabled: true,
       expires_at: None,
       groups: None,
+      cidr_whitelist: Vec::new(),
     },
   )
   .await
@@ -403,6 +405,7 @@ pub(super) async fn search_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -583,6 +586,7 @@ pub(super) async fn sorting_suite() {
     groups: None,
     admin: Some(false),
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -599,6 +603,7 @@ pub(super) async fn sorting_suite() {
       groups: None,
       admin: Some(false),
       super_admin: None,
+      cidr_whitelist: None,
     })
     .await
     .unwrap();
@@ -613,6 +618,7 @@ pub(super) async fn sorting_suite() {
       public_key: format!("{name}-pk"),
       enabled,
       groups: Vec::new(),
+      cidr_whitelist: Vec::new(),
     })
     .await
     .unwrap();
@@ -630,6 +636,7 @@ pub(super) async fn sorting_suite() {
         secret: String::from("hash"),
         enabled,
         expires_at: None,
+        cidr_whitelist: Vec::new(),
       },
     )
     .await
@@ -643,6 +650,7 @@ pub(super) async fn sorting_suite() {
         enabled: true,
         expires_at: None,
         groups: None,
+        cidr_whitelist: Vec::new(),
       },
     )
     .await

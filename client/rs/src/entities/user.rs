@@ -32,6 +32,11 @@ pub struct UserListItem {
   /// edit or delete a super admin. Users cannot change their own
   /// flags. The first user to sign up is one.
   pub super_admin: bool,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which this user's logins and api calls are accepted.
+  /// Empty means all ips allowed.
+  #[serde(default)]
+  pub cidr_whitelist: Vec<String>,
   // ===============
   // = TIMESTAMPS =
   // ===============
@@ -82,6 +87,14 @@ pub struct UserEntity {
   /// edit or delete a super admin. Users cannot change their own
   /// flags. The first user to sign up is one.
   pub super_admin: bool,
+  // ===========
+  // = NETWORK =
+  // ===========
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which this user's logins and api calls are accepted.
+  /// Empty means all ips allowed.
+  #[serde(default)]
+  pub cidr_whitelist: Vec<String>,
   // ===============
   // = TIMESTAMPS =
   // ===============
@@ -132,6 +145,14 @@ pub struct UserRecord {
   /// edit or delete a super admin. Users cannot change their own
   /// flags. The first user to sign up is one.
   pub super_admin: bool,
+  // ===========
+  // = NETWORK =
+  // ===========
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which this user's logins and api calls are accepted.
+  /// Empty means all ips allowed.
+  #[serde(default)]
+  pub cidr_whitelist: Vec<String>,
   // ===============
   // = TIMESTAMPS =
   // ===============
@@ -208,6 +229,7 @@ mod tests {
       groups: vec![String::from("devs")],
       admin: true,
       super_admin: false,
+      cidr_whitelist: vec![String::from("10.0.0.0/8")],
       created_at: Default::default(),
       updated_at: Default::default(),
     }
@@ -236,6 +258,7 @@ mod tests {
     assert_eq!(user.groups, before.groups);
     assert_eq!(user.admin, before.admin);
     assert_eq!(user.super_admin, before.super_admin);
+    assert_eq!(user.cidr_whitelist, before.cidr_whitelist);
     assert_eq!(user.created_at, before.created_at);
     assert_eq!(user.updated_at, before.updated_at);
 

@@ -26,13 +26,14 @@ func newDeviceResource() resource.Resource { return &deviceResource{} }
 type deviceResource struct{ baseResource }
 
 type deviceModel struct {
-	Id        types.String `tfsdk:"id"`
-	Name      types.String `tfsdk:"name"`
-	PublicKey types.String `tfsdk:"public_key"`
-	Enabled   types.Bool   `tfsdk:"enabled"`
-	Groups    types.Set    `tfsdk:"groups"`
-	CreatedAt types.String `tfsdk:"created_at"`
-	UpdatedAt types.String `tfsdk:"updated_at"`
+	Id            types.String `tfsdk:"id"`
+	Name          types.String `tfsdk:"name"`
+	PublicKey     types.String `tfsdk:"public_key"`
+	Enabled       types.Bool   `tfsdk:"enabled"`
+	Groups        types.Set    `tfsdk:"groups"`
+	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
+	CreatedAt     types.String `tfsdk:"created_at"`
+	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
 
 func (m *deviceModel) fromApi(ctx context.Context, d *client.Device, diags *diag.Diagnostics) {
@@ -41,6 +42,7 @@ func (m *deviceModel) fromApi(ctx context.Context, d *client.Device, diags *diag
 	m.PublicKey = types.StringValue(d.PublicKey)
 	m.Enabled = types.BoolValue(d.Enabled)
 	m.Groups = stringSetValue(ctx, d.Groups, diags)
+	m.CidrWhitelist = stringSetValue(ctx, d.CidrWhitelist, diags)
 	m.CreatedAt = types.StringValue(d.CreatedAt)
 	m.UpdatedAt = types.StringValue(d.UpdatedAt)
 }
@@ -82,6 +84,14 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Computed:            true,
 				Default:             setdefault.StaticValue(emptyStringSet()),
 			},
+			"cidr_whitelist": schema.SetAttribute{
+				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +
+					"the device's requests are accepted. Empty allows all ips.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     setdefault.StaticValue(emptyStringSet()),
+			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
@@ -95,10 +105,11 @@ func (r *deviceResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 	body := map[string]any{
-		"name":       plan.Name.ValueString(),
-		"public_key": plan.PublicKey.ValueString(),
-		"enabled":    plan.Enabled.ValueBool(),
-		"groups":     stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"name":           plan.Name.ValueString(),
+		"public_key":     plan.PublicKey.ValueString(),
+		"enabled":        plan.Enabled.ValueBool(),
+		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
 	}
 	if res.Diagnostics.HasError() {
 		return
@@ -134,11 +145,12 @@ func (r *deviceResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 	body := map[string]any{
-		"id":         state.Id.ValueString(),
-		"name":       plan.Name.ValueString(),
-		"public_key": plan.PublicKey.ValueString(),
-		"enabled":    plan.Enabled.ValueBool(),
-		"groups":     stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"id":             state.Id.ValueString(),
+		"name":           plan.Name.ValueString(),
+		"public_key":     plan.PublicKey.ValueString(),
+		"enabled":        plan.Enabled.ValueBool(),
+		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
 	}
 	if res.Diagnostics.HasError() {
 		return

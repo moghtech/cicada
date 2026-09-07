@@ -13,6 +13,7 @@ pub(super) async fn api_tokens_suite() {
     groups: None,
     admin: Some(false),
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -24,6 +25,7 @@ pub(super) async fn api_tokens_suite() {
       secret: String::from("bcrypt-hash"),
       enabled: true,
       expires_at: None,
+      cidr_whitelist: Vec::new(),
     },
   )
   .await
@@ -152,7 +154,9 @@ pub(super) async fn token_auth_suite() {
 
   // The Ok arm carries no Debug: unwrap the failure by hand.
   async fn resolve_failure(token: &str) -> mogh_error::Error {
-    match crate::auth::token::resolve_api_token(token, true).await {
+    match crate::auth::token::resolve_api_token(token, TEST_IP, true)
+      .await
+    {
       Ok(_) => panic!("expected token resolution to fail"),
       Err(e) => e,
     }
@@ -166,6 +170,7 @@ pub(super) async fn token_auth_suite() {
     groups: None,
     admin: Some(false),
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -180,6 +185,7 @@ pub(super) async fn token_auth_suite() {
       secret: bcrypt::hash(secret, 4).unwrap(),
       enabled: true,
       expires_at: None,
+      cidr_whitelist: Vec::new(),
     },
   )
   .await
@@ -190,6 +196,7 @@ pub(super) async fn token_auth_suite() {
   let err = match mint_api_token(
     key_string.clone(),
     String::from("wrong"),
+    TEST_IP,
     String::new(),
     None,
   )
@@ -203,6 +210,7 @@ pub(super) async fn token_auth_suite() {
   let minted = mint_api_token(
     key_string.clone(),
     String::from(secret),
+    TEST_IP,
     String::from("cli"),
     None,
   )
@@ -249,7 +257,9 @@ pub(super) async fn token_auth_suite() {
 
   // Resolution returns the key holder.
   let (client, session) =
-    resolve_api_token(&minted.token, true).await.unwrap();
+    resolve_api_token(&minted.token, TEST_IP, true)
+      .await
+      .unwrap();
   match &client {
     Client::User(resolved) => assert_eq!(resolved.id.0, user.id.0),
     _ => panic!("expected a user client"),
@@ -294,12 +304,15 @@ pub(super) async fn token_auth_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
   let err = resolve_failure(&minted.token).await;
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-  resolve_api_token(&minted.token, false).await.unwrap();
+  resolve_api_token(&minted.token, TEST_IP, false)
+    .await
+    .unwrap();
   query::user::update_user(UpdateUser {
     id: user.id.clone(),
     username: None,
@@ -307,6 +320,7 @@ pub(super) async fn token_auth_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -349,6 +363,7 @@ pub(super) async fn token_auth_suite() {
       client: client.clone(),
       api_key: Some(ApiKeySession { id: key.id.clone() }),
       token: None,
+      ip: TEST_IP,
     };
     // Any other auth kind cannot mint.
     let err = CreateApiToken::default()
@@ -365,12 +380,15 @@ pub(super) async fn token_auth_suite() {
     .unwrap();
     assert!(created.renewable);
     let (_, session) =
-      resolve_api_token(&created.token, true).await.unwrap();
+      resolve_api_token(&created.token, TEST_IP, true)
+        .await
+        .unwrap();
 
     let token_write_args = WriteArgs {
       client: client.clone(),
       api_key: None,
       token: Some(session.clone()),
+      ip: TEST_IP,
     };
     let info = GetApiTokenInfo {}
       .resolve(&ReadArgs {

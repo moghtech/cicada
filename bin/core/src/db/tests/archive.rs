@@ -21,12 +21,14 @@ pub(super) async fn batch_restore_suite() {
       .await,
     api_key: None,
     token: None,
+    ip: TEST_IP,
   };
   let user_args = WriteArgs {
     client: user_client("batch-restore-user", false, Vec::new())
       .await,
     api_key: None,
     token: None,
+    ip: TEST_IP,
   };
 
   let fs = filesystem("batch-restore-fs").await;
@@ -106,6 +108,7 @@ pub(super) async fn batch_restore_suite() {
           public_key: String::from("batch-restore-device-pk"),
           enabled: true,
           groups: Vec::new(),
+          cidr_whitelist: Vec::new(),
         },
       )
       .await
@@ -1621,6 +1624,7 @@ pub(super) async fn batch_delete_suite() {
         groups: None,
         admin: None,
         super_admin: None,
+        cidr_whitelist: None,
       })
       .await
       .unwrap()
@@ -1657,6 +1661,7 @@ pub(super) async fn batch_delete_suite() {
         public_key: format!("{name}-pk"),
         enabled: true,
         groups: Vec::new(),
+        cidr_whitelist: Vec::new(),
       })
       .await
       .unwrap()
@@ -1696,6 +1701,7 @@ pub(super) async fn batch_delete_suite() {
           enabled: true,
           expires_at: None,
           groups: None,
+          cidr_whitelist: Vec::new(),
         },
       )
       .await

@@ -11,6 +11,7 @@ pub(super) async fn users_suite() {
     groups: Some(vec![String::from("admins")]),
     admin: Some(true),
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -41,6 +42,7 @@ pub(super) async fn users_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -58,6 +60,7 @@ pub(super) async fn users_suite() {
       groups: None,
       admin: None,
       super_admin: None,
+      cidr_whitelist: None,
     },
     ExternalLoginKind::Github,
     String::from("github-id-1"),
@@ -93,6 +96,7 @@ pub(super) async fn users_suite() {
       groups: None,
       admin: None,
       super_admin: None,
+      cidr_whitelist: None,
     },
     ExternalLoginKind::Github,
     String::from("github-id-1"),

@@ -557,6 +557,7 @@ pub(super) async fn managed_archive_purge_suite() {
       .await,
     api_key: None,
     token: None,
+    ip: TEST_IP,
   };
 
   let fs = filesystem("managed-archive-fs").await;

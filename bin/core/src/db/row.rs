@@ -110,6 +110,7 @@ pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
     groups: r.try_get("groups")?,
     admin: r.try_get("admin")?,
     super_admin: r.try_get("super_admin")?,
+    cidr_whitelist: r.try_get("cidr_whitelist")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -124,6 +125,7 @@ pub fn user_list_item(r: &PgRow) -> mogh_error::Result<UserListItem> {
     groups: r.try_get("groups")?,
     admin: r.try_get("admin")?,
     super_admin: r.try_get("super_admin")?,
+    cidr_whitelist: r.try_get("cidr_whitelist")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -154,6 +156,7 @@ pub fn api_key_record(r: &PgRow) -> mogh_error::Result<ApiKeyRecord> {
     secret: r.try_get("secret")?,
     enabled: r.try_get("enabled")?,
     expires_at: get_opt_ts(r, "expires_at")?,
+    cidr_whitelist: r.try_get("cidr_whitelist")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -182,6 +185,7 @@ pub fn device_record(r: &PgRow) -> mogh_error::Result<DeviceRecord> {
     periphery_version: None,
     mounts: Vec::new(),
     last_seen_at: get_opt_ts(r, "last_seen_at")?,
+    cidr_whitelist: r.try_get("cidr_whitelist")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -197,6 +201,7 @@ pub fn onboarding_key_record(
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
     expires_at: get_opt_ts(r, "expires_at")?,
+    cidr_whitelist: r.try_get("cidr_whitelist")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })

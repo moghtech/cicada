@@ -28,16 +28,17 @@ func newUserResource() resource.Resource { return &userResource{} }
 type userResource struct{ baseResource }
 
 type userModel struct {
-	Id         types.String `tfsdk:"id"`
-	Username   types.String `tfsdk:"username"`
-	Password   types.String `tfsdk:"password"`
-	Avatar     types.String `tfsdk:"avatar"`
-	Enabled    types.Bool   `tfsdk:"enabled"`
-	Groups     types.Set    `tfsdk:"groups"`
-	Admin      types.Bool   `tfsdk:"admin"`
-	SuperAdmin types.Bool   `tfsdk:"super_admin"`
-	CreatedAt  types.String `tfsdk:"created_at"`
-	UpdatedAt  types.String `tfsdk:"updated_at"`
+	Id            types.String `tfsdk:"id"`
+	Username      types.String `tfsdk:"username"`
+	Password      types.String `tfsdk:"password"`
+	Avatar        types.String `tfsdk:"avatar"`
+	Enabled       types.Bool   `tfsdk:"enabled"`
+	Groups        types.Set    `tfsdk:"groups"`
+	Admin         types.Bool   `tfsdk:"admin"`
+	SuperAdmin    types.Bool   `tfsdk:"super_admin"`
+	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
+	CreatedAt     types.String `tfsdk:"created_at"`
+	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
 
 // fromApi maps the entity. `password` is write only and kept from state.
@@ -49,6 +50,7 @@ func (m *userModel) fromApi(ctx context.Context, u *client.User, diags *diag.Dia
 	m.Groups = stringSetValue(ctx, u.Groups, diags)
 	m.Admin = types.BoolValue(u.Admin)
 	m.SuperAdmin = types.BoolValue(u.SuperAdmin)
+	m.CidrWhitelist = stringSetValue(ctx, u.CidrWhitelist, diags)
 	m.CreatedAt = types.StringValue(u.CreatedAt)
 	m.UpdatedAt = types.StringValue(u.UpdatedAt)
 }
@@ -111,6 +113,14 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Computed:            true,
 				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
+			"cidr_whitelist": schema.SetAttribute{
+				MarkdownDescription: "Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips from which " +
+					"the user's logins and API calls are accepted. Empty allows all ips.",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     setdefault.StaticValue(emptyStringSet()),
+			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
@@ -124,13 +134,14 @@ func (r *userResource) Create(ctx context.Context, req resource.CreateRequest, r
 		return
 	}
 	body := map[string]any{
-		"username":    plan.Username.ValueString(),
-		"password":    optString(plan.Password),
-		"avatar":      optString(plan.Avatar),
-		"enabled":     plan.Enabled.ValueBool(),
-		"groups":      stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
-		"admin":       optBool(plan.Admin),
-		"super_admin": optBool(plan.SuperAdmin),
+		"username":       plan.Username.ValueString(),
+		"password":       optString(plan.Password),
+		"avatar":         optString(plan.Avatar),
+		"enabled":        plan.Enabled.ValueBool(),
+		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"admin":          optBool(plan.Admin),
+		"super_admin":    optBool(plan.SuperAdmin),
+		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
 	}
 	if res.Diagnostics.HasError() {
 		return
@@ -166,12 +177,13 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		return
 	}
 	body := map[string]any{
-		"id":          state.Id.ValueString(),
-		"username":    plan.Username.ValueString(),
-		"enabled":     plan.Enabled.ValueBool(),
-		"groups":      stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
-		"admin":       optBool(plan.Admin),
-		"super_admin": optBool(plan.SuperAdmin),
+		"id":             state.Id.ValueString(),
+		"username":       plan.Username.ValueString(),
+		"enabled":        plan.Enabled.ValueBool(),
+		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"admin":          optBool(plan.Admin),
+		"super_admin":    optBool(plan.SuperAdmin),
+		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
 	}
 	if res.Diagnostics.HasError() {
 		return

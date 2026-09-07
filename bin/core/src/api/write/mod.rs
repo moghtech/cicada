@@ -44,6 +44,10 @@ pub mod user;
 
 pub struct WriteArgs {
   pub(crate) client: Client,
+  /// The client request ip (forwarding headers honored from the
+  /// trusted proxies only): [UpdateUser] refuses a self-applied
+  /// `cidr_whitelist` that excludes it.
+  pub(crate) ip: std::net::IpAddr,
   /// The api key behind a key-authenticated request
   /// ([CreateApiToken] mints from it).
   pub(crate) api_key: Option<ApiKeySession>,
@@ -694,6 +698,7 @@ pub fn router() -> Router {
 
 async fn variant_handler(
   client: Extension<Client>,
+  ip: mogh_auth_server::request_ip::RequestIp,
   api_key: Option<Extension<ApiKeySession>>,
   token: Option<Extension<TokenSession>>,
   Path(Variant { variant }): Path<Variant>,
@@ -703,11 +708,12 @@ async fn variant_handler(
     "type": variant,
     "params": params,
   }))?;
-  handler(client, api_key, token, Json(req)).await
+  handler(client, ip, api_key, token, Json(req)).await
 }
 
 async fn handler(
   Extension(client): Extension<Client>,
+  mogh_auth_server::request_ip::RequestIp(ip): mogh_auth_server::request_ip::RequestIp,
   api_key: Option<Extension<ApiKeySession>>,
   token: Option<Extension<TokenSession>>,
   Json(request): Json<WriteRequest>,
@@ -715,6 +721,7 @@ async fn handler(
   let res = tokio::spawn(dispatch(
     request,
     client,
+    ip,
     api_key.map(|Extension(api_key)| api_key),
     token.map(|Extension(token)| token),
   ))
@@ -732,6 +739,7 @@ async fn handler(
 pub(crate) async fn dispatch(
   request: WriteRequest,
   client: Client,
+  ip: std::net::IpAddr,
   api_key: Option<ApiKeySession>,
   token: Option<TokenSession>,
 ) -> mogh_error::Result<axum::response::Response> {
@@ -754,6 +762,7 @@ pub(crate) async fn dispatch(
   let res = request
     .resolve(&WriteArgs {
       client: client.clone(),
+      ip,
       api_key,
       token,
     })

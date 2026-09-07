@@ -20,11 +20,17 @@ The first user to sign up on a fresh installation automatically becomes an enabl
 
 The UI keeps the login tokens of every account you sign in to on a browser, so the user menu can **switch accounts** without re-entering credentials, and log any of them out individually.
 
-API keys let scripts and integrations act as a user: each key is a `key` / `secret` pair carrying the full permissions of the user who created it, and can be individually disabled, expired (the UI offers 90 days — the default — 180 days, 1 year, or never), or deleted. A key can also be exchanged for a [short-lived API token](./ecosystem/api.md#short-lived-api-tokens) (1 hour by default, 24 hours at most, revocable), so the durable credential itself never travels beyond the exchange.
+API keys let scripts and integrations act as a user: each key is a `key` / `secret` pair carrying the full permissions of the user who created it, and can be individually disabled, expired (the UI offers 90 days — the default — 180 days, 1 year, or never), restricted to source IPs, or deleted. A key can also be exchanged for a [short-lived API token](./ecosystem/api.md#short-lived-api-tokens) (1 hour by default, 24 hours at most, revocable), so the durable credential itself never travels beyond the exchange.
 
 ## Devices
 
-A device is a machine running the Periphery agent, authenticated by its public key. Disabled devices cannot access any files. Devices get their groups either from an admin, or automatically from the [onboarding key](./setup/connect-devices.mdx) that registered them.
+A device is a machine running the Periphery agent, authenticated by its public key. Disabled devices cannot access any files. Devices get their groups (and their [source IP whitelist](#source-ip-whitelists)) either from an admin, or automatically from the [onboarding key](./setup/connect-devices.mdx) that registered them.
+
+## Source IP whitelists
+
+Users, devices, API keys and onboarding keys each carry a `cidr_whitelist`: a list of CIDR ranges (`10.0.0.0/8`, `fd00::/8`) or bare IPs the credential is accepted from. An empty list (the default) allows every IP. The checks stack — an API key request must satisfy both the key's and the owning user's list — and apply everywhere the credential is presented: every login flow (password, 2FA completion, OIDC / GitHub / Google callbacks), every API call, the [short-lived tokens](./ecosystem/api.md#short-lived-api-tokens) minted from a key (whitelist changes cut existing tokens off on their next request), the [Vault API](./ecosystem/vault-api.md), the device websocket, and device onboarding (the onboarding key's list restricts where the key may be presented from, and a device registered through it inherits that list, like the key's groups, unless the Periphery declares its own with `device_cidr_whitelist` / `CICADA_DEVICE_CIDR_WHITELIST`, which must include the address it onboards from — admins change it on the device afterwards). A request from outside the list is refused with `403 Forbidden`, distinct from the `401` of bad credentials; invalid entries are refused with `400` when the list is written.
+
+The whitelist is only as trustworthy as the client IP Core sees: behind a reverse proxy, configure [`trusted_proxies`](./setup/advanced.mdx#client-ip-and-trusted-proxies).
 
 ## Groups
 

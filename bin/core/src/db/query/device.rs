@@ -34,7 +34,11 @@ impl SortWhitelist for DeviceSortBy {
       // connected last.
       DeviceSortBy::Connected => SortKeys {
         keys: &["connected"],
-        tiebreak: &["last_seen_at DESC NULLS LAST", "LOWER(name)", "name"],
+        tiebreak: &[
+          "last_seen_at DESC NULLS LAST",
+          "LOWER(name)",
+          "name",
+        ],
         natural_desc: true,
       },
       DeviceSortBy::CreatedAt => SortKeys {
@@ -154,7 +158,13 @@ pub async fn create_device(
   body: CreateDevice,
 ) -> mogh_error::Result<DeviceRecord> {
   let mut insert = InsertBuilder::new("devices");
-  set_fields!(insert, body: { name, public_key, enabled, groups });
+  set_fields!(insert, body: {
+    name,
+    public_key,
+    enabled,
+    groups,
+    cidr_whitelist,
+  });
   insert
     .fetch_created(pool())
     .await
@@ -166,7 +176,13 @@ pub async fn update_device(
   body: UpdateDevice,
 ) -> mogh_error::Result<DeviceRecord> {
   let mut update = UpdateBuilder::new("devices");
-  set_opt_fields!(update, body: { name, public_key, enabled, groups });
+  set_opt_fields!(update, body: {
+    name,
+    public_key,
+    enabled,
+    groups,
+    cidr_whitelist,
+  });
   update
     .fetch_updated(id_uuid(&body.id)?, pool())
     .await

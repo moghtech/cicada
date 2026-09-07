@@ -156,6 +156,8 @@ pub struct Env {
   pub cicada_auth_rate_limit_max_attempts: Option<u16>,
   /// Override `auth_rate_limit_window_seconds`
   pub cicada_auth_rate_limit_window_seconds: Option<u64>,
+  /// Override `trusted_proxies`
+  pub cicada_trusted_proxies: Option<Vec<String>>,
 
   /// Override `cors_allowed_origins`
   pub cicada_cors_allowed_origins: Option<Vec<String>>,
@@ -326,6 +328,21 @@ pub struct CoreConfig {
   #[serde(default = "default_auth_rate_limit_window_seconds")]
   pub auth_rate_limit_window_seconds: u64,
 
+  // ===================
+  // = Trusted Proxies =
+  // ===================
+  /// Which socket peers are trusted to set the client ip through
+  /// the `X-Forwarded-For` / `X-Real-IP` headers. The client ip
+  /// drives the auth rate limiter and the user / device / api key
+  /// `cidr_whitelist` checks, so only list the reverse proxies in
+  /// front of Core. Entries are CIDR ranges or bare ips, or one of
+  /// the keywords `private` (loopback + RFC 1918 / ULA ranges, the
+  /// default when empty), `none` (never trust the headers) and
+  /// `all` (trust every peer; only safe when Core is unreachable
+  /// except through the proxy).
+  #[serde(default)]
+  pub trusted_proxies: Vec<String>,
+
   // =======
   // = CORS =
   // =======
@@ -495,6 +512,7 @@ impl Default for CoreConfig {
         default_auth_rate_limit_max_attempts(),
       auth_rate_limit_window_seconds:
         default_auth_rate_limit_window_seconds(),
+      trusted_proxies: Default::default(),
       cors_allowed_origins: Default::default(),
       cors_allow_credentials: Default::default(),
       session_allow_cross_site: Default::default(),
@@ -548,6 +566,7 @@ impl CoreConfig {
         .auth_rate_limit_max_attempts,
       auth_rate_limit_window_seconds: config
         .auth_rate_limit_window_seconds,
+      trusted_proxies: config.trusted_proxies,
       cors_allowed_origins: config.cors_allowed_origins,
       cors_allow_credentials: config.cors_allow_credentials,
       session_allow_cross_site: config.session_allow_cross_site,
@@ -673,6 +692,19 @@ impl mogh_server::ServerConfig for &CoreConfig {
   }
   fn ssl_cert_file(&self) -> &str {
     &self.ssl_cert_file
+  }
+  /// Invalid entries fail closed to trusting no proxy (the socket
+  /// peer is the client ip). Core validates the list at startup
+  /// and refuses to start on an invalid entry, so this only
+  /// covers other `core` feature users.
+  fn trusted_proxies(&self) -> mogh_server::TrustedProxies {
+    mogh_server::TrustedProxies::from_config(&self.trusted_proxies)
+      .unwrap_or_else(|e| {
+        tracing::error!(
+          "Invalid 'trusted_proxies' config, trusting no proxy | {e:#}"
+        );
+        mogh_server::TrustedProxies::None
+      })
   }
 }
 

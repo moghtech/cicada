@@ -89,6 +89,13 @@ private_key = "file:/config/keys/cperiphery.key"
 ## Env: CICADA_DEVICE_NAME
 # device_name = "my-device"
 
+## When onboarding, create the device with this source ip whitelist:
+## CIDR ranges or bare ips Core accepts this device's requests from.
+## Leave empty to inherit the onboarding key's whitelist.
+## Not needed if device is already onboarded; admins change it on Core.
+## Env: CICADA_DEVICE_CIDR_WHITELIST (comma separated)
+# device_cidr_whitelist = ["10.0.0.0/8"]
+
 ## Specify the filesystems to mount using `filesystem_name|kind=tmpfs|mount=/path/to/mount|uid=$UID|gid=$GID|rw=true` syntax.
 ## Parameters taking a list (`env=`, `allow=`) use `,` or `+` as separator.
 ##

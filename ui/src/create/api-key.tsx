@@ -1,4 +1,5 @@
 import { CopyButton, useManageAuth, useShiftKeyListener } from "mogh_ui";
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import { useInvalidate } from "@/lib/hooks";
 import {
   Button,
@@ -24,7 +25,7 @@ export default function CreateApiKey() {
       opened={opened}
       position="bottom-start"
       offset={16}
-      width="400"
+      width="450"
       onChange={toggle}
       trapFocus
     >
@@ -72,11 +73,16 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
       setCreated(response);
     },
   });
-  const form = useForm<{ name: string; expires: ExpiresOptions }>({
+  const form = useForm<{
+    name: string;
+    expires: ExpiresOptions;
+    cidr_whitelist: string[];
+  }>({
     mode: "uncontrolled",
     initialValues: {
       name: "",
       expires: "90 days",
+      cidr_whitelist: [],
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
@@ -117,8 +123,12 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
       renderRoot={(props) => (
         <form
           {...props}
-          onSubmit={form.onSubmit(({ name, expires }) =>
-            mutate({ name, expires: expiresTimestamp(expires) }),
+          onSubmit={form.onSubmit(({ name, expires, cidr_whitelist }) =>
+            mutate({
+              name,
+              expires: expiresTimestamp(expires),
+              cidr_whitelist,
+            }),
           )}
         />
       )}
@@ -136,6 +146,12 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
         data={EXPIRES_OPTIONS}
         comboboxProps={{ withinPortal: false }}
         key={form.key("expires")}
+      />
+      <CidrWhitelistInput
+        {...form.getInputProps("cidr_whitelist")}
+        label="Source IP whitelist"
+        description="CIDR ranges or ips the key is accepted from. Empty allows all ips."
+        key={form.key("cidr_whitelist")}
       />
       <Button
         leftSection={<Plus size="1rem" />}

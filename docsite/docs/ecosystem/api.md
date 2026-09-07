@@ -43,7 +43,7 @@ Three requests act on the token they authenticate with (`X-API-TOKEN`):
 - `/write/RenewApiToken` — extends the token by `increment_seconds` from now (default 1 hour), never past `max_expires`, the **24 hour hard cap** set at mint time. To keep a client working longer, re-authenticate with the API key for a fresh token.
 - `/write/RevokeApiToken` — the token stops authenticating immediately.
 
-Revocation is immediate and server-side, and every token-authenticated request re-checks the parent API key and user — disabling either cuts its tokens off on the spot. The [Vault compatible API](./vault-api.md)'s AppRole login mints these same tokens under Vault's lease model.
+Revocation is immediate and server-side, and every token-authenticated request re-checks the parent API key and user — disabling either, or changing either's [source IP whitelist](../access-control.md#source-ip-whitelists), cuts its tokens off on the spot (minting itself is refused from outside the whitelists). The [Vault compatible API](./vault-api.md)'s AppRole login mints these same tokens under Vault's lease model.
 
 Both typed clients cover the flow: `create_api_token` / `api_token_info` / `renew_api_token` / `revoke_api_token` on the Rust client, and `createToken` / `tokenInfo` / `renewToken` / `revokeToken` on the TypeScript client (`createToken` works when the client is initialized with api-key credentials).
 

@@ -239,7 +239,7 @@ export default function FilePage({
         <EnvironmentNameMultiSelector
           value={environments}
           onChange={setEnvironments}
-          placeholder="Secret Envs"
+          placeholder="Interpolate Envs"
           leftSection={
             <HoverCard position="bottom-start" offset={12}>
               <HoverCard.Target>
@@ -250,7 +250,7 @@ export default function FilePage({
                 </Badge>
               </HoverCard.Target>
               <HoverCard.Dropdown>
-                <Text>Select the secret environments for interpolations</Text>
+                <Text>Select the environments for interpolation</Text>
               </HoverCard.Dropdown>
             </HoverCard>
           }

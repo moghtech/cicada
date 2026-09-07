@@ -1,10 +1,13 @@
+use std::net::IpAddr;
+
 use axum::http::{HeaderMap, StatusCode};
 use cicada_client::entities::{
   ClientType, api_key::ApiKeyId, device::DeviceRecord,
   onboarding_key::OnboardingKeyRecord, user::UserEntity,
 };
 use mogh_auth_server::{
-  RequestAuthentication, middleware::get_jwt_user_id,
+  RequestAuthentication,
+  middleware::{check_cidr_whitelist, get_jwt_user_id},
 };
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _,
@@ -161,8 +164,15 @@ impl std::fmt::Display for Client {
 
 /// The [Client] for the request's authentication, plus the
 /// [ApiKeySession] when it authenticated with api key credentials.
+///
+/// `ip` is the client request ip (the `RequestIp` extractor, which
+/// believes forwarding headers only from the configured trusted
+/// proxies), checked against the `cidr_whitelist` of the api key,
+/// the user and the device: a request from outside the whitelist
+/// is refused with 403, before the enabled checks.
 pub async fn get_client_from_auth(
   auth: RequestAuthentication,
+  ip: IpAddr,
   require_user_enabled: bool,
   headers: &HeaderMap,
 ) -> mogh_error::Result<(Client, Option<ApiKeySession>)> {
@@ -170,6 +180,7 @@ pub async fn get_client_from_auth(
     RequestAuthentication::Jwt(jwt) => {
       let user_id = get_jwt_user_id(&CicadaAuthImpl, &jwt)?;
       let user = query::user::get_user_entity(user_id).await?;
+      check_cidr_whitelist(ip, &user.cidr_whitelist)?;
       if !require_user_enabled || user.enabled {
         Ok((Client::User(user), None))
       } else {
@@ -181,7 +192,9 @@ pub async fn get_client_from_auth(
     }
     RequestAuthentication::ApiKey { key, secret } => {
       let key = find_verify_api_key(key, &secret).await?;
+      check_cidr_whitelist(ip, &key.cidr_whitelist)?;
       let user = query::user::get_user_entity(key.user.0).await?;
+      check_cidr_whitelist(ip, &user.cidr_whitelist)?;
       if !require_user_enabled || user.enabled {
         Ok((Client::User(user), Some(ApiKeySession { id: key.id })))
       } else {
@@ -212,6 +225,9 @@ pub async fn get_client_from_auth(
               .await?
               .context("Invalid client credentials")
               .status_code(StatusCode::UNAUTHORIZED)?;
+          // FORBIDDEN like the disabled case below: the device is
+          // known, re-onboarding cannot help.
+          check_cidr_whitelist(ip, &device.cidr_whitelist)?;
           if device.enabled {
             // Devices syncing over plain http have no websocket
             // feeding last_seen: record it here (throttled).
@@ -234,6 +250,9 @@ pub async fn get_client_from_auth(
               .await?
               .context("Invalid client credentials")
               .status_code(StatusCode::UNAUTHORIZED)?;
+
+          // FORBIDDEN, like a device outside its whitelist.
+          check_cidr_whitelist(ip, &onboarding_key.cidr_whitelist)?;
 
           if !onboarding_key.enabled {
             return Err(
@@ -294,6 +313,7 @@ pub async fn authenticate_request_with_tokens<
   };
   let (client, session) = crate::auth::token::resolve_api_token(
     &token,
+    ip.0,
     REQUIRE_USER_ENABLED,
   )
   .await?;

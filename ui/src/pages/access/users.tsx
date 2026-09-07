@@ -17,6 +17,7 @@ import {
 import { timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { useMemo } from "react";
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import { Group } from "@mantine/core";
 import BatchDelete from "@/components/batch-delete";
@@ -149,6 +150,21 @@ export default function UsersPage() {
                 value={row.original.groups}
                 onChange={(groups) =>
                   updateUser({ id: row.original.id, groups })
+                }
+                onClick={(e) => e.stopPropagation()}
+              />
+            ),
+          },
+          {
+            header: "Source IPs",
+            id: "cidr_whitelist",
+            accessorKey: "cidr_whitelist",
+            enableSorting: false,
+            cell: ({ row }) => (
+              <CidrWhitelistInput
+                value={row.original.cidr_whitelist ?? []}
+                onChange={(cidr_whitelist) =>
+                  updateUser({ id: row.original.id, cidr_whitelist })
                 }
                 onClick={(e) => e.stopPropagation()}
               />

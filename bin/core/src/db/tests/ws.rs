@@ -26,6 +26,7 @@ pub(super) async fn ws_interest_suite() {
     public_key: String::from("ws-interest-device-pk"),
     enabled: true,
     groups: vec![String::from("ws-interest-group")],
+    cidr_whitelist: Vec::new(),
   })
   .await
   .unwrap();
@@ -141,6 +142,7 @@ pub(super) async fn ws_interest_suite() {
         enabled: true,
         expires_at: None,
         groups: Some(vec![String::from("ws-interest-group")]),
+        cidr_whitelist: Vec::new(),
       },
     )
     .await

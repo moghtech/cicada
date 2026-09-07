@@ -1,5 +1,6 @@
 import ConfirmDelete from "@/components/confirm-delete";
 import { AccessBadge, GroupPoliciesSection } from "@/components/group-policies";
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import LogsSection from "@/components/logs-table";
@@ -243,6 +244,24 @@ export default function DevicePage() {
                         <GroupMultiSelector
                           value={groups}
                           onChange={(groups) => set({ groups })}
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      </ConfigItem>
+                    ),
+                  },
+                },
+                {
+                  label: "Source IPs",
+                  labelHidden: true,
+                  fields: {
+                    cidr_whitelist: (cidr_whitelist, set) => (
+                      <ConfigItem
+                        label="Source IP whitelist"
+                        description="CIDR ranges (10.0.0.0/8) or ips the device's requests are accepted from. Empty allows all ips."
+                      >
+                        <CidrWhitelistInput
+                          value={cidr_whitelist}
+                          onChange={(cidr_whitelist) => set({ cidr_whitelist })}
                           w={{ base: "100%", sm: "400" }}
                         />
                       </ConfigItem>

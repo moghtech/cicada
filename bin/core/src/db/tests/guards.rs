@@ -72,6 +72,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: Some(false),
     super_admin: Some(false),
+    cidr_whitelist: None,
   }
   .resolve(&wargs(&admin))
   .await
@@ -88,6 +89,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   }
   .resolve(&wargs(&admin))
   .await
@@ -100,6 +102,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   }
   .resolve(&wargs(&admin))
   .await
@@ -118,6 +121,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: Some(true),
     super_admin: Some(true),
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -134,6 +138,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: Some(admin),
     super_admin: Some(super_admin),
+    cidr_whitelist: None,
   };
   for body in [new_user(true, false), new_user(false, true)] {
     let err = body.resolve(&wargs(&admin)).await.unwrap_err();
@@ -159,6 +164,7 @@ pub(super) async fn resolver_guards_suite() {
       groups: None,
       admin: None,
       super_admin: None,
+      cidr_whitelist: None,
     }
     .resolve(&wargs(&super_admin))
     .await
@@ -174,6 +180,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   }
   .resolve(&wargs(&super_admin))
   .await
@@ -186,6 +193,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin,
     super_admin: None,
+    cidr_whitelist: None,
   };
   let err = flag_update(&member_id, Some(true))
     .resolve(&wargs(&admin))
@@ -201,6 +209,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   }
   .resolve(&wargs(&admin))
   .await
@@ -250,6 +259,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   };
   for id in &others {
     query::user::update_user(set_enabled(id, false))
@@ -266,6 +276,7 @@ pub(super) async fn resolver_guards_suite() {
       groups: None,
       admin,
       super_admin,
+      cidr_whitelist: None,
     };
   for body in [
     stand_down(Some(false), None, None),
@@ -301,6 +312,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: None,
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -316,6 +328,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: Some(true),
     super_admin: Some(true),
+    cidr_whitelist: None,
   })
   .await
   .unwrap();
@@ -360,6 +373,7 @@ pub(super) async fn resolver_guards_suite() {
       public_key: String::from("guard-device-pk"),
       enabled: true,
       groups: Vec::new(),
+      cidr_whitelist: Vec::new(),
     },
   )
   .await
@@ -370,6 +384,7 @@ pub(super) async fn resolver_guards_suite() {
       let conn = DeviceConnection::new(
         device.clone(),
         None,
+        TEST_IP,
         String::from("9.9.9"),
         Vec::new(),
         Interest::default(),
@@ -391,6 +406,7 @@ pub(super) async fn resolver_guards_suite() {
       public_key: None,
       enabled: None,
       groups: None,
+      cidr_whitelist: None,
     }
     .resolve(&wargs(client))
     .await
@@ -721,6 +737,7 @@ pub(super) async fn resolver_guards_suite() {
         enabled: true,
         expires_at: None,
         groups: Some(vec![String::from("guard-group")]),
+        cidr_whitelist: Vec::new(),
       },
     )
     .await
@@ -900,6 +917,7 @@ pub(super) async fn resolver_guards_suite() {
     groups: None,
     admin: Some(false),
     super_admin: None,
+    cidr_whitelist: None,
   })
   .await
   .unwrap_err();

@@ -1006,7 +1006,7 @@ mod tests {
 
     let options = EnvironmentMountOptions::parse("env1").unwrap();
     assert_eq!(options.environments, vec!["env1".to_string()]);
-    assert_eq!(options.local_mountpoint, root.join("env1.env"));
+    assert_eq!(options.local_mountpoint, root.join("env1/.env"));
     assert_eq!(options.uid, None);
     assert!(options.clear_on_shutdown);
 
@@ -1037,7 +1037,7 @@ mod tests {
     // Default file name joins the environments.
     let options =
       EnvironmentMountOptions::parse("base,prod").unwrap();
-    assert_eq!(options.local_mountpoint, root.join("base-prod.env"));
+    assert_eq!(options.local_mountpoint, root.join("base-prod/.env"));
 
     assert!(EnvironmentMountOptions::parse("").is_err());
     assert!(EnvironmentMountOptions::parse("|mount=x.env").is_err());

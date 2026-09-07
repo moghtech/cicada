@@ -181,6 +181,9 @@ CREATE TABLE users (
   groups             TEXT[] NOT NULL DEFAULT '{}',
   admin              BOOLEAN NOT NULL DEFAULT FALSE,
   super_admin        BOOLEAN NOT NULL DEFAULT FALSE,
+  -- Source ip whitelist (CIDR ranges / bare ips) enforced on every
+  -- login and api call of the user. Empty means all ips allowed.
+  cidr_whitelist     TEXT[] NOT NULL DEFAULT '{}',
   created_at         TIMESTAMPTZ NOT NULL,
   updated_at         TIMESTAMPTZ NOT NULL
 );
@@ -207,6 +210,9 @@ CREATE TABLE api_keys (
   secret      TEXT NOT NULL,
   enabled     BOOLEAN NOT NULL DEFAULT TRUE,
   expires_at  TIMESTAMPTZ,
+  -- Source ip whitelist for requests using this key (on top of the
+  -- owning user's). Empty means all ips allowed.
+  cidr_whitelist TEXT[] NOT NULL DEFAULT '{}',
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL,
   UNIQUE (user_id, name)
@@ -248,6 +254,9 @@ CREATE TABLE devices (
   -- connected and at connect / disconnect). Telemetry, not config:
   -- see the devices_updated_at trigger.
   last_seen_at TIMESTAMPTZ,
+  -- Source ip whitelist (CIDR ranges / bare ips) enforced on every
+  -- request of the device. Empty means all ips allowed.
+  cidr_whitelist TEXT[] NOT NULL DEFAULT '{}',
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );
@@ -262,6 +271,9 @@ CREATE TABLE onboarding_keys (
   enabled     BOOLEAN NOT NULL DEFAULT TRUE,
   groups      TEXT[] NOT NULL DEFAULT '{}',
   expires_at  TIMESTAMPTZ,
+  -- Source ip whitelist (CIDR ranges / bare ips) enforced on every
+  -- request presenting the key. Empty means all ips allowed.
+  cidr_whitelist TEXT[] NOT NULL DEFAULT '{}',
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );

@@ -87,11 +87,12 @@ type Policy struct {
 }
 
 type Device struct {
-	Id        string   `json:"id"`
-	Name      string   `json:"name"`
-	PublicKey string   `json:"public_key"`
-	Enabled   bool     `json:"enabled"`
-	Groups    []string `json:"groups"`
+	Id            string   `json:"id"`
+	Name          string   `json:"name"`
+	PublicKey     string   `json:"public_key"`
+	Enabled       bool     `json:"enabled"`
+	Groups        []string `json:"groups"`
+	CidrWhitelist []string `json:"cidr_whitelist"`
 	// Liveness of the device's websocket to Core. Live state, not
 	// persisted; excluded from the Terraform resource model.
 	Connected        bool    `json:"connected"`
@@ -195,14 +196,15 @@ type FilesystemProvider struct {
 }
 
 type OnboardingKey struct {
-	Id        string   `json:"id"`
-	Name      string   `json:"name"`
-	PublicKey string   `json:"public_key"`
-	Enabled   bool     `json:"enabled"`
-	Groups    []string `json:"groups"`
-	ExpiresAt *string  `json:"expires_at"`
-	CreatedAt string   `json:"created_at"`
-	UpdatedAt string   `json:"updated_at"`
+	Id            string   `json:"id"`
+	Name          string   `json:"name"`
+	PublicKey     string   `json:"public_key"`
+	Enabled       bool     `json:"enabled"`
+	Groups        []string `json:"groups"`
+	ExpiresAt     *string  `json:"expires_at"`
+	CidrWhitelist []string `json:"cidr_whitelist"`
+	CreatedAt     string   `json:"created_at"`
+	UpdatedAt     string   `json:"updated_at"`
 }
 
 type CreateOnboardingKeyResponse struct {
@@ -211,15 +213,16 @@ type CreateOnboardingKeyResponse struct {
 }
 
 type User struct {
-	Id         string   `json:"id"`
-	Username   string   `json:"username"`
-	Avatar     string   `json:"avatar"`
-	Enabled    bool     `json:"enabled"`
-	Groups     []string `json:"groups"`
-	Admin      bool     `json:"admin"`
-	SuperAdmin bool     `json:"super_admin"`
-	CreatedAt  string   `json:"created_at"`
-	UpdatedAt  string   `json:"updated_at"`
+	Id            string   `json:"id"`
+	Username      string   `json:"username"`
+	Avatar        string   `json:"avatar"`
+	Enabled       bool     `json:"enabled"`
+	Groups        []string `json:"groups"`
+	Admin         bool     `json:"admin"`
+	SuperAdmin    bool     `json:"super_admin"`
+	CidrWhitelist []string `json:"cidr_whitelist"`
+	CreatedAt     string   `json:"created_at"`
+	UpdatedAt     string   `json:"updated_at"`
 }
 
 type Environment struct {

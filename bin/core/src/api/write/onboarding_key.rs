@@ -12,6 +12,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::WriteArgs,
+  auth::normalize_cidr_whitelist,
   db::query::{self, onboarding_key::CreateOnboardingKeyQuery},
 };
 
@@ -50,6 +51,9 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
         groups: self.groups,
         public_key,
         expires_at: expires,
+        cidr_whitelist: normalize_cidr_whitelist(
+          self.cidr_whitelist.unwrap_or_default(),
+        )?,
       },
     )
     .await?;
@@ -65,10 +69,14 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
 
 impl Resolve<WriteArgs> for UpdateOnboardingKey {
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    if let Some(cidr_whitelist) = self.cidr_whitelist.take() {
+      self.cidr_whitelist =
+        Some(normalize_cidr_whitelist(cidr_whitelist)?);
+    }
     query::onboarding_key::update_onboarding_key(self).await
   }
 }

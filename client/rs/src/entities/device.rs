@@ -37,6 +37,11 @@ pub struct DeviceRecord {
   #[serde(default)]
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub last_seen_at: Option<Iso8601Timestamp>,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which this device's requests are accepted.
+  /// Empty means all ips allowed.
+  #[serde(default)]
+  pub cidr_whitelist: Vec<String>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

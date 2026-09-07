@@ -1,3 +1,4 @@
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import ConfirmDelete from "@/components/confirm-delete";
 import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
@@ -52,6 +53,18 @@ export default function OnboardingKeyPage() {
     () => setPublicKey(onboardingKey?.public_key),
     [onboardingKey?.public_key],
   );
+  const savedWhitelist = onboardingKey?.cidr_whitelist ?? [];
+  const [whitelist, setWhitelist] = useState<string[]>(savedWhitelist);
+  // Keyed on the joined list, not the array identity: a refetch
+  // (eg. after toggling enabled) must not discard an unsaved edit.
+  const savedWhitelistKey = savedWhitelist.join(",");
+  useEffect(
+    () => setWhitelist(savedWhitelistKey ? savedWhitelistKey.split(",") : []),
+    [savedWhitelistKey],
+  );
+  const whitelistChanged =
+    whitelist.length !== savedWhitelist.length ||
+    whitelist.some((entry, i) => entry !== savedWhitelist[i]);
 
   return (
     <PageGuard
@@ -116,6 +129,30 @@ export default function OnboardingKeyPage() {
               }
               redDisabled
             />
+          </Group>
+
+          <Group>
+            <Text ff="monospace">Source IPs:</Text>
+
+            <CidrWhitelistInput
+              w={550}
+              maw="90vw"
+              value={whitelist}
+              onChange={setWhitelist}
+              description="CIDR ranges or ips this key may onboard devices from; onboarded devices inherit it unless they declare their own. Empty allows all ips."
+            />
+
+            <ActionIcon
+              onClick={() =>
+                updateOnboardingKey({
+                  id: onboardingKey.id,
+                  cidr_whitelist: whitelist,
+                })
+              }
+              disabled={!whitelistChanged}
+            >
+              <Save size="1rem" />
+            </ActionIcon>
           </Group>
 
           <LogsSection lock={{ actor: onboardingKey.id }} mt="md" />

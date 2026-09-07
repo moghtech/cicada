@@ -23,6 +23,11 @@ pub struct OnboardingKeyRecord {
   /// Expiry timestamp, or null for no expiry.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub expires_at: Option<Iso8601Timestamp>,
+  /// Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+  /// from which requests presenting this key (device onboarding)
+  /// are accepted. Empty means all ips allowed.
+  #[serde(default)]
+  pub cidr_whitelist: Vec<String>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,

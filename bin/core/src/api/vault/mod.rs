@@ -26,6 +26,7 @@
 
 use std::{
   collections::HashMap,
+  net::IpAddr,
   sync::{LazyLock, Mutex},
   time::{Duration, Instant},
 };
@@ -39,7 +40,8 @@ use axum::{
   routing::get,
 };
 use mogh_auth_server::{
-  AuthImpl as _, RequestAuthentication, request_ip::RequestIp,
+  AuthImpl as _, RequestAuthentication,
+  middleware::check_cidr_whitelist, request_ip::RequestIp,
 };
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_rate_limit::WithFailureRateLimit as _;
@@ -66,6 +68,8 @@ mod kv;
 /// `full_db_suite` (the `kv` module is private to this one).
 #[cfg(test)]
 pub(crate) use kv::vault_kv_suite;
+#[cfg(test)]
+pub(crate) use test_suite::vault_auth_suite;
 
 /// The name of the (single, virtual) KV v2 mount.
 pub const MOUNT: &str = "secret";
@@ -220,20 +224,24 @@ pub(crate) fn kv_err(e: mogh_error::Error) -> VaultError {
 // = AUTH =
 // ========
 
-/// How long a verified token skips re-verification. Key/user
-/// revocation takes up to this long to apply to the Vault API (the
-/// user row itself is still re-checked on every request).
+/// How long a verified token skips the bcrypt secret compare. Only
+/// the compare is cached: the key row (enabled, expiry, cidr
+/// whitelist) and the user row are re-checked on every request,
+/// so revocation applies immediately.
 const TOKEN_CACHE_TTL: Duration = Duration::from_secs(60);
 
-/// sha256(token) -> (user id, verified at). Never holds token
-/// plaintext.
-type TokenCache = HashMap<[u8; 32], (String, Instant)>;
+/// sha256(token) -> verified at. Never holds token plaintext.
+type TokenCache = HashMap<[u8; 32], Instant>;
 
 static TOKEN_CACHE: LazyLock<Mutex<TokenCache>> =
   LazyLock::new(Default::default);
 
-async fn authenticate(mut req: Request, next: Next) -> Response {
-  match client_for_request(req.headers()).await {
+async fn authenticate(
+  RequestIp(ip): RequestIp,
+  mut req: Request,
+  next: Next,
+) -> Response {
+  match client_for_request(req.headers(), ip).await {
     Ok((client, session)) => {
       req.extensions_mut().insert(client);
       if let Some(session) = session {
@@ -252,6 +260,7 @@ async fn authenticate(mut req: Request, next: Next) -> Response {
 
 async fn client_for_request(
   headers: &HeaderMap,
+  ip: IpAddr,
 ) -> mogh_error::Result<(Client, Option<TokenSession>)> {
   let token = headers
     .get("x-vault-token")
@@ -263,45 +272,49 @@ async fn client_for_request(
   // A short lived token from AppRole login (or the native
   // `POST /token`): resolved from the token store, no bcrypt.
   if token.starts_with(TOKEN_PREFIX) && !token.contains(':') {
-    let (client, session) = resolve_api_token(token, true).await?;
+    let (client, session) =
+      resolve_api_token(token, ip, true).await?;
     return Ok((client, Some(session)));
   }
 
+  let (key, secret) = split_token(token)?;
   let hash: [u8; 32] = sha2::Sha256::digest(token).into();
   let cached = {
     // Poison tolerant: the cache is a plain map, so a panic while
     // holding the lock cannot leave an entry torn.
     let cache = TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.get(&hash).and_then(|(user_id, verified)| {
-      (verified.elapsed() < TOKEN_CACHE_TTL).then(|| user_id.clone())
-    })
+    cache
+      .get(&hash)
+      .is_some_and(|verified| verified.elapsed() < TOKEN_CACHE_TTL)
   };
-  if let Some(user_id) = cached {
-    let user = get_user_entity(user_id).await?;
+  if cached {
+    // Everything [get_client_from_auth] checks except the bcrypt
+    // compare, against the current rows.
+    let key = crate::db::query::api_key::find_api_key(key).await?;
+    crate::auth::api_key::verify_status(&key)?;
+    check_cidr_whitelist(ip, &key.cidr_whitelist)?;
+    let user = get_user_entity(key.user.0).await?;
+    check_cidr_whitelist(ip, &user.cidr_whitelist)?;
     if !user.enabled {
       return Err(anyhow!("User is disabled").into());
     }
     return Ok((Client::User(user), None));
   }
 
-  let (key, secret) = split_token(token)?;
   let (client, _) = get_client_from_auth(
     RequestAuthentication::ApiKey { key, secret },
+    ip,
     true,
     headers,
   )
   .await?;
 
-  if let Client::User(user) = &client {
-    let mut cache =
-      TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    // The cache stays tiny in practice (one entry per distinct
-    // token); drop stale entries opportunistically.
-    cache.retain(|_, (_, verified)| {
-      verified.elapsed() < TOKEN_CACHE_TTL
-    });
-    cache.insert(hash, (user.id.0.clone(), Instant::now()));
-  }
+  let mut cache =
+    TOKEN_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+  // The cache stays tiny in practice (one entry per distinct
+  // token); drop stale entries opportunistically.
+  cache.retain(|_, verified| verified.elapsed() < TOKEN_CACHE_TTL);
+  cache.insert(hash, Instant::now());
   Ok((client, None))
 }
 
@@ -457,6 +470,7 @@ async fn approle_login(
   let minted = mint_api_token(
     body.role_id,
     body.secret_id,
+    ip,
     String::from("approle login"),
     None,
   )
@@ -649,5 +663,167 @@ mod tests {
     assert_eq!(increment_seconds(Some(json!("10d"))), None);
     assert_eq!(increment_seconds(Some(json!(""))), None);
     assert_eq!(increment_seconds(Some(json!(true))), None);
+  }
+}
+
+/// Db-backed auth tests, called from `crate::db::tests`'
+/// `full_db_suite` (see the kv suite for why they live here).
+#[cfg(test)]
+mod test_suite {
+  use std::net::Ipv4Addr;
+
+  use axum::http::{HeaderValue, StatusCode};
+  use cicada_client::api::write::{
+    CreateUser, UpdateApiKey, UpdateUser,
+  };
+
+  use super::*;
+  use crate::db::{query, tests::TEST_IP};
+
+  /// The Vault token auth: a static `key:secret` token resolves the
+  /// key holder; a repeat presents from the bcrypt cache and still
+  /// re-checks the key row (disabled) and the key / user
+  /// whitelists against the request ip, so revocation and
+  /// whitelist changes apply on the next request, not after the
+  /// cache ttl. A token with the wrong secret never hits the cache
+  /// (different string, different hash).
+  pub(crate) async fn vault_auth_suite() {
+    const OUTSIDE: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+
+    let user = query::user::create_user(CreateUser {
+      username: String::from("vault-auth-user"),
+      password: None,
+      avatar: None,
+      enabled: true,
+      groups: None,
+      admin: Some(false),
+      super_admin: None,
+      cidr_whitelist: None,
+    })
+    .await
+    .unwrap();
+    let secret = "vault-auth-secret";
+    let key = query::api_key::create_api_key(
+      query::api_key::CreateApiKeyQuery {
+        user: user.id.clone(),
+        name: String::from("vault-auth-key"),
+        key: String::from("K_vaultauth_K"),
+        // Low cost keeps the bcrypt verifications fast in tests.
+        secret: bcrypt::hash(secret, 4).unwrap(),
+        enabled: true,
+        expires_at: None,
+        cidr_whitelist: Vec::new(),
+      },
+    )
+    .await
+    .unwrap();
+    let token = format!("{}:{secret}", key.key);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+      "x-vault-token",
+      HeaderValue::from_str(&token).unwrap(),
+    );
+    let resolve = |ip| client_for_request(&headers, ip);
+    let refused =
+      |result: mogh_error::Result<_>, status, label: &str| {
+        match result {
+          Ok(_) => panic!("{label} must be refused"),
+          Err(e) => assert_eq!(e.status, status, "{label}"),
+        }
+      };
+    let hash: [u8; 32] = sha2::Sha256::digest(&token).into();
+    let cached = || {
+      TOKEN_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&hash)
+    };
+
+    // The bcrypt path, which fills the cache...
+    assert!(!cached());
+    let (client, session) = resolve(TEST_IP).await.unwrap();
+    assert!(matches!(client, Client::User(u) if u.id.0 == user.id.0));
+    assert!(session.is_none());
+    assert!(cached());
+    // ...then the cached path.
+    assert!(resolve(TEST_IP).await.is_ok());
+
+    // A key whitelist set after caching applies on the next request.
+    query::api_key::update_api_key(UpdateApiKey {
+      id: key.id.clone(),
+      name: None,
+      enabled: None,
+      cidr_whitelist: Some(vec![String::from("10.1.2.0/24")]),
+    })
+    .await
+    .unwrap();
+    assert!(cached());
+    refused(
+      resolve(OUTSIDE).await,
+      StatusCode::FORBIDDEN,
+      "cached, outside key whitelist",
+    );
+    assert!(resolve(TEST_IP).await.is_ok());
+
+    // So does the user's.
+    let set_user = |cidr_whitelist: Vec<String>| {
+      query::user::update_user(UpdateUser {
+        id: user.id.clone(),
+        username: None,
+        enabled: None,
+        groups: None,
+        admin: None,
+        super_admin: None,
+        cidr_whitelist: Some(cidr_whitelist),
+      })
+    };
+    set_user(vec![String::from("203.0.113.0/24")])
+      .await
+      .unwrap();
+    refused(
+      resolve(TEST_IP).await,
+      StatusCode::FORBIDDEN,
+      "cached, outside user whitelist",
+    );
+    set_user(Vec::new()).await.unwrap();
+    assert!(resolve(TEST_IP).await.is_ok());
+
+    // Disabling the key cuts the cached token off immediately.
+    query::api_key::update_api_key(UpdateApiKey {
+      id: key.id.clone(),
+      name: None,
+      enabled: Some(true),
+      cidr_whitelist: None,
+    })
+    .await
+    .unwrap();
+    assert!(resolve(TEST_IP).await.is_ok());
+    query::api_key::update_api_key(UpdateApiKey {
+      id: key.id.clone(),
+      name: None,
+      enabled: Some(false),
+      cidr_whitelist: None,
+    })
+    .await
+    .unwrap();
+    assert!(cached());
+    refused(
+      resolve(TEST_IP).await,
+      StatusCode::UNAUTHORIZED,
+      "cached, key disabled",
+    );
+
+    // The wrong secret is a different token string: never cached,
+    // always the bcrypt refusal.
+    let mut wrong = HeaderMap::new();
+    wrong.insert(
+      "x-vault-token",
+      HeaderValue::from_str(&format!("{}:nope", key.key)).unwrap(),
+    );
+    refused(
+      client_for_request(&wrong, TEST_IP).await,
+      StatusCode::UNAUTHORIZED,
+      "wrong secret",
+    );
   }
 }

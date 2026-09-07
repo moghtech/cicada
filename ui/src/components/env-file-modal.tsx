@@ -8,6 +8,7 @@ import {
   Modal,
   Stack,
   Text,
+  useMatches,
 } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -78,6 +79,8 @@ export default function EnvFileModal({
     },
   );
 
+  const size = useMatches({ base: "xl", lg: "800px" });
+
   return (
     <>
       <Modal
@@ -96,7 +99,7 @@ export default function EnvFileModal({
             )}
           </Group>
         }
-        size="xl"
+        size={size}
       >
         {isPending || saving ? (
           <Center py="xl">
@@ -114,8 +117,6 @@ export default function EnvFileModal({
               value={edited ?? data?.env_file ?? ""}
               onValueChange={write ? setEdited : undefined}
               readOnly={!write}
-              minHeight={300}
-              maxHeightProportion={0.6}
             />
             {write && (
               <Group justify="space-between" align="center">
