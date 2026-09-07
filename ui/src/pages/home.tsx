@@ -95,18 +95,6 @@ function ResourceTiles({
   const access = counts?.access;
   const tiles: (Tile | false)[] = [
     {
-      title: "Filesystems",
-      icon: ICONS.Filesystem,
-      path: "/filesystems?tab=filesystems",
-      value: counts?.filesystems,
-      details: (
-        <>
-          <Detail value={counts?.files} label="files" />
-          <Detail value={counts?.filesystem_providers} label="git providers" />
-        </>
-      ),
-    },
-    {
       title: "Environments",
       icon: ICONS.Environment,
       path: "/environments?tab=environments",
@@ -116,6 +104,18 @@ function ResourceTiles({
           <Detail value={counts?.secrets} label="secrets" />
           <Detail value={counts?.secret_mappings} label="mappings" />
           <Detail value={counts?.secret_providers} label="secret providers" />
+        </>
+      ),
+    },
+    {
+      title: "Filesystems",
+      icon: ICONS.Filesystem,
+      path: "/filesystems?tab=filesystems",
+      value: counts?.filesystems,
+      details: (
+        <>
+          <Detail value={counts?.files} label="files" />
+          <Detail value={counts?.filesystem_providers} label="git providers" />
         </>
       ),
     },
