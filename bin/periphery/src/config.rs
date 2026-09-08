@@ -28,23 +28,6 @@ pub fn periphery_keys() -> &'static RotatableKeyPair {
   })
 }
 
-/// A short, stable identifier of this periphery derived from its
-/// public key (hex prefix of its sha256). Keys per-instance state
-/// which lives in shared places, like the mounts manifest under a
-/// mount root several peripheries may share.
-pub fn key_fingerprint() -> &'static str {
-  static FINGERPRINT: OnceLock<String> = OnceLock::new();
-  FINGERPRINT.get_or_init(|| {
-    use sha2::Digest as _;
-    let public = periphery_keys().load().public.to_string();
-    sha2::Sha256::digest(public.as_bytes())
-      .iter()
-      .take(8)
-      .map(|byte| format!("{byte:02x}"))
-      .collect()
-  })
-}
-
 /// Panics on a malformed key: called once during startup (see
 /// main.rs) so a config typo fails fast at boot, instead of
 /// panicking later on a request thread mid-retry.

@@ -57,7 +57,7 @@ The tmpfs lifecycle is deliberately **independent of Periphery**: an existing tm
 
 Set `clear=false` to keep contents available while Periphery is down (for services that must survive an agent outage). Sync state is then kept alongside in a `.cicada-base` file, so with `rw=true`, edits made while Periphery wasn't running are still pushed on the next start.
 
-Entries Periphery created under `default_mount_root` for filesystems that are no longer configured are cleaned up on start. They are tracked in a `.cicada-mounts.<fingerprint>` file, keyed by the device's public key, so nothing else in the directory is ever touched — including the mounts of other Periphery instances sharing the same root (several containers binding the host's `/run/cicada`, say). An entry recorded by two instances at once is logged as a warning on start, since they would overwrite each other's files.
+Periphery never removes anything under `default_mount_root` it is not currently configured to mount: the root may be shared with other Periphery instances (several containers binding the host's `/run/cicada`, say) or other software. After removing a filesystem from the configuration, or moving it to a custom `mount=`, its old entry stays behind — emptied by the last graceful shutdown when `clear=true`. Remove it by hand if it bothers you; a FUSE mount left over from an unclean exit needs a lazy unmount first (`fusermount -uz <path>`).
 
 ### Writable mounts
 

@@ -222,10 +222,9 @@ fn parse_bool(
 /// The `mount=` (or `local=`) parameter. An absolute value is taken
 /// as is. A relative one resolves under the mount root (for
 /// filesystems, under the filesystem's own directory there), so it
-/// must stay inside: `..` would escape it, defeating both the
-/// per-filesystem layout and the stale mount manifest, which
-/// records the top level entry a mountpoint lives in. Only plain
-/// name components are accepted below the root.
+/// must stay inside: `..` would escape it, defeating the
+/// per-filesystem layout. Only plain name components are accepted
+/// below the root.
 fn validate_relative_mount(mount: &str) -> anyhow::Result<&Path> {
   let path = Path::new(mount);
   if path.is_absolute() {

@@ -391,12 +391,10 @@ pub struct PeripheryConfig {
 
   /// Specify the default filesystem mount root when
   /// mount points are ommitted or relative.
-  /// Entries periphery created under it for filesystems which are no
-  /// longer configured there (removed, or moved to a custom `mount`)
-  /// are cleaned up on start. They are tracked in
-  /// `.cicada-mounts.<key fingerprint>`, so nothing else in the
-  /// directory is ever touched, including the mounts of other
-  /// periphery instances sharing the root.
+  /// Entries under it which are no longer configured (removed, or
+  /// moved to a custom `mount`) are left in place, never removed:
+  /// the root may be shared with other periphery instances or other
+  /// software. Clean them up by hand.
   ///
   /// Default: `/run/cicada`
   #[serde(default = "default_mount_root")]
