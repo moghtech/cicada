@@ -53,6 +53,7 @@ pub struct Env {
   pub cicada_extend_config_arrays: bool,
 
   /// Override `core_address`
+  #[serde(alias = "cicada_address")]
   pub cicada_core_address: Option<String>,
   /// Override `core_tls_insecure_skip_verify`
   pub cicada_core_tls_insecure_skip_verify: Option<bool>,
