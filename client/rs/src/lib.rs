@@ -100,6 +100,7 @@ impl<'a> CicadaClientBuilder<'a> {
     } = self;
     let private_key =
       Pkcs8PrivateKey::maybe_raw_bytes(private_key.as_str())?;
+    let address = http_address(&address);
     let cicada = CicadaClient {
       reqwest: reqwest.unwrap_or_default(),
       auth_address: format!("{address}/auth"),
@@ -140,6 +141,27 @@ impl<'a> CicadaClientBuilder<'a> {
   }
 }
 
+/// Normalizes a configured Core address for HTTP requests: a
+/// `ws(s)://` address (the websocket is the primary transport, so
+/// users may configure it that way) maps to `http(s)://`, an
+/// address without a scheme defaults to `https://`, and a
+/// trailing slash is dropped so path joins stay clean. The
+/// websocket url is derived from the result, so `https` there
+/// means `wss`.
+pub fn http_address(address: &str) -> String {
+  let address = address.trim();
+  let address = if let Some(rest) = address.strip_prefix("wss://") {
+    format!("https://{rest}")
+  } else if let Some(rest) = address.strip_prefix("ws://") {
+    format!("http://{rest}")
+  } else if address.contains("://") {
+    address.to_string()
+  } else {
+    format!("https://{address}")
+  };
+  address.trim_end_matches('/').to_string()
+}
+
 pub fn pki_auth_prologue(
   method: &Method,
   uri: &Uri,
@@ -161,4 +183,26 @@ pub enum CicadaClientState {
   NotAuthenticated,
   /// Other error
   OtherError(anyhow::Error),
+}
+
+#[cfg(test)]
+mod tests {
+  use super::http_address;
+
+  #[test]
+  fn http_address_normalizes_scheme_and_slash() {
+    for (input, expected) in [
+      ("http://localhost:9120", "http://localhost:9120"),
+      ("https://c.example.com/", "https://c.example.com"),
+      ("ws://localhost:9120", "http://localhost:9120"),
+      ("wss://c.example.com/", "https://c.example.com"),
+      (" wss://c.example.com ", "https://c.example.com"),
+      ("c.example.com", "https://c.example.com"),
+      ("localhost:9120/", "https://localhost:9120"),
+      ("[::1]:9120", "https://[::1]:9120"),
+      ("ftp://x", "ftp://x"),
+    ] {
+      assert_eq!(http_address(input), expected, "{input}");
+    }
+  }
 }

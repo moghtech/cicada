@@ -87,6 +87,11 @@ async fn app() -> anyhow::Result<()> {
     // (where it becomes an eternal JoinError retry loop).
     let _ = core_public_key();
 
+    // Same for the core address: an empty or malformed value can
+    // never connect, so it must fail here rather than feed the
+    // supervisor's reconnect loop forever.
+    validate_core_address(&config.core_address)?;
+
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()
       .map_err(|_| {
@@ -139,6 +144,32 @@ async fn app() -> anyhow::Result<()> {
   ws::shutdown_link();
 
   res
+}
+
+/// Rejects a `core_address` that can never connect (empty,
+/// unsupported scheme, no host), so startup fails with a clear
+/// error instead of the websocket supervisor retrying it forever.
+/// Applies the client's normalization first: `ws(s)://` is
+/// accepted, and a bare `host[:port]` defaults to `https://`.
+fn validate_core_address(address: &str) -> anyhow::Result<()> {
+  let address = address.trim();
+  if address.is_empty() {
+    anyhow::bail!(
+      "core_address is not configured (set `core_address` in the periphery config or CICADA_CORE_ADDRESS)"
+    );
+  }
+  let normalized = cicada_client::http_address(address);
+  let url = cicada_client::reqwest::Url::parse(&normalized)
+    .with_context(|| format!("Invalid core_address '{address}'"))?;
+  if !matches!(url.scheme(), "http" | "https") {
+    anyhow::bail!(
+      "Invalid core_address '{address}': must start with http://, https://, ws:// or wss://"
+    );
+  }
+  if url.host_str().is_none_or(str::is_empty) {
+    anyhow::bail!("Invalid core_address '{address}': missing host");
+  }
+  Ok(())
 }
 
 /// The parsed `auto_shutdown` config: `None` when empty (disabled).
@@ -259,5 +290,32 @@ mod tests {
     );
     assert!(auto_shutdown_duration("1x").is_err());
     assert!(auto_shutdown_duration("soon").is_err());
+  }
+
+  #[test]
+  fn core_address_validates() {
+    for ok in [
+      "http://localhost:9120",
+      "https://cicada.example.com",
+      "https://cicada.example.com/",
+      "http://[::1]:9120",
+      " https://cicada.example.com ",
+      "ws://localhost:9120",
+      "wss://cicada.example.com",
+      "cicada.example.com",
+      "localhost:9120",
+      "[::1]:9120",
+    ] {
+      assert!(validate_core_address(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+      "",
+      "   ",
+      "ftp://cicada.example.com",
+      "http://",
+      "http://exa mple.com",
+    ] {
+      assert!(validate_core_address(bad).is_err(), "{bad}");
+    }
   }
 }
