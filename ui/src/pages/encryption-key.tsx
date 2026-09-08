@@ -3,7 +3,6 @@ import InitializeEncryptionKey from "@/components/initialize-encryption-key";
 import {
   CIPHER_OPTIONS,
   EncryptionKeyKindInfo,
-  cipherLabel,
   kindDescription,
   kindInitializable,
   kindProviderKind,
@@ -18,10 +17,13 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Button, Group, Select, Stack, Text } from "@mantine/core";
+import { Badge, Group, Stack, Text } from "@mantine/core";
+import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
+  Config,
+  ConfigItem,
   ConfirmButton,
   DataTable,
   EntityHeader,
@@ -31,7 +33,7 @@ import {
   Section,
   SortableHeader,
 } from "mogh_ui";
-import { ReactNode, useState } from "react";
+import { ReactNode, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import { RestoreButton, TimestampRows } from "@/components/record-details";
@@ -58,6 +60,15 @@ export default function EncryptionKeyPage() {
     },
     { enabled: isAdmin },
   );
+
+  const total = useMemo(() => (usage ? usageTotal(usage) : 0), [usage]);
+
+  const [update, setUpdate] = useLocalStorage<
+    Partial<Types.EncryptionKeyEntity>
+  >({
+    key: `${encryptionKey?.id}-update-v1`,
+    defaultValue: {},
+  });
 
   useSetTitle(encryptionKey ? encryptionKey.name + " | Encryption" : undefined);
 
@@ -164,155 +175,177 @@ export default function EncryptionKeyPage() {
             title="Details"
             icon={<ICONS.Info size="1.3rem" />}
             description={kindDescription(encryptionKey.kind)}
-            actions={
-              isAdmin &&
-              (archived ? (
-                <RestoreButton
-                  onClick={() => restore({ id: encryptionKey.id })}
-                  loading={restorePending}
-                />
-              ) : (
-                manageable &&
-                (encryptionKey.initialized ? (
-                  <ConfirmButton
-                    icon={<ICONS.Clear size="1rem" />}
-                    onClick={() => uninit({ id: encryptionKey.id })}
-                    loading={uninitPending}
-                    confirmProps={{ variant: "filled", color: "red" }}
-                  >
-                    Uninitialize
-                  </ConfirmButton>
-                ) : (
-                  <InitializeEncryptionKey key_id={encryptionKey.id} />
-                ))
-              ))
-            }
           >
             <Stack gap="xs">
-              <InfoRow label="Status">
+              <InfoRow label="Status" align="center">
                 <StatusBadge encryptionKey={encryptionKey} />
-              </InfoRow>
-              {!archived && (
-                <InfoRow label="Default">
-                  <Group gap="md" wrap="nowrap" align="center">
-                    {encryptionKey.default ? (
-                      <>
-                        <Badge color="Good" variant="light">
-                          Default
-                        </Badge>
-                        <Text c="dimmed" size="sm">
-                          Used for newly encrypted data when no key is picked.
-                        </Text>
-                      </>
-                    ) : (
-                      <Text c="dimmed" size="sm">
-                        Not the default key.
-                      </Text>
-                    )}
-                    {isAdmin &&
-                      (encryptionKey.default ? (
-                        <Button
-                          size="compact-sm"
-                          variant="light"
-                          onClick={() =>
-                            updateEncryptionKey({
-                              id: encryptionKey.id,
-                              default: false,
-                            })
-                          }
-                        >
-                          Unset
-                        </Button>
-                      ) : (
-                        <Button
-                          size="compact-sm"
-                          variant="light"
-                          onClick={() =>
-                            updateEncryptionKey({
-                              id: encryptionKey.id,
-                              default: true,
-                            })
-                          }
-                        >
-                          Make Default
-                        </Button>
-                      ))}
-                  </Group>
-                </InfoRow>
-              )}
-              <InfoRow label="Cipher">
-                <Group gap="md" wrap="nowrap" align="center">
-                  {isAdmin && !archived ? (
-                    <Select
-                      value={encryptionKey.cipher}
-                      onChange={(cipher) =>
-                        cipher &&
-                        cipher !== encryptionKey.cipher &&
-                        updateEncryptionKey({
-                          id: encryptionKey.id,
-                          cipher: cipher as Types.EncryptionKeyCipher,
-                        })
-                      }
-                      data={CIPHER_OPTIONS}
-                      allowDeselect={false}
-                      w={{ base: "100%", xs: 260 }}
+                {encryptionKey.default && !archived && (
+                  <Badge color="Good" variant="light">
+                    Default
+                  </Badge>
+                )}
+                {isAdmin &&
+                  (archived ? (
+                    <RestoreButton
+                      onClick={() => restore({ id: encryptionKey.id })}
+                      loading={restorePending}
                     />
                   ) : (
-                    <Text>{cipherLabel(encryptionKey.cipher)}</Text>
-                  )}
-                  <Text c="dimmed" size="sm">
-                    New data under the key uses this cipher. Existing data keeps
-                    its own until its envelope is rotated.
-                  </Text>
-                </Group>
+                    manageable &&
+                    (encryptionKey.initialized ? (
+                      <ConfirmButton
+                        icon={<ICONS.Clear size="1rem" />}
+                        onClick={() => uninit({ id: encryptionKey.id })}
+                        loading={uninitPending}
+                        confirmProps={{ variant: "filled", color: "red" }}
+                      >
+                        Uninitialize
+                      </ConfirmButton>
+                    ) : (
+                      <InitializeEncryptionKey key_id={encryptionKey.id} />
+                    ))
+                  ))}
               </InfoRow>
-              {encryptionKey.kind === Types.EncryptionKeyKind.Disk &&
-                encryptionKey.path && (
-                  <InfoRow label="Key File">{encryptionKey.path}</InfoRow>
-                )}
               <EncryptionKeyKindInfo encryptionKey={encryptionKey} />
               {encryptionKey.provider && (
                 <InfoRow label="Key Provider">
-                  <Group gap="md" wrap="nowrap" align="center">
-                    <ResourceLink
-                      type="KeyProvider"
-                      id={encryptionKey.provider}
-                    />
-                    {isAdmin && !archived && (
-                      <ResourceSelector
-                        type="KeyProvider"
-                        kind={kindProviderKind(encryptionKey.kind)}
-                        selected={encryptionKey.provider}
-                        onSelect={(provider) =>
-                          provider !== encryptionKey.provider &&
-                          updateEncryptionKey({
-                            id: encryptionKey.id,
-                            provider,
-                          })
-                        }
-                        placeholder="Move to another provider"
-                        emptyText={`No ${kindProviderKind(encryptionKey.kind)} providers.`}
-                        targetProps={{
-                          w: { base: "100%", xs: 260 },
-                          variant: "light",
-                        }}
-                      />
-                    )}
-                  </Group>
+                  <ResourceLink
+                    type="KeyProvider"
+                    id={encryptionKey.provider}
+                  />
                 </InfoRow>
               )}
               <TimestampRows record={encryptionKey} />
             </Stack>
           </Section>
 
-          {isAdmin && !archived && (
-            <EncryptionKeyUsage encryptionKey={encryptionKey} usage={usage} />
+          {isAdmin && !archived && usage && (
+            <BulkMove encryptionKey={encryptionKey} inUse={total > 0} />
           )}
 
-          <LogsSection lock={{ target: encryptionKey.id }} />
+          <EncryptionKeyConfig
+            encryptionKey={encryptionKey}
+            update={update}
+            setUpdate={setUpdate}
+            disabled={!isAdmin || archived}
+            onSave={() =>
+              updateEncryptionKey({ id: encryptionKey.id, ...update })
+            }
+          />
+
+          {isAdmin && !archived && usage && (
+            <EncryptionKeyUsage usage={usage} total={total} />
+          )}
+
+          <LogsSection lock={{ target: encryptionKey.id }} mt="md" />
         </EntityPage>
       )}
     </PageGuard>
+  );
+}
+
+/** The editable settings: the default flag, the cipher, and the
+ * kind specific location (Disk key file, remote key provider).
+ * Only edited fields land in `update`, so the draft is a valid
+ * UpdateEncryptionKey body as is. */
+function EncryptionKeyConfig({
+  encryptionKey,
+  update,
+  setUpdate,
+  disabled,
+  onSave,
+}: {
+  encryptionKey: Types.EncryptionKeyEntity;
+  update: Partial<Types.EncryptionKeyEntity>;
+  setUpdate: React.Dispatch<
+    React.SetStateAction<Partial<Types.EncryptionKeyEntity>>
+  >;
+  disabled: boolean;
+  onSave: () => Promise<unknown>;
+}) {
+  const disk = encryptionKey.kind === Types.EncryptionKeyKind.Disk;
+  const providerKind = kindProviderKind(encryptionKey.kind);
+  const original: Types.EncryptionKeyEntity = {
+    ...encryptionKey,
+    path: encryptionKey.path ?? "",
+  };
+  return (
+    <Config
+      mt="md"
+      title="Config"
+      icon={<ICONS.Config size="1.2rem" />}
+      original={original}
+      update={update}
+      setUpdate={setUpdate}
+      onSave={onSave}
+      disabled={disabled}
+      groups={{
+        "": [
+          {
+            label: "Default",
+            labelHidden: true,
+            fields: {
+              default: {
+                label: "Default Key",
+                description:
+                  "Used for newly encrypted data when no key is picked. Turning it on takes the flag off the current default key; off goes back to the most recently created key.",
+              },
+            },
+          },
+          {
+            label: "Cipher",
+            labelHidden: true,
+            fields: {
+              cipher: {
+                label: "Cipher",
+                description:
+                  "New data under the key uses this cipher. Existing data keeps its own until its envelope is rotated.",
+                options: CIPHER_OPTIONS,
+              },
+            },
+          },
+          {
+            label: "Location",
+            labelHidden: true,
+            hidden: !disk,
+            fields: {
+              path: {
+                label: "Key File",
+                placeholder: "/path/to/key",
+                description:
+                  "Path to the key file on the Core host's local disk.",
+                type: "string",
+                hidden: !disk,
+              },
+            },
+          },
+          {
+            label: "Provider",
+            labelHidden: true,
+            hidden: !providerKind,
+            fields: {
+              provider: (_, set) =>
+                providerKind ? (
+                  <ConfigItem
+                    label="Key Provider"
+                    description={`Move key initialization to another ${providerKind} provider's credentials.`}
+                  >
+                    <ResourceSelector
+                      type="KeyProvider"
+                      kind={providerKind}
+                      selected={update.provider ?? encryptionKey.provider}
+                      onSelect={(provider) => set({ provider })}
+                      emptyText={`No ${providerKind} providers.`}
+                      disabled={disabled}
+                      targetProps={{ w: { base: "100%", sm: 400 } }}
+                    />
+                  </ConfigItem>
+                ) : null,
+            },
+          },
+        ],
+      }}
+    />
   );
 }
 
@@ -410,84 +443,77 @@ function UsageTable<T extends { name: string; archived?: string | null }>({
 }
 
 function EncryptionKeyUsage({
-  encryptionKey,
   usage,
+  total,
 }: {
-  encryptionKey: Types.EncryptionKeyEntity;
-  usage: Types.GetEncryptionKeyUsageResponse | undefined;
+  usage: Types.GetEncryptionKeyUsageResponse;
+  total: number;
 }) {
-  if (!usage) return null;
-
-  const total = usageTotal(usage);
-
   return (
-    <>
-      <BulkMove encryptionKey={encryptionKey} inUse={total > 0} />
+    <Section
+      title="Encrypted with this key"
+      icon={<ICONS.Permission size="1.3rem" />}
+      titleRight={total > 0 && <Badge variant="light">{total}</Badge>}
+      description={
+        total === 0
+          ? "Nothing uses this key yet. Assign it to a filesystem, file, or secret, or bulk move another key's items onto it."
+          : "Everything holding ciphertext under this key, including archived items, plus filesystems and environments using it as their entity-wide key, and key providers bootstrapped by it."
+      }
+      mt="md"
+    >
+      <UsageTable
+        title="Environments"
+        tableKey="enckey-usage-environments-v1"
+        data={usage.environments}
+        link={(environment) => ({
+          to: `/environments/${environment.id}`,
+          icon: <ICONS.Environment size="1rem" />,
+        })}
+      />
 
-      <Section
-        title="Encrypted with this key"
-        icon={<ICONS.Permission size="1.3rem" />}
-        titleRight={total > 0 && <Badge variant="light">{total}</Badge>}
-        description={
-          total === 0
-            ? "Nothing uses this key yet. Assign it to a filesystem, file, or secret, or bulk move another key's items onto it."
-            : "Everything holding ciphertext under this key, including archived items, plus filesystems and environments using it as their entity-wide key, and key providers bootstrapped by it."
-        }
-      >
-        <UsageTable
-          title="Environments"
-          tableKey="enckey-usage-environments-v1"
-          data={usage.environments}
-          link={(environment) => ({
-            to: `/environments/${environment.id}`,
-            icon: <ICONS.Environment size="1rem" />,
-          })}
-        />
+      <UsageTable
+        title="Filesystems"
+        tableKey="enckey-usage-filesystems-v1"
+        data={usage.filesystems}
+        link={(filesystem) => ({
+          to: `/filesystems/${filesystem.id}`,
+          icon: <ICONS.Filesystem size="1rem" />,
+        })}
+      />
 
-        <UsageTable
-          title="Filesystems"
-          tableKey="enckey-usage-filesystems-v1"
-          data={usage.filesystems}
-          link={(filesystem) => ({
-            to: `/filesystems/${filesystem.id}`,
-            icon: <ICONS.Filesystem size="1rem" />,
-          })}
-        />
+      <UsageTable
+        title="Key Provider Credentials (bootstrapped)"
+        tableKey="enckey-usage-key-providers-v1"
+        data={usage.key_providers}
+        link={(provider) => ({
+          to: `/key-providers/${provider.id}`,
+          icon: <ICONS.KeyProvider size="1rem" />,
+        })}
+        extra={[{ header: "Kind", accessorKey: "kind" }]}
+      />
 
-        <UsageTable
-          title="Key Provider Credentials (bootstrapped)"
-          tableKey="enckey-usage-key-providers-v1"
-          data={usage.key_providers}
-          link={(provider) => ({
-            to: `/key-providers/${provider.id}`,
-            icon: <ICONS.KeyProvider size="1rem" />,
-          })}
-          extra={[{ header: "Kind", accessorKey: "kind" }]}
-        />
+      <UsageTable
+        title="Secret Provider Credentials"
+        tableKey="enckey-usage-secret-providers-v1"
+        data={usage.secret_providers}
+        link={(provider) => ({
+          to: `/secret-providers/${provider.id}`,
+          icon: <ICONS.SecretProvider size="1rem" />,
+        })}
+        extra={[{ header: "Kind", accessorKey: "kind" }]}
+      />
 
-        <UsageTable
-          title="Secret Provider Credentials"
-          tableKey="enckey-usage-secret-providers-v1"
-          data={usage.secret_providers}
-          link={(provider) => ({
-            to: `/secret-providers/${provider.id}`,
-            icon: <ICONS.SecretProvider size="1rem" />,
-          })}
-          extra={[{ header: "Kind", accessorKey: "kind" }]}
-        />
-
-        <UsageTable
-          title="Filesystem Provider Credentials"
-          tableKey="enckey-usage-filesystem-providers-v1"
-          data={usage.filesystem_providers}
-          link={(provider) => ({
-            to: `/filesystem-providers/${provider.id}`,
-            icon: <ICONS.FilesystemProvider size="1rem" />,
-          })}
-          extra={[{ header: "Kind", accessorKey: "kind" }]}
-        />
-      </Section>
-    </>
+      <UsageTable
+        title="Filesystem Provider Credentials"
+        tableKey="enckey-usage-filesystem-providers-v1"
+        data={usage.filesystem_providers}
+        link={(provider) => ({
+          to: `/filesystem-providers/${provider.id}`,
+          icon: <ICONS.FilesystemProvider size="1rem" />,
+        })}
+        extra={[{ header: "Kind", accessorKey: "kind" }]}
+      />
+    </Section>
   );
 }
 
@@ -537,6 +563,7 @@ function BulkMove({
       title="Bulk Move"
       icon={<ICONS.Move size="1.3rem" />}
       description="Move everything between this key and another one. Only the wrapped data keys are re-encrypted, not the data itself, so moves are cheap."
+      mt="md"
     >
       <Group gap="md">
         <Text w="16rem">Move everything on this key to:</Text>
