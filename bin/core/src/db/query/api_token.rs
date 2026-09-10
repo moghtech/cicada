@@ -8,7 +8,10 @@ use cicada_client::entities::{
   Iso8601Timestamp, api_key::ApiKeyId, typeid::ResourceId as _,
   user::UserId,
 };
-use mogh_error::anyhow::Context as _;
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 use sqlx::Row as _;
 use uuid::Uuid;
 
@@ -113,16 +116,29 @@ pub async fn find_api_token(
 
 /// Extends the token to `expires_at` (the caller caps it at the
 /// token's `max_expires_at`).
+///
+/// A renew racing its own revoke (or the parent key's deletion)
+/// updates no row: that is UNAUTHORIZED, not a success reporting
+/// an expiry for a token that no longer authenticates.
 pub async fn renew_api_token(
   id: Uuid,
   expires_at: Iso8601Timestamp,
 ) -> mogh_error::Result<()> {
-  sqlx::query("UPDATE api_tokens SET expires_at = $2 WHERE id = $1")
-    .bind(id)
-    .bind(expires_at)
-    .execute(pool())
-    .await
-    .context("Failed to renew api token")?;
+  let renewed = sqlx::query(
+    "UPDATE api_tokens SET expires_at = $2 WHERE id = $1",
+  )
+  .bind(id)
+  .bind(expires_at)
+  .execute(pool())
+  .await
+  .context("Failed to renew api token")?
+  .rows_affected();
+  if renewed == 0 {
+    return Err(
+      anyhow!("Invalid client credentials")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
+  }
   Ok(())
 }
 

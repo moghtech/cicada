@@ -234,15 +234,25 @@ pub async fn find_user_with_external_login(
   .transpose()
 }
 
-pub async fn sign_up_external_user(
-  body: CreateUser,
-  kind: ExternalLoginKind,
-  external_id: String,
+/// The registration insert behind all four sign up flows of the
+/// auth surface (local, OIDC, GitHub, Google), together with the
+/// external login row when the flow has one.
+///
+/// The first user of an instance becomes its super admin, which can race.
+/// The insert therefore runs inside the [SuperAdminGuard]'s advisory lock
+/// and counts the users again inside its transaction. `body` is handed that
+/// authoritative answer, so the loser of the race is created as a
+/// plain user.
+pub async fn sign_up_user(
+  body: impl FnOnce(bool) -> CreateUser,
+  external_login: Option<(ExternalLoginKind, String)>,
 ) -> mogh_error::Result<String> {
-  let mut tx = pool()
-    .begin()
+  let mut guard = SuperAdminGuard::begin().await?;
+  let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+    .fetch_one(&mut *guard.tx)
     .await
-    .context("Failed to begin database transaction")?;
+    .context("Failed to query database for user")?;
+  let body = body(users == 0);
   let mut insert = InsertBuilder::new("users");
   set_fields!(insert, body: {
     username,
@@ -257,25 +267,27 @@ pub async fn sign_up_external_user(
   // These run outside the /write dispatcher (the /auth surface),
   // so a signup race on the unique columns maps to 409 here.
   let user_row = insert
-    .fetch_created(&mut *tx)
+    .fetch_created(&mut *guard.tx)
     .await
     .context("Failed to create User on database")
     .map_err(|e| conflict_on_unique_violation(e.into()))?;
   let user_id: Uuid = sqlx::Row::try_get(&user_row, "id")
     .context("Failed to read created user id")?;
-  let mut insert = InsertBuilder::new("external_logins");
-  insert
-    .set("user_id", user_id)
-    .set("kind", kind.as_ref().to_string())
-    .set("external_id", external_id);
-  insert
-    .fetch_created(&mut *tx)
-    .await
-    .context("Failed to create ExternalLogin on database")
-    .map_err(|e| conflict_on_unique_violation(e.into()))?;
-  tx.commit()
-    .await
-    .context("Failed to commit external user sign up")?;
+  if let Some((kind, external_id)) = external_login {
+    let mut insert = InsertBuilder::new("external_logins");
+    insert
+      .set("user_id", user_id)
+      .set("kind", kind.as_ref().to_string())
+      .set("external_id", external_id);
+    insert
+      .fetch_created(&mut *guard.tx)
+      .await
+      .context("Failed to create ExternalLogin on database")
+      .map_err(|e| conflict_on_unique_violation(e.into()))?;
+  }
+  // A sign up never stands a super admin down, so the guard's
+  // check always passes here; it is taken for the lock.
+  guard.commit().await?;
   Ok(UserId::from_u128(user_id.as_u128()).0)
 }
 
@@ -409,6 +421,11 @@ pub async fn create_user(
 ///
 /// [update_user_fields] (the auth surface's own-profile edits)
 /// never touches the flags or `enabled`, so it stays unguarded.
+///
+/// [sign_up_user] takes the guard for its lock alone: the write
+/// that hands the first user the flags has to be serialized
+/// against every other sign up, not just against the ones that
+/// could remove them.
 struct SuperAdminGuard {
   tx: Transaction<'static, Postgres>,
   /// Acting super admins before the write.

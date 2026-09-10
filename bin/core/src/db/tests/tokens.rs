@@ -107,6 +107,14 @@ pub(super) async fn api_tokens_suite() {
       .is_none()
   );
 
+  // A renew racing that revoke updates no row: UNAUTHORIZED,
+  // rather than an Ok reporting an expiry for a token that no
+  // longer authenticates.
+  let err = query::api_token::renew_api_token(found.id, renewed)
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::UNAUTHORIZED);
+
   // Deleting the parent key cascades its tokens away.
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {

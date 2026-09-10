@@ -179,7 +179,9 @@ pub async fn get_client_from_auth(
   match auth {
     RequestAuthentication::Jwt(jwt) => {
       let user_id = get_jwt_user_id(&CicadaAuthImpl, &jwt)?;
-      let user = query::user::get_user_entity(user_id).await?;
+      let user = query::user::get_user_entity(user_id)
+        .await
+        .map_err(deleted_user_unauthorized)?;
       check_cidr_whitelist(ip, &user.cidr_whitelist)?;
       if !require_user_enabled || user.enabled {
         Ok((Client::User(user), None))
@@ -215,7 +217,17 @@ pub async fn get_client_from_auth(
         .parse::<ClientType>()
         .context("X-API-TYPE is invalid")?;
       match client_type {
-        ClientType::User => Err(anyhow!("Not implemented").into()),
+        // Signature authentication proves possession of a private
+        // key, which is a device / onboarding credential. Users
+        // authenticate with a jwt or their api key.
+        ClientType::User => Err(
+          anyhow!(
+            "X-API-TYPE: User is not supported for signature \
+             authentication: users authenticate with a jwt or api \
+             key credentials"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        ),
         ClientType::Device => {
           // UNAUTHORIZED so a not yet onboarded periphery knows to
           // attempt onboarding rather than treating it as a Core
@@ -274,6 +286,23 @@ pub async fn get_client_from_auth(
         }
       }
     }
+  }
+}
+
+/// A user lookup made on behalf of an already verified credential
+/// (a jwt) finding nothing is an authentication failure, not a
+/// missing resource: the deleted user's session cannot stand, and
+/// 404 would both confuse clients (which retry a login on 401
+/// only) and confirm that the id was once real. Every other
+/// failure passes through untouched.
+pub fn deleted_user_unauthorized(
+  e: mogh_error::Error,
+) -> mogh_error::Error {
+  if e.status == StatusCode::NOT_FOUND {
+    anyhow!("Invalid client credentials")
+      .status_code(StatusCode::UNAUTHORIZED)
+  } else {
+    e
   }
 }
 

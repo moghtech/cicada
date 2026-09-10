@@ -30,6 +30,7 @@ pub(super) async fn resolver_guards_suite() {
   use mogh_resolver::Resolve as _;
 
   use crate::{
+    api::write::{WriteRequest, WriteRequestMethod},
     auth::middleware::Client,
     db::{
       query::{
@@ -347,6 +348,76 @@ pub(super) async fn resolver_guards_suite() {
     .await
     .unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);
+
+  // Contended: the guard is a lock, not a check. Two super admins
+  // demoting each other at the same instant are serialized, so
+  // one commits and the other is refused — without the lock both
+  // would see the other still standing and the instance would end
+  // up with none. `second` (the last one right now) steps aside
+  // for the pair, and takes the flag back afterwards so the
+  // cleanup below is unchanged.
+  let contender = |username: &str| CreateUser {
+    username: String::from(username),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(true),
+    super_admin: Some(true),
+    cidr_whitelist: None,
+  };
+  let first_contender =
+    query::user::create_user(contender("guard-contended-a"))
+      .await
+      .unwrap();
+  let second_contender =
+    query::user::create_user(contender("guard-contended-b"))
+      .await
+      .unwrap();
+  let set_super_admin = |id: &UserId, super_admin: bool| UpdateUser {
+    id: id.clone(),
+    username: None,
+    enabled: None,
+    groups: None,
+    admin: None,
+    super_admin: Some(super_admin),
+    cidr_whitelist: None,
+  };
+  query::user::update_user(set_super_admin(&second.id, false))
+    .await
+    .unwrap();
+  let (a, b) = tokio::join!(
+    query::user::update_user(set_super_admin(
+      &first_contender.id,
+      false
+    )),
+    query::user::update_user(set_super_admin(
+      &second_contender.id,
+      false
+    ))
+  );
+  assert!(
+    a.is_ok() != b.is_ok(),
+    "exactly one mutual demotion may commit"
+  );
+  let err = a.err().or(b.err()).unwrap();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  // One of the pair is still standing.
+  let still_standing = sqlx::query_scalar::<_, i64>(
+    "SELECT COUNT(*) FROM users
+     WHERE enabled AND admin AND super_admin",
+  )
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(still_standing, 1);
+  query::user::update_user(set_super_admin(&second.id, true))
+    .await
+    .unwrap();
+  for id in [first_contender.id, second_contender.id] {
+    query::user::delete_user(id).await.unwrap();
+  }
+
   // Restore the other suites' super admins; with none, the
   // second is stood down behind the guard's back for cleanup.
   for id in &others {
@@ -783,6 +854,63 @@ pub(super) async fn resolver_guards_suite() {
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN, "Search");
 
+  // And the write dispatcher refuses every request but the
+  // registration itself, before the handlers are reached: the
+  // batch writes would otherwise filter every id away and answer
+  // an empty 200 instead of 403.
+  let dispatch = async |request| {
+    crate::api::write::dispatch(
+      request,
+      onboarding.clone(),
+      TEST_IP,
+      None,
+      None,
+    )
+    .await
+  };
+  for request in [
+    WriteRequest::BatchDeleteApiKeys(
+      cicada_client::api::write::BatchDeleteApiKeys {
+        ids: Vec::new(),
+      },
+    ),
+    WriteRequest::BatchDeleteSecrets(BatchDeleteSecrets {
+      ids: Vec::new(),
+    }),
+    WriteRequest::UpdateSecretData(UpdateSecretData {
+      id: s_granted.id.clone(),
+      data: String::from("value"),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }),
+  ] {
+    let method: WriteRequestMethod = (&request).into();
+    let err = dispatch(request).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "{method}");
+  }
+  // CreateDevice is the exception: registering its device is what
+  // an onboarding key is for.
+  dispatch(WriteRequest::CreateDevice(
+    cicada_client::api::write::CreateDevice {
+      name: String::from("guard-onboarded-device"),
+      public_key: String::from("guard-onboarded-device-pk"),
+      enabled: true,
+      groups: Vec::new(),
+      cidr_whitelist: Vec::new(),
+    },
+  ))
+  .await
+  .unwrap();
+  let onboarded = query::device::find_device_with_public_key(
+    String::from("guard-onboarded-device-pk"),
+  )
+  .await
+  .unwrap()
+  .expect("the onboarding key registered its device");
+  // The groups came from the key, as the resolver enforces.
+  assert_eq!(onboarded.groups, ["guard-group"]);
+  query::device::delete_device(onboarded.id.0).await.unwrap();
+
   // ==== admin-only reads ====
 
   let list_keys = async |client: &Client| {
@@ -927,6 +1055,48 @@ pub(super) async fn resolver_guards_suite() {
     conflict_on_unique_violation(err).status,
     StatusCode::CONFLICT
   );
+
+  // ==== unknown ids: BAD REQUEST ====
+
+  // The same mapper covers the other constraint a write can trip:
+  // a well formed id with no row behind it reaches the foreign
+  // key, which is the caller's mistake (a purged filesystem in a
+  // policy's list), not a server error.
+  {
+    use cicada_client::entities::{
+      filesystem::FilesystemId, typeid::ResourceId as _,
+    };
+
+    let err = query::policy::create_policy(CreatePolicy {
+      name: String::from("guard-policy-unknown-filesystem"),
+      enabled: true,
+      groups: None,
+      filesystems: Some(vec![FilesystemId::from_u128(
+        new_id().as_u128(),
+      )]),
+      all_filesystems: false,
+      environments: None,
+      all_environments: false,
+      filesystem_write: false,
+      secret_write: false,
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(
+      conflict_on_unique_violation(err).status,
+      StatusCode::BAD_REQUEST
+    );
+    // The whole create rolled back with it.
+    assert_eq!(
+      query::policy::get_policy(String::from(
+        "guard-policy-unknown-filesystem"
+      ))
+      .await
+      .unwrap_err()
+      .status,
+      StatusCode::NOT_FOUND
+    );
+  }
 
   // Purge the fixtures so later suites see an unchanged db.
   query::policy::delete_policy(policy.id).await.unwrap();

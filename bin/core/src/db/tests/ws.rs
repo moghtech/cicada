@@ -1,5 +1,83 @@
 use super::*;
 
+/// [crate::ws::session_stands], the predicate the websocket's
+/// periodic recheck cancels live sessions on: the session stands
+/// only while every input it was admitted with still holds. Pure
+/// (no database), so it is a plain test rather than a suite —
+/// it sits here with the rest of the ws coverage.
+#[test]
+fn ws_session_stands() {
+  use std::net::{IpAddr, Ipv4Addr};
+
+  use cicada_client::entities::device::{DeviceId, DeviceRecord};
+
+  use crate::ws::session_stands;
+
+  let now = chrono::Utc::now();
+  let session = DeviceRecord {
+    id: DeviceId::from_u128(1),
+    name: String::from("ws-session-device"),
+    public_key: String::from("ws-session-device-pk"),
+    enabled: true,
+    groups: vec![String::from("ws-session-group")],
+    connected: true,
+    periphery_version: None,
+    mounts: Vec::new(),
+    last_seen_at: None,
+    cidr_whitelist: Vec::new(),
+    created_at: now,
+    updated_at: now,
+  };
+  // How a dual-stack socket reports TEST_IP.
+  let mapped =
+    IpAddr::V6(Ipv4Addr::new(10, 1, 2, 3).to_ipv6_mapped());
+
+  // Nothing changed: the session stands, from the connection's ip
+  // in either spelling (the empty whitelist allows every ip).
+  for ip in [TEST_IP, mapped] {
+    assert_eq!(session_stands(&session, &session, ip), Ok(()));
+  }
+
+  let changed = |change: fn(&mut DeviceRecord)| {
+    let mut fresh = session.clone();
+    change(&mut fresh);
+    fresh
+  };
+  for (fresh, reason) in [
+    (changed(|d| d.enabled = false), "device disabled"),
+    (
+      changed(|d| d.public_key = String::from("ws-session-new-pk")),
+      "device public key changed",
+    ),
+    // The dispatch resolves permissions from the connect-time
+    // groups, so this must re-authenticate, not just re-resolve
+    // the event interest.
+    (
+      changed(|d| d.groups = vec![String::from("ws-session-other")]),
+      "device groups changed",
+    ),
+    (
+      changed(|d| {
+        d.cidr_whitelist = vec![String::from("192.168.0.0/16")]
+      }),
+      "device outside its ip whitelist",
+    ),
+  ] {
+    assert_eq!(
+      session_stands(&fresh, &session, TEST_IP),
+      Err(reason)
+    );
+  }
+
+  // A whitelist the connection's ip is inside keeps it, IPv4
+  // mapped connections included.
+  let narrowed =
+    changed(|d| d.cidr_whitelist = vec![String::from("10.1.2.0/24")]);
+  for ip in [TEST_IP, mapped] {
+    assert_eq!(session_stands(&narrowed, &session, ip), Ok(()));
+  }
+}
+
 /// The device websocket's event interest
 /// ([crate::ws::resolve_interest]): the declared mounts intersect
 /// with the device's policies — an unpermitted or unknown

@@ -457,7 +457,26 @@ pub(super) async fn cidr_whitelist_suite() {
       }
     }
   }
-  for invalid in ["not-a-cidr", "10.0.0.0/33", "", "10.0.0.1/8/8"] {
+  // A blank entry is dropped rather than refused: the clients
+  // split a comma separated field, so a trailing comma is a typo,
+  // not a range that would fail closed.
+  let device = UpdateDevice {
+    id: device.id.clone(),
+    name: None,
+    public_key: None,
+    enabled: None,
+    groups: None,
+    cidr_whitelist: Some(vec![
+      String::from("10.0.0.0/8"),
+      String::from("  "),
+    ]),
+  }
+  .resolve(&wargs)
+  .await
+  .unwrap();
+  assert_eq!(device.cidr_whitelist, ["10.0.0.0/8"]);
+
+  for invalid in ["not-a-cidr", "10.0.0.0/33", "10.0.0.1/8/8"] {
     bad_request(
       UpdateDevice {
         id: device.id.clone(),
@@ -587,6 +606,43 @@ pub(super) async fn cidr_whitelist_suite() {
     .unwrap()
     .is_none()
   );
+  // An admin configures devices for other machines, so their
+  // whitelist may exclude the ip the request comes from
+  // (TEST_IP): only the onboarding self-lockout guard above
+  // refuses that, and only for onboarding key clients.
+  let elsewhere = CreateDevice {
+    name: String::from("cidr-device-elsewhere"),
+    public_key: String::from("cidr-device-elsewhere-pk"),
+    enabled: true,
+    groups: Vec::new(),
+    cidr_whitelist: vec![String::from("192.168.5.0/24")],
+  }
+  .resolve(&wargs)
+  .await
+  .unwrap();
+  assert_eq!(elsewhere.cidr_whitelist, ["192.168.5.0/24"]);
+  // ...and the created device really is locked to that range.
+  assert!(
+    get_client_from_auth(
+      RequestAuthentication::PublicKey(elsewhere.public_key.clone()),
+      IpAddr::V4(Ipv4Addr::new(192, 168, 5, 5)),
+      true,
+      &device_headers,
+    )
+    .await
+    .is_ok()
+  );
+  forbidden(
+    get_client_from_auth(
+      RequestAuthentication::PublicKey(elsewhere.public_key.clone()),
+      TEST_IP,
+      true,
+      &device_headers,
+    )
+    .await,
+    "admin-created device whitelist, outside",
+  );
+
   // A trimmed, valid user whitelist lands through the resolver.
   let user = UpdateUser {
     id: user.id.clone(),

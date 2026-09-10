@@ -94,6 +94,13 @@ async fn handler(
   // The span carries the device onto everything the connection
   // logs, including its spawned writer / request tasks.
   let span = info_span!("DeviceWs", device = %device.id.0);
+  // Devices tunnel their api requests through this socket, so its
+  // frames must be bounded like an HTTP body is, with one shared cap.
+  // Devices refuse to send anything larger, see
+  // cicada_client::ws::MAX_MESSAGE_BYTES.
+  let ws = ws
+    .max_message_size(cicada_client::api::ws::MAX_MESSAGE_BYTES)
+    .max_frame_size(cicada_client::api::ws::MAX_MESSAGE_BYTES);
   Ok(ws.on_upgrade(move |socket| {
     async move {
       let device_repr = format!("{} ({})", device.name, device.id.0);
@@ -350,12 +357,40 @@ async fn reader(
   }
 }
 
-/// Re-verifies the device row (present + enabled — the semantic
-/// HTTP re-checked per request) and refreshes the event interest
-/// so policy changes take effect mid-session. Awaited inline in
-/// the reader select, stalling frame processing for its (bounded,
-/// rare) duration — deliberate, so a revoked device cannot keep
-/// requesting while the recheck runs.
+/// Whether a live session is still valid, given the device row as
+/// it is now (`fresh`) and as the session was admitted with
+/// (`session`). The `Err` is the reason the device is kicked with.
+pub(crate) fn session_still_valid(
+  fresh: &cicada_client::entities::device::DeviceRecord,
+  session: &cicada_client::entities::device::DeviceRecord,
+  ip: IpAddr,
+) -> Result<(), &'static str> {
+  if !fresh.enabled {
+    return Err("device disabled");
+  }
+  if fresh.public_key != session.public_key {
+    return Err("device public key changed");
+  }
+  // The dispatch resolves permissions from the connect-time
+  // groups, so a group change has to re-authenticate rather than
+  // only refresh the event interest below.
+  if fresh.groups != session.groups {
+    return Err("device groups changed");
+  }
+  if mogh_auth_server::middleware::check_cidr_whitelist(
+    ip,
+    &fresh.cidr_whitelist,
+  )
+  .is_err()
+  {
+    return Err("device outside its ip whitelist");
+  }
+  Ok(())
+}
+
+/// Re-verifies the device row ([session_still_valid])
+/// and refreshes the event interest so policy changes take effect mid-session.
+/// Awaited inline in the reader select, stalling frame processing for its duration.
 async fn recheck_device(
   conn: &Arc<DeviceConnection>,
   device: &cicada_client::entities::device::DeviceRecord,
@@ -364,28 +399,20 @@ async fn recheck_device(
   // A key that was moved to a different device row must not have
   // this session adopt the other row's policies.
   match crate::db::query::device::find_device(&device.id).await {
-    Ok(Some(fresh))
-      if fresh.enabled
-        && fresh.public_key == device.public_key
-        && mogh_auth_server::middleware::check_cidr_whitelist(
-          conn.ip,
-          &fresh.cidr_whitelist,
-        )
-        .is_ok() =>
-    {
-      let client = Client::Device(fresh);
-      let mounts = registry::lock(&conn.mounts).clone();
-      let interest = resolve_interest(&client, &mounts).await;
-      *registry::lock(&conn.interest) = interest;
+    Ok(Some(fresh)) => {
+      match session_still_valid(&fresh, device, conn.ip) {
+        Ok(()) => {
+          let client = Client::Device(fresh);
+          let mounts = registry::lock(&conn.mounts).clone();
+          let interest = resolve_interest(&client, &mounts).await;
+          *registry::lock(&conn.interest) = interest;
+        }
+        // This session's credentials or permissions no longer
+        // stand: the reconnect re-authenticates against the row.
+        Err(reason) => conn.cancel(Some(reason)),
+      }
     }
-    // Removed, disabled, re-keyed, or the connection's ip fell
-    // outside a changed whitelist: this session's credentials no
-    // longer stand.
-    Ok(_) => {
-      conn.cancel(Some(
-        "device disabled, removed or outside its ip whitelist",
-      ));
-    }
+    Ok(None) => conn.cancel(Some("device removed")),
     // Transient failure: keep the session, next tick retries.
     Err(e) => {
       debug!(

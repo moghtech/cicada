@@ -1,5 +1,66 @@
 use super::*;
 
+/// The first-user bootstrap: the first sign up of an instance
+/// becomes its (enabled) super admin, and two sign ups arriving
+/// together both pass the auth server's "no users exist" check.
+/// The insert re-decides it under the SuperAdminGuard's advisory
+/// lock, so exactly one of them takes the flags and the loser is a
+/// plain user.
+///
+/// Runs first, on the empty users table, and empties it again so
+/// `users_suite` still starts from nothing.
+pub(super) async fn bootstrap_race_suite() {
+  use mogh_auth_server::AuthImpl as _;
+
+  use crate::{auth::CicadaAuthImpl, config::core_config};
+
+  assert!(query::user::no_users_exist().await.unwrap());
+
+  // Both are told no users exist, exactly as the auth server
+  // would after both of its pre-checks ran on the empty table.
+  let sign_up = |username: &str| {
+    CicadaAuthImpl.sign_up_local_user(
+      String::from(username),
+      String::from("bootstrap-hashed-password"),
+      true,
+    )
+  };
+  let (a, b) = tokio::join!(
+    sign_up("bootstrap-race-a"),
+    sign_up("bootstrap-race-b")
+  );
+  let ids = [a.unwrap(), b.unwrap()];
+
+  let mut supers = Vec::new();
+  for id in &ids {
+    let user = query::user::get_user(id).await.unwrap();
+    if user.super_admin {
+      assert!(user.admin, "the super admin is an admin");
+      assert!(user.enabled, "the super admin is enabled");
+      supers.push(user.username.clone());
+    } else {
+      // The loser is a plain user, enabled only if the instance
+      // enables new users at all.
+      assert!(!user.admin, "{}", user.username);
+      assert_eq!(
+        user.enabled,
+        core_config().enable_new_users,
+        "{}",
+        user.username
+      );
+    }
+  }
+  assert_eq!(supers.len(), 1, "exactly one super admin: {supers:?}");
+
+  // Leave the empty table the next suite expects. The guard
+  // refuses to delete the last super admin, so this goes around
+  // it (nothing else exists to protect yet).
+  sqlx::query("DELETE FROM users")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+}
+
 /// The public-key authentication paths of
 /// [crate::auth::middleware::get_client_from_auth]: the device
 /// 401 (unknown — the periphery onboarding trigger) vs 403
@@ -230,19 +291,17 @@ pub(super) async fn auth_client_suite() {
   {
     use cicada_client::{
       api::write::{
-        BatchDeleteApiKeys, DeletePolicy, RefreshFilesystem,
-        RefreshFilesystemProvider, RotateEncryptionKey,
-        RotateFilesystemProviderEnvelopeKey,
+        DeletePolicy, RefreshFilesystem, RefreshFilesystemProvider,
+        RotateEncryptionKey, RotateFilesystemProviderEnvelopeKey,
         RotateKeyProviderEnvelopeKey,
         RotateSecretProviderEnvelopeKey, TestFilesystemProvider,
         TestKeyProvider, TestSecretMapping, TestSecretProvider,
-        UpdateApiKey, UpdateFilesystemProviderEncryptionKey,
+        UpdateFilesystemProviderEncryptionKey,
         UpdateKeyProviderEncryptionKey, UpdateOnboardingKey,
         UpdateSecretProviderEncryptionKey,
       },
       entities::{
-        api_key::ApiKeyId, encryption_key::EncryptionKeyId,
-        filesystem::FilesystemId,
+        encryption_key::EncryptionKeyId, filesystem::FilesystemId,
         filesystem_provider::FilesystemProviderId,
         key_provider::KeyProviderId, onboarding_key::OnboardingKeyId,
         policy::PolicyId, secret_mapping::SecretMappingId,
@@ -267,15 +326,6 @@ pub(super) async fn auth_client_suite() {
         enabled: None,
         groups: None,
         cidr_whitelist: None,
-      }),
-      WriteRequest::UpdateApiKey(UpdateApiKey {
-        id: ApiKeyId::from_u128(1),
-        name: None,
-        enabled: Some(false),
-        cidr_whitelist: None,
-      }),
-      WriteRequest::BatchDeleteApiKeys(BatchDeleteApiKeys {
-        ids: vec![ApiKeyId::from_u128(1)],
       }),
       WriteRequest::DeletePolicy(DeletePolicy {
         id: PolicyId::from_u128(1),
@@ -359,6 +409,150 @@ pub(super) async fn auth_client_suite() {
         );
       }
     }
+  }
+
+  // ==== api keys: the owner or an admin, nobody else ====
+
+  {
+    use cicada_client::{
+      api::write::{BatchDeleteApiKeys, UpdateApiKey},
+      entities::api_key::ApiKeyId,
+    };
+    use mogh_auth_server::AuthImpl as _;
+    use mogh_resolver::Resolve as _;
+
+    use crate::auth::CicadaAuthImpl;
+
+    let owner =
+      user_client("auth-suite-key-owner", false, Vec::new()).await;
+    let other =
+      user_client("auth-suite-key-other", false, Vec::new()).await;
+    let key_admin =
+      user_client("auth-suite-key-admin", true, Vec::new()).await;
+    let device_client = Client::Device(device.clone());
+    let mint = |client: &Client, name: &str| {
+      let user = client.as_user().unwrap().id.clone();
+      let name = String::from(name);
+      query::api_key::create_api_key(
+        query::api_key::CreateApiKeyQuery {
+          key: format!("K_{name}_K"),
+          user,
+          name,
+          // Low cost keeps the bcrypt hashing fast in tests.
+          secret: bcrypt::hash("auth-suite-key-secret", 4).unwrap(),
+          enabled: true,
+          expires_at: None,
+          cidr_whitelist: Vec::new(),
+        },
+      )
+    };
+    let owned = mint(&owner, "auth-suite-owned").await.unwrap();
+    let foreign = mint(&other, "auth-suite-foreign").await.unwrap();
+
+    let update = async |client: &Client, id: &ApiKeyId| {
+      UpdateApiKey {
+        id: id.clone(),
+        name: None,
+        enabled: Some(false),
+        cidr_whitelist: None,
+      }
+      .resolve(&write_args(client.clone()))
+      .await
+    };
+    // A plain user disables their own key (the profile page).
+    assert!(!update(&owner, &owned.id).await.unwrap().enabled);
+    // Another user's key is FORBIDDEN, and so is an id that does
+    // not exist at all: a 404 would confirm which ids are real.
+    for (label, id) in [
+      ("another user's key", &foreign.id),
+      ("an unknown key", &ApiKeyId::from_u128(2)),
+    ] {
+      let err = update(&owner, id).await.unwrap_err();
+      assert_eq!(err.status, StatusCode::FORBIDDEN, "{label}");
+    }
+    // The key stayed untouched.
+    assert!(
+      query::api_key::find_api_key(foreign.key.clone())
+        .await
+        .unwrap()
+        .enabled
+    );
+    // Admins manage every key on the instance.
+    assert!(!update(&key_admin, &foreign.id).await.unwrap().enabled);
+    // Devices and onboarding keys are not users at all.
+    let err = update(&device_client, &owned.id).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "device");
+
+    // The batch delete drops what the caller may not manage
+    // (batch filter contract) rather than refusing the request...
+    let deleted = BatchDeleteApiKeys {
+      ids: vec![owned.id.clone(), foreign.id.clone()],
+    }
+    .resolve(&write_args(owner.clone()))
+    .await
+    .unwrap();
+    assert_eq!(
+      deleted.iter().map(|k| k.id.0.as_str()).collect::<Vec<_>>(),
+      [owned.id.0.as_str()]
+    );
+    // ...and the admin's batch deletes whatever it names.
+    let deleted = BatchDeleteApiKeys {
+      ids: vec![foreign.id.clone()],
+    }
+    .resolve(&write_args(key_admin.clone()))
+    .await
+    .unwrap();
+    assert_eq!(
+      deleted.iter().map(|k| k.id.0.as_str()).collect::<Vec<_>>(),
+      [foreign.id.0.as_str()]
+    );
+
+    // The auth surface's own DeleteApiKey checks ownership by key
+    // string through the same rows (401 for an unknown key).
+    let manage = mint(&owner, "auth-suite-manage").await.unwrap();
+    assert_eq!(
+      CicadaAuthImpl
+        .get_api_key_owner_id(manage.key.clone())
+        .await
+        .unwrap(),
+      owner.as_user().unwrap().id.0
+    );
+    let err = CicadaAuthImpl
+      .get_api_key_owner_id(String::from("K_auth_suite_unknown_K"))
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    query::api_key::batch_delete_api_keys(vec![manage.id])
+      .await
+      .unwrap();
+  }
+
+  // ==== access counts: connected comes from the live registry ====
+
+  {
+    use cicada_client::entities::{
+      device::DeviceId, typeid::ResourceId as _,
+    };
+
+    // Every other figure is a table count; `connected_devices` is
+    // the intersection of the devices table with the ids the ws
+    // registry hands in, so it needs a real connection to mean
+    // anything (the resolver passes registry::connected_ids()).
+    let counts = query::dashboard::access_counts(
+      std::slice::from_ref(&device.id),
+    )
+    .await
+    .unwrap();
+    assert_eq!(counts.connected_devices, 1);
+    assert!(counts.devices >= 1, "{counts:?}");
+    assert!(counts.users >= 2, "{counts:?}");
+    // A registry id with no row behind it (a device purged while
+    // connected) counts for nothing.
+    let stale =
+      DeviceId::from_u128(crate::db::sql::new_id().as_u128());
+    let counts =
+      query::dashboard::access_counts(&[stale]).await.unwrap();
+    assert_eq!(counts.connected_devices, 0);
   }
 }
 
@@ -1122,6 +1316,76 @@ pub(super) async fn metadata_read_suite() {
   // The filesystems were only here for the counts.
   purge_fs(&fs_granted.id).await;
   purge_fs(&fs_other.id).await;
+
+  // ==== GetCounts.files: the grants, and active files only ====
+
+  {
+    use cicada_client::api::read::GetCounts;
+
+    let granted = filesystem("meta-files-granted").await;
+    let other = filesystem("meta-files-other").await;
+    let archived = filesystem("meta-files-archived").await;
+    let reader = user_client(
+      "meta-files-reader",
+      false,
+      vec![String::from("meta-files-readers")],
+    )
+    .await;
+    query::policy::create_policy(CreatePolicy {
+      name: String::from("meta-files-policy"),
+      enabled: true,
+      groups: Some(vec![String::from("meta-files-readers")]),
+      filesystems: Some(vec![granted.id.clone()]),
+      all_filesystems: false,
+      environments: None,
+      all_environments: false,
+      filesystem_write: false,
+      secret_write: false,
+    })
+    .await
+    .unwrap();
+    let admin_files = async || {
+      GetCounts {}.resolve(&args(&admin)).await.unwrap().files
+    };
+    let before = admin_files().await;
+
+    // Counted: a file at the root and one inside an active
+    // folder. Not counted: the folder itself, an archived file,
+    // an archived folder's children (archiving stamps the whole
+    // subtree), and everything in an archived filesystem.
+    node(&granted.id, 1, "kept.txt", NodeKind::File).await;
+    let notes = node(&granted.id, 1, "notes", NodeKind::Folder).await;
+    node(&granted.id, notes.inode, "inner.txt", NodeKind::File).await;
+    let stale =
+      node(&granted.id, 1, "stale.txt", NodeKind::File).await;
+    query::node::delete_node(stale.id, None).await.unwrap();
+    let attic = node(&granted.id, 1, "attic", NodeKind::Folder).await;
+    node(&granted.id, attic.inode, "hidden.txt", NodeKind::File)
+      .await;
+    query::node::delete_node(attic.id, None).await.unwrap();
+    node(&other.id, 1, "other.txt", NodeKind::File).await;
+    node(&archived.id, 1, "in-archived.txt", NodeKind::File).await;
+    query::filesystem::delete_filesystem(archived.id.clone())
+      .await
+      .unwrap();
+
+    // The scoped reader counts only the granted filesystem's
+    // active files — never the ungranted one's, which would be an
+    // oracle against a filesystem it cannot list.
+    let counts = GetCounts {}.resolve(&args(&reader)).await.unwrap();
+    assert_eq!(counts.filesystems, 1);
+    assert_eq!(counts.files, 2);
+    // The admin counts the same two plus the ungranted file, and
+    // nothing from the archived filesystem.
+    assert_eq!(admin_files().await, before + 3);
+
+    purge_fs(&granted.id).await;
+    purge_fs(&other.id).await;
+    // Already archived: one more delete purges it.
+    query::filesystem::delete_filesystem(archived.id)
+      .await
+      .unwrap();
+  }
 }
 
 /// Api key header authentication through `get_client_from_auth`:
@@ -1242,4 +1506,85 @@ pub(super) async fn api_key_auth_suite() {
   .unwrap();
   assert!(matches!(client, Client::User(entity) if !entity.enabled));
   assert!(session.is_some());
+
+  // ==== /auth/manage: login sessions only ====
+
+  // The profile surface (password, 2FA enrollment, minting api
+  // keys) authenticates through
+  // `get_user_id_from_request_authentication`: a jwt and nothing
+  // else, so a leaked api key cannot mint replacement credentials
+  // or unenroll 2FA, and a disabled or deleted user's still valid
+  // jwt is a credential failure.
+  {
+    use mogh_auth_server::AuthImpl as _;
+
+    use crate::auth::CicadaAuthImpl;
+
+    let set_enabled = |enabled: bool| {
+      query::user::update_user(UpdateUser {
+        id: user.id.clone(),
+        username: None,
+        enabled: Some(enabled),
+        groups: None,
+        admin: None,
+        super_admin: None,
+        cidr_whitelist: None,
+      })
+    };
+    set_enabled(true).await.unwrap();
+    let jwt = CicadaAuthImpl
+      .jwt_provider()
+      .encode_sub(&user.id.0)
+      .unwrap()
+      .jwt;
+    let manage = |auth| {
+      CicadaAuthImpl
+        .get_user_id_from_request_authentication(auth, TEST_IP)
+    };
+    assert_eq!(
+      manage(RequestAuthentication::Jwt(jwt.clone()))
+        .await
+        .unwrap(),
+      user.id.0
+    );
+    for (label, credentials) in [
+      ("api key", auth(&valid.key, secret)),
+      (
+        "device key",
+        RequestAuthentication::PublicKey(String::from(
+          "api-key-auth-device-pk",
+        )),
+      ),
+    ] {
+      let err = manage(credentials).await.err().unwrap();
+      assert_eq!(err.status, StatusCode::FORBIDDEN, "{label}");
+    }
+    // A disabled user: the auth server's manage middleware loads
+    // the user without checking `enabled`, so this is where it is
+    // refused.
+    set_enabled(false).await.unwrap();
+    let err = manage(RequestAuthentication::Jwt(jwt.clone()))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED, "disabled user");
+    // A jwt naming a user that no longer exists is 401 too (not
+    // the 404 of the plain lookup), on both surfaces.
+    query::user::delete_user(user.id.clone()).await.unwrap();
+    let err = manage(RequestAuthentication::Jwt(jwt.clone()))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED, "deleted user");
+    let err = get_client_from_auth(
+      RequestAuthentication::Jwt(jwt),
+      TEST_IP,
+      true,
+      &headers,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED, "deleted user");
+  }
 }

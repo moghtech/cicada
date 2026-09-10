@@ -249,9 +249,16 @@ async fn authenticate(
       }
       next.run(req).await
     }
-    // Vault reports any auth failure as 403 permission denied.
     Err(e) => {
       debug!("VAULT AUTH FAILED | {:#}", e.error);
+      // Back off on rate limit instead of retrying.
+      if e.status == StatusCode::TOO_MANY_REQUESTS {
+        return VaultError::new(
+          StatusCode::TOO_MANY_REQUESTS,
+          "too many failed authentication attempts",
+        )
+        .into_response();
+      }
       VaultError::new(StatusCode::FORBIDDEN, "permission denied")
         .into_response()
     }
@@ -270,13 +277,37 @@ async fn client_for_request(
     .trim();
 
   // A short lived token from AppRole login (or the native
-  // `POST /token`): resolved from the token store, no bcrypt.
+  // `POST /token`): resolved from the token store, no bcrypt, so
+  // it is not rate limited (one indexed lookup, like the native
+  // token paths).
   if token.starts_with(TOKEN_PREFIX) && !token.contains(':') {
     let (client, session) =
       resolve_api_token(token, ip, true).await?;
     return Ok((client, Some(session)));
   }
 
+  // Static api key credentials: a cache miss pays a bcrypt
+  // verification, so this path is failure-rate-limited per ip like
+  // every other credential check (AppRole login, the request apis,
+  // login). Its 429 travels up to [authenticate].
+  static_credential_client(headers, token, ip)
+    .with_failure_rate_limit_using_ip(
+      CicadaAuthImpl::new().general_rate_limiter(),
+      &ip,
+    )
+    .await
+    .map(|client| (client, None))
+}
+
+/// The `<key>:<secret>` (or bare `K_.._KS_.._S`) api key
+/// credential: the bcrypt compare is cached for
+/// [TOKEN_CACHE_TTL], the key row, the user row and both
+/// whitelists are read per request either way.
+async fn static_credential_client(
+  headers: &HeaderMap,
+  token: &str,
+  ip: IpAddr,
+) -> mogh_error::Result<Client> {
   let (key, secret) = split_token(token)?;
   let hash: [u8; 32] = sha2::Sha256::digest(token).into();
   let cached = {
@@ -298,7 +329,7 @@ async fn client_for_request(
     if !user.enabled {
       return Err(anyhow!("User is disabled").into());
     }
-    return Ok((Client::User(user), None));
+    return Ok(Client::User(user));
   }
 
   let (client, _) = get_client_from_auth(
@@ -315,7 +346,7 @@ async fn client_for_request(
   // token); drop stale entries opportunistically.
   cache.retain(|_, verified| verified.elapsed() < TOKEN_CACHE_TTL);
   cache.insert(hash, Instant::now());
-  Ok((client, None))
+  Ok(client)
 }
 
 /// A Vault token is a cicada api key as `<key>:<secret>`, or the
@@ -481,7 +512,17 @@ async fn approle_login(
   .await
   .map_err(|e| {
     debug!("VAULT APPROLE LOGIN FAILED | {:#}", e.error);
-    VaultError::bad_request("invalid role or secret ID")
+    // The rate limiter's refusal is not a verdict on the
+    // credentials: pass the 429 through so the client backs off
+    // instead of treating its (possibly valid) role as invalid.
+    if e.status == StatusCode::TOO_MANY_REQUESTS {
+      VaultError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "too many failed authentication attempts",
+      )
+    } else {
+      VaultError::bad_request("invalid role or secret ID")
+    }
   })?;
   let lease =
     (minted.expires - chrono::Utc::now()).num_seconds().max(0);
@@ -522,10 +563,14 @@ fn increment_seconds(
       let mut chars = duration.chars();
       let unit = chars.next_back()?;
       let value = chars.as_str().parse::<i64>().ok()?;
+      // Checked: an absurd value would otherwise overflow into a
+      // negative increment (which the ttl clamp turns into the
+      // 60 second floor), instead of being ignored like the
+      // other unparseable increments.
       match unit {
         's' => Some(value),
-        'm' => Some(value * 60),
-        'h' => Some(value * 3600),
+        'm' => value.checked_mul(60),
+        'h' => value.checked_mul(3_600),
         _ => None,
       }
     }
@@ -663,6 +708,16 @@ mod tests {
     assert_eq!(increment_seconds(Some(json!("10d"))), None);
     assert_eq!(increment_seconds(Some(json!(""))), None);
     assert_eq!(increment_seconds(Some(json!(true))), None);
+    // So does a value whose unit conversion would overflow,
+    // rather than a wrapped (negative) increment.
+    assert_eq!(
+      increment_seconds(Some(json!(format!("{}m", i64::MAX)))),
+      None
+    );
+    assert_eq!(
+      increment_seconds(Some(json!(format!("{}h", i64::MIN)))),
+      None
+    );
   }
 }
 
@@ -825,5 +880,36 @@ mod test_suite {
       StatusCode::UNAUTHORIZED,
       "wrong secret",
     );
+
+    // Static credentials are failure-rate-limited per ip like
+    // every other credential path: past the configured attempts
+    // the guesses stop reaching bcrypt at all, and the refusal is
+    // 429 (which [authenticate] passes through instead of
+    // reporting a permission denial). From its own ip, so the
+    // suite's other refusals above keep their meaning.
+    let config = crate::config::core_config();
+    if !config.auth_rate_limit_disabled {
+      const GUESSER: IpAddr =
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+      let attempts = config.auth_rate_limit_max_attempts as usize;
+      for attempt in 0..attempts {
+        refused(
+          client_for_request(&wrong, GUESSER).await,
+          StatusCode::UNAUTHORIZED,
+          &format!("wrong secret, attempt {attempt}"),
+        );
+      }
+      refused(
+        client_for_request(&wrong, GUESSER).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "wrong secret, past the attempt limit",
+      );
+      // Even the right credentials wait out the window.
+      refused(
+        client_for_request(&headers, GUESSER).await,
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate limited ip, valid credentials",
+      );
+    }
   }
 }

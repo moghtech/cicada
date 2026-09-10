@@ -23,6 +23,9 @@ use crate::{
 pub fn update_api_key() {}
 
 /// Update an api key. Response: [UpdateApiKeyResponse].
+///
+/// The caller must own the api key, or be an admin. A non-admin
+/// updating another user's key is refused (403 Forbidden).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -66,6 +69,10 @@ pub type UpdateApiKeyResponse = ApiKeyRecord;
 pub fn batch_delete_api_keys() {}
 
 /// Batch delete api keys. Response: [BatchDeleteApiKeysResponse].
+///
+/// Api keys are deleted by their owner or by an admin. Ids the
+/// caller may not manage are dropped from the batch rather than
+/// failing it, so the response holds only the keys deleted.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

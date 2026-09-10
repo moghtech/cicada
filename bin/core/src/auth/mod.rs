@@ -20,8 +20,9 @@ use mogh_auth_client::{
 };
 // use cicada_client::entities::user::u
 use mogh_auth_server::{
-  AuthImpl,
+  AuthImpl, RequestAuthentication,
   api_key::{AuthApiKey, BoxAuthApiKey},
+  middleware::get_jwt_user_id,
   provider::{
     jwt::JwtProvider, oidc::SubjectIdentifier,
     passkey::PasskeyProvider,
@@ -29,15 +30,22 @@ use mogh_auth_server::{
   rand::random_string,
   user::{AuthUserImpl, BoxAuthUser},
 };
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
+};
 use mogh_pki::RotatableKeyPair;
 use mogh_rate_limit::RateLimiter;
 
 use crate::{
-  auth::middleware::{find_verify_api_key, get_client_from_auth},
+  auth::middleware::{
+    deleted_user_unauthorized, find_verify_api_key,
+    get_client_from_auth,
+  },
   config::{core_config, core_keys},
   db::query::{
     api_key::{
       CreateApiKeyQuery, create_api_key, delete_api_key_with_key,
+      find_api_key,
     },
     user::*,
   },
@@ -141,15 +149,68 @@ impl AuthUserImpl for AuthUser {
 /// Trims a user supplied cidr whitelist (users, devices, api keys)
 /// and refuses invalid entries with 400, so a whitelist that would
 /// fail closed at request time (500) never reaches the database.
+///
+/// Entries that are empty after trimming are dropped rather than refused.
+/// The auth server's own api key whitelist normalization does the same.
 pub fn normalize_cidr_whitelist(
   cidr_whitelist: Vec<String>,
 ) -> mogh_error::Result<Vec<String>> {
   let cidr_whitelist = cidr_whitelist
     .into_iter()
     .map(|entry| entry.trim().to_string())
+    .filter(|entry| !entry.is_empty())
     .collect::<Vec<_>>();
   CicadaAuthImpl.validate_cidr_whitelist(&cidr_whitelist)?;
   Ok(cidr_whitelist)
+}
+
+/// The `expires` field the credential creating requests carry
+/// (unix milliseconds, 0 = never expires) as a timestamp.
+///
+/// A value outside chrono's range is refused with 400.
+pub(crate) fn expires_at(
+  expires: u64,
+) -> mogh_error::Result<Option<Iso8601Timestamp>> {
+  if expires == 0 {
+    return Ok(None);
+  }
+  let invalid = || {
+    anyhow!("Invalid 'expires': {expires} is not a valid timestamp")
+      .status_code(StatusCode::BAD_REQUEST)
+  };
+  let seconds =
+    i64::try_from(expires / 1_000).map_err(|_| invalid())?;
+  Iso8601Timestamp::from_timestamp(seconds, 0)
+    .map(Some)
+    .ok_or_else(invalid)
+}
+
+/// The [CreateUser] body of a registration through the auth
+/// surface, shared by all four sign up flows (local, OIDC, GitHub,
+/// Google). The very first user of an instance is created enabled
+/// and as the super admin. Every user after it follows `enable_new_users`
+/// and carries no flags.
+///
+/// Whether this really is the first user is decided inside the
+/// insert's transaction (see
+/// [sign_up_user](crate::db::query::user::sign_up_user)) rather
+/// than by the auth server's earlier check, so two concurrent
+/// first sign ups cannot both take the flags.
+fn sign_up_user_body(
+  username: String,
+  password: Option<String>,
+  avatar: Option<String>,
+) -> impl FnOnce(bool) -> CreateUser {
+  move |no_users_exist| CreateUser {
+    username,
+    password,
+    avatar,
+    enabled: no_users_exist || core_config().enable_new_users,
+    admin: Some(no_users_exist),
+    super_admin: Some(no_users_exist),
+    groups: None,
+    cidr_whitelist: None,
+  }
 }
 
 pub struct CicadaAuthImpl;
@@ -181,7 +242,12 @@ impl AuthImpl for CicadaAuthImpl {
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthUser>>
   {
     Box::pin(async move {
-      Ok(Box::new(AuthUser(get_user(&user_id).await?)) as BoxAuthUser)
+      // The id comes from a verified credential (a jwt), so a row
+      // that is gone is a credential failure, not a 404.
+      let user = get_user(&user_id)
+        .await
+        .map_err(deleted_user_unauthorized)?;
+      Ok(Box::new(AuthUser(user)) as BoxAuthUser)
     })
   }
 
@@ -227,6 +293,55 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
+  /// This authenticates the `/auth/manage` profile surface only
+  /// (the request apis come through
+  /// [Self::handle_request_authentication], where api keys, device
+  /// keys and onboarding keys are all valid credentials).
+  ///
+  /// Managing a profile — password, 2FA enrollment, minting and
+  /// deleting api keys — is for interactive sessions, so only a
+  /// jwt is accepted here: a leaked api key must not be able to
+  /// unenroll 2FA or mint replacement credentials (403). A
+  /// disabled user's still valid jwt is refused as well (401);
+  /// the auth server's manage middleware loads the user without
+  /// checking `enabled` itself.
+  fn get_user_id_from_request_authentication(
+    &self,
+    auth: RequestAuthentication,
+    _ip: IpAddr,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
+    let jwt = match auth {
+      RequestAuthentication::Jwt(jwt) => jwt,
+      RequestAuthentication::ApiKey { .. }
+      | RequestAuthentication::PublicKey(_) => {
+        return Box::pin(async {
+          Err(
+            anyhow!(
+              "This method is only for login session (jwt) clients"
+            )
+            .status_code(StatusCode::FORBIDDEN),
+          )
+        });
+      }
+    };
+    Box::pin(async move {
+      let user_id = get_jwt_user_id(&CicadaAuthImpl, &jwt)?;
+      // The user's own cidr whitelist is checked by the caller
+      // (mogh_auth_server's get_user_from_request_authentication)
+      // once it has loaded the user.
+      let user = get_user(&user_id)
+        .await
+        .map_err(deleted_user_unauthorized)?;
+      if !user.enabled {
+        return Err(
+          anyhow!("Invalid client credentials")
+            .status_code(StatusCode::UNAUTHORIZED),
+        );
+      }
+      Ok(user_id)
+    })
+  }
+
   // =========
   // = STATE =
   // =========
@@ -263,25 +378,22 @@ impl AuthImpl for CicadaAuthImpl {
     &LOCAL_LOGIN_RATE_LIMITER
   }
 
+  /// `no_users_exist` is the auth server's own pre-check, which
+  /// two simultaneous first sign ups both pass: the flags are
+  /// decided again inside the insert instead (see
+  /// [sign_up_user_body]).
   fn sign_up_local_user(
     &self,
     username: String,
     hashed_password: String,
-    no_users_exist: bool,
+    _no_users_exist: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
-      create_user(CreateUser {
-        username,
-        password: Some(hashed_password),
-        avatar: None,
-        enabled: no_users_exist || core_config().enable_new_users,
-        admin: Some(no_users_exist),
-        super_admin: Some(no_users_exist),
-        groups: None,
-        cidr_whitelist: None,
-      })
+      sign_up_user(
+        sign_up_user_body(username, Some(hashed_password), None),
+        None,
+      )
       .await
-      .map(|user| user.id.0)
     })
   }
 
@@ -360,26 +472,17 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
+  /// See [Self::sign_up_local_user] on `no_users_exist`.
   fn sign_up_oidc_user(
     &self,
     username: String,
     subject: SubjectIdentifier,
-    no_users_exist: bool,
+    _no_users_exist: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
-      sign_up_external_user(
-        CreateUser {
-          username,
-          password: None,
-          avatar: None,
-          enabled: no_users_exist || core_config().enable_new_users,
-          admin: Some(no_users_exist),
-          super_admin: Some(no_users_exist),
-          groups: None,
-          cidr_whitelist: None,
-        },
-        ExternalLoginKind::Oidc,
-        subject.into(),
+      sign_up_user(
+        sign_up_user_body(username, None, None),
+        Some((ExternalLoginKind::Oidc, subject.into())),
       )
       .await
     })
@@ -443,27 +546,18 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
+  /// See [Self::sign_up_local_user] on `no_users_exist`.
   fn sign_up_github_user(
     &self,
     username: String,
     github_id: String,
     avatar: String,
-    no_users_exist: bool,
+    _no_users_exist: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
-      sign_up_external_user(
-        CreateUser {
-          username,
-          password: None,
-          avatar: Some(avatar),
-          enabled: no_users_exist || core_config().enable_new_users,
-          admin: Some(no_users_exist),
-          super_admin: Some(no_users_exist),
-          groups: None,
-          cidr_whitelist: None,
-        },
-        ExternalLoginKind::Github,
-        github_id,
+      sign_up_user(
+        sign_up_user_body(username, None, Some(avatar)),
+        Some((ExternalLoginKind::Github, github_id)),
       )
       .await
     })
@@ -511,27 +605,18 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
+  /// See [Self::sign_up_local_user] on `no_users_exist`.
   fn sign_up_google_user(
     &self,
     username: String,
     google_id: String,
     avatar: String,
-    no_users_exist: bool,
+    _no_users_exist: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
-      sign_up_external_user(
-        CreateUser {
-          username,
-          password: None,
-          avatar: Some(avatar),
-          enabled: no_users_exist || core_config().enable_new_users,
-          admin: Some(no_users_exist),
-          super_admin: Some(no_users_exist),
-          groups: None,
-          cidr_whitelist: None,
-        },
-        ExternalLoginKind::Google,
-        google_id,
+      sign_up_user(
+        sign_up_user_body(username, None, Some(avatar)),
+        Some((ExternalLoginKind::Google, google_id)),
       )
       .await
     })
@@ -674,12 +759,13 @@ impl AuthImpl for CicadaAuthImpl {
     key: String,
     hashed_secret: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    let expires = if body.expires == 0 {
-      None
-    } else {
-      Iso8601Timestamp::from_timestamp(body.expires as i64 / 1_000, 0)
-    };
+    // 0 means "never expires"; anything else must land inside
+    // chrono's range, or the key would silently become a
+    // never-expiring one instead of the bounded key that was
+    // asked for.
+    let expires = expires_at(body.expires);
     Box::pin(async move {
+      let expires = expires?;
       create_api_key(CreateApiKeyQuery {
         user: UserId(user_id),
         name: body.name,
@@ -693,6 +779,19 @@ impl AuthImpl for CicadaAuthImpl {
       .await
       .map(|_| ())
     })
+  }
+
+  /// The ownership check in front of the auth surface's own
+  /// `DeleteApiKey`: a user may only delete their own keys. An
+  /// unknown key is UNAUTHORIZED here, like every other credential
+  /// lookup — the caller turns a mismatch into 403 either way.
+  fn get_api_key_owner_id(
+    &self,
+    key: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
+    Box::pin(
+      async move { find_api_key(key).await.map(|key| key.user.0) },
+    )
   }
 
   fn delete_api_key(
@@ -711,8 +810,8 @@ mod tests {
 
   /// Entries are trimmed, valid CIDR / bare ip entries (v4 and v6,
   /// IPv4-mapped included) pass, the empty whitelist passes (all
-  /// ips allowed), and any invalid entry refuses the whole list
-  /// with 400.
+  /// ips allowed), blank entries are dropped, and any invalid
+  /// entry refuses the whole list with 400.
   #[test]
   fn normalize_cidr_whitelist_trims_and_validates() {
     assert_eq!(
@@ -737,14 +836,25 @@ mod tests {
         "::ffff:1.2.3.4/128"
       ]
     );
-    for invalid in [
-      "",
-      "  ",
-      "nope",
-      "10.0.0.0/33",
-      "1.2.3",
-      "10.0.0.0/8 10.0.0.0/8",
-    ] {
+    // A blank entry is a trailing comma in the clients' comma
+    // separated field, not a range that would fail closed: it is
+    // dropped, and a list of nothing but blanks is the empty
+    // (all ips allowed) whitelist.
+    assert_eq!(
+      normalize_cidr_whitelist(vec![
+        String::from("10.0.0.0/8"),
+        String::from(" "),
+      ])
+      .unwrap(),
+      ["10.0.0.0/8"]
+    );
+    assert_eq!(
+      normalize_cidr_whitelist(vec![String::from("")]).unwrap(),
+      Vec::<String>::new()
+    );
+    for invalid in
+      ["nope", "10.0.0.0/33", "1.2.3", "10.0.0.0/8 10.0.0.0/8"]
+    {
       let err = normalize_cidr_whitelist(vec![
         String::from("10.0.0.0/8"),
         String::from(invalid),
@@ -754,6 +864,26 @@ mod tests {
         err.status,
         axum::http::StatusCode::BAD_REQUEST,
         "{invalid:?}"
+      );
+    }
+  }
+
+  /// 0 is "never expires", a sane millisecond timestamp converts,
+  /// and a value chrono cannot represent is refused with 400
+  /// rather than quietly becoming a never-expiring credential.
+  #[test]
+  fn expires_at_refuses_unrepresentable_timestamps() {
+    assert_eq!(expires_at(0).unwrap(), None);
+    assert_eq!(
+      expires_at(1_700_000_000_000).unwrap(),
+      Iso8601Timestamp::from_timestamp(1_700_000_000, 0)
+    );
+    for invalid in [u64::MAX, u64::MAX / 1_000, 1 << 60] {
+      let err = expires_at(invalid).unwrap_err();
+      assert_eq!(
+        err.status,
+        axum::http::StatusCode::BAD_REQUEST,
+        "{invalid}"
       );
     }
   }

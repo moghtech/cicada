@@ -50,20 +50,24 @@ pub(super) async fn users_suite() {
   assert!(update.enabled);
   assert_eq!(update.groups, vec![String::from("admins")]);
 
-  // External login sign up is transactional and linkable
-  let external_user_id = query::user::sign_up_external_user(
-    CreateUser {
-      username: String::from("bob"),
-      password: None,
-      avatar: None,
-      enabled: true,
-      groups: None,
-      admin: None,
-      super_admin: None,
-      cidr_whitelist: None,
+  // External login sign up is transactional and linkable. (The
+  // `no_users_exist` the body is handed is the count taken inside
+  // the insert's transaction; users exist by now, so it is false.)
+  let external_user_id = query::user::sign_up_user(
+    |no_users_exist| {
+      assert!(!no_users_exist);
+      CreateUser {
+        username: String::from("bob"),
+        password: None,
+        avatar: None,
+        enabled: true,
+        groups: None,
+        admin: None,
+        super_admin: None,
+        cidr_whitelist: None,
+      }
     },
-    ExternalLoginKind::Github,
-    String::from("github-id-1"),
+    Some((ExternalLoginKind::Github, String::from("github-id-1"))),
   )
   .await
   .unwrap();
@@ -87,8 +91,8 @@ pub(super) async fn users_suite() {
       .fetch_one(crate::db::pool())
       .await
       .unwrap();
-  query::user::sign_up_external_user(
-    CreateUser {
+  query::user::sign_up_user(
+    |_| CreateUser {
       username: String::from("mallory"),
       password: None,
       avatar: None,
@@ -98,8 +102,7 @@ pub(super) async fn users_suite() {
       super_admin: None,
       cidr_whitelist: None,
     },
-    ExternalLoginKind::Github,
-    String::from("github-id-1"),
+    Some((ExternalLoginKind::Github, String::from("github-id-1"))),
   )
   .await
   .expect_err("duplicate external id should fail");
