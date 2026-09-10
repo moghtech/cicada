@@ -13,6 +13,7 @@ mod db;
 mod encryption;
 mod env_file;
 mod filesystem_providers;
+mod health;
 mod interpolate;
 mod permission;
 mod secret_providers;
@@ -33,6 +34,16 @@ async fn app() -> mogh_error::Result<()> {
       (true, false) => info!("{:#?}", config.sanitized()),
       (false, true) => info!("{:?}", config),
       (false, false) => info!("{:?}", config.sanitized()),
+    }
+
+    // Setting zero for max attempts would refuse every
+    // authentication attempt, locking the instance out.
+    if config.auth_rate_limit_max_attempts < 1 {
+      return Err(mogh_error::Error::msg(
+        "[FATAL] Invalid 'auth_rate_limit_max_attempts' config: must be at \
+         least 1 (use 'auth_rate_limit_disabled' to turn the \
+         limiter off)",
+      ));
     }
 
     // Init + log public key. Will crash if invalid private key here.
@@ -103,12 +114,20 @@ async fn app() -> mogh_error::Result<()> {
 #[tokio::main]
 async fn main() -> mogh_error::Result<()> {
   dotenvy::dotenv().ok();
+  
+  // `ccore --health`: the container healthcheck probes the running
+  // Core and exits, without logging or a second server.
+  if std::env::args().skip(1).any(|arg| arg == "--health") {
+    std::process::exit(if health::probe().await { 0 } else { 1 });
+  }
+
   let config = core_config();
   mogh_logger::init(&config.logging)?;
 
   let mut term_signal = tokio::signal::unix::signal(
     tokio::signal::unix::SignalKind::terminate(),
   )?;
+
   tokio::select! {
     res = tokio::spawn(app()) => res?,
     _ = term_signal.recv() => {

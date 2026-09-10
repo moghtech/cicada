@@ -22,6 +22,8 @@ docker compose -p cicada -f cicada/core.compose.yaml up -d
 
 Core listens on port `9220`. It creates the database if it doesn't exist and runs migrations automatically on startup, so there is no separate database setup step.
 
+The image ships a healthcheck: `ccore --health` probes Core's own API (`/version` on the configured port) and reports healthy once it answers, which is after the migrations have run. Other containers can wait on it with `depends_on: cicada-core: condition: service_healthy`. The check deliberately covers only Core itself, not the database or the providers behind it, so an outage there does not make the orchestrator cycle the container.
+
 ```mdx-code-block
 import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
 

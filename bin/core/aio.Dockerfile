@@ -41,6 +41,11 @@ COPY --from=core-builder /builder/target/release/ccore /usr/local/bin/ccore
 # Hint at the port
 EXPOSE 9220
 
+# The container healthcheck: `ccore --health` probes `/version` on the
+# configured port (there is no shell or curl in the image).
+HEALTHCHECK --timeout=5s --start-period=30s --start-interval=1s \
+  CMD [ "ccore", "--health" ]
+
 CMD [ "ccore" ]
 
 # Label for Ghcr
