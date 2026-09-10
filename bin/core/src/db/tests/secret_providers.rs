@@ -367,9 +367,12 @@ pub(super) async fn secret_providers_suite() {
     "sp-data"
   );
   assert!(
-    query::encryption_key::encryption_key_in_use(&key.id)
-      .await
-      .unwrap()
+    query::encryption_key::encryption_key_in_use(
+      crate::db::pool(),
+      &key.id
+    )
+    .await
+    .unwrap()
   );
   // Switching back to a token file clears the stored credential.
   let filed = sp::update_secret_provider(
@@ -551,6 +554,137 @@ pub(super) async fn secret_providers_suite() {
   assert_eq!(deleted.len(), 1);
   assert_eq!(deleted[0].id.0, extra.id.0);
   assert_eq!(sm::count_secret_mappings(None).await.unwrap(), 0);
+
+  // A credential move is compare-and-swap on the envelope it read
+  // (like every other envelope move): an UpdateSecretProvider that
+  // stored a fresh credential in between is never silently
+  // reverted to the old one.
+  let cas =
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id: new_id(),
+      name: String::from("vault-cas"),
+      kind: SecretProviderKind::Vault,
+      endpoint: String::from("https://vault.example.com:8200"),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: None,
+      encryption_key: Some(crate::db::sql::id_uuid(&key.id).unwrap()),
+      credential: Some(encrypted_data("sp-cas")),
+      cache_ttl_secs: 120,
+    })
+    .await
+    .unwrap();
+  let read = sp::get_secret_provider_credential(&cas.id)
+    .await
+    .unwrap()
+    .unwrap();
+  // The concurrent credential update lands after the move read
+  // the envelope it means to rewrap.
+  assert!(
+    sp::update_secret_provider_credential_if(
+      &cas.id,
+      &key.id,
+      encrypted_data("sp-cas-new"),
+      &read.key,
+    )
+    .await
+    .unwrap()
+  );
+  let refused =
+    crate::api::write::secret_provider::store_moved_credential(
+      &cas.id,
+      &key.id,
+      encrypted_data("sp-cas-moved"),
+      &read.key,
+    )
+    .await
+    .expect_err("a move from a stale read must not land");
+  assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
+  let current = sp::get_secret_provider_credential(&cas.id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    current.data, "sp-cas-new-data",
+    "the concurrent credential survives the refused move"
+  );
+  // Guarded on the envelope the row actually holds, it lands.
+  crate::api::write::secret_provider::store_moved_credential(
+    &cas.id,
+    &key.id,
+    encrypted_data("sp-cas-moved"),
+    &current.key,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    sp::get_secret_provider_credential(&cas.id)
+      .await
+      .unwrap()
+      .unwrap()
+      .data,
+    "sp-cas-moved-data"
+  );
+  sp::delete_secret_provider(cas.id.0.clone()).await.unwrap();
+  sp::delete_secret_provider(cas.id.0.clone()).await.unwrap();
+
+  // Endpoints never carry URL userinfo: a token pasted in as
+  // `https://<token>@host` would ride along everywhere the
+  // endpoint shows up, where a credential never goes. 400 at
+  // create and at update, before any connection is attempted
+  // (`http://` stays allowed here, in-cluster OpenBao is common).
+  use cicada_client::api::write::CreateSecretProvider;
+  use mogh_resolver::Resolve as _;
+  let args = write_args(
+    user_client("sp-endpoint-admin", true, Vec::new()).await,
+  );
+  let refused = CreateSecretProvider {
+    name: String::from("vault-userinfo"),
+    kind: SecretProviderKind::Vault,
+    endpoint: String::from("https://token@vault.example.com:8200"),
+    auth_endpoint: None,
+    credential_id: None,
+    credential: None,
+    encryption_key: None,
+    token_path: Some(String::from("/run/secrets/vault-token")),
+    cache_ttl_secs: None,
+  }
+  .resolve(&args)
+  .await
+  .expect_err("userinfo endpoints are refused");
+  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", refused.error)
+      .contains("must not carry credentials"),
+    "{:#}",
+    refused.error
+  );
+  let refused = UpdateSecretProvider {
+    id: barbican.id.clone(),
+    name: None,
+    endpoint: None,
+    auth_endpoint: Some(String::from(
+      "https://user:password@keystone.example.com:5000",
+    )),
+    credential_id: None,
+    credential: None,
+    encryption_key: None,
+    token_path: None,
+    cache_ttl_secs: None,
+  }
+  .resolve(&args)
+  .await
+  .expect_err("userinfo endpoints are refused");
+  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+  assert_eq!(
+    sp::get_secret_provider(&barbican.id.0)
+      .await
+      .unwrap()
+      .auth_endpoint
+      .as_deref(),
+    Some("https://keystone.example.com:5000"),
+    "the refused update leaves the endpoint alone"
+  );
 
   sp::delete_secret_provider(barbican.id.0.clone())
     .await

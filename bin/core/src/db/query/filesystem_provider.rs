@@ -285,28 +285,15 @@ pub async fn get_filesystem_provider_credential(
   Ok(crate::db::row::opt_envelope(&row, "credential")?)
 }
 
-/// Store the (encrypted) inline credential under the key, taking
-/// the provider off `token_path`.
-pub async fn update_filesystem_provider_credential(
-  id: &FilesystemProviderId,
-  encryption_key: &EncryptionKeyId,
-  credential: EncryptedData,
-) -> mogh_error::Result<FilesystemProviderRecord> {
-  set_provider_credential(
-    pool(),
-    id_uuid(id)?,
-    encryption_key,
-    credential,
-  )
-  .await?;
-  get_filesystem_provider(&id.0).await
-}
-
-/// [update_filesystem_provider_credential] guarded on the envelope
-/// it replaces (the key rotation's compare-and-swap, see
-/// `query::secret::update_secret_data_if`): lands only while the
-/// row still holds the wrapped credential DEK
-/// `expected_credential_key`. Returns whether it landed.
+/// Store the (encrypted) inline credential under the key, guarded
+/// on the envelope it replaces (the key rotation's
+/// compare-and-swap, see `query::secret::update_secret_data_if`):
+/// it lands only while the row still holds the wrapped credential
+/// DEK `expected_credential_key`. Returns whether it landed.
+///
+/// Every credential move is guarded this way. A plain overwrite
+/// would silently revert a credential update that committed since
+/// the envelope was read.
 pub async fn update_filesystem_provider_credential_if(
   id: &FilesystemProviderId,
   encryption_key: &EncryptionKeyId,

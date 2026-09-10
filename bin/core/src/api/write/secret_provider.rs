@@ -2,6 +2,8 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
+    EncryptedData,
+    encryption_key::EncryptionKeyId,
     secret_provider::{
       SecretProviderId, SecretProviderKind, SecretProviderRecord,
     },
@@ -14,6 +16,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{WriteArgs, restore_all_in_tx, trimmed},
+  clients::ensure_endpoint_no_userinfo,
   db::{
     query::{
       self,
@@ -73,6 +76,9 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     let endpoint = trimmed(Some(self.endpoint))
       .context("Secret provider requires 'endpoint'")
       .status_code(StatusCode::BAD_REQUEST)?;
+    // `http://` stays allowed here: an in-cluster OpenBao over
+    // plain http is a common (and contained) deployment.
+    ensure_endpoint_no_userinfo(&endpoint)?;
     let credential = self.credential.filter(|c| !c.is_empty());
     let token_path = trimmed(self.token_path);
     match (&credential, &token_path) {
@@ -102,6 +108,9 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     }
     let mut auth_endpoint = trimmed(self.auth_endpoint);
     let credential_id = trimmed(self.credential_id);
+    if let Some(auth_endpoint) = &auth_endpoint {
+      ensure_endpoint_no_userinfo(auth_endpoint)?;
+    }
 
     if matches!(self.kind, SecretProviderKind::Vault) {
       // credential_id doubles as the optional AppRole role id.
@@ -204,6 +213,13 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     let credential = self.credential.take().filter(|c| !c.is_empty());
     self.endpoint = trimmed(self.endpoint);
     self.auth_endpoint = trimmed(self.auth_endpoint);
+    for endpoint in
+      [self.endpoint.as_deref(), self.auth_endpoint.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+      ensure_endpoint_no_userinfo(endpoint)?;
+    }
     // An empty string clears the optional credential id (an absent
     // field leaves it unchanged).
     let clear_credential_id = self
@@ -279,6 +295,39 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
 
 //
 
+/// Write a re-wrapped credential back, compare-and-swap on the
+/// envelope it was read from (`expected_key`, the wrapped DEK).
+/// It's the same guard `encryption::rotation` uses for every other
+/// envelope move.
+///
+/// Without it an UpdateSecretProvider committing a fresh
+/// credential between this handler's read and its write would be
+/// silently reverted to the old one, and the provider would keep
+/// working until the old secret is destroyed remotely.
+pub(crate) async fn store_moved_credential(
+  id: &SecretProviderId,
+  encryption_key: &EncryptionKeyId,
+  data: EncryptedData,
+  expected_key: &str,
+) -> mogh_error::Result<SecretProviderRecord> {
+  if !query::secret_provider::update_secret_provider_credential_if(
+    id,
+    encryption_key,
+    data,
+    expected_key,
+  )
+  .await?
+  {
+    return Err(
+      anyhow!(
+        "Secret provider credential changed concurrently, retry"
+      )
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
+  query::secret_provider::get_secret_provider(&id.0).await
+}
+
 impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
   async fn resolve(
     self,
@@ -299,6 +348,7 @@ impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
     let encryption_key = provider.encryption_key.as_ref().context(
       "Secret provider has a credential but no encryption key",
     )?;
+    let expected_key = data.key.clone();
 
     // Re encrypt the envelope key with the new master key.
     let data = rotate_encryption_key(
@@ -309,10 +359,11 @@ impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
     )
     .await?;
 
-    query::secret_provider::update_secret_provider_credential(
+    store_moved_credential(
       &provider.id,
       &self.encryption_key,
       data,
+      &expected_key,
     )
     .await
   }
@@ -340,16 +391,18 @@ impl Resolve<WriteArgs> for RotateSecretProviderEnvelopeKey {
     let encryption_key = provider.encryption_key.as_ref().context(
       "Secret provider has a credential but no encryption key",
     )?;
+    let expected_key = data.key.clone();
 
     // Re encrypt the credential with a fresh envelope key.
     let data =
       rotate_envelope_key(&encryption_key.0, data, &provider.id.0)
         .await?;
 
-    query::secret_provider::update_secret_provider_credential(
+    store_moved_credential(
       &provider.id,
       encryption_key,
       data,
+      &expected_key,
     )
     .await
   }

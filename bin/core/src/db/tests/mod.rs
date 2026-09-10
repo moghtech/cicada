@@ -249,8 +249,10 @@ async fn purge_key(
 /// The order is a contract, not a convenience — suites share one
 /// database and several depend on what earlier ones left behind:
 ///
-/// - `users_suite` first: it asserts on an empty users table and
-///   seeds the users later suites look up by name.
+/// - `bootstrap_race_suite` then `users_suite` first: both assert
+///   on an empty users table (the bootstrap one empties it again),
+///   and `users_suite` seeds the users later suites look up by
+///   name.
 /// - `encryption_keys_suite` returns the instance default key,
 ///   which `default_encryption_key_suite`, `checkpoints_suite`,
 ///   `checkpoint_versions_suite`, `encryption_key_usage_suite`,
@@ -292,6 +294,7 @@ async fn full_db_suite(pool: PgPool) {
   // bought ~1 MiB, no more). `.cargo/config.toml` reserves 16 MiB
   // per test thread instead, so suites can keep growing.
 
+  bootstrap_race_suite().await;
   users_suite().await;
   let encryption_key = encryption_keys_suite().await;
   default_encryption_key_suite(&encryption_key).await;
@@ -314,6 +317,7 @@ async fn full_db_suite(pool: PgPool) {
   node_writes_suite().await;
   node_size_suite().await;
   key_initialization_suite().await;
+  encryption_key_delete_suite().await;
   encryption_key_usage_suite(&encryption_key).await;
   filesystem_key_rotation_suite(&encryption_key).await;
   environments_suite(&encryption_key).await;

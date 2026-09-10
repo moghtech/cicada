@@ -207,6 +207,26 @@ impl Vault {
     }
   }
 
+  /// [Vault::value_path] refusing a name that would not stay under
+  /// the mapping's location, see [valid_path_mode_name]. Callers
+  /// filter such names out ahead of the batch (they resolve as
+  /// missing secrets). This is the last line of defense, so no
+  /// name can reach the KV url unchecked.
+  fn checked_value_path(
+    &self,
+    name: Option<&str>,
+  ) -> mogh_error::anyhow::Result<String> {
+    if let Some(name) = name
+      && !valid_path_mode_name(name)
+    {
+      return Err(anyhow!(
+        "Invalid Vault secret name '{name}': names must not \
+        contain empty, '.' or '..' path components, '%', '?' or '#'"
+      ));
+    }
+    Ok(self.value_path(name))
+  }
+
   /// The Path mode value for a name: the KV secret at
   /// `location/{name}`, reading `field`. None when the secret (or
   /// the field on it) does not exist.
@@ -217,7 +237,7 @@ impl Vault {
   ) -> mogh_error::anyhow::Result<Option<Zeroizing<String>>> {
     Ok(
       self
-        .read_kv(&self.value_path(Some(name)))
+        .read_kv(&self.checked_value_path(Some(name))?)
         .await?
         .and_then(|mut data| data.remove(field))
         .map(json_value),
@@ -320,7 +340,7 @@ impl Vault {
           "{}/v1/{}/metadata/{}",
           self.endpoint,
           self.mount,
-          self.value_path(name)
+          self.checked_value_path(name)?
         ),
         None,
       )
@@ -536,6 +556,32 @@ impl Vault {
   }
 }
 
+/// Whether a Path mode secret name may be interpolated into a KV
+/// path under the mapping's location.
+///
+/// The name comes from a file's placeholder (any client that can
+/// write an interpolated file picks it), and it is pasted into the
+/// KV url. It must not be able to walk out of the location the
+/// mapping scopes the environment to (`..`).
+/// `url` resolves dot segments before the request leaves the
+/// process (and Vault's Go mux cleans the path anyway), so
+/// `${../team-b/db-password}` would read another team's mapping.
+/// Percent-encoding is not a fix for the same reason, hence '%'
+/// is refused outright, along with the '?' / '#' that would end
+/// the path and start a query / fragment.
+///
+/// Every '/'-separated component must be non-empty and be neither
+/// "." nor ".." — nesting itself is fine (`ok/sub` is a legitimate
+/// KV path), Path mode simply never *enumerates* nested names
+/// (see [Vault::list_names]).
+pub fn valid_path_mode_name(name: &str) -> bool {
+  !name.is_empty()
+    && !name.contains(['%', '?', '#'])
+    && name
+      .split('/')
+      .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 async fn dispatch(
   client: &reqwest::Client,
   method: reqwest::Method,
@@ -644,6 +690,39 @@ mod tests {
     // mount when the location is empty.
     assert_eq!(vault("sub").value_path(Some("NAME")), "sub/NAME");
     assert_eq!(vault("").value_path(Some("NAME")), "NAME");
+    // A name that would escape the location never becomes a path.
+    assert!(vault("sub").checked_value_path(Some("../x")).is_err());
+    assert_eq!(
+      vault("sub").checked_value_path(Some("ok/sub")).unwrap(),
+      "sub/ok/sub"
+    );
+    // Map mode / key storage passes no name at all.
+    assert_eq!(
+      vault("sub/path").checked_value_path(None).unwrap(),
+      "sub/path"
+    );
+  }
+
+  #[test]
+  fn path_mode_names_stay_under_the_location() {
+    // Plain names and legitimate nesting.
+    assert!(valid_path_mode_name("ok"));
+    assert!(valid_path_mode_name("ok/sub"));
+    assert!(valid_path_mode_name("db-password"));
+    // Traversal, in every shape it could take.
+    assert!(!valid_path_mode_name("../x"));
+    assert!(!valid_path_mode_name("a/../b"));
+    assert!(!valid_path_mode_name(".."));
+    assert!(!valid_path_mode_name("a/./b"));
+    assert!(!valid_path_mode_name("a//b"));
+    assert!(!valid_path_mode_name("/a"));
+    assert!(!valid_path_mode_name("a/"));
+    assert!(!valid_path_mode_name(""));
+    // Percent-encoding is not a way around it (Vault's mux cleans
+    // the decoded path), and no name may open a query / fragment.
+    assert!(!valid_path_mode_name("%2e%2e"));
+    assert!(!valid_path_mode_name("a?list=true"));
+    assert!(!valid_path_mode_name("a#b"));
   }
 
   #[test]

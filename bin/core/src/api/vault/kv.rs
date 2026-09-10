@@ -5,7 +5,11 @@
 //! deletion. Content reads and every write are audited like their
 //! native api counterparts.
 
-use std::{collections::BTreeSet, net::IpAddr};
+use std::{
+  collections::BTreeSet,
+  net::IpAddr,
+  sync::{Arc, LazyLock},
+};
 
 use axum::{
   Extension,
@@ -29,6 +33,7 @@ use cicada_client::{
     secret::{SecretId, SecretRecord},
   },
 };
+use dashmap::DashMap;
 use mogh_auth_server::request_ip::RequestIp;
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _,
@@ -58,6 +63,59 @@ use super::{VaultError, kv_err, respond, respond_with_warnings};
 /// The checkpoint version queries are keyed by [CheckpointTarget].
 fn target(secret: &SecretId) -> CheckpointTarget {
   CheckpointTarget::Secret(secret.clone())
+}
+
+/// The per secret locks serializing `cas` writes, see [cas_guard].
+static CAS_LOCKS: LazyLock<
+  DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+> = LazyLock::new(Default::default);
+
+/// Hold the (environment, name) lock for the whole of a `cas`
+/// write. KV v2 `cas` is a compare-and-set, so the version check
+/// and the write that follows it must not interleave with another
+/// `cas` writer of the same secret. Two `cas=0` creates would
+/// otherwise both pass the check, one failing on the unique
+/// index with a 409 instead of Vault's check-and-set message.
+///
+/// Done in process, HA blocker: a Vault client talks to one
+/// Core, and the alternative (a database advisory lock) would buy
+/// cross-instance ordering that the rest of this surface does not
+/// promise either. With two Core instances each serializes its own
+/// `cas` writers, and a lost race still fails on the unique
+/// index (409) for a create, or with the next version for an
+/// update. Writes without `cas` take no lock, as they carry no
+/// expectation to violate.
+async fn cas_guard(
+  environment: &EnvironmentId,
+  name: &str,
+) -> CasGuard {
+  let key = format!("{}/{name}", environment.0);
+  let lock = CAS_LOCKS.entry(key.clone()).or_default().clone();
+  CasGuard {
+    key,
+    guard: Some(lock.lock_owned().await),
+  }
+}
+
+/// The [cas_guard] lock, released on drop — along with its table
+/// entry when nothing else holds the lock. The keys come from user
+/// supplied names: the table must not grow with every secret ever
+/// written.
+struct CasGuard {
+  key: String,
+  guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for CasGuard {
+  fn drop(&mut self) {
+    // The guard owns an Arc of the lock: drop it first, so one
+    // reference left means the table holds the only one (a waiter
+    // holds its own clone, and takes it under the same shard lock
+    // this removal takes).
+    drop(self.guard.take());
+    CAS_LOCKS
+      .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
+  }
 }
 
 #[derive(Deserialize, Default)]
@@ -425,11 +483,21 @@ async fn write_secret(
   )
   .await
   .map_err(VaultError::from)?;
+
+  // A `cas` write holds the secret's lock from the version check
+  // through the write, so no other `cas` writer of the same secret
+  // can slip between them (see [cas_guard]).
+  let cas = body.options.and_then(|options| options.cas);
+  let _cas_guard = match cas {
+    Some(_) => Some(cas_guard(&environment_record.id, &name).await),
+    None => None,
+  };
+
   let current =
     query::secret::find_active_secret(&environment_record.id, &name)
       .await?;
 
-  if let Some(cas) = body.options.and_then(|options| options.cas) {
+  if let Some(cas) = cas {
     let current_version = match &current {
       Some(secret) => {
         query::checkpoint::current_version(&target(&secret.id))
@@ -1479,6 +1547,44 @@ mod test_suite {
         .is_some(),
       "delete/ archives the secret",
     );
+
+    // Concurrent `cas` writers of one secret are serialized inside
+    // Core: two `cas=0` ("only create") writes cannot both pass
+    // the version check, so exactly one lands and the loser gets
+    // Vault's check-and-set message (not a 409 from the unique
+    // index, and never two versions).
+    let (first, second) = tokio::join!(
+      put(&admin, "kv-env/app/cas-race", cas_body("one", 0)),
+      put(&admin, "kv-env/app/cas-race", cas_body("two", 0)),
+    );
+    let (landed, refused) = match (first, second) {
+      (Ok(landed), Err(refused)) | (Err(refused), Ok(landed)) => {
+        (landed, refused)
+      }
+      (Ok(_), Ok(_)) => {
+        panic!("both cas=0 creates landed")
+      }
+      (Err(a), Err(b)) => {
+        panic!(
+          "both cas=0 creates failed: {:?} / {:?}",
+          a.errors, b.errors
+        )
+      }
+    };
+    assert_eq!(landed.status(), StatusCode::OK);
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    assert!(
+      refused.errors.iter().any(|error| error
+        .contains("check-and-set parameter did not match")),
+      "{:?}",
+      refused.errors,
+    );
+    let body =
+      body_json(get(&admin, "kv-env/app/cas-race", None).await).await;
+    assert_eq!(body["data"]["metadata"]["version"], 1);
+    // Two stage delete, so the race secret leaves no trace.
+    ok(delete_metadata(&admin, "kv-env/app/cas-race").await);
+    ok(delete_metadata(&admin, "kv-env/app/cas-race").await);
 
     // The mount root lists the environments the client can read,
     // as folders; nothing readable is a 404, like an empty folder.

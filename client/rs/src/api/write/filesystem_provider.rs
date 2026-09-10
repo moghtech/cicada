@@ -48,6 +48,13 @@ pub struct CreateFilesystemProvider {
   pub kind: Option<FilesystemProviderKind>,
   /// The base https URL repository paths are appended to,
   /// eg. `https://github.com`.
+  ///
+  /// Cleartext `http://` is refused (the token would go out
+  /// unencrypted), and so is URL userinfo. The
+  /// `https://<token>@github.com` shortcut is a 400, because the
+  /// endpoint is served on to every client that can read a
+  /// filesystem sourced from the provider (as its `link`). Put
+  /// the token in `credential` / `token_path` instead.
   pub endpoint: String,
   /// Seconds between automatic syncs of the filesystems sourced
   /// from this provider; `0` syncs only on
@@ -104,7 +111,9 @@ pub struct UpdateFilesystemProvider {
   /// The name of the filesystem provider
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Update the base URL.
+  /// Update the base URL. Cleartext `http://` and URL userinfo
+  /// (`https://<token>@github.com`) are refused with 400, like at
+  /// create: the token belongs in `credential` / `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
   /// Update the automatic sync interval, in seconds
@@ -157,6 +166,11 @@ pub fn update_filesystem_provider_encryption_key() {}
 /// another encryption key, re-encrypting its envelope key with
 /// the new master key. No-op for providers without a stored
 /// credential. Admin only.
+///
+/// Compare-and-swap on the credential it read. An
+/// [UpdateFilesystemProvider] storing a fresh credential in
+/// between makes this fail with 409 rather than reverting it.
+/// Just retry in this case.
 /// Response: [UpdateFilesystemProviderEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -194,6 +208,11 @@ pub fn rotate_filesystem_provider_envelope_key() {}
 /// Re-encrypt a filesystem provider's stored inline credential
 /// with a freshly generated envelope key. No-op for providers
 /// without a stored credential. Admin only.
+///
+/// Compare-and-swap on the credential it read: an
+/// [UpdateFilesystemProvider] storing a fresh credential in
+/// between makes this fail with 409 rather than reverting it.
+/// Just retry in this case.
 /// Response: [RotateFilesystemProviderEnvelopeKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

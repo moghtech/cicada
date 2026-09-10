@@ -176,6 +176,17 @@ impl EncryptionKeys {
     self.ciphers.insert(id.to_string(), cipher_of(cipher));
   }
 
+  /// Mark a Memory key as awaiting initialization, without
+  /// touching a key that is already there. [EncryptionKeys::insert]
+  /// (InitializeEncryptionKey) does not take the per-key load
+  /// lock, so a first load that started before it can only resume
+  /// afterwards. Since the map is the only place a Memory key's
+  /// material lives, overwriting it with `None` would undo the
+  /// initialization for good (until the admin repeats it).
+  fn mark_uninitialized(&self, id: &str) {
+    self.keys.entry(id.to_string()).or_insert(None);
+  }
+
   async fn load(&self, id: &str) -> mogh_error::Result<LoadedKey> {
     let encryption_key =
       query::encryption_key::get_encryption_key(id)
@@ -190,10 +201,10 @@ impl EncryptionKeys {
 
     self.set_cipher(id, encryption_key.cipher);
     if let EncryptionKeyKind::Memory = encryption_key.kind {
-      // Insert None on the map if key is known to be in memory.
-      // It needs to be initialized via API call after every app
-      // startup.
-      self.keys.insert(id.to_string(), None);
+      // Mark the key as awaiting initialization on the map: it
+      // needs an InitializeEncryptionKey call after every app
+      // startup, and until then its lookups skip the database.
+      self.mark_uninitialized(id);
       return Err(anyhow!(KEY_NOT_INITIALIZED).into());
     }
 
@@ -438,4 +449,34 @@ pub fn verify_master_key(
     return Err(anyhow!("Encryption key failed verification"));
   }
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn initialization_survives_a_concurrent_first_load() {
+    let keys = EncryptionKeys::default();
+    // A key nobody initialized reads as awaiting initialization.
+    keys.mark_uninitialized("cold");
+    assert!(!keys.contains("cold"));
+    assert!(keys.cached("cold").is_err());
+
+    // InitializeEncryptionKey lands while a first load of the same
+    // key is still in flight; the load's marking must not erase
+    // the material it just put there.
+    keys.insert(
+      String::from("hot"),
+      Key::from_bytes(&mut [7; 32]),
+      EncryptionKeyCipher::default(),
+    );
+    keys.mark_uninitialized("hot");
+    assert!(keys.contains("hot"));
+    assert!(keys.cached("hot").unwrap().is_some());
+
+    // Uninitialize still clears it.
+    assert!(keys.remove("hot"));
+    assert!(!keys.contains("hot"));
+  }
 }

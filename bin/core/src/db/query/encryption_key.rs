@@ -14,7 +14,7 @@ use cicada_client::{
   },
 };
 use mogh_error::{
-  AddStatusCode, StatusCode,
+  AddStatusCode, AddStatusCodeError, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use sqlx::{Postgres, Transaction};
@@ -133,30 +133,40 @@ pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
   )
 }
 
-/// Whether anything references the key: filesystems /
+/// Everything that counts as referencing a key: filesystems /
 /// environments using it as their default key, nodes / secrets /
 /// checkpoints (including archived ones) pointing at it, or
 /// secret / filesystem / key providers holding an inline
 /// credential encrypted with it (key providers: as their
 /// bootstrap key).
-pub async fn encryption_key_in_use(
+const ENCRYPTION_KEY_IN_USE: &str =
+  "SELECT EXISTS(SELECT 1 FROM filesystems WHERE encryption_key = $1)
+    OR EXISTS(SELECT 1 FROM environments WHERE encryption_key = $1)
+    OR EXISTS(SELECT 1 FROM nodes WHERE encryption_key = $1)
+    OR EXISTS(SELECT 1 FROM secrets WHERE encryption_key = $1)
+    OR EXISTS(SELECT 1 FROM checkpoints WHERE encryption_key = $1)
+    OR EXISTS(SELECT 1 FROM secret_providers WHERE encryption_key = $1)
+    OR EXISTS(SELECT 1 FROM filesystem_providers WHERE encryption_key = $1)
+    OR EXISTS(SELECT 1 FROM key_providers WHERE encryption_key = $1)";
+
+/// Whether anything references the key, see
+/// [ENCRYPTION_KEY_IN_USE]. Takes the executor: the delete asks
+/// inside its own transaction (with the key row locked, see
+/// [batch_delete_encryption_keys_checked]), everything else on the
+/// pool.
+pub async fn encryption_key_in_use<'e, E>(
+  executor: E,
   id: &EncryptionKeyId,
-) -> mogh_error::Result<bool> {
-  sqlx::query_scalar(
-    "SELECT EXISTS(SELECT 1 FROM filesystems WHERE encryption_key = $1)
-      OR EXISTS(SELECT 1 FROM environments WHERE encryption_key = $1)
-      OR EXISTS(SELECT 1 FROM nodes WHERE encryption_key = $1)
-      OR EXISTS(SELECT 1 FROM secrets WHERE encryption_key = $1)
-      OR EXISTS(SELECT 1 FROM checkpoints WHERE encryption_key = $1)
-      OR EXISTS(SELECT 1 FROM secret_providers WHERE encryption_key = $1)
-      OR EXISTS(SELECT 1 FROM filesystem_providers WHERE encryption_key = $1)
-      OR EXISTS(SELECT 1 FROM key_providers WHERE encryption_key = $1)",
-  )
-  .bind(id_uuid(id)?)
-  .fetch_one(pool())
-  .await
-  .context("Failed to query encryption key usage")
-  .map_err(Into::into)
+) -> mogh_error::Result<bool>
+where
+  E: sqlx::Executor<'e, Database = Postgres>,
+{
+  sqlx::query_scalar(ENCRYPTION_KEY_IN_USE)
+    .bind(id_uuid(id)?)
+    .fetch_one(executor)
+    .await
+    .context("Failed to query encryption key usage")
+    .map_err(Into::into)
 }
 
 /// The default key for newly encrypted data when none is picked
@@ -308,6 +318,12 @@ pub async fn update_encryption_key(
 
 /// Archive-before-delete: an already archived encryption key is
 /// deleted for real, an active one is archived.
+///
+/// Test fixtures only (the suites tear their keys down with it):
+/// the api deletes go through
+/// [batch_delete_encryption_keys_checked], which also refuses a
+/// key that is still in use.
+#[cfg(test)]
 pub async fn delete_encryption_key(
   id: String,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
@@ -635,10 +651,92 @@ pub async fn repoint_encryption_key(
   })
 }
 
+/// The delete behind DeleteEncryptionKey /
+/// BatchDeleteEncryptionKeys: archived ids are fully deleted (purged),
+/// active ids are archived (dropping the default flag, so a
+/// restored key comes back non-default). It includes the in-use check
+/// ([ENCRYPTION_KEY_IN_USE]) in the same transaction and the key
+/// rows locked `FOR UPDATE`.
+///
+/// The lock is what makes the check hold. A write that pins a key
+/// (a node, secret, checkpoint or provider credential row
+/// referencing it) takes a `FOR KEY SHARE` lock on the key's row
+/// through its foreign key, and that conflicts with `FOR UPDATE`:
+/// such a write either commits before the lock is granted,
+/// or waits for the archive to commit. Check
+/// and archive as separate statements would let a first write
+/// land on a key that is being archived, leaving active rows on a
+/// key that startup skips (data reading as uninitialized).
+///
+/// An active key that is still referenced is a 400, an unknown id
+/// is a 404. Purging an archived key needs no check, as the database
+/// restricts the delete while anything references it.
+pub async fn batch_delete_encryption_keys_checked(
+  ids: Vec<EncryptionKeyId>,
+) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
+  let ids = ids_uuid(&ids)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  // Ordered, so two batches over the same keys queue up instead
+  // of deadlocking.
+  let locked = sqlx::query(
+    "SELECT * FROM encryption_keys WHERE id = ANY($1) \
+    ORDER BY id FOR UPDATE",
+  )
+  .bind(&ids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to lock encryption keys for delete")?
+  .iter()
+  .map(encryption_key_record)
+  .collect::<mogh_error::Result<Vec<_>>>()?;
+  let locked_ids = locked
+    .iter()
+    .map(|key| id_uuid(&key.id))
+    .collect::<mogh_error::Result<Vec<_>>>()?;
+  if ids.iter().any(|id| !locked_ids.contains(id)) {
+    return Err(
+      anyhow!("No encryption key found with given ID")
+        .status_code(StatusCode::NOT_FOUND),
+    );
+  }
+  for key in &locked {
+    if key.archived.is_none()
+      && encryption_key_in_use(&mut *tx, &key.id).await?
+    {
+      return Err(
+        anyhow!(
+          "Encryption key '{}' is still in use. Move everything off of it before archiving.",
+          key.name
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+  }
+  let affected = archive_or_purge(
+    &mut tx,
+    "encryption_keys",
+    &ids,
+    ", is_default = FALSE",
+    "*",
+    encryption_key_record,
+  )
+  .await?;
+  tx.commit()
+    .await
+    .context("Failed to commit encryption key deletes")?;
+  Ok(affected)
+}
+
 /// Batch [delete_encryption_key]: archived ids are deleted for
 /// real, active ids are archived, in one transaction. Archived
 /// keys drop the default flag, so a restored key comes back
 /// non-default.
+///
+/// Test fixtures only, like [delete_encryption_key].
+#[cfg(test)]
 pub async fn batch_delete_encryption_keys(
   ids: Vec<EncryptionKeyId>,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {

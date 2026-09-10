@@ -366,9 +366,12 @@ pub(super) async fn filesystem_providers_suite() {
     .unwrap();
   assert_eq!(stored.data, "fp-data");
   assert!(
-    query::encryption_key::encryption_key_in_use(&key_id)
-      .await
-      .unwrap()
+    query::encryption_key::encryption_key_in_use(
+      crate::db::pool(),
+      &key_id
+    )
+    .await
+    .unwrap()
   );
   // Clear drops the credential (public repositories).
   fp::update_filesystem_provider(
@@ -515,6 +518,135 @@ pub(super) async fn filesystem_providers_suite() {
   );
   let node = query::node::get_node(&node.id.0).await.unwrap();
   assert!(node.synced_oid.is_none());
+
+  // A credential move is compare-and-swap on the envelope it read
+  // (like every other envelope move): an UpdateFilesystemProvider
+  // that stored a fresh token in between is never silently
+  // reverted to the old one.
+  let cas = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      id: new_id(),
+      name: String::from("host-cas"),
+      kind: FilesystemProviderKind::Git,
+      endpoint: String::from("https://example.com"),
+      poll_interval_secs: 300,
+      token_path: None,
+      encryption_key: Some(crate::db::sql::id_uuid(&key_id).unwrap()),
+      credential: Some(encrypted_data("fp-cas")),
+    },
+  )
+  .await
+  .unwrap();
+  let read = fp::get_filesystem_provider_credential(&cas.id)
+    .await
+    .unwrap()
+    .unwrap();
+  // The concurrent credential update lands after the move read
+  // the envelope it means to rewrap.
+  assert!(
+    fp::update_filesystem_provider_credential_if(
+      &cas.id,
+      &key_id,
+      encrypted_data("fp-cas-new"),
+      &read.key,
+    )
+    .await
+    .unwrap()
+  );
+  let refused =
+    crate::api::write::filesystem_provider::store_moved_credential(
+      &cas.id,
+      &key_id,
+      encrypted_data("fp-cas-moved"),
+      &read.key,
+    )
+    .await
+    .expect_err("a move from a stale read must not land");
+  assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
+  let current = fp::get_filesystem_provider_credential(&cas.id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    current.data, "fp-cas-new-data",
+    "the concurrent credential survives the refused move"
+  );
+  // Guarded on the envelope the row actually holds, it lands.
+  crate::api::write::filesystem_provider::store_moved_credential(
+    &cas.id,
+    &key_id,
+    encrypted_data("fp-cas-moved"),
+    &current.key,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    fp::get_filesystem_provider_credential(&cas.id)
+      .await
+      .unwrap()
+      .unwrap()
+      .data,
+    "fp-cas-moved-data"
+  );
+
+  // Endpoints never carry URL userinfo: the GitHub / GitLab
+  // `https://<token>@github.com` shortcut would publish the token
+  // as the filesystem's `link` (and in connection errors). 400 at
+  // create and at update, alongside the cleartext-http refusal.
+  use cicada_client::api::write::{
+    CreateFilesystemProvider, UpdateFilesystemProvider,
+  };
+  use mogh_resolver::Resolve as _;
+  let args = write_args(
+    user_client("fp-endpoint-admin", true, Vec::new()).await,
+  );
+  let refused = CreateFilesystemProvider {
+    name: String::from("host-userinfo"),
+    kind: Some(FilesystemProviderKind::Git),
+    endpoint: String::from("https://ghp_token@github.com"),
+    poll_interval_secs: None,
+    credential: None,
+    encryption_key: None,
+    token_path: None,
+  }
+  .resolve(&args)
+  .await
+  .expect_err("userinfo endpoints are refused");
+  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", refused.error)
+      .contains("must not carry credentials"),
+    "{:#}",
+    refused.error
+  );
+  let refused = UpdateFilesystemProvider {
+    id: cas.id.clone(),
+    name: None,
+    endpoint: Some(String::from("https://user:password@example.com")),
+    poll_interval_secs: None,
+    credential: None,
+    encryption_key: None,
+    token_path: None,
+    clear_credential: None,
+  }
+  .resolve(&args)
+  .await
+  .expect_err("userinfo endpoints are refused");
+  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+  assert_eq!(
+    fp::get_filesystem_provider(&cas.id.0)
+      .await
+      .unwrap()
+      .endpoint,
+    "https://example.com",
+    "the refused update leaves the endpoint alone"
+  );
+  fp::delete_filesystem_provider(cas.id.0.clone())
+    .await
+    .unwrap();
+  fp::delete_filesystem_provider(cas.id.0.clone())
+    .await
+    .unwrap();
 
   // Cleanup: the filesystems go first (their nodes pin the key).
   for fs in [fs_a.id, fs_b.id] {

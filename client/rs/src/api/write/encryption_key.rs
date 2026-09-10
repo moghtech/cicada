@@ -116,6 +116,12 @@ pub struct UpdateEncryptionKey {
   pub name: Option<String>,
   /// Disk kind only. Update the path to the key file
   /// on the Core host's local disk.
+  ///
+  /// The file must already exist and hold this key's material
+  /// (it is read and verified against the key's verification
+  /// blob, like a pre-existing file at create time), else 400.
+  /// A typo would otherwise only surface at the next restart as
+  /// a key that no longer loads.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
   /// Remote kinds only. Move the key onto another key provider of
@@ -313,6 +319,10 @@ pub fn delete_encryption_key() {}
 /// An active key can only be archived while nothing references it;
 /// move everything off of it ([RotateEncryptionKey]) first. Archived
 /// keys are hidden from listings and not loaded until restored.
+/// The check and the archive share one transaction with the key
+/// row locked, so a write pinning the key cannot slip between
+/// them. It either lands first (and the delete is refused) or
+/// waits for the archive.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -346,6 +356,10 @@ pub fn batch_delete_encryption_keys() {}
 /// Batch delete encryption keys, with the same archive-before-delete
 /// semantics as [DeleteEncryptionKey] applied to each key. Admin
 /// only. Response: [BatchDeleteEncryptionKeysResponse].
+///
+/// One transaction over the whole batch. A key that is still in
+/// use (or an unknown id) refuses the request, leaving every key
+/// in it untouched.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

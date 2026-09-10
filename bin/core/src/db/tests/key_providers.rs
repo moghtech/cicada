@@ -108,7 +108,11 @@ pub(super) async fn key_providers_suite() {
   assert_eq!(stored.data, "kms-data");
 
   // The bootstrap key is pinned by the wrapped credential.
-  assert!(ek::encryption_key_in_use(&bootstrap.id).await.unwrap());
+  assert!(
+    ek::encryption_key_in_use(crate::db::pool(), &bootstrap.id)
+      .await
+      .unwrap()
+  );
   assert_eq!(
     kp::list_key_providers_by_encryption_key(&bootstrap.id)
       .await
@@ -118,16 +122,28 @@ pub(super) async fn key_providers_suite() {
   );
 
   // Moving the credential onto another bootstrap key releases
-  // the old one.
-  kp::update_key_provider_credential(
-    &provider.id,
-    &bootstrap2.id,
-    encrypted_data("moved"),
-  )
-  .await
-  .unwrap();
-  assert!(!ek::encryption_key_in_use(&bootstrap.id).await.unwrap());
-  assert!(ek::encryption_key_in_use(&bootstrap2.id).await.unwrap());
+  // the old one. Guarded on the envelope it replaces, like every
+  // credential move.
+  assert!(
+    kp::update_key_provider_credential_if(
+      &provider.id,
+      &bootstrap2.id,
+      encrypted_data("moved"),
+      &stored.key,
+    )
+    .await
+    .unwrap()
+  );
+  assert!(
+    !ek::encryption_key_in_use(crate::db::pool(), &bootstrap.id)
+      .await
+      .unwrap()
+  );
+  assert!(
+    ek::encryption_key_in_use(crate::db::pool(), &bootstrap2.id)
+      .await
+      .unwrap()
+  );
   let stored = kp::get_key_provider_credential(&provider.id)
     .await
     .unwrap()
@@ -157,7 +173,11 @@ pub(super) async fn key_providers_suite() {
       .unwrap()
       .is_none()
   );
-  assert!(!ek::encryption_key_in_use(&bootstrap2.id).await.unwrap());
+  assert!(
+    !ek::encryption_key_in_use(crate::db::pool(), &bootstrap2.id)
+      .await
+      .unwrap()
+  );
 
   // ...and switching back to inline clears the file path.
   let inlined = kp::update_key_provider(
@@ -359,6 +379,133 @@ pub(super) async fn key_providers_suite() {
   ek::restore_encryption_key(bootstrap.id.clone())
     .await
     .unwrap();
+
+  // A credential move is compare-and-swap on the envelope it read
+  // (like every other envelope move): an UpdateKeyProvider that
+  // stored a fresh credential in between is never silently
+  // reverted to the old one.
+  let cas = kp::create_key_provider(provider_query(
+    "vault-cas",
+    Some(id_uuid(&bootstrap.id).unwrap()),
+    Some(encrypted_data("kms-cas")),
+  ))
+  .await
+  .unwrap();
+  let read = kp::get_key_provider_credential(&cas.id)
+    .await
+    .unwrap()
+    .unwrap();
+  // The concurrent credential update lands after the move read
+  // the envelope it means to rewrap.
+  assert!(
+    kp::update_key_provider_credential_if(
+      &cas.id,
+      &bootstrap.id,
+      encrypted_data("kms-cas-new"),
+      &read.key,
+    )
+    .await
+    .unwrap()
+  );
+  let refused =
+    crate::api::write::key_provider::store_moved_credential(
+      &cas.id,
+      &bootstrap2.id,
+      encrypted_data("kms-cas-moved"),
+      &read.key,
+    )
+    .await
+    .expect_err("a move from a stale read must not land");
+  assert_eq!(refused.status, axum::http::StatusCode::CONFLICT);
+  let current = kp::get_key_provider_credential(&cas.id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(
+    current.data, "kms-cas-new-data",
+    "the concurrent credential survives the refused move"
+  );
+  assert_eq!(
+    kp::get_key_provider(&cas.id.0)
+      .await
+      .unwrap()
+      .encryption_key
+      .unwrap()
+      .0,
+    bootstrap.id.0
+  );
+  // Guarded on the envelope the row actually holds, it lands.
+  let moved =
+    crate::api::write::key_provider::store_moved_credential(
+      &cas.id,
+      &bootstrap2.id,
+      encrypted_data("kms-cas-moved"),
+      &current.key,
+    )
+    .await
+    .unwrap();
+  assert_eq!(moved.encryption_key.unwrap().0, bootstrap2.id.0);
+  assert_eq!(
+    kp::get_key_provider_credential(&cas.id)
+      .await
+      .unwrap()
+      .unwrap()
+      .data,
+    "kms-cas-moved-data"
+  );
+  kp::delete_key_provider(cas.id.0.clone()).await.unwrap();
+  kp::delete_key_provider(cas.id.0).await.unwrap();
+
+  // Endpoints never carry URL userinfo: a token pasted in as
+  // `https://<token>@host` would ride along everywhere the
+  // endpoint shows up (error messages, derived links), where a
+  // credential never goes. 400 at create and at update, before
+  // any connection is attempted.
+  use cicada_client::api::write::CreateKeyProvider;
+  use mogh_resolver::Resolve as _;
+  let args = write_args(
+    user_client("kp-endpoint-admin", true, Vec::new()).await,
+  );
+  let create_with_userinfo = |endpoint: &str| CreateKeyProvider {
+    name: String::from("vault-userinfo"),
+    kind: KeyProviderKind::Vault,
+    endpoint: String::from(endpoint),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    credential: None,
+    certificate: None,
+    certificate_key: None,
+    encryption_key: None,
+    token_path: Some(String::from("/var/lib/cicada/vault-token")),
+    certificate_path: None,
+    certificate_key_path: None,
+  };
+  let refused =
+    create_with_userinfo("https://token@vault.example.com")
+      .resolve(&args)
+      .await
+      .expect_err("userinfo endpoints are refused");
+  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", refused.error)
+      .contains("must not carry credentials"),
+    "{:#}",
+    refused.error
+  );
+  let mut update = update_body(&provider.id, None);
+  update.endpoint =
+    Some(String::from("https://user:password@vault.example.com"));
+  let refused = update
+    .resolve(&args)
+    .await
+    .expect_err("userinfo endpoints are refused");
+  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+  assert_eq!(
+    kp::get_key_provider(&provider.id.0).await.unwrap().endpoint,
+    "http://127.0.0.1:8200",
+    "the refused update leaves the endpoint alone"
+  );
 
   // Cleanup: the provider goes first (a bootstrap key purge is
   // blocked by the database while referenced).

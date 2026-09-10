@@ -304,6 +304,35 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
   }
 }
 
+/// Whether the Disk key file at `path` holds the key's material.
+/// It must parse, and the record's verification blob must decrypt
+/// with it. The check [CreateEncryptionKey] runs against an
+/// existing key file, reused when a key is pointed at another one.
+async fn verify_key_file(
+  path: &str,
+  encryption_key: &EncryptionKeyRecord,
+) -> mogh_error::Result<()> {
+  let contents = Zeroizing::new(
+    tokio::fs::read_to_string(path)
+      .await
+      .context("Failed to read key file at path")
+      .status_code(StatusCode::BAD_REQUEST)?,
+  );
+  let key = Key::from_base64url(contents.trim().as_bytes())
+    .status_code(StatusCode::BAD_REQUEST)?;
+  crate::encryption::verify_master_key(
+    &encryption_key.verification,
+    encryption_key.verification_encrypted.clone(),
+    encryption_key.verification_nonce.clone(),
+    &key,
+  )
+  .context(
+    "Key file at path does not hold this encryption key's material",
+  )
+  .status_code(StatusCode::BAD_REQUEST)?;
+  Ok(())
+}
+
 /// Write a fresh Disk key file, readable only by the Core process user.
 async fn write_key_file(
   path: &str,
@@ -343,13 +372,19 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       );
     }
     self.path = trimmed(self.path);
-    if self.path.is_some()
-      && !matches!(encryption_key.kind, EncryptionKeyKind::Disk)
-    {
-      return Err(
-        anyhow!("'path' can only be updated on 'Disk' kind keys")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
+    if let Some(path) = self.path.as_deref() {
+      if !matches!(encryption_key.kind, EncryptionKeyKind::Disk) {
+        return Err(
+          anyhow!("'path' can only be updated on 'Disk' kind keys")
+            .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      // The loaded key keeps serving from memory, so a typo here
+      // would only surface at the next restart (or
+      // UninitializeEncryptionKey), as a key that no longer
+      // loads and data that reads as uninitialized. Verify the
+      // new file the way create verifies an existing one.
+      verify_key_file(path, &encryption_key).await?;
     }
     if self.provider.is_some() {
       if !encryption_key.kind.is_remote() {
@@ -530,42 +565,32 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
 
 //
 
+/// An active encryption key can only be archived while nothing
+/// references it (an archived key guards no data, so it can be
+/// skipped on startup). The check and the archive share one
+/// transaction with the key row locked, so a write pinning the key
+/// cannot slip between them — see
+/// [query::encryption_key::batch_delete_encryption_keys_checked].
+/// Purging an archived key needs no check, the database restricts
+/// the delete while referenced.
 impl Resolve<WriteArgs> for DeleteEncryptionKey {
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    ensure_not_in_use(&self.id).await?;
     let deleted =
-      query::encryption_key::delete_encryption_key(self.id.0).await?;
+      query::encryption_key::batch_delete_encryption_keys_checked(
+        vec![self.id],
+      )
+      .await?
+      .pop()
+      .context("No EncryptionKey matching given ID")
+      .status_code(StatusCode::NOT_FOUND)?;
     // Drop any cached key material along with the archive / purge.
     encryption_keys().remove(&deleted.id.0);
     Ok(convert_encryption_key(deleted))
   }
-}
-
-/// An active encryption key can only be archived while nothing
-/// references it (an archived key guards no data, so it can be
-/// skipped on startup). Purging an archived key needs no check
-/// here: the database restricts the delete while referenced.
-async fn ensure_not_in_use(
-  id: &EncryptionKeyId,
-) -> mogh_error::Result<()> {
-  let encryption_key: EncryptionKeyRecord =
-    query::encryption_key::get_encryption_key(&id.0).await?;
-  if encryption_key.archived.is_none()
-    && query::encryption_key::encryption_key_in_use(id).await?
-  {
-    return Err(
-      anyhow!(
-        "Encryption key '{}' is still in use. Move everything off of it before archiving.",
-        encryption_key.name
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok(())
 }
 
 //
@@ -576,19 +601,18 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    for id in &self.ids {
-      ensure_not_in_use(id).await?;
-    }
     let deleted =
-      query::encryption_key::batch_delete_encryption_keys(self.ids)
-        .await?
-        .into_iter()
-        .map(|key| {
-          // Drop any cached key material along with the archive / purge.
-          encryption_keys().remove(&key.id.0);
-          convert_encryption_key(key)
-        })
-        .collect();
+      query::encryption_key::batch_delete_encryption_keys_checked(
+        self.ids,
+      )
+      .await?
+      .into_iter()
+      .map(|key| {
+        // Drop any cached key material along with the archive / purge.
+        encryption_keys().remove(&key.id.0);
+        convert_encryption_key(key)
+      })
+      .collect();
     Ok(deleted)
   }
 }

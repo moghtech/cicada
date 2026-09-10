@@ -29,6 +29,39 @@ pub const DEFAULT_VAULT_FIELD: &str = "value";
 /// connections to the store at once.
 const FAN_OUT: usize = 8;
 
+/// Split Path mode names into the ones a Vault mapping may be
+/// asked for and the ones it may not (see
+/// [vault::valid_path_mode_name]). A name is interpolated into the
+/// KV path, so `${../team-b/db-password}` would otherwise read
+/// outside the location the mapping scopes the environment to.
+///
+/// An invalid name never reaches the provider and resolves as a
+/// missing secret (the interpolation missing behaviors apply), so
+/// a mistyped placeholder behaves the same as a name the store
+/// does not hold. One warning per batch names them all.
+///
+/// Barbican Path mode needs none of this, since the name travels as a
+/// query parameter and is exact-matched client-side.
+fn split_path_names(
+  names: &[String],
+  mapping: &SecretMappingRecord,
+) -> (Vec<String>, Vec<String>) {
+  let (valid, invalid): (Vec<_>, Vec<_>) = names
+    .iter()
+    .cloned()
+    .partition(|name| vault::valid_path_mode_name(name));
+  if !invalid.is_empty() {
+    warn!(
+      "Secret mapping '{}' | {} secret name(s) are not valid Vault \
+      KV names and were not requested (treated as missing): {}",
+      mapping.name,
+      invalid.len(),
+      invalid.join(", ")
+    );
+  }
+  (valid, invalid)
+}
+
 /// Resolve the provider's credential source: decrypt the stored
 /// inline credential, or point at the `token_path` file.
 async fn resolve_credential(
@@ -254,13 +287,16 @@ async fn cached_names(
   let credential = resolve_credential(provider).await?;
   let names = match provider.kind {
     SecretProviderKind::Vault => {
-      vault::Vault::from_provider(
+      let listed = vault::Vault::from_provider(
         provider,
         &mapping.path,
         credential,
       )?
       .list_names()
-      .await?
+      .await?;
+      // The store's own listing is filtered too: a name Cicada
+      // would refuse to request must not be exported either.
+      split_path_names(&listed, mapping).0
     }
     SecretProviderKind::Barbican => {
       Barbican::from_provider(provider, credential)?
@@ -314,7 +350,8 @@ pub async fn mapping_remote_state(
           .map(|state| vec![(mapping.path.clone(), state)])
           .unwrap_or_default(),
         SecretMappingMode::Path => {
-          let names = vault.list_names().await?;
+          let names =
+            split_path_names(&vault.list_names().await?, mapping).0;
           // Collected before streaming: a lazily mapped iterator
           // leaves the future type higher-ranked over the name
           // borrow, which the spawned callers cannot prove Send.
@@ -463,6 +500,9 @@ async fn fetch_values(
       )?;
       let field =
         mapping.field.as_deref().unwrap_or(DEFAULT_VAULT_FIELD);
+      // A name that cannot be a KV path is never sent, and comes
+      // back missing (None) like any name the store does not hold.
+      let (names, invalid) = split_path_names(names, mapping);
       // Collected before streaming, see [mapping_remote_state].
       let reads = names
         .iter()
@@ -470,14 +510,17 @@ async fn fetch_values(
           let vault = &vault;
           async move {
             let value = vault.fetch_value(name, field).await?;
-            Ok((name.clone(), value))
+            Ok::<_, mogh_error::Error>((name.clone(), value))
           }
         })
         .collect::<Vec<_>>();
-      stream::iter(reads)
-        .buffer_unordered(FAN_OUT)
-        .try_collect()
-        .await
+      let mut values: Vec<(String, Option<SecretValue>)> =
+        stream::iter(reads)
+          .buffer_unordered(FAN_OUT)
+          .try_collect()
+          .await?;
+      values.extend(invalid.into_iter().map(|name| (name, None)));
+      Ok(values)
     }
     SecretProviderKind::Barbican => {
       let barbican = Barbican::from_provider(provider, credential)?;
@@ -639,6 +682,42 @@ mod tests {
     assert!(cache.listings.get("m").is_none());
     assert!(cache.remote_states.get("m").is_none());
     assert_eq!(cache.generation("m"), generation + 1);
+  }
+
+  #[test]
+  fn path_mode_names_that_escape_the_location_are_not_requested() {
+    use cicada_client::entities::{
+      environment::EnvironmentId, secret_mapping::SecretMappingId,
+      secret_provider::SecretProviderId,
+    };
+    let mapping = SecretMappingRecord {
+      id: SecretMappingId(String::from("secmap_test")),
+      name: String::from("vault-prod"),
+      environment: EnvironmentId(String::from("env_test")),
+      environment_name: String::from("prod"),
+      provider: SecretProviderId(String::from("secprov_test")),
+      position: 0,
+      mode: SecretMappingMode::Path,
+      path: String::from("kv/prod"),
+      field: None,
+      created_at: Default::default(),
+      updated_at: Default::default(),
+    };
+    let names = [
+      "ok",
+      "ok/sub",
+      "../team-b/db-password",
+      "a//b",
+      "a/./b",
+      "%2e%2e",
+    ]
+    .map(String::from);
+    let (valid, invalid) = split_path_names(&names, &mapping);
+    assert_eq!(valid, vec!["ok", "ok/sub"]);
+    assert_eq!(
+      invalid,
+      vec!["../team-b/db-password", "a//b", "a/./b", "%2e%2e"]
+    );
   }
 
   #[test]

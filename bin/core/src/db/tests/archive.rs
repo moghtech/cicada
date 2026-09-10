@@ -509,9 +509,12 @@ pub(super) async fn archive_suite() {
 
   let key = create_key("archive-key").await.unwrap();
   assert!(
-    !query::encryption_key::encryption_key_in_use(&key.id)
-      .await
-      .unwrap()
+    !query::encryption_key::encryption_key_in_use(
+      crate::db::pool(),
+      &key.id
+    )
+    .await
+    .unwrap()
   );
   let archived_key =
     query::encryption_key::delete_encryption_key(key.id.0.clone())

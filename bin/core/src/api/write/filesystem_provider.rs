@@ -1,6 +1,14 @@
 use axum::http::StatusCode;
 use cicada_client::{
-  api::write::*, entities::typeid::ResourceId as _,
+  api::write::*,
+  entities::{
+    EncryptedData,
+    encryption_key::EncryptionKeyId,
+    filesystem_provider::{
+      FilesystemProviderId, FilesystemProviderRecord,
+    },
+    typeid::ResourceId as _,
+  },
 };
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode, AddStatusCodeError};
@@ -8,6 +16,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{WriteArgs, restore_all_in_tx, trimmed},
+  clients::ensure_endpoint_no_userinfo,
   db::{
     query::{
       self,
@@ -63,6 +72,7 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
       .status_code(StatusCode::BAD_REQUEST)?;
     let endpoint = endpoint.trim_end_matches('/').to_string();
     ensure_endpoint_not_http(&endpoint)?;
+    ensure_endpoint_no_userinfo(&endpoint)?;
     let credential = self.credential.filter(|c| !c.is_empty());
     let token_path = trimmed(self.token_path);
     if credential.is_some() && token_path.is_some() {
@@ -190,6 +200,7 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
     };
     if let Some(endpoint) = &self.endpoint {
       ensure_endpoint_not_http(endpoint)?;
+      ensure_endpoint_no_userinfo(endpoint)?;
     }
     // Anything that changes how the repositories are reached
     // warrants an immediate sync of the sourced filesystems.
@@ -224,6 +235,39 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
 
 //
 
+/// Write a re-wrapped credential back, compare-and-swap on the
+/// envelope it was read from (`expected_key`, the wrapped DEK).
+/// It's the same guard `encryption::rotation` uses for every other
+/// envelope move.
+///
+/// Without it an UpdateFilesystemProvider committing a fresh
+/// credential between this handler's read and its write would be
+/// silently reverted to the old one, and the syncs would keep
+/// working until the old token is revoked remotely.
+pub(crate) async fn store_moved_credential(
+  id: &FilesystemProviderId,
+  encryption_key: &EncryptionKeyId,
+  data: EncryptedData,
+  expected_key: &str,
+) -> mogh_error::Result<FilesystemProviderRecord> {
+  if !query::filesystem_provider::update_filesystem_provider_credential_if(
+    id,
+    encryption_key,
+    data,
+    expected_key,
+  )
+  .await?
+  {
+    return Err(
+      anyhow!(
+        "Filesystem provider credential changed concurrently, retry"
+      )
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
+  query::filesystem_provider::get_filesystem_provider(&id.0).await
+}
+
 impl Resolve<WriteArgs> for UpdateFilesystemProviderEncryptionKey {
   async fn resolve(
     self,
@@ -245,6 +289,7 @@ impl Resolve<WriteArgs> for UpdateFilesystemProviderEncryptionKey {
     let encryption_key = provider.encryption_key.as_ref().context(
       "Filesystem provider has a credential but no encryption key",
     )?;
+    let expected_key = data.key.clone();
     // Re encrypt the envelope key with the new master key.
     let data = rotate_encryption_key(
       &encryption_key.0,
@@ -253,10 +298,11 @@ impl Resolve<WriteArgs> for UpdateFilesystemProviderEncryptionKey {
       &self.encryption_key.0,
     )
     .await?;
-    query::filesystem_provider::update_filesystem_provider_credential(
+    store_moved_credential(
       &provider.id,
       &self.encryption_key,
       data,
+      &expected_key,
     )
     .await
   }
@@ -285,14 +331,16 @@ impl Resolve<WriteArgs> for RotateFilesystemProviderEnvelopeKey {
     let encryption_key = provider.encryption_key.as_ref().context(
       "Filesystem provider has a credential but no encryption key",
     )?;
+    let expected_key = data.key.clone();
     // Re encrypt the credential with a fresh envelope key.
     let data =
       rotate_envelope_key(&encryption_key.0, data, &provider.id.0)
         .await?;
-    query::filesystem_provider::update_filesystem_provider_credential(
+    store_moved_credential(
       &provider.id,
       encryption_key,
       data,
+      &expected_key,
     )
     .await
   }

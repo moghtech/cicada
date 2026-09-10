@@ -51,9 +51,15 @@ pub struct CreateKeyProvider {
   /// eg. `https://keymanager.example.com:9311`.
   /// For Vault kind (required), the server address,
   /// eg. `https://vault.example.com:8200`.
+  ///
+  /// Endpoints must not carry URL userinfo
+  /// (`scheme://user:password@host`): 400. The credential belongs
+  /// in `credential` / `token_path`. An endpoint is far less
+  /// guarded (it reaches error messages and non-admin reads).
   pub endpoint: String,
   /// Barbican kind only (required). The Keystone identity endpoint
   /// used to authenticate, eg. `https://keystone.example.com:5000`.
+  /// No URL userinfo, like `endpoint`.
   pub auth_endpoint: Option<String>,
   /// OvhKms kind only (required). The KMS (okms) domain id (UUID).
   /// Fixed at creation: the wrapped keys are bound to the domain.
@@ -142,10 +148,13 @@ pub struct UpdateKeyProvider {
   /// The name of the key provider
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Update the KMS endpoint.
+  /// Update the KMS endpoint. No URL userinfo
+  /// (`scheme://user:password@host`): 400, the credential belongs
+  /// in `credential` / `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
   /// Barbican kind only. Update the Keystone identity endpoint.
+  /// No URL userinfo, like `endpoint`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Keystone application credential id / Vault AppRole
@@ -215,6 +224,11 @@ pub fn update_key_provider_encryption_key() {}
 /// local bootstrap key (Disk or Memory kind), re-encrypting its
 /// envelope key with the new master key. No-op for providers
 /// using credential files. Admin only.
+///
+/// Compare-and-swap on the credential it read: an
+/// [UpdateKeyProvider] storing a fresh credential in between
+/// makes this fail with 409 rather than reverting it.
+/// Just retry in this case.
 /// Response: [UpdateKeyProviderEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -251,6 +265,11 @@ pub fn rotate_key_provider_envelope_key() {}
 /// Re-encrypt a key provider's stored inline credential with a
 /// freshly generated envelope key. No-op for providers using
 /// credential files. Admin only.
+///
+/// Compare-and-swap on the credential it read: an
+/// [UpdateKeyProvider] storing a fresh credential in between
+/// makes this fail with 409 rather than reverting it.
+/// Just retry in this case.
 /// Response: [RotateKeyProviderEnvelopeKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

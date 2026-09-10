@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use mogh_encryption::Zeroizing;
+use mogh_error::AddStatusCodeError as _;
 use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
@@ -138,16 +139,129 @@ pub(crate) fn http_client(
   Ok(HTTP_CLIENT.get_or_init(|| client).clone())
 }
 
+/// How much of a remote error body is echoed into an error
+/// string. A failed key load is cached for
+/// [crate::encryption::keys] FAILURE_TTL, a failed git sync is
+/// stored in `filesystems.last_error`, and the Test* requests
+/// return them. An endpoint answering with megabytes must not
+/// be stored.
+const MAX_ERROR_BODY_BYTES: usize = 1024;
+
+/// The remote error body as it goes into an error string: at most
+/// [MAX_ERROR_BODY_BYTES], cut on a character boundary and marked
+/// as cut.
+fn truncated_body(mut body: String) -> String {
+  if body.len() <= MAX_ERROR_BODY_BYTES {
+    return body;
+  }
+  let end = (0..=MAX_ERROR_BODY_BYTES)
+    .rev()
+    .find(|at| body.is_char_boundary(*at))
+    .unwrap_or_default();
+  body.truncate(end);
+  body.push_str("... (truncated)");
+  body
+}
+
 /// Bail with `"{what} | {status} | {body}"` unless the response
-/// succeeded: the error shape shared by every external call.
+/// succeeded: the error shape shared by every external call. The
+/// body is capped, see [truncated_body].
 pub(crate) async fn ensure_success(
   response: reqwest::Response,
   what: &str,
 ) -> mogh_error::anyhow::Result<reqwest::Response> {
   let status = response.status();
   if !status.is_success() {
-    let body = response.text().await.unwrap_or_default();
+    let body =
+      truncated_body(response.text().await.unwrap_or_default());
     return Err(anyhow!("{what} | {status} | {body}"));
   }
   Ok(response)
+}
+
+/// Provider endpoints (secret / key / filesystem providers) never
+/// carry URL userinfo: `https://<token>@github.com` is not a
+/// supported credential path (credentials live in the provider's
+/// `credential` / `token_path`), and an endpoint is guarded far
+/// more loosely than a credential — it reaches every client that
+/// can read a filesystem sourced from the provider (as `link`),
+/// and rides along in connection error messages. 400 rather than
+/// a quietly published token.
+pub fn ensure_endpoint_no_userinfo(
+  endpoint: &str,
+) -> mogh_error::Result<()> {
+  if endpoint_has_userinfo(endpoint) {
+    return Err(
+      anyhow!(
+        "Endpoints must not carry credentials \
+        (`scheme://user:password@host`). Use 'credential' / \
+        'token_path' for the credential."
+      )
+      .status_code(axum::http::StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// Whether the endpoint's authority carries userinfo. Only the
+/// authority counts: an `@` after it belongs to the path or query
+/// (`https://host/users/me@example.com`), and a string without a
+/// scheme has no authority at all.
+fn endpoint_has_userinfo(endpoint: &str) -> bool {
+  let Some((_, rest)) = endpoint.split_once("://") else {
+    return false;
+  };
+  rest
+    .split(['/', '?', '#'])
+    .next()
+    .unwrap_or_default()
+    .contains('@')
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn remote_error_bodies_are_capped() {
+    assert_eq!(truncated_body(String::from("short")), "short");
+    // Multi byte characters are never cut in half.
+    let body = truncated_body("é".repeat(MAX_ERROR_BODY_BYTES));
+    assert!(body.ends_with("... (truncated)"), "{body}");
+    assert!(
+      body.len() <= MAX_ERROR_BODY_BYTES + "... (truncated)".len(),
+      "{}",
+      body.len()
+    );
+    assert!(body.starts_with("éé"), "{body}");
+  }
+
+  #[test]
+  fn endpoints_carrying_userinfo_are_refused() {
+    for endpoint in [
+      "https://token@github.com",
+      "https://user:password@vault.example.com:8200",
+      "https://user@host/path",
+      "ssh://git@github.com",
+    ] {
+      assert!(
+        ensure_endpoint_no_userinfo(endpoint).is_err(),
+        "{endpoint}"
+      );
+    }
+    for endpoint in [
+      "https://vault.example.com:8200",
+      // An `@` outside the authority is path / query, not a
+      // credential.
+      "https://example.com/users/me@example.com",
+      "https://example.com/?to=me@example.com",
+      "file:///var/lib/cicada/repos",
+      "vault.example.com:8200",
+    ] {
+      assert!(
+        ensure_endpoint_no_userinfo(endpoint).is_ok(),
+        "{endpoint}"
+      );
+    }
+  }
 }

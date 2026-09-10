@@ -310,22 +310,14 @@ pub async fn get_key_provider_credential(
 }
 
 /// Store the (encrypted) inline credential under the bootstrap
-/// key, taking the provider off its credential files. Used when
-/// updates / rotations replace the stored credential.
-pub async fn update_key_provider_credential(
-  id: &KeyProviderId,
-  bootstrap: &EncryptionKeyId,
-  credential: EncryptedData,
-) -> mogh_error::Result<KeyProviderRecord> {
-  set_credential_columns(pool(), id_uuid(id)?, bootstrap, credential)
-    .await
-}
-
-/// [update_key_provider_credential] guarded on the envelope it
-/// replaces (the key rotation's compare-and-swap, see
-/// `query::secret::update_secret_data_if`): lands only while the
-/// row still holds the wrapped credential DEK
-/// `expected_credential_key`. Returns whether it landed.
+/// key, guarded on the envelope it replaces (the key rotation's
+/// compare-and-swap, see `query::secret::update_secret_data_if`):
+/// it lands only while the row still holds the wrapped credential
+/// DEK `expected_credential_key`. Returns whether it landed.
+///
+/// Every credential move is guarded this way. A plain overwrite
+/// would silently revert a credential update that committed since
+/// the envelope was read.
 pub async fn update_key_provider_credential_if(
   id: &KeyProviderId,
   bootstrap: &EncryptionKeyId,

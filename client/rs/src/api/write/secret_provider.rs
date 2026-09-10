@@ -49,9 +49,15 @@ pub struct CreateSecretProvider {
   /// eg. `https://vault.example.com:8200`.
   /// For Barbican kind (required), the Key Manager endpoint,
   /// eg. `https://keymanager.example.com:9311`.
+  ///
+  /// Endpoints must not carry URL userinfo
+  /// (`scheme://user:password@host`): 400. The credential belongs
+  /// in `credential` / `token_path`. An endpoint is far less
+  /// guarded (it reaches error messages and non-admin reads).
   pub endpoint: String,
   /// Barbican kind only (required). The Keystone identity endpoint
   /// used to authenticate, eg. `https://keystone.example.com:5000`.
+  /// No URL userinfo, like `endpoint`.
   pub auth_endpoint: Option<String>,
   /// For Vault kind (optional), the AppRole role id. The
   /// provider then logs in through `auth/approle/login` and
@@ -114,10 +120,13 @@ pub struct UpdateSecretProvider {
   /// The name of the secret provider
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Update the remote store endpoint.
+  /// Update the remote store endpoint. No URL userinfo
+  /// (`scheme://user:password@host`): 400, the credential belongs
+  /// in `credential` / `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
   /// Barbican kind only. Update the Keystone identity endpoint.
+  /// No URL userinfo, like `endpoint`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Vault AppRole role id / Keystone application
@@ -169,6 +178,11 @@ pub fn update_secret_provider_encryption_key() {}
 /// Move a secret provider's stored inline credential onto another
 /// encryption key, re-encrypting its envelope key with the new
 /// master key. No-op for providers using `token_path`. Admin only.
+///
+/// Compare-and-swap on the credential it read: an
+/// [UpdateSecretProvider] storing a fresh credential in between
+/// makes this fail with 409 rather than reverting it.
+/// Just retry in this case.
 /// Response: [UpdateSecretProviderEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -206,6 +220,11 @@ pub fn rotate_secret_provider_envelope_key() {}
 /// Re-encrypt a secret provider's stored inline credential with a
 /// freshly generated envelope key. No-op for providers using
 /// `token_path`. Admin only.
+///
+/// Compare-and-swap on the credential it read: an
+/// [UpdateSecretProvider] storing a fresh credential in between
+/// makes this fail with 409 rather than reverting it.
+/// Just retry in this case.
 /// Response: [RotateSecretProviderEnvelopeKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

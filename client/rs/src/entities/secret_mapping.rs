@@ -56,6 +56,12 @@ pub struct SecretMappingRecord {
   /// For Barbican providers, the name of the secret holding the
   /// map (Map mode), or the prefix prepended to each name
   /// (Path mode, may be empty).
+  ///
+  /// Vault Path mode names stay under this location: a name whose
+  /// `/`-separated components are not all non-empty and other than
+  /// `.` / `..`, or that contains `%`, `?` or `#`, is never
+  /// requested and resolves as a missing secret (so
+  /// `${../other-team/password}` cannot read outside the mapping).
   pub path: String,
   /// Path mode, Vault providers only:
   /// The key within each fetched KV secret holding the value.

@@ -357,7 +357,9 @@ pub(super) async fn encryption_key_usage_suite(
 
   // The usage queries see them all, and only on the right key
   assert!(
-    ek::encryption_key_in_use(&encryption_key.id).await.unwrap()
+    ek::encryption_key_in_use(crate::db::pool(), &encryption_key.id)
+      .await
+      .unwrap()
   );
   assert_eq!(
     ek::list_filesystems_by_encryption_key(&encryption_key.id)
@@ -717,4 +719,209 @@ pub(super) async fn key_initialization_suite() {
     .unwrap();
   encryption_keys().remove(&created.id.0);
   purge_key(&disk.id).await;
+}
+
+/// DeleteEncryptionKey / BatchDeleteEncryptionKeys: the in-use
+/// check and the archive share one transaction with the key rows
+/// locked, so a key something references is refused (400) — the
+/// batch as a whole, leaving every key in it untouched — an
+/// unknown id is 404, and a free key archives.
+///
+/// UpdateEncryptionKey `path` verifies the new key file the way
+/// create verifies an existing one: it must parse and hold this
+/// key's material, or the key would stop loading at the next
+/// restart.
+pub(super) async fn encryption_key_delete_suite() {
+  use axum::http::StatusCode;
+  use cicada_client::{
+    api::write::{
+      BatchDeleteEncryptionKeys, CreateEncryptionKey,
+      DeleteEncryptionKey, UpdateEncryptionKey,
+    },
+    entities::{
+      encryption_key::{EncryptionKeyId, EncryptionKeyKind},
+      typeid::encode,
+    },
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::db::sql::new_id;
+  use crate::encryption::encryption_keys;
+
+  let admin = write_args(
+    user_client("delete-key-admin", true, Vec::new()).await,
+  );
+
+  let used = disk_key("delete-used").await;
+  let free = disk_key("delete-free").await;
+  let secret =
+    query::secret::create_secret(query::secret::CreateSecretQuery {
+      name: String::from("delete-key-secret"),
+      environment: environment("base").await,
+      description: String::new(),
+    })
+    .await
+    .unwrap();
+  query::secret::update_secret_data(
+    secret.id.clone(),
+    used.id.clone(),
+    encrypted_data("delete-key"),
+  )
+  .await
+  .unwrap();
+
+  // The referenced key is refused, and so is the whole batch that
+  // names it: the free key next to it stays active.
+  let err = DeleteEncryptionKey {
+    id: used.id.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", err.error).contains("still in use"),
+    "{:#}",
+    err.error
+  );
+  let err = BatchDeleteEncryptionKeys {
+    ids: vec![free.id.clone(), used.id.clone()],
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  for id in [&used.id, &free.id] {
+    assert!(
+      query::encryption_key::get_encryption_key(&id.0)
+        .await
+        .unwrap()
+        .archived
+        .is_none(),
+      "a refused batch archives nothing",
+    );
+  }
+
+  // An unknown (but well formed) id is a 404, not a silent no-op.
+  let err = DeleteEncryptionKey {
+    id: EncryptionKeyId(encode("enckey", new_id().as_u128())),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+  // Once nothing references it, the key archives — and the second
+  // delete purges it.
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  let archived = DeleteEncryptionKey {
+    id: used.id.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert!(archived.archived.is_some());
+  DeleteEncryptionKey {
+    id: used.id.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  // The batch takes the same route: archive, then purge.
+  for _ in 0..2 {
+    BatchDeleteEncryptionKeys {
+      ids: vec![free.id.clone()],
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+  }
+  assert_eq!(
+    query::encryption_key::get_encryption_key(&free.id.0)
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::NOT_FOUND,
+  );
+
+  // A Disk key pointed at another file: the file must exist, parse
+  // and hold this key's material.
+  let dir = std::env::temp_dir();
+  let path = |what: &str| {
+    dir
+      .join(format!("cicada-test-{}-{what}.key", new_id()))
+      .to_string_lossy()
+      .to_string()
+  };
+  let (key_file, other_file, missing) =
+    (path("key"), path("other"), path("missing"));
+  let created = CreateEncryptionKey {
+    cipher: None,
+    name: String::from("delete-key-disk"),
+    kind: EncryptionKeyKind::Disk,
+    key: None,
+    path: Some(key_file.clone()),
+    provider: None,
+    key_id: None,
+    default: false,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let material =
+    created.key.clone().expect("the create hands back the key");
+  // Another key's material at the new path is refused...
+  let other = CreateEncryptionKey {
+    cipher: None,
+    name: String::from("delete-key-disk-other"),
+    kind: EncryptionKeyKind::Disk,
+    key: None,
+    path: Some(other_file.clone()),
+    provider: None,
+    key_id: None,
+    default: false,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  let update = |path: &str| UpdateEncryptionKey {
+    id: created.id.clone(),
+    name: None,
+    path: Some(String::from(path)),
+    provider: None,
+    cipher: None,
+    default: None,
+  };
+  let err = update(&other_file).resolve(&admin).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  // ...as is a path with no file at all.
+  let err = update(&missing).resolve(&admin).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert_eq!(
+    query::encryption_key::get_encryption_key(&created.id.0)
+      .await
+      .unwrap()
+      .path
+      .as_deref(),
+    Some(key_file.as_str()),
+    "a refused path update leaves the key on its file",
+  );
+  // A copy of the key's own file is accepted.
+  let copy = path("copy");
+  tokio::fs::write(&copy, material.as_bytes()).await.unwrap();
+  let updated = update(&copy).resolve(&admin).await.unwrap();
+  assert_eq!(updated.path.as_deref(), Some(copy.as_str()));
+
+  for key in [&created.id, &other.id] {
+    encryption_keys().remove(&key.0);
+    purge_key(key).await;
+  }
+  for file in [key_file, other_file, copy] {
+    let _ = tokio::fs::remove_file(file).await;
+  }
 }

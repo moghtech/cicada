@@ -2,6 +2,7 @@ use axum::http::StatusCode;
 use cicada_client::{
   api::write::*,
   entities::{
+    EncryptedData,
     encryption_key::EncryptionKeyId,
     key_provider::{
       KeyProviderId, KeyProviderKind, KeyProviderRecord,
@@ -15,7 +16,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{WriteArgs, restore_all_in_tx, trimmed},
-  clients::KeyCredential,
+  clients::{KeyCredential, ensure_endpoint_no_userinfo},
   db::{
     query::{
       self,
@@ -209,7 +210,13 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
     let endpoint = trimmed(Some(self.endpoint))
       .context("Key provider requires 'endpoint'")
       .status_code(StatusCode::BAD_REQUEST)?;
+    // `http://` stays allowed here, an in-cluster OpenBao over
+    // plain http is a common (and contained) deployment.
+    ensure_endpoint_no_userinfo(&endpoint)?;
     let mut auth_endpoint = trimmed(self.auth_endpoint);
+    if let Some(auth_endpoint) = &auth_endpoint {
+      ensure_endpoint_no_userinfo(auth_endpoint)?;
+    }
     let mut kms_id = trimmed(self.kms_id);
     let credential_id = trimmed(self.credential_id);
     let token_path = trimmed(self.token_path);
@@ -380,6 +387,13 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     }
     self.endpoint = trimmed(self.endpoint);
     self.auth_endpoint = trimmed(self.auth_endpoint);
+    for endpoint in
+      [self.endpoint.as_deref(), self.auth_endpoint.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+      ensure_endpoint_no_userinfo(endpoint)?;
+    }
     // An empty string clears the optional credential id (an absent
     // field leaves it unchanged).
     let clear_credential_id = self
@@ -487,6 +501,37 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
 
 //
 
+/// Write a re-wrapped credential back, compare-and-swap on the
+/// envelope it was read from (`expected_key`, the wrapped DEK).
+/// It's the same guard `encryption::rotation` uses for every other
+/// envelope move.
+///
+/// Without it an UpdateKeyProvider committing a fresh credential
+/// between this handler's read and its write would be silently
+/// reverted to the old one, and the provider would keep working
+/// until the old credential is destroyed remotely.
+pub(crate) async fn store_moved_credential(
+  id: &KeyProviderId,
+  bootstrap: &EncryptionKeyId,
+  data: EncryptedData,
+  expected_key: &str,
+) -> mogh_error::Result<KeyProviderRecord> {
+  if !query::key_provider::update_key_provider_credential_if(
+    id,
+    bootstrap,
+    data,
+    expected_key,
+  )
+  .await?
+  {
+    return Err(
+      anyhow!("Key provider credential changed concurrently, retry")
+        .status_code(StatusCode::CONFLICT),
+    );
+  }
+  query::key_provider::get_key_provider(&id.0).await
+}
+
 impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
   async fn resolve(
     self,
@@ -506,6 +551,7 @@ impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
     let current = provider.encryption_key.as_ref().context(
       "Key provider has a credential but no bootstrap key",
     )?;
+    let expected_key = data.key.clone();
 
     // Re encrypt the envelope key with the new master key.
     let data = rotate_encryption_key(
@@ -516,10 +562,11 @@ impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
     )
     .await?;
 
-    query::key_provider::update_key_provider_credential(
+    store_moved_credential(
       &provider.id,
       &bootstrap.id,
       data,
+      &expected_key,
     )
     .await
   }
@@ -545,15 +592,17 @@ impl Resolve<WriteArgs> for RotateKeyProviderEnvelopeKey {
     let bootstrap = provider.encryption_key.as_ref().context(
       "Key provider has a credential but no bootstrap key",
     )?;
+    let expected_key = data.key.clone();
 
     // Re encrypt the credential with a fresh envelope key.
     let data =
       rotate_envelope_key(&bootstrap.0, data, &provider.id.0).await?;
 
-    query::key_provider::update_key_provider_credential(
+    store_moved_credential(
       &provider.id,
       bootstrap,
       data,
+      &expected_key,
     )
     .await
   }
