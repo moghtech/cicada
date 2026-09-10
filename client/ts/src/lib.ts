@@ -213,7 +213,7 @@ export function CicadaClient(url: string, options: InitOptions) {
      * Call the `/read` api.
      *
      * ```
-     * const stack = await cicada.read("GetNode", {
+     * const node = await cicada.read("GetNode", {
      *   id: "asdfasdfasdf"
      * });
      * ```

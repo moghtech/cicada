@@ -24,7 +24,7 @@ import {
   Section,
   StatusBadge,
 } from "mogh_ui";
-import { type ReactNode, useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
 /** The counts refresh on this cadence: the dashboard is often left
@@ -41,15 +41,7 @@ export default function HomePage() {
   ).data;
 
   return (
-    <Page
-      title="Dashboard"
-      icon={ICONS.Dashboard}
-      // description={
-      //   isAdmin
-      //     ? "What this Core holds, what needs attention, and who is using it."
-      //     : "What you can reach on this Core, and what needs attention."
-      // }
-    >
+    <Page title="Dashboard" icon={ICONS.Dashboard}>
       <Stack gap="xl">
         <ResourceTiles counts={counts} isAdmin={isAdmin} />
         <AttentionSection isAdmin={isAdmin} />
@@ -340,6 +332,8 @@ function AttentionSection({ isAdmin }: { isAdmin: boolean }) {
     return issues;
   }, [keys.data, filesystems.data, environments.data, onboardingKeys.data]);
 
+  // Nothing to report: the section stays out of the way rather
+  // than announcing "all clear".
   if (issues.length === 0) {
     return null;
   }
@@ -374,11 +368,6 @@ function AttentionSection({ isAdmin }: { isAdmin: boolean }) {
                 {warnings} {warnings === 1 ? "warning" : "warnings"}
               </Badge>
             )}
-            {issues.length === 0 && (
-              <Badge color="Good" variant="light">
-                All clear
-              </Badge>
-            )}
           </Group>
         )
       }
@@ -386,35 +375,29 @@ function AttentionSection({ isAdmin }: { isAdmin: boolean }) {
       mt="md"
       withBorder
     >
-      {issues.length === 0 ? (
-        <Text c="dimmed" fz="sm">
-          Nothing needs attention.
-        </Text>
-      ) : (
-        <Stack gap="xs">
-          {issues.map((issue) => (
-            <FancyCard
-              key={issue.key}
-              renderRoot={(props) => <Link to={issue.path} {...props} />}
-              p="sm"
-              bdrs="md"
-            >
-              <Group gap="sm" wrap="nowrap" align="flex-start">
-                <StatusBadge text={issue.state} intent={issue.intent} />
-                <Group gap={6} wrap="nowrap" style={{ flexShrink: 0 }}>
-                  <issue.icon size="1rem" />
-                  <Text fw={600} fz="sm">
-                    {issue.name}
-                  </Text>
-                </Group>
-                <Text fz="sm" c="dimmed" className="text-ellipsis">
-                  {issue.detail}
+      <Stack gap="xs">
+        {issues.map((issue) => (
+          <FancyCard
+            key={issue.key}
+            renderRoot={(props) => <Link to={issue.path} {...props} />}
+            p="sm"
+            bdrs="md"
+          >
+            <Group gap="sm" wrap="nowrap" align="flex-start">
+              <StatusBadge text={issue.state} intent={issue.intent} />
+              <Group gap={6} wrap="nowrap" style={{ flexShrink: 0 }}>
+                <issue.icon size="1rem" />
+                <Text fw={600} fz="sm">
+                  {issue.name}
                 </Text>
               </Group>
-            </FancyCard>
-          ))}
-        </Stack>
-      )}
+              <Text fz="sm" c="dimmed" className="text-ellipsis">
+                {issue.detail}
+              </Text>
+            </Group>
+          </FancyCard>
+        ))}
+      </Stack>
     </Section>
   );
 }
@@ -443,9 +426,12 @@ const ACTOR_PATHS: Record<Types.ClientType, string> = {
 
 function ActivitySection() {
   const [days, setDays] = useState("7");
-  const timezone = useMemo(
+  // The browser's zone buckets the days. Core validates it against
+  // Postgres's tzdata (400 for a zone it lacks: a locked-down
+  // browser's "Etc/Unknown", a zone newer than the server), so the
+  // one refused falls back to UTC instead of erroring every refetch.
+  const [timezone, setTimezone] = useState(
     () => Intl.DateTimeFormat().resolvedOptions().timeZone,
-    [],
   );
   const activity = useRead(
     "GetActivity",
@@ -453,6 +439,12 @@ function ActivitySection() {
     { refetchInterval: 60_000, placeholderData: keepPreviousData },
   );
   const data = activity.data;
+  const error = activity.error as { status?: number } | null;
+  useEffect(() => {
+    if (error?.status === 400 && timezone !== "UTC") {
+      setTimezone("UTC");
+    }
+  }, [error, timezone]);
 
   const totals = useMemo(() => {
     const totals = { reads: 0, writes: 0, errors: 0 };

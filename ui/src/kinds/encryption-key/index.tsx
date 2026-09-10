@@ -67,11 +67,6 @@ export const CIPHER_OPTIONS: {
   { value: Types.EncryptionKeyCipher.Aes256Gcm, label: "AES-256-GCM" },
 ];
 
-/** Display label for a cipher. */
-export function cipherLabel(cipher: Types.EncryptionKeyCipher): string {
-  return CIPHER_OPTIONS.find((o) => o.value === cipher)?.label ?? cipher;
-}
-
 /** Kind specific config summary on the encryption key page. */
 export function EncryptionKeyKindInfo({
   encryptionKey,

@@ -1013,6 +1013,12 @@ export interface SecretMappingRecord {
 	 * For Barbican providers, the name of the secret holding the
 	 * map (Map mode), or the prefix prepended to each name
 	 * (Path mode, may be empty).
+	 * 
+	 * Vault Path mode names stay under this location: a name whose
+	 * `/`-separated components are not all non-empty and other than
+	 * `.` / `..`, or that contains `%`, `?` or `#`, is never
+	 * requested and resolves as a missing secret (so
+	 * `${../other-team/password}` cannot read outside the mapping).
 	 */
 	path: string;
 	/**
@@ -1889,10 +1895,14 @@ export interface LogTarget {
 	/** The owning filesystem, for node targets. */
 	filesystem?: FilesystemId;
 	/**
-	 * The environments interpolated into the contents, in the
-	 * order the request applied them (later environments win on
-	 * name collisions). Only set on interpolated file reads; a
-	 * plain read (or any write) carries none.
+	 * The environments the record concerns: on a secret target,
+	 * the environment the secret belongs to; on an interpolated
+	 * file read, the environments interpolated into the contents,
+	 * in the order the request applied them (later environments
+	 * win on name collisions). A plain file read, or any other
+	 * target, carries none. The ListLogs `targets` filter matches
+	 * them, so an environment's trail includes its secrets'
+	 * requests and the file reads interpolated with it.
 	 */
 	environments: LogEnvironment[];
 }
@@ -2188,7 +2198,13 @@ export interface ActorActivity {
 	errors: U64;
 }
 
-/** Batch delete api keys. Response: [BatchDeleteApiKeysResponse]. */
+/**
+ * Batch delete api keys. Response: [BatchDeleteApiKeysResponse].
+ * 
+ * Api keys are deleted by their owner or by an admin. Ids the
+ * caller may not manage are dropped from the batch rather than
+ * failing it, so the response holds only the keys deleted.
+ */
 export interface BatchDeleteApiKeys {
 	/** The api key IDs */
 	ids: ApiKeyId[];
@@ -2210,6 +2226,10 @@ export interface BatchDeleteDevices {
  * Batch delete encryption keys, with the same archive-before-delete
  * semantics as [DeleteEncryptionKey] applied to each key. Admin
  * only. Response: [BatchDeleteEncryptionKeysResponse].
+ * 
+ * One transaction over the whole batch. A key that is still in
+ * use (or an unknown id) refuses the request, leaving every key
+ * in it untouched.
  */
 export interface BatchDeleteEncryptionKeys {
 	/** The encryption key IDs */
@@ -2531,7 +2551,11 @@ export interface CheckpointRecord {
 export interface CopyNode {
 	/** The node id to copy */
 	id: NodeId;
-	/** The name for the copy */
+	/**
+	 * The name for the copy. Trimmed; it must be a single ordinary
+	 * path component: not empty, not `.` or `..`, and without `/`
+	 * or NUL characters (400).
+	 */
 	name: string;
 	/**
 	 * The destination parent inode, on the node's filesystem.
@@ -2672,7 +2696,12 @@ export interface CreateEnvironment {
 
 /** Create a filesystem. Response: [CreateFilesystemResponse]. */
 export interface CreateFilesystem {
-	/** The name of the filesystem */
+	/**
+	 * The name of the filesystem. Devices mount it at
+	 * `<mount_root>/<name>`, so it is trimmed and must be a single
+	 * ordinary path component. So not empty, not `.` or `..`, and
+	 * without `/` or NUL characters (400).
+	 */
 	name: string;
 	/**
 	 * The default checkpointing mode
@@ -2732,6 +2761,13 @@ export interface CreateFilesystemProvider {
 	/**
 	 * The base https URL repository paths are appended to,
 	 * eg. `https://github.com`.
+	 * 
+	 * Cleartext `http://` is refused (the token would go out
+	 * unencrypted), and so is URL userinfo. The
+	 * `https://<token>@github.com` shortcut is a 400, because the
+	 * endpoint is served on to every client that can read a
+	 * filesystem sourced from the provider (as its `link`). Put
+	 * the token in `credential` / `token_path` instead.
 	 */
 	endpoint: string;
 	/**
@@ -2782,11 +2818,17 @@ export interface CreateKeyProvider {
 	 * eg. `https://keymanager.example.com:9311`.
 	 * For Vault kind (required), the server address,
 	 * eg. `https://vault.example.com:8200`.
+	 * 
+	 * Endpoints must not carry URL userinfo
+	 * (`scheme://user:password@host`): 400. The credential belongs
+	 * in `credential` / `token_path`. An endpoint is far less
+	 * guarded (it reaches error messages and non-admin reads).
 	 */
 	endpoint: string;
 	/**
 	 * Barbican kind only (required). The Keystone identity endpoint
 	 * used to authenticate, eg. `https://keystone.example.com:5000`.
+	 * No URL userinfo, like `endpoint`.
 	 */
 	auth_endpoint?: string;
 	/**
@@ -2860,14 +2902,23 @@ export interface CreateKeyProvider {
 
 /** Create filesystem node. Response: [CreateNodeResponse]. */
 export interface CreateNode {
-	/** The filesystem ID */
+	/**
+	 * The filesystem ID. It must exist and not be archived: an
+	 * archived filesystem takes no writes (404).
+	 */
 	filesystem: FilesystemId;
 	/**
 	 * parent inode number.
 	 * Default: 1 (the root node).
+	 * The parent must be an active folder on the filesystem (404).
 	 */
 	parent: U64;
-	/** The name of the node */
+	/**
+	 * The name of the node. It becomes a path component on the
+	 * devices mounting the filesystem, so it is trimmed and must
+	 * be a single ordinary component. So not empty, not `.` or `..`,
+	 * and without `/` or NUL characters (400).
+	 */
 	name: string;
 	/**
 	 * The file permission integer.
@@ -2941,6 +2992,8 @@ export interface CreateOnboardingKey {
 	/**
 	 * Expiry timestamp in unix milliseconds.
 	 * Passing 0 or ommiting means no expiry.
+	 * A value outside the representable timestamp range is a 400,
+	 * never a key that silently never expires.
 	 */
 	expires?: U64;
 	/**
@@ -3003,7 +3056,11 @@ export interface CreatePolicy {
 
 /** Create secret. Response: [CreateSecretResponse]. */
 export interface CreateSecret {
-	/** The name of the secret */
+	/**
+	 * The name of the secret. It must survive env file syntax.
+	 * So not empty, no `=` or line breaks, and not starting with `#` or
+	 * `export ` (400).
+	 */
 	name: string;
 	/**
 	 * The environment the secret belongs to, by id (the
@@ -3083,11 +3140,17 @@ export interface CreateSecretProvider {
 	 * eg. `https://vault.example.com:8200`.
 	 * For Barbican kind (required), the Key Manager endpoint,
 	 * eg. `https://keymanager.example.com:9311`.
+	 * 
+	 * Endpoints must not carry URL userinfo
+	 * (`scheme://user:password@host`): 400. The credential belongs
+	 * in `credential` / `token_path`. An endpoint is far less
+	 * guarded (it reaches error messages and non-admin reads).
 	 */
 	endpoint: string;
 	/**
 	 * Barbican kind only (required). The Keystone identity endpoint
 	 * used to authenticate, eg. `https://keystone.example.com:5000`.
+	 * No URL userinfo, like `endpoint`.
 	 */
 	auth_endpoint?: string;
 	/**
@@ -3184,6 +3247,10 @@ export interface DeleteDevice {
  * An active key can only be archived while nothing references it;
  * move everything off of it ([RotateEncryptionKey]) first. Archived
  * keys are hidden from listings and not loaded until restored.
+ * The check and the archive share one transaction with the key
+ * row locked, so a write pinning the key cannot slip between
+ * them. It either lands first (and the delete is refused) or
+ * waits for the archive.
  */
 export interface DeleteEncryptionKey {
 	/** The encryption key id */
@@ -3270,7 +3337,8 @@ export interface DeleteNode {
 	/** The node id */
 	id: NodeId;
 	/**
-	 * Move the children of this node to another parent.
+	 * Move the children of this node to another parent (an active
+	 * folder on an active filesystem, else 404).
 	 * Otherwise, all children will be recursively deleted.
 	 */
 	move_children?: U64;
@@ -3456,8 +3524,12 @@ export interface GetActivity {
 	days?: number;
 	/**
 	 * The IANA time zone (`Europe/Berlin`) the days are cut in,
-	 * so the buckets line up with the viewer's calendar.
-	 * Default: `UTC`. An unknown zone is a bad request.
+	 * so the buckets line up with the viewer's calendar. Every day
+	 * of the window is one local calendar day in this zone, days
+	 * the zone's clocks skip over midnight included.
+	 * Surrounding whitespace is trimmed, and a blank value means
+	 * unset. Default: `UTC`. An unknown zone (or an offset outside
+	 * the valid range) is a bad request.
 	 */
 	timezone?: string;
 	/**
@@ -3616,6 +3688,9 @@ export interface GetCountsResponse {
 	/**
 	 * Active files (not folders) across the filesystems the client
 	 * can access.
+	 * 
+	 * Archived files, files under an archived folder
+	 * and everything in an archived filesystem are left out.
 	 */
 	files: number;
 	/** Active secret environments. */
@@ -4574,7 +4649,10 @@ export interface ListLogs {
 	 * An explicit `0` disables pagination, returning all items.
 	 */
 	limit?: number;
-	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	/**
+	 * The zero-indexed page to fetch. Default: `0` (the first page).
+	 * A page past the end of the list comes back empty.
+	 */
 	page?: number;
 	/**
 	 * Sort the results by this column, so ordering stays accurate
@@ -4945,13 +5023,29 @@ export interface ListUsers {
 	sort_desc?: boolean;
 }
 
-/** Move a filesystem node, including between filesystems. Response: [MoveNodeResponse]. */
+/**
+ * Move a filesystem node, including between filesystems. Response: [MoveNodeResponse].
+ * 
+ * A move into another filesystem re-homes the whole subtree
+ * (fresh inodes there) and re-wraps its file data under the
+ * destination filesystem's encryption key, so the destination
+ * reports no rotation remainder (`unrotated_nodes`). A
+ * destination that has no key yet adopts the current default,
+ * like its first file write would.
+ */
 export interface MoveNode {
 	/** The node id */
 	id: NodeId;
-	/** The filesystem ID */
+	/**
+	 * Move the node onto this filesystem. It must exist and not be
+	 * archived (404); passing the node's own filesystem is a plain
+	 * reparent, keeping every inode in the subtree.
+	 */
 	filesystem?: FilesystemId;
-	/** parent inode number, or 1 for filesystem root */
+	/**
+	 * parent inode number, or 1 for filesystem root. Must be an
+	 * active folder on the destination filesystem (404).
+	 */
 	parent?: U64;
 	/** Whether to interpolate secrets into returned file contents */
 	interpolated?: boolean;
@@ -5247,6 +5341,11 @@ export interface RotateEncryptionKeyResponse {
  * Re-encrypt a filesystem provider's stored inline credential
  * with a freshly generated envelope key. No-op for providers
  * without a stored credential. Admin only.
+ * 
+ * Compare-and-swap on the credential it read: an
+ * [UpdateFilesystemProvider] storing a fresh credential in
+ * between makes this fail with 409 rather than reverting it.
+ * Just retry in this case.
  * Response: [RotateFilesystemProviderEnvelopeKeyResponse].
  */
 export interface RotateFilesystemProviderEnvelopeKey {
@@ -5258,6 +5357,11 @@ export interface RotateFilesystemProviderEnvelopeKey {
  * Re-encrypt a key provider's stored inline credential with a
  * freshly generated envelope key. No-op for providers using
  * credential files. Admin only.
+ * 
+ * Compare-and-swap on the credential it read: an
+ * [UpdateKeyProvider] storing a fresh credential in between
+ * makes this fail with 409 rather than reverting it.
+ * Just retry in this case.
  * Response: [RotateKeyProviderEnvelopeKeyResponse].
  */
 export interface RotateKeyProviderEnvelopeKey {
@@ -5289,6 +5393,11 @@ export interface RotateSecretEnvelopeKey {
  * Re-encrypt a secret provider's stored inline credential with a
  * freshly generated envelope key. No-op for providers using
  * `token_path`. Admin only.
+ * 
+ * Compare-and-swap on the credential it read: an
+ * [UpdateSecretProvider] storing a fresh credential in between
+ * makes this fail with 409 rather than reverting it.
+ * Just retry in this case.
  * Response: [RotateSecretProviderEnvelopeKeyResponse].
  */
 export interface RotateSecretProviderEnvelopeKey {
@@ -5517,7 +5626,12 @@ export interface UninitializeEncryptionKeyResponse {
 	removed: boolean;
 }
 
-/** Update an api key. Response: [UpdateApiKeyResponse]. */
+/**
+ * Update an api key. Response: [UpdateApiKeyResponse].
+ * 
+ * The caller must own the api key, or be an admin. A non-admin
+ * updating another user's key is refused (403 Forbidden).
+ */
 export interface UpdateApiKey {
 	/** The api_key ID */
 	id: ApiKeyId;
@@ -5582,6 +5696,12 @@ export interface UpdateEncryptionKey {
 	/**
 	 * Disk kind only. Update the path to the key file
 	 * on the Core host's local disk.
+	 * 
+	 * The file must already exist and hold this key's material
+	 * (it is read and verified against the key's verification
+	 * blob, like a pre-existing file at create time), else 400.
+	 * A typo would otherwise only surface at the next restart as
+	 * a key that no longer loads.
 	 */
 	path?: string;
 	/**
@@ -5679,7 +5799,12 @@ export interface UpdateEnvironmentEnvFileResponse {
 export interface UpdateFilesystem {
 	/** The filesystem ID */
 	id: FilesystemId;
-	/** The name of the filesystem */
+	/**
+	 * The name of the filesystem. Trimmed; it must be a single
+	 * ordinary path component: not empty, not `.` or `..`, and
+	 * without `/` or NUL characters (400) — devices mount it at
+	 * `<mount_root>/<name>`.
+	 */
 	name?: string;
 	/**
 	 * The default checkpointing mode
@@ -5753,7 +5878,11 @@ export interface UpdateFilesystemProvider {
 	id: FilesystemProviderId;
 	/** The name of the filesystem provider */
 	name?: string;
-	/** Update the base URL. */
+	/**
+	 * Update the base URL. Cleartext `http://` and URL userinfo
+	 * (`https://<token>@github.com`) are refused with 400, like at
+	 * create: the token belongs in `credential` / `token_path`.
+	 */
 	endpoint?: string;
 	/**
 	 * Update the automatic sync interval, in seconds
@@ -5792,6 +5921,11 @@ export interface UpdateFilesystemProvider {
  * another encryption key, re-encrypting its envelope key with
  * the new master key. No-op for providers without a stored
  * credential. Admin only.
+ * 
+ * Compare-and-swap on the credential it read. An
+ * [UpdateFilesystemProvider] storing a fresh credential in
+ * between makes this fail with 409 rather than reverting it.
+ * Just retry in this case.
  * Response: [UpdateFilesystemProviderEncryptionKeyResponse].
  */
 export interface UpdateFilesystemProviderEncryptionKey {
@@ -5813,9 +5947,16 @@ export interface UpdateKeyProvider {
 	id: KeyProviderId;
 	/** The name of the key provider */
 	name?: string;
-	/** Update the KMS endpoint. */
+	/**
+	 * Update the KMS endpoint. No URL userinfo
+	 * (`scheme://user:password@host`): 400, the credential belongs
+	 * in `credential` / `token_path`.
+	 */
 	endpoint?: string;
-	/** Barbican kind only. Update the Keystone identity endpoint. */
+	/**
+	 * Barbican kind only. Update the Keystone identity endpoint.
+	 * No URL userinfo, like `endpoint`.
+	 */
 	auth_endpoint?: string;
 	/**
 	 * Update the Keystone application credential id / Vault AppRole
@@ -5872,6 +6013,11 @@ export interface UpdateKeyProvider {
  * local bootstrap key (Disk or Memory kind), re-encrypting its
  * envelope key with the new master key. No-op for providers
  * using credential files. Admin only.
+ * 
+ * Compare-and-swap on the credential it read: an
+ * [UpdateKeyProvider] storing a fresh credential in between
+ * makes this fail with 409 rather than reverting it.
+ * Just retry in this case.
  * Response: [UpdateKeyProviderEncryptionKeyResponse].
  */
 export interface UpdateKeyProviderEncryptionKey {
@@ -5885,9 +6031,16 @@ export interface UpdateKeyProviderEncryptionKey {
 export interface UpdateNode {
 	/** The node id */
 	id: NodeId;
-	/** parent inode number. */
+	/**
+	 * parent inode number. The new parent must be an active folder
+	 * on the node's filesystem (404).
+	 */
 	parent?: U64;
-	/** The name of the node */
+	/**
+	 * The name of the node. Trimmed; it must be a single ordinary
+	 * path component: not empty, not `.` or `..`, and without `/`
+	 * or NUL characters (400).
+	 */
 	name?: string;
 	/**
 	 * The file permission integer.
@@ -5923,7 +6076,11 @@ export interface UpdateNode {
 	environments?: string[];
 }
 
-/** Update a filesystem node's encrypted data. Response: [UpdateNodeDataResponse]. */
+/**
+ * Update a filesystem node's encrypted data. Response: [UpdateNodeDataResponse].
+ * 
+ * Only files hold data: the request is a 400 on a folder.
+ */
 export interface UpdateNodeData {
 	/** The node id */
 	id: NodeId;
@@ -5952,6 +6109,8 @@ export interface UpdateNodeData {
  * Update a filesystem node's encrypted data using bytes + offset.
  * This is more efficient method than sending entire new data for every write.
  * Response: [UpdateNodeDataBytesResponse].
+ * 
+ * Only files hold data: the request is a 400 on a folder.
  */
 export interface UpdateNodeDataBytes {
 	/** The filesystem id */
@@ -6045,7 +6204,11 @@ export interface UpdatePolicy {
 export interface UpdateSecret {
 	/** The secret id */
 	id: SecretId;
-	/** The name of the secret */
+	/**
+	 * The name of the secret. Trimmed, and it must survive env
+	 * file syntax: not empty, no `=` or line breaks, and not
+	 * starting with `#` or `export ` (400).
+	 */
 	name?: string;
 	/**
 	 * Move the secret into this environment, by id (the
@@ -6110,9 +6273,16 @@ export interface UpdateSecretProvider {
 	id: SecretProviderId;
 	/** The name of the secret provider */
 	name?: string;
-	/** Update the remote store endpoint. */
+	/**
+	 * Update the remote store endpoint. No URL userinfo
+	 * (`scheme://user:password@host`): 400, the credential belongs
+	 * in `credential` / `token_path`.
+	 */
 	endpoint?: string;
-	/** Barbican kind only. Update the Keystone identity endpoint. */
+	/**
+	 * Barbican kind only. Update the Keystone identity endpoint.
+	 * No URL userinfo, like `endpoint`.
+	 */
 	auth_endpoint?: string;
 	/**
 	 * Update the Vault AppRole role id / Keystone application
@@ -6150,6 +6320,11 @@ export interface UpdateSecretProvider {
  * Move a secret provider's stored inline credential onto another
  * encryption key, re-encrypting its envelope key with the new
  * master key. No-op for providers using `token_path`. Admin only.
+ * 
+ * Compare-and-swap on the credential it read: an
+ * [UpdateSecretProvider] storing a fresh credential in between
+ * makes this fail with 409 rather than reverting it.
+ * Just retry in this case.
  * Response: [UpdateSecretProviderEncryptionKeyResponse].
  */
 export interface UpdateSecretProviderEncryptionKey {

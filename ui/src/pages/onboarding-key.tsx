@@ -1,5 +1,6 @@
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import ConfirmDelete from "@/components/confirm-delete";
+import GroupMultiSelector from "@/components/group-multi-selector";
 import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
@@ -65,6 +66,17 @@ export default function OnboardingKeyPage() {
   const whitelistChanged =
     whitelist.length !== savedWhitelist.length ||
     whitelist.some((entry, i) => entry !== savedWhitelist[i]);
+  // Same shape for the groups the key hands its devices.
+  const savedGroups = onboardingKey?.groups ?? [];
+  const [groups, setGroups] = useState<string[]>(savedGroups);
+  const savedGroupsKey = savedGroups.join(",");
+  useEffect(
+    () => setGroups(savedGroupsKey ? savedGroupsKey.split(",") : []),
+    [savedGroupsKey],
+  );
+  const groupsChanged =
+    groups.length !== savedGroups.length ||
+    groups.some((entry, i) => entry !== savedGroups[i]);
 
   return (
     <PageGuard
@@ -129,6 +141,30 @@ export default function OnboardingKeyPage() {
               }
               redDisabled
             />
+          </Group>
+
+          <Group>
+            <Text ff="monospace">Groups:</Text>
+
+            <GroupMultiSelector
+              w={550}
+              maw="90vw"
+              value={groups}
+              onChange={setGroups}
+              description="Devices onboarded with this key join these groups, and through them the policies granting access."
+            />
+
+            <ActionIcon
+              onClick={() =>
+                updateOnboardingKey({
+                  id: onboardingKey.id,
+                  groups,
+                })
+              }
+              disabled={!groupsChanged}
+            >
+              <Save size="1rem" />
+            </ActionIcon>
           </Group>
 
           <Group>

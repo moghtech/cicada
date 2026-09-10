@@ -168,6 +168,15 @@ function actorLink(actor: Types.LogActor): string {
   }
 }
 
+const OPERATIONS = new Set<string>(Object.values(Types.LogOperation));
+const TARGET_KINDS = new Set<string>(Object.values(Types.LogTargetKind));
+
+/** Url filters are typed by whoever wrote the link: an unknown
+ * enum value would 400 the whole listing, so it is dropped. */
+function known<T extends string>(values: string[], set: Set<string>): T[] {
+  return values.filter((value) => set.has(value)) as T[];
+}
+
 /** A multi-value filter synced to the url query (`?key=a,b`).
  * Empty means no filter. */
 function useUrlList(key: string): [string[], (values: string[]) => void] {
@@ -270,19 +279,28 @@ export function LogsTable({
     [lockedTarget, filesystems, environments],
   );
 
+  const operationFilter = useMemo(
+    () => known<Types.LogOperation>(operations, OPERATIONS),
+    [operations],
+  );
+  const kindFilter = useMemo(
+    () => known<Types.LogTargetKind>(kinds, TARGET_KINDS),
+    [kinds],
+  );
+
   const { search, setSearch, page, setPage, params, tableSortProps } =
     useListPage({
       tableKey,
       sortKeys: Object.values(Types.LogSortBy),
-      deps: [operations, actors, targets, kinds],
+      deps: [operationFilter, actors, targets, kindFilter],
     });
-  const { data } = useRead(
+  const { data, error } = useRead(
     "ListLogs",
     {
-      operations: operations as Types.LogOperation[],
+      operations: operationFilter,
       actors,
       targets,
-      target_kinds: kinds as Types.LogTargetKind[],
+      target_kinds: kindFilter,
       ...params,
     },
     { placeholderData: keepPreviousData },
@@ -399,7 +417,13 @@ export function LogsTable({
                       </Text>
                     </Group>
                   </Tooltip>
-                  <EnvironmentBadges environments={target.environments} />
+                  <EnvironmentBadges
+                    // Pinned to an environment, every secret row
+                    // would repeat the page's own badge.
+                    environments={target.environments.filter(
+                      (environment) => environment.id !== lockedTarget,
+                    )}
+                  />
                 </Stack>
               );
             },
@@ -531,6 +555,11 @@ export function LogsTable({
 
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
+      {error ? (
+        <Text c="red" fz="sm">
+          Failed to load logs.
+        </Text>
+      ) : null}
       {Table}
     </>
   );

@@ -55,7 +55,9 @@ const FULL_DAY_FORMAT = new Intl.DateTimeFormat(undefined, {
 function ticks(max: number): number[] {
   if (max <= 0) return [0];
   const raw = max / 4;
-  const power = Math.pow(10, Math.floor(Math.log10(raw)));
+  // Counts are integers: never step below 1, or a 1-2 request day
+  // gets a 0.5 step whose last tick sits under the maximum.
+  const power = Math.max(1, Math.pow(10, Math.floor(Math.log10(raw))));
   const step =
     [1, 2, 5, 10].map((m) => m * power).find((s) => s >= raw) ?? power;
   const out = [];
@@ -196,8 +198,7 @@ function Columns({ buckets }: ActivityChartProps) {
             return { series, value, y0, y1 };
           }).filter((s) => s.value > 0);
           const last = segments.length - 1;
-          const labelled =
-            i % every === 0 || (i === buckets.length - 1 && every === 1);
+          const labelled = i % every === 0;
           return (
             <g key={bucket.date}>
               {hover === i && (

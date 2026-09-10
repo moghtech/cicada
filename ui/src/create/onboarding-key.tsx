@@ -171,7 +171,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
       <CidrWhitelistInput
         {...form.getInputProps("cidr_whitelist")}
         label="Source IP whitelist"
-        description="CIDR ranges or ips the key may onboard devices from. Empty allows all ips."
+        description="CIDR ranges or ips the key may onboard devices from; onboarded devices inherit it unless they declare their own. Empty allows all ips."
         key={form.key("cidr_whitelist")}
       />
       <TextInput

@@ -36,7 +36,11 @@ import {
 import { ReactNode, useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
-import { RestoreButton, TimestampRows } from "@/components/record-details";
+import {
+  ArchivedBadge,
+  RestoreButton,
+  TimestampRows,
+} from "@/components/record-details";
 import LogsSection from "@/components/logs-table";
 
 export default function EncryptionKeyPage() {
@@ -152,22 +156,25 @@ export default function EncryptionKeyPage() {
                 : undefined
             }
             action={
-              <ConfirmDelete
-                entityType="Encryption Key"
-                name={encryptionKey?.name ?? "Unknown"}
-                action={archived ? "Permanently Delete" : undefined}
-                note={
-                  archived
-                    ? undefined
-                    : "The key moves to the Archive, where it can be restored or permanently deleted."
-                }
-                onConfirm={async () =>
-                  encryptionKey && deleteEncryptionKey({ id: encryptionKey.id })
-                }
-                loading={deleteEncryptionKeyPending}
-                disabled={usage ? usageTotal(usage) > 0 : true}
-                iconOnly
-              />
+              isAdmin && (
+                <ConfirmDelete
+                  entityType="Encryption Key"
+                  name={encryptionKey?.name ?? "Unknown"}
+                  action={archived ? "Permanently Delete" : undefined}
+                  note={
+                    archived
+                      ? undefined
+                      : "The key moves to the Archive, where it can be restored or permanently deleted."
+                  }
+                  onConfirm={async () =>
+                    encryptionKey &&
+                    deleteEncryptionKey({ id: encryptionKey.id })
+                  }
+                  loading={deleteEncryptionKeyPending}
+                  disabled={usage ? total > 0 : true}
+                  iconOnly
+                />
+              )
             }
           />
 
@@ -434,7 +441,9 @@ function UsageTable<T extends { name: string; archived?: string | null }>({
           {
             header: "Status",
             accessorKey: "archived",
-            cell: ({ row }) => <ArchivedBadge item={row.original} />,
+            cell: ({ row }) => (
+              <ArchivedBadge archived={!!row.original.archived} />
+            ),
           },
         ]}
       />
@@ -532,7 +541,7 @@ function BulkMove({
     onSuccess: (moved) => {
       notifications.show({
         message:
-          `Moved ${moved.filesystems} filesystems and environments, ${moved.nodes} files, ` +
+          `Moved ${moved.filesystems} filesystems, ${moved.environments} environments, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
           `${moved.secret_providers + moved.filesystem_providers} provider credentials ` +
           `and ${moved.key_providers} key provider credentials.`,
@@ -651,17 +660,5 @@ function UsageLink({
       {icon}
       {name}
     </Group>
-  );
-}
-
-function ArchivedBadge({ item }: { item: { archived?: string | null } }) {
-  return item.archived ? (
-    <Badge color="orange" variant="light">
-      Archived
-    </Badge>
-  ) : (
-    <Badge color="green.8" variant="light">
-      Active
-    </Badge>
   );
 }
