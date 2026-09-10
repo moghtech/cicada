@@ -11,7 +11,7 @@ fn ws_session_stands() {
 
   use cicada_client::entities::device::{DeviceId, DeviceRecord};
 
-  use crate::ws::session_stands;
+  use crate::ws::session_still_valid;
 
   let now = chrono::Utc::now();
   let session = DeviceRecord {
@@ -35,7 +35,7 @@ fn ws_session_stands() {
   // Nothing changed: the session stands, from the connection's ip
   // in either spelling (the empty whitelist allows every ip).
   for ip in [TEST_IP, mapped] {
-    assert_eq!(session_stands(&session, &session, ip), Ok(()));
+    assert_eq!(session_still_valid(&session, &session, ip), Ok(()));
   }
 
   let changed = |change: fn(&mut DeviceRecord)| {
@@ -64,7 +64,7 @@ fn ws_session_stands() {
     ),
   ] {
     assert_eq!(
-      session_stands(&fresh, &session, TEST_IP),
+      session_still_valid(&fresh, &session, TEST_IP),
       Err(reason)
     );
   }
@@ -74,7 +74,7 @@ fn ws_session_stands() {
   let narrowed =
     changed(|d| d.cidr_whitelist = vec![String::from("10.1.2.0/24")]);
   for ip in [TEST_IP, mapped] {
-    assert_eq!(session_stands(&narrowed, &session, ip), Ok(()));
+    assert_eq!(session_still_valid(&narrowed, &session, ip), Ok(()));
   }
 }
 
