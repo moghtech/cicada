@@ -578,6 +578,27 @@ dependencies = [
 [[package]]
 name = "cicada_client"
 version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5803d56940497f2caab77b63e259886b28adee36c139690b96e56c67378c9074"
+dependencies = [
+ "async_timing_util",
+ "chrono",
+ "http",
+ "mogh_auth_client",
+ "mogh_error",
+ "mogh_pki",
+ "mogh_resolver",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "strum",
+ "tracing",
+ "typeshare",
+]
+
+[[package]]
+name = "cicada_client"
+version = "0.18.0"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -610,7 +631,7 @@ dependencies = [
  "axum",
  "bcrypt",
  "chrono",
- "cicada_client",
+ "cicada_client 0.18.0",
  "colored",
  "dashmap",
  "data-encoding",
@@ -651,9 +672,23 @@ dependencies = [
 [[package]]
 name = "cicada_loader"
 version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "645ba41c7ca16b8137ef77f67bbcbc4db48897a4fd1caba1ddf90a8894a9f573"
 dependencies = [
  "anyhow",
- "cicada_client",
+ "cicada_client 0.17.0",
+ "envy",
+ "mogh_pki",
+ "serde",
+ "tracing",
+]
+
+[[package]]
+name = "cicada_loader"
+version = "0.18.0"
+dependencies = [
+ "anyhow",
+ "cicada_client 0.18.0",
  "envy",
  "mogh_pki",
  "serde",
@@ -665,7 +700,7 @@ name = "cicada_periphery"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "cicada_client",
+ "cicada_client 0.18.0",
  "colored",
  "dotenvy",
  "envy",
@@ -2026,7 +2061,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c91d8cffac8849493a82233811bd02b2b183b8cf39bf704de0fa0841b737595"
 dependencies = [
  "bstr",
- "hashbrown 0.17.1",
+ "hashbrown 0.16.1",
 ]
 
 [[package]]
@@ -3503,7 +3538,7 @@ version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e00a8ef178db445310219847c4e1e80e42eb1427ca1008fe089b021017e9d14e"
 dependencies = [
- "cicada_loader",
+ "cicada_loader 0.17.0",
  "colored",
  "indexmap 2.14.2",
  "regex",
