@@ -86,6 +86,20 @@ async fn active_provider(
 }
 
 impl Resolve<WriteArgs> for CreateSecretMapping {
+  #[instrument(
+    "CreateSecretMapping",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_mapping = self.name,
+      environment = self.environment.0,
+      provider = self.provider.0,
+      position = self.position,
+      mode = ?self.mode,
+      path = self.path,
+      field = self.field,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -153,6 +167,21 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
 //
 
 impl Resolve<WriteArgs> for UpdateSecretMapping {
+  #[instrument(
+    "UpdateSecretMapping",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_mapping = self.id.0,
+      name = self.name,
+      environment = super::span::id(&self.environment),
+      provider = super::span::id(&self.provider),
+      position = self.position,
+      mode = ?self.mode,
+      path = self.path,
+      field = self.field,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -198,6 +227,14 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
 //
 
 impl Resolve<WriteArgs> for TestSecretMapping {
+  #[instrument(
+    "TestSecretMapping",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_mapping = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -223,6 +260,14 @@ impl Resolve<WriteArgs> for TestSecretMapping {
 //
 
 impl Resolve<WriteArgs> for DeleteSecretMapping {
+  #[instrument(
+    "DeleteSecretMapping",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_mapping = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -238,6 +283,14 @@ impl Resolve<WriteArgs> for DeleteSecretMapping {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteSecretMappings {
+  #[instrument(
+    "BatchDeleteSecretMappings",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

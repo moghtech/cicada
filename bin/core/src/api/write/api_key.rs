@@ -45,6 +45,17 @@ async fn ensure_api_key_permission(
 //
 
 impl Resolve<WriteArgs> for UpdateApiKey {
+  #[instrument(
+    "UpdateApiKey",
+    skip_all,
+    fields(
+      operator = %client,
+      api_key = self.id.0,
+      name = self.name,
+      enabled = self.enabled,
+      cidr_whitelist = ?self.cidr_whitelist,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -61,6 +72,14 @@ impl Resolve<WriteArgs> for UpdateApiKey {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteApiKeys {
+  #[instrument(
+    "BatchDeleteApiKeys",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

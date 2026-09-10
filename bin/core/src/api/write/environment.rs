@@ -37,6 +37,16 @@ fn validate_environment_name(
 }
 
 impl Resolve<WriteArgs> for CreateEnvironment {
+  #[instrument(
+    "CreateEnvironment",
+    skip_all,
+    fields(
+      operator = %client,
+      environment = self.name,
+      description = self.description,
+      encryption_key = super::span::id(&self.encryption_key),
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -74,6 +84,17 @@ impl Resolve<WriteArgs> for CreateEnvironment {
 //
 
 impl Resolve<WriteArgs> for UpdateEnvironment {
+  #[instrument(
+    "UpdateEnvironment",
+    skip_all,
+    fields(
+      operator = %client,
+      environment = self.id.0,
+      name = self.name,
+      description = self.description,
+      encryption_key = super::span::id(&self.encryption_key),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -118,6 +139,14 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
 //
 
 impl Resolve<WriteArgs> for DeleteEnvironment {
+  #[instrument(
+    "DeleteEnvironment",
+    skip_all,
+    fields(
+      operator = %client,
+      environment = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -130,6 +159,14 @@ impl Resolve<WriteArgs> for DeleteEnvironment {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteEnvironments {
+  #[instrument(
+    "BatchDeleteEnvironments",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -142,6 +179,14 @@ impl Resolve<WriteArgs> for BatchDeleteEnvironments {
 //
 
 impl Resolve<WriteArgs> for RestoreEnvironment {
+  #[instrument(
+    "RestoreEnvironment",
+    skip_all,
+    fields(
+      operator = %client,
+      environment = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -154,6 +199,14 @@ impl Resolve<WriteArgs> for RestoreEnvironment {
 //
 
 impl Resolve<WriteArgs> for BatchRestoreEnvironments {
+  #[instrument(
+    "BatchRestoreEnvironments",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

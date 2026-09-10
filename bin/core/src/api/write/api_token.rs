@@ -17,6 +17,15 @@ use crate::{
 };
 
 impl Resolve<WriteArgs> for CreateApiToken {
+  #[instrument(
+    "CreateApiToken",
+    skip_all,
+    fields(
+      operator = %client,
+      name = self.name,
+      ttl_seconds = self.ttl_seconds,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs {
@@ -69,9 +78,17 @@ fn session(
 }
 
 impl Resolve<WriteArgs> for RenewApiToken {
+  #[instrument(
+    "RenewApiToken",
+    skip_all,
+    fields(
+      operator = %client,
+      increment_seconds = self.increment_seconds,
+    )
+  )]
   async fn resolve(
     self,
-    WriteArgs { token, .. }: &WriteArgs,
+    WriteArgs { client, token, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let session = session(token)?;
     let expires =
@@ -86,9 +103,16 @@ impl Resolve<WriteArgs> for RenewApiToken {
 //
 
 impl Resolve<WriteArgs> for RevokeApiToken {
+  #[instrument(
+    "RevokeApiToken",
+    skip_all,
+    fields(
+      operator = %client,
+    )
+  )]
   async fn resolve(
     self,
-    WriteArgs { token, .. }: &WriteArgs,
+    WriteArgs { client, token, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     revoke_api_token(session(token)?).await?;
     Ok(NoData {})

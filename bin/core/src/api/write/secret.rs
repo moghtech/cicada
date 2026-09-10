@@ -61,6 +61,17 @@ async fn environment_write_key(
 }
 
 impl Resolve<WriteArgs> for CreateSecret {
+  #[instrument(
+    "CreateSecret",
+    skip_all,
+    fields(
+      operator = %client,
+      secret = self.name,
+      environment = self.environment.0,
+      description = self.description,
+      checkpoint_name = self.checkpoint_name,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -122,6 +133,17 @@ impl Resolve<WriteArgs> for CreateSecret {
 //
 
 impl Resolve<WriteArgs> for UpdateSecret {
+  #[instrument(
+    "UpdateSecret",
+    skip_all,
+    fields(
+      operator = %client,
+      secret = self.id.0,
+      name = self.name,
+      environment = super::span::id(&self.environment),
+      description = self.description,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -177,6 +199,15 @@ impl Resolve<WriteArgs> for UpdateSecret {
 //
 
 impl Resolve<WriteArgs> for UpdateSecretData {
+  #[instrument(
+    "UpdateSecretData",
+    skip_all,
+    fields(
+      operator = %client,
+      secret = self.id.0,
+      checkpoint_name = self.checkpoint_name,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -229,6 +260,15 @@ impl Resolve<WriteArgs> for UpdateSecretData {
 //
 
 impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
+  #[instrument(
+    "UpdateEnvironmentEnvFile",
+    skip_all,
+    fields(
+      operator = %client,
+      environment = self.environment.0,
+      delete_unlisted = self.delete_unlisted,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -475,6 +515,14 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
 //
 
 impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
+  #[instrument(
+    "RotateSecretEnvelopeKey",
+    skip_all,
+    fields(
+      operator = %client,
+      secret = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -514,6 +562,14 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
 //
 
 impl Resolve<WriteArgs> for DeleteSecret {
+  #[instrument(
+    "DeleteSecret",
+    skip_all,
+    fields(
+      operator = %client,
+      secret = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -533,6 +589,14 @@ impl Resolve<WriteArgs> for DeleteSecret {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteSecrets {
+  #[instrument(
+    "BatchDeleteSecrets",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -580,6 +644,14 @@ async fn permitted_secret_ids(
 //
 
 impl Resolve<WriteArgs> for RestoreSecret {
+  #[instrument(
+    "RestoreSecret",
+    skip_all,
+    fields(
+      operator = %client,
+      secret = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -599,6 +671,14 @@ impl Resolve<WriteArgs> for RestoreSecret {
 //
 
 impl Resolve<WriteArgs> for BatchRestoreSecrets {
+  #[instrument(
+    "BatchRestoreSecrets",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

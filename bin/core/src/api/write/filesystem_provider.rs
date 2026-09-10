@@ -58,6 +58,20 @@ fn ensure_endpoint_not_http(
 }
 
 impl Resolve<WriteArgs> for CreateFilesystemProvider {
+  #[instrument(
+    "CreateFilesystemProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem_provider = self.name,
+      kind = ?self.kind,
+      endpoint = self.endpoint,
+      poll_interval_secs = self.poll_interval_secs,
+      inline_credential = self.credential.is_some(),
+      encryption_key = super::span::id(&self.encryption_key),
+      token_path = self.token_path,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -139,6 +153,21 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
 //
 
 impl Resolve<WriteArgs> for UpdateFilesystemProvider {
+  #[instrument(
+    "UpdateFilesystemProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem_provider = self.id.0,
+      name = self.name,
+      endpoint = self.endpoint,
+      poll_interval_secs = self.poll_interval_secs,
+      credential_updated = self.credential.is_some(),
+      clear_credential = self.clear_credential,
+      encryption_key = super::span::id(&self.encryption_key),
+      token_path = self.token_path,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -269,6 +298,15 @@ pub(crate) async fn store_moved_credential(
 }
 
 impl Resolve<WriteArgs> for UpdateFilesystemProviderEncryptionKey {
+  #[instrument(
+    "UpdateFilesystemProviderEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem_provider = self.id.0,
+      encryption_key = self.encryption_key.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -311,6 +349,14 @@ impl Resolve<WriteArgs> for UpdateFilesystemProviderEncryptionKey {
 //
 
 impl Resolve<WriteArgs> for RotateFilesystemProviderEnvelopeKey {
+  #[instrument(
+    "RotateFilesystemProviderEnvelopeKey",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -349,6 +395,14 @@ impl Resolve<WriteArgs> for RotateFilesystemProviderEnvelopeKey {
 //
 
 impl Resolve<WriteArgs> for RefreshFilesystemProvider {
+  #[instrument(
+    "RefreshFilesystemProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -381,6 +435,15 @@ impl Resolve<WriteArgs> for RefreshFilesystemProvider {
 //
 
 impl Resolve<WriteArgs> for TestFilesystemProvider {
+  #[instrument(
+    "TestFilesystemProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem_provider = self.id.0,
+      repo = self.repo,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -407,6 +470,14 @@ impl Resolve<WriteArgs> for TestFilesystemProvider {
 //
 
 impl Resolve<WriteArgs> for DeleteFilesystemProvider {
+  #[instrument(
+    "DeleteFilesystemProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -441,6 +512,14 @@ impl Resolve<WriteArgs> for DeleteFilesystemProvider {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteFilesystemProviders {
+  #[instrument(
+    "BatchDeleteFilesystemProviders",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -479,6 +558,14 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystemProviders {
 //
 
 impl Resolve<WriteArgs> for RestoreFilesystemProvider {
+  #[instrument(
+    "RestoreFilesystemProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -492,6 +579,14 @@ impl Resolve<WriteArgs> for RestoreFilesystemProvider {
 //
 
 impl Resolve<WriteArgs> for BatchRestoreFilesystemProviders {
+  #[instrument(
+    "BatchRestoreFilesystemProviders",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

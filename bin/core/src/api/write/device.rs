@@ -17,6 +17,17 @@ use crate::{
 };
 
 impl Resolve<WriteArgs> for CreateDevice {
+  #[instrument(
+    "CreateDevice",
+    skip_all,
+    fields(
+      operator = %client,
+      device = self.name,
+      enabled = self.enabled,
+      groups = self.groups.join(","),
+      cidr_whitelist = ?self.cidr_whitelist,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, ip, .. }: &WriteArgs,
@@ -67,6 +78,18 @@ impl Resolve<WriteArgs> for CreateDevice {
 //
 
 impl Resolve<WriteArgs> for UpdateDevice {
+  #[instrument(
+    "UpdateDevice",
+    skip_all,
+    fields(
+      operator = %client,
+      device = self.id.0,
+      name = self.name,
+      enabled = self.enabled,
+      groups = ?self.groups,
+      cidr_whitelist = ?self.cidr_whitelist,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -88,6 +111,14 @@ impl Resolve<WriteArgs> for UpdateDevice {
 //
 
 impl Resolve<WriteArgs> for DeleteDevice {
+  #[instrument(
+    "DeleteDevice",
+    skip_all,
+    fields(
+      operator = %client,
+      device = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -100,6 +131,14 @@ impl Resolve<WriteArgs> for DeleteDevice {
 }
 
 impl Resolve<WriteArgs> for BatchDeleteDevices {
+  #[instrument(
+    "BatchDeleteDevices",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -117,6 +156,15 @@ impl Resolve<WriteArgs> for BatchDeleteDevices {
 //
 
 impl Resolve<WriteArgs> for SendDeviceCommand {
+  #[instrument(
+    "SendDeviceCommand",
+    skip_all,
+    fields(
+      operator = %client,
+      device = self.device.0,
+      command = ?self.command,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

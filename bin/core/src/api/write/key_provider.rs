@@ -201,6 +201,24 @@ async fn encrypt_credential(
 }
 
 impl Resolve<WriteArgs> for CreateKeyProvider {
+  #[instrument(
+    "CreateKeyProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      key_provider = self.name,
+      kind = ?self.kind,
+      endpoint = self.endpoint,
+      auth_endpoint = self.auth_endpoint,
+      kms_id = self.kms_id,
+      inline_credential = self.credential.is_some(),
+      inline_certificate = self.certificate.is_some(),
+      encryption_key = super::span::id(&self.encryption_key),
+      token_path = self.token_path,
+      certificate_path = self.certificate_path,
+      certificate_key_path = self.certificate_key_path,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -358,6 +376,23 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
 //
 
 impl Resolve<WriteArgs> for UpdateKeyProvider {
+  #[instrument(
+    "UpdateKeyProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      key_provider = self.id.0,
+      name = self.name,
+      endpoint = self.endpoint,
+      auth_endpoint = self.auth_endpoint,
+      credential_updated = self.credential.is_some(),
+      certificate_updated = self.certificate.is_some(),
+      encryption_key = super::span::id(&self.encryption_key),
+      token_path = self.token_path,
+      certificate_path = self.certificate_path,
+      certificate_key_path = self.certificate_key_path,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -533,6 +568,15 @@ pub(crate) async fn store_moved_credential(
 }
 
 impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
+  #[instrument(
+    "UpdateKeyProviderEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      key_provider = self.id.0,
+      encryption_key = self.encryption_key.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -575,6 +619,14 @@ impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
 //
 
 impl Resolve<WriteArgs> for RotateKeyProviderEnvelopeKey {
+  #[instrument(
+    "RotateKeyProviderEnvelopeKey",
+    skip_all,
+    fields(
+      operator = %client,
+      key_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -611,6 +663,14 @@ impl Resolve<WriteArgs> for RotateKeyProviderEnvelopeKey {
 //
 
 impl Resolve<WriteArgs> for TestKeyProvider {
+  #[instrument(
+    "TestKeyProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      key_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -654,6 +714,14 @@ async fn ensure_not_in_use(
 }
 
 impl Resolve<WriteArgs> for DeleteKeyProvider {
+  #[instrument(
+    "DeleteKeyProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      key_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -667,6 +735,14 @@ impl Resolve<WriteArgs> for DeleteKeyProvider {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteKeyProviders {
+  #[instrument(
+    "BatchDeleteKeyProviders",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -682,6 +758,14 @@ impl Resolve<WriteArgs> for BatchDeleteKeyProviders {
 //
 
 impl Resolve<WriteArgs> for RestoreKeyProvider {
+  #[instrument(
+    "RestoreKeyProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      key_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -694,6 +778,14 @@ impl Resolve<WriteArgs> for RestoreKeyProvider {
 //
 
 impl Resolve<WriteArgs> for BatchRestoreKeyProviders {
+  #[instrument(
+    "BatchRestoreKeyProviders",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

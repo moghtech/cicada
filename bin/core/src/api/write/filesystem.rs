@@ -102,6 +102,21 @@ async fn source_change_guards(
 }
 
 impl Resolve<WriteArgs> for CreateFilesystem {
+  #[instrument(
+    "CreateFilesystem",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem = self.name,
+      checkpointing = ?self.checkpointing,
+      interpolation = ?self.interpolation,
+      encryption_key = super::span::id(&self.encryption_key),
+      provider = super::span::id(&self.provider),
+      repo = self.repo,
+      git_ref = self.git_ref,
+      subpath = self.subpath,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -165,6 +180,23 @@ impl Resolve<WriteArgs> for CreateFilesystem {
 //
 
 impl Resolve<WriteArgs> for UpdateFilesystem {
+  #[instrument(
+    "UpdateFilesystem",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem = self.id.0,
+      name = self.name,
+      checkpointing = ?self.checkpointing,
+      interpolation = ?self.interpolation,
+      encryption_key = super::span::id(&self.encryption_key),
+      provider = super::span::id(&self.provider),
+      repo = self.repo,
+      git_ref = self.git_ref,
+      subpath = self.subpath,
+      clear_source = self.clear_source,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -341,6 +373,14 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
 //
 
 impl Resolve<WriteArgs> for RefreshFilesystem {
+  #[instrument(
+    "RefreshFilesystem",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -361,6 +401,14 @@ impl Resolve<WriteArgs> for RefreshFilesystem {
 //
 
 impl Resolve<WriteArgs> for DeleteFilesystem {
+  #[instrument(
+    "DeleteFilesystem",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -378,6 +426,14 @@ impl Resolve<WriteArgs> for DeleteFilesystem {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteFilesystems {
+  #[instrument(
+    "BatchDeleteFilesystems",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -390,6 +446,14 @@ impl Resolve<WriteArgs> for BatchDeleteFilesystems {
 //
 
 impl Resolve<WriteArgs> for RestoreFilesystem {
+  #[instrument(
+    "RestoreFilesystem",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -407,6 +471,14 @@ impl Resolve<WriteArgs> for RestoreFilesystem {
 //
 
 impl Resolve<WriteArgs> for BatchRestoreFilesystems {
+  #[instrument(
+    "BatchRestoreFilesystems",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

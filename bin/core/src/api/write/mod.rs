@@ -57,6 +57,34 @@ pub struct WriteArgs {
   pub(crate) token: Option<TokenSession>,
 }
 
+/// Span field helpers for the handlers' `#[instrument]` fields:
+/// resource ids as their bare strings (the id newtypes have no
+/// Display) and id batches comma-joined. Every handler lists its
+/// fields explicitly under `skip_all`, so request fields carrying
+/// secret material (data, credentials, keys, passwords) never
+/// reach the span.
+pub(crate) mod span {
+  use cicada_client::entities::typeid::ResourceId;
+
+  pub(crate) fn id(id: &Option<impl ResourceId>) -> Option<&str> {
+    id.as_ref().map(ResourceId::id_str)
+  }
+
+  pub(crate) fn ids(ids: &[impl ResourceId]) -> String {
+    ids
+      .iter()
+      .map(ResourceId::id_str)
+      .collect::<Vec<_>>()
+      .join(",")
+  }
+
+  pub(crate) fn opt_ids(
+    list: &Option<Vec<impl ResourceId>>,
+  ) -> Option<String> {
+    list.as_deref().map(ids)
+  }
+}
+
 /// Trim an optional request string, mapping whitespace-only to
 /// None. Shared by the write handlers' field normalization.
 pub(crate) fn trimmed(field: Option<String>) -> Option<String> {

@@ -17,6 +17,16 @@ use crate::{
 //
 
 impl Resolve<WriteArgs> for UpdateCheckpoint {
+  #[instrument(
+    "UpdateCheckpoint",
+    skip_all,
+    fields(
+      operator = %client,
+      checkpoint = self.id.0,
+      name = self.name,
+      description = self.description,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -31,6 +41,15 @@ impl Resolve<WriteArgs> for UpdateCheckpoint {
 //
 
 impl Resolve<WriteArgs> for UpdateCheckpointEncryptionKey {
+  #[instrument(
+    "UpdateCheckpointEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      checkpoint = self.id.0,
+      encryption_key = self.encryption_key.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -59,6 +78,14 @@ impl Resolve<WriteArgs> for UpdateCheckpointEncryptionKey {
 //
 
 impl Resolve<WriteArgs> for RotateCheckpointEnvelopeKey {
+  #[instrument(
+    "RotateCheckpointEnvelopeKey",
+    skip_all,
+    fields(
+      operator = %client,
+      checkpoint = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -86,6 +113,14 @@ impl Resolve<WriteArgs> for RotateCheckpointEnvelopeKey {
 //
 
 impl Resolve<WriteArgs> for DeleteCheckpoint {
+  #[instrument(
+    "DeleteCheckpoint",
+    skip_all,
+    fields(
+      operator = %client,
+      checkpoint = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -100,6 +135,14 @@ impl Resolve<WriteArgs> for DeleteCheckpoint {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteCheckpoints {
+  #[instrument(
+    "BatchDeleteCheckpoints",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

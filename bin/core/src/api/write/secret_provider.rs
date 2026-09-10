@@ -67,6 +67,21 @@ fn validate_kind_config(
 use super::credential_encryption_key;
 
 impl Resolve<WriteArgs> for CreateSecretProvider {
+  #[instrument(
+    "CreateSecretProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_provider = self.name,
+      kind = ?self.kind,
+      endpoint = self.endpoint,
+      auth_endpoint = self.auth_endpoint,
+      inline_credential = self.credential.is_some(),
+      encryption_key = super::span::id(&self.encryption_key),
+      token_path = self.token_path,
+      cache_ttl_secs = self.cache_ttl_secs,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -193,6 +208,21 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
 //
 
 impl Resolve<WriteArgs> for UpdateSecretProvider {
+  #[instrument(
+    "UpdateSecretProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_provider = self.id.0,
+      name = self.name,
+      endpoint = self.endpoint,
+      auth_endpoint = self.auth_endpoint,
+      credential_updated = self.credential.is_some(),
+      encryption_key = super::span::id(&self.encryption_key),
+      token_path = self.token_path,
+      cache_ttl_secs = self.cache_ttl_secs,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -329,6 +359,15 @@ pub(crate) async fn store_moved_credential(
 }
 
 impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
+  #[instrument(
+    "UpdateSecretProviderEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_provider = self.id.0,
+      encryption_key = self.encryption_key.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -372,6 +411,14 @@ impl Resolve<WriteArgs> for UpdateSecretProviderEncryptionKey {
 //
 
 impl Resolve<WriteArgs> for RotateSecretProviderEnvelopeKey {
+  #[instrument(
+    "RotateSecretProviderEnvelopeKey",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -411,6 +458,14 @@ impl Resolve<WriteArgs> for RotateSecretProviderEnvelopeKey {
 //
 
 impl Resolve<WriteArgs> for TestSecretProvider {
+  #[instrument(
+    "TestSecretProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -431,6 +486,14 @@ impl Resolve<WriteArgs> for TestSecretProvider {
 //
 
 impl Resolve<WriteArgs> for DeleteSecretProvider {
+  #[instrument(
+    "DeleteSecretProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -446,6 +509,14 @@ impl Resolve<WriteArgs> for DeleteSecretProvider {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteSecretProviders {
+  #[instrument(
+    "BatchDeleteSecretProviders",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -463,6 +534,14 @@ impl Resolve<WriteArgs> for BatchDeleteSecretProviders {
 //
 
 impl Resolve<WriteArgs> for RestoreSecretProvider {
+  #[instrument(
+    "RestoreSecretProvider",
+    skip_all,
+    fields(
+      operator = %client,
+      secret_provider = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -480,6 +559,14 @@ impl Resolve<WriteArgs> for RestoreSecretProvider {
 //
 
 impl Resolve<WriteArgs> for BatchRestoreSecretProviders {
+  #[instrument(
+    "BatchRestoreSecretProviders",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

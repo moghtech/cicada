@@ -20,6 +20,18 @@ use crate::{
 };
 
 impl Resolve<WriteArgs> for CreateOnboardingKey {
+  #[instrument(
+    "CreateOnboardingKey",
+    skip_all,
+    fields(
+      operator = %client,
+      onboarding_key = self.name,
+      enabled = self.enabled,
+      expires = self.expires,
+      groups = ?self.groups,
+      cidr_whitelist = ?self.cidr_whitelist,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -84,6 +96,18 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
 //
 
 impl Resolve<WriteArgs> for UpdateOnboardingKey {
+  #[instrument(
+    "UpdateOnboardingKey",
+    skip_all,
+    fields(
+      operator = %client,
+      onboarding_key = self.id.0,
+      name = self.name,
+      enabled = self.enabled,
+      groups = ?self.groups,
+      cidr_whitelist = ?self.cidr_whitelist,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -100,6 +124,14 @@ impl Resolve<WriteArgs> for UpdateOnboardingKey {
 //
 
 impl Resolve<WriteArgs> for DeleteOnboardingKey {
+  #[instrument(
+    "DeleteOnboardingKey",
+    skip_all,
+    fields(
+      operator = %client,
+      onboarding_key = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -110,6 +142,14 @@ impl Resolve<WriteArgs> for DeleteOnboardingKey {
 }
 
 impl Resolve<WriteArgs> for BatchDeleteOnboardingKeys {
+  #[instrument(
+    "BatchDeleteOnboardingKeys",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

@@ -52,6 +52,19 @@ fn ensure_can_grant_flags(
 }
 
 impl Resolve<WriteArgs> for CreateUser {
+  #[instrument(
+    "CreateUser",
+    skip_all,
+    fields(
+      operator = %client,
+      username = self.username,
+      enabled = self.enabled,
+      groups = ?self.groups,
+      admin = self.admin,
+      super_admin = self.super_admin,
+      cidr_whitelist = ?self.cidr_whitelist,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -97,6 +110,20 @@ impl Resolve<WriteArgs> for CreateUser {
 //
 
 impl Resolve<WriteArgs> for UpdateUser {
+  #[instrument(
+    "UpdateUser",
+    skip_all,
+    fields(
+      operator = %client,
+      user = self.id.0,
+      username = self.username,
+      enabled = self.enabled,
+      groups = ?self.groups,
+      admin = self.admin,
+      super_admin = self.super_admin,
+      cidr_whitelist = ?self.cidr_whitelist,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, ip, .. }: &WriteArgs,
@@ -161,6 +188,14 @@ impl Resolve<WriteArgs> for UpdateUser {
 //
 
 impl Resolve<WriteArgs> for DeleteUser {
+  #[instrument(
+    "DeleteUser",
+    skip_all,
+    fields(
+      operator = %client,
+      user = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -183,6 +218,14 @@ impl Resolve<WriteArgs> for DeleteUser {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteUsers {
+  #[instrument(
+    "BatchDeleteUsers",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

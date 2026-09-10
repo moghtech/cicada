@@ -75,6 +75,24 @@ async fn filesystem_write_key(
 }
 
 impl Resolve<WriteArgs> for CreateNode {
+  #[instrument(
+    "CreateNode",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem = self.filesystem.0,
+      parent = self.parent,
+      node = self.name,
+      kind = ?self.kind,
+      perm = self.perm,
+      checkpointing = ?self.checkpointing,
+      interpolation = ?self.interpolation,
+      checkpoint = self.checkpoint,
+      checkpoint_name = self.checkpoint_name,
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -168,6 +186,21 @@ impl Resolve<WriteArgs> for CreateNode {
 //
 
 impl Resolve<WriteArgs> for UpdateNode {
+  #[instrument(
+    "UpdateNode",
+    skip_all,
+    fields(
+      operator = %client,
+      node = self.id.0,
+      parent = self.parent,
+      name = self.name,
+      perm = self.perm,
+      checkpointing = ?self.checkpointing,
+      interpolation = ?self.interpolation,
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -205,6 +238,18 @@ impl Resolve<WriteArgs> for UpdateNode {
 //
 
 impl Resolve<WriteArgs> for UpdateNodeData {
+  #[instrument(
+    "UpdateNodeData",
+    skip_all,
+    fields(
+      operator = %client,
+      node = self.id.0,
+      checkpoint = self.checkpoint,
+      checkpoint_name = self.checkpoint_name,
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -282,6 +327,22 @@ impl Resolve<WriteArgs> for UpdateNodeData {
 //
 
 impl Resolve<WriteArgs> for UpdateNodeDataBytes {
+  #[instrument(
+    "UpdateNodeDataBytes",
+    level = "debug",
+    skip_all,
+    fields(
+      operator = %client,
+      filesystem = self.filesystem.0,
+      inode = self.inode,
+      offset = self.offset,
+      len = self.data.len(),
+      checkpoint = self.checkpoint,
+      checkpoint_name = self.checkpoint_name,
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -393,6 +454,16 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
 //
 
 impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
+  #[instrument(
+    "RotateNodeEnvelopeKey",
+    skip_all,
+    fields(
+      operator = %client,
+      node = self.id.0,
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -438,6 +509,18 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
 //
 
 impl Resolve<WriteArgs> for MoveNode {
+  #[instrument(
+    "MoveNode",
+    skip_all,
+    fields(
+      operator = %client,
+      node = self.id.0,
+      filesystem = super::span::id(&self.filesystem),
+      parent = self.parent,
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -518,6 +601,17 @@ async fn rekey_moved_subtree(
 //
 
 impl Resolve<WriteArgs> for DeleteNode {
+  #[instrument(
+    "DeleteNode",
+    skip_all,
+    fields(
+      operator = %client,
+      node = self.id.0,
+      move_children = self.move_children,
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -554,6 +648,16 @@ impl Resolve<WriteArgs> for DeleteNode {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteNodes {
+  #[instrument(
+    "BatchDeleteNodes",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -596,6 +700,16 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
 //
 
 impl Resolve<WriteArgs> for RestoreNode {
+  #[instrument(
+    "RestoreNode",
+    skip_all,
+    fields(
+      operator = %client,
+      node = self.id.0,
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -626,6 +740,16 @@ impl Resolve<WriteArgs> for RestoreNode {
 //
 
 impl Resolve<WriteArgs> for BatchRestoreNodes {
+  #[instrument(
+    "BatchRestoreNodes",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+      interpolated = self.interpolated,
+      environments = self.environments.join(","),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -691,6 +815,16 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
 //
 
 impl Resolve<WriteArgs> for CopyNode {
+  #[instrument(
+    "CopyNode",
+    skip_all,
+    fields(
+      operator = %client,
+      node = self.name,
+      copy_node = self.id.0,
+      parent = self.parent,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,

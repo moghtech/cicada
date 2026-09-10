@@ -73,6 +73,20 @@ async fn key_provider_for_kind(
 }
 
 impl Resolve<WriteArgs> for CreateEncryptionKey {
+  #[instrument(
+    "CreateEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      encryption_key = self.name,
+      kind = ?self.kind,
+      path = self.path,
+      provider = super::span::id(&self.provider),
+      key_id = self.key_id,
+      is_default = self.default,
+      cipher = ?self.cipher,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -357,6 +371,19 @@ async fn write_key_file(
 //
 
 impl Resolve<WriteArgs> for UpdateEncryptionKey {
+  #[instrument(
+    "UpdateEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      encryption_key = self.id.0,
+      name = self.name,
+      path = self.path,
+      provider = super::span::id(&self.provider),
+      is_default = self.default,
+      cipher = ?self.cipher,
+    )
+  )]
   async fn resolve(
     mut self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -420,6 +447,14 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
 //
 
 impl Resolve<WriteArgs> for InitializeEncryptionKey {
+  #[instrument(
+    "InitializeEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      encryption_key = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -478,6 +513,14 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
 //
 
 impl Resolve<WriteArgs> for UninitializeEncryptionKey {
+  #[instrument(
+    "UninitializeEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      encryption_key = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -492,6 +535,15 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
 //
 
 impl Resolve<WriteArgs> for RotateEncryptionKey {
+  #[instrument(
+    "RotateEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      from = self.from.0,
+      to = self.to.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -574,6 +626,14 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
 /// Purging an archived key needs no check, the database restricts
 /// the delete while referenced.
 impl Resolve<WriteArgs> for DeleteEncryptionKey {
+  #[instrument(
+    "DeleteEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      encryption_key = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -596,6 +656,14 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
 //
 
 impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
+  #[instrument(
+    "BatchDeleteEncryptionKeys",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -620,6 +688,14 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
 //
 
 impl Resolve<WriteArgs> for RestoreEncryptionKey {
+  #[instrument(
+    "RestoreEncryptionKey",
+    skip_all,
+    fields(
+      operator = %client,
+      encryption_key = self.id.0,
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
@@ -678,6 +754,14 @@ async fn initialize_restored_key(restored: &EncryptionKeyRecord) {
 //
 
 impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
+  #[instrument(
+    "BatchRestoreEncryptionKeys",
+    skip_all,
+    fields(
+      operator = %client,
+      ids = super::span::ids(&self.ids),
+    )
+  )]
   async fn resolve(
     self,
     WriteArgs { client, .. }: &WriteArgs,
