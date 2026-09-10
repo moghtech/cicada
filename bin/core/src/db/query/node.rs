@@ -259,12 +259,21 @@ pub async fn create_node(
   body: CreateNodeQuery,
 ) -> mogh_error::Result<NodeRecord> {
   let filesystem = id_uuid(&body.filesystem)?;
-  // The parent gets the same validation as a reparent: a node
-  // created under a missing inode, a file, or an archived folder
-  // would be unreachable from every root walk.
-  ensure_active_folder_destination(filesystem, body.parent as i64)
-    .await?;
-  let inode = allocate_inode(filesystem, pool()).await?;
+  // The destination gets the same validation as a reparent, in the
+  // insert's own transaction: a node created on an archived
+  // filesystem, or under a missing inode, a file or an archived
+  // folder, would be unreachable from every root walk.
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+  ensure_active_folder_destination(
+    &mut tx,
+    filesystem,
+    body.parent as i64,
+  )
+  .await?;
+  let inode = allocate_inode(filesystem, &mut *tx).await?;
   let mut insert = InsertBuilder::new("nodes");
   set_fields!(insert, body: {
     filesystem => filesystem,
@@ -286,11 +295,15 @@ pub async fn create_node(
       .as_ref()
       .to_string(),
   });
-  insert
-    .fetch_created(pool())
+  let created = insert
+    .fetch_created(&mut *tx)
     .await
     .context("Failed to create Node on database")
-    .map(|row| node_record(&row))?
+    .map(|row| node_record(&row))??;
+  tx.commit()
+    .await
+    .context("Failed to commit node create transaction")?;
+  Ok(created)
 }
 
 pub async fn update_node(
@@ -298,14 +311,24 @@ pub async fn update_node(
   node: &NodeListItem,
 ) -> mogh_error::Result<NodeRecord> {
   // Reparenting through UpdateNode gets the same destination
-  // validation as MoveNode: an unchecked parent write can cycle or
-  // orphan the subtree, making it invisible to every root walk.
+  // validation as MoveNode, in the update's own transaction: an
+  // unchecked parent write can cycle or orphan the subtree, making
+  // it invisible to every root walk.
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
   if let Some(parent) = body.parent {
     let filesystem = id_uuid(&node.filesystem)?;
-    ensure_active_folder_destination(filesystem, parent as i64)
-      .await?;
+    ensure_active_folder_destination(
+      &mut tx,
+      filesystem,
+      parent as i64,
+    )
+    .await?;
     if matches!(node.kind, NodeKind::Folder) {
       ensure_no_reparent_cycle(
+        &mut tx,
         filesystem,
         node.inode as i64,
         parent as i64,
@@ -321,14 +344,18 @@ pub async fn update_node(
     checkpointing => body.checkpointing.map(|c| c.as_ref().to_string()),
     interpolation => body.interpolation.map(|i| i.as_ref().to_string()),
   });
-  update
-    .fetch_updated(id_uuid(&body.id)?, pool())
+  let updated = update
+    .fetch_updated(id_uuid(&body.id)?, &mut *tx)
     .await
     .context("Failed to update node")?
     .as_ref()
     .map(node_record)
     .context("Failed to find node with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)??;
+  tx.commit()
+    .await
+    .context("Failed to commit node update transaction")?;
+  Ok(updated)
 }
 
 /// Every active node of the filesystem, for the filesystem
@@ -368,6 +395,42 @@ pub async fn list_unrotated_nodes(
   .fetch_all(pool())
   .await
   .context("Failed to query nodes pending key rotation")?
+  .iter()
+  .map(node_record)
+  .collect()
+}
+
+/// The nodes of a subtree (its root `root_inode` on `filesystem`,
+/// archived descendants included) still holding data under a key
+/// other than `key`: the remainder a cross filesystem
+/// [move_node] leaves behind, which arrives under the source
+/// filesystem's key. `key` is None for a filesystem that never
+/// adopted one — then every data holding node counts, exactly as
+/// the record's `unrotated_nodes` column does.
+pub async fn list_unrotated_subtree_nodes(
+  filesystem: &FilesystemId,
+  root_inode: u64,
+  key: Option<&EncryptionKeyId>,
+) -> mogh_error::Result<Vec<NodeRecord>> {
+  sqlx::query(
+    "WITH RECURSIVE subtree AS (
+       SELECT * FROM nodes WHERE filesystem = $1 AND inode = $2
+       UNION ALL
+       SELECT n.* FROM nodes n
+       JOIN subtree s
+         ON n.filesystem = $1 AND n.parent = s.inode
+       WHERE s.inode <> s.parent
+     )
+     SELECT * FROM subtree
+     WHERE data_data IS NOT NULL
+       AND encryption_key IS DISTINCT FROM $3::uuid",
+  )
+  .bind(id_uuid(filesystem)?)
+  .bind(root_inode as i64)
+  .bind(key.map(id_uuid).transpose()?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query moved nodes pending key rotation")?
   .iter()
   .map(node_record)
   .collect()
@@ -506,22 +569,44 @@ pub async fn update_node_data_if(
 }
 
 /// The destination of a reparent (or the parent of a new node)
-/// must be an active folder on the target filesystem. Inode 1 is
-/// the root, which has no row and is always valid.
+/// must be an active folder on an active target filesystem. Inode
+/// 1 is the root, which has no row and is always valid — but even
+/// then the filesystem itself must exist and not be archived, or
+/// the write would land somewhere no listing serves.
+///
+/// Runs inside the caller's write transaction, with both rows
+/// locked FOR SHARE: an archive running concurrently (a filesystem
+/// delete, or `archive_subtrees` on the destination folder) waits
+/// for the write instead of leaving an active node under an
+/// archived parent.
 async fn ensure_active_folder_destination(
+  tx: &mut Transaction<'_, Postgres>,
   filesystem: sqlx::types::Uuid,
   new_parent: i64,
 ) -> mogh_error::Result<()> {
+  let active: Option<Uuid> = sqlx::query_scalar(
+    "SELECT id FROM filesystems
+     WHERE id = $1 AND archived IS NULL
+     FOR SHARE",
+  )
+  .bind(filesystem)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to query database for destination filesystem")?;
+  active
+    .context("Destination filesystem not found (or archived)")
+    .status_code(StatusCode::NOT_FOUND)?;
   if new_parent == 1 {
     return Ok(());
   }
   let dest: Option<(String, bool)> = sqlx::query_as(
     "SELECT kind, archived IS NOT NULL FROM nodes
-     WHERE filesystem = $1 AND inode = $2",
+     WHERE filesystem = $1 AND inode = $2
+     FOR SHARE",
   )
   .bind(filesystem)
   .bind(new_parent)
-  .fetch_optional(pool())
+  .fetch_optional(&mut **tx)
   .await
   .context("Failed to query database for move destination")?;
   let (kind, archived) = dest
@@ -550,6 +635,7 @@ async fn ensure_active_folder_destination(
 /// would detach the subtree from the root as an unreachable cycle
 /// (and send the cross filesystem re-home walk into a loop).
 async fn ensure_no_reparent_cycle(
+  tx: &mut Transaction<'_, Postgres>,
   filesystem: sqlx::types::Uuid,
   folder_inode: i64,
   new_parent: i64,
@@ -572,7 +658,7 @@ async fn ensure_no_reparent_cycle(
   .bind(filesystem)
   .bind(new_parent)
   .bind(folder_inode)
-  .fetch_one(pool())
+  .fetch_one(&mut **tx)
   .await
   .context("Failed to check move destination ancestry")?;
   if cycle {
@@ -606,37 +692,51 @@ pub async fn move_node(
   };
   let dest_fs = cross_fs.unwrap_or(node_fs);
 
-  ensure_active_folder_destination(dest_fs, new_parent).await?;
+  // Destination validation and the move itself share one
+  // transaction, so a concurrent archive of the destination (or
+  // its filesystem) cannot slip in between.
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+
+  ensure_active_folder_destination(&mut tx, dest_fs, new_parent)
+    .await?;
 
   if cross_fs.is_none() && matches!(node.kind, NodeKind::Folder) {
-    ensure_no_reparent_cycle(node_fs, node.inode as i64, new_parent)
-      .await?;
+    ensure_no_reparent_cycle(
+      &mut tx,
+      node_fs,
+      node.inode as i64,
+      new_parent,
+    )
+    .await?;
   }
 
   // Simple reparent within the same filesystem.
   let Some(filesystem) = cross_fs else {
-    return sqlx::query(
+    let moved = sqlx::query(
       "UPDATE nodes SET parent = $1 WHERE id = $2 RETURNING *",
     )
     .bind(new_parent)
     .bind(id_uuid(&body.id)?)
-    .fetch_optional(pool())
+    .fetch_optional(&mut *tx)
     .await
     .context("Failed to move node")?
     .as_ref()
     .map(node_record)
     .context("No node found at given id")
-    .status_code(StatusCode::NOT_FOUND)?;
+    .status_code(StatusCode::NOT_FOUND)??;
+    tx.commit()
+      .await
+      .context("Failed to commit node move transaction")?;
+    return Ok(moved);
   };
 
   // Move into a different filesystem: the node and all of its
   // descendants get fresh inodes in the target filesystem,
-  // allocated within a single transaction.
+  // allocated within the same transaction.
   let id = id_uuid(&body.id)?;
-  let mut tx = pool()
-    .begin()
-    .await
-    .context("Failed to begin database transaction")?;
 
   let orig = query_dyn(format!(
     "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = $1 FOR UPDATE"
@@ -740,9 +840,14 @@ pub async fn delete_node(
       // The cycle check also rejects a destination inside the
       // subtree being archived (including the node itself).
       let filesystem = id_uuid(&node.filesystem)?;
-      ensure_active_folder_destination(filesystem, parent as i64)
-        .await?;
+      ensure_active_folder_destination(
+        &mut tx,
+        filesystem,
+        parent as i64,
+      )
+      .await?;
       ensure_no_reparent_cycle(
+        &mut tx,
         filesystem,
         node.inode as i64,
         parent as i64,

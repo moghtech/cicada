@@ -35,7 +35,10 @@ pub fn create_filesystem() {}
 #[response(CreateFilesystemResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateFilesystem {
-  /// The name of the filesystem
+  /// The name of the filesystem. Devices mount it at
+  /// `<mount_root>/<name>`, so it is trimmed and must be a single
+  /// ordinary path component. So not empty, not `.` or `..`, and
+  /// without `/` or NUL characters (400).
   pub name: String,
   /// The default checkpointing mode
   /// - `"Enabled"`
@@ -96,7 +99,10 @@ pub fn update_filesystem() {}
 pub struct UpdateFilesystem {
   /// The filesystem ID
   pub id: FilesystemId,
-  /// The name of the filesystem
+  /// The name of the filesystem. Trimmed; it must be a single
+  /// ordinary path component: not empty, not `.` or `..`, and
+  /// without `/` or NUL characters (400) — devices mount it at
+  /// `<mount_root>/<name>`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The default checkpointing mode

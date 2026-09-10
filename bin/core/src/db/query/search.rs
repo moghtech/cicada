@@ -20,7 +20,10 @@ use crate::db::{
 /// ranked in SQL via pg_trgm (the `*_trgm` indexes): a name matches
 /// when it contains the keyword as a (case insensitive) substring or is
 /// trigram-similar to it (typo tolerance); substring matches rank
-/// first, then by similarity. Archived rows never appear.
+/// first, then by similarity. Archived rows never appear, nor do
+/// the secrets of an archived environment or the nodes of an
+/// archived filesystem, which the listings and counts hide the
+/// same way (the parent's archive entry is what restores them).
 ///
 /// `filesystems` narrows filesystem / node results and
 /// `environments` the environment / secret / secret mapping
@@ -138,6 +141,10 @@ pub async fn search(
       query_dyn(format!(
         "SELECT {SECRET_LIST_COLS}, {} FROM secrets
          WHERE archived IS NULL
+           AND EXISTS (
+             SELECT 1 FROM environments e
+             WHERE e.id = secrets.environment
+               AND e.archived IS NULL)
            AND ($3::uuid[] IS NULL OR environment = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}",
@@ -162,6 +169,10 @@ pub async fn search(
       query_dyn(format!(
         "SELECT {NODE_LIST_COLS} FROM nodes
          WHERE archived IS NULL
+           AND EXISTS (
+             SELECT 1 FROM filesystems f
+             WHERE f.id = nodes.filesystem
+               AND f.archived IS NULL)
            AND ($3::uuid[] IS NULL OR filesystem = ANY($3))
            AND (name ILIKE $1 OR name % $2)
          {RANKING}"

@@ -337,14 +337,23 @@ pub(super) async fn inode_allocation_suite() {
   query::filesystem::delete_filesystem(fs.id).await.unwrap();
 }
 
-/// CopyNode: a folder copies recursively (nested folders, file
-/// data re-encrypted for the new rows) into the same parent under
-/// the new name, a file copies under another parent, the source
-/// is untouched, and the usual refusals apply (ungranted client,
-/// unknown source, a name the parent already holds).
+/// The node write resolvers. CopyNode: a folder copies recursively
+/// (nested folders, file data re-encrypted for the new rows) into
+/// the same parent under the new name, a file copies under another
+/// parent, the source is untouched, and the usual refusals apply
+/// (ungranted client, unknown source, a name the parent already
+/// holds). Then the guards every node write shares: the name rule,
+/// data writes being for files only, destinations that must be an
+/// active filesystem, and response settings validated before
+/// anything is written.
 pub(super) async fn node_writes_suite() {
   use axum::http::StatusCode;
-  use cicada_client::api::write::CopyNode;
+  use cicada_client::api::write::{
+    CopyNode, CreateFilesystem, CreateNode, DeleteNode, MoveNode,
+    UpdateFilesystem, UpdateNode, UpdateNodeData,
+    UpdateNodeDataBytes,
+  };
+  use cicada_client::entities::filesystem::FilesystemId;
   use mogh_resolver::Resolve as _;
 
   use crate::{
@@ -513,6 +522,288 @@ pub(super) async fn node_writes_suite() {
     crate::db::sql::conflict_on_unique_violation(err).status,
     StatusCode::CONFLICT
   );
+
+  // ==== names ====
+
+  // A filesystem mounts at `<mount_root>/<name>` and a node is a
+  // path component below it: a name that could not be one is
+  // refused (trimmed first, so surrounding whitespace is only
+  // normalized away).
+  let bad_names = ["", "   ", ".", "..", "a/b", "x\0y"];
+  for name in bad_names {
+    let err = CreateFilesystem {
+      name: String::from(name),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap_err();
+    assert_eq!(
+      err.status,
+      StatusCode::BAD_REQUEST,
+      "CreateFilesystem {name:?}"
+    );
+    let err = UpdateFilesystem {
+      id: fs.id.clone(),
+      name: Some(String::from(name)),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+      clear_source: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap_err();
+    assert_eq!(
+      err.status,
+      StatusCode::BAD_REQUEST,
+      "UpdateFilesystem {name:?}"
+    );
+    let err = CreateNode {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from(name),
+      kind: NodeKind::Folder,
+      ..Default::default()
+    }
+    .resolve(&admin)
+    .await
+    .unwrap_err();
+    assert_eq!(
+      err.status,
+      StatusCode::BAD_REQUEST,
+      "CreateNode {name:?}"
+    );
+    let err = UpdateNode {
+      id: a.id.clone(),
+      name: Some(String::from(name)),
+      ..Default::default()
+    }
+    .resolve(&admin)
+    .await
+    .unwrap_err();
+    assert_eq!(
+      err.status,
+      StatusCode::BAD_REQUEST,
+      "UpdateNode {name:?}"
+    );
+    let err = CopyNode {
+      id: a.id.clone(),
+      name: String::from(name),
+      parent: None,
+    }
+    .resolve(&admin)
+    .await
+    .unwrap_err();
+    assert_eq!(
+      err.status,
+      StatusCode::BAD_REQUEST,
+      "CopyNode {name:?}"
+    );
+  }
+  // A name only needing a trim is accepted, and stored trimmed.
+  let trimmed = CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("  spaced.txt  "),
+    kind: NodeKind::File,
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(trimmed.name, "spaced.txt");
+
+  // ==== only files hold data ====
+
+  let err = UpdateNodeData {
+    id: docs.id.clone(),
+    data: String::from("folders hold no data"),
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  let err = UpdateNodeDataBytes {
+    filesystem: fs.id.clone(),
+    inode: docs.inode,
+    data: b"folders hold no data".to_vec(),
+    offset: 0,
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+  // ==== the destination filesystem must exist and be active ====
+
+  // An id no filesystem has is a 404, not a foreign key 500.
+  let ghost = FilesystemId::from_u128(new_id().as_u128());
+  let err = CreateNode {
+    filesystem: ghost.clone(),
+    parent: 1,
+    name: String::from("ghost-folder"),
+    kind: NodeKind::Folder,
+    ..Default::default()
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+  // An archived filesystem takes no writes either: its nodes are
+  // served by nothing, and the archive entry restores the tree as
+  // it was. Folders (which never resolved the filesystem before)
+  // included.
+  let archived_fs = filesystem("copy-archived-fs").await;
+  let stranded =
+    node(&archived_fs.id, 1, "stranded", NodeKind::Folder).await;
+  node(&archived_fs.id, stranded.inode, "leaf", NodeKind::File).await;
+  query::filesystem::delete_filesystem(archived_fs.id.clone())
+    .await
+    .unwrap();
+  for kind in [NodeKind::Folder, NodeKind::File] {
+    let err = CreateNode {
+      filesystem: archived_fs.id.clone(),
+      parent: 1,
+      name: format!("late-{kind:?}"),
+      kind,
+      ..Default::default()
+    }
+    .resolve(&admin)
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND, "{kind:?}");
+  }
+  // Moving into its root, ...
+  let err = MoveNode {
+    id: a.id.clone(),
+    filesystem: Some(archived_fs.id.clone()),
+    parent: None,
+    interpolated: None,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  // ... and relocating children inside it, are refused the same
+  // way (the delete would otherwise reparent live rows there).
+  let err = DeleteNode {
+    id: stranded.id.clone(),
+    move_children: Some(1),
+    interpolated: false,
+    environments: Vec::new(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  query::filesystem::delete_filesystem(archived_fs.id.clone())
+    .await
+    .unwrap();
+
+  // ==== response settings are validated before the write ====
+
+  // A client scoped to no environment naming one is a 403 — and
+  // the write must not have happened, since the request reports
+  // failure (the audit record and change events follow it).
+  let scoped_policy = query::policy::create_policy(CreatePolicy {
+    name: String::from("copy-scoped-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("copy-scoped-group")]),
+    filesystems: Some(vec![fs.id.clone()]),
+    all_filesystems: false,
+    environments: None,
+    all_environments: false,
+    filesystem_write: true,
+    secret_write: false,
+  })
+  .await
+  .unwrap();
+  let scoped = write_args(
+    user_client(
+      "copy-scoped",
+      false,
+      vec![String::from("copy-scoped-group")],
+    )
+    .await,
+  );
+  let interpolating = || (true, vec![String::from("copy-ungranted")]);
+  let (interpolated, environments) = interpolating();
+  let err = CreateNode {
+    filesystem: fs.id.clone(),
+    parent: 1,
+    name: String::from("never-created.txt"),
+    kind: NodeKind::File,
+    data: Some(String::from("nope")),
+    interpolated,
+    environments,
+    ..Default::default()
+  }
+  .resolve(&scoped)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(
+    !children(&fs.id, 1)
+      .await
+      .iter()
+      .any(|(name, ..)| name.as_str() == "never-created.txt"),
+    "the refused create must not have landed"
+  );
+  let (interpolated, environments) = interpolating();
+  let err = UpdateNodeData {
+    id: a.id.clone(),
+    data: String::from("overwritten"),
+    interpolated,
+    environments,
+    ..Default::default()
+  }
+  .resolve(&scoped)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let (interpolated, environments) = interpolating();
+  let err = UpdateNodeDataBytes {
+    filesystem: fs.id.clone(),
+    inode: a.inode,
+    data: b"overwritten".to_vec(),
+    offset: 0,
+    interpolated,
+    environments,
+    ..Default::default()
+  }
+  .resolve(&scoped)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let unchanged = decrypt_node(
+    query::node::get_node(&a.id.0).await.unwrap(),
+    &Interpolation::Disabled,
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    unchanged.data.as_deref(),
+    Some("hello"),
+    "the refused writes must not have landed"
+  );
+  query::policy::delete_policy(scoped_policy.id)
+    .await
+    .unwrap();
 
   purge_fs(&fs.id).await;
   purge_key(&key.id).await;

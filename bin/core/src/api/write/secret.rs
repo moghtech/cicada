@@ -24,7 +24,10 @@ use mogh_resolver::Resolve;
 use crate::{
   api::{
     audit::{self, AuditTarget},
-    write::{WriteArgs, WriteRequestMethod, restore_all_in_tx},
+    write::{
+      WriteArgs, WriteRequestMethod, names::validate_secret_name,
+      restore_all_in_tx,
+    },
   },
   auth::middleware::Client,
   db::query::{
@@ -59,15 +62,10 @@ async fn environment_write_key(
 
 impl Resolve<WriteArgs> for CreateSecret {
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if self.name.trim().is_empty() {
-      return Err(
-        anyhow!("Secret name cannot be empty")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
+    self.name = validate_secret_name(&self.name)?;
 
     ensure_client_secret_permission(client, &self.environment, true)
       .await?;
@@ -125,18 +123,11 @@ impl Resolve<WriteArgs> for CreateSecret {
 
 impl Resolve<WriteArgs> for UpdateSecret {
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
-    if self
-      .name
-      .as_deref()
-      .is_some_and(|name| name.trim().is_empty())
-    {
-      return Err(
-        anyhow!("Secret name cannot be empty")
-          .status_code(StatusCode::BAD_REQUEST),
-      );
+    if let Some(name) = &self.name {
+      self.name = Some(validate_secret_name(name)?);
     }
     // Needs access to the current environment, and the new one
     // when moving the secret between environments.

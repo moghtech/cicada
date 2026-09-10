@@ -14,6 +14,7 @@ use cicada_client::{
   api::read::{FindNode, FindNodeWithPath},
   entities::{
     ClientType,
+    environment::EnvironmentId,
     log::{LogOperation, LogTargetKind},
     node::NodeKind,
     typeid::ResourceId,
@@ -28,7 +29,8 @@ use crate::{
     environment::resolve_environment_names,
     log::{
       AuditEnvironment, CreateLogQuery, create_log, node_audit_info,
-      prune_logs_before, target_archived, target_name,
+      prune_logs_before, secret_audit_info, target_archived,
+      target_name,
     },
     node as node_query,
   },
@@ -110,8 +112,13 @@ pub struct AuditTarget {
   /// as the request gave them (in order). Resolved to ids by
   /// enrichment; see [AuditTarget::interpolating].
   environments: Vec<String>,
-  /// [environments](Self::environments) resolved, set by
-  /// enrichment.
+  /// The environment a secret target belongs to, by id, when the
+  /// request names it (see [AuditTarget::in_environment]);
+  /// resolved to a name by enrichment. Secret targets referenced by
+  /// id learn theirs from the row instead.
+  environment: Option<Uuid>,
+  /// [environments](Self::environments) / [environment](Self::environment)
+  /// resolved, set by enrichment.
   resolved_environments: Vec<AuditEnvironment>,
 }
 
@@ -130,6 +137,7 @@ impl AuditTarget {
       locator: None,
       filesystem: None,
       environments: Vec::new(),
+      environment: None,
       resolved_environments: Vec::new(),
     })
   }
@@ -155,6 +163,7 @@ impl AuditTarget {
       locator: None,
       filesystem: None,
       environments: Vec::new(),
+      environment: None,
       resolved_environments: Vec::new(),
     })
   }
@@ -173,6 +182,7 @@ impl AuditTarget {
       locator: None,
       filesystem: filesystem.to_u128().ok().map(Uuid::from_u128),
       environments: Vec::new(),
+      environment: None,
       resolved_environments: Vec::new(),
     })
   }
@@ -198,6 +208,7 @@ impl AuditTarget {
         locator: Some(locator),
         filesystem: None,
         environments: Vec::new(),
+        environment: None,
         resolved_environments: Vec::new(),
       }
       .interpolating(interpolated, &environments),
@@ -219,13 +230,42 @@ impl AuditTarget {
     }
     self
   }
+
+  /// The environment a secret target belongs to when the request
+  /// itself names it (a CreateSecret's `environment`). The record
+  /// carries it, so the environment's trail shows the secret's
+  /// requests, including the ones that failed before a row
+  /// existed. Secret targets referenced by id learn theirs from the
+  /// row in enrichment, so only name-referenced ones need this.
+  pub fn in_environment(
+    mut self,
+    environment: &EnvironmentId,
+  ) -> AuditTarget {
+    self.environment =
+      environment.to_u128().ok().map(Uuid::from_u128);
+    self
+  }
+
+  /// [Self::in_environment] for a request referencing the
+  /// environment by id or name (FindSecret's `environment`). An id
+  /// resolves to its name, a name to its id, in enrichment.
+  pub fn in_environment_ref(
+    mut self,
+    environment: &str,
+  ) -> AuditTarget {
+    match EnvironmentId(environment.to_string()).to_u128() {
+      Ok(id) => self.environment = Some(Uuid::from_u128(id)),
+      Err(_) => self.environments.push(environment.to_string()),
+    }
+    self
+  }
 }
 
 /// Attaches a created resource's id — lifted out of the create
 /// response by the write dispatch — to the created target: the
 /// first id-less target. Skips targets that already carry an id
-/// (a CopyNode's source, a CreateSecret's environment), so the
-/// record links the created resource.
+/// (a CopyNode's source), so the record links the created
+/// resource.
 pub fn attach_created_id(targets: &mut [AuditTarget], id: Uuid) {
   let created = targets.iter_mut().find(|target| {
     target.id.is_none()
@@ -356,15 +396,16 @@ pub fn record(
 /// Node locators (FindNode / FindNodeWithPath) resolve to the node
 /// row the request addressed, so the record carries the individual
 /// node rather than just the filesystem. Node targets get their
-/// owning filesystem filled in (`target_filesystem`), which the
-/// ListLogs target filter matches — filtering by a filesystem
-/// surfaces the operations on its nodes without extra rows. The
-/// environments an interpolated read applied resolve from the
-/// request's names to ids (the same active-only lookup the read
-/// itself used), keeping the names as snapshots; a name no active
-/// environment has stays name-only.
+/// owning filesystem filled in (`target_filesystem`) — even when
+/// the request already named them, like the copy a CopyNode
+/// creates — which the ListLogs target filter matches. So filtering
+/// by a filesystem surfaces the operations on its nodes without
+/// extra rows. The environments which an interpolated read applied
+/// resolve from the request's names to ids (the same active-only
+/// lookup the read itself used), keeping the names as snapshots. A
+/// name which no active environment has stays name-only.
 ///
-/// Returns None when the request read a folder: folder reads carry
+/// Returns None when the request read a folder. Folder reads carry
 /// no file contents and are not recorded at all.
 ///
 /// pub(crate) for `crate::db::tests`' audit_enrich_suite, which
@@ -426,19 +467,22 @@ pub(crate) async fn enrich(
   // id has nothing to record.
   targets.retain(|t| t.id.is_some() || t.name.is_some());
   for target in &mut targets {
-    if target.name.is_some() {
-      continue;
-    }
     let Some(id) = target.id else {
       continue;
     };
     if target.kind == LogTargetKind::Node {
+      // A node target needs both its name and its owning
+      // filesystem: a create names the resource up front (a
+      // CopyNode's copy) but only learns its filesystem here.
+      if target.name.is_some() && target.filesystem.is_some() {
+        continue;
+      }
       match node_audit_info(id).await {
         Ok(Some((name, filesystem, folder))) => {
           if folder && operation == LogOperation::Read {
             return None;
           }
-          target.name = Some(name);
+          target.name.get_or_insert(name);
           target.filesystem = Some(filesystem);
         }
         // The node may legitimately be gone already.
@@ -450,6 +494,39 @@ pub(crate) async fn enrich(
           );
         }
       }
+      continue;
+    }
+    if target.kind == LogTargetKind::Secret {
+      // A secret target also carries its environment, so the
+      // environment's trail shows its secrets' requests: name and
+      // environment come from the row in one lookup, unless the
+      // request already named both (a create).
+      if target.name.is_some() && target.environment.is_some() {
+        continue;
+      }
+      match secret_audit_info(id).await {
+        Ok(Some((name, environment, environment_name))) => {
+          target.name.get_or_insert(name);
+          if target.environment.is_none() {
+            target.resolved_environments.push(AuditEnvironment {
+              id: Some(environment),
+              name: environment_name,
+            });
+          }
+        }
+        // Purged already: keep what the request carried.
+        Ok(None) => {}
+        Err(e) => {
+          error!(
+            "Failed to enrich audit log secret target: {:#}",
+            e.error
+          );
+        }
+      }
+      continue;
+    }
+    // Other kinds only need the name snapshot.
+    if target.name.is_some() {
       continue;
     }
     match target_name(target.kind, id).await {
@@ -493,6 +570,30 @@ pub(crate) async fn enrich(
           name,
         })
         .collect();
+  }
+  // An environment the request named by id (a secret create, or a
+  // FindSecret by id) gets its name snapshot. One that does not
+  // exist leaves the record without an environment: nothing to
+  // snapshot, and the request failed on it anyway.
+  for target in &mut targets {
+    let Some(environment) = target.environment.take() else {
+      continue;
+    };
+    match target_name(LogTargetKind::Environment, environment).await {
+      Ok(Some(name)) => {
+        target.resolved_environments.push(AuditEnvironment {
+          id: Some(environment),
+          name,
+        })
+      }
+      Ok(None) => {}
+      Err(e) => {
+        error!(
+          "Failed to enrich audit log target environment: {:#}",
+          e.error
+        );
+      }
+    }
   }
   Some(targets)
 }

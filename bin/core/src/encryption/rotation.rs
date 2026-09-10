@@ -320,6 +320,17 @@ pub async fn rotate_filesystem_encryption_key(
   rotate_all_onto_key(nodes, new_key, "filesystem").await
 }
 
+/// Rotate the given nodes onto `new_key`. Same failure posture as
+/// [rotate_all_onto_key]. Anything left behind keeps showing in the
+/// destination's `unrotated_nodes` count.
+/// Returns the number of nodes rotated.
+pub async fn rotate_nodes_onto_key(
+  nodes: Vec<NodeRecord>,
+  new_key: &EncryptionKeyId,
+) -> mogh_error::Result<u32> {
+  rotate_all_onto_key(nodes, new_key, "filesystem").await
+}
+
 /// Rotate every secret of the environment (archived included) onto
 /// `new_key`, the environment-wide encryption key. See
 /// [rotate_all_onto_key] for the failure posture; the remainder is

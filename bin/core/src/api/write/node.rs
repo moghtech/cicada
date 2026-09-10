@@ -15,8 +15,8 @@ use cicada_client::{
     node::{NodeKind, NodeRecord},
   },
 };
-use mogh_error::AddStatusCode;
 use mogh_error::anyhow::Context as _;
+use mogh_error::{AddStatusCode, AddStatusCodeError as _};
 use mogh_resolver::Resolve;
 
 /// The largest file the byte-offset write path will materialize.
@@ -25,7 +25,7 @@ use mogh_resolver::Resolve;
 const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 
 use crate::{
-  api::write::{WriteArgs, restore_all_in_tx},
+  api::write::{WriteArgs, names::validate_name, restore_all_in_tx},
   db::{
     query::{
       self, checkpoint::CreateCheckpointQuery, node::CreateNodeQuery,
@@ -42,6 +42,21 @@ use crate::{
     filter_permitted,
   },
 };
+
+/// Only files hold data: a folder given contents would serve them
+/// through GetNode while every listing (and the audit trail, which
+/// does not record folder reads) treats it as a folder.
+fn ensure_file(kind: NodeKind) -> mogh_error::Result<()> {
+  match kind {
+    NodeKind::File => Ok(()),
+    NodeKind::Folder => Err(
+      mogh_error::anyhow::anyhow!(
+        "Node is a folder: only files hold data"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    ),
+  }
+}
 
 /// The key a file write encrypts under when the node does not
 /// already have one: the filesystem-wide key. Filesystems created
@@ -61,7 +76,7 @@ async fn filesystem_write_key(
 
 impl Resolve<WriteArgs> for CreateNode {
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     ensure_client_filesystem_permission(
@@ -71,6 +86,17 @@ impl Resolve<WriteArgs> for CreateNode {
     )
     .await?;
     ensure_filesystem_not_managed(&self.filesystem).await?;
+    self.name = validate_name("node", &self.name)?;
+    
+    // Validated before the create. The response settings must not
+    // fail a request whose write already committed (the audit
+    // record and change events follow the result).
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      std::mem::take(&mut self.environments),
+    )
+    .await?;
     // For files, resolve the filesystem / encryption key before
     // inserting, so a missing key does not leave behind an empty node.
     let file = if let NodeKind::File = self.kind {
@@ -135,12 +161,6 @@ impl Resolve<WriteArgs> for CreateNode {
     } else {
       node
     };
-    let interpolation = client_interpolation(
-      client,
-      self.interpolated,
-      self.environments,
-    )
-    .await?;
     decrypt_node(node, &interpolation).await
   }
 }
@@ -167,6 +187,9 @@ impl Resolve<WriteArgs> for UpdateNode {
       || self.parent.is_some()
     {
       ensure_filesystem_not_managed(&node.filesystem).await?;
+    }
+    if let Some(name) = &self.name {
+      self.name = Some(validate_name("node", name)?);
     }
     let interpolation = client_interpolation(
       client,
@@ -195,6 +218,16 @@ impl Resolve<WriteArgs> for UpdateNodeData {
     )
     .await?;
     ensure_filesystem_not_managed(&node.filesystem).await?;
+    ensure_file(node.kind)?;
+    // Validated before the write. The response settings must not
+    // fail a request whose write already committed (the audit
+    // record and change events follow the result).
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
 
     let filesystem =
       query::filesystem::get_filesystem(node.filesystem.0.clone())
@@ -242,12 +275,6 @@ impl Resolve<WriteArgs> for UpdateNodeData {
     )
     .await?;
 
-    let interpolation = client_interpolation(
-      client,
-      self.interpolated,
-      self.environments,
-    )
-    .await?;
     decrypt_node(node, &interpolation).await
   }
 }
@@ -276,6 +303,16 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
     )
     .await?;
     ensure_filesystem_not_managed(&node.filesystem).await?;
+    ensure_file(node.kind)?;
+    // Validated before the write. The response settings must not
+    // fail a request whose write already committed (the audit
+    // record and change events follow the result).
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
 
     let filesystem =
       query::filesystem::get_filesystem(node.filesystem.0.clone())
@@ -349,12 +386,6 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
     )
     .await?;
 
-    let interpolation = client_interpolation(
-      client,
-      self.interpolated,
-      self.environments,
-    )
-    .await?;
     decrypt_node(node, &interpolation).await
   }
 }
@@ -373,6 +404,15 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
       true,
     )
     .await?;
+    // Validated before the rotation. The response settings must
+    // not fail a request whose write already committed (the audit
+    // record and change events follow the result).
+    let interpolation = client_interpolation(
+      client,
+      self.interpolated,
+      self.environments,
+    )
+    .await?;
     // No-op if node has no data.
     let Some(data) = node.data else {
       return Ok(node.into_entity(None));
@@ -389,12 +429,6 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
       self.id,
       encryption_key,
       data,
-    )
-    .await?;
-    let interpolation = client_interpolation(
-      client,
-      self.interpolated,
-      self.environments,
     )
     .await?;
     decrypt_node(node, &interpolation).await
@@ -436,9 +470,49 @@ impl Resolve<WriteArgs> for MoveNode {
     )
     .await?;
 
+    let source = node.filesystem;
     let node = query::node::move_node(self).await?;
+    if node.filesystem.0 != source.0 {
+      rekey_moved_subtree(&node).await?;
+    }
     decrypt_node(node, &interpolation).await
   }
+}
+
+/// A cross filesystem move carries the subtree's data over under
+/// the source filesystem's encryption key: re-wrap it (checkpoints
+/// first, compare-and-swap per node like every rotation) under the
+/// destination's, so the destination's `unrotated_nodes` health
+/// count — which the client contract reads as "a key rotation is
+/// unfinished" — stays at 0. A destination that never adopted a
+/// key pins the current default here, exactly as its first file
+/// write would.
+async fn rekey_moved_subtree(
+  moved: &NodeRecord,
+) -> mogh_error::Result<()> {
+  let filesystem =
+    query::filesystem::fetch_any(&moved.filesystem).await?;
+  let nodes = query::node::list_unrotated_subtree_nodes(
+    &filesystem.id,
+    moved.inode,
+    filesystem.encryption_key.as_ref(),
+  )
+  .await?;
+  if nodes.is_empty() {
+    return Ok(());
+  }
+  let key = filesystem_write_key(&filesystem).await?;
+  crate::encryption::rotate_nodes_onto_key(nodes, &key)
+    .await
+    .map_err(|e| {
+      e.error.context(
+        "Node moved to the new filesystem but could not be \
+        rotated onto its encryption key; fix the cause and save \
+        the filesystem's encryption key again to rotate the \
+        remainder",
+      )
+    })?;
+  Ok(())
 }
 
 //
@@ -630,12 +704,13 @@ impl Resolve<WriteArgs> for CopyNode {
     .await?;
     // The copy lands in the same (source) filesystem.
     ensure_filesystem_not_managed(&source.filesystem).await?;
+    let name = validate_name("node", &self.name)?;
     let filesystem =
       query::filesystem::get_filesystem(source.filesystem.0.clone())
         .await?;
     let parent = self.parent.unwrap_or(source.parent);
     let root =
-      copy_node_tree(source, parent, self.name, &filesystem).await?;
+      copy_node_tree(source, parent, name, &filesystem).await?;
     decrypt_node(root, &Interpolation::Disabled).await
   }
 }

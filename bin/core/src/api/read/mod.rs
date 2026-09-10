@@ -252,17 +252,11 @@ impl ReadRequest {
       GetEnvironmentSecrets(r) => {
         return Some(environment_targets(&r.environments));
       }
-      FindSecret(r) => {
-        return Some(
-          [
-            AuditTarget::name(Secret, &r.name),
-            AuditTarget::name(Environment, &r.environment),
-          ]
-          .into_iter()
-          .flatten()
-          .collect(),
-        );
-      }
+      // By name within an environment (referenced by id or name):
+      // the secret target carries the environment, so the
+      // environment's trail shows the read without a second row.
+      FindSecret(r) => AuditTarget::name(Secret, &r.name)
+        .map(|target| target.in_environment_ref(&r.environment)),
       // Node reads always target the individual node: indirect
       // references (inode / parent + name / path) are resolved to
       // the node row in the audit task, which also drops folder

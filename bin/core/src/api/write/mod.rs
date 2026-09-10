@@ -34,6 +34,7 @@ pub mod environment;
 pub mod filesystem;
 pub mod filesystem_provider;
 pub mod key_provider;
+mod names;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
@@ -351,14 +352,35 @@ impl WriteRequest {
       CreateNode(r) => AuditTarget::node_name(&r.name, &r.filesystem),
       UpdateNode(r) => AuditTarget::id(Node, &r.id),
       UpdateNodeData(r) => AuditTarget::id(Node, &r.id),
+      // The write addresses one node by inode: enrichment
+      // resolves it, so a FUSE write shows under the file rather
+      // than only its filesystem.
       UpdateNodeDataBytes(r) => {
-        AuditTarget::id(Filesystem, &r.filesystem)
+        AuditTarget::node(audit::NodeLocator::Find(
+          cicada_client::api::read::FindNode::with_inode(
+            r.filesystem.clone(),
+            r.inode,
+            r.interpolated,
+            r.environments.clone(),
+          ),
+        ))
       }
       RotateNodeEnvelopeKey(r) => AuditTarget::id(Node, &r.id),
       // Enrichment fills the node's owning filesystem after the
       // move, so cross filesystem moves record the destination.
       MoveNode(r) => AuditTarget::id(Node, &r.id),
-      CopyNode(r) => AuditTarget::id(Node, &r.id),
+      // The source (by id) and the copy the request creates (by
+      // name): the created id is lifted onto the name target by
+      // the dispatch, and enrichment fills in its filesystem.
+      CopyNode(r) => {
+        return [
+          AuditTarget::id(Node, &r.id),
+          AuditTarget::name(Node, &r.name),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+      }
       DeleteNode(r) => AuditTarget::id(Node, &r.id),
       BatchDeleteNodes(r) => {
         return AuditTarget::ids(Node, &r.ids);
@@ -394,15 +416,10 @@ impl WriteRequest {
       }
 
       // ==== SECRET ====
-      CreateSecret(r) => {
-        return [
-          AuditTarget::name(Secret, &r.name),
-          AuditTarget::id(Environment, &r.environment),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-      }
+      // The created secret, carrying its environment: the record
+      // shows in the environment's trail without a second row.
+      CreateSecret(r) => AuditTarget::name(Secret, &r.name)
+        .map(|target| target.in_environment(&r.environment)),
       UpdateSecret(r) => AuditTarget::id(Secret, &r.id),
       UpdateSecretData(r) => AuditTarget::id(Secret, &r.id),
       // The environment-level record; the resolver records one
@@ -743,6 +760,15 @@ pub(crate) async fn dispatch(
   api_key: Option<ApiKeySession>,
   token: Option<TokenSession>,
 ) -> mogh_error::Result<axum::response::Response> {
+  // An onboarding key exists to register its device and nothing
+  // else, so everything but [CreateDevice] is refused up front,
+  // like the read dispatcher's blanket guard. The handlers gate
+  // this as well, but the batch writes would answer an empty
+  // 200 [] instead of 403.
+  if !matches!(request, WriteRequest::CreateDevice(_)) {
+    client.not_onboarding_key()?;
+  }
+
   let req_id = Ulid::generate();
   let method: WriteRequestMethod = (&request).into();
 

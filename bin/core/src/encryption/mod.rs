@@ -30,5 +30,5 @@ pub use keys::{
 pub use rotation::{
   rotate_environment_encryption_key,
   rotate_filesystem_encryption_key, rotate_key_contents,
-  rotate_secret_onto_key,
+  rotate_nodes_onto_key, rotate_secret_onto_key,
 };

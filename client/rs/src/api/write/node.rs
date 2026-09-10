@@ -34,14 +34,19 @@ pub fn create_node() {}
 #[response(CreateNodeResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateNode {
-  /// The filesystem ID
+  /// The filesystem ID. It must exist and not be archived: an
+  /// archived filesystem takes no writes (404).
   pub filesystem: FilesystemId,
   /// parent inode number.
   /// Default: 1 (the root node).
+  /// The parent must be an active folder on the filesystem (404).
   #[cfg_attr(feature = "utoipa", schema(minimum = 1, default = 1))]
   #[serde(default = "default_parent")]
   pub parent: U64,
-  /// The name of the node
+  /// The name of the node. It becomes a path component on the
+  /// devices mounting the filesystem, so it is trimmed and must
+  /// be a single ordinary component. So not empty, not `.` or `..`,
+  /// and without `/` or NUL characters (400).
   pub name: String,
   /// The file permission integer.
   /// Usually represented as octet like 0o644.
@@ -123,10 +128,13 @@ pub fn update_node() {}
 pub struct UpdateNode {
   /// The node id
   pub id: NodeId,
-  /// parent inode number.
+  /// parent inode number. The new parent must be an active folder
+  /// on the node's filesystem (404).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub parent: Option<U64>,
-  /// The name of the node
+  /// The name of the node. Trimmed; it must be a single ordinary
+  /// path component: not empty, not `.` or `..`, and without `/`
+  /// or NUL characters (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The file permission integer.
@@ -180,6 +188,8 @@ pub type UpdateNodeResponse = NodeEntity;
 pub fn update_node_data() {}
 
 /// Update a filesystem node's encrypted data. Response: [UpdateNodeDataResponse].
+///
+/// Only files hold data: the request is a 400 on a folder.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -233,6 +243,8 @@ pub fn update_node_data_bytes() {}
 /// Update a filesystem node's encrypted data using bytes + offset.
 /// This is more efficient method than sending entire new data for every write.
 /// Response: [UpdateNodeDataBytesResponse].
+///
+/// Only files hold data: the request is a 400 on a folder.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -327,6 +339,13 @@ pub type RotateNodeEnvelopeKeyResponse = NodeEntity;
 pub fn move_node() {}
 
 /// Move a filesystem node, including between filesystems. Response: [MoveNodeResponse].
+///
+/// A move into another filesystem re-homes the whole subtree
+/// (fresh inodes there) and re-wraps its file data under the
+/// destination filesystem's encryption key, so the destination
+/// reports no rotation remainder (`unrotated_nodes`). A
+/// destination that has no key yet adopts the current default,
+/// like its first file write would.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -336,9 +355,12 @@ pub fn move_node() {}
 pub struct MoveNode {
   /// The node id
   pub id: NodeId,
-  /// The filesystem ID
+  /// Move the node onto this filesystem. It must exist and not be
+  /// archived (404); passing the node's own filesystem is a plain
+  /// reparent, keeping every inode in the subtree.
   pub filesystem: Option<FilesystemId>,
-  /// parent inode number, or 1 for filesystem root
+  /// parent inode number, or 1 for filesystem root. Must be an
+  /// active folder on the destination filesystem (404).
   pub parent: Option<U64>,
   /// Whether to interpolate secrets into returned file contents
   pub interpolated: Option<bool>,
@@ -385,7 +407,9 @@ pub fn copy_node() {}
 pub struct CopyNode {
   /// The node id to copy
   pub id: NodeId,
-  /// The name for the copy
+  /// The name for the copy. Trimmed; it must be a single ordinary
+  /// path component: not empty, not `.` or `..`, and without `/`
+  /// or NUL characters (400).
   pub name: String,
   /// The destination parent inode, on the node's filesystem.
   /// Default: the source node's parent (copy alongside).
@@ -428,7 +452,8 @@ pub fn delete_node() {}
 pub struct DeleteNode {
   /// The node id
   pub id: NodeId,
-  /// Move the children of this node to another parent.
+  /// Move the children of this node to another parent (an active
+  /// folder on an active filesystem, else 404).
   /// Otherwise, all children will be recursively deleted.
   pub move_children: Option<U64>,
   /// Whether to interpolate secrets into returned file contents

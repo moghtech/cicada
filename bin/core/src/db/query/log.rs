@@ -323,6 +323,25 @@ pub async fn target_archived(
   )
 }
 
+/// A secret target's name snapshot and the environment it belongs
+/// to (id + name snapshot), in one lookup. None when the secret is
+/// gone already (purged).
+pub async fn secret_audit_info(
+  id: Uuid,
+) -> mogh_error::Result<Option<(String, Uuid, String)>> {
+  Ok(
+    sqlx::query_as::<_, (String, Uuid, String)>(
+      "SELECT s.name, s.environment, e.name \
+       FROM secrets s JOIN environments e ON e.id = s.environment \
+       WHERE s.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to query secret for audit info")?,
+  )
+}
+
 /// The name, owning filesystem and folder flag of a node.
 /// Enriches node targeted audit records so they carry the node
 /// name and show up under the filesystem's target filter; the

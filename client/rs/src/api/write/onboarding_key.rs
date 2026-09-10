@@ -44,6 +44,8 @@ pub struct CreateOnboardingKey {
   pub enabled: bool,
   /// Expiry timestamp in unix milliseconds.
   /// Passing 0 or ommiting means no expiry.
+  /// A value outside the representable timestamp range is a 400,
+  /// never a key that silently never expires.
   #[serde(default)]
   pub expires: U64,
   /// Devices which onboard using this key will automatically

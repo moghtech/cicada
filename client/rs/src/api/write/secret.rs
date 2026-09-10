@@ -33,7 +33,9 @@ pub fn create_secret() {}
 #[response(CreateSecretResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateSecret {
-  /// The name of the secret
+  /// The name of the secret. It must survive env file syntax.
+  /// So not empty, no `=` or line breaks, and not starting with `#` or
+  /// `export ` (400).
   pub name: String,
   /// The environment the secret belongs to, by id (the
   /// environment name is not accepted here). A secret name must
@@ -79,7 +81,9 @@ pub fn update_secret() {}
 pub struct UpdateSecret {
   /// The secret id
   pub id: SecretId,
-  /// The name of the secret
+  /// The name of the secret. Trimmed, and it must survive env
+  /// file syntax: not empty, no `=` or line breaks, and not
+  /// starting with `#` or `export ` (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Move the secret into this environment, by id (the

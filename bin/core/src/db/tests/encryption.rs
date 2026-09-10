@@ -223,14 +223,17 @@ pub(super) async fn encryption_suite() {
   }
 }
 
-/// Environment-wide keys through the write resolvers: a secret
-/// moved between environments rotates (checkpoints first) onto the
+/// Container-wide keys through the write resolvers: a secret moved
+/// between environments rotates (checkpoints first) onto the
 /// destination's key, re-keying an environment rotates every
-/// secret and checkpoint, and environment names reject `/`.
+/// secret and checkpoint, environment names reject `/`, and a node
+/// moved between filesystems re-keys the same way.
 pub(super) async fn secret_move_rotation_suite() {
   use cicada_client::api::write::{
-    CreateSecret, UpdateEnvironment, UpdateSecret,
+    CreateFilesystem, CreateNode, CreateSecret, MoveNode,
+    UpdateEnvironment, UpdateSecret,
   };
+  use cicada_client::entities::node::NodeKind;
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
 
@@ -381,6 +384,112 @@ pub(super) async fn secret_move_rotation_suite() {
       assert_eq!(checkpoint.encryption_key.0, k2.id.0);
     }
   }
+
+  // The same for a node moved between filesystems: the subtree
+  // arrives under the source filesystem's key, and the move
+  // re-wraps it (checkpoints included) onto the destination's, so
+  // the destination reports no rotation remainder.
+  let create_fs = async |name: &str,
+                         key: &cicada_client::entities::encryption_key::EncryptionKeyId| {
+    CreateFilesystem {
+      name: String::from(name),
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: Some(key.clone()),
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+    }
+    .resolve(&args)
+    .await
+    .unwrap()
+  };
+  let fs_a = create_fs("rot-fs-a", &k1.id).await;
+  let fs_b = create_fs("rot-fs-b", &k2.id).await;
+  let folder = CreateNode {
+    filesystem: fs_a.id.clone(),
+    parent: 1,
+    name: String::from("rot-dir"),
+    kind: NodeKind::Folder,
+    ..Default::default()
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  let file = CreateNode {
+    filesystem: fs_a.id.clone(),
+    parent: folder.inode,
+    name: String::from("rot-file.txt"),
+    kind: NodeKind::File,
+    data: Some(String::from("rot-node-plaintext")),
+    checkpoint: Some(true),
+    ..Default::default()
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  let node_key =
+    async |id: &cicada_client::entities::node::NodeId| {
+      query::node::get_node(&id.0)
+        .await
+        .unwrap()
+        .encryption_key
+        .unwrap()
+        .0
+    };
+  assert_eq!(node_key(&file.id).await, k1.id.0);
+
+  let moved = MoveNode {
+    id: folder.id.clone(),
+    filesystem: Some(fs_b.id.clone()),
+    parent: None,
+    interpolated: None,
+    environments: Vec::new(),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(moved.filesystem.0, fs_b.id.0);
+  // The whole moved subtree rests on the destination's key...
+  assert_eq!(node_key(&file.id).await, k2.id.0);
+  // ...with the contents still decrypting...
+  let entity = crate::encryption::decrypt_node(
+    query::node::get_node(&file.id.0).await.unwrap(),
+    &crate::encryption::Interpolation::Disabled,
+  )
+  .await
+  .unwrap();
+  assert_eq!(entity.data.as_deref(), Some("rot-node-plaintext"));
+  // ...its checkpoints moved along (they would otherwise pin the
+  // source key, unrestorable once it is gone)...
+  let checkpoints = query::checkpoint::list_checkpoint_records(
+    CheckpointTarget::Node(file.id.clone()),
+  )
+  .await
+  .unwrap();
+  assert!(!checkpoints.is_empty());
+  for checkpoint in checkpoints {
+    assert_eq!(checkpoint.encryption_key.0, k2.id.0);
+    let checkpoint =
+      crate::encryption::decrypt_checkpoint(checkpoint)
+        .await
+        .unwrap();
+    assert_eq!(
+      checkpoint.data.as_deref(),
+      Some("rot-node-plaintext")
+    );
+  }
+  // ...and the destination's health count back at 0.
+  assert_eq!(
+    query::filesystem::get_filesystem(fs_b.id.0.clone())
+      .await
+      .unwrap()
+      .unrotated_nodes,
+    0
+  );
+  purge_fs(&fs_a.id).await;
+  purge_fs(&fs_b.id).await;
 
   // Purge the fixtures (environments cascade their secrets and
   // checkpoints; keys go last: environments reference them).
@@ -687,6 +796,61 @@ pub(super) async fn env_file_suite() {
       "The database url".into()
     )]
   );
+
+  // Which is why the secret writes refuse an unrepresentable name
+  // up front (the Vault KV writes go through the same resolvers):
+  // one such secret is enough to 409 the whole environment's
+  // export. The name is trimmed first, so a name that only needs
+  // trimming is stored trimmed rather than refused.
+  use cicada_client::api::write::{CreateSecret, UpdateSecret};
+  let create = |name: &str| {
+    let name = String::from(name);
+    let environment = env.id.clone();
+    let client = admin.clone();
+    async move {
+      CreateSecret {
+        name,
+        environment,
+        description: String::new(),
+        data: Some(String::from("value")),
+        checkpoint_name: None,
+        checkpoint_description: None,
+      }
+      .resolve(&write_args(client))
+      .await
+    }
+  };
+  for name in ["", "   ", "A=B", "#A", "export A", "A\nB"] {
+    let err = create(name).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+  }
+  let spaced = create(" A ").await.unwrap();
+  assert_eq!(spaced.name, "A");
+  for name in ["", "   ", "A=B", "#A", "export A", "A\nB"] {
+    let err = UpdateSecret {
+      id: spaced.id.clone(),
+      name: Some(String::from(name)),
+      environment: None,
+      description: None,
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+  }
+  // The export still round trips: nothing unrepresentable landed.
+  let renamed = UpdateSecret {
+    id: spaced.id.clone(),
+    name: Some(String::from("  RENAMED  ")),
+    environment: None,
+    description: None,
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(renamed.name, "RENAMED");
+  let file = export(admin.clone()).await.unwrap().env_file;
+  assert!(entries(&file).iter().any(|(name, ..)| name == "RENAMED"));
 
   purge_env(&env.id).await;
   purge_key(&key.id).await;

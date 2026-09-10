@@ -7,6 +7,9 @@ use cicada_client::{
   entities::Iso8601Timestamp,
 };
 use mogh_auth_server::rand::random_string;
+use mogh_error::{
+  AddStatusCode as _, StatusCode, anyhow::Context as _,
+};
 use mogh_pki::EncodedKeyPair;
 use mogh_resolver::Resolve;
 
@@ -41,7 +44,20 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     let expires = if self.expires == 0 {
       None
     } else {
-      Iso8601Timestamp::from_timestamp(self.expires as i64 / 1_000, 0)
+      Some(
+        i64::try_from(self.expires)
+          .ok()
+          .and_then(|millis| {
+            Iso8601Timestamp::from_timestamp(millis / 1_000, 0)
+          })
+          // A millisecond value outside chrono's range would wrap
+          // negative and land as "never expires". Refuse it instead.
+          .context(
+            "Invalid 'expires': not a representable unix \
+            millisecond timestamp",
+          )
+          .status_code(StatusCode::BAD_REQUEST)?,
+      )
     };
 
     let created = query::onboarding_key::create_onboarding_key(

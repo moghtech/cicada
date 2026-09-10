@@ -137,10 +137,14 @@ pub struct LogTarget {
   pub name: Option<String>,
   /// The owning filesystem, for node targets.
   pub filesystem: Option<crate::entities::filesystem::FilesystemId>,
-  /// The environments interpolated into the contents, in the
-  /// order the request applied them (later environments win on
-  /// name collisions). Only set on interpolated file reads; a
-  /// plain read (or any write) carries none.
+  /// The environments the record concerns: on a secret target,
+  /// the environment the secret belongs to; on an interpolated
+  /// file read, the environments interpolated into the contents,
+  /// in the order the request applied them (later environments
+  /// win on name collisions). A plain file read, or any other
+  /// target, carries none. The ListLogs `targets` filter matches
+  /// them, so an environment's trail includes its secrets'
+  /// requests and the file reads interpolated with it.
   pub environments: Vec<LogEnvironment>,
 }
 
