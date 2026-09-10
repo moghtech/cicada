@@ -295,7 +295,7 @@ pub(super) async fn logs_suite() {
       timezone: Some(String::from("Europe/Berlin")),
       top: Some(1),
     }
-    .resolve(&super::read_args(admin))
+    .resolve(&super::read_args(admin.clone()))
     .await
     .unwrap();
     assert_eq!(activity.days, 3);
@@ -317,6 +317,16 @@ pub(super) async fn logs_suite() {
         .iter()
         .all(|b| (b.reads, b.writes, b.errors) == (0, 0, 0))
     );
+    // The last bucket is today's calendar day in the requested
+    // zone, not in UTC or the server's zone.
+    let today_in_berlin = sqlx::query_scalar::<_, String>(
+      "SELECT to_char(now() AT TIME ZONE 'Europe/Berlin',
+        'YYYY-MM-DD')",
+    )
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap();
+    assert_eq!(today.date, today_in_berlin);
     // The operation mix counts failed requests too.
     let requests = |op| {
       activity
@@ -329,6 +339,16 @@ pub(super) async fn logs_suite() {
     assert_eq!(requests(LogOperation::Create), Some(1));
     assert_eq!(requests(LogOperation::Delete), Some(1));
     assert_eq!(requests(LogOperation::Update), None);
+    // The two sides of the summary agree: every request of the
+    // window lands in exactly one bucket.
+    assert_eq!(
+      activity
+        .buckets
+        .iter()
+        .map(|b| b.reads + b.writes + b.errors)
+        .sum::<u64>(),
+      activity.operations.iter().map(|o| o.requests).sum::<u64>()
+    );
     // The ranked lists honour `top`: alice made 3 of the 4
     // requests (one failed), so she outranks the device.
     assert_eq!(activity.actors.len(), 1);
@@ -339,6 +359,9 @@ pub(super) async fn logs_suite() {
     assert_eq!((top_actor.requests, top_actor.errors), (3, 1));
     assert_eq!(activity.methods.len(), 1);
     assert_eq!(activity.methods[0].requests, 1);
+    // The four methods tie at one request, so the name breaks the
+    // tie and the ranking stays stable across calls.
+    assert_eq!(activity.methods[0].method, "CreateSecret");
     // The device's filesystem read ranks the filesystem, which
     // no row of the filesystems table backs (nameless).
     assert_eq!(activity.filesystems.len(), 1);
@@ -351,6 +374,32 @@ pub(super) async fn logs_suite() {
     );
     // No environment was addressed.
     assert!(activity.environments.is_empty());
+
+    // One more entry of room brings in the device: actors rank
+    // per (type, id), so a device is an actor of its own, carrying
+    // the device id prefix and its own name snapshot.
+    let wider = GetActivity {
+      days: Some(3),
+      timezone: Some(String::from("Europe/Berlin")),
+      top: Some(2),
+    }
+    .resolve(&super::read_args(admin))
+    .await
+    .unwrap();
+    assert_eq!(wider.actors.len(), 2);
+    let device_actor = &wider.actors[1];
+    assert_eq!(device_actor.kind, ClientType::Device);
+    assert!(
+      device_actor.id.starts_with("dev_"),
+      "{}",
+      device_actor.id
+    );
+    assert_eq!(
+      decode_any(&device_actor.id).unwrap(),
+      laptop.as_u128()
+    );
+    assert_eq!(device_actor.name, "laptop");
+    assert_eq!((device_actor.requests, device_actor.errors), (1, 0));
   }
 
   // Repeated successful reads of the same resource by the same
@@ -709,6 +758,485 @@ pub(super) async fn logs_suite() {
       .await
       .unwrap();
     query::filesystem::delete_filesystem(fs.id).await.unwrap();
+  }
+
+  // ==== GetActivity: count weighting and the resource rankings
+  // over the deduped rows above ====
+  {
+    use cicada_client::{
+      api::read::GetActivity, entities::filesystem::FilesystemId,
+    };
+    use mogh_resolver::Resolve as _;
+
+    use crate::db::query::log::AuditEnvironment;
+    use crate::db::sql::id_uuid;
+
+    let admin = super::user_client(
+      "logs-activity-ranking-admin",
+      true,
+      Vec::new(),
+    )
+    .await;
+    let summary = async |days: u32, top: u32| {
+      GetActivity {
+        days: Some(days),
+        timezone: Some(String::from("UTC")),
+        top: Some(top),
+      }
+      .resolve(&super::read_args(admin.clone()))
+      .await
+      .unwrap()
+    };
+
+    // Every figure sums the rows' `count` rather than counting
+    // rows: the deduped plain read of notes.txt alone stands for
+    // three requests and the prod/ghost read for two, so the
+    // suite's 15 rows are 18 requests.
+    let activity = summary(7, 100).await;
+    let requests = |operation| {
+      activity
+        .operations
+        .iter()
+        .find(|o| o.operation == operation)
+        .map(|o| o.requests)
+        .unwrap_or_default()
+    };
+    assert_eq!(requests(LogOperation::Read), 14);
+    assert_eq!(requests(LogOperation::Create), 1);
+    assert_eq!(requests(LogOperation::Update), 2);
+    assert_eq!(requests(LogOperation::Delete), 1);
+    assert_eq!(
+      activity
+        .buckets
+        .iter()
+        .map(|b| b.reads + b.writes + b.errors)
+        .sum::<u64>(),
+      18
+    );
+    let method = |name: &str| {
+      activity
+        .methods
+        .iter()
+        .find(|m| m.method == name)
+        .unwrap_or_else(|| panic!("no {name} in {:?}", activity))
+    };
+    // Ten of ReadFile's twelve requests succeeded, two failed
+    // (failures never dedupe, so those are two rows of one).
+    let read_file = method("ReadFile");
+    assert_eq!((read_file.requests, read_file.errors), (12, 2));
+    let update = method("UpdateNodeData");
+    assert_eq!((update.requests, update.errors), (2, 0));
+    let actor = |kind, id: uuid::Uuid| {
+      activity
+        .actors
+        .iter()
+        .find(|a| {
+          a.kind == kind && decode_any(&a.id).unwrap() == id.as_u128()
+        })
+        .unwrap_or_else(|| panic!("no actor {id} in {:?}", activity))
+    };
+    let alice_activity = actor(ClientType::User, alice);
+    assert_eq!(
+      (alice_activity.requests, alice_activity.errors),
+      (16, 3)
+    );
+    // Actors rank per (type, id): the laptop uuid read a file as
+    // a user and a filesystem as a device, and those are two
+    // clients, one request each.
+    let laptop_device = actor(ClientType::Device, laptop);
+    assert_eq!(
+      (laptop_device.requests, laptop_device.errors),
+      (1, 0)
+    );
+    let laptop_user = actor(ClientType::User, laptop);
+    assert_eq!((laptop_user.requests, laptop_user.errors), (1, 0));
+    // The node rows rank under their owning filesystem, the
+    // GetFilesystem read under the same id directly.
+    let ranked_fs = activity
+      .filesystems
+      .iter()
+      .find(|f| decode_any(&f.id).unwrap() == filesystem.as_u128())
+      .unwrap();
+    assert_eq!(
+      (ranked_fs.reads, ranked_fs.writes, ranked_fs.errors),
+      (11, 2, 2)
+    );
+    // The interpolated reads rank their environments by the same
+    // weighting (prod 2 + 1 + 1, staging 1 + 1); neither uuid
+    // backs a row, and the unresolved "ghost" element contributes
+    // nothing at all.
+    assert_eq!(activity.environments.len(), 2);
+    assert!(activity.environments.iter().all(|e| e.name.is_none()));
+    assert_eq!(
+      activity
+        .environments
+        .iter()
+        .map(|e| e.reads)
+        .collect::<Vec<_>>(),
+      vec![4, 2]
+    );
+
+    // The rankings against real rows: addressed by id, by name
+    // (which only ever resolves to an active row), and through
+    // the interpolated environment list, whose unresolved
+    // elements are NULL and drop out. An archived resource keeps
+    // its name and is flagged; a purged one is only an id.
+    let env_active = super::environment("logs-activity-env").await;
+    let env_named =
+      super::environment("logs-activity-env-named").await;
+    let env_unnest =
+      super::environment("logs-activity-env-unnest").await;
+    let env_archived =
+      super::environment("logs-activity-env-archived").await;
+    let env_purged =
+      super::environment("logs-activity-env-purged").await;
+    let fs_active = super::filesystem("logs-activity-fs").await;
+    let fs_archived =
+      super::filesystem("logs-activity-fs-archived").await;
+    let fs_purged =
+      super::filesystem("logs-activity-fs-purged").await;
+    let base = |method: &str| CreateLogQuery {
+      operation: LogOperation::Read,
+      method: String::from(method),
+      actor_type: ClientType::User,
+      actor_id: alice,
+      actor_name: String::from("alice"),
+      target_type: None,
+      target_id: None,
+      target_name: None,
+      target_filesystem: None,
+      target_environments: Vec::new(),
+      read_dedupe_disabled: true,
+      error: None,
+    };
+    let rows = [
+      CreateLogQuery {
+        target_type: Some(LogTargetKind::Environment),
+        target_id: Some(id_uuid(&env_active).unwrap()),
+        ..base("ActivityEnvById")
+      },
+      CreateLogQuery {
+        operation: LogOperation::Create,
+        target_type: Some(LogTargetKind::Environment),
+        target_name: Some(String::from("logs-activity-env-named")),
+        ..base("ActivityEnvByName")
+      },
+      // Archived by the time the summary runs: the name branch
+      // must not resolve it (a new environment could hold the
+      // name), the id branch must.
+      CreateLogQuery {
+        target_type: Some(LogTargetKind::Environment),
+        target_name: Some(String::from("logs-activity-env-archived")),
+        ..base("ActivityEnvArchivedByName")
+      },
+      CreateLogQuery {
+        target_type: Some(LogTargetKind::Environment),
+        target_id: Some(id_uuid(&env_archived).unwrap()),
+        ..base("ActivityEnvArchivedById")
+      },
+      CreateLogQuery {
+        target_type: Some(LogTargetKind::Environment),
+        target_id: Some(id_uuid(&env_purged).unwrap()),
+        ..base("ActivityEnvPurged")
+      },
+      CreateLogQuery {
+        target_type: Some(LogTargetKind::Node),
+        target_id: Some(new_id()),
+        target_name: Some(String::from("interpolated.env")),
+        target_filesystem: Some(id_uuid(&fs_active.id).unwrap()),
+        target_environments: vec![
+          AuditEnvironment {
+            id: Some(id_uuid(&env_unnest).unwrap()),
+            name: String::from("logs-activity-env-unnest"),
+          },
+          AuditEnvironment {
+            id: None,
+            name: String::from("ghost"),
+          },
+        ],
+        ..base("ActivityInterpolatedRead")
+      },
+      CreateLogQuery {
+        target_type: Some(LogTargetKind::Filesystem),
+        target_id: Some(id_uuid(&fs_active.id).unwrap()),
+        ..base("ActivityFsById")
+      },
+      CreateLogQuery {
+        target_type: Some(LogTargetKind::Filesystem),
+        target_name: Some(String::from("logs-activity-fs")),
+        ..base("ActivityFsByName")
+      },
+      CreateLogQuery {
+        target_type: Some(LogTargetKind::Filesystem),
+        target_id: Some(id_uuid(&fs_archived.id).unwrap()),
+        ..base("ActivityFsArchived")
+      },
+      CreateLogQuery {
+        target_type: Some(LogTargetKind::Filesystem),
+        target_id: Some(id_uuid(&fs_purged.id).unwrap()),
+        ..base("ActivityFsPurged")
+      },
+    ];
+    for row in rows {
+      query::log::create_log(row).await.unwrap();
+    }
+    query::environment::delete_environment(env_archived.clone())
+      .await
+      .unwrap();
+    query::filesystem::delete_filesystem(fs_archived.id.clone())
+      .await
+      .unwrap();
+    super::purge_env(&env_purged).await;
+    super::purge_fs(&fs_purged.id).await;
+
+    let ranked = summary(7, 100).await;
+    let environment = |id: &EnvironmentId| {
+      ranked
+        .environments
+        .iter()
+        .find(|r| r.id == id.0)
+        .unwrap_or_else(|| {
+          panic!("no {} in {:?}", id.0, ranked.environments)
+        })
+    };
+    let active = environment(&env_active);
+    assert_eq!(active.name.as_deref(), Some("logs-activity-env"));
+    assert!(!active.archived);
+    assert_eq!((active.reads, active.writes), (1, 0));
+    let named = environment(&env_named);
+    assert_eq!(
+      named.name.as_deref(),
+      Some("logs-activity-env-named")
+    );
+    assert_eq!((named.reads, named.writes), (0, 1));
+    let unnest = environment(&env_unnest);
+    assert_eq!(
+      unnest.name.as_deref(),
+      Some("logs-activity-env-unnest")
+    );
+    assert_eq!(unnest.reads, 1);
+    // Only the by-id row: the name row found no active
+    // environment to resolve to and dropped out.
+    let archived = environment(&env_archived);
+    assert_eq!(
+      archived.name.as_deref(),
+      Some("logs-activity-env-archived")
+    );
+    assert!(archived.archived);
+    assert_eq!(archived.reads, 1);
+    let purged = environment(&env_purged);
+    assert_eq!(purged.name, None);
+    assert!(!purged.archived);
+    assert_eq!(purged.reads, 1);
+    // prod and staging from the interpolated block, plus these
+    // five — the NULL "ghost" element is no entry of its own.
+    assert_eq!(ranked.environments.len(), 7);
+
+    let ranked_filesystem = |id: &FilesystemId| {
+      ranked
+        .filesystems
+        .iter()
+        .find(|r| r.id == id.0)
+        .unwrap_or_else(|| {
+          panic!("no {} in {:?}", id.0, ranked.filesystems)
+        })
+    };
+    // Addressed by id, by name, and as the interpolated read's
+    // owning filesystem.
+    let active = ranked_filesystem(&fs_active.id);
+    assert_eq!(active.name.as_deref(), Some("logs-activity-fs"));
+    assert!(!active.archived);
+    assert_eq!(active.reads, 3);
+    let archived = ranked_filesystem(&fs_archived.id);
+    assert_eq!(
+      archived.name.as_deref(),
+      Some("logs-activity-fs-archived")
+    );
+    assert!(archived.archived);
+    assert_eq!(archived.reads, 1);
+    let purged = ranked_filesystem(&fs_purged.id);
+    assert_eq!(purged.name, None);
+    assert!(!purged.archived);
+    assert_eq!(purged.reads, 1);
+    assert_eq!(ranked.filesystems.len(), 4);
+
+    // The request params clamp instead of erroring, and a blank
+    // time zone is the same as none.
+    let clamped = GetActivity {
+      days: Some(0),
+      timezone: Some(String::from("   ")),
+      top: Some(0),
+    }
+    .resolve(&super::read_args(admin.clone()))
+    .await
+    .unwrap();
+    assert_eq!(clamped.days, 1);
+    assert_eq!(clamped.timezone, "UTC");
+    assert_eq!(clamped.buckets.len(), 1);
+    assert_eq!(clamped.methods.len(), 1);
+    assert_eq!(clamped.actors.len(), 1);
+    assert_eq!(clamped.filesystems.len(), 1);
+    assert_eq!(clamped.environments.len(), 1);
+    let wide = GetActivity {
+      days: Some(1000),
+      timezone: None,
+      top: Some(1000),
+    }
+    .resolve(&super::read_args(admin))
+    .await
+    .unwrap();
+    assert_eq!(wide.days, 90);
+    assert_eq!(wide.timezone, "UTC");
+    assert_eq!(wide.buckets.len(), 90);
+
+    // Leave the db as the suite found it.
+    super::purge_env(&env_active).await;
+    super::purge_env(&env_named).await;
+    super::purge_env(&env_unnest).await;
+    query::environment::delete_environment(env_archived)
+      .await
+      .unwrap();
+    super::purge_fs(&fs_active.id).await;
+    query::filesystem::delete_filesystem(fs_archived.id)
+      .await
+      .unwrap();
+  }
+
+  // ==== GetActivity: the window is cut into local calendar days
+  // on both sides ====
+  {
+    use cicada_client::api::read::GetActivityResponse;
+
+    use crate::db::query::dashboard;
+
+    // Pinned `now`s and backdated rows reach the days a zone's
+    // clocks skip. Bucketing by local timestamp (rather than by
+    // local date) silently emptied every bucket of a window whose
+    // first day has no local midnight, because the series sat an
+    // hour off the hits.
+    sqlx::query("DELETE FROM logs")
+      .execute(crate::db::pool())
+      .await
+      .unwrap();
+    let read_at = async |method: &str, created_at: &str| {
+      let row = query::log::create_log(CreateLogQuery {
+        operation: LogOperation::Read,
+        method: String::from(method),
+        actor_type: ClientType::User,
+        actor_id: alice,
+        actor_name: String::from("alice"),
+        target_type: None,
+        target_id: None,
+        target_name: None,
+        target_filesystem: None,
+        target_environments: Vec::new(),
+        read_dedupe_disabled: true,
+        error: None,
+      })
+      .await
+      .unwrap();
+      // created_at is stamped on insert, so backdating is a
+      // direct UPDATE, as in the retention suite.
+      sqlx::query("UPDATE logs SET created_at = $1 WHERE id = $2")
+        .bind(
+          created_at
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap(),
+        )
+        .bind(uuid::Uuid::from_u128(decode_any(&row.id.0).unwrap()))
+        .execute(crate::db::pool())
+        .await
+        .unwrap();
+    };
+    let dates = |activity: &GetActivityResponse| {
+      activity
+        .buckets
+        .iter()
+        .map(|b| b.date.clone())
+        .collect::<Vec<_>>()
+    };
+    let reads_on = |activity: &GetActivityResponse, date: &str| {
+      activity
+        .buckets
+        .iter()
+        .find(|b| b.date == date)
+        .unwrap_or_else(|| {
+          panic!("no {date} bucket in {:?}", activity.buckets)
+        })
+        .reads
+    };
+
+    // Chile starts DST at 00:00 on 2026-09-06: that local
+    // midnight does not exist, and Postgres resolves the window
+    // start to 01:00 local — the same calendar day the rows are
+    // keyed by, so the day is one ordinary bucket.
+    read_at("ActivityDstSantiago", "2026-09-08T18:00:00Z").await;
+    let window = dashboard::activity_window(
+      "2026-09-10T12:00:00Z".parse().unwrap(),
+      5,
+      String::from("America/Santiago"),
+    )
+    .await
+    .unwrap();
+    let activity = dashboard::activity(window, 10).await.unwrap();
+    assert_eq!(
+      dates(&activity),
+      [
+        "2026-09-06",
+        "2026-09-07",
+        "2026-09-08",
+        "2026-09-09",
+        "2026-09-10"
+      ]
+    );
+    // 15:00 local on the 8th.
+    assert_eq!(reads_on(&activity, "2026-09-08"), 1);
+    assert_eq!(
+      activity
+        .buckets
+        .iter()
+        .map(|b| b.reads + b.writes + b.errors)
+        .sum::<u64>(),
+      activity.operations.iter().map(|o| o.requests).sum::<u64>()
+    );
+
+    // Berlin springs forward at 02:00 local on 2026-03-29, a
+    // 23 hour day inside the window: the rows fall half an hour
+    // either side of its local midnight and bucket accordingly.
+    sqlx::query("DELETE FROM logs")
+      .execute(crate::db::pool())
+      .await
+      .unwrap();
+    read_at("ActivityDstBerlinLate", "2026-03-28T23:30:00Z").await;
+    read_at("ActivityDstBerlinEarly", "2026-03-28T22:30:00Z").await;
+    let window = dashboard::activity_window(
+      "2026-03-30T12:00:00Z".parse().unwrap(),
+      5,
+      String::from("Europe/Berlin"),
+    )
+    .await
+    .unwrap();
+    let activity = dashboard::activity(window, 10).await.unwrap();
+    assert_eq!(
+      dates(&activity),
+      [
+        "2026-03-26",
+        "2026-03-27",
+        "2026-03-28",
+        "2026-03-29",
+        "2026-03-30"
+      ]
+    );
+    assert_eq!(reads_on(&activity, "2026-03-29"), 1);
+    assert_eq!(reads_on(&activity, "2026-03-28"), 1);
+    assert_eq!(
+      activity
+        .buckets
+        .iter()
+        .map(|b| b.reads + b.writes + b.errors)
+        .sum::<u64>(),
+      2
+    );
   }
 
   // Purge so later suites see an unchanged db.
@@ -1245,6 +1773,273 @@ pub(super) async fn audit_enrich_suite() {
       .unwrap(),
     file_uuid.as_u128()
   );
+
+  // The node writes that address a node indirectly carry it into
+  // the record. UpdateNodeDataBytes names an inode: enrichment
+  // resolves it, so a FUSE write shows under the file instead of
+  // only its filesystem.
+  let bytes = crate::api::write::WriteRequest::UpdateNodeDataBytes(
+    cicada_client::api::write::UpdateNodeDataBytes {
+      filesystem: fs.id.clone(),
+      inode: file.inode,
+      data: b"audit-enrich".to_vec(),
+      offset: 0,
+      ..Default::default()
+    },
+  );
+  let targets = bytes.audit_targets();
+  assert_eq!(targets.len(), 1);
+  audit::record(
+    LogOperation::Update,
+    "AuditEnrichBytesWrite",
+    &client,
+    targets,
+    None,
+  );
+  let logs = wait_logs("AuditEnrichBytesWrite", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    file_uuid.as_u128()
+  );
+  assert_eq!(target.name.as_deref(), Some("audit-enrich-readme.md"));
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    fs_uuid.as_u128()
+  );
+
+  // CopyNode addresses two nodes: the source by id, and the copy
+  // it creates by name — the created id lands on the name target
+  // and enrichment fills in its filesystem, so the record links
+  // the copy rather than only the source.
+  let copy = crate::api::write::WriteRequest::CopyNode(
+    cicada_client::api::write::CopyNode {
+      id: file.id.clone(),
+      name: String::from("audit-enrich-copy-2.md"),
+      parent: None,
+    },
+  );
+  let mut targets = copy.audit_targets();
+  assert_eq!(targets.len(), 2);
+  let made = query::node::create_node(CreateNodeQuery {
+    filesystem: fs.id.clone(),
+    parent: folder.inode,
+    name: String::from("audit-enrich-copy-2.md"),
+    kind: NodeKind::File,
+    perm: None,
+    checkpointing: None,
+    interpolation: None,
+  })
+  .await
+  .unwrap();
+  let made_u128 = decode_any(&made.id.0).unwrap();
+  audit::attach_created_id(
+    &mut targets,
+    uuid::Uuid::from_u128(made_u128),
+  );
+  audit::record(
+    LogOperation::Create,
+    "AuditEnrichCopyNodeTargets",
+    &client,
+    targets,
+    None,
+  );
+  let logs = wait_logs("AuditEnrichCopyNodeTargets", 2).await;
+  let copied = logs
+    .iter()
+    .find(|log| {
+      log.target.as_ref().unwrap().name.as_deref()
+        == Some("audit-enrich-copy-2.md")
+    })
+    .expect("the copy should be recorded under its own name");
+  let target = copied.target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::Node);
+  assert_eq!(
+    decode_any(target.id.as_ref().unwrap()).unwrap(),
+    made_u128
+  );
+  assert_eq!(
+    decode_any(&target.filesystem.as_ref().unwrap().0).unwrap(),
+    fs_uuid.as_u128(),
+    "a named node target still learns its filesystem"
+  );
+  assert!(
+    logs.iter().any(|log| {
+      decode_any(log.target.as_ref().unwrap().id.as_ref().unwrap())
+        .unwrap()
+        == file_uuid.as_u128()
+    }),
+    "the source keeps its own target row"
+  );
+
+  // Secret targets carry their environment, so an environment's
+  // trail (the ListLogs target filter, the activity ranking) shows
+  // its secrets' requests without a second row. Referenced by id,
+  // the row supplies name and environment; a create names the
+  // environment itself, which holds even when it failed before a
+  // row existed; FindSecret's id-or-name reference resolves either
+  // way, and an unknown one stays name-only.
+  {
+    use cicada_client::entities::{
+      environment::EnvironmentId, typeid::ResourceId as _,
+    };
+
+    let env = super::environment("audit-enrich-env").await;
+    let env_u128 = decode_any(&env.0).unwrap();
+    let secret = query::secret::create_secret(
+      query::secret::CreateSecretQuery {
+        name: String::from("audit-enrich-secret"),
+        environment: env.clone(),
+        description: String::new(),
+      },
+    )
+    .await
+    .unwrap();
+    let err = mogh_error::Error::msg("refused");
+
+    audit::record(
+      LogOperation::Read,
+      "AuditEnrichSecretById",
+      &client,
+      vec![
+        AuditTarget::id(LogTargetKind::Secret, &secret.id).unwrap(),
+      ],
+      None,
+    );
+    let logs = wait_logs("AuditEnrichSecretById", 1).await;
+    let target = logs[0].target.as_ref().unwrap();
+    assert_eq!(target.name.as_deref(), Some("audit-enrich-secret"));
+    assert_eq!(target.environments.len(), 1);
+    assert_eq!(target.environments[0].name, "audit-enrich-env");
+    assert_eq!(
+      decode_any(&target.environments[0].id.as_ref().unwrap().0)
+        .unwrap(),
+      env_u128
+    );
+
+    // A failed create: no row to look at, the request's own
+    // environment still lands on the record.
+    audit::record(
+      LogOperation::Create,
+      "AuditEnrichSecretCreate",
+      &client,
+      vec![
+        AuditTarget::name(LogTargetKind::Secret, "audit-enrich-new")
+          .unwrap()
+          .in_environment(&env),
+      ],
+      Some(&err),
+    );
+    let logs = wait_logs("AuditEnrichSecretCreate", 1).await;
+    let target = logs[0].target.as_ref().unwrap();
+    assert!(target.id.is_none());
+    assert_eq!(target.environments.len(), 1);
+    assert_eq!(target.environments[0].name, "audit-enrich-env");
+
+    // Into an environment that does not exist: nothing to snapshot.
+    audit::record(
+      LogOperation::Create,
+      "AuditEnrichSecretGhostCreate",
+      &client,
+      vec![
+        AuditTarget::name(
+          LogTargetKind::Secret,
+          "audit-enrich-ghost",
+        )
+        .unwrap()
+        .in_environment(&EnvironmentId::from_u128(
+          new_id().as_u128(),
+        )),
+      ],
+      Some(&err),
+    );
+    let logs = wait_logs("AuditEnrichSecretGhostCreate", 1).await;
+    assert!(logs[0].target.as_ref().unwrap().environments.is_empty());
+
+    // FindSecret references the environment by id or by name.
+    for (method, reference) in [
+      ("AuditEnrichSecretFindId", env.0.clone()),
+      (
+        "AuditEnrichSecretFindName",
+        String::from("audit-enrich-env"),
+      ),
+    ] {
+      audit::record(
+        LogOperation::Read,
+        method,
+        &client,
+        vec![
+          AuditTarget::name(
+            LogTargetKind::Secret,
+            "audit-enrich-secret",
+          )
+          .unwrap()
+          .in_environment_ref(&reference),
+        ],
+        None,
+      );
+      let logs = wait_logs(method, 1).await;
+      let target = logs[0].target.as_ref().unwrap();
+      assert_eq!(target.environments.len(), 1, "{method}");
+      assert_eq!(target.environments[0].name, "audit-enrich-env");
+      assert_eq!(
+        decode_any(&target.environments[0].id.as_ref().unwrap().0)
+          .unwrap(),
+        env_u128,
+        "{method}"
+      );
+    }
+    audit::record(
+      LogOperation::Read,
+      "AuditEnrichSecretFindUnknown",
+      &client,
+      vec![
+        AuditTarget::name(
+          LogTargetKind::Secret,
+          "audit-enrich-secret",
+        )
+        .unwrap()
+        .in_environment_ref("audit-enrich-nowhere"),
+      ],
+      Some(&err),
+    );
+    let logs = wait_logs("AuditEnrichSecretFindUnknown", 1).await;
+    let target = logs[0].target.as_ref().unwrap();
+    assert_eq!(target.environments.len(), 1);
+    assert_eq!(target.environments[0].name, "audit-enrich-nowhere");
+    assert!(target.environments[0].id.is_none());
+
+    // The environment's target filter finds the four records that
+    // resolved to it — not the ghost, not the unknown name.
+    let logs = query::log::list_logs(
+      LogFilters {
+        targets: vec![uuid::Uuid::from_u128(env_u128)],
+        ..Default::default()
+      },
+      &[],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      logs
+        .iter()
+        .filter(|log| log.method.starts_with("AuditEnrichSecret"))
+        .count(),
+      4,
+      "the environment's trail carries its secrets' requests"
+    );
+
+    query::secret::delete_secret(secret.id.0.clone())
+      .await
+      .unwrap();
+    query::secret::delete_secret(secret.id.0.clone())
+      .await
+      .unwrap();
+    super::purge_env(&env).await;
+  }
 
   // Purge the fixtures (archive + permanent delete cascades the
   // nodes) and the trail, so later suites see an unchanged db.

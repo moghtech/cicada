@@ -58,12 +58,19 @@ impl Resolve<ReadArgs> for GetActivity {
     client.admin_only()?;
     let days = self.days.unwrap_or(7).clamp(1, 90);
     let top = self.top.unwrap_or(10).clamp(1, 100);
+    // Postgres takes ' Europe/Berlin' as an unknown zone,
+    // and a blank one just means "unset".
     let timezone = self
       .timezone
-      .filter(|tz| !tz.trim().is_empty())
+      .map(|tz| tz.trim().to_string())
+      .filter(|tz| !tz.is_empty())
       .unwrap_or_else(|| String::from("UTC"));
-    let window =
-      query::dashboard::activity_window(days, timezone).await?;
+    let window = query::dashboard::activity_window(
+      chrono::Utc::now(),
+      days,
+      timezone,
+    )
+    .await?;
     query::dashboard::activity(window, top).await
   }
 }

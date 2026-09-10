@@ -1,4 +1,4 @@
--- Cicada core initial schema.
+-- Cicada core schema.
 --
 -- Resource ids are UUIDv7 (time ordered), exposed over the API in
 -- TypeID form (`fs_01m0grvwgbn2n1ewgh7scsdrec`), see
@@ -14,12 +14,12 @@
 -- * Encrypted data envelopes: wrapped DEK + ciphertext in four
 --   columns (`*_key`, `*_key_nonce`, `*_data`, `*_data_nonce`),
 --   all-or-none by CHECK where the envelope is optional.
--- * Trigram indexes (`*_trgm`): name searches — the `terms` filter
+-- * Trigram indexes (`*_trgm`): name searches, ie the `terms` filter
 --   on every List* endpoint (one `name ILIKE $n` clause per term;
 --   `ILIKE ALL(array)` is not indexable) and the Search endpoint's
---   substring + similarity matching — cannot use btree indexes
---   (patterns are not left-anchored). Trigram GIN indexes serve
---   both. pg_trgm is a trusted contrib extension, bundled in
+--   substring + similarity matching, cannot use btree indexes.
+--   Trigram GIN indexes serve both.
+--   pg_trgm is a trusted contrib extension, bundled in
 --   the standard postgres images and available on managed
 --   providers.
 
@@ -33,7 +33,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 -- the wrapped blob in 'key'), 'Barbican' / 'Vault' (stored in the
 -- remote manager, only its location in 'key'). Remote kinds reach
 -- their KMS through a key provider (the connection + credential,
--- below); the key itself only carries its location on that
+-- below). The key itself only carries its location on that
 -- provider ('key', plus the OvhKms service key id).
 CREATE TABLE encryption_keys (
   id                      UUID PRIMARY KEY,
@@ -281,7 +281,7 @@ CREATE TABLE onboarding_keys (
 CREATE INDEX onboarding_keys_name_trgm
   ON onboarding_keys USING GIN (name gin_trgm_ops);
 
--- Filesystem providers: git hosts — base endpoint + credential —
+-- Filesystem providers: git hosts (base endpoint + credential)
 -- that populate filesystems by materialized sync. Each sourced
 -- filesystem names its own repository (plus ref / subfolder) in
 -- its source columns, so one token serves any number of
@@ -346,7 +346,7 @@ CREATE INDEX filesystem_providers_encryption_key
 CREATE TABLE filesystems (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
-  -- The filesystem-wide encryption key: every file on the
+  -- The filesystem-wide encryption key. Every file on the
   -- filesystem encrypts under it. Resolved to the default key at
   -- creation; NULL only when no encryption key existed yet, in
   -- which case the first file write pins the then-default.
@@ -486,6 +486,16 @@ CREATE INDEX nodes_archived
   ON nodes(archived DESC)
   WHERE archived IS NOT NULL;
 
+-- The dashboard file count (GetCounts.files): active files per
+-- filesystem, either instance-wide or across the caller's granted
+-- filesystems. Nodes is the largest table on a busy instance, and
+-- without this every home page load walks each filesystem's whole
+-- tree (nodes_fs_parent, or a sequential scan) to throw the
+-- folders and the archived subtrees away again.
+CREATE INDEX nodes_active_files
+  ON nodes (filesystem)
+  WHERE archived IS NULL AND kind = 'File';
+
 -- Inode allocation, one UPSERT per create with no MAX(inode) race:
 -- a counter row per filesystem allocates atomically and never
 -- reuses the inode of a purged node.
@@ -536,7 +546,7 @@ CREATE TABLE secrets (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
   -- The environment this secret belongs to. The same name can
-  -- exist in multiple environments; a read layers the requested
+  -- exist in multiple environments. A read layers the requested
   -- environments (later ones win) into the secret map.
   environment     UUID NOT NULL
     REFERENCES environments(id) ON DELETE CASCADE,
@@ -612,8 +622,8 @@ CREATE TABLE checkpoints (
 );
 
 -- list_checkpoints orders by created_at DESC within a target (with
--- LIMIT/OFFSET pagination), so the target indexes carry the sort:
--- the checkpoint history of a node / secret reads in index order.
+-- LIMIT/OFFSET pagination), so the target indexes carry the sort.
+-- The checkpoint history of a node / secret reads in index order.
 CREATE INDEX checkpoints_node
   ON checkpoints(node_id, created_at DESC);
 CREATE INDEX checkpoints_secret
@@ -781,9 +791,9 @@ CREATE INDEX secret_providers_encryption_key
   ON secret_providers(encryption_key)
   WHERE encryption_key IS NOT NULL;
 
--- Secret mappings: the resolution config on top of a provider —
--- the remote location (mode + path + field) — serving one
--- environment. An environment can hold several mappings: names a
+-- Secret mappings: the resolution config on top of a provider
+-- (the remote config, mode + path + field) serving one
+-- environment. An environment can hold several mappings. Names a
 -- local secret does not resolve fall through them in position
 -- order, first match wins. Mappings are configuration and delete
 -- directly (no archive, like policies); purging their provider or
@@ -908,8 +918,12 @@ CREATE INDEX logs_target_environments
 -- Serves the server-side Method sort (method, then created_at DESC
 -- / id DESC within a method). Logs is the one table that grows
 -- without bound, so without this every Method-sorted page is a full
--- scan + top-N sort. Matches the ascending sort exactly; the
--- descending direction pays a cheap per-method incremental sort.
+-- scan + top-N sort. Matches the ascending sort exactly. The
+-- descending direction walks the index backwards, which orders the
+-- methods right but reverses created_at within each method, so the
+-- first page reads (and sorts) that method's whole group. Cheap
+-- while one method does not dominate the table, and the price of
+-- keeping a single index here.
 CREATE INDEX logs_method ON logs (method, created_at DESC);
 
 -- Serves the terms filter, see the trigram indexes note up top.
@@ -920,7 +934,7 @@ CREATE INDEX logs_search_trgm
 -- NULLS NOT DISTINCT makes NULL target columns compare equal
 -- (target-less reads, id-only / name-only references), so those
 -- rows dedupe too instead of always inserting. The interpolated
--- environments are part of the key: reading the same file with a
+-- environments are part of the key. Reading the same file with a
 -- different environment set reveals different secrets, so it gets
 -- its own row (array comparison treats NULL elements as equal, so
 -- unresolved names dedupe among themselves too).
@@ -931,7 +945,7 @@ CREATE UNIQUE INDEX logs_read_dedupe ON logs (
 WHERE read_window IS NOT NULL;
 
 -- updated_at is enforced database-side on every UPDATE, so
--- application queries cannot forget to bump it (it is user-visible:
+-- application queries cannot forget to bump it (it is user-visible,
 -- periphery surfaces node updated_at as file mtime).
 
 CREATE FUNCTION bump_updated_at() RETURNS trigger
@@ -960,8 +974,8 @@ CREATE TRIGGER api_keys_updated_at
 CREATE TRIGGER api_tokens_updated_at
   BEFORE UPDATE ON api_tokens
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
--- devices.last_seen_at is liveness telemetry, not a config change:
--- writes touching only it must not bump updated_at (which the UI
+-- devices.last_seen_at is liveness telemetry, not a config change.
+-- Writes touching only it must not bump updated_at (which the UI
 -- and audit trail read as "when the device was last modified").
 -- Compares the row minus the telemetry column, like the
 -- filesystem / filesystem provider triggers below, so a future
@@ -988,7 +1002,7 @@ CREATE TRIGGER onboarding_keys_updated_at
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 -- Sync status stamps (filesystems.synced_commit / last_sync /
 -- last_error, filesystem_providers.last_sync) are telemetry, not
--- config: the provider poll writes them every cycle, and an
+-- config. The provider poll writes them every cycle, and an
 -- unconditional bump would make "last modified" lie for sourced
 -- filesystems and their providers (cf. devices.last_seen_at).
 --

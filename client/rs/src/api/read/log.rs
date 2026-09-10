@@ -63,6 +63,7 @@ pub struct ListLogs {
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,
   /// The zero-indexed page to fetch. Default: `0` (the first page).
+  /// A page past the end of the list comes back empty.
   pub page: Option<u32>,
   /// Sort the results by this column, so ordering stays accurate
   /// across pages. Default: [LogSortBy::CreatedAt].
@@ -113,8 +114,12 @@ pub struct GetActivity {
   /// Default: `7`. Clamped to `1..=90`.
   pub days: Option<u32>,
   /// The IANA time zone (`Europe/Berlin`) the days are cut in,
-  /// so the buckets line up with the viewer's calendar.
-  /// Default: `UTC`. An unknown zone is a bad request.
+  /// so the buckets line up with the viewer's calendar. Every day
+  /// of the window is one local calendar day in this zone, days
+  /// the zone's clocks skip over midnight included.
+  /// Surrounding whitespace is trimmed, and a blank value means
+  /// unset. Default: `UTC`. An unknown zone (or an offset outside
+  /// the valid range) is a bad request.
   pub timezone: Option<String>,
   /// How many entries the ranked lists (actors, methods,
   /// filesystems, environments) carry. Default: `10`.

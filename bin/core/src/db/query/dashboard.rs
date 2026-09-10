@@ -94,25 +94,35 @@ pub struct ActivityWindow {
   pub start: DateTime<Utc>,
 }
 
-/// Resolve the window start for `days` days cut in `timezone`.
-/// An unknown time zone is a bad request (Postgres rejects it
-/// with SQLSTATE 22023).
+/// Resolve the window start for `days` days cut in `timezone`,
+/// relative to `now` (the resolver passes [Utc::now]; tests pin it
+/// to reach the DST cases). A time zone the server cannot resolve
+/// is a bad request, not a server error: Postgres rejects an
+/// unknown name with SQLSTATE 22023, and a numeric offset past its
+/// range (`+25:00`, depending on the server version) with 22009.
+///
+/// On a day whose local midnight does not exist (a DST jump at
+/// 00:00, as Chile has every September) Postgres resolves the
+/// start to 01:00 local. Which is still the same local date, ie what
+/// the buckets key on.
 pub async fn activity_window(
+  now: DateTime<Utc>,
   days: u32,
   timezone: String,
 ) -> mogh_error::Result<ActivityWindow> {
   let start = sqlx::query_scalar::<_, DateTime<Utc>>(
-    "SELECT (date_trunc('day', now() AT TIME ZONE $1)
+    "SELECT (date_trunc('day', $3::timestamptz AT TIME ZONE $1)
       - make_interval(days => $2::int - 1)) AT TIME ZONE $1",
   )
   .bind(&timezone)
   .bind(days as i32)
+  .bind(now)
   .fetch_one(pool())
   .await
   .map_err(|e| {
-    let unknown_zone = e
-      .as_database_error()
-      .is_some_and(|db| db.code().as_deref() == Some("22023"));
+    let unknown_zone = e.as_database_error().is_some_and(|db| {
+      matches!(db.code().as_deref(), Some("22023" | "22009"))
+    });
     let e = mogh_error::Error::from(
       mogh_error::anyhow::Error::from(e)
         .context(format!("Failed to resolve time zone '{timezone}'")),
@@ -149,17 +159,15 @@ pub async fn activity(
     start,
   } = window;
   let top = top as i64;
-  let (
-    buckets,
-    operations,
-    methods,
-    actors,
-    filesystems,
-    environments,
-  ) = tokio::try_join!(
+  // Two batches of three. The dashboard polls this next to
+  // GetCounts, and one page load must not hold every pool
+  // connection while periphery requests wait.
+  let (buckets, operations, methods) = tokio::try_join!(
     activity_buckets(start, &timezone, days),
     activity_operations(start),
     activity_methods(start, top),
+  )?;
+  let (actors, filesystems, environments) = tokio::try_join!(
     activity_actors(start, top),
     activity_filesystems(start, top),
     activity_environments(start, top),
@@ -181,19 +189,24 @@ async fn activity_buckets(
   timezone: &str,
   days: u32,
 ) -> mogh_error::Result<Vec<ActivityBucket>> {
-  // The series is generated in local (zone) time so every calendar
-  // day appears once, DST or not; the rows are bucketed the same
-  // way. The window start bound keeps the scan on the created_at
-  // index.
+  // Both sides are keyed by the local calendar DATE, so a day
+  // whose local midnight does not exist (a DST jump at 00:00) is
+  // still one bucket the rows join onto (bucketing by local
+  // timestamp puts the series at 01:00 and the hits at 00:00, and
+  // nothing matches). The series itself steps in plain (zone-less)
+  // timestamp arithmetic, so it is exactly `days` days whatever
+  // the zone does in between. The window start bound keeps the
+  // scan on the created_at index.
   sqlx::query(
     "WITH days AS (
       SELECT generate_series(
-        $1 AT TIME ZONE $2,
-        ($1 AT TIME ZONE $2) + make_interval(days => $3::int - 1),
+        ($1 AT TIME ZONE $2)::date::timestamp,
+        ($1 AT TIME ZONE $2)::date::timestamp
+          + make_interval(days => $3::int - 1),
         interval '1 day'
-      ) AS day
+      )::date AS day
     ), hits AS (
-      SELECT date_trunc('day', created_at AT TIME ZONE $2) AS day,
+      SELECT (created_at AT TIME ZONE $2)::date AS day,
         operation, error, count
       FROM logs WHERE created_at >= $1
     )
@@ -293,7 +306,7 @@ async fn activity_actors(
         ::BIGINT AS errors
     FROM logs WHERE created_at >= $1
     GROUP BY actor_type, actor_id
-    ORDER BY requests DESC, name LIMIT $2",
+    ORDER BY requests DESC, name, actor_type, actor_id LIMIT $2",
   )
   .bind(start)
   .bind(top)

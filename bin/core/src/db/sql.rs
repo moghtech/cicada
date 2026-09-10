@@ -11,32 +11,51 @@ use sqlx::{
 };
 use uuid::Uuid;
 
-/// Map a Postgres unique violation (SQLSTATE 23505) to a 409
-/// CONFLICT. The name-availability pre-checks race with concurrent
-/// writes and the (partial) unique indexes are the backstop:
-/// losing that race is a conflict, not a server error. Applied
-/// centrally by the write dispatcher and the Vault error
-/// conversion; everything else passes through unchanged.
+/// Maps the constraint violations a write can hit to the client
+/// error they are.
+///
+/// - a unique violation (SQLSTATE 23505) to 409 CONFLICT: the
+///   name-availability pre-checks race with concurrent writes and
+///   the (partial) unique indexes enforce this.
+/// - a foreign key violation (SQLSTATE 23503) to 400 BAD REQUEST:
+///   a request naming the well formed id of a row that does not
+///   exist (an unknown filesystem in a policy's list) is the
+///   caller's mistake.
+///
+/// Applied centrally by the write dispatcher and the Vault error
+/// conversion (the /auth surface maps its own). Everything else
+/// passes through unchanged.
 pub fn conflict_on_unique_violation(
   e: mogh_error::Error,
 ) -> mogh_error::Error {
-  let constraint = e.error.chain().find_map(|cause| {
+  let violation = e.error.chain().find_map(|cause| {
     cause
       .downcast_ref::<sqlx::Error>()
       .and_then(|e| e.as_database_error())
-      .filter(|db| db.code().as_deref() == Some("23505"))
-      .map(|db| {
-        db.constraint().unwrap_or("unique constraint").to_string()
+      .and_then(|db| match db.code().as_deref() {
+        Some("23505") => Some((
+          StatusCode::CONFLICT,
+          format!(
+            "The name is already taken (a concurrent write may \
+            have taken it first; unique constraint: {})",
+            db.constraint().unwrap_or("unique constraint")
+          ),
+        )),
+        Some("23503") => Some((
+          StatusCode::BAD_REQUEST,
+          format!(
+            "The request references a resource that does not \
+            exist (foreign key constraint: {})",
+            db.constraint().unwrap_or("foreign key constraint")
+          ),
+        )),
+        _ => None,
       })
   });
-  match constraint {
-    Some(constraint) => e
-      .error
-      .context(format!(
-        "The name is already taken (a concurrent write may have \
-        taken it first; unique constraint: {constraint})"
-      ))
-      .status_code(StatusCode::CONFLICT),
+  match violation {
+    Some((status, context)) => {
+      e.error.context(context).status_code(status)
+    }
     None => e,
   }
 }
@@ -456,19 +475,28 @@ impl Page {
   /// Bind values for a ` LIMIT NULLIF($a, 0) OFFSET $b` tail on a
   /// list query: `LIMIT NULL` (no limit) when pagination is
   /// disabled, so the tail can be part of the static SQL.
+  ///
+  /// The offset saturates: both params come off the wire, and a
+  /// `limit * page` past [i64::MAX] would wrap into a negative
+  /// OFFSET (a 500, or a panic in a debug build). Any page that
+  /// far out is empty either way.
   pub fn binds(self) -> (i64, i64) {
-    (self.limit as i64, self.limit as i64 * self.page as i64)
+    (
+      self.limit as i64,
+      (self.limit as i64).saturating_mul(self.page as i64),
+    )
   }
 
   /// Paginates a list assembled in memory rather than in SQL
   /// (environments, groups aggregate rows across tables in Rust).
+  /// The skip saturates, like [Page::binds].
   pub fn slice<T>(self, items: Vec<T>) -> Vec<T> {
     if self.limit == 0 {
       return items;
     }
     items
       .into_iter()
-      .skip(self.limit as usize * self.page as usize)
+      .skip((self.limit as usize).saturating_mul(self.page as usize))
       .take(self.limit as usize)
       .collect()
   }
@@ -784,9 +812,19 @@ mod tests {
       (0..Page::DEFAULT_LIMIT as i32).collect::<Vec<_>>()
     );
     assert_eq!(
-      Page { limit: 50, page: 2 }.slice(items),
+      Page { limit: 50, page: 2 }.slice(items.clone()),
       (100..120).collect::<Vec<_>>()
     );
+    // Wire params whose product overflows saturate into an empty
+    // page instead of a negative OFFSET (a 500, and a panic in a
+    // debug build). The db suite runs the same page through
+    // ListLogs, against Postgres.
+    let overflow = Page {
+      limit: u32::MAX,
+      page: u32::MAX,
+    };
+    assert_eq!(overflow.binds(), (u32::MAX as i64, i64::MAX));
+    assert!(overflow.slice(items).is_empty());
   }
 
   #[test]

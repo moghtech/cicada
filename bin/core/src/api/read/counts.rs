@@ -41,25 +41,26 @@ impl Resolve<ReadArgs> for GetCounts {
         Ok(None)
       }
     };
+    // Two batches of five, like Search. The dashboard polls this
+    // next to GetActivity, and one page load must not hold every
+    // pool connection while periphery requests wait.
+    let (filesystems, files, environments, secrets, secret_providers) =
+      tokio::try_join!(
+        query::filesystem::count_filesystems(filesystems.clone()),
+        query::dashboard::count_files(filesystems),
+        query::environment::count_environments(
+          granted_environments.clone()
+        ),
+        query::secret::count_secrets(granted_environments.clone()),
+        query::secret_provider::count_secret_providers(),
+      )?;
     let (
-      filesystems,
-      files,
-      environments,
-      secrets,
-      secret_providers,
       filesystem_providers,
       secret_mappings,
       encryption_keys,
       key_providers,
       access,
     ) = tokio::try_join!(
-      query::filesystem::count_filesystems(filesystems.clone()),
-      query::dashboard::count_files(filesystems),
-      query::environment::count_environments(
-        granted_environments.clone()
-      ),
-      query::secret::count_secrets(granted_environments.clone()),
-      query::secret_provider::count_secret_providers(),
       query::filesystem_provider::count_filesystem_providers(),
       query::secret_mapping::count_secret_mappings(
         granted_environments

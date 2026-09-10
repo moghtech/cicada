@@ -244,6 +244,37 @@ pub(super) async fn pagination_suite() {
     vec!["50%_off", "pd", "pa", "pb", "pc"]
   );
 
+  // Both page params come off the wire, and `limit * page` past
+  // i64::MAX used to wrap into a negative OFFSET (a 500, and a
+  // panic in a debug build). It saturates instead: an empty page,
+  // through SQL (logs, which paginate in the query) and through
+  // the in-memory slice (environments).
+  let page = Page {
+    limit: u32::MAX,
+    page: u32::MAX,
+  };
+  assert!(
+    query::log::list_logs(
+      query::log::LogFilters::default(),
+      &[],
+      page,
+      Default::default(),
+    )
+    .await
+    .unwrap()
+    .is_empty()
+  );
+  assert!(
+    query::environment::list_all_environments(
+      &[],
+      page,
+      Default::default(),
+    )
+    .await
+    .unwrap()
+    .is_empty()
+  );
+
   // Purge (archive + delete) so later suites see an unchanged db.
   for secret in created {
     query::secret::delete_secret(secret.id.0.clone())
@@ -473,6 +504,48 @@ pub(super) async fn search_suite() {
       .unwrap();
   assert!(res.filesystems.is_empty() && res.nodes.is_empty());
 
+  // The parent's archive hides its children the same way the
+  // listings and counts do: a secret in an archived environment
+  // and a node on an archived filesystem stop matching (the
+  // parent's archive entry is what brings the tree back).
+  let hidden_env = environment("srch-hidden-env").await;
+  query::secret::create_secret(query::secret::CreateSecretQuery {
+    name: String::from("srch-hidden-secret"),
+    environment: hidden_env.clone(),
+    description: String::new(),
+  })
+  .await
+  .unwrap();
+  let hidden_fs = create_fs("srch-hidden-fs").await;
+  create_node(&hidden_fs.id.0, String::from("srch-hidden-node"))
+    .await;
+  let hidden = async || {
+    let res = query::search::search(
+      String::from("srch-hidden"),
+      None,
+      None,
+      true,
+    )
+    .await
+    .unwrap();
+    (res.secrets.len(), res.nodes.len())
+  };
+  assert_eq!(hidden().await, (1, 1));
+  query::environment::delete_environment(hidden_env.clone())
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(hidden_fs.id.clone())
+    .await
+    .unwrap();
+  assert_eq!(hidden().await, (0, 0), "archived parents hide both");
+  // Purge them (the parents cascade their children).
+  query::environment::delete_environment(hidden_env)
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(hidden_fs.id)
+    .await
+    .unwrap();
+
   // Purge everything so later suites see an unchanged db.
   query::secret::delete_secret(secret.id.0).await.unwrap();
   for fs in [fs_a, fs_b] {
@@ -608,21 +681,31 @@ pub(super) async fn sorting_suite() {
     .await
     .unwrap();
   }
+  let mut sort_devices = Vec::new();
   for (name, enabled) in [
     ("sort-dev-a", true),
     ("sort-dev-b", false),
     ("sort-dev-c", true),
   ] {
-    query::device::create_device(CreateDevice {
-      name: String::from(name),
-      public_key: format!("{name}-pk"),
-      enabled,
-      groups: Vec::new(),
-      cidr_whitelist: Vec::new(),
-    })
-    .await
-    .unwrap();
+    sort_devices.push(
+      query::device::create_device(CreateDevice {
+        name: String::from(name),
+        public_key: format!("{name}-pk"),
+        enabled,
+        groups: Vec::new(),
+        cidr_whitelist: Vec::new(),
+      })
+      .await
+      .unwrap(),
+    );
   }
+  // The Connected sort orders on a column derived from the live
+  // websocket registry, so the matrix has to run with a non-empty
+  // connected set — against an empty one the column is constant
+  // and every direction agrees by accident. sort-dev-b is the
+  // middle name and the disabled row, so it moves under every
+  // other sort of the family.
+  let connected_device = sort_devices[1].id.clone();
   for (name, enabled) in [
     ("sort-ak-a", true),
     ("sort-ak-b", false),
@@ -839,15 +922,24 @@ pub(super) async fn sorting_suite() {
       DeviceSortBy::UpdatedAt,
     ],
     true,
-    |sort, page| {
-      Box::pin(async move {
-        query::device::list_all_devices(&[], &[], page, sort)
+    {
+      let connected = connected_device.clone();
+      move |sort, page| {
+        let connected = connected.clone();
+        Box::pin(async move {
+          query::device::list_all_devices(
+            &[],
+            &[connected],
+            page,
+            sort,
+          )
           .await
           .unwrap()
           .into_iter()
           .map(|r| r.id.0)
           .collect()
-      })
+        })
+      }
     },
   )
   .await;
@@ -1484,4 +1576,42 @@ pub(super) async fn sorting_suite() {
     },
   )
   .await;
+
+  // ==== the Connected column is live state, not a column ====
+
+  // The connected device leads the natural (descending) Connected
+  // sort whatever its name, and the explicit ascending direction
+  // puts it last: the derived column decides, ahead of the
+  // last-seen / name tiebreaks.
+  let connected = [connected_device.clone()];
+  let connected_sorted = async |desc| {
+    query::device::list_all_devices(
+      &[],
+      &connected,
+      Page::ALL,
+      Sort::api(DeviceSortBy::Connected, desc),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|r| r.id.0)
+    .collect::<Vec<_>>()
+  };
+  let natural = connected_sorted(None).await;
+  assert_eq!(natural.first(), Some(&connected_device.0));
+  let ascending = connected_sorted(Some(false)).await;
+  assert_eq!(ascending.last(), Some(&connected_device.0));
+  assert_eq!(natural.len(), ascending.len());
+  // With nobody connected the ordering falls through to the
+  // tiebreaks, where a middle name and a null last seen never
+  // lead.
+  let unconnected = query::device::list_all_devices(
+    &[],
+    &[],
+    Page::ALL,
+    Sort::api(DeviceSortBy::Connected, None),
+  )
+  .await
+  .unwrap();
+  assert_ne!(unconnected.first().unwrap().id.0, connected_device.0);
 }
