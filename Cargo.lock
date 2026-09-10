@@ -211,9 +211,9 @@ checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.15.2"
+version = "1.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a88aab2464f1f25453baa7a07c84c5b7684e274054ba06817f382357f77a288"
+checksum = "b281d307588d634de920874890732659e2e7672f72b5e10e81badc1a8a83621e"
 dependencies = [
  "aws-lc-sys",
  "untrusted 0.7.1",
@@ -222,14 +222,15 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.35.0"
+version = "0.45.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b45afffdee1e7c9126814751f88dddc747f41d91da16c9551a0f1e8a11e788a1"
+checksum = "9bff6c3b54fad79a2e60b8102caf565819711497c1f5f092f49508e2f5c31b27"
 dependencies = [
  "cc",
  "cmake",
  "dunce",
  "fs_extra",
+ "pkg-config",
 ]
 
 [[package]]
@@ -576,27 +577,6 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bacede814a18045f1e8f7a31eec7fef406387c93872a1408ca2fff2c3d4be5f"
-dependencies = [
- "async_timing_util",
- "chrono",
- "http",
- "mogh_auth_client",
- "mogh_error",
- "mogh_pki",
- "mogh_resolver",
- "reqwest 0.13.4",
- "serde",
- "serde_json",
- "strum",
- "tracing",
- "typeshare",
-]
-
-[[package]]
-name = "cicada_client"
 version = "0.17.0"
 dependencies = [
  "async_timing_util",
@@ -610,7 +590,7 @@ dependencies = [
  "mogh_pki",
  "mogh_resolver",
  "mogh_server",
- "reqwest 0.13.4",
+ "reqwest 0.13.5",
  "rustls",
  "serde",
  "serde_json",
@@ -630,7 +610,7 @@ dependencies = [
  "axum",
  "bcrypt",
  "chrono",
- "cicada_client 0.17.0",
+ "cicada_client",
  "colored",
  "dashmap",
  "data-encoding",
@@ -651,7 +631,7 @@ dependencies = [
  "mogh_server",
  "rand 0.10.2",
  "regex",
- "reqwest 0.13.4",
+ "reqwest 0.13.5",
  "rustls",
  "secrecy",
  "serde",
@@ -670,24 +650,10 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.16.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b26418e9cdd78bcb0e151f430e970167e0f20e8dca464dda9b7be5e56bc5fe46"
-dependencies = [
- "anyhow",
- "cicada_client 0.16.0",
- "envy",
- "mogh_pki",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "cicada_loader"
 version = "0.17.0"
 dependencies = [
  "anyhow",
- "cicada_client 0.17.0",
+ "cicada_client",
  "envy",
  "mogh_pki",
  "serde",
@@ -699,7 +665,7 @@ name = "cicada_periphery"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "cicada_client 0.17.0",
+ "cicada_client",
  "colored",
  "dotenvy",
  "envy",
@@ -2060,7 +2026,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c91d8cffac8849493a82233811bd02b2b183b8cf39bf704de0fa0841b737595"
 dependencies = [
  "bstr",
- "hashbrown 0.16.1",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -2504,7 +2470,7 @@ dependencies = [
  "gix-sec",
  "gix-url",
  "parking_lot",
- "reqwest 0.13.4",
+ "reqwest 0.13.5",
  "thiserror 2.0.20",
 ]
 
@@ -3476,7 +3442,7 @@ dependencies = [
  "anyhow",
  "mogh_error",
  "mogh_resolver",
- "reqwest 0.13.4",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "strum",
@@ -3506,7 +3472,7 @@ dependencies = [
  "mogh_validations",
  "openidconnect",
  "rand 0.10.2",
- "reqwest 0.13.4",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "strum",
@@ -3533,11 +3499,11 @@ dependencies = [
 
 [[package]]
 name = "mogh_config"
-version = "2.0.0"
+version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67c56abaaabb6d77ead633454e2cb07dc6d5a005909b64f0a10dd108ed9be03d"
+checksum = "e00a8ef178db445310219847c4e1e80e42eb1427ca1008fe089b021017e9d14e"
 dependencies = [
- "cicada_loader 0.16.0",
+ "cicada_loader",
  "colored",
  "indexmap 2.14.2",
  "regex",
@@ -3662,9 +3628,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_secret_file"
-version = "1.0.2"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73c08211b8001b2a408eecd33f268a039207adf3842210839e61e8796992c9b8"
+checksum = "472617c2ad539e5a696ad13490b849d2200e2995b44f4b904da752a87b289c60"
 dependencies = [
  "thiserror 2.0.20",
  "tokio",
@@ -3997,7 +3963,7 @@ dependencies = [
  "bytes",
  "http",
  "opentelemetry",
- "reqwest 0.13.4",
+ "reqwest 0.13.5",
 ]
 
 [[package]]
@@ -4012,7 +3978,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "prost",
- "reqwest 0.13.4",
+ "reqwest 0.13.5",
  "thiserror 2.0.20",
  "tonic",
 ]
@@ -4662,11 +4628,11 @@ dependencies = [
 
 [[package]]
 name = "reqwest"
-version = "0.13.4"
+version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "219c5811de6525e5416c7d5d53bb656d3afdbc6c5af816e0802bcfa42dbdc1c3"
+checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "encoding_rs",
  "futures-channel",
@@ -4786,9 +4752,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.43"
+version = "0.23.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0283386ce02abc0151e1761d08802dfe86c173b0b494af5cbc086574e453da06"
+checksum = "6725596c3f2c3a0aef021139e145d4eafe314a6623e4680ca83852b2c67ab2ba"
 dependencies = [
  "aws-lc-rs",
  "log",
@@ -4851,9 +4817,9 @@ checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.8"
+version = "0.103.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ffdfa2f5286e2247234e03f680868ac2815974dc39e00ea15adc445d0aafe52"
+checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -6325,9 +6291,9 @@ dependencies = [
 
 [[package]]
 name = "uuid"
-version = "1.26.0"
+version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5772d71c9be8a8a6ac2117d949c5b224c1b72241bb611d9a3012edcf8af7812"
+checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
  "getrandom 0.4.1",
  "js-sys",
