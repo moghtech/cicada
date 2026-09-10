@@ -109,11 +109,26 @@ run gen-client
 
 ### Running tests
 
-The database tests need a live Postgres to run against:
+There are four suites, one per part of the project:
 
 ```bash
+# Core — unit tests plus the database suite, which needs a live Postgres
 DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core
+
+# Periphery — unit tests, no services required
+# (a couple of mount tests are #[ignore]d: they need root)
+cargo test -p cicada_periphery
+
+# Web UI — types, formatting, and the vitest suite
+cd ui && npm run typecheck && npm run format:check && npx vitest --run
+
+# Terraform provider
+cd terraform && go vet ./... && go test ./...
 ```
+
+Core's database tests are one big `#[sqlx::test]` — `full_db_suite` — running ~50 suites in sequence against a scratch database, so **the order of the suites is a contract**: new coverage appends a block at the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres (a second `cargo test -p cicada_core` in another terminal): they compete for the connection pool and flake with `PoolTimedOut`.
+
+The docs build is worth running before touching [docsite/](#docsite-development): `cd docsite && npm run build` fails on broken links, which nothing else catches.
 
 ## Docsite Development
 

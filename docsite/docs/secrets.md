@@ -43,7 +43,11 @@ Mappings resolve names in one of two **modes**:
 - **Map** — one remote secret holds every name as a key → value map (a Vault KV secret's data, or a Barbican secret whose payload is a JSON object or `KEY=VALUE` lines). One fetch per TTL serves all names.
 - **Path** — each name is its own remote secret: Vault reads the KV secret at `path/{name}` (taking the configured `field`, default `value`); Barbican reads the payload of the secret named `{prefix}{name}`.
 
+Because a Vault Path mode lookup builds a request path out of the placeholder name, the name is checked before anything is sent: every `/`-separated component must be non-empty and not `.` or `..`, and the name must not contain `%`, `?` or `#`. A name that fails never reaches the provider and simply resolves to nothing — the same as a secret that isn't there — with one warning per interpolation.
+
 Fetched values are cached in Core memory with a per-mapping TTL (the provider's `cache_ttl_secs`, default 120 seconds), including misses in Path mode, so template reads don't hammer the remote store. Updating or deleting a mapping (or its provider) drops the cache immediately. Mappings are plain configuration: deleting one is immediate — the environment falls back to the remaining chain — while providers keep the usual archive-before-delete: archiving suspends its mappings' resolution (config kept), and permanent deletion removes them. Environments archive-before-delete too: an archived environment stops resolving entirely (its secrets stay put for restore), and purging it deletes its secrets and mappings.
+
+A provider's endpoint is a plain base URL: one carrying credentials in the URL itself (`https://user:password@vault.example.com`) is refused with `400`, since the credential belongs in the credential field where it is encrypted and kept out of logs. Plain `http://` stays allowed — an in-cluster OpenBao is a common deployment. [Filesystem providers](./filesystems.md) and [key providers](./encryption.md#key-providers) hold their endpoints to the same rule.
 
 The provider credential — a Vault token (or an AppRole secret id, with the role id on the provider), or a Keystone application credential secret — is stored one of two ways:
 
