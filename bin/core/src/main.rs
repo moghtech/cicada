@@ -114,7 +114,7 @@ async fn app() -> mogh_error::Result<()> {
 #[tokio::main]
 async fn main() -> mogh_error::Result<()> {
   dotenvy::dotenv().ok();
-  
+
   // `ccore --health`: the container healthcheck probes the running
   // Core and exits, without logging or a second server.
   if std::env::args().skip(1).any(|arg| arg == "--health") {

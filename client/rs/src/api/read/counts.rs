@@ -42,7 +42,7 @@ pub struct GetCountsResponse {
   pub filesystems: u32,
   /// Active files (not folders) across the filesystems the client
   /// can access.
-  /// 
+  ///
   /// Archived files, files under an archived folder
   /// and everything in an archived filesystem are left out.
   pub files: u32,

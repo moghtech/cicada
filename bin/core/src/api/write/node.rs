@@ -87,7 +87,7 @@ impl Resolve<WriteArgs> for CreateNode {
     .await?;
     ensure_filesystem_not_managed(&self.filesystem).await?;
     self.name = validate_name("node", &self.name)?;
-    
+
     // Validated before the create. The response settings must not
     // fail a request whose write already committed (the audit
     // record and change events follow the result).
