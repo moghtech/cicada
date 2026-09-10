@@ -146,6 +146,7 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(emptyStringSet()),
+				Validators:  cidrWhitelistValidators(),
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),

@@ -120,6 +120,7 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(emptyStringSet()),
+				Validators:  cidrWhitelistValidators(),
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
@@ -181,9 +182,19 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 		"username":       plan.Username.ValueString(),
 		"enabled":        plan.Enabled.ValueBool(),
 		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
-		"admin":          optBool(plan.Admin),
-		"super_admin":    optBool(plan.SuperAdmin),
 		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+	}
+	// `admin` / `super_admin` are super-admin-only: Core 403s any
+	// caller that is not a super admin when either is present, even
+	// when the value does not change anything. Both plan from state
+	// (UseStateForUnknown), so they are known on every update —
+	// send them only when the elevation actually changes, and an
+	// admin api key can keep managing the rest of the user.
+	if sendElevation(plan.Admin, state.Admin) {
+		body["admin"] = plan.Admin.ValueBool()
+	}
+	if sendElevation(plan.SuperAdmin, state.SuperAdmin) {
+		body["super_admin"] = plan.SuperAdmin.ValueBool()
 	}
 	if res.Diagnostics.HasError() {
 		return
@@ -196,6 +207,16 @@ func (r *userResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	plan.fromApi(ctx, &user, &res.Diagnostics)
 	plan.Password = state.Password
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+// sendElevation reports whether an `admin` / `super_admin` value
+// belongs in an UpdateUser body: only a known plan value that differs
+// from state (an unknown / null one carries no intent).
+func sendElevation(planned, prior types.Bool) bool {
+	if planned.IsNull() || planned.IsUnknown() {
+		return false
+	}
+	return !planned.Equal(prior)
 }
 
 func (r *userResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {

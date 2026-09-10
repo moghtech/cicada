@@ -72,18 +72,23 @@ type Secret struct {
 }
 
 type Policy struct {
-	Id              string   `json:"id"`
-	Name            string   `json:"name"`
-	Enabled         bool     `json:"enabled"`
-	Groups          []string `json:"groups"`
-	Filesystems     []string `json:"filesystems"`
-	AllFilesystems  bool     `json:"all_filesystems"`
-	Environments    []string `json:"environments"`
-	AllEnvironments bool     `json:"all_environments"`
-	FilesystemWrite bool     `json:"filesystem_write"`
-	SecretWrite     bool     `json:"secret_write"`
-	CreatedAt       string   `json:"created_at"`
-	UpdatedAt       string   `json:"updated_at"`
+	Id          string   `json:"id"`
+	Name        string   `json:"name"`
+	Enabled     bool     `json:"enabled"`
+	Groups      []string `json:"groups"`
+	Filesystems []string `json:"filesystems"`
+	// The current names of Filesystems / Environments, index aligned
+	// with them. Resolved when read (so they follow renames) and
+	// ignored on write; exposed on the data sources only.
+	FilesystemNames  []string `json:"filesystem_names"`
+	AllFilesystems   bool     `json:"all_filesystems"`
+	Environments     []string `json:"environments"`
+	EnvironmentNames []string `json:"environment_names"`
+	AllEnvironments  bool     `json:"all_environments"`
+	FilesystemWrite  bool     `json:"filesystem_write"`
+	SecretWrite      bool     `json:"secret_write"`
+	CreatedAt        string   `json:"created_at"`
+	UpdatedAt        string   `json:"updated_at"`
 }
 
 type Device struct {

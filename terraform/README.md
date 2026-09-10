@@ -83,6 +83,13 @@ Provider and encryption-key reads redact connection config for non-admin users, 
 managing (or even refreshing) those resources with a non-admin key produces
 spurious diffs — use an admin key.
 
+`cicada_user` needs more than admin for elevation. A **super-admin** key is required to
+create a user with `admin` or `super_admin` set, to flip either flag on an existing user,
+and for any update or delete of a user who is a super admin — Cicada answers 403 otherwise.
+An admin key manages plain users fine: the provider sends `admin` / `super_admin` on an
+update only when the value actually changes, so renaming or regrouping an admin user does
+not need the elevated key.
+
 ## Resources
 
 | Resource                 | Notes                                                                                                                   |
@@ -100,7 +107,7 @@ spurious diffs — use an admin key.
 | `cicada_key_provider`    | The connection to an external KMS (`OvhKms`, `Barbican` or `Vault` / OpenBao) remote encryption keys live in: endpoint + one credential, supplied as `credential` (stored encrypted on the Cicada database under a local `encryption_key` bootstrap key, write-only) or `token_path` / `certificate_path` (files on the Core host). `Vault` / `Barbican` creation verifies the credential. Only `kind` and `kms_id` force a replacement. Cannot be destroyed while active keys live on it. |
 | `cicada_encryption_key`  | `Memory`, `Disk`, `Database`, `OvhKms`, `Barbican` or `Vault`. Remote kinds set `key_provider` to a `cicada_key_provider` of the matching kind. `cipher` picks `XChaCha20Poly1305` (default) or `Aes256Gcm` for new data under the key. Only `name`, `default`, `cipher`, `key_provider` and (`Disk` kind) `path` update in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |
 | `cicada_onboarding_key`  | `private_key` is returned once at creation and kept in state (sensitive). `expires` cannot be changed. `cidr_whitelist` restricts the source ips the key may onboard devices from (CIDR ranges / bare ips; empty allows all); onboarded devices inherit it unless they declare their own. |
-| `cicada_user`            | Local user. `password` is only set at creation; changing it replaces the user. `cidr_whitelist` restricts the source ips the user's logins and API calls are accepted from (CIDR ranges / bare ips; empty allows all); the provider's own user cannot whitelist itself out (400). |
+| `cicada_user`            | Local user. `password` is only set at creation; changing it replaces the user. `admin` / `super_admin` need a super-admin key (see [Authentication](#authentication)). `cidr_whitelist` restricts the source ips the user's logins and API calls are accepted from (CIDR ranges / bare ips; empty allows all); the provider's own user cannot whitelist itself out (400). |
 
 All resources support `import` by id, eg. `tofu import cicada_filesystem.app fs_01m0...`.
 Importing a `cicada_secret` / `cicada_node` never adopts the stored `data` (the provider only tracks a value it

@@ -203,6 +203,7 @@ output "fs_lookup" { value = data.cicada_filesystem.by_name.id }
 output "env_inode" { value = cicada_node.env.inode }
 output "environments" { value = data.cicada_environments.all.environments[*].name }
 output "policy_groups" { value = data.cicada_policy.by_name.groups }
+output "policy_filesystem_names" { value = data.cicada_policy.by_name.filesystem_names }
 output "user_admin" { value = data.cicada_user.by_name.admin }
 output "enckey_init" { value = data.cicada_encryption_key.by_name.initialized }
 output "device_connected" { value = data.cicada_device.manual.connected }

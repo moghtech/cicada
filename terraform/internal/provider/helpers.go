@@ -3,10 +3,12 @@ package provider
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -15,6 +17,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
@@ -215,6 +218,51 @@ func stringListToSlice(ctx context.Context, v types.List, diags *diag.Diagnostic
 // emptyStringSet is a set default of [].
 func emptyStringSet() types.Set {
 	return types.SetValueMust(types.StringType, []attr.Value{})
+}
+
+// cidrWhitelistValidators are the element validators every
+// `cidr_whitelist` set shares. The API trims each entry and 400s a
+// whitelist it cannot parse, so an entry it would normalize (padded
+// with whitespace) or reject has to fail at plan time instead of
+// leaving a half-applied user / device behind.
+func cidrWhitelistValidators() []validator.Set {
+	return []validator.Set{setvalidator.ValueStringsAre(noSurroundingSpace, cidrOrIp{})}
+}
+
+// cidrOrIp checks a source ip whitelist entry: CIDR notation
+// (`10.0.0.0/8`, `fd00::/8`) or a bare ip address (`10.0.0.1`, `::1`),
+// which matches only that address — the two forms Cicada parses.
+type cidrOrIp struct{}
+
+func (cidrOrIp) Description(context.Context) string {
+	return "must be a CIDR range (`10.0.0.0/8`) or a bare ip address (`10.0.0.1`)"
+}
+
+func (v cidrOrIp) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v cidrOrIp) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	entry := req.ConfigValue.ValueString()
+	if strings.Contains(entry, "/") {
+		if _, err := netip.ParsePrefix(entry); err != nil {
+			res.Diagnostics.AddAttributeError(req.Path, "Invalid CIDR range",
+				fmt.Sprintf("%q is not a CIDR range (eg. 10.0.0.0/8): %s", entry, err))
+		}
+		return
+	}
+	// A zone (`fe80::1%eth0`) is meaningless in a whitelist and the
+	// API's parser rejects it, so netip's acceptance is narrowed here.
+	if addr, err := netip.ParseAddr(entry); err != nil {
+		res.Diagnostics.AddAttributeError(req.Path, "Invalid ip address",
+			fmt.Sprintf("%q is not an ip address (eg. 10.0.0.1) or a CIDR range (eg. 10.0.0.0/8): %s", entry, err))
+	} else if addr.Zone() != "" {
+		res.Diagnostics.AddAttributeError(req.Path, "Invalid ip address",
+			fmt.Sprintf("%q must not carry an interface zone.", entry))
+	}
 }
 
 // permRegex validates file permissions: 3 or 4 octal digits.

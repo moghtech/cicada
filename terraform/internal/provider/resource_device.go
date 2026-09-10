@@ -91,6 +91,7 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:    true,
 				Computed:    true,
 				Default:     setdefault.StaticValue(emptyStringSet()),
+				Validators:  cidrWhitelistValidators(),
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),

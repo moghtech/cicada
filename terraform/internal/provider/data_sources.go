@@ -313,22 +313,44 @@ func (d *policyDataSource) Metadata(_ context.Context, req datasource.MetadataRe
 	res.TypeName = req.ProviderTypeName + "_policy"
 }
 
+// policyDataSourceModel extends the resource's fields with the
+// resolved names of the granted filesystems / environments — derived
+// state, exposed on the data source only (a policy grants by id).
+type policyDataSourceModel struct {
+	Id               types.String `tfsdk:"id"`
+	Name             types.String `tfsdk:"name"`
+	Enabled          types.Bool   `tfsdk:"enabled"`
+	Groups           types.Set    `tfsdk:"groups"`
+	Filesystems      types.Set    `tfsdk:"filesystems"`
+	FilesystemNames  types.Set    `tfsdk:"filesystem_names"`
+	AllFilesystems   types.Bool   `tfsdk:"all_filesystems"`
+	Environments     types.Set    `tfsdk:"environments"`
+	EnvironmentNames types.Set    `tfsdk:"environment_names"`
+	AllEnvironments  types.Bool   `tfsdk:"all_environments"`
+	FilesystemWrite  types.Bool   `tfsdk:"filesystem_write"`
+	SecretWrite      types.Bool   `tfsdk:"secret_write"`
+	CreatedAt        types.String `tfsdk:"created_at"`
+	UpdatedAt        types.String `tfsdk:"updated_at"`
+}
+
 func (d *policyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a policy by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":               lookupString("The policy id (`policy_...`)."),
-			"name":             lookupString("The policy name."),
-			"enabled":          computedBool("Whether the policy is active."),
-			"groups":           computedStringSet("The groups the policy applies to."),
-			"filesystems":      computedStringSet("Filesystem ids the groups can access (ignored while `all_filesystems` is set)."),
-			"all_filesystems":  computedBool("Whether the policy grants every filesystem."),
-			"environments":     computedStringSet("Secret environment ids (`env_...`) the groups can interpolate (ignored while `all_environments` is set)."),
-			"all_environments": computedBool("Whether the policy grants every secret environment."),
-			"filesystem_write": computedBool("Whether filesystem access is read-write."),
-			"secret_write":     computedBool("Whether secret access is read-write."),
-			"created_at":       computedString("Creation time (ISO 8601)."),
-			"updated_at":       computedString("Last update time (ISO 8601)."),
+			"id":                lookupString("The policy id (`policy_...`)."),
+			"name":              lookupString("The policy name."),
+			"enabled":           computedBool("Whether the policy is active."),
+			"groups":            computedStringSet("The groups the policy applies to."),
+			"filesystems":       computedStringSet("Filesystem ids the groups can access (ignored while `all_filesystems` is set)."),
+			"filesystem_names":  computedStringSet("The current names of the granted filesystems, resolved when read so they follow renames."),
+			"all_filesystems":   computedBool("Whether the policy grants every filesystem."),
+			"environments":      computedStringSet("Secret environment ids (`env_...`) the groups can interpolate (ignored while `all_environments` is set)."),
+			"environment_names": computedStringSet("The current names of the granted secret environments, resolved when read so they follow renames."),
+			"all_environments":  computedBool("Whether the policy grants every secret environment."),
+			"filesystem_write":  computedBool("Whether filesystem access is read-write."),
+			"secret_write":      computedBool("Whether secret access is read-write."),
+			"created_at":        computedString("Creation time (ISO 8601)."),
+			"updated_at":        computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -338,7 +360,7 @@ func (d *policyDataSource) ConfigValidators(_ context.Context) []datasource.Conf
 }
 
 func (d *policyDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
-	var m policyModel
+	var m policyDataSourceModel
 	res.Diagnostics.Append(req.Config.Get(ctx, &m)...)
 	if res.Diagnostics.HasError() {
 		return
@@ -352,7 +374,20 @@ func (d *policyDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		res.Diagnostics.AddError("Failed to read policy", err.Error())
 		return
 	}
-	m.fromApi(ctx, &policy, &res.Diagnostics)
+	m.Id = types.StringValue(policy.Id)
+	m.Name = types.StringValue(policy.Name)
+	m.Enabled = types.BoolValue(policy.Enabled)
+	m.Groups = stringSetValue(ctx, policy.Groups, &res.Diagnostics)
+	m.Filesystems = stringSetValue(ctx, policy.Filesystems, &res.Diagnostics)
+	m.FilesystemNames = stringSetValue(ctx, policy.FilesystemNames, &res.Diagnostics)
+	m.AllFilesystems = types.BoolValue(policy.AllFilesystems)
+	m.Environments = stringSetValue(ctx, policy.Environments, &res.Diagnostics)
+	m.EnvironmentNames = stringSetValue(ctx, policy.EnvironmentNames, &res.Diagnostics)
+	m.AllEnvironments = types.BoolValue(policy.AllEnvironments)
+	m.FilesystemWrite = types.BoolValue(policy.FilesystemWrite)
+	m.SecretWrite = types.BoolValue(policy.SecretWrite)
+	m.CreatedAt = types.StringValue(policy.CreatedAt)
+	m.UpdatedAt = types.StringValue(policy.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
 }
 
