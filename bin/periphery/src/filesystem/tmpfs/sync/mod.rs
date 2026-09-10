@@ -10,7 +10,7 @@
 //!   local goes through.
 
 use std::{
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   ffi::OsStr,
   path::{Path, PathBuf},
 };
@@ -137,6 +137,79 @@ pub struct Syncer<'a> {
   cache: ContentCache,
 }
 
+/// The local state an rw sync planned its push from, carried into
+/// prune and apply so a change landing after the scan is neither
+/// deleted nor overwritten (a lost update: the mount user's edit
+/// silently reverted, with nothing left to push next round).
+struct TreeScan {
+  /// Everything the mount held when the push was planned.
+  local: HashMap<PathBuf, Node>,
+  /// Whether anything was pushed (the remote tree was re-fetched).
+  pushed: bool,
+}
+
+/// [TreeScan] of a single file target.
+struct FileScan {
+  local: Option<Node>,
+  pushed: bool,
+}
+
+/// The paths [apply::apply] must not rewrite: those where Cicada
+/// still holds what the base had, or exactly what the scan found
+/// locally (the contents this sync just pushed). Writing them
+/// would at best be a no-op and at worst revert an edit made
+/// during the sync — which, unlike a genuine conflict, was never
+/// weighed against a remote change. Everything else is Cicada
+/// moving away from what the local file was, and Cicada wins.
+fn keep_local(
+  base: Option<&HashMap<PathBuf, RemoteNode>>,
+  scanned: &HashMap<PathBuf, Node>,
+  remote: &RemoteTree,
+) -> HashSet<PathBuf> {
+  remote
+    .nodes
+    .iter()
+    .filter(|(rel, r)| {
+      let base =
+        base.and_then(|base| base.get(*rel)).map(|b| &b.node);
+      same_opt(Some(&r.node), base)
+        || same_opt(Some(&r.node), scanned.get(*rel))
+    })
+    .map(|(rel, _)| rel.clone())
+    .collect()
+}
+
+/// [keep_local] for a single file target.
+fn keep_local_file(
+  base: Option<&Node>,
+  scan: &FileScan,
+  remote: &RemoteNode,
+) -> bool {
+  same_opt(Some(&remote.node), base)
+    || same_opt(Some(&remote.node), scan.local.as_ref())
+}
+
+/// Whether the mount changed under the sync: a path which is
+/// neither what the scan saw nor what was just applied. A path
+/// that still holds exactly what the scan found is NOT a change,
+/// even when it differs from Cicada (an edit whose push was
+/// refused, say). Waking on that would loop the syncing process.
+fn tree_changed_during_sync(
+  after: &HashMap<PathBuf, Node>,
+  scanned: &HashMap<PathBuf, Node>,
+  applied: &RemoteTree,
+) -> bool {
+  after
+    .keys()
+    .chain(scanned.keys())
+    .chain(applied.nodes.keys())
+    .any(|rel| {
+      let after = after.get(rel);
+      !same_opt(after, scanned.get(rel))
+        && !same_opt(after, applied.nodes.get(rel).map(|r| &r.node))
+    })
+}
+
 impl<'a> Syncer<'a> {
   pub fn new(
     options: &'a FilesystemMountOptions,
@@ -145,7 +218,11 @@ impl<'a> Syncer<'a> {
   ) -> Syncer<'a> {
     // With clear=false the contents survive restarts, and so does
     // the base, so local edits made in between can still be pushed.
-    let base = if options.clear_on_shutdown {
+    // Only rw mounts have anything to push, and only they keep a
+    // base file. An ro mount's tree is Cicada's alone, and a
+    // periphery-owned file in it is one more thing its consumers
+    // (and its prune) have to know about.
+    let base = if options.clear_on_shutdown || !options.rw {
       None
     } else {
       base::load_base(options)
@@ -159,7 +236,11 @@ impl<'a> Syncer<'a> {
     }
   }
 
-  pub fn sync(&mut self) -> anyhow::Result<()> {
+  /// One sync pass. Returns whether the mount changed under it —
+  /// a local edit that landed after the scan the push planned
+  /// from — so the caller can run another pass right away instead
+  /// of leaving it unpushed until the reconcile interval.
+  pub fn sync(&mut self) -> anyhow::Result<bool> {
     let remote = fetch::fetch(self.options, &mut self.cache)?;
 
     // The kind of target (directory or file) is only known from the
@@ -176,6 +257,8 @@ impl<'a> Syncer<'a> {
       self.base = None;
     }
 
+    let mut changed_meanwhile = false;
+
     match remote {
       Remote::Tree(mut tree) => {
         let base = match &self.base {
@@ -185,7 +268,9 @@ impl<'a> Syncer<'a> {
         };
         let root = self.open_root()?;
 
-        if self.push_tree(&root, base, &tree)? {
+        let scan = self.push_tree(&root, base, &tree)?;
+
+        if scan.as_ref().is_some_and(|scan| scan.pushed) {
           // Re-fetch so server assigned ids / inodes
           // of pushed nodes are reflected.
           tree = match fetch::fetch(self.options, &mut self.cache)? {
@@ -201,19 +286,34 @@ impl<'a> Syncer<'a> {
         if let Some(base) = base {
           apply::apply_moves(&root, base, &tree)?;
         }
+        let scanned = scan.as_ref().map(|scan| &scan.local);
         apply::prune(
           &root,
           Path::new(""),
           &tree.nodes,
           self.options.rw,
+          scanned,
         )?;
+        let keep =
+          scanned.map(|scanned| keep_local(base, scanned, &tree));
         apply::apply(
           &root,
           &tree.nodes,
           self.uid,
           self.gid,
           self.options.rw,
+          keep.as_ref(),
         )?;
+
+        // Anything the mount user wrote between the scan and here
+        // survived (prune and apply were limited to what the scan
+        // saw), but is not pushed yet. Sync again rather than
+        // leaving it until the reconcile interval.
+        if let Some(scanned) = scanned {
+          let after = plan::scan_local(&root)?;
+          changed_meanwhile =
+            tree_changed_during_sync(&after, scanned, &tree);
+        }
 
         self.base = Some(Remote::Tree(tree));
       }
@@ -223,7 +323,9 @@ impl<'a> Syncer<'a> {
           _ => None,
         };
 
-        if self.push_file(base, &node)? {
+        let scan = self.push_file(base, &node)?;
+
+        if scan.as_ref().is_some_and(|scan| scan.pushed) {
           node = match fetch::fetch(self.options, &mut self.cache)? {
             Remote::File(node) => node,
             Remote::Tree(_) => {
@@ -234,13 +336,34 @@ impl<'a> Syncer<'a> {
           };
         }
 
-        apply::apply_file(self.options, &node, self.uid, self.gid)?;
+        // Same rule as the tree case. The target is only rewritten
+        // when Cicada moved away from what the scan matched, and
+        // only while it is still there. A missing one is recreated
+        // like any other.
+        let keep = scan.as_ref().is_some_and(|scan| {
+          keep_local_file(base.map(|b| &b.node), scan, &node)
+        }) && matches!(
+          self.options.local_mountpoint.symlink_metadata(),
+          Ok(metadata) if metadata.is_file()
+        );
+        if !keep {
+          apply::apply_file(self.options, &node, self.uid, self.gid)?;
+        }
+
+        if let Some(scan) = &scan {
+          let after =
+            plan::scan_local_file(&self.options.local_mountpoint)?;
+          changed_meanwhile =
+            !same_opt(after.as_ref(), scan.local.as_ref())
+              && !same_opt(after.as_ref(), Some(&node.node));
+        }
 
         self.base = Some(Remote::File(node));
       }
     }
 
     if !self.options.clear_on_shutdown
+      && self.options.rw
       && let Some(base) = &self.base
       && let Err(e) = base::save_base(self.options, base)
     {
@@ -251,7 +374,7 @@ impl<'a> Syncer<'a> {
       );
     }
 
-    Ok(())
+    Ok(changed_meanwhile)
   }
 
   /// Pushes local changes to Cicada without pulling anything back.
@@ -287,24 +410,27 @@ impl<'a> Syncer<'a> {
   }
 
   /// With `rw` and a base to diff against, pushes local changes to
-  /// Cicada. Returns whether anything was pushed. Any push failure
-  /// aborts before prune/apply, so local edits survive and are
-  /// retried next cycle.
+  /// Cicada. Returns the scan it planned from (`None` without rw
+  /// or a base — then nothing local is consulted at all), which
+  /// prune and apply are limited to. Any push failure aborts
+  /// before prune/apply, so local edits survive and are retried
+  /// next cycle.
   fn push_tree(
     &self,
     root: &Dir,
     base: Option<&HashMap<PathBuf, RemoteNode>>,
     remote: &RemoteTree,
-  ) -> anyhow::Result<bool> {
+  ) -> anyhow::Result<Option<TreeScan>> {
     if !self.options.rw {
-      return Ok(false);
+      return Ok(None);
     }
     let Some(base) = base else {
-      return Ok(false);
+      return Ok(None);
     };
     let local = plan::scan_local(root)?;
     let ops = plan::plan(base, &local, remote);
-    self.execute_ops(remote, ops)
+    let pushed = self.execute_ops(remote, ops)?;
+    Ok(Some(TreeScan { local, pushed }))
   }
 
   /// Single file equivalent of [Syncer::push_tree].
@@ -312,12 +438,12 @@ impl<'a> Syncer<'a> {
     &self,
     base: Option<&RemoteNode>,
     remote: &RemoteNode,
-  ) -> anyhow::Result<bool> {
+  ) -> anyhow::Result<Option<FileScan>> {
     if !self.options.rw {
-      return Ok(false);
+      return Ok(None);
     }
     let Some(base) = base else {
-      return Ok(false);
+      return Ok(None);
     };
     let local =
       plan::scan_local_file(&self.options.local_mountpoint)?;
@@ -327,7 +453,8 @@ impl<'a> Syncer<'a> {
       root_inode: 0,
       nodes: HashMap::new(),
     };
-    self.execute_ops(&tree, ops)
+    let pushed = self.execute_ops(&tree, ops)?;
+    Ok(Some(FileScan { local, pushed }))
   }
 
   fn execute_ops(
@@ -372,12 +499,174 @@ pub(super) fn is_move_tmp(name: &OsStr) -> bool {
 /// The persisted base snapshot, or its temp file (`contains`, not
 /// `ends_with`, so `.cicada-base.tmp` left by a crash between write
 /// and rename is never pushed as a local file; the next
-/// [base::save_base] renames it away). Never pushed, never pruned
-/// — which also means a node named with this substring in Cicada
-/// is synced down but local edits to it are ignored and its
-/// deletion never prunes: the name is effectively reserved.
+/// [base::save_base] renames it away). Never pushed, and never
+/// pruned from an rw mount — which also means a node named with
+/// this substring in Cicada is synced down but local edits to it
+/// are ignored and its deletion never prunes: the name is
+/// effectively reserved. An ro mount keeps no base of its own, so
+/// prune clears one left behind by an earlier rw configuration.
 pub(super) fn is_base_file(name: &OsStr) -> bool {
   name.to_string_lossy().contains(BASE_FILE_SUFFIX)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{
+    apply::{apply, prune},
+    plan::{Op, plan, scan_local},
+    test_support::{file, ino, options, remote, temp_root},
+    *,
+  };
+
+  /// The lost update window: an edit landing between the local
+  /// scan the push plans from and the apply that mirrors Cicada
+  /// back down. It must survive (nothing pushed it yet, so
+  /// reverting it loses it for good) and push on the next sync.
+  /// Driven phase by phase — a full [Syncer::sync] would need a
+  /// Core to fetch from.
+  #[test]
+  fn local_edits_during_a_sync_survive_and_push_next_round() {
+    let root = temp_root("lost-update");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let read = |rel: &str| std::fs::read(root.join(rel)).unwrap();
+    let write = |rel: &str, data: &str| {
+      std::fs::write(root.join(rel), data).unwrap()
+    };
+
+    // State as of the last sync, mirrored into the mount.
+    let base = HashMap::from([
+      (PathBuf::from("kept.txt"), remote(file(0o644, "v1"), 2)),
+      (PathBuf::from("pushed.txt"), remote(file(0o644, "v1"), 3)),
+      (PathBuf::from("remote.txt"), remote(file(0o644, "v1"), 4)),
+    ]);
+    apply(&dir, &base, uid, gid, true, None).unwrap();
+    let kept_ino = ino(&root.join("kept.txt"));
+
+    // An edit made before this sync, and a remote change to
+    // another file. The scan plans the push from what it sees.
+    write("pushed.txt", "local edit");
+    let scanned = scan_local(&dir).unwrap();
+    let fetched = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("kept.txt"), remote(file(0o644, "v1"), 2)),
+        (PathBuf::from("pushed.txt"), remote(file(0o644, "v1"), 3)),
+        (PathBuf::from("remote.txt"), remote(file(0o644, "v2"), 4)),
+      ]),
+    };
+    let ops = plan(&base, &scanned, &fetched);
+    assert!(
+      matches!(
+        ops.as_slice(),
+        [Op::UpdateData { rel, data, .. }]
+          if rel == Path::new("pushed.txt") && data == b"local edit"
+      ),
+      "{ops:?}"
+    );
+    // Cicada as re-fetched after that push.
+    let tree = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("kept.txt"), remote(file(0o644, "v1"), 2)),
+        (
+          PathBuf::from("pushed.txt"),
+          remote(file(0o644, "local edit"), 3),
+        ),
+        (PathBuf::from("remote.txt"), remote(file(0o644, "v2"), 4)),
+      ]),
+    };
+
+    // The mount user writes while the sync is mid flight.
+    write("kept.txt", "edited during sync");
+    write("pushed.txt", "edited again during sync");
+    write("new.txt", "created during sync");
+
+    // Prune and apply are limited to what the scan saw.
+    let keep = keep_local(Some(&base), &scanned, &tree);
+    assert!(keep.contains(Path::new("kept.txt")));
+    assert!(keep.contains(Path::new("pushed.txt")));
+    // Cicada moved away from the scan there, so Cicada wins.
+    assert!(!keep.contains(Path::new("remote.txt")));
+    prune(&dir, Path::new(""), &tree.nodes, true, Some(&scanned))
+      .unwrap();
+    apply(&dir, &tree.nodes, uid, gid, true, Some(&keep)).unwrap();
+
+    assert_eq!(read("kept.txt"), b"edited during sync");
+    assert_eq!(read("pushed.txt"), b"edited again during sync");
+    assert_eq!(read("new.txt"), b"created during sync");
+    // In place, as always: bind mounts of the file stay valid.
+    assert_eq!(ino(&root.join("kept.txt")), kept_ino);
+    // A file that changed in Cicada still lands.
+    assert_eq!(read("remote.txt"), b"v2");
+
+    // The sync noticed the mount changed under it and asks for
+    // another pass...
+    let after = scan_local(&dir).unwrap();
+    assert!(tree_changed_during_sync(&after, &scanned, &tree));
+    // ... which pushes every edit, none of them lost.
+    let ops = plan(&tree.nodes, &after, &tree)
+      .iter()
+      .map(|op| match op {
+        Op::Create { rel, .. } => format!("create {}", rel.display()),
+        Op::UpdateData { rel, .. } => {
+          format!("update {}", rel.display())
+        }
+        Op::UpdatePerm { rel, .. } => {
+          format!("chmod {}", rel.display())
+        }
+        Op::Delete { rel, .. } => format!("delete {}", rel.display()),
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      ops,
+      ["update kept.txt", "create new.txt", "update pushed.txt"]
+    );
+
+    // A pass where nothing changed under the sync never asks for
+    // another one, even with local state Cicada does not have (a
+    // push it refused): that would sync at debounce cadence
+    // forever, and the watcher's self-quench relies on it.
+    assert!(!tree_changed_during_sync(&after, &after, &tree));
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// The same window for a single file target.
+  #[test]
+  fn local_edits_during_a_file_sync_survive() {
+    let root = temp_root("lost-update-file");
+    let target = root.join("config.yaml");
+    let options = options(target.clone());
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+
+    let base = remote(file(0o600, "a: 1"), 9);
+    apply::apply_file(&options, &base, uid, gid).unwrap();
+
+    // Scanned, then edited while the sync runs.
+    let scan = FileScan {
+      local: plan::scan_local_file(&target).unwrap(),
+      pushed: false,
+    };
+    std::fs::write(&target, "a: edited during sync").unwrap();
+
+    // Cicada unchanged: the target is left alone.
+    assert!(keep_local_file(Some(&base.node), &scan, &base));
+    assert_eq!(
+      std::fs::read(&target).unwrap(),
+      b"a: edited during sync"
+    );
+
+    // Cicada changed: it wins, as it does for a plain conflict.
+    let changed = remote(file(0o600, "a: 2"), 9);
+    assert!(!keep_local_file(Some(&base.node), &scan, &changed));
+    apply::apply_file(&options, &changed, uid, gid).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"a: 2");
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
 }
 
 /// Fixtures shared by the submodules' tests.

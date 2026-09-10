@@ -114,31 +114,7 @@ pub fn mount(
   )?;
 
   if options.clear_on_shutdown {
-    info!(
-      "[ENV] Clearing contents of {:?}",
-      options.local_mountpoint
-    );
-    // Truncate rather than remove: the file(s) may be bind mounted
-    // into containers, so the inodes stay in place, like tmpfs
-    // filesystem mounts.
-    let result = match options.format {
-      EnvironmentFormat::EnvFile => {
-        crate::filesystem::tmpfs::clear::truncate_target(
-          &options.local_mountpoint,
-        )
-      }
-      EnvironmentFormat::Dir => {
-        crate::filesystem::tmpfs::clear::truncate_files(
-          &options.local_mountpoint,
-        )
-      }
-    };
-    if let Err(e) = result {
-      warn!(
-        "[ENV] Failed to clear {:?} | {e}",
-        options.local_mountpoint
-      );
-    }
+    clear(options);
   } else {
     info!(
       "[ENV] Leaving contents of {:?} in place (clear=false)",
@@ -147,6 +123,34 @@ pub fn mount(
   }
 
   Ok(())
+}
+
+/// Empties the mount's file (or every secret file of a directory
+/// mount) on shutdown. Truncates rather than removes, since the file(s)
+/// may be bind mounted into containers, so the inodes stay in
+/// place (like tmpfs filesystem mounts). Also called on the
+/// shutdown-budget path (see [crate::mount::clear_all]), so it is
+/// safe to run twice.
+pub fn clear(options: &EnvironmentMountOptions) {
+  info!("[ENV] Clearing contents of {:?}", options.local_mountpoint);
+  let result = match options.format {
+    EnvironmentFormat::EnvFile => {
+      crate::filesystem::tmpfs::clear::truncate_target(
+        &options.local_mountpoint,
+      )
+    }
+    EnvironmentFormat::Dir => {
+      crate::filesystem::tmpfs::clear::truncate_files(
+        &options.local_mountpoint,
+      )
+    }
+  };
+  if let Err(e) = result {
+    warn!(
+      "[ENV] Failed to clear {:?} | {e}",
+      options.local_mountpoint
+    );
+  }
 }
 
 /// Ensures the target exists as far as it can before the first

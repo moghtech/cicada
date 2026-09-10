@@ -184,7 +184,34 @@ pub fn shutdown_link() {
 static MOUNTS: Mutex<Vec<MountInfo>> = Mutex::new(Vec::new());
 
 pub fn seed_mounts(mounts: Vec<MountInfo>) {
-  *MOUNTS.lock().expect("mounts lock poisoned") = mounts;
+  *MOUNTS.lock().expect("mounts lock poisoned") =
+    normalize_mounts(mounts);
+}
+
+/// Every Hello carries the declaration, and Core stores it per
+/// connection and re-resolves its event subscriptions from it, so
+/// it stays small. Identical declarations (the same filesystem
+/// mounted twice, the preliminary parse resolving two specs to the
+/// same reference) collapse into one, and a runaway config is
+/// truncated rather than sent.
+const MAX_DECLARED_MOUNTS: usize = 256;
+
+fn normalize_mounts(mounts: Vec<MountInfo>) -> Vec<MountInfo> {
+  let declared = mounts.len();
+  let mut unique = Vec::<MountInfo>::with_capacity(declared);
+  for mount in mounts {
+    if !unique.contains(&mount) {
+      unique.push(mount);
+    }
+  }
+  if unique.len() > MAX_DECLARED_MOUNTS {
+    warn!(
+      "Declaring only the first {MAX_DECLARED_MOUNTS} of {} mounts to Core | the rest still mount, they are just not listed on the device",
+      unique.len()
+    );
+    unique.truncate(MAX_DECLARED_MOUNTS);
+  }
+  unique
 }
 
 /// Replaces the declared mounts and refreshes Core's view over
@@ -193,7 +220,8 @@ pub fn seed_mounts(mounts: Vec<MountInfo>) {
 /// with different sets would race the supervisor's own
 /// post-connect re-Hello with no ordering guarantee.
 pub fn set_mounts(mounts: Vec<MountInfo>) {
-  *MOUNTS.lock().expect("mounts lock poisoned") = mounts;
+  *MOUNTS.lock().expect("mounts lock poisoned") =
+    normalize_mounts(mounts);
   if let Some(link) = LINK.get()
     && let Some(conn) = link.connection()
   {
@@ -587,6 +615,30 @@ mod tests {
   };
 
   use super::*;
+
+  #[test]
+  fn declared_mounts_are_deduplicated_and_capped() {
+    let mount = |mountpoint: &str| MountInfo {
+      filesystem: Some("app".to_string()),
+      environments: Vec::new(),
+      kind: cicada_client::api::ws::MountKind::Tmpfs,
+      mountpoint: mountpoint.to_string(),
+      rw: false,
+    };
+    // The same declaration twice collapses; a differing one stays.
+    assert_eq!(
+      normalize_mounts(vec![
+        mount("/run/cicada/app"),
+        mount("/run/cicada/app"),
+        mount("/run/cicada/other"),
+      ]),
+      vec![mount("/run/cicada/app"), mount("/run/cicada/other")]
+    );
+    let many = (0..MAX_DECLARED_MOUNTS + 10)
+      .map(|i| mount(&format!("/run/cicada/{i}")))
+      .collect::<Vec<_>>();
+    assert_eq!(normalize_mounts(many).len(), MAX_DECLARED_MOUNTS);
+  }
 
   /// One test exercises the whole registry (it is a global; two
   /// tests routing concurrently would wake each other's triggers).

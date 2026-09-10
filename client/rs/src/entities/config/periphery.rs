@@ -53,8 +53,13 @@ pub struct Env {
   pub cicada_extend_config_arrays: bool,
 
   /// Override `core_address`
-  #[serde(alias = "cicada_address")]
   pub cicada_core_address: Option<String>,
+  /// Alias of `CICADA_CORE_ADDRESS`.
+  /// When both are set, `CICADA_CORE_ADDRESS` wins and periphery
+  /// warns (they are merged in the periphery's config loading, not
+  /// by serde: a serde alias makes envy fail to parse the
+  /// environment when both variables are present).
+  pub cicada_address: Option<String>,
   /// Override `core_tls_insecure_skip_verify`
   pub cicada_core_tls_insecure_skip_verify: Option<bool>,
   /// Override `core_connect_timeout_secs`
@@ -279,9 +284,12 @@ pub struct PeripheryConfig {
   /// - `mount` (or `local`): the file to write, or with `kind=dir`
   ///   the directory. Relative paths are relative to
   ///   `$default_mount_root`; when omitted the target is
-  ///   `$default_mount_root/<names joined with '-'>.env`, or
+  ///   `$default_mount_root/<names joined with '-'>/.env`, or
   ///   `$default_mount_root/<names joined with '-'>/` with
-  ///   `kind=dir`. When the target is not RAM backed (tmpfs), a
+  ///   `kind=dir` (the env file lives in its own directory so it
+  ///   can be bind mounted without exposing the mount root). The
+  ///   mountpoint may not be the mount root itself or one of its
+  ///   parents. When the target is not RAM backed (tmpfs), a
   ///   warning is logged, as the secrets are then written to
   ///   persistent storage.
   /// - `uid` / `gid`: owner of the file(s). Defaults to the
@@ -309,7 +317,7 @@ pub struct PeripheryConfig {
   /// environments = [
   ///   "env1|mount=app1.env",      # writes env1 secrets to /run/cicada/app1.env
   ///   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
-  ///   "env4|uid=1000|sync=30",    # /run/cicada/env4.env owned by 1000:1000, re-fetched every 30s
+  ///   "env4|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
   ///   "env5|kind=dir|mount=app5", # one file per secret under /run/cicada/app5/
   /// ]
   /// ```
@@ -326,6 +334,9 @@ pub struct PeripheryConfig {
   /// For the `mount` parameter, relative paths are relative to `$default_mount_root/$name`.
   /// If omitted, mounts to `$default_mount_root/$name`, or when a remote `path` is given,
   /// to `$default_mount_root/$name/<last component of path>`.
+  /// The resulting mountpoint may not be `$default_mount_root` itself or one of its
+  /// parents (it would put the shared mount root under one mount's control), and a
+  /// filesystem whose name is not a plain path component is refused.
   ///
   /// The `kind` (or `type`) parameter selects the mount implementation:
   /// - `tmpfs` (default): mounts a RAM backed tmpfs and keeps the source filesystem
@@ -644,6 +655,45 @@ mod tests {
       envy::from_iter(Vec::<(String, String)>::new()).unwrap();
     assert!(env.cicada_filesystems.is_none());
     assert!(env.cicada_environments.is_none());
+  }
+
+  /// `CICADA_ADDRESS` is an alias of `CICADA_CORE_ADDRESS`, but
+  /// as a plain second field: as a serde alias, envy fails the
+  /// whole environment with "duplicate field" when both are set —
+  /// a panic before periphery has even initialized its logging.
+  /// Periphery merges them (canonical wins, with a warning).
+  #[test]
+  fn env_var_accepts_the_core_address_alias() {
+    let env: super::Env = envy::from_iter([
+      (
+        "CICADA_CORE_ADDRESS".to_string(),
+        "https://core.example.com".to_string(),
+      ),
+      (
+        "CICADA_ADDRESS".to_string(),
+        "https://alias.example.com".to_string(),
+      ),
+    ])
+    .unwrap();
+    assert_eq!(
+      env.cicada_core_address.as_deref(),
+      Some("https://core.example.com")
+    );
+    assert_eq!(
+      env.cicada_address.as_deref(),
+      Some("https://alias.example.com")
+    );
+
+    let env: super::Env = envy::from_iter([(
+      "CICADA_ADDRESS".to_string(),
+      "https://alias.example.com".to_string(),
+    )])
+    .unwrap();
+    assert!(env.cicada_core_address.is_none());
+    assert_eq!(
+      env.cicada_address.as_deref(),
+      Some("https://alias.example.com")
+    );
   }
 
   #[test]

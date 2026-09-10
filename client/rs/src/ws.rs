@@ -46,6 +46,12 @@ use crate::{
   pki_auth_prologue,
 };
 
+/// The message / frame size limit of the device websocket, applied
+/// by both ends. Lives in [crate::api::ws] with the rest of the
+/// wire protocol (Core needs it without this module's `ws`
+/// feature) and is re-exported here, where connections are made.
+pub use crate::api::ws::MAX_MESSAGE_BYTES;
+
 /// Marker error for requests that failed because the websocket is
 /// (or went) down, distinguishable via
 /// `err.downcast_ref::<WsDisconnected>()` from request-level
@@ -135,10 +141,20 @@ impl CicadaClient {
     } else {
       None
     };
+    // Bounded on this end too (Core applies the same cap at the
+    // upgrade). An oversized frame would otherwise be rejected
+    // mid-stream and could take the connection down with it.
+    let config =
+      tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES));
     let (mut socket, _) = tokio::time::timeout(
       options.connect_timeout,
       tokio_tungstenite::connect_async_tls_with_config(
-        request, None, false, connector,
+        request,
+        Some(config),
+        false,
+        connector,
       ),
     )
     .await

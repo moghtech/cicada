@@ -20,16 +20,7 @@ pub fn try_cicada() -> anyhow::Result<&'static CicadaClient> {
     return Ok(cicada);
   }
   let config = periphery_config();
-  // The remaining HTTP use is bootstrap (public key fetch,
-  // onboarding), but keep it bounded all the same.
-  let reqwest = reqwest::blocking::Client::builder()
-    .connect_timeout(Duration::from_secs(
-      config.core_connect_timeout_secs,
-    ))
-    .timeout(Duration::from_secs(config.core_request_timeout_secs))
-    .danger_accept_invalid_certs(config.core_tls_insecure_skip_verify)
-    .build()
-    .context("Failed to build reqwest client")?;
+  let reqwest = reqwest_client()?;
   let cicada = CicadaClient::builder(
     &config.core_address,
     ClientType::Device,
@@ -44,11 +35,29 @@ pub fn try_cicada() -> anyhow::Result<&'static CicadaClient> {
   Ok(crate::CICADA.get_or_init(|| cicada))
 }
 
+/// The HTTP client every periphery request (that is not tunneled
+/// over the websocket) uses. So the bootstrap public key fetch, the
+/// onboarding request, and `transport=http` mounts. Bounded by the
+/// configured timeouts (nothing may hang the supervisor or a
+/// mount thread) and honoring `core_tls_insecure_skip_verify`, so
+/// that a self-signed Core can be onboarded against.
+fn reqwest_client() -> anyhow::Result<reqwest::blocking::Client> {
+  let config = periphery_config();
+  reqwest::blocking::Client::builder()
+    .connect_timeout(Duration::from_secs(
+      config.core_connect_timeout_secs,
+    ))
+    .timeout(Duration::from_secs(config.core_request_timeout_secs))
+    .danger_accept_invalid_certs(config.core_tls_insecure_skip_verify)
+    .build()
+    .context("Failed to build reqwest client")
+}
+
 /// Ensures the device is onboarded over plain HTTP, for
-/// configurations without any websocket-transport mount: there the
+/// configurations without any websocket-transport mount. There the
 /// socket (whose 401-at-upgrade normally drives onboarding) may
-/// never connect — such configs exist exactly for environments
-/// that cannot carry websockets — so the old probe flow runs
+/// never connect. Such configs exist exactly for environments
+/// that cannot carry websockets, so the old probe flow runs
 /// before mounting instead. Retries until authenticated or
 /// shutdown.
 pub async fn ensure_onboarded_http() -> anyhow::Result<()> {
@@ -131,6 +140,11 @@ pub fn onboard_device() -> anyhow::Result<()> {
     &onboarding_key,
   )
   .core_public_key(core_public_key())
+  // The same bounded, tls-flag-honoring client as every other
+  // request. With the default client, onboarding against a
+  // self-signed Core can never succeed, and an unresponsive Core
+  // hangs the (blocking) onboarding call with no timeout at all.
+  .reqwest(reqwest_client()?)
   .build()?;
 
   match onboarding_client.write(CreateDevice {

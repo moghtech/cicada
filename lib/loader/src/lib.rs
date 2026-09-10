@@ -174,7 +174,7 @@ fn loader() -> anyhow::Result<&'static Loader> {
   }
 
   let cicada = CicadaClient::builder(
-    env.cicada_core_address.clone(),
+    env.core_address()?.to_string(),
     ClientType::Device,
     &cperiphery_keys(&env.cicada_private_key)?.load().private,
   )
@@ -264,7 +264,7 @@ fn ensure_onboarded(
     Pkcs8PrivateKey::from_maybe_raw_bytes(onboarding_key)
       .context("Invalid CICADA_ONBOARDING_KEY")?;
   let onboarding_client = CicadaClient::builder(
-    &env.cicada_core_address,
+    env.core_address()?,
     ClientType::OnboardingKey,
     &onboarding_key,
   )

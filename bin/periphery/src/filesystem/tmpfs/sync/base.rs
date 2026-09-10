@@ -302,7 +302,7 @@ mod tests {
         (PathBuf::from("d/b.txt"), remote(file(0o600, "bb"), 4)),
       ]),
     };
-    apply(&dir, &tree.nodes, uid, gid, true).unwrap();
+    apply(&dir, &tree.nodes, uid, gid, true, None).unwrap();
     save_base(&options, &Remote::Tree(tree)).unwrap();
     assert!(root.join(".cicada-base").is_file());
     assert_eq!(
@@ -343,9 +343,19 @@ mod tests {
         if rel == Path::new("a.txt") && data == b"edited offline"
     ));
 
-    // The base file survives prune, and clear removes it first.
-    prune(&dir, Path::new(""), &remote_now.nodes, false).unwrap();
+    // The base file survives an rw prune (only rw mounts keep
+    // one), and clear removes it first.
+    prune(&dir, Path::new(""), &remote_now.nodes, true, None)
+      .unwrap();
     assert!(root.join(".cicada-base").is_file());
+
+    // An ro mount keeps no base of its own, so one left behind by
+    // an earlier rw configuration is pruned away like any other
+    // entry that is not in the source.
+    prune(&dir, Path::new(""), &remote_now.nodes, false, None)
+      .unwrap();
+    assert!(!root.join(".cicada-base").exists());
+    save_base(&options, &Remote::Tree(remote_now)).unwrap();
 
     // Garbage is ignored rather than trusted.
     std::fs::write(root.join(".cicada-base"), "{not json").unwrap();

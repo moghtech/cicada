@@ -17,7 +17,8 @@
 ##   - JSON: https://it-tools.tech/toml-to-json
 
 ## The address of Cicada Core. Must be reachable from this host.
-## Env: CICADA_CORE_ADDRESS
+## Env: CICADA_CORE_ADDRESS (alias: CICADA_ADDRESS, as used in the
+## compose examples; with both set, CICADA_CORE_ADDRESS wins).
 ## Required.
 core_address = "https://cicada.example.com"
 

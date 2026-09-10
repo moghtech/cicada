@@ -7,7 +7,7 @@
 //! pass touches nothing.
 
 use std::{
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   ffi::OsStr,
   path::{Path, PathBuf},
 };
@@ -16,7 +16,7 @@ use anyhow::Context as _;
 use cicada_client::entities::node::NodeKind;
 
 use super::{
-  MOVE_TMP_PREFIX, RemoteNode, RemoteTree,
+  MOVE_TMP_PREFIX, Node, RemoteNode, RemoteTree,
   fs::{
     Dir, Kind, WriteHold, WriteHolds, set_owner_perm,
     write_preserving_inode,
@@ -182,13 +182,21 @@ pub(super) fn apply_moves(
 
 /// Removes local entries that are not in the desired tree, or whose
 /// kind (file vs folder) does not match. Mismatches are recreated by
-/// [apply]. With `rw`, editor scratch files are left alone. Symlinks
-/// never match anything and are always removed.
+/// [apply]. With `rw`, editor scratch files and the persisted sync
+/// state are left alone (an ro mount keeps neither). Symlinks never
+/// match anything and are always removed.
+///
+/// `scanned` is the local scan the push planned from (rw only):
+/// with it, only entries that scan saw are removed. One created
+/// while the sync was running is not in Cicada yet exactly because
+/// the push did not know about it, and deleting it would lose it.
+/// It is pushed on the next pass instead.
 pub(super) fn prune(
   dir: &Dir,
   rel_dir: &Path,
   desired: &HashMap<PathBuf, RemoteNode>,
   rw: bool,
+  scanned: Option<&HashMap<PathBuf, Node>>,
 ) -> anyhow::Result<()> {
   let entries = dir.entries().with_context(|| {
     format!("Failed to read directory {rel_dir:?}")
@@ -197,7 +205,7 @@ pub(super) fn prune(
   // write bit: lifted on the first removal, put back at the end.
   let mut hold: Option<WriteHold> = None;
   for name in entries {
-    if (rw && is_scratch(&name)) || is_base_file(&name) {
+    if rw && (is_scratch(&name) || is_base_file(&name)) {
       continue;
     }
     let rel = rel_dir.join(&name);
@@ -215,9 +223,19 @@ pub(super) fn prune(
         let child = dir
           .open_dir(Path::new(&name))
           .with_context(|| format!("Failed to open {rel:?}"))?;
-        prune(&child, &rel, desired, rw)?
+        prune(&child, &rel, desired, rw, scanned)?
       }
       (Some(NodeKind::File), Kind::File) => {}
+      // Appeared after the push was planned (symlinks and special
+      // files aside — those are never in a scan, and never ours).
+      _ if matches!(kind, Kind::Dir | Kind::File)
+        && scanned
+          .is_some_and(|scanned| !scanned.contains_key(&rel)) =>
+      {
+        debug!(
+          "Leaving {rel:?}, which appeared while syncing | it is pushed on the next sync"
+        );
+      }
       _ => {
         if hold.is_none() {
           hold = Some(dir.hold_writable().with_context(|| {
@@ -243,12 +261,19 @@ pub(super) fn prune(
 /// mode asserted on everything. Runs after [prune], so anything
 /// found of the wrong kind arrived in between — a symlink planted
 /// by the mount user, say — and is refused rather than followed.
+///
+/// `keep` are paths whose file must not be rewritten (rw only, see
+/// `keep_local`): Cicada holds exactly what the sync's scan
+/// matched there, so writing could only revert an edit made since.
+/// A kept file is left entirely alone — its owner and mode are
+/// asserted again on the first sync that does write it.
 pub(super) fn apply(
   root: &Dir,
   desired: &HashMap<PathBuf, RemoteNode>,
   uid: u32,
   gid: u32,
   rw: bool,
+  keep: Option<&HashSet<PathBuf>>,
 ) -> anyhow::Result<()> {
   // Re-assert root dir ownership in case the tmpfs
   // was mounted by an earlier run with other options.
@@ -313,6 +338,14 @@ pub(super) fn apply(
         )?;
       }
       NodeKind::File => {
+        // A kept path is only left alone while the file is
+        // actually there. Gone (removed during the sync) it is
+        // restored like any other missing file.
+        if keep.is_some_and(|keep| keep.contains(rel))
+          && matches!(parent.kind(name), Ok(Kind::File))
+        {
+          continue;
+        }
         if matches!(
           parent.kind(name),
           Err(e) if e.kind() == std::io::ErrorKind::NotFound
@@ -434,8 +467,8 @@ mod tests {
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
 
-    prune(&dir, Path::new(""), &desired, true).unwrap();
-    apply(&dir, &desired, uid, gid, true).unwrap();
+    prune(&dir, Path::new(""), &desired, true, None).unwrap();
+    apply(&dir, &desired, uid, gid, true, None).unwrap();
 
     assert!(!root.join("extra.txt").exists());
     assert!(!root.join("extra-dir").exists());
@@ -466,15 +499,15 @@ mod tests {
     assert_eq!(ino(&root.join("stale.txt")), stale_ino);
 
     // A second pass over an in-sync tree changes nothing.
-    prune(&dir, Path::new(""), &desired, true).unwrap();
-    apply(&dir, &desired, uid, gid, true).unwrap();
+    prune(&dir, Path::new(""), &desired, true, None).unwrap();
+    apply(&dir, &desired, uid, gid, true, None).unwrap();
     assert_eq!(
       std::fs::read(root.join("file.txt")).unwrap(),
       b"contents"
     );
 
     // Without rw, scratch files are pruned too.
-    prune(&dir, Path::new(""), &desired, false).unwrap();
+    prune(&dir, Path::new(""), &desired, false, None).unwrap();
     assert!(!root.join(".stale.txt.swp").exists());
 
     // The local scan sees exactly the synced tree.
@@ -518,10 +551,10 @@ mod tests {
       mount.join("sub"),
     )
     .unwrap();
-    prune(&dir, Path::new(""), &desired, true).unwrap();
+    prune(&dir, Path::new(""), &desired, true, None).unwrap();
     assert!(mount.join("config.yaml").symlink_metadata().is_err());
     assert!(mount.join("sub").symlink_metadata().is_err());
-    apply(&dir, &desired, uid, gid, true).unwrap();
+    apply(&dir, &desired, uid, gid, true, None).unwrap();
     assert_eq!(
       std::fs::read(outside.join("target")).unwrap(),
       b"target"
@@ -546,7 +579,8 @@ mod tests {
     .unwrap();
     let target_mode =
       outside.join("target").metadata().unwrap().mode();
-    let err = apply(&dir, &desired, uid, gid, true).unwrap_err();
+    let err =
+      apply(&dir, &desired, uid, gid, true, None).unwrap_err();
     assert!(format!("{err:#}").contains("symlink"), "{err:#}");
     assert_eq!(
       std::fs::read(outside.join("target")).unwrap(),
@@ -563,7 +597,8 @@ mod tests {
       mount.join("sub"),
     )
     .unwrap();
-    let err = apply(&dir, &desired, uid, gid, true).unwrap_err();
+    let err =
+      apply(&dir, &desired, uid, gid, true, None).unwrap_err();
     assert!(
       format!("{err:#}").contains("not a directory"),
       "{err:#}"
@@ -595,7 +630,7 @@ mod tests {
     let uid = unsafe { libc::getuid() };
     let gid = unsafe { libc::getgid() };
 
-    apply(&dir, &desired, uid, gid, true).unwrap();
+    apply(&dir, &desired, uid, gid, true, None).unwrap();
     let sub_ino = ino(&root.join("sub"));
     let a_ino = ino(&root.join("sub/a.txt"));
     let b_ino = ino(&root.join("b.txt"));
@@ -606,8 +641,8 @@ mod tests {
     assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"");
 
     // Next run: pull only, refills in place.
-    prune(&dir, Path::new(""), &desired, true).unwrap();
-    apply(&dir, &desired, uid, gid, true).unwrap();
+    prune(&dir, Path::new(""), &desired, true, None).unwrap();
+    apply(&dir, &desired, uid, gid, true, None).unwrap();
     assert_eq!(
       std::fs::read(root.join("sub/a.txt")).unwrap(),
       b"aaa"
@@ -638,7 +673,7 @@ mod tests {
       (PathBuf::from("two"), remote(folder(), 6)),
       (PathBuf::from("stays.txt"), remote(file(0o644, "s"), 7)),
     ]);
-    apply(&dir, &base, uid, gid, true).unwrap();
+    apply(&dir, &base, uid, gid, true, None).unwrap();
     let dir_ino = ino(&root.join("dir"));
     let child_ino = ino(&root.join("dir/child.txt"));
     let x_ino = ino(&root.join("x.txt"));
@@ -667,8 +702,8 @@ mod tests {
     };
 
     apply_moves(&dir, &base, &remote).unwrap();
-    prune(&dir, Path::new(""), &remote.nodes, true).unwrap();
-    apply(&dir, &remote.nodes, uid, gid, true).unwrap();
+    prune(&dir, Path::new(""), &remote.nodes, true, None).unwrap();
+    apply(&dir, &remote.nodes, uid, gid, true, None).unwrap();
 
     assert!(!root.join("dir").exists());
     assert!(!root.join("x.txt").exists());
@@ -717,8 +752,8 @@ mod tests {
         remote(file(0o600, "b: 1"), 4),
       ),
     ]);
-    prune(&dir, Path::new(""), &v1, false).unwrap();
-    apply(&dir, &v1, uid, gid, false).unwrap();
+    prune(&dir, Path::new(""), &v1, false, None).unwrap();
+    apply(&dir, &v1, uid, gid, false, None).unwrap();
     assert_eq!(read("config.yaml"), b"a: 1");
     assert_eq!(read("conf.d/extra.yaml"), b"b: 1");
     assert_eq!(mode(""), 0o555);
@@ -732,8 +767,8 @@ mod tests {
     // look (chmod fires IN_ATTRIB for the rw watcher's sake, see
     // set_owner_perm), which the unchanged inode ctimes prove.
     let before = (ctime(""), ctime("conf.d"), ctime("config.yaml"));
-    prune(&dir, Path::new(""), &v1, false).unwrap();
-    apply(&dir, &v1, uid, gid, false).unwrap();
+    prune(&dir, Path::new(""), &v1, false, None).unwrap();
+    apply(&dir, &v1, uid, gid, false, None).unwrap();
     assert_eq!(
       (ctime(""), ctime("conf.d"), ctime("config.yaml")),
       before
@@ -755,8 +790,8 @@ mod tests {
         ),
       ]),
     };
-    prune(&dir, Path::new(""), &v2.nodes, false).unwrap();
-    apply(&dir, &v2.nodes, uid, gid, false).unwrap();
+    prune(&dir, Path::new(""), &v2.nodes, false, None).unwrap();
+    apply(&dir, &v2.nodes, uid, gid, false, None).unwrap();
     assert_eq!(read("config.yaml"), b"a: 2");
     assert_eq!(ino(&root.join("config.yaml")), config_ino);
     assert_eq!(ino(&root.join("conf.d")), conf_d_ino);
@@ -782,7 +817,8 @@ mod tests {
           (rel.clone(), remote(r.node.clone(), r.inode))
         }),
     );
-    let err = apply(&dir, &broken, uid, gid, false).unwrap_err();
+    let err =
+      apply(&dir, &broken, uid, gid, false, None).unwrap_err();
     assert!(
       format!("{err:#}").contains("not a directory"),
       "{err:#}"
@@ -807,8 +843,8 @@ mod tests {
 
     // Cleanup: an rw pass (pruning the read-only `new-dir` and
     // `conf.d/other.yaml`) opens everything back up.
-    prune(&dir, Path::new(""), &v1, true).unwrap();
-    apply(&dir, &v1, uid, gid, true).unwrap();
+    prune(&dir, Path::new(""), &v1, true, None).unwrap();
+    apply(&dir, &v1, uid, gid, true, None).unwrap();
     assert!(!root.join("new-dir").exists());
     assert_eq!(mode(""), 0o755);
     std::fs::remove_dir_all(&root).unwrap();

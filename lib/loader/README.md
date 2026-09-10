@@ -36,8 +36,9 @@ concurrently, and under an async runtime belongs in a blocking task.
 ## Env
 
 ```sh
-# The address of Cicada Core API.
-CICADA_CORE_ADDRESS=https://cicada.example.com
+# The address of Cicada Core API. `CICADA_ADDRESS` is an accepted
+# alias; when both are set, `CICADA_CORE_ADDRESS` wins (with a warning).
+CICADA_ADDRESS=https://cicada.example.com
 # Mount /config/keys to app container for auth persistence.
 # Default: file:/config/keys/cperiphery.key
 CICADA_PRIVATE_KEY=file:/config/keys/cperiphery.key

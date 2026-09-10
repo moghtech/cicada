@@ -53,6 +53,30 @@ impl Mount {
     }
   }
 
+  /// Clears the mount's contents (see [clear_all]), for a mount
+  /// configured to clear on shutdown.
+  fn clear(&self) {
+    match self {
+      Mount::Filesystem(options) => {
+        if matches!(options.kind, crate::options::MountKind::Tmpfs) {
+          crate::filesystem::tmpfs::clear::clear(
+            &options.local_mountpoint,
+          );
+        }
+      }
+      Mount::Environment(options) => {
+        crate::environment::clear(options)
+      }
+    }
+  }
+
+  fn clear_on_shutdown(&self) -> bool {
+    match self {
+      Mount::Filesystem(options) => options.clear_on_shutdown,
+      Mount::Environment(options) => options.clear_on_shutdown,
+    }
+  }
+
   /// Mounts and blocks until unmounted (fuse) or shutdown
   /// (tmpfs, environment files). The token is marked ready on the
   /// first successful sync (tmpfs, environment files) or once the
@@ -485,11 +509,14 @@ pub async fn mounts() -> anyhow::Result<()> {
   // a spec that failed to parse (or is refused below) means files a
   // consumer expects will never appear, so the ready marker must be
   // withheld.
-  let config = periphery_config();
   crate::ready::init(
-    config.filesystems.len() + config.environments.len(),
+    crate::config::filesystem_specs().count()
+      + crate::config::environment_specs().count(),
   );
 
+  // Mounts refused below are counted with the ones that give up
+  // while running. The process must report them the same way.
+  let mut given_up = 0;
   for (i, mount) in mounts.iter().enumerate() {
     if let Some((_, other)) =
       mounts.iter().enumerate().find(|(other_i, other)| {
@@ -506,6 +533,27 @@ pub async fn mounts() -> anyhow::Result<()> {
         other.mountpoint(),
         other.label()
       );
+      // Probable issue: an environment whose name matches a
+      // filesystem mount, refused only since the default env file
+      // path moved into its own directory.
+      if let Mount::Environment(options) = mount
+        && options.format
+          == crate::options::EnvironmentFormat::EnvFile
+        && options.uses_default_mountpoint()
+      {
+        error!(
+          "The default path of {} is {:?}; it used to be {:?} | set an explicit mount= on this spec to place it elsewhere",
+          mount.label(),
+          mount.mountpoint(),
+          options.legacy_default_mountpoint(),
+        );
+      }
+      // Nothing will ever appear at this mountpoint, so it counts
+      // as a mount given up for good. The ready marker is dropped
+      // (a consumer waiting on it must not be told it is ready)
+      // and the process reports it when the others stop.
+      crate::ready::given_up();
+      given_up += 1;
       continue;
     }
 
@@ -573,7 +621,6 @@ pub async fn mounts() -> anyhow::Result<()> {
   }
 
   // Poll sync tasks for early exit
-  let mut given_up = 0;
   while let Some(res) = handles.next().await {
     match res {
       Ok(true) => given_up += 1,
@@ -592,6 +639,28 @@ pub async fn mounts() -> anyhow::Result<()> {
   } else {
     info!("No mounts are active, exiting...");
     Ok(())
+  }
+}
+
+/// Best-effort clear of every mount configured to clear on
+/// shutdown, for the one path that skips the mounts' own cleanup.
+/// the shutdown budget running out (see main.rs). Leaving secrets
+/// in a tmpfs that outlives this process is the worse outcome, so
+/// the tiny risk of racing a mount thread still finishing its
+/// final push is accepted here. The process exits immediately
+/// after.
+pub fn clear_all() {
+  let filesystem_options =
+    crate::config::loaded_filesystem_mount_options()
+      .unwrap_or_default();
+  let mounts =
+    filesystem_options.iter().map(Mount::Filesystem).chain(
+      environment_mount_options().iter().map(Mount::Environment),
+    );
+  for mount in mounts {
+    if mount.clear_on_shutdown() {
+      mount.clear();
+    }
   }
 }
 

@@ -97,19 +97,15 @@ fn parse_transport(kv_map: &HashMap<&str, &str>) -> Transport {
 }
 
 /// Whether any configured mount rides the websocket (the raw
-/// specs alone decide — resolving mount options itself needs a
+/// specs alone decide, resolving mount options itself needs a
 /// working transport). When nothing does, startup must not block
-/// on the first websocket connection: an all-http configuration
+/// on the first websocket connection. An all-http configuration
 /// exists exactly for environments where it may never succeed.
 /// With no mounts at all, the default transport decides.
 pub fn any_ws_transport() -> bool {
-  let config = periphery_config();
   specs_need_ws(
-    config
-      .filesystems
-      .iter()
-      .chain(config.environments.iter())
-      .map(String::as_str),
+    crate::config::filesystem_specs()
+      .chain(crate::config::environment_specs()),
     default_transport(),
   )
 }
@@ -175,25 +171,31 @@ pub fn parse_duration(input: &str) -> anyhow::Result<Duration> {
 /// Splits a spec's parameters (everything after the first `|`) into
 /// a `key -> value` map. Entries without a `=` are dropped with a
 /// warning: `app|rw` silently meaning something other than
-/// `app|rw=true` would be a trap.
+/// `app|rw=true` would be a trap. A repeated key keeps its last
+/// value, also with a warning.
 fn parse_kv_map(rest: &str) -> HashMap<&str, &str> {
-  rest
-    .split('|')
-    .flat_map(|kv_pair| {
-      let kv_pair = kv_pair.trim();
-      match kv_pair.split_once('=') {
-        Some((k, v)) => Some((k.trim(), v.trim())),
-        None => {
-          if !kv_pair.is_empty() {
-            warn!(
-              "Ignoring mount spec parameter '{kv_pair}' without a value | write '{kv_pair}=true'"
-            );
-          }
-          None
-        }
+  let mut kv_map = HashMap::new();
+  for kv_pair in rest.split('|') {
+    let kv_pair = kv_pair.trim();
+    let Some((key, value)) = kv_pair.split_once('=') else {
+      if !kv_pair.is_empty() {
+        warn!(
+          "Ignoring mount spec parameter '{kv_pair}' without a value | write '{kv_pair}=true'"
+        );
       }
-    })
-    .collect()
+      continue;
+    };
+    let (key, value) = (key.trim(), value.trim());
+    // Last wins, but never silently: a spec repeating a key
+    // (`rw=true|rw=false`) means one of the two is not doing what
+    // its author thinks it is.
+    if let Some(previous) = kv_map.insert(key, value) {
+      warn!(
+        "Mount spec parameter '{key}' is set more than once ('{previous}', then '{value}') | using the last one"
+      );
+    }
+  }
+  kv_map
 }
 
 /// A boolean parameter: `true` / `false` (case insensitive).
@@ -224,8 +226,14 @@ fn parse_bool(
 /// filesystems, under the filesystem's own directory there), so it
 /// must stay inside: `..` would escape it, defeating the
 /// per-filesystem layout. Only plain name components are accepted
-/// below the root.
+/// below the root. An empty value is refused rather than silently
+/// meaning "the directory it would have resolved under".
 fn validate_relative_mount(mount: &str) -> anyhow::Result<&Path> {
+  if mount.is_empty() {
+    return Err(anyhow!(
+      "Invalid empty mount= | remove the parameter to use the default mountpoint, or give it a path"
+    ));
+  }
   let path = Path::new(mount);
   if path.is_absolute() {
     return Ok(path);
@@ -238,6 +246,41 @@ fn validate_relative_mount(mount: &str) -> anyhow::Result<&Path> {
     ));
   }
   Ok(path)
+}
+
+/// The filesystem name as Core reports it, used as the mount's own
+/// directory below the mount root. Core validates the name on
+/// write, but it decides where this device writes files, so a name
+/// from an older Core (or one edited straight in the database) is
+/// checked here as well: `../../root/.ssh` would otherwise point a
+/// mount (with `rw=true`, a two way one) anywhere on the host.
+fn validate_filesystem_name(name: &str) -> anyhow::Result<&Path> {
+  let path = Path::new(name);
+  let mut components = path.components();
+  match (components.next(), components.next()) {
+    (Some(Component::Normal(_)), None) => Ok(path),
+    _ => Err(anyhow!(
+      "Invalid filesystem name {name:?} | it is mounted at <default_mount_root>/<name>, which requires a single plain path component | rename the filesystem in Cicada, or give the mount an absolute mount="
+    )),
+  }
+}
+
+/// The resolved mountpoint may not be the mount root itself, nor
+/// one of its parents. A mount owns everything at its mountpoint:
+/// a tmpfs filesystem mount prunes what is not in its source, a
+/// secret directory holds exactly its secrets. So a mountpoint of
+/// `/run/cicada` (or `/run`, or `/`) would put every other mount's
+/// files, and whatever else lives there, under one mount's control.
+fn validate_mountpoint(
+  mountpoint: &Path,
+  root: &Path,
+) -> anyhow::Result<()> {
+  if root.starts_with(mountpoint) {
+    return Err(anyhow!(
+      "Invalid mountpoint {mountpoint:?} | it is the mount root {root:?} itself, or one of its parents, which the mount would take ownership of | mount into a directory below the root instead"
+    ));
+  }
+  Ok(())
 }
 
 /// The `uid=` / `gid=` parameters. An omitted gid inherits the uid.
@@ -329,10 +372,14 @@ impl From<MountKind> for cicada_client::api::ws::MountKind {
 impl FromStr for MountKind {
   type Err = anyhow::Error;
   fn from_str(s: &str) -> Result<Self, Self::Err> {
-    match s {
+    // Case insensitive like every other spec value (transport=,
+    // rw=, the environment formats).
+    match s.to_ascii_lowercase().as_str() {
       "tmpfs" => Ok(MountKind::Tmpfs),
       "fuse" => Ok(MountKind::Fuse),
-      other => Err(anyhow!("Unexpected mount kind: {other}")),
+      other => Err(anyhow!(
+        "Unexpected mount kind: {other} | expected tmpfs or fuse"
+      )),
     }
   }
 }
@@ -378,8 +425,8 @@ impl FilesystemMountOptions {
     // directory in the mount root. Without a mountpoint, a remote
     // path is placed there under its own name, so eg. `path=a/b.yaml`
     // ends up at `$root/$name/b.yaml`.
-    let base =
-      periphery_config().default_mount_root.join(&filesystem.name);
+    let root = &periphery_config().default_mount_root;
+    let base = root.join(validate_filesystem_name(&filesystem.name)?);
     let mountpoint = match kv_map.get("mount").or(kv_map.get("local"))
     {
       Some(mount) => base.join(validate_relative_mount(mount)?),
@@ -388,6 +435,7 @@ impl FilesystemMountOptions {
         None => base,
       },
     };
+    validate_mountpoint(&mountpoint, root)?;
 
     let rw = parse_bool(&kv_map, "rw", false);
 
@@ -499,11 +547,7 @@ pub fn preliminary_mount_infos()
   use cicada_client::api::ws as ws_api;
   let config = periphery_config();
   let mut mounts = Vec::new();
-  for spec in &config.filesystems {
-    let spec = spec.trim();
-    if spec.is_empty() {
-      continue;
-    }
+  for spec in crate::config::filesystem_specs() {
     let (name_or_id, rest) = spec
       .split_once('|')
       .map(|(f, s)| (f.trim(), s.trim()))
@@ -528,7 +572,7 @@ pub fn preliminary_mount_infos()
       rw,
     });
   }
-  for spec in &config.environments {
+  for spec in crate::config::environment_specs() {
     if let Ok(options) = EnvironmentMountOptions::parse(spec) {
       mounts.push(options.mount_info());
     }
@@ -698,6 +742,7 @@ impl EnvironmentMountOptions {
           EnvironmentFormat::Dir => root.join(environments.join("-")),
         },
       };
+    validate_mountpoint(&local_mountpoint, root)?;
 
     let (uid, gid) = parse_uid_gid(&kv_map);
 
@@ -713,6 +758,30 @@ impl EnvironmentMountOptions {
       clear_on_shutdown: parse_clear_on_shutdown(&kv_map),
       transport: parse_transport(&kv_map),
     })
+  }
+
+  /// Whether this mount sits at the default mountpoint (no
+  /// `mount=` of its own). The default of an environment file
+  /// moved from `<root>/<names>.env` to `<root>/<names>/.env`, so
+  /// a mount refused at the default path can say so.
+  pub fn uses_default_mountpoint(&self) -> bool {
+    let root = &periphery_config().default_mount_root;
+    let names = self.environments.join("-");
+    let default = match self.format {
+      EnvironmentFormat::EnvFile => {
+        root.join(format!("{names}/.env"))
+      }
+      EnvironmentFormat::Dir => root.join(names),
+    };
+    self.local_mountpoint == default
+  }
+
+  /// Where the environment file used to be written before the
+  /// default moved into its own directory, for diagnostics only.
+  pub fn legacy_default_mountpoint(&self) -> PathBuf {
+    periphery_config()
+      .default_mount_root
+      .join(format!("{}.env", self.environments.join("-")))
   }
 
   /// The mount declaration sent to Core over the websocket.
@@ -732,9 +801,13 @@ mod tests {
   use super::*;
 
   fn filesystems() -> [FilesystemRecord; 1] {
+    filesystems_named("app")
+  }
+
+  fn filesystems_named(name: &str) -> [FilesystemRecord; 1] {
     [FilesystemRecord {
       id: FilesystemId("id-1".into()),
-      name: "app".into(),
+      name: name.into(),
       checkpointing: Default::default(),
       interpolation: Default::default(),
       encryption_key: None,
@@ -819,8 +892,9 @@ mod tests {
   fn rejects_relative_mountpoints_escaping_the_root() {
     let filesystems = filesystems();
     // A relative mountpoint lives under the filesystem's directory
-    // in the mount root: `..` would escape it and confuse the stale
-    // mount manifest, so it is refused at parse time.
+    // in the mount root: `..` would escape it, putting the mount
+    // (and with rw=true, write-back) somewhere nothing else on this
+    // device expects, so it is refused at parse time.
     for spec in [
       "app|mount=../x",
       "app|mount=sub/../../x",
@@ -855,6 +929,81 @@ mod tests {
       .local_mountpoint,
       PathBuf::from("/custom/../app")
     );
+  }
+
+  /// The name comes from Core and decides the mount's directory
+  /// below the mount root: a filesystem renamed to `../../root` (or
+  /// straight into the database) must not move the mount there.
+  #[test]
+  fn rejects_filesystem_names_that_are_not_one_component() {
+    for name in ["../evil", "sub/dir", ".", "..", "", "/abs", "/"] {
+      let filesystems = filesystems_named(name);
+      // Addressed by id, so it is the name itself that fails.
+      let err = FilesystemMountOptions::parse("id-1", &filesystems)
+        .unwrap_err();
+      assert!(
+        err.to_string().contains("Invalid filesystem name"),
+        "name {name:?}: {err}"
+      );
+    }
+    // A plain name is fine, and still mounts under the root.
+    let filesystems = filesystems_named("app");
+    assert_eq!(
+      FilesystemMountOptions::parse("id-1", &filesystems)
+        .unwrap()
+        .local_mountpoint,
+      periphery_config().default_mount_root.join("app")
+    );
+  }
+
+  /// The mount root is shared by every mount (and, on the host, by
+  /// other software): a mountpoint at it or above it would let one
+  /// mount prune / rewrite everything there.
+  #[test]
+  fn rejects_mountpoints_at_or_above_the_mount_root() {
+    let filesystems = filesystems();
+    let root = periphery_config().default_mount_root.clone();
+    let parent = root.parent().unwrap().display().to_string();
+    let root = root.display().to_string();
+    for spec in [
+      format!("app|mount={root}"),
+      format!("app|mount={parent}"),
+      "app|mount=/".to_string(),
+    ] {
+      let err = FilesystemMountOptions::parse(&spec, &filesystems)
+        .unwrap_err();
+      assert!(
+        err.to_string().contains("mount root"),
+        "spec {spec:?}: {err}"
+      );
+    }
+    // `kind=dir|mount=.` resolved to the mount root itself, which
+    // the secret directory sync would then empty.
+    for spec in [
+      "env1|kind=dir|mount=.".to_string(),
+      "env1|kind=dir|mount=./".to_string(),
+      format!("env1|kind=dir|mount={root}"),
+      format!("env1|mount={parent}"),
+    ] {
+      let err = EnvironmentMountOptions::parse(&spec).unwrap_err();
+      assert!(
+        err.to_string().contains("mount root"),
+        "spec {spec:?}: {err}"
+      );
+    }
+    // An empty mount= is a typo, never "the directory it would
+    // resolve under".
+    for spec in ["app|mount=", "app|local="] {
+      let err = FilesystemMountOptions::parse(spec, &filesystems)
+        .unwrap_err();
+      assert!(
+        err.to_string().contains("empty mount="),
+        "spec {spec:?}: {err}"
+      );
+    }
+    let err =
+      EnvironmentMountOptions::parse("env1|mount=").unwrap_err();
+    assert!(err.to_string().contains("empty mount="), "{err}");
   }
 
   #[test]
@@ -1092,6 +1241,47 @@ mod tests {
 
     assert!(
       EnvironmentMountOptions::parse("env1|kind=fuse").is_err()
+    );
+  }
+
+  #[test]
+  fn mount_kinds_are_case_insensitive() {
+    let filesystems = filesystems();
+    for spec in ["app|kind=FUSE", "app|type=Fuse"] {
+      assert!(
+        matches!(
+          FilesystemMountOptions::parse(spec, &filesystems)
+            .unwrap()
+            .kind,
+          MountKind::Fuse
+        ),
+        "spec {spec:?}"
+      );
+    }
+    assert!(matches!(
+      FilesystemMountOptions::parse("app|kind=TMPFS", &filesystems)
+        .unwrap()
+        .kind,
+      MountKind::Tmpfs
+    ));
+    assert!(
+      FilesystemMountOptions::parse("app|kind=nfs", &filesystems)
+        .is_err()
+    );
+  }
+
+  /// A repeated key keeps last-wins (changing that would break
+  /// specs in the wild) but must not be silent.
+  #[test]
+  fn duplicate_spec_keys_keep_the_last_value() {
+    let filesystems = filesystems();
+    assert!(
+      FilesystemMountOptions::parse(
+        "app|rw=false|rw=true",
+        &filesystems
+      )
+      .unwrap()
+      .rw
     );
   }
 }

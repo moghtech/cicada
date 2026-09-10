@@ -63,7 +63,23 @@ pub fn mount(
     options.sync_interval,
     &trigger,
     ready,
-    || syncer.sync(),
+    || {
+      // A local change that landed while the sync was running was
+      // deliberately not pushed (the push planned from an earlier
+      // scan). Sync again right away, rather than leaving the edit
+      // sitting until the reconcile interval. It is the one wake
+      // the syncer raises itself. A sync that changed nothing
+      // locally never re-triggers, keeping the watcher's
+      // self-quench intact.
+      if syncer.sync()? {
+        debug!(
+          "[TMPFS] Filesystem {}: local changes landed during the sync, syncing again",
+          options.name
+        );
+        trigger.wake();
+      }
+      Ok(())
+    },
     || local_watch.ensure(&options, &trigger),
   )?;
 
@@ -71,12 +87,30 @@ pub fn mount(
   // sync: a concurrent clear while the flush scans local state would
   // look like every file was deleted locally and push deletions.
   if options.rw {
-    info!("[TMPFS] Pushing final local changes for {}", options.name);
-    if let Err(e) = syncer.flush() {
-      error!(
-        "[TMPFS] Failed to push final local changes for {} | {e:#}",
+    // Every request of the flush would run into its full timeout
+    // while the link is down, eating the shutdown budget that the
+    // clear below needs, and pushing nothing either way. The
+    // edits survive with clear=false (pushed on the next start),
+    // and are lost with clear=true, exactly as when Core is
+    // unreachable during a normal sync.
+    if options.transport == crate::options::Transport::Ws
+      && !crate::ws::is_connected()
+    {
+      warn!(
+        "[TMPFS] Core is unreachable, skipping the final push of local changes for {}",
         options.name
       );
+    } else {
+      info!(
+        "[TMPFS] Pushing final local changes for {}",
+        options.name
+      );
+      if let Err(e) = syncer.flush() {
+        error!(
+          "[TMPFS] Failed to push final local changes for {} | {e:#}",
+          options.name
+        );
+      }
     }
   }
   if options.clear_on_shutdown {

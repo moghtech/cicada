@@ -34,6 +34,17 @@ pub const WS_PROTOCOL: u32 = 1;
 /// is not the one core speaks.
 pub const WS_CLOSE_PROTOCOL_MISMATCH: u16 = 4001;
 
+/// Maximum size of a single websocket message (and of a single
+/// frame within it), applied by both ends, ie Core's upgrade config
+/// and the device's connector. Anything larger closes the
+/// connection, so a device never lets one oversized request kill
+/// the link. It refuses to send it in the first place.
+///
+/// Deliberately generous (the HTTP api caps bodies far lower); it
+/// is a backstop against a single frame exhausting memory, not a
+/// content policy.
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Frames sent by the device to Core. The first frame after the
 /// upgrade must be [Hello](Self::Hello).
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -3,6 +3,7 @@ use std::{path::PathBuf, sync::OnceLock};
 use anyhow::Context as _;
 use mogh_pki::{RotatableKeyPair, SpkiPublicKey};
 use serde::{Deserialize, Deserializer};
+use tracing::warn;
 
 /// The loader's configuration, read from the environment (the
 /// `CICADA_...` variables) on the first [crate::load] /
@@ -14,8 +15,16 @@ use serde::{Deserialize, Deserializer};
 #[derive(Debug, Deserialize)]
 #[non_exhaustive]
 pub struct Env {
-  /// Address of Cicada Core
+  /// Address of Cicada Core. Required, either under this name or
+  /// its alias `CICADA_ADDRESS` (see [Env::core_address]).
+  #[serde(default)]
   pub cicada_core_address: String,
+  /// Alias of `CICADA_CORE_ADDRESS`, the same one periphery
+  /// accepts. Merged by [Env::core_address], not by a serde alias:
+  /// with an alias, envy fails to parse the environment when both
+  /// variables are set.
+  #[serde(default)]
+  pub cicada_address: String,
   /// Allow the loader to connect to Core
   /// without validating the Core certs
   #[serde(default)]
@@ -61,6 +70,31 @@ pub struct Env {
   /// The device must be granted them by policy. Default: none.
   #[serde(default, deserialize_with = "deserialize_list")]
   pub cicada_environments: Vec<String>,
+}
+
+impl Env {
+  /// The configured Core address: `CICADA_CORE_ADDRESS`, or its
+  /// alias `CICADA_ADDRESS`. When both are set the canonical one
+  /// wins and the other is reported, rather than failing the load
+  /// over a duplicate.
+  pub fn core_address(&self) -> anyhow::Result<&str> {
+    match (
+      self.cicada_core_address.trim(),
+      self.cicada_address.trim(),
+    ) {
+      ("", "") => Err(anyhow::anyhow!(
+        "CICADA_CORE_ADDRESS is not set (alias: CICADA_ADDRESS)"
+      )),
+      (canonical, "") => Ok(canonical),
+      ("", alias) => Ok(alias),
+      (canonical, alias) => {
+        warn!(
+          "Both CICADA_CORE_ADDRESS and CICADA_ADDRESS are set | using CICADA_CORE_ADDRESS ({canonical}), ignoring {alias}"
+        );
+        Ok(canonical)
+      }
+    }
+  }
 }
 
 fn default_private_key() -> String {
@@ -145,6 +179,51 @@ mod tests {
     assert_eq!(split_list("base, prod,"), ["base", "prod"]);
     assert!(split_list("").is_empty());
     assert!(split_list(" , ").is_empty());
+  }
+
+  #[test]
+  fn core_address_accepts_the_alias() {
+    let env = |vars: &[(&str, &str)]| {
+      envy::from_iter::<_, Env>(
+        vars
+          .iter()
+          .map(|(k, v)| (k.to_string(), v.to_string()))
+          .collect::<Vec<_>>(),
+      )
+      .unwrap()
+    };
+    // Canonical alone.
+    assert_eq!(
+      env(&[(
+        "CICADA_CORE_ADDRESS",
+        "https://canonical.example.com"
+      )])
+      .core_address()
+      .unwrap(),
+      "https://canonical.example.com"
+    );
+    // Alias alone.
+    assert_eq!(
+      env(&[("CICADA_ADDRESS", "https://alias.example.com")])
+        .core_address()
+        .unwrap(),
+      "https://alias.example.com"
+    );
+    // Both: the canonical one wins, and nothing panics (envy used
+    // to fail parsing the whole environment over the duplicate).
+    assert_eq!(
+      env(&[
+        ("CICADA_CORE_ADDRESS", "https://canonical.example.com"),
+        ("CICADA_ADDRESS", "https://alias.example.com"),
+      ])
+      .core_address()
+      .unwrap(),
+      "https://canonical.example.com"
+    );
+    // Neither: a clear error, naming both variables.
+    let err = env(&[]).core_address().unwrap_err().to_string();
+    assert!(err.contains("CICADA_CORE_ADDRESS"), "{err}");
+    assert!(err.contains("CICADA_ADDRESS"), "{err}");
   }
 
   #[test]

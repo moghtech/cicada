@@ -21,7 +21,7 @@ CICADA_FILESYSTEMS="app1|env=base,prod; app2|mount=/custom/app2"
 
 ## Spec parameters
 
-A spec starts with the filesystem **name or id**, followed by `|`-separated `key=value` parameters in any order.
+A spec starts with the filesystem **name or id**, followed by `|`-separated `key=value` parameters in any order. Values that name a fixed choice (`kind=`, `transport=`, the booleans) are matched case-insensitively, so `kind=FUSE` is `kind=fuse`. Giving the same key twice is not an error: the last occurrence wins and Periphery warns about the ones it dropped.
 
 | Parameter | Aliases | Default | Meaning |
 |---|---|---|---|
@@ -38,7 +38,9 @@ A spec starts with the filesystem **name or id**, followed by `|`-separated `key
 | `transport=` | `websocket` for `ws` | `default_transport` (`ws`) | `ws` or `http`: which transport this mount's Core requests ride. See [Device connection](./setup/connect-devices.mdx#device-connection). |
 | `clear=` | | `true` | Clear tmpfs contents (truncate files) on Periphery shutdown. |
 
-Mountpoint resolution: with no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `path=` is given, its last component is appended — `netbird|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`.
+Mountpoint resolution: with no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `path=` is given, its last component is appended — `netbird|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. That only works if the filesystem's name is a single path component, so a name containing `/` (or one that is `.` / `..`) makes Periphery refuse the spec instead of mounting somewhere unexpected — Core [refuses such names](./ecosystem/api.md#name-rules) when they are written, so this can only surface on a filesystem named before that check existed. An empty `mount=` is refused for the same reason, as is a mountpoint that *is* `default_mount_root` or an ancestor of it: Periphery owns and clears what it mounts, and the root is shared with every other mount (and possibly other agents).
+
+Mounts may not nest either: when one mount's effective mountpoint sits inside — or is equal to — another's, the second one is refused with an error naming both. A refused mount is one Periphery has **given up** on: the remaining mounts come up and keep syncing, but the [ready marker](./setup/connect-devices.mdx) is withheld, so the container healthcheck stays unhealthy (and `auto_shutdown` never fires) until the spec is fixed — a configured file that will never appear is not a healthy device; the log line is where to look. The common trigger is an upgrade: [environment file mounts](#environment-file-mounts) used to default to `$default_mount_root/<names>.env` — a file directly in the root — and now default to `$default_mount_root/<names>/.env`, a directory that collides with a filesystem mount of the same name. The warning names that old default, so setting `mount=<names>.env` explicitly restores the previous layout.
 
 ## Tmpfs mounts
 
@@ -61,7 +63,9 @@ Periphery never removes anything under `default_mount_root` it is not currently 
 
 ### Writable mounts
 
-With `rw=true`, local changes are pushed back to Cicada on each sync — turning a mount into an editing surface for the filesystem. Periphery watches writable mounts for local changes (inotify), so an edit triggers a sync immediately and typically reaches Cicada within a second; the `sync` interval remains the safety net if the watch cannot be established (e.g. inotify watch limits — Periphery logs a warning in that case). If a file changed both locally and in Cicada between syncs, the Cicada version wins. Writable mounts always operate on raw templates: `rw=true` cannot be combined with `interpolated=true`, since syncing back resolved files would leak secret values into the source templates.
+With `rw=true`, local changes are pushed back to Cicada on each sync — turning a mount into an editing surface for the filesystem. A sync never undoes an edit made while it was running: contents are only rewritten when Cicada's version differs from the one the device last synced, and nothing is removed that the sync did not plan to remove; if anything changed locally meanwhile, the mount syncs again straight away. Periphery watches writable mounts for local changes (inotify), so an edit triggers a sync immediately and typically reaches Cicada within a second; the `sync` interval remains the safety net if the watch cannot be established (e.g. inotify watch limits — Periphery logs a warning in that case). If a file changed both locally and in Cicada between syncs, the Cicada version wins. Writable mounts always operate on raw templates: `rw=true` cannot be combined with `interpolated=true`, since syncing back resolved files would leak secret values into the source templates.
+
+The [device websocket](./setup/connect-devices.mdx#device-connection) caps a single message at **64 MiB**, the same limit on both ends. A local file whose push would exceed it is skipped with a warning and stays local rather than taking the connection down with it — the rest of the mount keeps syncing. Files that big belong outside a config filesystem anyway.
 
 ## FUSE mounts
 

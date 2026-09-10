@@ -47,6 +47,29 @@ pub fn core_public_key() -> Option<&'static SpkiPublicKey> {
     .as_ref()
 }
 
+/// The configured filesystem specs, empty entries dropped: a blank
+/// line or a trailing `;` in `CICADA_FILESYSTEMS`, or an empty
+/// string left in the TOML array, is not a mount. It must neither
+/// warn on every start nor withhold the ready marker (which counts
+/// specs, see [crate::ready::init]).
+pub fn filesystem_specs() -> impl Iterator<Item = &'static str> {
+  non_empty(&periphery_config().filesystems)
+}
+
+/// See [filesystem_specs].
+pub fn environment_specs() -> impl Iterator<Item = &'static str> {
+  non_empty(&periphery_config().environments)
+}
+
+fn non_empty(
+  specs: &'static [String],
+) -> impl Iterator<Item = &'static str> {
+  specs
+    .iter()
+    .map(|spec| spec.trim())
+    .filter(|spec| !spec.is_empty())
+}
+
 static FILESYSTEM_MOUNT_OPTIONS: OnceLock<
   Vec<FilesystemMountOptions>,
 > = OnceLock::new();
@@ -71,7 +94,7 @@ pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
     .get_or_init(|| {
       // No filesystem mounts: nothing to resolve, never list
       // (env-file-only configs must not wait on this).
-      if periphery_config().filesystems.is_empty() {
+      if filesystem_specs().next().is_none() {
         return Vec::new();
       }
       let transport = if crate::options::any_ws_transport() {
@@ -103,9 +126,7 @@ pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
           }
         }
       };
-      periphery_config()
-        .filesystems
-        .iter()
+      filesystem_specs()
         .flat_map(|filesystem_spec| {
           FilesystemMountOptions::parse(filesystem_spec, &filesystems)
             .inspect_err(|e| warn!("Failed to parse options from filesystem spec: '{filesystem_spec}' | {e:#}"))
@@ -134,9 +155,7 @@ pub fn environment_mount_options()
   > = OnceLock::new();
   ENVIRONMENT_MOUNT_OPTIONS
     .get_or_init(|| {
-      periphery_config()
-        .environments
-        .iter()
+      environment_specs()
         .flat_map(|environment_spec| {
           EnvironmentMountOptions::parse(environment_spec)
             .inspect_err(|e| warn!("Failed to parse options from environment spec: '{environment_spec}' | {e:#}"))
@@ -188,9 +207,11 @@ pub fn periphery_config() -> &'static PeripheryConfig {
     };
 
     PeripheryConfig {
-      core_address: env
-        .cicada_core_address
-        .unwrap_or(config.core_address),
+      core_address: core_address_from_env(
+        env.cicada_core_address,
+        env.cicada_address,
+      )
+      .unwrap_or(config.core_address),
       core_tls_insecure_skip_verify: env
         .cicada_core_tls_insecure_skip_verify
         .unwrap_or(config.core_tls_insecure_skip_verify),
@@ -225,9 +246,11 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       device_name: env
         .cicada_device_name
         .unwrap_or(config.device_name),
-      device_cidr_whitelist: env
-        .cicada_device_cidr_whitelist
-        .unwrap_or(config.device_cidr_whitelist),
+      device_cidr_whitelist: normalize_cidr_whitelist(
+        env
+          .cicada_device_cidr_whitelist
+          .unwrap_or(config.device_cidr_whitelist),
+      ),
       core_public_key: env
         .cicada_core_public_key
         .unwrap_or(config.core_public_key),
@@ -293,4 +316,92 @@ pub fn periphery_config() -> &'static PeripheryConfig {
         .unwrap_or(config.unsafe_unsanitized_startup_config),
     }
   })
+}
+
+/// `CICADA_CORE_ADDRESS`, or its documented alias
+/// `CICADA_ADDRESS` (the shorter name the compose examples use).
+/// With both set the canonical one wins, with a warning: they are
+/// merged here rather than through a serde alias because envy
+/// fails the whole environment ("duplicate field") when both are
+/// present (a panic before logging is even initialized).
+fn core_address_from_env(
+  canonical: Option<String>,
+  alias: Option<String>,
+) -> Option<String> {
+  match (canonical, alias) {
+    (Some(canonical), Some(alias)) => {
+      // Before logger init: printed like the other startup notes.
+      println!(
+        "{}: Both CICADA_CORE_ADDRESS and CICADA_ADDRESS are set, using CICADA_CORE_ADDRESS ({canonical}) and ignoring CICADA_ADDRESS ({alias})",
+        "WARN".yellow(),
+      );
+      Some(canonical)
+    }
+    (Some(canonical), None) => Some(canonical),
+    (None, Some(alias)) => Some(alias),
+    (None, None) => None,
+  }
+}
+
+/// Trims the configured device whitelist and drops empty entries:
+/// `CICADA_DEVICE_CIDR_WHITELIST="10.0.0.0/8, "` (a trailing comma,
+/// or a stray space) is a list of one range, not an invalid entry
+/// that makes Core refuse the onboarding request forever.
+fn normalize_cidr_whitelist(whitelist: Vec<String>) -> Vec<String> {
+  whitelist
+    .into_iter()
+    .map(|entry| entry.trim().to_string())
+    .filter(|entry| !entry.is_empty())
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn core_address_env_alias_merges_without_panicking() {
+    let address = |canonical: Option<&str>, alias: Option<&str>| {
+      core_address_from_env(
+        canonical.map(String::from),
+        alias.map(String::from),
+      )
+    };
+    // Alias alone (what the compose files set).
+    assert_eq!(
+      address(None, Some("https://alias.example.com")).as_deref(),
+      Some("https://alias.example.com")
+    );
+    // Canonical alone.
+    assert_eq!(
+      address(Some("https://core.example.com"), None).as_deref(),
+      Some("https://core.example.com")
+    );
+    // Both: canonical wins, and nothing panics (envy used to fail
+    // parsing the environment over the duplicate field).
+    assert_eq!(
+      address(
+        Some("https://core.example.com"),
+        Some("https://alias.example.com")
+      )
+      .as_deref(),
+      Some("https://core.example.com")
+    );
+    // Neither: the config file value applies.
+    assert_eq!(address(None, None), None);
+  }
+
+  #[test]
+  fn cidr_whitelist_entries_are_trimmed_and_empties_dropped() {
+    assert_eq!(
+      normalize_cidr_whitelist(vec![
+        "10.0.0.0/8".into(),
+        " 192.168.0.1 ".into(),
+        " ".into(),
+        String::new(),
+      ]),
+      vec!["10.0.0.0/8".to_string(), "192.168.0.1".to_string()]
+    );
+    assert!(normalize_cidr_whitelist(Vec::new()).is_empty());
+  }
 }

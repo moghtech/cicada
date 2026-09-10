@@ -7,7 +7,9 @@ use std::{
 };
 
 use anyhow::Context as _;
-use cicada_client::CicadaClient;
+use cicada_client::{
+  CicadaClient, entities::config::periphery::PeripheryConfig,
+};
 use tracing::Instrument;
 
 use crate::config::{
@@ -155,7 +157,7 @@ fn validate_core_address(address: &str) -> anyhow::Result<()> {
   let address = address.trim();
   if address.is_empty() {
     anyhow::bail!(
-      "core_address is not configured (set `core_address` in the periphery config or CICADA_CORE_ADDRESS)"
+      "core_address is not configured (set `core_address` in the periphery config, or CICADA_CORE_ADDRESS / its alias CICADA_ADDRESS)"
     );
   }
   let normalized = cicada_client::http_address(address);
@@ -247,7 +249,7 @@ async fn main() -> anyhow::Result<()> {
       tokio::task::spawn_blocking(filesystem::unmount_all).await?;
       // Tmpfs mounts push pending rw changes to Core and clear
       // themselves during this wait, so allow for a few requests.
-      match tokio::time::timeout(Duration::from_secs(15), &mut app).await {
+      match tokio::time::timeout(shutdown_budget(config), &mut app).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(e))) => {
           warn!("App exited with error during shutdown | {e:#}")
@@ -256,16 +258,30 @@ async fn main() -> anyhow::Result<()> {
         Err(_) => {
           // Blocking threads (a FUSE session, a sync mid request) can
           // outlive the timeout, and dropping the runtime would wait
-          // on them indefinitely. Unmounting is done, so just exit.
+          // on them indefinitely. Unmounting is done, so exit
+          // after taking the secrets out of the tmpfs, which
+          // outlives this process.
           warn!(
-            "Timed out waiting for filesystems to stop, exiting | tmpfs contents may not have been cleared"
+            "Timed out waiting for filesystems to stop | clearing mount contents and exiting"
           );
+          tokio::task::block_in_place(mount::clear_all);
           std::process::exit(1);
         }
       }
       Ok(())
     },
   }
+}
+
+/// How long shutdown waits for the mounts to push their final
+/// changes and clear themselves. Each mount may need a couple of
+/// Core requests, so the budget follows the configured request
+/// timeout rather than sitting at a fixed 15s that a long timeout
+/// (or an unresponsive Core) blows through with the tmpfs still
+/// full.
+fn shutdown_budget(config: &PeripheryConfig) -> Duration {
+  Duration::from_secs(15)
+    .max(Duration::from_secs(config.core_request_timeout_secs) * 2)
 }
 
 #[cfg(test)]
@@ -290,6 +306,64 @@ mod tests {
     );
     assert!(auto_shutdown_duration("1x").is_err());
     assert!(auto_shutdown_duration("soon").is_err());
+  }
+
+  #[test]
+  fn shutdown_budget_follows_the_request_timeout() {
+    let budget = |secs| {
+      shutdown_budget(&PeripheryConfig {
+        core_request_timeout_secs: secs,
+        ..Default::default()
+      })
+    };
+    // Floor: enough for a couple of quick requests either way.
+    assert_eq!(budget(5), Duration::from_secs(15));
+    assert_eq!(budget(10), Duration::from_secs(20));
+    // A long request timeout must not blow the budget.
+    assert_eq!(budget(60), Duration::from_secs(120));
+  }
+
+  /// The auto shutdown timer only starts once every mount reported
+  /// ready, so a slow first sync never eats the window the
+  /// consuming app gets. READY is process global (one marker per
+  /// periphery), so this is one test.
+  #[tokio::test]
+  async fn auto_shutdown_waits_for_readiness() {
+    let pending = |duration| async move {
+      tokio::time::timeout(
+        Duration::from_millis(100),
+        auto_shutdown_after(duration),
+      )
+      .await
+      .is_err()
+    };
+    // Disabled: never fires, whatever readiness does.
+    assert!(pending(None).await);
+    // Enabled, but no mount has reported ready yet.
+    assert!(pending(Some(Duration::ZERO)).await);
+
+    // One mount, reporting ready: wait_ready resolves (whether or
+    // not the marker file itself could be written).
+    ready::init(1);
+    let token = ready::Token::new("test mount".to_string());
+    assert!(pending(Some(Duration::ZERO)).await);
+    token.ready();
+    tokio::time::timeout(
+      Duration::from_millis(100),
+      ready::wait_ready(),
+    )
+    .await
+    .expect("wait_ready should resolve once every mount is ready");
+
+    // And the delay is counted from there.
+    let start = std::time::Instant::now();
+    tokio::time::timeout(
+      Duration::from_secs(5),
+      auto_shutdown_after(Some(Duration::from_millis(50))),
+    )
+    .await
+    .expect("auto shutdown should fire after the delay");
+    assert!(start.elapsed() >= Duration::from_millis(50));
   }
 
   #[test]
