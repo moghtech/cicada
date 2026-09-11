@@ -65,18 +65,6 @@ export function useOmniSearch(): {
             onClick: () => nav("/"),
           },
           {
-            id: "Filesystems",
-            label: "Filesystems",
-            leftSection: <ICONS.Filesystem size="1.3rem" />,
-            onClick: () => nav("/filesystems"),
-          },
-          {
-            id: "File Providers",
-            label: "File Providers",
-            leftSection: <ICONS.FilesystemProvider size="1.3rem" />,
-            onClick: () => nav("/filesystems?tab=providers"),
-          },
-          {
             id: "Environments",
             label: "Environments",
             leftSection: <ICONS.Environment size="1.3rem" />,
@@ -89,6 +77,18 @@ export function useOmniSearch(): {
             onClick: () => nav("/environments?tab=providers"),
           },
           {
+            id: "Filesystems",
+            label: "Filesystems",
+            leftSection: <ICONS.Filesystem size="1.3rem" />,
+            onClick: () => nav("/filesystems"),
+          },
+          {
+            id: "File Providers",
+            label: "File Providers",
+            leftSection: <ICONS.FilesystemProvider size="1.3rem" />,
+            onClick: () => nav("/filesystems?tab=providers"),
+          },
+          {
             id: "Encryption",
             label: "Encryption Keys",
             leftSection: <ICONS.EncryptionKey size="1.3rem" />,
@@ -99,12 +99,6 @@ export function useOmniSearch(): {
             label: "Key Providers",
             leftSection: <ICONS.KeyProvider size="1.3rem" />,
             onClick: () => nav("/encryption-keys?tab=providers"),
-          },
-          isAdmin && {
-            id: "Access",
-            label: "Access",
-            leftSection: <ICONS.Access size="1.3rem" />,
-            onClick: () => nav("/access"),
           },
           isAdmin && {
             id: "Users",
