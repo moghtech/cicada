@@ -323,7 +323,11 @@ logging.stdio = "standard"
 logging.timestamps = true
 
 ## Optionally specify a opentelemetry otlp endpoint to send traces to.
-## Example: http://localhost:4317
+## Periphery sends the trace context of its sync passes along with
+## its Core requests, so with an endpoint configured on Core as well,
+## a pass and Core's handling of its requests form one trace.
+## The full OTLP/HTTP traces url, used as given.
+## Example: http://localhost:4318/v1/traces
 ## Env: CICADA_LOGGING_OTLP_ENDPOINT
 logging.otlp_endpoint = ""
 

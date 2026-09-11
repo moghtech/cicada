@@ -31,6 +31,7 @@ pub(super) fn scan_local_file(
 /// Everything below the mount root, read through descriptors so a
 /// symlink planted by the mount user (to `/etc/shadow`, say) is
 /// never followed — and so never pushed to Cicada as an "edit".
+#[instrument("TmpfsScanLocal", skip_all)]
 pub(super) fn scan_local(
   root: &Dir,
 ) -> anyhow::Result<HashMap<PathBuf, Node>> {
@@ -116,6 +117,16 @@ pub(super) enum Op {
 /// base. Returns the operations which bring Cicada up to date with
 /// local changes. Creates / updates come parents first, deletes come
 /// children first.
+#[instrument(
+  "TmpfsPlan",
+  skip_all,
+  fields(
+    base = base.len(),
+    local = local.len(),
+    remote = remote.nodes.len(),
+    ops = tracing::field::Empty,
+  )
+)]
 pub(super) fn plan(
   base: &HashMap<PathBuf, RemoteNode>,
   local: &HashMap<PathBuf, Node>,
@@ -188,6 +199,7 @@ pub(super) fn plan(
   // Children before parents
   deletes.reverse();
   ops.extend(deletes);
+  tracing::Span::current().record("ops", ops.len());
   ops
 }
 

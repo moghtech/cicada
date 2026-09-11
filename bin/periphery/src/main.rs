@@ -106,12 +106,12 @@ async fn app() -> anyhow::Result<()> {
     // default (transport=http mounts aside), and it carries
     // liveness + pushed change wakes either way. The supervisor
     // onboards the device on 401 and reconnects with backoff for
-    // the process lifetime.
+    // the process lifetime, and spans its own attempts and
+    // connections: a span over the whole of it would never close,
+    // and so never export.
     ws::init();
     ws::seed_mounts(options::preliminary_mount_infos());
-    tokio::spawn(
-      ws::supervisor().instrument(info_span!("CoreConnection")),
-    );
+    tokio::spawn(ws::supervisor());
 
     if options::any_ws_transport() {
       // Mounting needs the link (mount resolution lists

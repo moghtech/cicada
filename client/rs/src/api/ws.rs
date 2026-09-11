@@ -110,6 +110,13 @@ pub struct WsRequest {
   pub id: u64,
   /// The `{ type, params }` request body.
   pub request: Value,
+  /// The W3C `traceparent` of the span the device issued the
+  /// request under, when the device exports traces (see
+  /// `mogh_logger::current_traceparent`): Core parents its request
+  /// span under it, so both ends land in one trace. Optional on
+  /// the wire, older peers send none.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub traceparent: Option<String>,
 }
 
 /// The answer to one [WsRequest]. `status` / `body` mirror the

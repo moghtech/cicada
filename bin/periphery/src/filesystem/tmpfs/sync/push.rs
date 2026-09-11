@@ -52,6 +52,11 @@ fn fits_in_one_message(rel: &Path, request: &impl Serialize) -> bool {
   false
 }
 
+#[instrument(
+  "TmpfsPush",
+  skip_all,
+  fields(filesystem = options.name, ops = ops.len())
+)]
 pub(super) fn execute(
   options: &FilesystemMountOptions,
   remote: &RemoteTree,

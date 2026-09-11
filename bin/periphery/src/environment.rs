@@ -104,7 +104,15 @@ pub fn mount(
 
   let mut cache = Cache::default();
   crate::mount::run_sync_loop(
-    &format!("[ENV] {} {}", options.format.title(), options.name),
+    crate::mount::SyncLabel {
+      desc: &format!(
+        "[ENV] {} {}",
+        options.format.title(),
+        options.name
+      ),
+      kind: options.format.label(),
+      name: &options.name,
+    },
     options.transport,
     options.sync_interval,
     &trigger,
@@ -131,6 +139,11 @@ pub fn mount(
 /// place (like tmpfs filesystem mounts). Also called on the
 /// shutdown-budget path (see [crate::mount::clear_all]), so it is
 /// safe to run twice.
+#[instrument(
+  "EnvironmentClear",
+  skip_all,
+  fields(environment = options.name)
+)]
 pub fn clear(options: &EnvironmentMountOptions) {
   info!("[ENV] Clearing contents of {:?}", options.local_mountpoint);
   let result = match options.format {
@@ -160,6 +173,11 @@ pub fn clear(options: &EnvironmentMountOptions) {
 /// cleared. Unlike single file filesystem targets, a target outside
 /// a tmpfs is allowed (it may deliberately be placed on disk), but
 /// it is flagged: secrets are then written to persistent storage.
+#[instrument(
+  "EnvironmentEnsureTarget",
+  skip_all,
+  fields(environment = options.name)
+)]
 fn ensure_target(
   options: &EnvironmentMountOptions,
 ) -> anyhow::Result<()> {
@@ -311,6 +329,15 @@ fn sync(
 }
 
 /// Fetches the mount's contents from Core in the configured layout.
+#[instrument(
+  "EnvironmentFetch",
+  skip_all,
+  fields(
+    environment = options.name,
+    format = ?options.format,
+    environments = options.environments.join(","),
+  )
+)]
 fn fetch(
   options: &EnvironmentMountOptions,
 ) -> anyhow::Result<Content> {

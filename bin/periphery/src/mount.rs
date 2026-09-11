@@ -96,19 +96,28 @@ impl Mount {
   }
 }
 
+/// How a sync loop names itself: `desc` prefixes its logs (eg.
+/// `[TMPFS] Filesystem app`), `kind` and `name` field the span of
+/// each pass.
+pub struct SyncLabel<'a> {
+  pub desc: &'a str,
+  pub kind: &'static str,
+  pub name: &'a str,
+}
+
 /// Drives one mount's sync loop until shutdown: sync, then sleep
 /// until a pushed change event (debounced into one sync) or the
 /// reconcile interval. Shared by tmpfs filesystem mounts and
-/// environment file mounts; `desc` labels their logs (eg.
-/// `[TMPFS] Filesystem app`). `on_synced` runs after every
-/// successful sync, the first of which also reports ready.
+/// environment file mounts, see [SyncLabel]. `on_synced` runs
+/// after every successful sync, the first of which also reports
+/// ready.
 ///
 /// Fails out only while the FIRST sync has not succeeded: until
 /// then the target may be missing or empty, so the caller's
 /// backoff loop handles the error instead of exposing the target
 /// for a full sync interval.
 pub fn run_sync_loop(
-  desc: &str,
+  SyncLabel { desc, kind, name }: SyncLabel<'_>,
   transport: crate::options::Transport,
   sync_interval: Duration,
   trigger: &crate::ws::MountTrigger,
@@ -117,16 +126,50 @@ pub fn run_sync_loop(
   mut on_synced: impl FnMut(),
 ) -> anyhow::Result<()> {
   let mut synced = false;
+  // Why the pass runs: the first at startup, then the trigger's
+  // wake (a change event, the reconcile interval), or the short
+  // wait after a failure.
+  let mut wake = "startup";
   loop {
     if crate::should_shutdown() {
       break;
     }
 
+    // One span per sync pass, the unit of work worth tracing on a
+    // device: how long a mount takes to sync, how often and why,
+    // whether it failed. The phases (fetch, plan, push, apply,
+    // write) nest under it, and the Core requests the pass makes
+    // carry its trace context, so Core's own spans join it. Scoped
+    // to the pass: the wait below must not count into it.
+    let result = {
+      let span = info_span!(
+        "MountSync",
+        kind,
+        mount = name,
+        transport = ?transport,
+        wake,
+        otel.status_code = tracing::field::Empty,
+        otel.status_description = tracing::field::Empty,
+      );
+      let result = span.in_scope(&mut sync);
+      if let Err(e) = &result {
+        // The exporter maps these onto the span status. The
+        // description last: it carries the error status too, and
+        // recording the code afterwards would blank it again.
+        span.record("otel.status_code", "ERROR");
+        span.record(
+          "otel.status_description",
+          format!("{e:#}").as_str(),
+        );
+      }
+      result
+    };
+
     // A failure while connected retries soon rather than leaving
     // the target stale for the full reconcile interval; a
     // disconnection instead waits for the reconnect wake.
     let mut retry_soon = false;
-    if let Err(e) = sync() {
+    if let Err(e) = result {
       if !synced {
         return Err(e);
       }
@@ -153,22 +196,25 @@ pub fn run_sync_loop(
     } else {
       sync_interval
     };
-    match trigger.wait(max_wait) {
+    wake = match trigger.wait(max_wait) {
       crate::ws::WakeReason::Shutdown => break,
       crate::ws::WakeReason::Triggered => {
         // Let a burst of events settle, then collapse it into
         // this one sync.
         crate::sleep_unless_shutdown(crate::ws::sync_debounce());
         trigger.clear();
+        "triggered"
       }
-      crate::ws::WakeReason::Timeout => {}
-    }
+      crate::ws::WakeReason::Timeout if retry_soon => "retry",
+      crate::ws::WakeReason::Timeout => "timeout",
+    };
   }
   Ok(())
 }
 
 /// Creates the default mount root if missing and applies the
 /// configured owner and permissions to it.
+#[instrument("EnsureMountRoot", skip_all)]
 fn ensure_mount_root(
   all_options: &[FilesystemMountOptions],
   environment_options: &[EnvironmentMountOptions],
@@ -649,6 +695,7 @@ pub async fn mounts() -> anyhow::Result<()> {
 /// the tiny risk of racing a mount thread still finishing its
 /// final push is accepted here. The process exits immediately
 /// after.
+#[instrument("ClearAllMounts")]
 pub fn clear_all() {
   let filesystem_options =
     crate::config::loaded_filesystem_mount_options()

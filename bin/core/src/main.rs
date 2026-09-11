@@ -77,17 +77,26 @@ async fn app() -> mogh_error::Result<()> {
         .instrument(info_span!("InitializeEncryptionKeys")),
     );
 
+    // The loops below run for the process lifetime, and their
+    // spans with them: log context only, never exported (a span
+    // exports once it closes). They are roots rather than children
+    // of the startup span, since a span also closes only once
+    // every child of it has — as children they would keep
+    // CoreStartup open, and unexported, forever.
+
     // Sync filesystem providers whose poll interval elapses.
     tokio::spawn(
-      crate::filesystem_providers::poll_loop()
-        .instrument(info_span!("FilesystemProviderSync")),
+      crate::filesystem_providers::poll_loop().instrument(
+        info_span!(parent: None, "FilesystemProviderSync"),
+      ),
     );
 
     // Flush connected devices' in-memory last_seen to the
     // database periodically.
     tokio::spawn(
-      crate::ws::registry::flush_last_seen_loop()
-        .instrument(info_span!("DeviceLastSeenFlush")),
+      crate::ws::registry::flush_last_seen_loop().instrument(
+        info_span!(parent: None, "DeviceLastSeenFlush"),
+      ),
     );
 
     // Prune audit log records past the retention window, once now
@@ -97,7 +106,7 @@ async fn app() -> mogh_error::Result<()> {
         crate::api::audit::prune_loop(
           config.audit_log_retention_days,
         )
-        .instrument(info_span!("AuditLogPrune")),
+        .instrument(info_span!(parent: None, "AuditLogPrune")),
       );
     }
 

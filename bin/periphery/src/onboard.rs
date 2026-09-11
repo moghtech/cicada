@@ -118,6 +118,11 @@ pub async fn ensure_onboarded_http() -> anyhow::Result<()> {
 /// Called by the websocket supervisor when the upgrade came back
 /// UNAUTHORIZED — the signal that the device is not (or no longer)
 /// known and enabled. Blocking.
+#[instrument(
+  "OnboardDevice",
+  skip_all,
+  fields(device = periphery_config().device_name)
+)]
 pub fn onboard_device() -> anyhow::Result<()> {
   info!("Attempting onboarding...");
 

@@ -104,6 +104,8 @@ pretty_startup_config = true  # multi-line startup config log
 
 Both Core and Periphery log their (sanitized) resolved config on startup — useful for verifying what actually got loaded. `unsafe_unsanitized_startup_config = true` logs it unredacted; never leave that on.
 
+With `logging.otlp_endpoint` set on both Core and Periphery, their traces join up: Periphery spans each sync pass of a mount (and each connection attempt), sends the W3C `traceparent` of that span along with the Core requests the pass makes, and Core parents its own spans for those requests under it — so one trace shows a mount syncing end to end, from the device's fetch through Core's handling of every request. Periphery also propagates the context over the [http transport](./connect-devices.mdx#http-transport-fallback) via the standard header. Core's write api spans carry the operator and the addressed resource, never secret material.
+
 ## Audit logs
 
 The [audit trail](../audit-logs.md) works out of the box. Two knobs: `audit_log_retention_days` (default `90`, `0` keeps records forever) sets how long records are kept before a background task prunes them, in hourly batched passes; `audit_read_dedupe_disabled = true` records every content read as its own row instead of collapsing repeated reads within a one hour window into one record with a count.

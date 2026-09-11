@@ -14,6 +14,7 @@ use super::sync::{Dir, truncate_file};
 ///
 /// Does nothing if the path is not on a tmpfs: nothing was ever
 /// written there, and a regular directory must not be emptied.
+#[instrument("TmpfsClear", skip_all, fields(mountpoint = ?mountpoint))]
 pub fn clear(mountpoint: &Path) {
   match super::is_on_tmpfs(mountpoint) {
     Ok(true) => {}

@@ -215,6 +215,11 @@ fn fetch_file(
   Ok(node)
 }
 
+#[instrument(
+  "TmpfsFetch",
+  skip_all,
+  fields(filesystem = options.name)
+)]
 pub(super) fn fetch(
   options: &FilesystemMountOptions,
   cache: &mut ContentCache,

@@ -27,13 +27,20 @@ impl Api {
     T: Serialize + cicada_client::api::read::CicadaReadRequest,
     T::Response: DeserializeOwned,
   {
-    match self.transport {
+    // One (debug) span per Core request, for the round trip as
+    // the device sees it; Core's side of it joins as a child.
+    let span = debug_span!(
+      "CoreRequest",
+      request = T::req_type(),
+      transport = ?self.transport
+    );
+    span.in_scope(|| match self.transport {
       Transport::Ws => crate::ws::link().read(request),
       // try_cicada is a cheap static lookup after the first call;
       // it only fails while Core is unreachable before the public
       // key could be fetched, which reads as unreachable too.
       Transport::Http => crate::onboard::try_cicada()?.read(request),
-    }
+    })
   }
 
   pub fn write<T>(&self, request: T) -> anyhow::Result<T::Response>
@@ -41,10 +48,15 @@ impl Api {
     T: Serialize + cicada_client::api::write::CicadaWriteRequest,
     T::Response: DeserializeOwned,
   {
-    match self.transport {
+    let span = debug_span!(
+      "CoreRequest",
+      request = T::req_type(),
+      transport = ?self.transport
+    );
+    span.in_scope(|| match self.transport {
       Transport::Ws => crate::ws::link().write(request),
       Transport::Http => crate::onboard::try_cicada()?.write(request),
-    }
+    })
   }
 }
 

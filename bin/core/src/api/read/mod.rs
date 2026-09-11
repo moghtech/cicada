@@ -5,6 +5,7 @@ use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use strum::{Display, EnumDiscriminants};
+use tracing::Instrument as _;
 use typeshare::typeshare;
 use ulid::Ulid;
 
@@ -309,6 +310,7 @@ pub fn router() -> Router {
 async fn variant_handler(
   client: Extension<Client>,
   token: Option<Extension<TokenSession>>,
+  headers: axum::http::HeaderMap,
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<axum::response::Response> {
@@ -316,15 +318,32 @@ async fn variant_handler(
     "type": variant,
     "params": params,
   }))?;
-  handler(client, token, Json(req)).await
+  handler(client, token, headers, Json(req)).await
 }
 
 async fn handler(
   Extension(client): Extension<Client>,
   token: Option<Extension<TokenSession>>,
+  headers: axum::http::HeaderMap,
   Json(request): Json<ReadRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
-  dispatch(request, client, token.map(|Extension(token)| token)).await
+  // A request carrying its caller's trace context runs under a
+  // span joined to it, see [crate::api::request_span].
+  let span = crate::api::request_span(
+    crate::api::traceparent(&headers),
+    || {
+      let method: ReadRequestMethod = (&request).into();
+      info_span!(
+        parent: None,
+        "ReadRequest",
+        %method,
+        client = %client
+      )
+    },
+  );
+  dispatch(request, client, token.map(|Extension(token)| token))
+    .instrument(span)
+    .await
 }
 
 /// Transport-agnostic read dispatch: auditing and resolution for

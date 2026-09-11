@@ -37,6 +37,38 @@ struct Variant {
   variant: String,
 }
 
+/// The W3C `traceparent` an HTTP request carries, when the caller
+/// propagates its trace (a device exporting traces sends the span
+/// it issued the request under, see
+/// [mogh_logger::current_traceparent]). Nothing from the UI and
+/// api key callers.
+pub(crate) fn traceparent(
+  headers: &axum::http::HeaderMap,
+) -> Option<&str> {
+  headers
+    .get(cicada_client::TRACEPARENT_HEADER)
+    .and_then(|value| value.to_str().ok())
+}
+
+/// The span a request's dispatch runs under. With the caller's
+/// `traceparent`, the span `make` builds, parented under the remote
+/// context: the resolver span nests below it, and both ends land in
+/// one trace. Without one, no span of its own — the write
+/// resolvers' spans stay roots and reads stay bare, as before.
+pub(crate) fn request_span(
+  traceparent: Option<&str>,
+  make: impl FnOnce() -> tracing::Span,
+) -> tracing::Span {
+  match traceparent {
+    Some(traceparent) => {
+      let span = make();
+      mogh_logger::set_remote_parent(&span, traceparent);
+      span
+    }
+    None => tracing::Span::none(),
+  }
+}
+
 /// Buffers a response into its parts and body bytes, for callers
 /// that inspect or re-encode responses (create-id lifting, the
 /// device websocket's response frames). Response bodies here are

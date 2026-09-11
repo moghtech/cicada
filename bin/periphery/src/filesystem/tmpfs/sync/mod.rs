@@ -380,6 +380,11 @@ impl<'a> Syncer<'a> {
   /// Pushes local changes to Cicada without pulling anything back.
   /// Used on shutdown so rw edits made since the last sync are not
   /// lost when the tmpfs is cleared.
+  #[instrument(
+    "TmpfsFlush",
+    skip_all,
+    fields(filesystem = self.options.name)
+  )]
   pub fn flush(&mut self) -> anyhow::Result<()> {
     if !self.options.rw {
       return Ok(());

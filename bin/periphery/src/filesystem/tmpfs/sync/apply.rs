@@ -83,6 +83,11 @@ fn mkdir_p(
 /// Every path is resolved below `root` component by component, so
 /// a base entry (loaded from a file the mount user can replace) or
 /// a planted symlink cannot make a rename reach outside the mount.
+#[instrument(
+  "TmpfsApplyMoves",
+  skip_all,
+  fields(base = base.len(), remote = remote.nodes.len())
+)]
 pub(super) fn apply_moves(
   root: &Dir,
   base: &HashMap<PathBuf, RemoteNode>,
@@ -191,7 +196,23 @@ pub(super) fn apply_moves(
 /// while the sync was running is not in Cicada yet exactly because
 /// the push did not know about it, and deleting it would lose it.
 /// It is pushed on the next pass instead.
+#[instrument(
+  "TmpfsPrune",
+  skip_all,
+  fields(nodes = desired.len(), rw)
+)]
 pub(super) fn prune(
+  dir: &Dir,
+  rel_dir: &Path,
+  desired: &HashMap<PathBuf, RemoteNode>,
+  rw: bool,
+  scanned: Option<&HashMap<PathBuf, Node>>,
+) -> anyhow::Result<()> {
+  prune_dir(dir, rel_dir, desired, rw, scanned)
+}
+
+/// The recursive body of [prune], one call per directory.
+fn prune_dir(
   dir: &Dir,
   rel_dir: &Path,
   desired: &HashMap<PathBuf, RemoteNode>,
@@ -223,7 +244,7 @@ pub(super) fn prune(
         let child = dir
           .open_dir(Path::new(&name))
           .with_context(|| format!("Failed to open {rel:?}"))?;
-        prune(&child, &rel, desired, rw, scanned)?
+        prune_dir(&child, &rel, desired, rw, scanned)?
       }
       (Some(NodeKind::File), Kind::File) => {}
       // Appeared after the push was planned (symlinks and special
@@ -267,6 +288,11 @@ pub(super) fn prune(
 /// matched there, so writing could only revert an edit made since.
 /// A kept file is left entirely alone — its owner and mode are
 /// asserted again on the first sync that does write it.
+#[instrument(
+  "TmpfsApply",
+  skip_all,
+  fields(nodes = desired.len(), rw)
+)]
 pub(super) fn apply(
   root: &Dir,
   desired: &HashMap<PathBuf, RemoteNode>,

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 use strum::{Display, EnumDiscriminants};
+use tracing::Instrument as _;
 use typeshare::typeshare;
 use ulid::Ulid;
 
@@ -746,6 +747,7 @@ async fn variant_handler(
   ip: mogh_auth_server::request_ip::RequestIp,
   api_key: Option<Extension<ApiKeySession>>,
   token: Option<Extension<TokenSession>>,
+  headers: axum::http::HeaderMap,
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
 ) -> mogh_error::Result<axum::response::Response> {
@@ -753,7 +755,7 @@ async fn variant_handler(
     "type": variant,
     "params": params,
   }))?;
-  handler(client, ip, api_key, token, Json(req)).await
+  handler(client, ip, api_key, token, headers, Json(req)).await
 }
 
 async fn handler(
@@ -761,15 +763,33 @@ async fn handler(
   mogh_auth_server::request_ip::RequestIp(ip): mogh_auth_server::request_ip::RequestIp,
   api_key: Option<Extension<ApiKeySession>>,
   token: Option<Extension<TokenSession>>,
+  headers: axum::http::HeaderMap,
   Json(request): Json<WriteRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
-  let res = tokio::spawn(dispatch(
-    request,
-    client,
-    ip,
-    api_key.map(|Extension(api_key)| api_key),
-    token.map(|Extension(token)| token),
-  ))
+  // A request carrying its caller's trace context runs under a
+  // span joined to it, see [crate::api::request_span].
+  let span = crate::api::request_span(
+    crate::api::traceparent(&headers),
+    || {
+      let method: WriteRequestMethod = (&request).into();
+      info_span!(
+        parent: None,
+        "WriteRequest",
+        %method,
+        client = %client
+      )
+    },
+  );
+  let res = tokio::spawn(
+    dispatch(
+      request,
+      client,
+      ip,
+      api_key.map(|Extension(api_key)| api_key),
+      token.map(|Extension(token)| token),
+    )
+    .instrument(span),
+  )
   .await
   .context("failure in spawned task");
 

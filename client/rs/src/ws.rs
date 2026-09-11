@@ -426,6 +426,7 @@ impl WsConnection {
         "type": req_type,
         "params": request,
       }),
+      traceparent: crate::current_traceparent(),
     };
     let frame = if write {
       DeviceWsFrame::Write(frame)

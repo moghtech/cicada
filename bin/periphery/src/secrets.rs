@@ -17,6 +17,14 @@ use crate::options::Transport;
 /// volatile fingerprint can hold still while served values change
 /// (some mapping's remote state is not fingerprintable), so
 /// callers must fall back to reading contents every sync.
+#[instrument(
+  "EnvironmentsFingerprint",
+  skip_all,
+  fields(
+    transport = ?transport,
+    environments = environments.join(","),
+  )
+)]
 pub fn fingerprint(
   transport: Transport,
   environments: &[String],

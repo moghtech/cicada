@@ -41,6 +41,7 @@ pub fn mount(
 /// this process). Their final push and clear is done by their own
 /// mount thread once it observes shutdown, so nothing races the
 /// sync state here.
+#[instrument("UnmountAll")]
 pub fn unmount_all() {
   // If the mount options were never loaded, nothing was mounted.
   // Loading them here would also make a blocking request to Core.

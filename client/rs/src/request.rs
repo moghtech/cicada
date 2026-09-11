@@ -248,16 +248,23 @@ impl CicadaClient {
     .generate_signature()
     .context("Failed to generate request signature")?;
 
-    Ok(
-      self
-        .reqwest
-        .post(format!("{}{endpoint}", self.address))
-        .header("x-api-type", self.client_type.as_ref())
-        .header("x-api-signature", signature)
-        .header("x-api-timestamp", timestamp)
-        .header("content-type", "application/json")
-        .json(body),
-    )
+    let request = self
+      .reqwest
+      .post(format!("{}{endpoint}", self.address))
+      .header("x-api-type", self.client_type.as_ref())
+      .header("x-api-signature", signature)
+      .header("x-api-timestamp", timestamp)
+      .header("content-type", "application/json");
+    // The current span's trace context, when this process exports
+    // traces (see mogh_logger's trace context helpers): Core joins
+    // its handling of the request to the caller's trace.
+    let request = match crate::current_traceparent() {
+      Some(traceparent) => {
+        request.header(crate::TRACEPARENT_HEADER, traceparent)
+      }
+      None => request,
+    };
+    Ok(request.json(body))
   }
 
   #[cfg(not(feature = "blocking"))]

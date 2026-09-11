@@ -58,7 +58,11 @@ pub fn mount(
   let mut local_watch = watch::LocalWatch::new();
 
   crate::mount::run_sync_loop(
-    &format!("[TMPFS] Filesystem {}", options.name),
+    crate::mount::SyncLabel {
+      desc: &format!("[TMPFS] Filesystem {}", options.name),
+      kind: "tmpfs",
+      name: &options.name,
+    },
     options.transport,
     options.sync_interval,
     &trigger,

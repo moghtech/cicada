@@ -30,6 +30,7 @@ use cicada_client::{
   ws::{WsConnectOptions, WsConnection, WsDisconnected, WsPush},
 };
 use serde::{Serialize, de::DeserializeOwned};
+use tracing::Instrument as _;
 
 use crate::config::periphery_config;
 
@@ -244,6 +245,12 @@ fn hello_frame() -> WsHello {
 /// (onboarding on 401), serve until the connection dies, back
 /// off, reconnect. Spawned once at startup; exits only on
 /// [shutdown_link].
+///
+/// Spans: one `CoreConnect` per attempt (see [connect]), closed
+/// once its outcome is known, and one `CoreConnection` over each
+/// live connection, closed when it dies. Never one over the loop
+/// itself: a span that never closes never exports, and everything
+/// nested in it would point at a parent that never arrives.
 pub async fn supervisor() {
   let link = init();
   let config = periphery_config();
@@ -269,56 +276,53 @@ pub async fn supervisor() {
     Duration::from_secs(config.ws_reconnect_max_backoff_secs.max(1));
   let mut backoff = INITIAL_BACKOFF;
   let mut was_connected = false;
+  let mut attempt: u64 = 0;
 
   while !link_shutdown() {
-    // Building the client may fetch Core's public key over HTTP
-    // (bootstrap), so it fails while Core is unreachable.
-    let client =
-      match tokio::task::spawn_blocking(crate::onboard::try_cicada)
-        .await
-      {
-        Ok(Ok(client)) => client,
-        Ok(Err(e)) => {
-          warn!("Failed to initialize Cicada client | {e:#}");
-          backoff = sleep_backoff(backoff, max_backoff).await;
-          continue;
-        }
-        Err(e) => {
-          error!("Client init task failed | {e:?}");
-          backoff = sleep_backoff(backoff, max_backoff).await;
-          continue;
-        }
-      };
-
-    let hello = hello_frame();
-    let declared_mounts = hello.mounts.clone();
-    match client.connect_ws(hello, &options).await {
-      Ok((conn, push_rx)) => {
+    attempt += 1;
+    let connect_span =
+      info_span!("CoreConnect", attempt, reconnect = was_connected);
+    match connect(&options, was_connected)
+      .instrument(connect_span)
+      .await
+    {
+      Connect::Connected(conn, push_rx, declared_mounts) => {
         was_connected = true;
         let connected_at = Instant::now();
-        info!(
-          "Connected to Core websocket as device {}",
-          conn.welcome.device_id.0
+        let connection_span = info_span!(
+          "CoreConnection",
+          attempt,
+          device = %conn.welcome.device_id.0
         );
-        *link.connection.write().expect("connection lock poisoned") =
-          Some(conn.clone());
-        // A shutdown_link racing the connect saw no stored
-        // connection to close: re-check now that it is stored.
-        if link_shutdown() {
-          conn.close();
-        }
-        // Same race for set_mounts: re-declare if the mounts
-        // moved between the Hello snapshot and now.
-        let current = hello_frame();
-        if current.mounts != declared_mounts {
-          let _ = conn.send_hello(current).await;
-        }
-        let _ = link.connected.send(true);
-        // Every mount syncs on (re)connect: anything may have
-        // changed while disconnected.
-        wake_all();
+        let kicked = async {
+          info!(
+            "Connected to Core websocket as device {}",
+            conn.welcome.device_id.0
+          );
+          *link
+            .connection
+            .write()
+            .expect("connection lock poisoned") = Some(conn.clone());
+          // A shutdown_link racing the connect saw no stored
+          // connection to close: re-check now that it is stored.
+          if link_shutdown() {
+            conn.close();
+          }
+          // Same race for set_mounts: re-declare if the mounts
+          // moved between the Hello snapshot and now.
+          let current = hello_frame();
+          if current.mounts != declared_mounts {
+            let _ = conn.send_hello(current).await;
+          }
+          let _ = link.connected.send(true);
+          // Every mount syncs on (re)connect: anything may have
+          // changed while disconnected.
+          wake_all();
 
-        let kicked = run_connection(&conn, push_rx).await;
+          run_connection(&conn, push_rx).await
+        }
+        .instrument(connection_span)
+        .await;
 
         *link.connection.write().expect("connection lock poisoned") =
           None;
@@ -343,35 +347,93 @@ pub async fn supervisor() {
           warn!("Lost Core websocket connection, reconnecting...");
         }
       }
-      Err(e) => {
-        let status = e.downcast_ref::<http::StatusCode>().copied();
-        if status == Some(http::StatusCode::UNAUTHORIZED) {
-          // Not a known device: attempt onboarding, then retry
-          // the connect immediately.
-          match tokio::task::spawn_blocking(
-            crate::onboard::onboard_device,
-          )
-          .await
-          {
-            Ok(Ok(())) => continue,
-            Ok(Err(e)) => error!("Onboarding failed | {e:#}"),
-            Err(e) => error!("Onboarding task failed | {e:?}"),
-          }
-        } else if status == Some(http::StatusCode::FORBIDDEN) {
-          // Known but disabled: onboarding cannot help — wait for
-          // an operator to re-enable the device.
-          info!(
-            "This device is disabled on Core, waiting to retry..."
-          );
-        } else if was_connected {
-          warn!("Failed to reconnect to Core websocket | {e:#}");
-        } else {
-          warn!("Failed to connect to Core websocket | {e:#}");
-        }
+      // Just onboarded: the next connect should authenticate, so
+      // no backoff before it.
+      Connect::Onboarded => {}
+      Connect::Failed => {
         backoff = sleep_backoff(backoff, max_backoff).await;
       }
     }
   }
+}
+
+/// The outcome of one connection attempt, see [connect].
+enum Connect {
+  /// Connected and welcomed: serve it. Carries the mounts the
+  /// Hello declared, for the re-declare race check.
+  Connected(
+    WsConnection,
+    tokio::sync::mpsc::Receiver<WsPush>,
+    Vec<MountInfo>,
+  ),
+  /// The upgrade came back UNAUTHORIZED and onboarding went
+  /// through (or found the device already there): connect again
+  /// right away.
+  Onboarded,
+  /// Anything else, already logged: back off first.
+  Failed,
+}
+
+/// One connection attempt: client init (which may fetch Core's
+/// public key over HTTP, so it fails while Core is unreachable),
+/// the signed upgrade with the Hello / Welcome handshake, and
+/// onboarding when the upgrade says the device is unknown. The
+/// blocking steps run on their own threads, inside this attempt's
+/// span.
+async fn connect(
+  options: &WsConnectOptions,
+  was_connected: bool,
+) -> Connect {
+  let span = tracing::Span::current();
+  let client = match tokio::task::spawn_blocking(move || {
+    span.in_scope(crate::onboard::try_cicada)
+  })
+  .await
+  {
+    Ok(Ok(client)) => client,
+    Ok(Err(e)) => {
+      warn!("Failed to initialize Cicada client | {e:#}");
+      return Connect::Failed;
+    }
+    Err(e) => {
+      error!("Client init task failed | {e:?}");
+      return Connect::Failed;
+    }
+  };
+
+  let hello = hello_frame();
+  let declared_mounts = hello.mounts.clone();
+  let e = match client.connect_ws(hello, options).await {
+    Ok((conn, push_rx)) => {
+      return Connect::Connected(conn, push_rx, declared_mounts);
+    }
+    Err(e) => e,
+  };
+
+  let status = e.downcast_ref::<http::StatusCode>().copied();
+  if status == Some(http::StatusCode::UNAUTHORIZED) {
+    // Not a known device: attempt onboarding, then retry the
+    // connect immediately.
+    let span = tracing::Span::current();
+    match tokio::task::spawn_blocking(move || {
+      span.in_scope(crate::onboard::onboard_device)
+    })
+    .await
+    {
+      Ok(Ok(())) => return Connect::Onboarded,
+      Ok(Err(e)) => error!("Onboarding failed | {e:#}"),
+      Err(e) => error!("Onboarding task failed | {e:?}"),
+    }
+  } else if status == Some(http::StatusCode::FORBIDDEN) {
+    // Known but disabled: onboarding cannot help — wait for an
+    // operator to re-enable the device.
+    info!("This device is disabled on Core, waiting to retry...");
+  } else if was_connected {
+    warn!("Failed to reconnect to Core websocket | {e:#}");
+  } else {
+    warn!("Failed to connect to Core websocket | {e:#}");
+  }
+  Connect::Failed
 }
 
 /// Sleeps `backoff` (±25% jitter, so peripheries that lost Core

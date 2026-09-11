@@ -26,6 +26,26 @@ pub mod ws;
 
 mod request;
 
+/// The header a request carries its W3C trace context in
+/// (`mogh_logger::TRACEPARENT_HEADER`). Sent with the `logger`
+/// feature, when the process exports traces; other builds send
+/// none.
+pub const TRACEPARENT_HEADER: &str = "traceparent";
+
+/// The current span's `traceparent` to send with a request:
+/// `mogh_logger::current_traceparent`, `None` without the `logger`
+/// feature.
+pub(crate) fn current_traceparent() -> Option<String> {
+  #[cfg(feature = "logger")]
+  {
+    mogh_logger::current_traceparent()
+  }
+  #[cfg(not(feature = "logger"))]
+  {
+    None
+  }
+}
+
 #[cfg(not(feature = "blocking"))]
 type ReqwestClient = reqwest::Client;
 #[cfg(feature = "blocking")]

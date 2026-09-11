@@ -437,7 +437,11 @@ async fn handle_request(
   semaphore: &Arc<Semaphore>,
   device: &cicada_client::entities::device::DeviceRecord,
   channel: Channel,
-  WsRequest { id, request }: WsRequest,
+  WsRequest {
+    id,
+    request,
+    traceparent,
+  }: WsRequest,
 ) {
   // Race the permit against cancellation: while the reader is
   // paused here on backpressure it polls nothing else, so a kick
@@ -453,6 +457,27 @@ async fn handle_request(
   let client = Client::Device(device.clone());
   let outbound = conn.outbound.clone();
   let ip = conn.ip;
+  // Tunneled requests run outside the connection span: that one
+  // lives as long as the socket (hours, days), and an exporter
+  // ships a span only once it closes, so anything nested in it
+  // would point at a parent that never arrives. A request carrying
+  // the device's trace context (the sync pass it belongs to) runs
+  // under a span joined to that trace; the rest dispatch with no
+  // span of their own, exactly like the HTTP handlers — the write
+  // resolvers' spans are then roots, and the FUSE-driven reads
+  // stay bare.
+  let span = crate::api::request_span(traceparent.as_deref(), || {
+    info_span!(
+      parent: None,
+      "DeviceWsRequest",
+      device = %device.id.0,
+      channel = match &channel {
+        Channel::Read => "read",
+        Channel::Write => "write",
+      },
+      request = id,
+    )
+  });
   let task = async move {
     let res = match channel {
       Channel::Read => match serde_json::from_value(request) {
@@ -479,7 +504,7 @@ async fn handle_request(
     let _ = outbound.send(CoreWsFrame::Response(frame)).await;
     drop(permit);
   };
-  tokio::spawn(task.instrument(tracing::Span::current()));
+  tokio::spawn(task.instrument(span));
 }
 
 /// Buffers the (in-memory JSON) response into a [WsResponse]
@@ -760,6 +785,7 @@ mod tests {
       stream::iter(vec![text(&DeviceWsFrame::Read(WsRequest {
         id: 0,
         request: serde_json::json!({}),
+        traceparent: None,
       }))]);
     assert!(read_hello(&mut frames).await.is_err());
 

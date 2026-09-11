@@ -91,50 +91,56 @@ static FILESYSTEM_MOUNT_OPTIONS: OnceLock<
 pub fn filesystem_mount_options() -> &'static [FilesystemMountOptions]
 {
   FILESYSTEM_MOUNT_OPTIONS
-    .get_or_init(|| {
-      // No filesystem mounts: nothing to resolve, never list
-      // (env-file-only configs must not wait on this).
-      if filesystem_specs().next().is_none() {
-        return Vec::new();
-      }
-      let transport = if crate::options::any_ws_transport() {
-        crate::options::default_transport()
-      } else {
-        crate::options::Transport::Http
-      };
-      let filesystems = loop {
-        // limit 0 = the full list: mount resolution needs every
-        // filesystem, never a default-sized page.
-        match crate::api(transport)
-          .read(ListFilesystems::all())
-        {
-          Ok(filesystems) => break filesystems,
-          Err(e) => {
-            if crate::api::core_unreachable(&e) {
-              debug!(
-                "Waiting for the Core connection to list filesystems"
-              );
-            } else {
-              error!("Failed to list cicada filesystems, retrying | {e:#}");
-            }
-            if crate::sleep_unless_shutdown(
-              std::time::Duration::from_secs(3),
-            ) {
-              // Shutdown: no mounts will be set up.
-              break Vec::new();
-            }
-          }
-        }
-      };
-      filesystem_specs()
-        .flat_map(|filesystem_spec| {
-          FilesystemMountOptions::parse(filesystem_spec, &filesystems)
-            .inspect_err(|e| warn!("Failed to parse options from filesystem spec: '{filesystem_spec}' | {e:#}"))
-            .ok()
-        })
-        .collect()
-    })
+    .get_or_init(resolve_filesystem_mount_options)
     .as_slice()
+}
+
+/// The one-time resolution behind [filesystem_mount_options]: lists
+/// every filesystem on Core (waiting for the connection first) and
+/// parses the specs against it. One span for that startup step.
+#[instrument("ResolveFilesystemMounts")]
+fn resolve_filesystem_mount_options() -> Vec<FilesystemMountOptions> {
+  // No filesystem mounts: nothing to resolve, never list
+  // (env-file-only configs must not wait on this).
+  if filesystem_specs().next().is_none() {
+    return Vec::new();
+  }
+  let transport = if crate::options::any_ws_transport() {
+    crate::options::default_transport()
+  } else {
+    crate::options::Transport::Http
+  };
+  let filesystems = loop {
+    // limit 0 = the full list: mount resolution needs every
+    // filesystem, never a default-sized page.
+    match crate::api(transport).read(ListFilesystems::all()) {
+      Ok(filesystems) => break filesystems,
+      Err(e) => {
+        if crate::api::core_unreachable(&e) {
+          debug!(
+            "Waiting for the Core connection to list filesystems"
+          );
+        } else {
+          error!(
+            "Failed to list cicada filesystems, retrying | {e:#}"
+          );
+        }
+        if crate::sleep_unless_shutdown(
+          std::time::Duration::from_secs(3),
+        ) {
+          // Shutdown: no mounts will be set up.
+          break Vec::new();
+        }
+      }
+    }
+  };
+  filesystem_specs()
+    .flat_map(|filesystem_spec| {
+      FilesystemMountOptions::parse(filesystem_spec, &filesystems)
+        .inspect_err(|e| warn!("Failed to parse options from filesystem spec: '{filesystem_spec}' | {e:#}"))
+        .ok()
+    })
+    .collect()
 }
 
 /// The mount options, only if they have already been loaded.
