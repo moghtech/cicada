@@ -1,22 +1,22 @@
 import { TextInput } from "@mantine/core";
-import { Types } from "cicada_client";
 import { CopyText } from "mogh_ui";
 import InfoRow from "@/components/info-row";
 import type { EncryptionKeyKindModule } from ".";
 
-/** Everything OVHcloud KMS specific about a key in the frontend:
- * the service key wrapping it. The KMS connection lives on the
- * key provider. */
+/** Everything OVHcloud KMS specific about an External key in
+ * the frontend: the service key wrapping it. The KMS connection
+ * lives on the key provider. */
 export const OvhKms: EncryptionKeyKindModule = {
   description:
     "Generated and wrapped by an OVHcloud KMS service key, unwrapped through the key provider automatically on startup.",
-  providerKind: Types.KeyProviderKind.OvhKms,
   initialValues: {
     key_id: "",
   },
   validate: {
     key_id: (key_id) =>
-      key_id?.trim() ? null : "Service key ID is required for OvhKms keys",
+      key_id?.trim()
+        ? null
+        : "Service key ID is required for keys on an OVH KMS provider",
   },
   // The create response returns the raw key once, worth saving as a
   // disaster recovery backup in case KMS access is ever lost.
@@ -24,7 +24,6 @@ export const OvhKms: EncryptionKeyKindModule = {
   // The key is generated inside the KMS (datakey flow), so a
   // pre-existing key cannot be used.
   hideKeyInput: true,
-  initializable: true,
   Fields: ({ form }) => (
     <TextInput
       {...form.getInputProps("key_id")}

@@ -29,9 +29,10 @@ use crate::{
 )]
 pub fn create_encryption_key() {}
 
-/// Create an encryption key. Remote kinds (OvhKms / Barbican /
-/// Vault) are created on a key provider of the matching kind,
-/// which holds the KMS connection and credential.
+/// Create an encryption key. External keys are created on a key
+/// provider, which holds the KMS connection and credential and
+/// whose kind (OvhKms / Barbican / Vault / Bitwarden) decides
+/// where the key lives.
 /// Response: [CreateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -42,32 +43,47 @@ pub fn create_encryption_key() {}
 pub struct CreateEncryptionKey {
   /// The name of the encryption key
   pub name: String,
-  /// The kind of encryption key
+  /// The kind of encryption key. For External keys the
+  /// `provider`'s kind decides which KMS holds the key, and what
+  /// `key`, `path` and `key_id` mean.
   pub kind: EncryptionKeyKind,
   /// Optional pre-existing base64url encoded key.
   /// If not provided, one will be generated.
   /// For Disk kind, only used when the file at `path`
   /// does not exist yet (it is written there).
-  /// For Vault kind, only used when no secret exists at `path`
-  /// yet (it is written there).
-  /// Not supported for OvhKms kind, which generates its
+  /// For External keys on a Vault provider, only used when no
+  /// secret exists at `path` yet (it is written there).
+  /// On a Bitwarden provider, only used when no item named `path`
+  /// exists yet (a login item holding it is created).
+  /// Not supported on an OvhKms provider, which generates the
   /// key inside the KMS.
   pub key: Option<String>,
   /// For Disk kind (required), path to the base64 encoded
   /// key file on the Core host's local disk. If the file exists,
   /// the key is loaded from it, otherwise the key is written to it.
-  /// For Vault kind (required), the KV v2 location
-  /// (`mount/sub/path`) to hold the key. If a secret with a `key`
-  /// field already exists there, the key is loaded from it,
-  /// otherwise the key is written to it.
+  /// For External keys on a Vault provider (required), the KV v2
+  /// location (`mount/sub/path`) to hold the key. If a secret with
+  /// a `key` field already exists there, the key is loaded from
+  /// it, otherwise the key is written to it.
+  /// On a Bitwarden provider (required), the name of the vault
+  /// item holding the key, or `id:<uuid>` for an existing item. If
+  /// an item with that exact name exists (personal vault or shared
+  /// collection), the key is loaded from its password (login) or
+  /// notes (secure note); otherwise a login item of that name is
+  /// created in the personal vault. The record stores the item id.
+  /// Refused (400) for Memory / Database keys and for External
+  /// keys on OvhKms / Barbican providers, which have no location
+  /// to name.
   pub path: Option<String>,
-  /// Remote kinds (required): the key provider (of the matching
-  /// kind) holding the KMS connection and credential the key is
-  /// reached through.
+  /// External kind (required): the key provider holding the KMS
+  /// connection and credential the key is reached through. Its
+  /// kind (OvhKms / Barbican / Vault / Bitwarden) decides where
+  /// the key lives.
   pub provider: Option<KeyProviderId>,
-  /// OvhKms kind only (required). The remote service key id (UUID)
-  /// used to wrap the master key. Use a symmetric (AES 256) key
-  /// with the wrapKey / unwrapKey operations enabled.
+  /// External keys on an OvhKms provider only (required). The
+  /// remote service key id (UUID) used to wrap the master key. Use
+  /// a symmetric (AES 256) key with the wrapKey / unwrapKey
+  /// operations enabled.
   pub key_id: Option<String>,
   /// Create the key as the explicit default for newly encrypted
   /// data when no key is picked, taking the flag off any key
@@ -124,12 +140,13 @@ pub struct UpdateEncryptionKey {
   /// a key that no longer loads.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
-  /// Remote kinds only. Move the key onto another key provider of
-  /// the same kind (eg. the same Vault reached through a different
-  /// connection / credential). The key's location on the KMS
-  /// (`key`, `key_id`) is unchanged; a loaded key stays cached
-  /// until uninitialized or the next restart, when it loads
-  /// through the new provider and is verified as usual.
+  /// External kind only. Move the key onto another key provider
+  /// of the same kind as its current one (eg. the same Vault or
+  /// Bitwarden account reached through a different connection /
+  /// credential). The key's location on the KMS (`key`, `key_id`)
+  /// is unchanged; a loaded key stays cached until uninitialized
+  /// or the next restart, when it loads through the new provider
+  /// and is verified as usual.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<KeyProviderId>,
   /// `true` makes this key the explicit default for newly

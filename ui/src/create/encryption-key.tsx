@@ -1,12 +1,11 @@
 import { CopyButton, fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
-import { useInvalidate, useWrite } from "@/lib/hooks";
+import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import {
   CIPHER_OPTIONS,
   CreateEncryptionKeyValues,
-  KIND_MODULES,
-  kindForProviderKind,
   kindInitialValues,
   kindValidators,
+  providerModule,
 } from "@/kinds/encryption-key";
 import ResourceSelector from "@/components/resource-selector";
 import {
@@ -38,35 +37,44 @@ const EMPTY_DRAFT: CreateEncryptionKeyValues = {
   ...kindInitialValues(),
 };
 
-/** The kind and provider a key is locked to when created from a
- * key provider's page. */
+/** The provider a key is locked to when created from a key
+ * provider's page: always an External key on that provider. Its
+ * kind is known up front, so it never has to be read. */
 type ProviderLock = {
-  kind: Types.EncryptionKeyKind;
   provider: string;
+  providerKind: Types.KeyProviderKind;
 };
+
+/** The form values a lock pins. */
+function lockedValues(lock: ProviderLock | undefined) {
+  return (
+    lock && { kind: Types.EncryptionKeyKind.External, provider: lock.provider }
+  );
+}
 
 export default function CreateEncryptionKey({
   provider,
 }: {
   /** Lock the key to this provider (the provider page's keys
-   * list): the kind follows the provider's, and neither input
-   * is shown. */
+   * list): the kind is External, and neither input is shown. */
   provider?: Types.KeyProviderRecord;
 }) {
   const [opened, { open, close, toggle }] = useDisclosure(false);
   useShiftKeyListener("N", () => open());
   const lock: ProviderLock | undefined = provider && {
-    kind: kindForProviderKind(provider.kind)!,
     provider: provider.id,
+    providerKind: provider.kind,
   };
   // The dropdown unmounts on close, so the in-progress key
   // lives here (persisted) and is restored when reopened. A
   // provider page's draft is its own, so it never carries another
-  // provider's kind specific fields.
+  // provider's kind specific fields. v4: the remote kinds
+  // collapsed into External, so older drafts may hold kinds that
+  // no longer exist.
   const [draft, setDraft] = useLocalStorage<CreateEncryptionKeyValues>({
     key: provider
-      ? `create-encryption-key-draft-v3-${provider.id}`
-      : "create-encryption-key-draft-v3",
+      ? `create-encryption-key-draft-v4-${provider.id}`
+      : "create-encryption-key-draft-v4",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -108,11 +116,63 @@ function CreateEncryptionKeyForm({
   lock?: ProviderLock;
 }) {
   // The locked kind / provider override whatever the draft holds.
-  const empty: CreateEncryptionKeyValues = { ...EMPTY_DRAFT, ...lock };
+  const empty: CreateEncryptionKeyValues = {
+    ...EMPTY_DRAFT,
+    ...lockedValues(lock),
+  };
   const inv = useInvalidate();
   const [created, setCreated] = useState<Types.EncryptionKeyRecord | null>(
     null,
   );
+  const [kind, setKind] = useState(lock ? empty.kind : draft.kind);
+  const [provider, setProvider] = useState(lock?.provider ?? draft.provider);
+  const external = kind === Types.EncryptionKeyKind.External;
+  // The selected provider's kind picks the module (fields,
+  // validators, what is sent). The selector issues the same read
+  // for its label, so this is served from the query cache; a lock
+  // knows the kind up front.
+  const providerRead = useRead(
+    "GetKeyProvider",
+    { id: provider },
+    { enabled: !lock && !!provider },
+  ).data;
+  const providerKind = lock?.providerKind ?? providerRead?.kind;
+  // Only External keys have module fields: a provider picked
+  // before switching to a local kind must not gate the form.
+  const moduleKind = external ? providerKind : undefined;
+  const KindModule = providerModule(moduleKind);
+  const moduleValidators = kindValidators(moduleKind);
+  const form = useForm<CreateEncryptionKeyValues>({
+    mode: "uncontrolled",
+    initialValues: { ...EMPTY_DRAFT, ...draft, ...lockedValues(lock) },
+    validate: {
+      name: (name) => (name.length ? null : "Name cannot be empty"),
+      kind: (kind: string) =>
+        Object.values(Types.EncryptionKeyKind).includes(
+          kind as Types.EncryptionKeyKind,
+        )
+          ? null
+          : "Invalid encryption key kind",
+      ...moduleValidators,
+      // `path` is shared between the built-in Disk kind and the
+      // provider modules (Vault's KV location), so the checks are
+      // combined by hand rather than through the spread.
+      path: (path, values) =>
+        values.kind === Types.EncryptionKeyKind.Disk && !path.trim()
+          ? "Path is required for Disk keys"
+          : (moduleValidators.path?.(path, values) ?? null),
+      // Until the provider's kind is loaded the module fields are
+      // unknown, so the key cannot be submitted yet either.
+      provider: (provider, values) =>
+        values.kind === Types.EncryptionKeyKind.External &&
+        (!provider || !KindModule)
+          ? "External keys need a key provider"
+          : null,
+    },
+    // Pre-existing `key` is master key material: it may never sit
+    // in localStorage, so it is stripped from the draft.
+    onValuesChange: (values) => setDraft({ ...values, key: "" }),
+  });
   const { mutate: createEncryptionKey, isPending } = useWrite(
     "CreateEncryptionKey",
     {
@@ -126,7 +186,7 @@ function CreateEncryptionKeyForm({
         if (
           key &&
           (key.kind === Types.EncryptionKeyKind.Memory ||
-            KIND_MODULES[key.kind]?.showCreatedKey)
+            KindModule?.showCreatedKey)
         ) {
           setCreated(key);
         } else {
@@ -135,41 +195,12 @@ function CreateEncryptionKeyForm({
       },
     },
   );
-  const [kind, setKind] = useState(lock?.kind ?? draft.kind);
-  const moduleValidators = kindValidators();
-  const form = useForm<CreateEncryptionKeyValues>({
-    mode: "uncontrolled",
-    initialValues: { ...EMPTY_DRAFT, ...draft, ...lock },
-    validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
-      kind: (kind: string) =>
-        Object.values(Types.EncryptionKeyKind).includes(
-          kind as Types.EncryptionKeyKind,
-        )
-          ? null
-          : "Invalid encryption key kind",
-      ...moduleValidators,
-      // `path` is shared between the built-in Disk kind and kind
-      // modules (Vault's KV location), so the checks are combined
-      // by hand rather than through the spread.
-      path: (path, values) =>
-        values.kind === Types.EncryptionKeyKind.Disk && !path.trim()
-          ? "Path is required for Disk keys"
-          : (moduleValidators.path?.(path, values) ?? null),
-      provider: (provider, values) =>
-        KIND_MODULES[values.kind] && !provider
-          ? "Remote keys need a key provider"
-          : null,
-    },
-    // Pre-existing `key` is master key material: it may never sit
-    // in localStorage, so it is stripped from the draft.
-    onValuesChange: (values) => setDraft({ ...values, key: "" }),
-  });
   const clear = () => {
     form.setValues(empty);
     form.resetDirty(empty);
     setDraft(empty);
     setKind(empty.kind);
+    setProvider(empty.provider);
   };
 
   if (created?.key) {
@@ -192,8 +223,6 @@ function CreateEncryptionKeyForm({
     );
   }
 
-  const KindModule = KIND_MODULES[kind];
-
   return (
     <Stack
       gap="md"
@@ -207,17 +236,15 @@ function CreateEncryptionKeyForm({
             // would fail the server's cross-field validation.
             // Empty strings mean "not set" and are stripped so
             // optional typed fields (ids) deserialize as null.
-            const module = KIND_MODULES[values.kind];
             const fields = new Set(["name", "kind", "cipher"]);
-            if (!module?.hideKeyInput) fields.add("key");
-            if (
-              values.kind === Types.EncryptionKeyKind.Disk ||
-              values.kind === Types.EncryptionKeyKind.Vault
-            ) {
+            if (!KindModule?.hideKeyInput) fields.add("key");
+            if (values.kind === Types.EncryptionKeyKind.Disk) {
               fields.add("path");
             }
-            if (module) fields.add("provider");
-            for (const field of Object.keys(module?.initialValues ?? {})) {
+            if (values.kind === Types.EncryptionKeyKind.External) {
+              fields.add("provider");
+            }
+            for (const field of Object.keys(KindModule?.initialValues ?? {})) {
               fields.add(field);
             }
             createEncryptionKey(
@@ -259,9 +286,6 @@ function CreateEncryptionKeyForm({
             if (value) {
               form.setFieldValue("kind", value as Types.EncryptionKeyKind);
               setKind(value as Types.EncryptionKeyKind);
-              // Providers are kind specific: a provider picked under
-              // the previous kind would fail the server's kind check.
-              form.setFieldValue("provider", "");
             }
           }}
           label="Kind"
@@ -293,24 +317,23 @@ function CreateEncryptionKeyForm({
           key={form.key("path")}
         />
       )}
-      {KindModule && (
-        <>
-          {!lock && (
-            <ResourceSelector
-              type="KeyProvider"
-              label="Key Provider"
-              kind={KindModule.providerKind}
-              selected={form.getValues().provider || undefined}
-              onSelect={(id) => form.setFieldValue("provider", id)}
-              autoSelect="first"
-              placeholder={`Select ${KindModule.providerKind} provider`}
-              emptyText={`No ${KindModule.providerKind} providers.`}
-              withinPortal={false}
-            />
-          )}
-          {KindModule.Fields && <KindModule.Fields form={form} />}
-        </>
+      {external && !lock && (
+        <ResourceSelector
+          type="KeyProvider"
+          label="Key Provider"
+          description="The provider's kind decides which KMS holds the key."
+          selected={provider || undefined}
+          onSelect={(id) => {
+            setProvider(id);
+            form.setFieldValue("provider", id);
+          }}
+          autoSelect="first"
+          placeholder="Select key provider"
+          emptyText="No key providers."
+          withinPortal={false}
+        />
       )}
+      {KindModule?.Fields && <KindModule.Fields form={form} />}
       {!KindModule?.hideKeyInput && (
         <TextInput
           {...form.getInputProps("key")}

@@ -113,7 +113,7 @@ type EncryptionKey struct {
 	Kind   string  `json:"kind"`
 	Cipher string  `json:"cipher"`
 	Path   *string `json:"path"`
-	// Remote kinds: the key provider holding the KMS connection.
+	// External kind: the key provider holding the KMS connection.
 	Provider    *string `json:"provider"`
 	KeyId       *string `json:"key_id"`
 	Initialized *bool   `json:"initialized"`

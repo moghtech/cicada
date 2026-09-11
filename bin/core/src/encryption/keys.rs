@@ -6,9 +6,12 @@ use std::{
   time::{Duration, Instant},
 };
 
-use cicada_client::entities::encryption_key::{
-  EncryptionKeyCipher, EncryptionKeyEntity, EncryptionKeyKind,
-  EncryptionKeyRecord,
+use cicada_client::entities::{
+  encryption_key::{
+    EncryptionKeyCipher, EncryptionKeyEntity, EncryptionKeyKind,
+    EncryptionKeyRecord,
+  },
+  key_provider::KeyProviderKind,
 };
 use dashmap::DashMap;
 use mogh_encryption::{BASE64URL, Cipher, Key, Zeroizing, aead};
@@ -27,7 +30,7 @@ use super::key_provider::{
 pub fn convert_encryption_key(
   key: EncryptionKeyRecord,
 ) -> EncryptionKeyEntity {
-  // Remote KMS kinds load themselves on first use, so
+  // External keys load themselves on first use, so
   // uninitialized means not-yet-loaded rather than unusable.
   let initialized = if key.kind.tracks_initialization() {
     encryption_keys().contains(&key.id.0)
@@ -226,7 +229,8 @@ impl EncryptionKeys {
         // A remote load that failed for real (not one waiting on
         // its provider's Memory bootstrap key) is not retried for
         // FAILURE_TTL.
-        if encryption_key.kind.is_remote() && !is_not_initialized(&e)
+        if encryption_key.kind.is_external()
+          && !is_not_initialized(&e)
         {
           self.failures.insert(
             id.to_string(),
@@ -295,61 +299,77 @@ async fn load_material(
         .context("Database encryption key missing stored key")?;
       Key::from_base64url(key.as_bytes())?
     }
-    EncryptionKeyKind::OvhKms => {
+    EncryptionKeyKind::External => {
       let provider = key_provider_for(encryption_key).await?;
       let credential = resolve_provider_credential(&provider).await?;
-      let okms = crate::clients::okms::Okms::from_provider(
-        &provider,
-        encryption_key.key_id.clone(),
-        credential,
-      )?;
-      let wrapped = encryption_key
-        .key
-        .as_deref()
-        .context("OvhKms encryption key missing wrapped key")?;
-      let raw = Zeroizing::new(
-        okms
-          .decrypt_datakey(wrapped)
-          .await
-          .context("Failed to unwrap OvhKms encryption key")?,
-      );
-      Key::from_slice(&raw)
-        .context("OVH KMS returned invalid master key length")?
-    }
-    EncryptionKeyKind::Barbican => {
-      let provider = key_provider_for(encryption_key).await?;
-      let credential = resolve_provider_credential(&provider).await?;
-      let barbican =
-        crate::clients::barbican::Barbican::from_key_provider(
-          &provider, credential,
-        )?;
-      let secret_ref = encryption_key.key.as_deref().context(
-        "Barbican encryption key missing stored secret ref",
-      )?;
-      let contents = barbican
-        .fetch_secret(secret_ref)
-        .await
-        .context("Failed to fetch Barbican encryption key")?;
-      Key::from_base64url(contents.trim().as_bytes())?
-    }
-    EncryptionKeyKind::Vault => {
-      let provider = key_provider_for(encryption_key).await?;
-      let credential = resolve_provider_credential(&provider).await?;
-      let location = encryption_key
-        .key
-        .as_deref()
-        .context("Vault encryption key missing stored KV location")?;
-      let vault = crate::clients::vault::Vault::from_key_provider(
-        &provider, location, credential,
-      )?;
-      let contents = vault
-        .fetch_key()
-        .await
-        .context("Failed to fetch Vault encryption key")?
-        .context(
-          "Vault holds no key secret at the stored KV location",
-        )?;
-      Key::from_base64url(contents.trim().as_bytes())?
+      match provider.kind {
+        KeyProviderKind::OvhKms => {
+          let okms = crate::clients::okms::Okms::from_provider(
+            &provider,
+            encryption_key.key_id.clone(),
+            credential,
+          )?;
+          let wrapped = encryption_key
+            .key
+            .as_deref()
+            .context("OvhKms encryption key missing wrapped key")?;
+          let raw = Zeroizing::new(
+            okms
+              .decrypt_datakey(wrapped)
+              .await
+              .context("Failed to unwrap OvhKms encryption key")?,
+          );
+          Key::from_slice(&raw)
+            .context("OVH KMS returned invalid master key length")?
+        }
+        KeyProviderKind::Barbican => {
+          let barbican =
+            crate::clients::barbican::Barbican::from_key_provider(
+              &provider, credential,
+            )?;
+          let secret_ref = encryption_key.key.as_deref().context(
+            "Barbican encryption key missing stored secret ref",
+          )?;
+          let contents = barbican
+            .fetch_secret(secret_ref)
+            .await
+            .context("Failed to fetch Barbican encryption key")?;
+          Key::from_base64url(contents.trim().as_bytes())?
+        }
+        KeyProviderKind::Vault => {
+          let location = encryption_key.key.as_deref().context(
+            "Vault encryption key missing stored KV location",
+          )?;
+          let vault =
+            crate::clients::vault::Vault::from_key_provider(
+              &provider, location, credential,
+            )?;
+          let contents = vault
+            .fetch_key()
+            .await
+            .context("Failed to fetch Vault encryption key")?
+            .context(
+              "Vault holds no key secret at the stored KV location",
+            )?;
+          Key::from_base64url(contents.trim().as_bytes())?
+        }
+        KeyProviderKind::Bitwarden => {
+          let item_id = encryption_key.key.as_deref().context(
+            "Bitwarden encryption key missing stored item id",
+          )?;
+          let item =
+            crate::clients::bitwarden::Bitwarden::from_key_provider(
+              &provider, credential,
+            )?
+            .fetch_item(item_id)
+            .await
+            .context(
+              "Failed to fetch Bitwarden encryption key item",
+            )?;
+          let contents = item.key_material_or_err()?;
+          Key::from_base64url(contents.trim().as_bytes())?
+        }
+      }
     }
   };
 
@@ -400,12 +420,12 @@ pub async fn initialize_encryption_keys() {
       return;
     }
   };
-  // Local kinds load first: remote kinds reach their KMS through
+  // Local kinds load first: External keys reach their KMS through
   // a key provider whose inline credential decrypts under a local
-  // bootstrap key. A remote key whose provider is bootstrapped by
-  // a Memory key stays unloadable (and warns) until the Memory
+  // bootstrap key. An External key whose provider is bootstrapped
+  // by a Memory key stays unloadable (and warns) until the Memory
   // key is initialized; it retries on use.
-  let (local, remote): (Vec<_>, Vec<_>) = keys
+  let (local, external): (Vec<_>, Vec<_>) = keys
     .into_iter()
     .filter(|key| !matches!(key.kind, EncryptionKeyKind::Memory))
     .partition(|key| {
@@ -414,7 +434,7 @@ pub async fn initialize_encryption_keys() {
         EncryptionKeyKind::Disk | EncryptionKeyKind::Database
       )
     });
-  for keys in [local, remote] {
+  for keys in [local, external] {
     let initialize = keys.into_iter().map(|key| async move {
       if let Err(e) = encryption_keys().get_or_insert(&key.id.0).await
       {

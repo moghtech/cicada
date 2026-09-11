@@ -21,9 +21,17 @@ export interface ProviderKindLabels {
   endpoint: string;
   endpointPlaceholder: string;
   endpointDescription?: string;
+  /** The auth endpoint input (Keystone identity endpoint,
+   * Bitwarden identity server override). Absent for kinds
+   * without one: the input is hidden. */
+  authEndpoint?: {
+    label: string;
+    placeholder: string;
+    description: string;
+  };
   /** The credential id input (AppRole role id, application
-   * credential id). Absent for kinds without one: the input is
-   * hidden. */
+   * credential id, API key client id). Absent for kinds without
+   * one: the input is hidden. */
   credentialId?: {
     label: string;
     placeholder: string;
@@ -32,6 +40,14 @@ export interface ProviderKindLabels {
   /** Inline credential input label, eg. "Vault Token". */
   credential: string;
   credentialPlaceholder: string;
+  /** The second inline credential part (the Bitwarden master
+   * password), stored encrypted together with `credential`.
+   * Absent for single part kinds: the input is hidden and the
+   * field is never sent. */
+  password?: {
+    label: string;
+    placeholder: string;
+  };
   /** Credential file path input label. */
   tokenPath: string;
   tokenPathPlaceholder: string;

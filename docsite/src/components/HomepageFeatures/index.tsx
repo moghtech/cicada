@@ -25,17 +25,6 @@ type FeatureItem = {
 
 const FeatureList: FeatureItem[] = [
   {
-    title: "Central Filesystems",
-    icon: FolderTree,
-    to: "/docs/filesystems",
-    description: (
-      <>
-        Define trees of config files once, centrally, and mount them on any
-        number of devices. No repos to clone, no files to copy around.
-      </>
-    ),
-  },
-  {
     title: "Scoped Secrets",
     icon: KeyRound,
     to: "/docs/secrets",
@@ -43,19 +32,31 @@ const FeatureList: FeatureItem[] = [
       <>
         Store secrets in environments like base, dev, and prod. Layer
         environments per deployment, and rotate a value once to update every
-        device on its next sync.
+        device on its next sync. Vault-compatible API for existing integrations.
       </>
     ),
   },
   {
-    title: "Secret Templates",
+    title: "Central Filesystems",
+    icon: FolderTree,
+    to: "/docs/filesystems",
+    description: (
+      <>
+        Define trees of config files once, centrally, and mount them on any
+        number of devices. Easily distribute full configuration files, certificates,
+        ssh keys and other sensitive files required by your applications.
+      </>
+    ),
+  },
+  {
+    title: "Secret Interpolation",
     icon: Braces,
     to: "/docs/templates",
     description: (
       <>
-        Reference secrets inline from any config file. Values are resolved at
-        delivery time, so templates stay identical across environments and
-        secrets stay out of your files.
+        Reference secrets inline from any config file, and layer one or more
+        environments to provide secrets. Templates stay identical across environments
+        and secrets stay out of your files.
       </>
     ),
   },
@@ -65,9 +66,9 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/mounts",
     description: (
       <>
-        Files are delivered to RAM-backed tmpfs mounts, or served live over
-        FUSE. Secrets never touch disk, and bind mounts carry them straight
-        into containers.
+        Files and Secrets are delivered to applications directly via API or RAM-backed tmpfs mounts.
+        Secrets never touch disk, and bind mounts carry them straight into containers for
+        broad compatibility with existing applications.
       </>
     ),
   },
@@ -84,13 +85,14 @@ const FeatureList: FeatureItem[] = [
     ),
   },
   {
-    title: "Encrypted at Rest",
+    title: "Manage Encryption",
     icon: Lock,
     to: "/docs/encryption",
     description: (
       <>
-        Envelope encryption with named keys. Memory keys are never persisted,
-        so database access alone yields only ciphertext.
+        Complete suite to manage secret and file encryption, including
+        XChaCha20-Poly1305 and AES-256-GCM, rotation utilities, and remote
+        initialization through external providers.
       </>
     ),
   },
@@ -101,7 +103,7 @@ const FeatureList: FeatureItem[] = [
     description: (
       <>
         Automatic version history on files and secrets, with named checkpoints
-        for known-good states. Deletes archive instead of destroy.
+        for known-good states. Deletes archive first instead of destroy.
       </>
     ),
   },
@@ -111,8 +113,9 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/setup/connect-devices",
     description: (
       <>
-        A small stateless agent mounts your filesystems on each machine.
-        Onboarding keys let whole fleets self-register with the right groups.
+        A small stateless agent mounts your secrets and filesystems on each machine.
+        Onboarding keys let whole fleets self-register and immediately gain
+        intended access with group initialization.
       </>
     ),
   },
@@ -122,8 +125,9 @@ const FeatureList: FeatureItem[] = [
     to: "/docs/ecosystem/api",
     description: (
       <>
-        Full OpenAPI spec served by Core itself, typesafe Rust and TypeScript
-        clients, and a Terraform provider to manage everything as code.
+        Full OpenAPI spec, libraries to make your applications act as Cicada Devices,
+        typesafe Rust and TypeScript clients, and a Terraform provider to manage
+        your configuration as code.
       </>
     ),
   },

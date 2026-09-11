@@ -15,7 +15,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
-import { timestampColumns, useListPage } from "@/lib/list";
+import { ListColumn, timestampColumns, useListPage } from "@/lib/list";
 import { Types } from "cicada_client";
 import { Badge, Group, Text } from "@mantine/core";
 import ResourceLink from "@/components/resource-link";
@@ -41,8 +41,8 @@ export function EncryptionKeysTable({
   const isAdmin = useUser().data?.admin ?? false;
 
   const tableKey = provider
-    ? "provider-encryption-keys-table-v1"
-    : "encryption-keys-table-v2";
+    ? "provider-encryption-keys-table-v2"
+    : "encryption-keys-table-v3";
   const {
     search,
     setSearch,
@@ -103,27 +103,19 @@ export function EncryptionKeysTable({
               </Group>
             ),
           },
-          {
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Kind" />
-            ),
-            id: Types.EncryptionKeySortBy.Kind,
-            accessorKey: "kind",
-            cell: ({ row }) => fmtUpperCamelcase(row.original.kind),
-          },
-          // The provider column says nothing on a provider's own
-          // page.
+          // Where the key lives: the key provider of an External
+          // key, else the local kind. Says nothing on a provider's
+          // own page, where every key is External on that provider.
           ...(provider
             ? []
             : [
                 {
-                  header: "Provider",
-                  accessorKey: "provider",
-                  cell: ({
-                    row,
-                  }: {
-                    row: { original: Types.EncryptionKeyEntity };
-                  }) =>
+                  header: ({ column }) => (
+                    <SortableHeader column={column} title="Provider" />
+                  ),
+                  id: Types.EncryptionKeySortBy.Kind,
+                  accessorKey: "kind",
+                  cell: ({ row }) =>
                     row.original.provider ? (
                       <ResourceLink
                         type="KeyProvider"
@@ -131,10 +123,10 @@ export function EncryptionKeysTable({
                       />
                     ) : (
                       <Text size="sm" c="dimmed">
-                        Local
+                        {fmtUpperCamelcase(row.original.kind)}
                       </Text>
                     ),
-                },
+                } satisfies ListColumn<Types.EncryptionKeyEntity>,
               ]),
           {
             // Initialized comes from Core's in-memory key cache,

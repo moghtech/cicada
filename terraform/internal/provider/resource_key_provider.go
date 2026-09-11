@@ -44,6 +44,7 @@ type keyProviderModel struct {
 	KmsId              types.String `tfsdk:"kms_id"`
 	CredentialId       types.String `tfsdk:"credential_id"`
 	Credential         types.String `tfsdk:"credential"`
+	Password           types.String `tfsdk:"password"`
 	Certificate        types.String `tfsdk:"certificate"`
 	CertificateKey     types.String `tfsdk:"certificate_key"`
 	EncryptionKey      types.String `tfsdk:"encryption_key"`
@@ -79,22 +80,27 @@ func (r *keyProviderResource) Metadata(_ context.Context, req resource.MetadataR
 func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada key provider: the connection to an external KMS / secret manager — the " +
-			"endpoint and one credential — that remote `cicada_encryption_key`s (`OvhKms` / `Barbican` / " +
-			"`Vault` kinds) are reached through. One credential serves any number of keys on the same KMS.\n\n" +
+			"endpoint and one credential — that `External` kind `cicada_encryption_key`s are reached through; " +
+			"the provider's kind (`OvhKms` / `Barbican` / `Vault` / `Bitwarden`) decides where those keys " +
+			"live. One credential serves any number of keys on the same KMS.\n\n" +
 			"- `OvhKms` providers connect to an OVHcloud KMS domain (`endpoint` + `kms_id`), authenticated " +
 			"with a bearer token or an mTLS access certificate.\n" +
 			"- `Barbican` providers connect to an OpenStack Key Manager, authenticated against Keystone " +
 			"(`auth_endpoint`) with an application credential (`credential_id` + secret).\n" +
 			"- `Vault` providers connect to a HashiCorp Vault or OpenBao, authenticated with a token, or via " +
-			"AppRole login when `credential_id` (the role id) is set.\n\n" +
+			"AppRole login when `credential_id` (the role id) is set.\n" +
+			"- `Bitwarden` providers connect to a Bitwarden or Vaultwarden Password Manager vault, logged in " +
+			"with a personal API key (`credential_id` + `credential`) and unlocked with the account master " +
+			"password (`password`) — the vault is end-to-end encrypted, so Core decrypts items client side.\n\n" +
 			"The credential is supplied exactly one of two ways: `credential` (plus `certificate` / " +
-			"`certificate_key` for `OvhKms` mTLS), stored on the Cicada database envelope encrypted under " +
-			"a local `encryption_key` bootstrap key (`Disk` or `Memory` kind — never a remote key, keeping " +
-			"the trust hierarchy two levels deep); or the `token_path` / `certificate_path` / " +
-			"`certificate_key_path` files on the Cicada Core host, read on use so they can be rotated " +
-			"externally.\n\n" +
-			"Creating a `Vault` / `Barbican` provider verifies the credential against the KMS, so it must be " +
-			"reachable from Cicada Core at apply time (`OvhKms` is exercised when its first key is created). " +
+			"`certificate_key` for `OvhKms` mTLS, plus `password` for `Bitwarden`), stored on the Cicada " +
+			"database envelope encrypted under a local `encryption_key` bootstrap key (`Disk` or `Memory` " +
+			"kind — never an `External` key, keeping the trust hierarchy two levels deep); or the `token_path` / " +
+			"`certificate_path` / `certificate_key_path` files on the Cicada Core host (for `Bitwarden` a " +
+			"`token_path` JSON file holding both parts), read on use so they can be rotated externally.\n\n" +
+			"Creating a `Vault` / `Barbican` / `Bitwarden` provider verifies the credential against the KMS, " +
+			"so it must be reachable from Cicada Core at apply time (`OvhKms` is exercised when its first " +
+			"key is created). " +
 			"Only `kind` and `kms_id` force a replacement; everything else " +
 			"updates in place (keys already loaded stay cached until Core restarts or they are " +
 			"uninitialized). A destroy archives the provider, and is refused while an active encryption key " +
@@ -111,20 +117,24 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Required:            true,
 			},
 			"kind": schema.StringAttribute{
-				MarkdownDescription: "`OvhKms`, `Barbican` or `Vault` (also OpenBao).",
+				MarkdownDescription: "`OvhKms`, `Barbican`, `Vault` (also OpenBao) or `Bitwarden` (also Vaultwarden).",
 				Required:            true,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:          []validator.String{stringvalidator.OneOf("OvhKms", "Barbican", "Vault")},
+				Validators:          []validator.String{stringvalidator.OneOf(keyProviderKinds...)},
 			},
 			"endpoint": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind: the regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`. " +
 					"`Barbican` kind: the Key Manager endpoint, eg. `https://keymanager.example.com:9311`. " +
-					"`Vault` kind: the server address, eg. `https://vault.example.com:8200`.",
+					"`Vault` kind: the server address, eg. `https://vault.example.com:8200`. " +
+					"`Bitwarden` kind: the server base address serving `/api` and `/identity` — the " +
+					"Vaultwarden address, or `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.",
 				Required: true,
 			},
 			"auth_endpoint": schema.StringAttribute{
-				MarkdownDescription: "`Barbican` kind only (required): the Keystone identity endpoint " +
-					"used to authenticate, eg. `https://keystone.example.com:5000`.",
+				MarkdownDescription: "`Barbican` kind (required): the Keystone identity endpoint " +
+					"used to authenticate, eg. `https://keystone.example.com:5000`. `Bitwarden` kind " +
+					"(optional): the identity server base address when it differs from " +
+					"`{endpoint}/identity`, eg. `https://identity.bitwarden.com`. Not valid for other kinds.",
 				Optional: true,
 			},
 			"kms_id": schema.StringAttribute{
@@ -136,18 +146,31 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"credential_id": schema.StringAttribute{
 				MarkdownDescription: "`Barbican` kind (required): the Keystone application credential id (UUID). " +
 					"`Vault` kind (optional): the AppRole role id; the provider then logs in through " +
-					"`auth/approle/login` and the credential holds the secret id.",
+					"`auth/approle/login` and the credential holds the secret id. " +
+					"`Bitwarden` kind (required): the personal API key client id (`user.<uuid>`).",
 				Optional: true,
 			},
 			"credential": schema.StringAttribute{
 				MarkdownDescription: "The KMS credential, stored on the Cicada database encrypted under " +
 					"`encryption_key`. `OvhKms` kind: the bearer token. `Barbican` kind: the application " +
 					"credential secret. `Vault` kind: the token, or the AppRole secret id when `credential_id` " +
-					"is set. Write-only: never read back from the API. Cannot be combined with the " +
+					"is set. `Bitwarden` kind: the API key client secret, with the master password in " +
+					"`password`. Write-only: never read back from the API. Cannot be combined with the " +
 					"credential file path fields.",
 				Optional:   true,
 				Sensitive:  true,
 				Validators: []validator.String{stringvalidator.ConflictsWith(keyProviderFilePaths...)},
+			},
+			"password": schema.StringAttribute{
+				MarkdownDescription: "`Bitwarden` kind only (required alongside `credential`): the account " +
+					"master password, stored encrypted together with `credential` — the vault is end-to-end " +
+					"encrypted, so the API key alone cannot read it. Write-only: never read back from the " +
+					"API. Not used with `token_path` (the file carries both parts).",
+				Optional:  true,
+				Sensitive: true,
+				Validators: []validator.String{
+					stringvalidator.AlsoRequires(path.MatchRoot("credential")),
+				},
 			},
 			"certificate": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind only: the mTLS access certificate PEM, stored on the " +
@@ -179,8 +202,10 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"or service account access token). `Barbican` kind (required): path to a file on the " +
 					"Cicada Core host containing the application credential secret. `Vault` kind (required): " +
 					"path to a file on the Cicada Core host containing the Vault token, or the AppRole " +
-					"secret id when `credential_id` is set. Alternatively store the credential inline with " +
-					"`credential`.",
+					"secret id when `credential_id` is set. `Bitwarden` kind (required): path to a JSON file " +
+					"on the Cicada Core host holding both parts of the credential, " +
+					"`{\"client_secret\": \"...\", \"password\": \"...\"}`. Alternatively store the " +
+					"credential inline with `credential`.",
 				Optional: true,
 			},
 			"certificate_path": schema.StringAttribute{
@@ -228,31 +253,31 @@ func validateKeyProvider(m *keyProviderModel, diags *diag.Diagnostics) {
 	if m.Kind.IsUnknown() {
 		return
 	}
-	switch m.Kind.ValueString() {
+	kind := m.Kind.ValueString()
+	switch kind {
 	case "OvhKms":
 		if m.KmsId.IsNull() {
 			diags.AddAttributeError(path.Root("kms_id"), "Missing OvhKms connection config",
 				"`OvhKms` providers require `kms_id`.")
 		}
-		if !m.AuthEndpoint.IsNull() || !m.CredentialId.IsNull() {
-			diags.AddAttributeError(path.Root("kind"), "Config is not valid for OvhKms key providers",
-				"`auth_endpoint` and `credential_id` do not apply to `OvhKms` providers.")
+		if !m.CredentialId.IsNull() {
+			diags.AddAttributeError(path.Root("credential_id"), "Config is not valid for OvhKms key providers",
+				"`credential_id` does not apply to `OvhKms` providers.")
 		}
 	case "Barbican":
 		if m.AuthEndpoint.IsNull() || m.CredentialId.IsNull() {
 			diags.AddAttributeError(path.Root("kind"), "Missing Barbican connection config",
 				"`Barbican` providers require `auth_endpoint` and `credential_id`.")
 		}
-		fallthrough
-	case "Vault":
-		if !m.KmsId.IsNull() || !m.Certificate.IsNull() || !m.CertificatePath.IsNull() || !m.CertificateKeyPath.IsNull() {
-			diags.AddAttributeError(path.Root("kind"), "Config is only valid for OvhKms key providers",
-				"`kms_id`, `certificate`, `certificate_path` and `certificate_key_path` only apply to `OvhKms` providers.")
-		}
-		if m.Kind.ValueString() == "Vault" && !m.AuthEndpoint.IsNull() {
-			diags.AddAttributeError(path.Root("auth_endpoint"), "Config is only valid for Barbican key providers",
-				"`auth_endpoint` only applies to `Barbican` providers.")
-		}
+	}
+	if !kindUsesAuthEndpoint(kind) && !m.AuthEndpoint.IsNull() {
+		diags.AddAttributeError(path.Root("auth_endpoint"), "Config is only valid for Barbican and Bitwarden key providers",
+			"`auth_endpoint` only applies to `Barbican` and `Bitwarden` providers.")
+	}
+	validateBitwardenCredential(kind, m.CredentialId, m.Credential, m.Password, "key", diags)
+	if kind != "OvhKms" && (!m.KmsId.IsNull() || !m.Certificate.IsNull() || !m.CertificatePath.IsNull() || !m.CertificateKeyPath.IsNull()) {
+		diags.AddAttributeError(path.Root("kind"), "Config is only valid for OvhKms key providers",
+			"`kms_id`, `certificate`, `certificate_path` and `certificate_key_path` only apply to `OvhKms` providers.")
 	}
 }
 
@@ -283,6 +308,7 @@ func (r *keyProviderResource) Create(ctx context.Context, req resource.CreateReq
 		"kms_id":               optString(plan.KmsId),
 		"credential_id":        optString(plan.CredentialId),
 		"credential":           optString(plan.Credential),
+		"password":             optString(plan.Password),
 		"certificate":          optString(plan.Certificate),
 		"certificate_key":      optString(plan.CertificateKey),
 		"encryption_key":       optString(plan.EncryptionKey),
@@ -336,9 +362,11 @@ func (r *keyProviderResource) Update(ctx context.Context, req resource.UpdateReq
 	// The credential source in the plan wins: the API treats each
 	// as a switch to that source, so re-sending the planned one
 	// keeps the stored credential in sync and applies source /
-	// bootstrap key changes.
+	// bootstrap key changes. `password` (Bitwarden) is the second
+	// part of the same inline credential and travels with it.
 	if !plan.Credential.IsNull() || !plan.Certificate.IsNull() {
 		body["credential"] = optString(plan.Credential)
+		body["password"] = optString(plan.Password)
 		body["certificate"] = optString(plan.Certificate)
 		body["certificate_key"] = optString(plan.CertificateKey)
 		body["encryption_key"] = optString(plan.EncryptionKey)
@@ -353,12 +381,17 @@ func (r *keyProviderResource) Update(ctx context.Context, req resource.UpdateReq
 		}
 	}
 	// Kind specific fields can only be sent for their kind.
-	if kind == "Barbican" {
-		body["auth_endpoint"] = optString(plan.AuthEndpoint)
+	// Only send auth_endpoint when it changed, as a string: an
+	// empty string clears the Bitwarden identity override server
+	// side (an absent / null field leaves it unchanged, so a value
+	// removed from the config would otherwise never clear).
+	if kindUsesAuthEndpoint(kind) && !plan.AuthEndpoint.Equal(state.AuthEndpoint) {
+		body["auth_endpoint"] = plan.AuthEndpoint.ValueString()
 	}
 	// Only send credential_id when it changed. An absent field
 	// means unchanged; an empty string (a removed credential_id)
-	// clears it server side (Vault only — Barbican requires one).
+	// clears it server side (Vault only — Barbican and Bitwarden
+	// require one).
 	if kind != "OvhKms" && !plan.CredentialId.Equal(state.CredentialId) {
 		body["credential_id"] = plan.CredentialId.ValueString()
 	}

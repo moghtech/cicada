@@ -2,6 +2,7 @@ import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
 import { Barbican } from "./barbican";
+import { Bitwarden } from "./bitwarden";
 import { Vault } from "./vault";
 
 export type { CredentialSource } from "@/lib/kind-modules";
@@ -24,6 +25,8 @@ export type CreateSecretProviderValues = {
   credential_id: string;
   credential_source: CredentialSource;
   credential: string;
+  /** Bitwarden only: the master password stored with `credential`. */
+  password: string;
   encryption_key: string;
   token_path: string;
 };
@@ -47,6 +50,13 @@ export interface SecretProviderKindModule {
   Fields: (props: {
     form: UseFormReturnType<CreateSecretProviderValues>;
   }) => ReactNode;
+  /** Inline credential inputs, rendered in place of the default
+   * `credential` PasswordInput while the Database source is
+   * selected. For kinds whose inline credential has several parts
+   * (Bitwarden: client secret + master password). */
+  CredentialFields?: (props: {
+    form: UseFormReturnType<CreateSecretProviderValues>;
+  }) => ReactNode;
 }
 
 export const KIND_MODULES: Record<
@@ -55,6 +65,7 @@ export const KIND_MODULES: Record<
 > = {
   [Types.SecretProviderKind.Vault]: Vault,
   [Types.SecretProviderKind.Barbican]: Barbican,
+  [Types.SecretProviderKind.Bitwarden]: Bitwarden,
 };
 
 /** One line explanation of the kind, shown on the provider's page. */
@@ -71,6 +82,8 @@ export function kindLabel(kind: Types.SecretProviderKind): string {
       return "Vault / OpenBao";
     case Types.SecretProviderKind.Barbican:
       return "Barbican";
+    case Types.SecretProviderKind.Bitwarden:
+      return "Bitwarden / Vaultwarden";
   }
 }
 
@@ -121,6 +134,22 @@ export function mappingPathInput(
               "Each name is read from the secret named {prefix}{name}",
             required: false,
           };
+    case Types.SecretProviderKind.Bitwarden:
+      return map
+        ? {
+            label: "Vault Item",
+            placeholder: "The item holding the map, eg. app-env or id:<uuid>",
+            description:
+              "The vault item holding the name -> value map: its exact name, or id:<uuid>",
+            required: true,
+          }
+        : {
+            label: "Folder / Collection (Optional)",
+            placeholder: "Exact name, eg. cicada or collection:cicada",
+            description:
+              "Each name is looked up as an item name in this folder or collection (folder:<name> / collection:<name> disambiguate). Empty: the whole vault",
+            required: false,
+          };
     default:
       return {
         label: "Path",
@@ -130,6 +159,44 @@ export function mappingPathInput(
         description: "Select a provider for kind specific guidance",
         required: map,
       };
+  }
+}
+
+/** Labels for a secret mapping's `field` input, or null when the
+ * field does not apply to the provider kind and mode (Barbican,
+ * Vault Map mode, no provider selected yet). The placeholder is
+ * the server default an empty field falls back to. */
+export function mappingFieldInput(
+  kind: Types.SecretProviderKind | undefined,
+  mode: Types.SecretMappingMode,
+): { label: string; placeholder: string; description: string } | null {
+  const map = mode === Types.SecretMappingMode.Map;
+  switch (kind) {
+    case Types.SecretProviderKind.Vault:
+      return map
+        ? null
+        : {
+            label: "Field",
+            placeholder: "value",
+            description:
+              "The key within each fetched KV secret holding the value (default: value)",
+          };
+    case Types.SecretProviderKind.Bitwarden:
+      return map
+        ? {
+            label: "Map Source",
+            placeholder: "fields",
+            description:
+              "fields (the item's custom fields, default) or notes (the item's notes as a JSON object or KEY=VALUE lines)",
+          }
+        : {
+            label: "Item Attribute",
+            placeholder: "password",
+            description:
+              "The item attribute holding the value: password (default), username, totp, notes, uri, or field:<custom field name>",
+          };
+    default:
+      return null;
   }
 }
 
@@ -153,6 +220,10 @@ export function validateMappingPath(
     case Types.SecretProviderKind.Barbican:
       return map && !path?.trim()
         ? "Map mode needs the name of the secret holding the map"
+        : null;
+    case Types.SecretProviderKind.Bitwarden:
+      return map && !path?.trim()
+        ? "Map mode needs the vault item holding the map"
         : null;
     default:
       // Without a provider the kind is unknown; the (required)

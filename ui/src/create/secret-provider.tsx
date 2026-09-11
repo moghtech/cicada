@@ -38,6 +38,7 @@ const EMPTY_DRAFT: CreateSecretProviderValues = {
   credential_id: "",
   credential_source: "Database",
   credential: "",
+  password: "",
   encryption_key: "",
   token_path: "",
 };
@@ -49,7 +50,7 @@ export default function CreateSecretProvider() {
   // lives here (persisted) and is restored when reopened. The
   // credential itself is never persisted.
   const [draft, setDraft] = useLocalStorage<CreateSecretProviderValues>({
-    key: "create-secret-provider-draft-v3",
+    key: "create-secret-provider-draft-v4",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -131,8 +132,9 @@ function CreateSecretProviderForm({
           : null,
       ...kindValidators(),
     },
-    // The plaintext credential never reaches localStorage.
-    onValuesChange: (values) => setDraft({ ...values, credential: "" }),
+    // The plaintext credential parts never reach localStorage.
+    onValuesChange: (values) =>
+      setDraft({ ...values, credential: "", password: "" }),
   });
   const clear = () => {
     form.setValues(EMPTY_DRAFT);
@@ -161,6 +163,13 @@ function CreateSecretProviderForm({
               credential:
                 values.credential_source === "Database"
                   ? values.credential
+                  : undefined,
+              // The second credential part of two-part kinds (the
+              // Bitwarden master password), stored with `credential`.
+              password:
+                values.credential_source === "Database" &&
+                KIND_MODULES[values.kind].labels.password
+                  ? values.password || undefined
                   : undefined,
               encryption_key:
                 values.credential_source === "Database"
@@ -241,13 +250,17 @@ function CreateSecretProviderForm({
       />
       {credentialSource === "Database" ? (
         <>
-          <PasswordInput
-            {...form.getInputProps("credential")}
-            withAsterisk
-            label={KindModule.labels.credential}
-            placeholder={KindModule.labels.credentialPlaceholder}
-            key={form.key("credential")}
-          />
+          {KindModule.CredentialFields ? (
+            <KindModule.CredentialFields form={form} />
+          ) : (
+            <PasswordInput
+              {...form.getInputProps("credential")}
+              withAsterisk
+              label={KindModule.labels.credential}
+              placeholder={KindModule.labels.credentialPlaceholder}
+              key={form.key("credential")}
+            />
+          )}
           <ResourceSelector
             type="EncryptionKey"
             label="Credential Encryption Key"

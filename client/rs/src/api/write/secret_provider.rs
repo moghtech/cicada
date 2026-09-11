@@ -49,14 +49,20 @@ pub struct CreateSecretProvider {
   /// eg. `https://vault.example.com:8200`.
   /// For Barbican kind (required), the Key Manager endpoint,
   /// eg. `https://keymanager.example.com:9311`.
+  /// For Bitwarden kind (required), the server base address
+  /// serving `/api` and `/identity`: the Vaultwarden address, or
+  /// `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.
   ///
   /// Endpoints must not carry URL userinfo
   /// (`scheme://user:password@host`): 400. The credential belongs
   /// in `credential` / `token_path`. An endpoint is far less
   /// guarded (it reaches error messages and non-admin reads).
   pub endpoint: String,
-  /// Barbican kind only (required). The Keystone identity endpoint
+  /// Barbican kind (required): the Keystone identity endpoint
   /// used to authenticate, eg. `https://keystone.example.com:5000`.
+  /// Bitwarden kind (optional): the identity server base address
+  /// when it differs from
+  /// `{endpoint}/identity`, eg. `https://identity.bitwarden.com`.
   /// No URL userinfo, like `endpoint`.
   pub auth_endpoint: Option<String>,
   /// For Vault kind (optional), the AppRole role id. The
@@ -64,20 +70,32 @@ pub struct CreateSecretProvider {
   /// `token_path` holds the secret id.
   /// For Barbican kind (required), the Keystone application
   /// credential id (UUID).
+  /// For Bitwarden kind (required), the personal API key client
+  /// id (`user.<uuid>`).
   pub credential_id: Option<String>,
   /// The provider credential, stored on the database encrypted
   /// under `encryption_key`: the Vault token (or AppRole secret
-  /// id when `credential_id` is set), or the Barbican application
-  /// credential secret. Write-only: never returned by reads.
+  /// id when `credential_id` is set), the Barbican application
+  /// credential secret, or the Bitwarden API key client secret
+  /// (with the master password in `password`). Write-only: never
+  /// returned by reads.
   /// Exactly one of `credential` / `token_path` is required.
   pub credential: Option<String>,
+  /// Bitwarden kind only (required alongside `credential`): the
+  /// account master password, stored encrypted together with
+  /// `credential`. The vault is end to end encrypted, so the API
+  /// key alone cannot read it. Write-only: never returned by
+  /// reads. Not used with `token_path` (the file carries both
+  /// parts).
+  pub password: Option<String>,
   /// The encryption key for `credential`. Defaults to the instance
   /// default key. Only valid with `credential`.
   pub encryption_key: Option<EncryptionKeyId>,
   /// Path to a file on the Core host holding the credential
   /// `credential` would hold inline, read on use (so the file can
-  /// be rotated externally). Exactly one of `credential` /
-  /// `token_path` is required.
+  /// be rotated externally). For Bitwarden kind, a JSON file
+  /// holding both parts: `{"client_secret": "...", "password":
+  /// "..."}`. Exactly one of `credential` / `token_path` is required.
   pub token_path: Option<String>,
   /// How long fetched values are served from the Core memory
   /// cache before being fetched again, in seconds.
@@ -125,13 +143,16 @@ pub struct UpdateSecretProvider {
   /// in `credential` / `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
-  /// Barbican kind only. Update the Keystone identity endpoint.
-  /// No URL userinfo, like `endpoint`.
+  /// Barbican / Bitwarden kinds only.
+  /// Update the Keystone identity endpoint / the Bitwarden
+  /// identity server override (an empty string clears the
+  /// override). No URL userinfo, like `endpoint`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Vault AppRole role id / Keystone application
-  /// credential id. An empty string clears it (Vault only —
-  /// Barbican requires one); an absent field leaves it unchanged.
+  /// credential id / Bitwarden API key client id. An empty string
+  /// clears it (Vault only — Barbican and Bitwarden require one);
+  /// an absent field leaves it unchanged.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
   /// Store an inline credential on the database (encrypted under
@@ -140,6 +161,12 @@ pub struct UpdateSecretProvider {
   /// provider off `token_path`. Cannot be combined with `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential: Option<String>,
+  /// Bitwarden kind only. Store the account master password
+  /// inline, alongside (or instead of) `credential`. A partial
+  /// update (only `credential` or only `password`) keeps the other
+  /// stored part; a provider on `token_path` needs both.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub password: Option<String>,
   /// The encryption key for `credential`. Only valid alongside
   /// `credential`; use [UpdateSecretProviderEncryptionKey] to
   /// move a stored credential to another key.

@@ -35,6 +35,7 @@ pub struct KeyProviderRecord {
   /// - OvhKms
   /// - Barbican
   /// - Vault (also OpenBao)
+  /// - Bitwarden (also Vaultwarden)
   pub kind: KeyProviderKind,
   /// For OvhKms providers, the regional KMS REST endpoint,
   /// eg. `https://eu-west-rbx.okms.ovh.net`.
@@ -42,10 +43,16 @@ pub struct KeyProviderRecord {
   /// eg. `https://keymanager.example.com:9311`.
   /// For Vault providers, the server address,
   /// eg. `https://vault.example.com:8200`.
+  /// For Bitwarden providers, the server base address, serving
+  /// `/api` and `/identity`: the Vaultwarden address, or
+  /// `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.
   pub endpoint: String,
   /// For Barbican providers:
   /// The Keystone identity endpoint used to authenticate,
   /// eg. `https://keystone.example.com:5000`.
+  /// For Bitwarden providers (optional):
+  /// The identity server base address when it differs from
+  /// `{endpoint}/identity`, eg. `https://identity.bitwarden.com`.
   pub auth_endpoint: Option<String>,
   /// For OvhKms providers:
   /// The KMS (okms) domain id (UUID). Fixed at creation.
@@ -55,6 +62,8 @@ pub struct KeyProviderRecord {
   /// For Vault providers (optional), the AppRole role id. The
   /// provider then logs in through `auth/approle/login` and the
   /// credential holds the secret id.
+  /// For Bitwarden providers, the personal API key client id
+  /// (`user.<uuid>`).
   pub credential_id: Option<String>,
   /// Whether an inline credential is stored (encrypted) on the
   /// database. The credential itself is write-only and never
@@ -73,6 +82,9 @@ pub struct KeyProviderRecord {
   /// For Vault providers, path to a file on the Core host
   /// containing the Vault token, or the AppRole secret id when
   /// `credential_id` is set.
+  /// For Bitwarden providers, path to a JSON file on the Core host
+  /// holding both parts of the credential:
+  /// `{"client_secret": "...", "password": "..."}`.
   /// Null when an inline credential is stored instead.
   pub token_path: Option<String>,
   /// For OvhKms providers:
@@ -157,6 +169,21 @@ pub enum KeyProviderKind {
   /// stored. Authenticates with a token, or via AppRole login
   /// when a role id is configured.
   Vault,
+  /// A Bitwarden or Vaultwarden (identical API) Password Manager
+  /// vault. Keys are stored as the password of a login item; only
+  /// the item id is stored. The vault is end to end encrypted, so
+  /// Core decrypts it: authenticates with a personal API key
+  /// (client id + secret) plus the account master password.
+  Bitwarden,
+}
+
+impl KeyProviderKind {
+  /// Whether the kind authenticates against a separate identity
+  /// endpoint (`auth_endpoint`): required for Barbican (Keystone),
+  /// optional for the Bitwarden kinds (identity server override).
+  pub fn uses_auth_endpoint(&self) -> bool {
+    matches!(self, Self::Barbican | Self::Bitwarden)
+  }
 }
 
 /// The sortable [crate::api::read::ListKeyProviders] columns. The
@@ -173,7 +200,7 @@ pub enum KeyProviderSortBy {
   CreatedAt,
   /// Sort by name (case insensitive), A to Z.
   Name,
-  /// Sort by kind (OvhKms / Barbican / Vault).
+  /// Sort by kind (OvhKms / Barbican / Vault / Bitwarden).
   Kind,
   /// Sort by endpoint, A to Z.
   Endpoint,

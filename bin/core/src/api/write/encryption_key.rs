@@ -5,7 +5,9 @@ use cicada_client::{
     encryption_key::{
       EncryptionKeyId, EncryptionKeyKind, EncryptionKeyRecord,
     },
-    key_provider::{KeyProviderId, KeyProviderRecord},
+    key_provider::{
+      KeyProviderId, KeyProviderKind, KeyProviderRecord,
+    },
   },
 };
 use mogh_encryption::{BASE64URL, Key, Zeroizing, aead};
@@ -19,57 +21,209 @@ use crate::{
   encryption::{
     convert_encryption_key, encryption_keys, into_plain,
     key_provider::{
-      ensure_bootstrap_kind, resolve_provider_credential,
+      active_key_provider, ensure_bootstrap_kind,
+      resolve_provider_credential,
     },
   },
 };
 
-/// The active key provider a remote key of `kind` is created on
-/// (or moved to): it must exist, be active, and be of the kind's
-/// provider kind.
-async fn key_provider_for_kind(
+/// The active key provider an External key is created on: exactly
+/// External keys carry one (400 otherwise), and it must exist and
+/// be active. Its kind decides which KMS the key lives in.
+async fn external_key_provider(
   kind: EncryptionKeyKind,
   provider: Option<KeyProviderId>,
 ) -> mogh_error::Result<Option<KeyProviderRecord>> {
-  let Some(provider_kind) = kind.provider_kind() else {
+  if !kind.is_external() {
     if provider.is_some() {
       return Err(
-        anyhow!(
-          "'provider' only applies to remote KMS kind keys (OvhKms / Barbican / Vault)"
-        )
-        .status_code(StatusCode::BAD_REQUEST),
+        anyhow!("'provider' only applies to External kind keys")
+          .status_code(StatusCode::BAD_REQUEST),
       );
     }
     return Ok(None);
-  };
+  }
   let id = provider
+    .context(
+      "External kind requires 'provider': the key provider holding the KMS connection and credential the key lives on",
+    )
+    .status_code(StatusCode::BAD_REQUEST)?;
+  active_key_provider(&id).await.map(Some)
+}
+
+/// An existing remote key is the source of truth, mirroring Disk
+/// key files: decode it (400 when `what` does not hold a key) and
+/// refuse a provided key that differs (400). Returns the key with
+/// its encoding, as stored remotely.
+fn adopt_existing_key(
+  what: &str,
+  existing: &str,
+  provided: Option<&Key>,
+) -> mogh_error::Result<(Key, Zeroizing<String>)> {
+  let encoded = Zeroizing::new(existing.trim().to_string());
+  let existing = Key::from_base64url(encoded.as_bytes())
     .with_context(|| {
-      format!(
-        "{kind} kind requires 'provider': the {provider_kind} key provider holding the KMS connection and credential"
-      )
+      format!("{what} does not hold a base64url encoded key")
     })
     .status_code(StatusCode::BAD_REQUEST)?;
-  let provider = query::key_provider::get_key_provider(&id.0).await?;
-  if provider.archived.is_some() {
+  if provided.is_some_and(|provided| *provided != existing) {
     return Err(
       anyhow!(
-        "Key provider '{}' is archived. Restore it before use.",
-        provider.name
+        "{what} already holds a key that does not match the provided key"
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  if provider.kind != provider_kind {
-    return Err(
-      anyhow!(
-        "Key provider '{}' has kind '{}'; {kind} keys need a '{provider_kind}' kind provider",
-        provider.name,
-        provider.kind
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
+  Ok((existing, encoded))
+}
+
+/// The note stored next to a key held in a remote secret store.
+fn key_note(name: &str) -> String {
+  format!("Cicada encryption key '{name}'. Do not edit or delete.")
+}
+
+const PATH_REQUIRED_VAULT: &str = "Keys on a Vault provider require 'path' (KV v2 location, `mount/sub/path`)";
+const PATH_REQUIRED_BITWARDEN: &str = "Keys on a Bitwarden provider require 'path' (the vault item to hold the key: its name, or `id:<uuid>` for an existing item)";
+const KEY_ID_REQUIRED_OKMS: &str = "Keys on an OvhKms provider require 'key_id' (the service key id wrapping the master key)";
+const NO_PROVIDED_KEY_OKMS: &str = "OvhKms keys are generated inside the KMS and cannot use a pre-existing key. \
+  Create the key fresh and migrate existing data with key rotation.";
+
+/// Put an External key on its provider's KMS: generate it there
+/// (OvhKms), store the generated / provided key (Barbican, or a
+/// Vault / Bitwarden location holding nothing
+/// yet), or adopt the key an existing location already holds
+/// (refusing a provided key that differs). Also proves the
+/// provider's config and credential work before anything is
+/// encrypted under the key. Returns the key to verify against
+/// (adopted or KMS-generated keys replace the passed one), its
+/// encoding, and the location kept in the row's `key` column.
+async fn create_external_key(
+  provider: &KeyProviderRecord,
+  name: &str,
+  path: Option<String>,
+  key_id: Option<&str>,
+  provided: bool,
+  key: Key,
+  encoded_key: Zeroizing<String>,
+) -> mogh_error::Result<(Key, Zeroizing<String>, String)> {
+  use KeyProviderKind::*;
+  // The request is vetted before the provider's credential (and
+  // the bootstrap key wrapping it) is touched.
+  let location = match provider.kind {
+    OvhKms => {
+      if provided {
+        return Err(
+          anyhow!(NO_PROVIDED_KEY_OKMS)
+            .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      key_id
+        .context(KEY_ID_REQUIRED_OKMS)
+        .status_code(StatusCode::BAD_REQUEST)?;
+      None
+    }
+    Barbican => None,
+    Vault => Some(path.context(PATH_REQUIRED_VAULT)),
+    Bitwarden => Some(path.context(PATH_REQUIRED_BITWARDEN)),
   }
-  Ok(Some(provider))
+  .transpose()
+  .status_code(StatusCode::BAD_REQUEST)?;
+  let credential = resolve_provider_credential(provider).await?;
+  let adopt = |what: &str, existing: &str, key: &Key| {
+    adopt_existing_key(what, existing, provided.then_some(key))
+  };
+  Ok(match provider.kind {
+    OvhKms => {
+      let okms = crate::clients::okms::Okms::from_provider(
+        provider,
+        key_id.map(String::from),
+        credential,
+      )
+      .status_code(StatusCode::BAD_REQUEST)?;
+      // Only the wrapped blob is stored on the row.
+      let (kms_key, wrapped) = okms
+        .generate_datakey(name)
+        .await
+        .context("Failed to generate data key with OVH KMS")?;
+      let kms_key = Zeroizing::new(kms_key);
+      let key = Key::from_slice(&kms_key)
+        .context("OVH KMS returned invalid key length")?;
+      let encoded_key = key.to_base64url();
+      (key, encoded_key, wrapped)
+    }
+    Barbican => {
+      let barbican =
+        crate::clients::barbican::Barbican::from_key_provider(
+          provider, credential,
+        )
+        .status_code(StatusCode::BAD_REQUEST)?;
+      let secret_ref = barbican
+        .store_secret(name, &encoded_key)
+        .await
+        .context("Failed to store key in Barbican")?;
+      (key, encoded_key, secret_ref)
+    }
+    Vault => {
+      let location = location.context("unreachable")?;
+      let vault = crate::clients::vault::Vault::from_key_provider(
+        provider, &location, credential,
+      )
+      .status_code(StatusCode::BAD_REQUEST)?;
+      let (key, encoded_key) = match vault
+        .fetch_key()
+        .await
+        .context("Failed to read Vault key location")?
+      {
+        Some(existing) => {
+          adopt("The Vault secret at path", &existing, &key)?
+        }
+        None => {
+          vault
+            .store_key(&encoded_key)
+            .await
+            .context("Failed to store key in Vault")?;
+          (key, encoded_key)
+        }
+      };
+      (key, encoded_key, vault.kv_location())
+    }
+    Bitwarden => {
+      let location = location.context("unreachable")?;
+      let bitwarden =
+        crate::clients::bitwarden::Bitwarden::from_key_provider(
+          provider, credential,
+        )
+        .status_code(StatusCode::BAD_REQUEST)?;
+      match bitwarden
+        .find_item(&location)
+        .await
+        .context("Failed to look up the Bitwarden key item")?
+      {
+        Some(item) => {
+          let material = item
+            .key_material_or_err()
+            .status_code(StatusCode::BAD_REQUEST)?;
+          let (key, encoded_key) = adopt(
+            &format!("Bitwarden item '{}'", item.name),
+            material,
+            &key,
+          )?;
+          (key, encoded_key, item.id.clone())
+        }
+        None => {
+          let id = bitwarden
+            .create_login_item(
+              &location,
+              &encoded_key,
+              &key_note(name),
+            )
+            .await
+            .context("Failed to create the Bitwarden key item")?;
+          (key, encoded_key, id)
+        }
+      }
+    }
+  })
 }
 
 impl Resolve<WriteArgs> for CreateEncryptionKey {
@@ -104,139 +258,67 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     let mut encoded_key = key.to_base64url();
 
     let mut path = trimmed(self.path.take());
-    let mut key_id = trimmed(self.key_id.take());
+    let key_id = trimmed(self.key_id.take());
     let provider =
-      key_provider_for_kind(self.kind, self.provider.take()).await?;
+      external_key_provider(self.kind, self.provider.take()).await?;
     if key_id.is_some()
-      && !matches!(self.kind, EncryptionKeyKind::OvhKms)
+      && provider.as_ref().map(|provider| provider.kind)
+        != Some(KeyProviderKind::OvhKms)
     {
       return Err(
-        anyhow!("'key_id' only applies to 'OvhKms' kind keys")
-          .status_code(StatusCode::BAD_REQUEST),
+        anyhow!(
+          "'key_id' only applies to External keys on an 'OvhKms' kind key provider"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+
+    // `path` names the key file (Disk) or the location on a KMS
+    // that has one (Vault / Bitwarden); anywhere
+    // else it would be silently dropped, which a client (Terraform
+    // keeps it in state, replacing the key on a later edit) cannot
+    // tell from it being honoured.
+    let path_applies = match self.kind {
+      EncryptionKeyKind::Disk => true,
+      EncryptionKeyKind::External => matches!(
+        provider.as_ref().map(|provider| provider.kind),
+        Some(KeyProviderKind::Vault | KeyProviderKind::Bitwarden)
+      ),
+      EncryptionKeyKind::Memory | EncryptionKeyKind::Database => {
+        false
+      }
+    };
+    if path.is_some() && !path_applies {
+      return Err(
+        anyhow!(
+          "'path' only applies to Disk keys and External keys on a Vault / Bitwarden provider"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
       );
     }
 
     // Fix the stored data
     match self.kind {
-      EncryptionKeyKind::Memory => {
-        path = None;
-      }
+      EncryptionKeyKind::Memory => {}
 
       EncryptionKeyKind::Database => {
-        path = None;
         self.key = Some(encoded_key.to_string());
       }
 
-      EncryptionKeyKind::OvhKms => {
-        path = None;
-        // The KMS datakey flow has no way to wrap caller
-        // provided bytes, only keys it generates itself.
-        if provided_key.is_some() {
-          return Err(
-            anyhow!(
-              "OvhKms keys are generated inside the KMS and cannot use a pre-existing key. \
-              Create the key fresh and migrate existing data with key rotation."
-            )
-            .status_code(StatusCode::BAD_REQUEST),
-          );
-        }
+      EncryptionKeyKind::External => {
         let provider = provider.as_ref().context("unreachable")?;
-        key_id = Some(
-          key_id
-            .context(
-              "OvhKms kind requires 'key_id' (the service key id wrapping the master key)",
-            )
-            .status_code(StatusCode::BAD_REQUEST)?,
-        );
-        let credential =
-          resolve_provider_credential(provider).await?;
-        let okms = crate::clients::okms::Okms::from_provider(
+        let location;
+        (key, encoded_key, location) = create_external_key(
           provider,
-          key_id.clone(),
-          credential,
+          &self.name,
+          path.take(),
+          key_id.as_deref(),
+          provided_key.is_some(),
+          key,
+          encoded_key,
         )
-        .status_code(StatusCode::BAD_REQUEST)?;
-        // Generate the key in the KMS, storing only the wrapped
-        // blob on the row. Also proves the KMS config /
-        // credentials work before the key is created.
-        let (kms_key, wrapped) = okms
-          .generate_datakey(&self.name)
-          .await
-          .context("Failed to generate data key with OVH KMS")?;
-        let kms_key = Zeroizing::new(kms_key);
-        key = Key::from_slice(&kms_key)
-          .context("OVH KMS returned invalid key length")?;
-        encoded_key = key.to_base64url();
-        self.key = Some(wrapped);
-      }
-
-      EncryptionKeyKind::Barbican => {
-        path = None;
-        let provider = provider.as_ref().context("unreachable")?;
-        let credential =
-          resolve_provider_credential(provider).await?;
-        let barbican =
-          crate::clients::barbican::Barbican::from_key_provider(
-            provider, credential,
-          )
-          .status_code(StatusCode::BAD_REQUEST)?;
-        // Store the (generated or provided) key as a Key Manager
-        // secret, keeping only its ref on the row. Also proves the
-        // config / credentials work before the key is created.
-        let secret_ref = barbican
-          .store_secret(&self.name, &encoded_key)
-          .await
-          .context("Failed to store key in Barbican")?;
-        self.key = Some(secret_ref);
-      }
-
-      EncryptionKeyKind::Vault => {
-        let provider = provider.as_ref().context("unreachable")?;
-        let location = path
-          .take()
-          .context(
-            "Vault kind requires 'path' (KV v2 location, `mount/sub/path`)",
-          )
-          .status_code(StatusCode::BAD_REQUEST)?;
-        let credential =
-          resolve_provider_credential(provider).await?;
-        let vault = crate::clients::vault::Vault::from_key_provider(
-          provider, &location, credential,
-        )
-        .status_code(StatusCode::BAD_REQUEST)?;
-        // Store the (generated or provided) key as a KV secret,
-        // keeping only its location on the row. Also proves the
-        // config / credentials work before the key is created.
-        match vault
-          .fetch_key()
-          .await
-          .context("Failed to read Vault key location")?
-        {
-          Some(existing) => {
-            // An existing key secret at the location is the
-            // source of truth, mirroring Disk key files.
-            let existing_encoded =
-              Zeroizing::new(existing.trim().to_string());
-            let existing_key =
-              Key::from_base64url(existing_encoded.as_bytes())?;
-            if provided_key.is_some() && existing_key != key {
-              return Err(
-                anyhow!(
-                  "Vault already holds a key at path that does not match the provided key"
-                )
-                .status_code(StatusCode::BAD_REQUEST),
-              );
-            }
-            (key, encoded_key) = (existing_key, existing_encoded);
-          }
-          None => {
-            vault
-              .store_key(&encoded_key)
-              .await
-              .context("Failed to store key in Vault")?;
-          }
-        }
-        self.key = Some(vault.kv_location());
+        .await?;
+        self.key = Some(location);
       }
 
       EncryptionKeyKind::Disk => {
@@ -248,19 +330,11 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           Ok(contents) => {
             // An existing key file is the source of truth.
             let contents = Zeroizing::new(contents);
-            let file_encoded =
-              Zeroizing::new(contents.trim().to_string());
-            let file_key =
-              Key::from_base64url(file_encoded.as_bytes())?;
-            if provided_key.is_some() && file_key != key {
-              return Err(
-                anyhow!(
-                  "Key file at path already exists and does not match the provided key"
-                )
-                .status_code(StatusCode::BAD_REQUEST),
-              );
-            }
-            (key, encoded_key) = (file_key, file_encoded);
+            (key, encoded_key) = adopt_existing_key(
+              "The key file at path",
+              &contents,
+              provided_key.is_some().then_some(&key),
+            )?;
           }
           Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             write_key_file(path, &encoded_key).await?;
@@ -413,21 +487,44 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       // new file the way create verifies an existing one.
       verify_key_file(path, &encryption_key).await?;
     }
-    if self.provider.is_some() {
-      if !encryption_key.kind.is_remote() {
+    if let Some(target) = &self.provider {
+      let current = encryption_key
+        .provider
+        .as_ref()
+        .filter(|_| encryption_key.kind.is_external())
+        .context(
+          "'provider' can only be updated on External kind keys",
+        )
+        .status_code(StatusCode::BAD_REQUEST)?;
+      // The stored location (`key`, `key_id`) only means something
+      // on the same kind of KMS, so a key moves between providers
+      // of its current provider's kind (the current one may be
+      // archived along with an archived key: only its kind is
+      // needed here). Re-sending the current provider is a no-op.
+      let (current, target) = if target.0 == current.0 {
+        (None, None)
+      } else {
+        tokio::try_join!(
+          query::key_provider::get_key_provider(&current.0),
+          active_key_provider(target)
+        )
+        .map(|(current, target)| (Some(current), Some(target)))?
+      };
+      if let (Some(current), Some(target)) = (current, target)
+        && target.kind != current.kind
+      {
         return Err(
           anyhow!(
-            "'provider' can only be updated on remote KMS kind keys (OvhKms / Barbican / Vault)"
+            "Key provider '{}' has kind '{}'; the key lives on the '{}' kind provider '{}' and can only move to another '{}' provider",
+            target.name,
+            target.kind,
+            current.kind,
+            current.name,
+            current.kind
           )
           .status_code(StatusCode::BAD_REQUEST),
         );
       }
-      // Vets existence, active status and the kind match.
-      key_provider_for_kind(
-        encryption_key.kind,
-        self.provider.clone(),
-      )
-      .await?;
     }
     let cipher = self.cipher;
     // The record carries the key material of Database kind keys:
@@ -471,7 +568,7 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
       );
     }
 
-    // For remote KMS kinds this is a manual override: the backed
+    // For External keys this is a manual override: the backed
     // up key from the create response can be submitted when the
     // KMS is unreachable or gone.
     if !encryption_key.kind.tracks_initialization() {

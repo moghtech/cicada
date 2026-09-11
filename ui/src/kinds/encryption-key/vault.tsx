@@ -1,19 +1,19 @@
 import { TextInput } from "@mantine/core";
-import { Types } from "cicada_client";
 import type { EncryptionKeyKindModule } from ".";
 
-/** Everything HashiCorp Vault / OpenBao specific about a key in
- * the frontend: its KV location. The Vault connection lives on
- * the key provider. */
+/** Everything HashiCorp Vault / OpenBao specific about an External
+ * key in the frontend: its KV location. The Vault connection
+ * lives on the key provider. */
 export const Vault: EncryptionKeyKindModule = {
   description:
     "Stored as a KV v2 secret in a HashiCorp Vault or OpenBao, fetched through the key provider automatically on startup.",
-  providerKind: Types.KeyProviderKind.Vault,
-  initialValues: {},
+  initialValues: {
+    path: "",
+  },
   validate: {
     path: (path) => {
       const trimmed = path?.trim().replace(/^\/+|\/+$/g, "") ?? "";
-      if (!trimmed) return "KV path is required for Vault keys";
+      if (!trimmed) return "KV path is required for keys on a Vault provider";
       if (!trimmed.includes("/")) {
         return "KV path needs the full location of the key secret (mount/sub/path)";
       }
@@ -23,7 +23,6 @@ export const Vault: EncryptionKeyKindModule = {
   // The create response returns the raw key once, worth saving as a
   // disaster recovery backup in case Vault access is ever lost.
   showCreatedKey: true,
-  initializable: true,
   Fields: ({ form }) => (
     <TextInput
       {...form.getInputProps("path")}

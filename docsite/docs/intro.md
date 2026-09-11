@@ -11,7 +11,7 @@ Cicada is a web application for managing secrets and configuration files, and de
 - **Template your files**. Reference secrets inline (`[[SECRET_NAME]]`, `{{SECRET_NAME}}`, or `${SECRET_NAME}`), and Cicada interpolates them into the delivered files.
 - **Deliver in memory**. Files are mounted on devices via RAM-backed tmpfs (or live over FUSE), so secrets never touch disk.
 - **Control access centrally**. Policies grant groups of users and devices access to specific filesystems and secret environments, read-only or read-write.
-- **Encrypt everything at rest**. Secrets and file contents are encrypted with named encryption keys — held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, or Vault / OpenBao).
+- **Encrypt everything at rest**. Secrets and file contents are encrypted with named encryption keys — held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, Vault / OpenBao, or Bitwarden / Vaultwarden).
 - **Checkpoint and roll back**. Files and secrets keep version history via checkpoints, and deletes archive rather than destroy.
 
 There is no limit to the number of devices you can connect, and there never will be.
@@ -22,8 +22,8 @@ Cicada is composed of two components: **Core** and **Periphery**.
 
 | Component | Role |
 |---|---|
-| **Core** | Web server hosting the API and browser UI, backed by Postgres. Stores all filesystems and secrets encrypted at rest. All user interaction flows through Core. |
-| **Periphery** | Small, stateless agent running on each connected device. Holds a realtime websocket to Core and mounts filesystems locally — Core pushes change notifications, and contents are delivered with secrets interpolated at delivery time. |
+| **Core** | Web server hosting the API and browser UI, backed by Postgres. Stores all filesystems and secrets encrypted at rest. |
+| **Periphery** | Small, stateless agent running on each connected device. Holds a realtime websocket to Core and mounts filesystems and secrets locally. Core pushes change notifications, and contents are delivered with secrets interpolated at delivery time. |
 
 Periphery authenticates to Core with an X25519 keypair over a Noise handshake. New devices can self-register using an **onboarding key**, so provisioning a fleet doesn't require touching the UI for every machine.
 
@@ -89,7 +89,7 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 
 ## Encryption and history
 
-Secret and file data is encrypted at rest with named **encryption keys**. Data keys are themselves wrapped by a master key — held in memory, on disk, or in an external KMS — and keys are assigned per filesystem and per secret environment, so different filesystems and environments can use different keys.
+Secret and file data is encrypted at rest with named **encryption keys**. Data keys are themselves wrapped by a master key. These are held in memory (API initialized), on disk, or in an external KMS for no-touch Cicada restarts. Keys are assigned per filesystem and per secret environment, so different filesystems and environments can use different keys. Easily re-encrypt your data at any time by moving to another encryption key.
 
 **Checkpoints** capture named versions of any file or secret, so config changes can be reviewed and rolled back. Deleting a resource moves it to the archive rather than destroying it.
 
@@ -100,3 +100,4 @@ Everything in Cicada is available over a typed HTTP API, with interactive OpenAP
 - [**Rust crate**](https://crates.io/crates/cicada_client)
 - [**NPM package**](https://www.npmjs.com/package/cicada_client)
 - [**Terraform provider**](./ecosystem/terraform.md) for managing filesystems, secrets, and policies as code.
+

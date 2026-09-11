@@ -29,17 +29,17 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 -- under. Kinds by where the key material lives: 'Memory' (entered
 -- on each startup, never stored), 'Disk' (a key file on the Core
 -- host, at 'path'), 'Database' (in the row itself, in 'key'), and
--- the remote kinds — 'OvhKms' (wrapped by a KMS-held service key,
--- the wrapped blob in 'key'), 'Barbican' / 'Vault' (stored in the
--- remote manager, only its location in 'key'). Remote kinds reach
--- their KMS through a key provider (the connection + credential,
--- below). The key itself only carries its location on that
--- provider ('key', plus the OvhKms service key id).
+-- 'External' (in a KMS reached through a key provider: the
+-- connection + credential, below, whose kind decides the store).
+-- An External key only carries its location on that provider in
+-- 'key' (the OvhKms-wrapped blob, the Barbican secret ref, the
+-- Vault KV path, the Bitwarden item id) plus the OvhKms service
+-- key id.
 CREATE TABLE encryption_keys (
   id                      UUID PRIMARY KEY,
   name                    TEXT NOT NULL,
   kind                    TEXT NOT NULL CHECK (kind IN
-    ('Memory', 'Disk', 'Database', 'OvhKms', 'Barbican', 'Vault')),
+    ('Memory', 'Disk', 'Database', 'External')),
   -- The AEAD cipher new data under the key is encrypted with. Each
   -- ciphertext records its own cipher in a format marker, so this
   -- only steers new writes (and envelope rotations).
@@ -51,17 +51,17 @@ CREATE TABLE encryption_keys (
   verification_nonce      TEXT NOT NULL,
   -- Disk kind: path to the base64 encoded key file on the Core host.
   path                    TEXT,
-  -- Remote kinds: the key provider holding the connection and
+  -- External kind: the key provider holding the connection and
   -- credential (FK added below key_providers, which references
-  -- this table for its bootstrap key). Exactly the remote kinds
-  -- carry one; the handler checks the provider's kind matches.
+  -- this table for its bootstrap key). Exactly the External kind
+  -- carries one.
   provider                UUID,
   CONSTRAINT encryption_keys_provider_by_kind CHECK (
-    (kind IN ('OvhKms', 'Barbican', 'Vault')) = (provider IS NOT NULL)
+    (kind = 'External') = (provider IS NOT NULL)
   ),
-  -- OvhKms kind: the remote service key id (UUID) wrapping the
-  -- master key. Per key, so several keys on one provider can be
-  -- wrapped by different service keys.
+  -- External keys on an OvhKms provider: the remote service key
+  -- id (UUID) wrapping the master key. Per key, so several keys on
+  -- one provider can be wrapped by different service keys.
   key_id                  TEXT,
   -- The key used for newly encrypted data when none is picked
   -- explicitly. At most one key holds the flag (partial unique
@@ -101,7 +101,8 @@ CREATE INDEX encryption_keys_name_trgm
 CREATE TABLE key_providers (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
-  kind            TEXT NOT NULL CHECK (kind IN ('OvhKms', 'Barbican', 'Vault')),
+  kind            TEXT NOT NULL CHECK (kind IN
+    ('OvhKms', 'Barbican', 'Vault', 'Bitwarden')),
   endpoint        TEXT NOT NULL,
   -- Barbican: the Keystone identity endpoint.
   auth_endpoint   TEXT,
@@ -739,7 +740,8 @@ CREATE INDEX policy_environments_environment
 CREATE TABLE secret_providers (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
-  kind            TEXT NOT NULL CHECK (kind IN ('Vault', 'Barbican')),
+  kind            TEXT NOT NULL CHECK (kind IN
+    ('Vault', 'Barbican', 'Bitwarden')),
   endpoint        TEXT NOT NULL,
   -- Barbican: the Keystone identity endpoint.
   auth_endpoint   TEXT,

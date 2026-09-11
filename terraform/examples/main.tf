@@ -106,6 +106,69 @@ resource "cicada_environment_env_file" "prod" {
 #   mode        = "Map" # the KV secret at `path` holds every name
 #   path        = "secret/cicada"
 # }
+#
+# A Bitwarden / Vaultwarden Password Manager vault. The account's
+# personal API key (Settings -> Security -> Keys) logs in; the vault
+# is end-to-end encrypted, so the master password unlocks it.
+# resource "cicada_secret_provider" "bitwarden" {
+#   name          = "tf-bitwarden"
+#   kind          = "Bitwarden" # or Vaultwarden, identical API
+#   endpoint      = "https://vw.example.com" # or https://vault.bitwarden.com / .eu
+#   credential_id = "user.00000000-0000-0000-0000-000000000000" # API key client_id
+#   # Inline: the API key client_secret plus the master password
+#   # (both stored encrypted on the Cicada database); or a
+#   # `token_path` JSON file on the Cicada Core host holding both:
+#   #   {"client_secret": "...", "password": "..."}
+#   credential = var.bitwarden_client_secret
+#   password   = var.bitwarden_master_password
+#   # token_path = "/var/lib/cicada/bitwarden.json"
+# }
+#
+# resource "cicada_secret_mapping" "bitwarden_prod" {
+#   name            = "tf-bitwarden-prod"
+#   environment     = cicada_environment.prod.id
+#   secret_provider = cicada_secret_provider.bitwarden.id
+#   mode            = "Path"        # an item per name ...
+#   path            = "cicada/prod" # ... in this folder (or collection)
+#   field           = "password"    # default; or username / totp / notes / uri / field:<name>
+# }
+
+# Keep the master key outside Cicada, in a Bitwarden / Vaultwarden
+# vault. An `External` key lives in the KMS of its `key_provider`,
+# whose kind (OvhKms / Barbican / Vault / Bitwarden) decides the
+# store and what `path` means. The key provider is the connection;
+# its credential is encrypted under a local Disk / Memory bootstrap
+# key (never an External key). Commented out because creating the
+# provider logs in and unlocks the vault, which must be reachable
+# from Cicada Core.
+# resource "cicada_encryption_key" "bootstrap" {
+#   name = "tf-bootstrap"
+#   kind = "Disk"
+#   path = "/var/lib/cicada/bootstrap.key"
+#   lifecycle { create_before_destroy = true }
+# }
+#
+# resource "cicada_key_provider" "bitwarden" {
+#   name           = "tf-bitwarden-kms"
+#   kind           = "Bitwarden"
+#   endpoint       = "https://vw.example.com"
+#   credential_id  = "user.00000000-0000-0000-0000-000000000000"
+#   credential     = var.bitwarden_client_secret
+#   password       = var.bitwarden_master_password
+#   encryption_key = cicada_encryption_key.bootstrap.id
+# }
+#
+# resource "cicada_encryption_key" "bitwarden" {
+#   name         = "tf-bitwarden-key"
+#   kind         = "External"
+#   key_provider = cicada_key_provider.bitwarden.id # a Bitwarden provider
+#   # The login item holding the key: adopted when an item of this
+#   # exact name (or `id:<uuid>`) exists, created in the personal
+#   # vault otherwise. Only the item id is stored, so renaming the
+#   # item in Bitwarden is safe; changing `path` here replaces the key.
+#   path = "cicada-master-key"
+#   lifecycle { create_before_destroy = true }
+# }
 
 # Sync filesystems from git. The provider is the git host (base
 # URL + credential); each filesystem names its repository with

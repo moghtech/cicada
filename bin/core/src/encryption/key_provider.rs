@@ -6,7 +6,7 @@
 use axum::http::StatusCode;
 use cicada_client::entities::{
   encryption_key::{EncryptionKeyKind, EncryptionKeyRecord},
-  key_provider::{KeyProviderKind, KeyProviderRecord},
+  key_provider::{KeyProviderId, KeyProviderKind, KeyProviderRecord},
 };
 use mogh_encryption::{EnvelopeEncryptedData, Key, Zeroizing, aead};
 use mogh_error::{
@@ -16,7 +16,8 @@ use mogh_error::{
 
 use crate::{
   clients::{
-    KeyCredential, barbican::Barbican, okms::Okms, vault::Vault,
+    KeyCredential, barbican::Barbican, bitwarden::Bitwarden,
+    okms::Okms, vault::Vault,
   },
   db::query,
   encryption::encryption_keys,
@@ -57,7 +58,17 @@ pub fn ensure_bootstrap_kind(
   Ok(())
 }
 
-/// The active key provider a remote key is reached through.
+/// Drop whatever a key provider's clients cache under its id (a
+/// Bitwarden session and vault snapshot): call on
+/// every provider-level write — connection / credential change,
+/// archive, purge, restore — like
+/// `secret_providers::invalidate_provider_mappings` does for
+/// secret providers. Vault key-provider clients cache nothing.
+pub fn invalidate_key_provider(id: &str) {
+  crate::clients::bitwarden::forget_session(id);
+}
+
+/// The active key provider an External key is reached through.
 pub async fn key_provider_for(
   key: &EncryptionKeyRecord,
 ) -> mogh_error::Result<KeyProviderRecord> {
@@ -67,15 +78,23 @@ pub async fn key_provider_for(
       key.kind, key.name
     )
   })?;
-  let provider =
-    query::key_provider::get_key_provider(&provider_id.0).await?;
+  active_key_provider(provider_id).await
+}
+
+/// An existing, active key provider (400 when archived): the one
+/// rule for "usable provider", shared by the loading side and the
+/// encryption key write handlers.
+pub async fn active_key_provider(
+  id: &KeyProviderId,
+) -> mogh_error::Result<KeyProviderRecord> {
+  let provider = query::key_provider::get_key_provider(&id.0).await?;
   if provider.archived.is_some() {
     return Err(
       anyhow!(
         "Key provider '{}' is archived. Restore it before use.",
         provider.name
       )
-      .into(),
+      .status_code(StatusCode::BAD_REQUEST),
     );
   }
   Ok(provider)
@@ -147,12 +166,13 @@ pub fn resolve_provider_credential<'a>(
 /// credential of a candidate provider not yet stored (empty id);
 /// None resolves the provider's stored credential source.
 ///
-/// Vault and Barbican have permission-free auth probes. OVH KMS
-/// does not: listing service keys needs an IAM grant a wrap-only
-/// credential lacks, so a candidate OvhKms provider only gets its
-/// config checked (creating the first key exercises the KMS), and
-/// a stored one is tested by unwrapping one of its keys — the
-/// exact call key loading makes.
+/// Vault and Barbican have permission-free auth probes, a
+/// Bitwarden probe logs in and unlocks the vault (so the master
+/// password is checked too). OVH KMS has none: listing service keys
+/// needs an IAM grant a wrap-only credential lacks, so a candidate
+/// OvhKms provider only gets its config checked (creating the
+/// first key exercises the KMS), and a stored one is tested by
+/// unwrapping one of its keys — the exact call key loading makes.
 pub async fn probe_key_provider(
   provider: &KeyProviderRecord,
   credential_override: Option<KeyCredential>,
@@ -220,6 +240,11 @@ pub async fn probe_key_provider(
     }
     KeyProviderKind::Vault => {
       Vault::from_key_provider(provider, "", credential)?
+        .probe()
+        .await?
+    }
+    KeyProviderKind::Bitwarden => {
+      Bitwarden::from_key_provider(provider, credential)?
         .probe()
         .await?
     }

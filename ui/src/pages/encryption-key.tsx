@@ -5,8 +5,8 @@ import {
   EncryptionKeyKindInfo,
   kindDescription,
   kindInitializable,
-  kindProviderKind,
 } from "@/kinds/encryption-key";
+import { kindLabel } from "@/kinds/key-provider";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink from "@/components/resource-link";
 import {
@@ -66,6 +66,17 @@ export default function EncryptionKeyPage() {
   );
 
   const total = useMemo(() => (usage ? usageTotal(usage) : 0), [usage]);
+
+  // An External key's provider: its kind decides which KMS the
+  // key lives in, and so the description, the kind specific
+  // details and which providers it can move to.
+  const { data: provider } = useRead(
+    "GetKeyProvider",
+    { id: encryptionKey?.provider ?? "" },
+    { enabled: !!encryptionKey?.provider },
+  );
+  const providerKind = provider?.kind;
+  const external = encryptionKey?.kind === Types.EncryptionKeyKind.External;
 
   const [update, setUpdate] = useLocalStorage<
     Partial<Types.EncryptionKeyEntity>
@@ -144,7 +155,11 @@ export default function EncryptionKeyPage() {
           <EntityHeader
             name={encryptionKey.name}
             state="Encryption Key"
-            status={fmtUpperCamelcase(encryptionKey.kind)}
+            status={
+              external && providerKind
+                ? `External · ${kindLabel(providerKind)}`
+                : fmtUpperCamelcase(encryptionKey.kind)
+            }
             icon={ICONS.EncryptionKey}
             intent={
               !archived && encryptionKey.initialized ? "Good" : "Critical"
@@ -181,7 +196,7 @@ export default function EncryptionKeyPage() {
           <Section
             title="Details"
             icon={<ICONS.Info size="1.3rem" />}
-            description={kindDescription(encryptionKey.kind)}
+            description={kindDescription(encryptionKey.kind, providerKind)}
           >
             <Stack gap="xs">
               <InfoRow label="Status" align="center">
@@ -213,7 +228,10 @@ export default function EncryptionKeyPage() {
                     ))
                   ))}
               </InfoRow>
-              <EncryptionKeyKindInfo encryptionKey={encryptionKey} />
+              <EncryptionKeyKindInfo
+                encryptionKey={encryptionKey}
+                providerKind={providerKind}
+              />
               {encryptionKey.provider && (
                 <InfoRow label="Key Provider">
                   <ResourceLink
@@ -232,6 +250,7 @@ export default function EncryptionKeyPage() {
 
           <EncryptionKeyConfig
             encryptionKey={encryptionKey}
+            providerKind={providerKind}
             update={update}
             setUpdate={setUpdate}
             disabled={!isAdmin || archived}
@@ -252,17 +271,21 @@ export default function EncryptionKeyPage() {
 }
 
 /** The editable settings: the default flag, the cipher, and the
- * kind specific location (Disk key file, remote key provider).
+ * kind specific location (Disk key file, External key provider).
  * Only edited fields land in `update`, so the draft is a valid
  * UpdateEncryptionKey body as is. */
 function EncryptionKeyConfig({
   encryptionKey,
+  providerKind,
   update,
   setUpdate,
   disabled,
   onSave,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
+  /** The current provider's kind (External keys), once loaded:
+   * the server only moves a key between providers of one kind. */
+  providerKind: Types.KeyProviderKind | undefined;
   update: Partial<Types.EncryptionKeyEntity>;
   setUpdate: React.Dispatch<
     React.SetStateAction<Partial<Types.EncryptionKeyEntity>>
@@ -271,7 +294,8 @@ function EncryptionKeyConfig({
   onSave: () => Promise<unknown>;
 }) {
   const disk = encryptionKey.kind === Types.EncryptionKeyKind.Disk;
-  const providerKind = kindProviderKind(encryptionKey.kind);
+  const external = encryptionKey.kind === Types.EncryptionKeyKind.External;
+  const providerLabel = providerKind && kindLabel(providerKind);
   const original: Types.EncryptionKeyEntity = {
     ...encryptionKey,
     path: encryptionKey.path ?? "",
@@ -329,21 +353,27 @@ function EncryptionKeyConfig({
           {
             label: "Provider",
             labelHidden: true,
-            hidden: !providerKind,
+            hidden: !external,
             fields: {
               provider: (_, set) =>
-                providerKind ? (
+                external ? (
                   <ConfigItem
                     label="Key Provider"
-                    description={`Move key initialization to another ${providerKind} provider's credentials.`}
+                    description={
+                      providerLabel
+                        ? `Move key initialization to another ${providerLabel} provider's credentials.`
+                        : "Move key initialization to another provider of the same kind's credentials."
+                    }
                   >
                     <ResourceSelector
                       type="KeyProvider"
                       kind={providerKind}
                       selected={update.provider ?? encryptionKey.provider}
                       onSelect={(provider) => set({ provider })}
-                      emptyText={`No ${providerKind} providers.`}
-                      disabled={disabled}
+                      emptyText={`No ${providerLabel} providers.`}
+                      // Unfiltered until the current provider's
+                      // kind is known.
+                      disabled={disabled || !providerKind}
                       targetProps={{ w: { base: "100%", sm: 400 } }}
                     />
                   </ConfigItem>

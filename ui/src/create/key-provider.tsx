@@ -37,6 +37,7 @@ const EMPTY_DRAFT: CreateKeyProviderValues = {
   credential_id: "",
   credential_source: "Database",
   credential: "",
+  password: "",
   certificate: "",
   certificate_key: "",
   encryption_key: "",
@@ -52,7 +53,7 @@ export default function CreateKeyProvider() {
   // lives here (persisted) and is restored when reopened. The
   // credential itself is never persisted.
   const [draft, setDraft] = useLocalStorage<CreateKeyProviderValues>({
-    key: "create-key-provider-draft-v1",
+    key: "create-key-provider-draft-v2",
     defaultValue: EMPTY_DRAFT,
     getInitialValueInEffect: false,
   });
@@ -167,6 +168,12 @@ function CreateKeyProviderForm({
               kms_id: or(values.kms_id),
               credential_id: or(values.credential_id),
               credential: inline ? or(values.credential) : undefined,
+              // The second credential part of two-part kinds (the
+              // Bitwarden master password), stored with `credential`.
+              password:
+                inline && KIND_MODULES[values.kind].labels.password
+                  ? or(values.password)
+                  : undefined,
               certificate: inline ? or(values.certificate) : undefined,
               certificate_key: inline ? or(values.certificate_key) : undefined,
               encryption_key: inline ? or(values.encryption_key) : undefined,

@@ -1227,7 +1227,7 @@ pub(super) async fn batch_restore_families_suite() {
     .await
     .unwrap();
   let mut remote_query = disk_key_query("brf-remote");
-  remote_query.kind = EncryptionKeyKind::Vault;
+  remote_query.kind = EncryptionKeyKind::External;
   remote_query.path = None;
   remote_query.key = Some(String::from("secret/cicada/brf"));
   remote_query.provider = Some(id_uuid(&key_provider.id).unwrap());

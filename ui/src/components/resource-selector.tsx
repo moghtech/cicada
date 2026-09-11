@@ -144,8 +144,9 @@ type TypeProps =
     }
   | {
       type: "KeyProvider";
-      /** Restrict the options to this provider kind (the kind a
-       * remote encryption key is created on). */
+      /** Restrict the options to this provider kind (the kind of
+       * the provider an External encryption key already lives
+       * on, which it can only move within). */
       kind?: Types.KeyProviderKind;
     }
   | { type: "Environment" | "FilesystemProvider" | "SecretProvider" };

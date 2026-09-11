@@ -72,7 +72,7 @@ pub(super) async fn encryption_keys_suite()
 
   let mut kms = key_query(
     "kms-key",
-    EncryptionKeyKind::OvhKms,
+    EncryptionKeyKind::External,
     Some("wrapped-jwe"),
     Some(&okms.id),
   );
@@ -93,7 +93,7 @@ pub(super) async fn encryption_keys_suite()
   .unwrap();
   let vault = ek::create_encryption_key(key_query(
     "vault-key",
-    EncryptionKeyKind::Vault,
+    EncryptionKeyKind::External,
     Some("secret/cicada/master-key"),
     Some(&vault_provider.id),
   ))
@@ -103,15 +103,12 @@ pub(super) async fn encryption_keys_suite()
   assert_eq!(vault.key.as_deref(), Some("secret/cicada/master-key"));
   assert_eq!(vault.provider.as_ref().unwrap().0, vault_provider.id.0);
   assert!(vault.kind.tracks_initialization());
-  assert_eq!(
-    vault.kind.provider_kind(),
-    Some(KeyProviderKind::Vault)
-  );
+  assert!(vault.kind.is_external());
 
   // Exactly the remote kinds carry a provider (database CHECK).
   ek::create_encryption_key(key_query(
     "vault-no-provider",
-    EncryptionKeyKind::Vault,
+    EncryptionKeyKind::External,
     Some("secret/x"),
     None,
   ))
@@ -142,6 +139,123 @@ pub(super) async fn encryption_keys_suite()
       .await
       .unwrap()
   );
+
+  // Bitwarden keys store the vault item id, on a Bitwarden
+  // provider (which needs the api key client id).
+  let mut bw_provider = provider_query(
+    "bitwarden",
+    KeyProviderKind::Bitwarden,
+    "https://vw.example.com",
+  );
+  bw_provider.credential_id =
+    Some(String::from("user.11111111-1111-1111-1111-111111111111"));
+  let bw_provider =
+    kp::create_key_provider(bw_provider).await.unwrap();
+  let bw = ek::create_encryption_key(key_query(
+    "bitwarden-key",
+    EncryptionKeyKind::External,
+    Some("3f2c6f8e-0000-4000-8000-000000000001"),
+    Some(&bw_provider.id),
+  ))
+  .await
+  .unwrap();
+  assert_eq!(
+    bw.key.as_deref(),
+    Some("3f2c6f8e-0000-4000-8000-000000000001")
+  );
+  assert!(bw.kind.is_external());
+  ek::create_encryption_key(key_query(
+    "bitwarden-no-provider",
+    EncryptionKeyKind::External,
+    Some("3f2c6f8e-0000-4000-8000-000000000002"),
+    None,
+  ))
+  .await
+  .expect_err("remote key without a provider should fail");
+  // The stored location only means something on the same kind of
+  // KMS: a key moves between providers of its provider's kind, and
+  // a move onto another kind is a 400 before anything is touched.
+  // Likewise `key_id` (OvhKms's wrapping service key) and
+  // `provider` on a local kind are refused up front.
+  {
+    use cicada_client::api::write::{
+      CreateEncryptionKey, UpdateEncryptionKey,
+    };
+    use mogh_resolver::Resolve as _;
+    let args =
+      write_args(user_client("ek-kind-ops", true, Vec::new()).await);
+    let refused = UpdateEncryptionKey {
+      id: bw.id.clone(),
+      name: None,
+      path: None,
+      provider: Some(vault_provider.id.clone()),
+      default: None,
+      cipher: None,
+    }
+    .resolve(&args)
+    .await
+    .expect_err("provider kind mismatch");
+    assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", refused.error).contains("has kind 'Vault'"),
+      "{:#}",
+      refused.error
+    );
+    let refused = CreateEncryptionKey {
+      name: String::from("key-id-on-bitwarden"),
+      kind: EncryptionKeyKind::External,
+      key: None,
+      path: Some(String::from("cicada-master")),
+      provider: Some(bw_provider.id.clone()),
+      key_id: Some(String::from("service-key-uuid")),
+      default: false,
+      cipher: None,
+    }
+    .resolve(&args)
+    .await
+    .expect_err("key_id off OvhKms");
+    assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", refused.error)
+        .contains("'key_id' only applies"),
+      "{:#}",
+      refused.error
+    );
+    let refused = CreateEncryptionKey {
+      name: String::from("memory-on-provider"),
+      kind: EncryptionKeyKind::Memory,
+      key: None,
+      path: None,
+      provider: Some(bw_provider.id.clone()),
+      key_id: None,
+      default: false,
+      cipher: None,
+    }
+    .resolve(&args)
+    .await
+    .expect_err("provider on a local kind");
+    assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+    let refused = CreateEncryptionKey {
+      name: String::from("external-without-provider"),
+      kind: EncryptionKeyKind::External,
+      key: None,
+      path: Some(String::from("cicada-master")),
+      provider: None,
+      key_id: None,
+      default: false,
+      cipher: None,
+    }
+    .resolve(&args)
+    .await
+    .expect_err("External without a provider");
+    assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+  }
+  ek::delete_encryption_key(bw.id.0.clone()).await.unwrap();
+  ek::delete_encryption_key(bw.id.0).await.unwrap();
+  kp::delete_key_provider(bw_provider.id.0.clone())
+    .await
+    .unwrap();
+  kp::delete_key_provider(bw_provider.id.0).await.unwrap();
 
   ek::create_encryption_key(key_query(
     "main-key",

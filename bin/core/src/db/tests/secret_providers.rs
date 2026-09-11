@@ -343,6 +343,7 @@ pub(super) async fn secret_providers_suite() {
       auth_endpoint: None,
       credential_id: None,
       credential: None,
+      password: None,
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: Some(300),
@@ -351,6 +352,7 @@ pub(super) async fn secret_providers_suite() {
       key.id.clone(),
       encrypted_data("sp"),
     ),
+    false,
     false,
   )
   .await
@@ -383,11 +385,13 @@ pub(super) async fn secret_providers_suite() {
       auth_endpoint: None,
       credential_id: None,
       credential: None,
+      password: None,
       encryption_key: None,
       token_path: Some(String::from("/run/secrets/vault-token")),
       cache_ttl_secs: None,
     },
     sp::UpdateCredential::File,
+    false,
     false,
   )
   .await
@@ -410,11 +414,13 @@ pub(super) async fn secret_providers_suite() {
       auth_endpoint: None,
       credential_id: Some(String::from("approle-role-id")),
       credential: None,
+      password: None,
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: None,
     },
     sp::UpdateCredential::Keep,
+    false,
     false,
   )
   .await
@@ -431,11 +437,13 @@ pub(super) async fn secret_providers_suite() {
       auth_endpoint: None,
       credential_id: None,
       credential: None,
+      password: None,
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: None,
     },
     sp::UpdateCredential::Keep,
+    false,
     false,
   )
   .await
@@ -449,12 +457,14 @@ pub(super) async fn secret_providers_suite() {
       auth_endpoint: None,
       credential_id: None,
       credential: None,
+      password: None,
       encryption_key: None,
       token_path: None,
       cache_ttl_secs: None,
     },
     sp::UpdateCredential::Keep,
     true,
+    false,
   )
   .await
   .unwrap();
@@ -645,6 +655,7 @@ pub(super) async fn secret_providers_suite() {
     auth_endpoint: None,
     credential_id: None,
     credential: None,
+    password: None,
     encryption_key: None,
     token_path: Some(String::from("/run/secrets/vault-token")),
     cache_ttl_secs: None,
@@ -668,6 +679,7 @@ pub(super) async fn secret_providers_suite() {
     )),
     credential_id: None,
     credential: None,
+    password: None,
     encryption_key: None,
     token_path: None,
     cache_ttl_secs: None,
@@ -685,6 +697,267 @@ pub(super) async fn secret_providers_suite() {
     Some("https://keystone.example.com:5000"),
     "the refused update leaves the endpoint alone"
   );
+
+  // Bitwarden providers carry a two part credential: the API key
+  // client secret in `credential`, the master password in
+  // `password`, stored as one document. The request checks fire
+  // before any connection is attempted.
+  use crate::clients::bitwarden::Credential as BitwardenCredential;
+  use cicada_client::{
+    api::write::{CreateEncryptionKey, CreateSecretMapping},
+    entities::{
+      encryption_key::EncryptionKeyKind,
+      secret_provider::SecretProviderId, typeid::ResourceId as _,
+    },
+  };
+  use secrecy::ExposeSecret as _;
+  fn expect_400(e: &mogh_error::Error, needle: &str) {
+    assert_eq!(
+      e.status,
+      axum::http::StatusCode::BAD_REQUEST,
+      "{:#}",
+      e.error
+    );
+    assert!(
+      format!("{:#}", e.error).contains(needle),
+      "{:#}",
+      e.error
+    );
+  }
+  let bitwarden_create =
+    |credential_id: Option<&str>,
+     credential: Option<&str>,
+     password: Option<&str>,
+     token_path: Option<&str>| {
+      CreateSecretProvider {
+        name: String::from("bw"),
+        kind: SecretProviderKind::Bitwarden,
+        endpoint: String::from("https://vw.example.com"),
+        auth_endpoint: None,
+        credential_id: credential_id.map(String::from),
+        credential: credential.map(String::from),
+        password: password.map(String::from),
+        encryption_key: None,
+        token_path: token_path.map(String::from),
+        cache_ttl_secs: None,
+      }
+    };
+  let refused = CreateSecretProvider {
+    name: String::from("vault-with-password"),
+    kind: SecretProviderKind::Vault,
+    endpoint: String::from("https://vault.example.com:8200"),
+    auth_endpoint: None,
+    credential_id: None,
+    credential: None,
+    password: Some(String::from("nope")),
+    encryption_key: None,
+    token_path: Some(String::from("/run/secrets/vault-token")),
+    cache_ttl_secs: None,
+  }
+  .resolve(&args)
+  .await
+  .expect_err("password is Bitwarden only");
+  expect_400(&refused, "'password' only applies to 'Bitwarden'");
+  let refused =
+    bitwarden_create(Some("user.1"), Some("secret"), None, None)
+      .resolve(&args)
+      .await
+      .expect_err("both parts are required inline");
+  expect_400(&refused, "requires 'password'");
+  let refused =
+    bitwarden_create(None, Some("secret"), Some("pw"), None)
+      .resolve(&args)
+      .await
+      .expect_err("the api key client id is required");
+  expect_400(&refused, "requires 'credential_id'");
+  let refused = bitwarden_create(
+    Some("organization.1"),
+    Some("secret"),
+    Some("pw"),
+    None,
+  )
+  .resolve(&args)
+  .await
+  .expect_err("organization api keys cannot read items");
+  expect_400(&refused, "personal API key client id");
+  let refused = bitwarden_create(
+    Some("user.1"),
+    None,
+    Some("pw"),
+    Some("/run/secrets/bw.json"),
+  )
+  .resolve(&args)
+  .await
+  .expect_err("a token_path file carries both parts");
+  expect_400(&refused, "only applies alongside 'credential'");
+
+  // The stored document round trips, and an update of one part
+  // keeps the other (rotating the api key needs no password).
+  let cred_key = CreateEncryptionKey {
+    name: String::from("bw-cred-key"),
+    kind: EncryptionKeyKind::Database,
+    key: None,
+    path: None,
+    provider: None,
+    key_id: None,
+    default: false,
+    cipher: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  let bw_id = new_id();
+  let envelope = crate::encryption::encrypt_data(
+    &cred_key.id.0,
+    BitwardenCredential::new("s1", "p1")
+      .unwrap()
+      .to_json()
+      .as_bytes(),
+    &SecretProviderId::from_u128(bw_id.as_u128()).0,
+  )
+  .await
+  .unwrap();
+  let bw =
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id: bw_id,
+      name: String::from("bw"),
+      kind: SecretProviderKind::Bitwarden,
+      endpoint: String::from("https://vw.example.com"),
+      auth_endpoint: Some(String::from(
+        "https://identity.example.com",
+      )),
+      credential_id: Some(String::from("user.1")),
+      token_path: None,
+      encryption_key: Some(
+        crate::db::sql::id_uuid(&cred_key.id).unwrap(),
+      ),
+      credential: Some(envelope),
+      cache_ttl_secs: 120,
+    })
+    .await
+    .unwrap();
+  async fn stored_parts(
+    provider: &cicada_client::entities::secret_provider::SecretProviderRecord,
+  ) -> (String, String) {
+    let stored = BitwardenCredential::from_source(
+      &crate::secret_providers::resolve_credential(provider)
+        .await
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    (
+      stored.client_secret.expose_secret().to_string(),
+      stored.password.expose_secret().to_string(),
+    )
+  }
+  assert_eq!(
+    stored_parts(&bw).await,
+    (String::from("s1"), String::from("p1"))
+  );
+  let bw_update = |credential: Option<&str>,
+                   password: Option<&str>,
+                   auth_endpoint: Option<&str>,
+                   token_path: Option<&str>| {
+    UpdateSecretProvider {
+      id: bw.id.clone(),
+      name: None,
+      endpoint: None,
+      auth_endpoint: auth_endpoint.map(String::from),
+      credential_id: None,
+      credential: credential.map(String::from),
+      password: password.map(String::from),
+      encryption_key: None,
+      token_path: token_path.map(String::from),
+      cache_ttl_secs: None,
+    }
+  };
+  let updated = bw_update(None, Some("p2"), None, None)
+    .resolve(&args)
+    .await
+    .unwrap();
+  assert!(updated.credential_set);
+  assert_eq!(
+    stored_parts(&updated).await,
+    (String::from("s1"), String::from("p2"))
+  );
+  let updated = bw_update(Some("s2"), None, None, None)
+    .resolve(&args)
+    .await
+    .unwrap();
+  assert_eq!(
+    stored_parts(&updated).await,
+    (String::from("s2"), String::from("p2"))
+  );
+  // An empty identity endpoint clears the override.
+  let updated = bw_update(None, None, Some(""), None)
+    .resolve(&args)
+    .await
+    .unwrap();
+  assert!(
+    updated.auth_endpoint.is_none(),
+    "{:?}",
+    updated.auth_endpoint
+  );
+  // Inline parts and a credential file never mix.
+  let refused =
+    bw_update(None, Some("p3"), None, Some("/run/secrets/bw.json"))
+      .resolve(&args)
+      .await
+      .expect_err("parts and a file never mix");
+  expect_400(&refused, "only one of");
+  assert_eq!(
+    stored_parts(&sp::get_secret_provider(&bw.id.0).await.unwrap())
+      .await,
+    (String::from("s2"), String::from("p2")),
+    "the refused update leaves the credential alone"
+  );
+
+  // Mapping config on Bitwarden providers is checked before the
+  // store is reached: Map mode needs the item, `field` must parse.
+  let bw_mapping =
+    |mode: SecretMappingMode, path: &str, field: Option<&str>| {
+      CreateSecretMapping {
+        name: String::from("bw-map"),
+        environment: sp_prod.clone(),
+        provider: bw.id.clone(),
+        position: None,
+        mode: Some(mode),
+        path: Some(String::from(path)),
+        field: field.map(String::from),
+      }
+    };
+  let refused = bw_mapping(SecretMappingMode::Map, "", None)
+    .resolve(&args)
+    .await
+    .expect_err("map mode needs the item");
+  expect_400(&refused, "Bitwarden Map mode requires 'path'");
+  let refused =
+    bw_mapping(SecretMappingMode::Map, "app-env", Some("password"))
+      .resolve(&args)
+      .await
+      .expect_err("map source must parse");
+  expect_400(&refused, "Unknown Bitwarden map source");
+  let refused =
+    bw_mapping(SecretMappingMode::Path, "cicada", Some("bogus"))
+      .resolve(&args)
+      .await
+      .expect_err("attribute must parse");
+  expect_400(&refused, "Unknown Bitwarden item attribute");
+  assert_eq!(
+    sm::mapping_ids_for_provider(&bw.id).await.unwrap().len(),
+    0,
+    "refused mappings are never created"
+  );
+
+  sp::delete_secret_provider(bw.id.0.clone()).await.unwrap();
+  sp::delete_secret_provider(bw.id.0.clone()).await.unwrap();
+  query::encryption_key::delete_encryption_key(cred_key.id.0.clone())
+    .await
+    .unwrap();
+  query::encryption_key::delete_encryption_key(cred_key.id.0)
+    .await
+    .unwrap();
 
   sp::delete_secret_provider(barbican.id.0.clone())
     .await

@@ -106,7 +106,9 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 			"mode": schema.StringAttribute{
 				MarkdownDescription: "How names map onto the remote store: `Map` (one remote secret holds " +
 					"every name as a key -> value map; for Barbican the payload is a JSON object or " +
-					"`KEY=VALUE` lines) or `Path` (a remote secret per name under `path`). Defaults to `Map`.",
+					"`KEY=VALUE` lines; for Bitwarden one vault item's custom fields, or its notes) or " +
+					"`Path` (a remote secret per name under `path`; for Bitwarden an item per name in the " +
+					"folder / collection `path`). Defaults to `Map`.",
 				Optional:   true,
 				Computed:   true,
 				Default:    stringdefault.StaticString("Map"),
@@ -117,14 +119,23 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 					"`Map` mode the secret at `sub/path` holds the map (so at least two segments); in `Path` " +
 					"mode each name is read at `sub/path/{name}` (just the mount is allowed). " +
 					"`Barbican` providers: the name of the secret holding the map (`Map` mode, required), or " +
-					"the prefix prepended to each name (`Path` mode, may be omitted).",
+					"the prefix prepended to each name (`Path` mode, may be omitted). " +
+					"`Bitwarden` providers: the vault item holding the map (`Map` mode, required: its exact " +
+					"name, or `id:<uuid>`), or the folder / collection each name is looked up in as an item " +
+					"name (`Path` mode: its exact full name, prefixed `folder:` / `collection:` when both " +
+					"exist; empty for the whole vault).",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),
 			},
 			"field": schema.StringAttribute{
 				MarkdownDescription: "`Vault` providers, `Path` mode only (optional): the key within each " +
-					"fetched KV secret holding the value. Defaults to `value`.",
+					"fetched KV secret holding the value. Defaults to `value`. `Bitwarden` providers " +
+					"(optional): in `Map` mode the map source, `fields` (the item's custom fields, default) " +
+					"or `notes` (the item's notes as a JSON object or `KEY=VALUE` lines); in `Path` mode the " +
+					"item attribute holding the value, `password` (default), `username`, `totp`, `notes`, " +
+					"`uri` or `field:<custom field name>`. Not valid for `Barbican` providers (a secret has " +
+					"one value, nothing to pick).",
 				Optional: true,
 			},
 			"created_at": createdAtAttr(),
@@ -200,7 +211,7 @@ func (r *secretMappingResource) Update(ctx context.Context, req resource.UpdateR
 		body["path"] = plan.Path.ValueString()
 	}
 	if !plan.Field.Equal(state.Field) {
-		// An empty string clears the field (back to the `value`
+		// An empty string clears the field (back to the provider's
 		// default), matching a config that unsets it.
 		body["field"] = plan.Field.ValueString()
 	}

@@ -61,9 +61,20 @@ pub struct CreateSecretMapping {
   /// For Barbican providers, the name of the secret holding the
   /// map (Map mode, required), or the prefix prepended to each
   /// name (Path mode, may be empty).
+  /// For Bitwarden providers, the vault item holding the map (Map
+  /// mode, required: its exact name, or `id:<uuid>`), or the
+  /// folder / collection names are looked up in as item names
+  /// (Path mode: its exact full name, prefixed `folder:` /
+  /// `collection:` when both exist; empty for the whole vault).
   pub path: Option<String>,
-  /// Path mode, Vault providers only (optional). The key within
-  /// each fetched KV secret holding the value. Default: `value`.
+  /// Path mode, Vault providers (optional): the key within each
+  /// fetched KV secret holding the value. Default: `value`.
+  /// Bitwarden providers (optional): in Map mode the map source,
+  /// `fields` (the item's custom fields, default) or `notes` (the
+  /// item's notes as a JSON object or `KEY=VALUE` lines); in Path
+  /// mode the item attribute holding the value, `password`
+  /// (default), `username`, `totp`, `notes`, `uri` or
+  /// `field:<custom field name>`. Not used by Barbican providers.
   pub field: Option<String>,
 }
 
@@ -117,9 +128,10 @@ pub struct UpdateSecretMapping {
   /// Update the remote location names resolve under.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
-  /// Path mode, Vault providers only. Update the key within each
-  /// fetched KV secret holding the value. An empty string clears
-  /// it (back to the `value` default).
+  /// Vault (Path mode) / Bitwarden providers. Update the key
+  /// within each fetched KV secret holding the value, or the
+  /// Bitwarden map source / item attribute. An empty string clears
+  /// it (back to the default).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub field: Option<String>,
 }
@@ -145,7 +157,9 @@ pub fn test_secret_mapping() {}
 
 /// Test a secret mapping against its provider's remote store,
 /// bypassing the cache. Map mode fetches the map and returns the
-/// names it holds; Path mode verifies authentication. Admin only.
+/// names it holds; Path mode verifies authentication (and, on
+/// Bitwarden, that the folder / collection exists, returning its
+/// item names). Admin only.
 /// Response: [TestSecretMappingResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -164,7 +178,9 @@ pub struct TestSecretMapping {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct TestSecretMappingResponse {
   /// Map mode: the names held by the remote map.
-  /// Path mode: empty (only authentication is verified).
+  /// Path mode: the item names in the folder / collection for
+  /// Bitwarden providers; empty for the other kinds (only
+  /// authentication is verified).
   pub names: Vec<String>,
 }
 

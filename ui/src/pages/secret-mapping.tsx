@@ -1,6 +1,7 @@
 import InfoRow from "@/components/info-row";
 import {
   MODE_DESCRIPTIONS,
+  mappingFieldInput,
   mappingPathInput,
   validateMappingPath,
 } from "@/kinds/secret-provider";
@@ -31,7 +32,7 @@ import {
   PageGuard,
   Section,
 } from "mogh_ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import { TimestampRows } from "@/components/record-details";
@@ -194,9 +195,30 @@ function Config({
   const kind = useRead("GetSecretProvider", { id: provider }).data?.kind;
   const pathInput = mappingPathInput(kind, mode);
   const pathError = validateMappingPath(path, kind, mode);
-  const showField =
-    mode === Types.SecretMappingMode.Path &&
-    (!kind || kind === Types.SecretProviderKind.Vault);
+  // Null when `field` does not apply to the kind and mode. While
+  // the provider (and so the kind) is still loading, a configured
+  // field stays visible under a generic label rather than vanishing.
+  const fieldInput =
+    mappingFieldInput(kind, mode) ??
+    (!kind && mapping.field
+      ? {
+          label: "Field",
+          placeholder: "",
+          description: "The provider kind decides how this is read",
+        }
+      : null);
+  // Editing the mode or provider to a combination the field does
+  // not apply to hides the input: clear the stored / edited value
+  // explicitly too, so the user sees the field go away and the
+  // save request says so (the server would drop it on update
+  // regardless). Only for edits, once the new kind is known: an
+  // unedited mapping is shown as stored.
+  const edited = edit.mode !== undefined || edit.provider !== undefined;
+  useEffect(() => {
+    if (edited && kind && !mappingFieldInput(kind, mode) && field) {
+      setEdit((edit) => ({ ...edit, field: "" }));
+    }
+  }, [edited, kind, mode, field]);
 
   const dirty = (Object.keys(edit) as (keyof ConfigUpdate)[]).some(
     (key) =>
@@ -299,15 +321,15 @@ function Config({
               description={pathInput.description}
               error={pathError}
             />
-            {showField && (
+            {fieldInput && (
               <TextInput
                 value={field}
                 onChange={(e) =>
                   setEdit({ ...edit, field: e.currentTarget.value })
                 }
-                label="Field (Optional)"
-                placeholder="value"
-                description="The key within each fetched KV secret holding the value. Empty: the `value` default."
+                label={`${fieldInput.label} (Optional)`}
+                placeholder={fieldInput.placeholder}
+                description={fieldInput.description}
               />
             )}
           </>
@@ -332,10 +354,11 @@ function Config({
               </Group>
             </InfoRow>
             <InfoRow label={pathInput.label}>{mapping.path}</InfoRow>
-            {kind === Types.SecretProviderKind.Vault &&
-              mapping.mode === Types.SecretMappingMode.Path && (
-                <InfoRow label="Field">{mapping.field || "value"}</InfoRow>
-              )}
+            {fieldInput && (
+              <InfoRow label={fieldInput.label}>
+                {mapping.field || fieldInput.placeholder}
+              </InfoRow>
+            )}
           </Stack>
         )}
         <Stack gap="xs">

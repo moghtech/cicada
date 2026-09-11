@@ -216,8 +216,8 @@ pub struct CreateEncryptionKeyQuery {
   pub cipher: EncryptionKeyCipher,
   pub key: Option<String>,
   pub path: Option<String>,
-  /// Remote kinds: the key provider (database CHECK: exactly the
-  /// remote kinds carry one).
+  /// External kind: the key provider (database CHECK: exactly the
+  /// External kind carries one).
   pub provider: Option<uuid::Uuid>,
   pub key_id: Option<String>,
   pub verification: String,

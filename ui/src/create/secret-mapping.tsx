@@ -2,6 +2,7 @@ import { fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
 import {
   MODE_DESCRIPTIONS,
+  mappingFieldInput,
   mappingPathInput,
   validateMappingPath,
 } from "@/kinds/secret-provider";
@@ -23,7 +24,7 @@ import { useDisclosure, useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import { Plus, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 type CreateSecretMappingValues = {
   name: string;
@@ -120,7 +121,7 @@ function CreateSecretMappingForm({
   const [provider, setProvider] = useState(draft.provider);
   const [mode, setMode] = useState(draft.mode);
   // The selected provider record: its kind drives the path / field
-  // labels (Vault KV paths vs Barbican secret names).
+  // labels (Vault KV paths, Barbican secret names, Bitwarden items).
   const kind = useRead(
     "GetSecretProvider",
     { id: provider },
@@ -151,11 +152,19 @@ function CreateSecretMappingForm({
   };
 
   const pathInput = mappingPathInput(kind, mode);
-  // Field only applies to Vault Path mode. Without a selected
-  // provider the kind is unknown, so keep it visible with a note.
-  const showField =
-    mode === Types.SecretMappingMode.Path &&
-    (!kind || kind === Types.SecretProviderKind.Vault);
+  // Whether `field` applies depends on the provider kind and mode
+  // (Vault Path mode, Bitwarden both modes): hidden until known.
+  const fieldInput = mappingFieldInput(kind, mode);
+  // Switching the mode or provider to a combination the field does
+  // not apply to hides the input: clear the value too, so a stale
+  // field cannot resurface later. Only once the kind is known:
+  // while the provider is still loading, a persisted draft's field
+  // must survive.
+  useEffect(() => {
+    if (kind && !mappingFieldInput(kind, mode) && form.getValues().field) {
+      form.setFieldValue("field", "");
+    }
+  }, [kind, mode]);
 
   return (
     <Stack
@@ -172,7 +181,9 @@ function CreateSecretMappingForm({
               position: values.position,
               mode: values.mode,
               path: values.path.trim() || undefined,
-              field: values.field.trim() || undefined,
+              // Only where the field applies (the input is shown):
+              // the server rejects it elsewhere.
+              field: fieldInput ? values.field.trim() || undefined : undefined,
             }),
           )}
         />
@@ -256,16 +267,12 @@ function CreateSecretMappingForm({
         description={pathInput.description}
         key={form.key("path")}
       />
-      {showField && (
+      {fieldInput && (
         <TextInput
           {...form.getInputProps("field")}
-          label="Field (Optional)"
-          placeholder="value"
-          description={
-            kind
-              ? "The key within each fetched KV secret holding the value"
-              : "Vault providers only: the key within each fetched KV secret holding the value"
-          }
+          label={`${fieldInput.label} (Optional)`}
+          placeholder={fieldInput.placeholder}
+          description={fieldInput.description}
           key={form.key("field")}
         />
       )}

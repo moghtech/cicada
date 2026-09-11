@@ -2,10 +2,9 @@ import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
 import { Barbican } from "./barbican";
+import { Bitwarden } from "./bitwarden";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
-
-import { mergeKindValidators } from "@/lib/kind-modules";
 
 /** All create form values are strings, except the selected kind. */
 export type CreateEncryptionKeyValues = Record<string, string> & {
@@ -13,21 +12,25 @@ export type CreateEncryptionKeyValues = Record<string, string> & {
   kind: Types.EncryptionKeyKind;
 };
 
-/** Everything the frontend needs to support a remote encryption
- * key kind beyond the shared name / kind / key / provider fields.
- * The KMS connection and credential live on the key provider; the
- * module covers the key's own location on it. New encryption key
- * kinds implement this in their own file and register in
- * [KIND_MODULES]. */
+/** Everything the frontend needs to support External keys on one
+ * key provider kind beyond the shared name / kind / key / provider
+ * fields. The KMS connection and credential live on the key
+ * provider; the module covers the key's own location on it. New
+ * provider kinds implement this in their own file and register in
+ * [PROVIDER_MODULES]. */
 export interface EncryptionKeyKindModule {
-  /** One line explanation of the kind, shown on the key's page. */
+  /** One line explanation of keys on the provider kind, shown on
+   * the key's page. */
   description: string;
-  /** The key provider kind the key is created on. */
-  providerKind: Types.KeyProviderKind;
-  /** Kind specific request fields, with empty initial values. */
+  /** Provider kind specific request fields, with empty initial
+   * values: exactly these are sent along with the shared ones.
+   * The key's location is the shared `path` request field for
+   * the kinds that have one (Vault's KV location, Bitwarden's
+   * item name), listed here like any other. */
   initialValues: Record<string, string>;
-  /** Validators for the kind specific fields.
-   * Only run while the kind is selected. */
+  /** Validators for the provider kind specific fields.
+   * Only run while an External key on this provider kind is
+   * being created. */
   validate: Record<
     string,
     (value: string, values: CreateEncryptionKeyValues) => string | null
@@ -38,22 +41,31 @@ export interface EncryptionKeyKindModule {
   }) => ReactNode;
   /** Whether the create response shows the raw key once, for backup. */
   showCreatedKey?: boolean;
-  /** Whether to hide the pre-existing key input for this kind. */
+  /** Whether to hide the pre-existing key input for this provider kind. */
   hideKeyInput?: boolean;
-  /** Whether the kind supports Initialize / Uninitialize, with
-   * Initialize as a manual override using the backed up key. */
-  initializable?: boolean;
-  /** Kind specific config summary, rendered on the key's page. */
+  /** Provider kind specific config summary, rendered on the key's page. */
   Info?: (props: { encryptionKey: Types.EncryptionKeyEntity }) => ReactNode;
 }
 
-export const KIND_MODULES: Partial<
-  Record<Types.EncryptionKeyKind, EncryptionKeyKindModule>
+/** The External key module of every key provider kind. */
+export const PROVIDER_MODULES: Record<
+  Types.KeyProviderKind,
+  EncryptionKeyKindModule
 > = {
-  [Types.EncryptionKeyKind.OvhKms]: OvhKms,
-  [Types.EncryptionKeyKind.Barbican]: Barbican,
-  [Types.EncryptionKeyKind.Vault]: Vault,
+  [Types.KeyProviderKind.OvhKms]: OvhKms,
+  [Types.KeyProviderKind.Barbican]: Barbican,
+  [Types.KeyProviderKind.Vault]: Vault,
+  [Types.KeyProviderKind.Bitwarden]: Bitwarden,
 };
+
+/** The module of the key provider kind an External key lives on;
+ * undefined while the provider kind is unknown (not yet loaded,
+ * or no provider selected). */
+export function providerModule(
+  providerKind: Types.KeyProviderKind | undefined,
+): EncryptionKeyKindModule | undefined {
+  return providerKind ? PROVIDER_MODULES[providerKind] : undefined;
+}
 
 /** The cipher choices, with display labels. */
 export const CIPHER_OPTIONS: {
@@ -67,74 +79,68 @@ export const CIPHER_OPTIONS: {
   { value: Types.EncryptionKeyCipher.Aes256Gcm, label: "AES-256-GCM" },
 ];
 
-/** Kind specific config summary on the encryption key page. */
+/** Provider kind specific config summary on the encryption key
+ * page (External keys, once their provider is loaded). */
 export function EncryptionKeyKindInfo({
   encryptionKey,
+  providerKind,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
+  providerKind: Types.KeyProviderKind | undefined;
 }) {
-  const Info = KIND_MODULES[encryptionKey.kind]?.Info;
+  const Info = providerModule(providerKind)?.Info;
   return Info ? <Info encryptionKey={encryptionKey} /> : null;
 }
 
-const BUILT_IN_DESCRIPTIONS: Partial<Record<Types.EncryptionKeyKind, string>> =
-  {
-    [Types.EncryptionKeyKind.Memory]:
-      "Held only in Core's memory: the key material must be submitted again after every Core restart.",
-    [Types.EncryptionKeyKind.Disk]:
-      "Loaded automatically from a key file on the Core host's local disk.",
-    [Types.EncryptionKeyKind.Database]:
-      "Stored on the database row itself. Unsafe development option, not for production.",
-  };
+const BUILT_IN_DESCRIPTIONS: Record<Types.EncryptionKeyKind, string> = {
+  [Types.EncryptionKeyKind.Memory]:
+    "Held only in Core's memory: the key material must be submitted again after every Core restart.",
+  [Types.EncryptionKeyKind.Disk]:
+    "Loaded automatically from a key file on the Core host's local disk.",
+  [Types.EncryptionKeyKind.Database]:
+    "Stored on the database row itself. Unsafe development option, not for production.",
+  // Refined by the provider module once the key's provider is
+  // known.
+  [Types.EncryptionKeyKind.External]:
+    "Held in an external KMS, reached through a key provider.",
+};
 
-/** Whether the kind supports Initialize / Uninitialize:
- * Memory keys, plus remote kinds that opt in (for which
- * Initialize is a manual override using the backed up key). */
+/** Whether the kind supports Initialize / Uninitialize: Memory
+ * keys, plus External keys (for which Initialize is a manual
+ * override using the backed up key). */
 export function kindInitializable(kind: Types.EncryptionKeyKind): boolean {
   return (
     kind === Types.EncryptionKeyKind.Memory ||
-    !!KIND_MODULES[kind]?.initializable
+    kind === Types.EncryptionKeyKind.External
   );
 }
 
-/** The key provider kind a remote key kind is created on;
- * undefined for the local kinds. */
-export function kindProviderKind(
-  kind: Types.EncryptionKeyKind,
-): Types.KeyProviderKind | undefined {
-  return KIND_MODULES[kind]?.providerKind;
-}
-
-/** The remote key kind created on a key provider kind: the
- * inverse of [kindProviderKind]. */
-export function kindForProviderKind(
-  providerKind: Types.KeyProviderKind,
-): Types.EncryptionKeyKind | undefined {
-  return (
-    Object.entries(KIND_MODULES) as [
-      Types.EncryptionKeyKind,
-      EncryptionKeyKindModule,
-    ][]
-  ).find(([, module]) => module.providerKind === providerKind)?.[0];
-}
-
-/** One line explanation of the kind, shown on the key's page. */
+/** One line explanation of the kind, shown on the key's page: the
+ * provider module's once an External key's provider kind is
+ * known (only External keys have a provider). */
 export function kindDescription(
   kind: Types.EncryptionKeyKind,
-): string | undefined {
-  return KIND_MODULES[kind]?.description ?? BUILT_IN_DESCRIPTIONS[kind];
+  providerKind?: Types.KeyProviderKind,
+): string {
+  return (
+    providerModule(providerKind)?.description ?? BUILT_IN_DESCRIPTIONS[kind]
+  );
 }
 
-/** The kind specific fields of every registered module,
+/** The provider kind specific fields of every registered module,
  * with empty initial values. */
 export function kindInitialValues(): Record<string, string> {
   return Object.assign(
     {},
-    ...Object.values(KIND_MODULES).map((module) => module.initialValues),
+    ...Object.values(PROVIDER_MODULES).map((module) => module.initialValues),
   );
 }
 
-/** Merge the module validators, gated on their kind being selected. */
-export function kindValidators() {
-  return mergeKindValidators<CreateEncryptionKeyValues>(KIND_MODULES);
+/** The validators of the selected provider kind's module; none
+ * while no External key on a known provider kind is being
+ * created. */
+export function kindValidators(
+  providerKind: Types.KeyProviderKind | undefined,
+): EncryptionKeyKindModule["validate"] {
+  return providerModule(providerKind)?.validate ?? {};
 }

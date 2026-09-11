@@ -1,5 +1,6 @@
-//! External secret resolution (Vault / OpenBao, Barbican) during
-//! file interpolation. The resolution unit is a secret mapping —
+//! External secret resolution (Vault / OpenBao, Barbican,
+//! Bitwarden / Vaultwarden) during file
+//! interpolation. The resolution unit is a secret mapping —
 //! the remote location (mode + path) — resolved through its
 //! provider's connection (endpoint + credential), with a TTL
 //! memory cache per mapping.
@@ -18,7 +19,12 @@ use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
 use secrecy::SecretString;
 
-use crate::clients::{ProviderCredential, barbican::Barbican, vault};
+use crate::clients::{
+  ProviderCredential,
+  barbican::Barbican,
+  bitwarden::{self, Bitwarden},
+  vault,
+};
 use crate::encryption::decrypt_string;
 
 /// The default `field` read from each KV secret in Vault Path mode.
@@ -28,6 +34,13 @@ pub const DEFAULT_VAULT_FIELD: &str = "value";
 /// file referencing hundreds of names does not open hundreds of
 /// connections to the store at once.
 const FAN_OUT: usize = 8;
+
+/// How long a Bitwarden vault snapshot is served without checking
+/// the account revision date again. The mapping caches above it
+/// expire on the provider TTL; this only coalesces the mappings of
+/// one provider expiring together (an env file export, a
+/// fingerprint over the chain) into one revision check.
+const BITWARDEN_REVALIDATION: Duration = Duration::from_secs(1);
 
 /// Split Path mode names into the ones a Vault mapping may be
 /// asked for and the ones it may not (see
@@ -41,7 +54,8 @@ const FAN_OUT: usize = 8;
 /// does not hold. One warning per batch names them all.
 ///
 /// Barbican Path mode needs none of this, since the name travels as a
-/// query parameter and is exact-matched client-side.
+/// query parameter and is exact-matched client-side; Bitwarden Path
+/// mode matches item names in the decrypted vault, so neither.
 fn split_path_names(
   names: &[String],
   mapping: &SecretMappingRecord,
@@ -64,7 +78,7 @@ fn split_path_names(
 
 /// Resolve the provider's credential source: decrypt the stored
 /// inline credential, or point at the `token_path` file.
-async fn resolve_credential(
+pub(crate) async fn resolve_credential(
   provider: &SecretProviderRecord,
 ) -> mogh_error::Result<ProviderCredential> {
   if provider.credential_set {
@@ -152,12 +166,13 @@ pub fn provider_cache() -> &'static ProviderCache {
 }
 
 /// Drop the cached values of every mapping on the provider, and
-/// its reused AppRole token (provider-level config / credential
-/// changes, archive, purge).
+/// its reused AppRole token / Bitwarden session (provider-level
+/// config / credential changes, archive, purge).
 pub async fn invalidate_provider_mappings(
   provider: &cicada_client::entities::secret_provider::SecretProviderId,
 ) {
   vault::forget_token(&provider.0);
+  bitwarden::forget_session(&provider.0);
   match crate::db::query::secret_mapping::mapping_ids_for_provider(
     provider,
   )
@@ -305,6 +320,15 @@ async fn cached_names(
         .list_secret_names(&mapping.path)
         .await?
     }
+    SecretProviderKind::Bitwarden => {
+      let vault = Bitwarden::from_provider(provider, credential)?
+        .vault(BITWARDEN_REVALIDATION)
+        .await?;
+      bitwarden::listed_names(
+        vault
+          .container_items_lenient(&mapping.path, &mapping.name)?,
+      )
+    }
   };
   // A concurrent invalidate means this listing ran under the old
   // config: serve the names but do not cache them.
@@ -320,9 +344,10 @@ async fn cached_names(
 /// only (no secret values are read): (key, state) pairs that
 /// change whenever a value the mapping can serve changes. Vault
 /// reports KV v2 metadata (updated time + version), Barbican the
-/// secret hrefs (every stored version is a new secret). TTL
-/// cached like values, so the state moves at most one TTL after
-/// the store does — the freshness served reads have anyway.
+/// secret hrefs (every stored version is a new secret), Bitwarden
+/// the item revision dates. TTL cached like values, so the state
+/// moves at most one TTL after the store does — the freshness
+/// served reads have anyway.
 pub async fn mapping_remote_state(
   mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
@@ -395,6 +420,23 @@ pub async fn mapping_remote_state(
           .into_iter()
           .filter(|(name, _)| name.starts_with(&mapping.path))
           .collect(),
+      }
+    }
+    SecretProviderKind::Bitwarden => {
+      let vault = Bitwarden::from_provider(provider, credential)?
+        .vault(BITWARDEN_REVALIDATION)
+        .await?;
+      match mapping.mode {
+        SecretMappingMode::Map => vault
+          .find_item_opt(&mapping.path)?
+          .map(|item| {
+            vec![(item.id.clone(), item.revision_date.clone())]
+          })
+          .unwrap_or_default(),
+        SecretMappingMode::Path => bitwarden::remote_states(
+          vault
+            .container_items_lenient(&mapping.path, &mapping.name)?,
+        ),
       }
     }
   };
@@ -479,6 +521,29 @@ pub async fn fetch_map(
         })?;
       parse_map(&payload)
     }
+    SecretProviderKind::Bitwarden => {
+      // The snapshot revalidates against the account revision
+      // date on (almost) every cache miss, so a stale snapshot
+      // never outlives the mapping cache it sits under.
+      let vault = Bitwarden::from_provider(provider, credential)?
+        .vault(BITWARDEN_REVALIDATION)
+        .await?;
+      let item = vault.find_item(&mapping.path)?;
+      match bitwarden::MapSource::parse(mapping.field.as_deref())? {
+        // No custom fields = an empty map (every name misses),
+        // like an empty Barbican payload.
+        bitwarden::MapSource::Fields => Ok(item.fields_map()),
+        bitwarden::MapSource::Notes => {
+          let notes = item.notes.as_ref().with_context(|| {
+            format!(
+              "Bitwarden item '{}' has no notes to parse as the map",
+              item.name
+            )
+          })?;
+          parse_map(notes)
+        }
+      }
+    }
   }
 }
 
@@ -542,6 +607,24 @@ async fn fetch_values(
         .try_collect()
         .await
     }
+    SecretProviderKind::Bitwarden => {
+      let vault = Bitwarden::from_provider(provider, credential)?
+        .vault(BITWARDEN_REVALIDATION)
+        .await?;
+      let attribute =
+        bitwarden::Attribute::parse(mapping.field.as_deref())?;
+      let items = vault
+        .container_items_lenient(&mapping.path, &mapping.name)?;
+      Ok(
+        vault
+          .items_named(&items, names, &mapping.name)
+          .into_iter()
+          .map(|(name, item)| {
+            (name, item.and_then(|item| item.attribute(&attribute)))
+          })
+          .collect(),
+      )
+    }
   }
 }
 
@@ -578,14 +661,25 @@ pub async fn probe_provider(
         .probe()
         .await?
     }
+    SecretProviderKind::Bitwarden => {
+      let mut client =
+        Bitwarden::from_provider(provider, credential)?;
+      if overridden {
+        // The candidate credential must not be served from (nor
+        // cached as) the stored one's session.
+        client = client.without_session_reuse();
+      }
+      client.probe().await?
+    }
   }
   Ok(())
 }
 
 /// Verify the mapping against its provider's remote store,
 /// bypassing the cache: Map mode fetches the map and returns its
-/// names, Path mode verifies authentication. Used at mapping
-/// create and by TestSecretMapping.
+/// names; Path mode verifies authentication, and on Bitwarden
+/// that the folder / collection exists, returning its item names.
+/// Used at mapping create and by TestSecretMapping.
 pub async fn test_mapping(
   mapping: &SecretMappingRecord,
   provider: &SecretProviderRecord,
@@ -600,15 +694,29 @@ pub async fn test_mapping(
       names.sort();
       Ok(names)
     }
-    SecretMappingMode::Path => {
-      probe_provider(provider, None).await?;
-      Ok(Vec::new())
-    }
+    SecretMappingMode::Path => match provider.kind {
+      SecretProviderKind::Bitwarden => {
+        // A mistyped folder / collection must surface here:
+        // resolution treats a missing one as empty.
+        let credential = resolve_credential(provider).await?;
+        let vault = Bitwarden::from_provider(provider, credential)?
+          .vault(Duration::ZERO)
+          .await?;
+        Ok(bitwarden::listed_names(
+          vault.container_items(&mapping.path)?,
+        ))
+      }
+      SecretProviderKind::Vault | SecretProviderKind::Barbican => {
+        probe_provider(provider, None).await?;
+        Ok(Vec::new())
+      }
+    },
   }
 }
 
-/// Parse a Barbican Map mode payload: a JSON object, or `KEY=VALUE`
-/// lines (`#` comments and blank lines skipped).
+/// Parse a Barbican / Bitwarden (notes) Map mode payload: a JSON
+/// object, or `KEY=VALUE` lines (`#` comments and blank lines
+/// skipped).
 fn parse_map(
   payload: &str,
 ) -> mogh_error::Result<HashMap<String, SecretValue>> {

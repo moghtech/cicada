@@ -213,7 +213,12 @@ export function useListPage<S extends string>({
 
 // ============== COLUMNS ==============
 
-type ListColumn<T extends RowData> = ColumnDef<DataTableFeatures, T, unknown>;
+/** A column of a `List*` table over rows of `T`. */
+export type ListColumn<T extends RowData> = ColumnDef<
+  DataTableFeatures,
+  T,
+  unknown
+>;
 
 /** The `Created At` column of a `List*` table, sorted through the
  * request's `CreatedAt` sort key. The row type is passed

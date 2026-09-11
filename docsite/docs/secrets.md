@@ -34,14 +34,14 @@ A mount with no `env=` parameter has no secrets available at all — templates o
 
 ## Secret Providers
 
-A **Secret Provider** is the connection to an external secret manager — HashiCorp Vault / OpenBao or an OpenStack Key Manager (Barbican): the store endpoint and one credential. Which remote locations serve which environments is configured per **Secret Mapping**, so one credential serves any number of paths on the same store.
+A **Secret Provider** is the connection to an external secret manager — HashiCorp Vault / OpenBao, an OpenStack Key Manager (Barbican), or a Bitwarden / Vaultwarden Password Manager vault: the store endpoint and one credential. Which remote locations serve which environments is configured per **Secret Mapping**, so one credential serves any number of paths on the same store.
 
 A **Secret Mapping** is one resolution rule on a provider: a remote location (mode + path) serving one environment. An environment can hold any number of mappings, ordered by **position**: during interpolation a name resolves per environment in the usual order (later environments win), and within an environment local secrets resolve first, then the mapping chain in ascending position — the first mapping holding the name wins. Local secrets double as an override mechanism; fallbacks live in the environment, overrides in the request's environment order.
 
 Mappings resolve names in one of two **modes**:
 
-- **Map** — one remote secret holds every name as a key → value map (a Vault KV secret's data, or a Barbican secret whose payload is a JSON object or `KEY=VALUE` lines). One fetch per TTL serves all names.
-- **Path** — each name is its own remote secret: Vault reads the KV secret at `path/{name}` (taking the configured `field`, default `value`); Barbican reads the payload of the secret named `{prefix}{name}`.
+- **Map** — one remote secret holds every name as a key → value map (a Vault KV secret's data; a Barbican secret whose payload is a JSON object or `KEY=VALUE` lines; one Bitwarden item's custom fields — or, with `field` = `notes`, its notes as a JSON object or `KEY=VALUE` lines). One fetch per TTL serves all names.
+- **Path** — each name is its own remote secret: Vault reads the KV secret at `path/{name}` (taking the configured `field`, default `value`); Barbican reads the payload of the secret named `{prefix}{name}`; Bitwarden reads the item named `{name}` inside the folder or collection `path` (its exact full name, prefixed `folder:` / `collection:` when both exist; empty for the whole vault), taking the attribute `field` — `password` (default), `username`, `totp`, `notes`, `uri` or `field:<custom field>`.
 
 Because a Vault Path mode lookup builds a request path out of the placeholder name, the name is checked before anything is sent: every `/`-separated component must be non-empty and not `.` or `..`, and the name must not contain `%`, `?` or `#`. A name that fails never reaches the provider and simply resolves to nothing — the same as a secret that isn't there — with one warning per interpolation.
 
@@ -49,10 +49,12 @@ Fetched values are cached in Core memory with a per-mapping TTL (the provider's 
 
 A provider's endpoint is a plain base URL: one carrying credentials in the URL itself (`https://user:password@vault.example.com`) is refused with `400`, since the credential belongs in the credential field where it is encrypted and kept out of logs. Plain `http://` stays allowed — an in-cluster OpenBao is a common deployment. [Filesystem providers](./filesystems.md) and [key providers](./encryption.md#key-providers) hold their endpoints to the same rule.
 
-The provider credential — a Vault token (or an AppRole secret id, with the role id on the provider), or a Keystone application credential secret — is stored one of two ways:
+The provider credential — a Vault token (or an AppRole secret id, with the role id on the provider), a Keystone application credential secret, or a Bitwarden API key client secret plus the account master password — is stored one of two ways:
 
 - **Encrypted on the database** (the default): the credential is envelope encrypted under one of your encryption keys, just like secrets and file data, and managed entirely through the API / UI. It is write-only: reads never return it. Key providers (the KMS connections of remote encryption keys) are the root of trust: their credentials are encrypted only under local Disk / Memory bootstrap keys, or kept on the Core host (see [Encryption](./encryption.md#key-providers)).
 - **A file on the Core host** (`token_path`): the credential is read from the file on use, so it can be rotated externally — for example by a Vault agent sidecar or a mounted Kubernetes secret — without touching the Cicada API.
+
+A Bitwarden credential has two parts: `credential` is the API key client secret and `password` the master password (the vault is end-to-end encrypted, so the API key alone cannot read it). Inline, both are required together and stored encrypted as one; a `token_path` file holds both as JSON, `{"client_secret": "...", "password": "..."}`. Neither is ever returned by reads.
 
 ### Credential permissions
 
@@ -86,6 +88,8 @@ path "secret/metadata/app" { capabilities = ["read"] }
 The connectivity probe (provider create, **Test Provider**) only calls `auth/token/lookup-self`, which every token may do.
 
 **Barbican**: the Keystone application credential needs the standard secret read access its interpolation use already required — listing secrets (`GET /v1/secrets`, which also backs the by-name lookup) and reading payloads (`GET /v1/secrets/{id}/payload`). Name enumeration and change metadata reuse the listing, so Barbican needs nothing extra.
+
+**Bitwarden / Vaultwarden**: use a dedicated Bitwarden account whose vault holds only what Cicada needs, and share organization items with it through collections — read access is enough for secret providers (a [key provider](./encryption.md#bitwarden--vaultwarden-keys) creating items needs write access to its personal vault). The API key comes from *Settings → Security → Keys* in the web vault (`client_id` + `client_secret`); the master password is stored alongside it because the vault is end-to-end encrypted, and Core decrypts items client-side after logging in (API-key login bypasses two-factor, so a headless Core can). Items in the trash are ignored. A Path mode folder / collection is verified when the mapping is created or tested (the test lists its item names); one that disappears afterwards resolves as empty with a warning in the Core log, while a Map mode item that disappears is an error — like a missing Vault KV path versus a missing KV secret. Item, folder and collection names must match exactly — an ambiguous name is an error, so pick the item with `id:<uuid>` (or the container with a `folder:` / `collection:` prefix). Name enumeration and change metadata come from the same vault sync, keyed off the account revision date plus per-item revision dates, so Bitwarden needs nothing extra. Accounts on Bitwarden's new v2 encryption (COSE / XChaCha20) are not supported yet and fail with a clear error.
 
 Missing capabilities degrade predictably:
 
