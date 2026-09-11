@@ -1,14 +1,16 @@
 import { LoginPage } from "mogh_ui";
-import { useUserInvalidate } from "@/lib/hooks";
+import { useUser, useUserInvalidate } from "@/lib/hooks";
 
 export default function Login(props: {
   passkeyIsPending?: boolean;
   totpIsPending?: boolean;
 }) {
   const userInvalidate = useUserInvalidate();
+  const user = useUser();
   return (
     <LoginPage
       {...props}
+      alreadyLoggedIn={!!user}
       appName="CICADA"
       iconLink="/mogh-512x512.png"
       iconLinkAlt="moghtech"
