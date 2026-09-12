@@ -12,14 +12,14 @@ and still handle delivery to applications.
 - [**Template your files**](./templates.md). Reference secrets inline (`[[SECRET_NAME]]`), and Cicada interpolates them into the delivered files.
 - [**Deliver in memory**](./mounts.md). Files are mounted on devices via RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
 - [**Control access centrally**](./access-control.md). Policies grant groups of users and devices access to specific filesystems and secret environments, read-only or read-write.
-- [**Encrypt everything at rest**](./encryption.md). Secrets and file contents are encrypted with named encryption keys — held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, or Vault / OpenBao).
+- [**Encrypt everything at rest**](./encryption.md). Secrets and file contents are encrypted with named encryption keys, which are held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, or Vault / OpenBao).
 - [**Checkpoint and roll back**](./checkpoints.md). Files and secrets keep version history via checkpoints, and deletes archive rather than destroy.
 
 There is no limit to the number of devices you can connect, and there never will be.
 
 ## Architecture
 
-Cicada is composed of two components: **Core** and **Periphery**.
+Cicada is composed of two components, **Core** and **Periphery**.
 
 | Component | Role |
 |---|---|
@@ -28,9 +28,9 @@ Cicada is composed of two components: **Core** and **Periphery**.
 
 Periphery authenticates to Core with an X25519 keypair over a Noise handshake. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#create-an-onboarding-key).
 
-## Example: secret files for containers, in memory
+## Secret files for containers, in memory
 
-Suppose an `app1` filesystem in Cicada contains a `config.yaml` with secret references:
+Suppose an `app1` filesystem in Cicada contains a `config.yaml` with secret references.
 
 ```yaml
 database:
@@ -39,7 +39,7 @@ api:
   stripe_key: [[STRIPE_KEY]]
 ```
 
-On the device, Periphery is configured to mount the filesystem and select which secret environments to interpolate from:
+On the device, Periphery is configured to mount the filesystem and select which secret environments to interpolate from.
 
 ```toml
 default_mount_root = "/run/cicada"
@@ -48,7 +48,7 @@ filesystems = [
 ]
 ```
 
-Periphery syncs the rendered files to a tmpfs under `/run/cicada/app1` — RAM only, nothing written to disk. From there it's a plain directory, so delivering the secrets to a container is just a bind mount:
+Periphery syncs the rendered files to a tmpfs under `/run/cicada/app1`, which is RAM only, so nothing is written to disk. From there it's a plain directory, so delivering the secrets to a container is just a bind mount.
 
 ```yaml
 services:
@@ -60,11 +60,11 @@ services:
 
 The tmpfs lifecycle is independent of Periphery, so mounts survive agent restarts without breaking running containers, and file contents are cleared on shutdown by default. A single mount can also target one file rather than a directory, and `uid=` / `gid=` / file `perm` control exactly which local users can read what.
 
-For files that must always be current, `kind=fuse` serves the filesystem live over FUSE — every read hits Core directly.
+For files that must always be current, `kind=fuse` serves the filesystem live over FUSE, so every read hits Core directly.
 
-## Example: one template, many environments
+## One template, many environments
 
-Secret names are unique **within an environment**, so the same template works everywhere. Environments listed in the mount spec are applied in order, and the later environment wins:
+Secret names are unique **within an environment**, so the same template works everywhere. Environments listed in the mount spec are applied in order, and the later environment wins.
 
 ```toml
 # staging device
@@ -74,17 +74,17 @@ filesystems = ["app1|env=base,staging"]
 filesystems = ["app1|env=base,prod"]
 ```
 
-Common values live once in `base`; `staging` and `prod` override only what differs. Rotating a secret is a single update in Cicada — the change is pushed to devices over Periphery's realtime websocket and typically lands within a second, with a full reconcile sync additionally running every `300s` by default (configurable per mount).
+Common values live once in `base`, and `staging` and `prod` override only what differs. Rotating a secret is a single update in Cicada. The change is pushed to devices over Periphery's realtime websocket and typically lands within a second, with a full reconcile sync additionally running every `300s` by default (configurable per mount).
 
 ## Central access control
 
-Access is granted through **policies**, which tie together three things:
+Access is granted through **policies**, which tie together three things.
 
-- **Groups** — users and devices both belong to groups.
-- **Filesystems** — which file trees the groups can access, read-only or read-write (`filesystem_write`).
-- **Secret environments** — which environments the groups can interpolate secrets from, and optionally manage (`secret_write`).
+- **Groups** are what users and devices both belong to.
+- **Filesystems** decide which file trees the groups can access, read-only or read-write (`filesystem_write`).
+- **Secret environments** decide which environments the groups can interpolate secrets from, and optionally manage (`secret_write`).
 
-This keeps duties cleanly separated. A production device can resolve secrets from the `prod` environment without being able to modify them — or see any other environment; a developer can manage `dev` secrets while never having access to `prod` values; disabling a device instantly cuts off all of its file access. See [Access Control](./access-control.md).
+This keeps duties cleanly separated. A production device can resolve secrets from the `prod` environment without being able to modify them, or to see any other environment. A developer can manage `dev` secrets while never having access to `prod` values. Disabling a device instantly cuts off all of its file access. See [Access Control](./access-control.md).
 
 User sign-on supports **username/password** and **OAuth (GitHub, Google, and generic OIDC)**, with optional passkey and TOTP two-factor. See [Core Setup](./setup/index.mdx).
 
@@ -96,9 +96,8 @@ Secret and file data is encrypted at rest with named **encryption keys**. Data k
 
 ## API
 
-Everything in Cicada is available over a typed HTTP API, with interactive OpenAPI docs served by Core itself at `/docs`. See [API](./ecosystem/api.md). Client libraries are available:
+Everything in Cicada is available over a typed HTTP API, with interactive OpenAPI docs served by Core itself at `/docs`. See [API](./ecosystem/api.md). Client libraries are available for several ecosystems.
 
 - [**Rust crate**](https://crates.io/crates/cicada_client)
 - [**NPM package**](https://www.npmjs.com/package/cicada_client)
 - [**Terraform provider**](./ecosystem/terraform.md) for managing filesystems, secrets, and policies as code.
-

@@ -4,12 +4,12 @@ If you are looking to contribute to Cicada, this page is a launching point for s
 
 ## Dependencies
 
-Running Cicada from [source](https://github.com/moghtech/cicada) requires:
+Running Cicada from [source](https://github.com/moghtech/cicada) requires the following.
 
 * Backend (Core / Periphery)
     * [Rust](https://www.rust-lang.org/) stable via [rustup installer](https://rustup.rs/)
     * [Postgres](https://www.postgresql.org/) available locally.
-    * On Debian/Ubuntu: `apt install build-essential pkg-config libssl-dev` required to build the rust source.
+    * On Debian and Ubuntu, `apt install build-essential pkg-config libssl-dev` is required to build the rust source.
 * Web UI
     * [Node](https://nodejs.org/en) >= 18.18 + NPM
     * [typeshare](https://github.com/1password/typeshare)
@@ -23,13 +23,13 @@ Running Cicada from [source](https://github.com/moghtech/cicada) requires:
 
 ### Initial one-time setup
 
-Create the local config directory and keys folder:
+Create the local config directory and keys folder.
 
 ```sh
 mkdir -p .dev/keys
 ```
 
-Add `.dev/core.config.toml` with the following contents:
+Add `.dev/core.config.toml` with the following contents.
 
 ```toml
 host = "http://localhost:9220"
@@ -47,7 +47,7 @@ cors_allowed_origins = ["http://localhost:5173"]
 cors_allow_credentials = true
 ```
 
-Add `.dev/periphery.config.toml`:
+Add `.dev/periphery.config.toml` with these contents.
 
 ```toml
 core_address = "http://localhost:9220"
@@ -56,13 +56,13 @@ private_key = "file:.dev/keys/periphery.key"
 device_name = "local"
 ```
 
-Create `ui/.env.development` with the following:
+Create `ui/.env.development` with the following contents.
 
 ```
 VITE_CICADA_HOST=http://localhost:9220
 ```
 
-Make sure your Rust toolchain is up to date and install the CLI tools:
+Make sure your Rust toolchain is up to date and install the CLI tools.
 
 ```sh
 rustup update
@@ -71,7 +71,7 @@ cargo install typeshare-cli runnables-cli
 
 ### Starting the services
 
-Start a Postgres instance in Docker:
+Start a Postgres instance in Docker.
 
 ```sh
 docker run -d --name cicada-postgres \
@@ -83,7 +83,7 @@ docker run -d --name cicada-postgres \
 postgres
 ```
 
-Core runs migrations automatically on startup. In separate terminals, run Core, Periphery, and the UI:
+Core runs migrations automatically on startup. In separate terminals, run Core, Periphery, and the UI.
 
 ```sh
 run dev-core       # CICADA_CONFIG_PATH=.dev/core.config.toml cargo run -p cicada_core
@@ -101,7 +101,7 @@ Once everything is running, open `http://localhost:5173` and create a user accou
 
 ### Rebuilding the frontend client
 
-After API changes, regenerate the TypeScript types and rebuild the client:
+After API changes, regenerate the TypeScript types and rebuild the client.
 
 ```bash
 run gen-client
@@ -109,26 +109,26 @@ run gen-client
 
 ### Running tests
 
-There are four suites, one per part of the project:
+There are four suites, one per part of the project.
 
 ```bash
-# Core — unit tests plus the database suite, which needs a live Postgres
+# Core, unit tests plus the database suite, which needs a live Postgres
 DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada_core
 
-# Periphery — unit tests, no services required
-# (a couple of mount tests are #[ignore]d: they need root)
+# Periphery, unit tests, no services required
+# (a couple of mount tests are #[ignore]d, since they need root)
 cargo test -p cicada_periphery
 
-# Web UI — types, formatting, and the vitest suite
+# Web UI, types, formatting, and the vitest suite
 cd ui && npm run typecheck && npm run format:check && npx vitest --run
 
 # Terraform provider
 cd terraform && go vet ./... && go test ./...
 ```
 
-Core's database tests are one big `#[sqlx::test]` — `full_db_suite` — running ~50 suites in sequence against a scratch database, so **the order of the suites is a contract**: new coverage appends a block at the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres (a second `cargo test -p cicada_core` in another terminal): they compete for the connection pool and flake with `PoolTimedOut`.
+Core's database tests are one big `#[sqlx::test]` called `full_db_suite`, running ~50 suites in sequence against a scratch database, so **the order of the suites is a contract**. New coverage appends a block at the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres (a second `cargo test -p cicada_core` in another terminal), since they compete for the connection pool and flake with `PoolTimedOut`.
 
-The docs build is worth running before touching [docsite/](#docsite-development): `cd docsite && npm run build` fails on broken links, which nothing else catches.
+The docs build is worth running before touching [docsite/](#docsite-development), since `cd docsite && npm run build` fails on broken links, which nothing else catches.
 
 ## Docsite Development
 

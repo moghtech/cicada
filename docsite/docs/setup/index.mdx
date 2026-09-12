@@ -6,15 +6,15 @@ To run Cicada Core, you will need Docker. See [the docker install docs](https://
 
 Cicada Core is a single container backed by [Postgres](https://www.postgresql.org/). The example compose file runs both.
 
-1. Copy `cicada/core.compose.yaml` to your host:
+1. Copy `cicada/core.compose.yaml` to your host.
 
 ```bash
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/core.compose.yaml
 ```
 
-2. Edit the environment: at minimum set `CICADA_HOST` to the URL your users will reach Cicada on, and change the database password (in both services).
+2. Edit the environment. At minimum set `CICADA_HOST` to the URL your users will reach Cicada on, and change the database password (in both services).
 
-3. Deploy:
+3. Deploy the stack.
 
 ```bash
 docker compose -p cicada -f cicada/core.compose.yaml up -d
@@ -22,7 +22,7 @@ docker compose -p cicada -f cicada/core.compose.yaml up -d
 
 Core listens on port `9220`. It creates the database if it doesn't exist and runs migrations automatically on startup, so there is no separate database setup step.
 
-The image ships a healthcheck: `ccore --health` probes Core's own API (`/version` on the configured port) and reports healthy once it answers, which is after the migrations have run. Other containers can wait on it with `depends_on: cicada-core: condition: service_healthy`. The check deliberately covers only Core itself, not the database or the providers behind it, so an outage there does not make the orchestrator cycle the container.
+The image ships a healthcheck. `ccore --health` probes Core's own API (`/version` on the configured port) and reports healthy once it answers, which is after the migrations have run. Other containers can wait on it with `depends_on: cicada-core: condition: service_healthy`. The check deliberately covers only Core itself, not the database or the providers behind it, so an outage there does not make the orchestrator cycle the container.
 
 ```mdx-code-block
 import RemoteCodeFile from "@site/src/components/RemoteCodeFile";
@@ -42,9 +42,9 @@ The example compose enables `CICADA_LOCAL_AUTH` (username/password). OAuth (GitH
 
 ## Next steps
 
-1. **Create an encryption key.** Everything stored in Cicada is [encrypted at rest](../encryption.md) under a named key. Create a Memory key and store the returned key material safely — you will re-enter it after every Core restart.
+1. **Create an encryption key.** Everything stored in Cicada is [encrypted at rest](../encryption.md) under a named key. Create a Memory key and store the returned key material safely, since you will re-enter it after every Core restart.
 2. **Create a filesystem and secrets.** Define your [config files](../filesystems.md) and [secrets](../secrets.md) in the UI.
-3. **Connect a device.** Install the Periphery agent and mount your filesystems — see [Connect Devices](./connect-devices.mdx).
+3. **Connect a device.** Install the Periphery agent and mount your filesystems, as described in [Connect Devices](./connect-devices.mdx).
 
 ```mdx-code-block
 import DocCardList from '@theme/DocCardList';

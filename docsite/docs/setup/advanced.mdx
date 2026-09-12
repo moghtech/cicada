@@ -1,21 +1,21 @@
 # Advanced Setup
 
-This page covers Core configuration beyond the quick start. The full annotated config files live in the repo: [core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml).
+This page covers Core configuration beyond the quick start. The full annotated config files live in the repo as [core.config.toml](https://github.com/moghtech/cicada/blob/main/config/core.config.toml) and [periphery.config.toml](https://github.com/moghtech/cicada/blob/main/config/periphery.config.toml).
 
 ## Configuration sources
 
-Core and Periphery read configuration from environment variables and config files, with env vars taking priority. Every file option has a `CICADA_*` env var equivalent (e.g. `host` → `CICADA_HOST`), and secret-bearing options also accept a `_FILE` variant pointing at a file (e.g. `CICADA_DATABASE_PASSWORD_FILE`) for use with docker secrets.
+Core and Periphery read configuration from environment variables and config files, with env vars taking priority. Every file option has a `CICADA_*` env var equivalent (e.g. `host` becomes `CICADA_HOST`), and secret-bearing options also accept a `_FILE` variant pointing at a file (e.g. `CICADA_DATABASE_PASSWORD_FILE`) for use with docker secrets.
 
-- `CICADA_CONFIG_PATHS` — files or folders to load config from (Core default: `/config`). TOML, JSON, and YAML are all supported.
-- `CICADA_CONFIG_KEYWORDS` — when folders are given, only files matching these wildcard patterns are loaded (default `*config.*`).
-- `CICADA_MERGE_NESTED_CONFIG` / `CICADA_EXTEND_CONFIG_ARRAYS` — control how multiple config files combine (both default `true`).
-- `CICADA_CONFIG_DEBUG=true` (Core only) — print extra logs on startup to debug config loading issues.
+- `CICADA_CONFIG_PATHS` names the files or folders to load config from (the Core default is `/config`). TOML, JSON, and YAML are all supported.
+- `CICADA_CONFIG_KEYWORDS` applies when folders are given, so only files matching these wildcard patterns are loaded (default `*config.*`).
+- `CICADA_MERGE_NESTED_CONFIG` / `CICADA_EXTEND_CONFIG_ARRAYS` control how multiple config files combine (both default `true`).
+- `CICADA_CONFIG_DEBUG=true` (Core only) prints extra logs on startup to debug config loading issues.
 
 A `.env` file in the working directory is also loaded.
 
 ## Authentication providers
 
-Local username/password login is enabled with `local_auth = true`. OAuth and OIDC providers are configured alongside it — the `host` must match the URL your users reach Cicada on, since it is used for the redirect URLs.
+Local username/password login is enabled with `local_auth = true`. OAuth and OIDC providers are configured alongside it, and the `host` must match the URL your users reach Cicada on, since it is used for the redirect URLs.
 
 ```toml
 local_auth = true
@@ -34,46 +34,46 @@ google_oauth.client_id = "..."
 google_oauth.client_secret = "..."
 ```
 
-OIDC has a few extra knobs: `oidc.redirect_host` when the URL users' browsers reach the provider on differs from `oidc.provider` (host only, no path); `oidc.use_full_email = true` to keep the `@domain` in usernames instead of stripping it; `oidc.additional_audiences` for providers that stamp audiences beyond the client id (the `Invalid audiences` error); and `oidc.auto_redirect = true` to send unauthenticated users straight to the provider instead of the login page. For GitHub and Google, `client_id` / `client_secret` can also be written `id` / `secret` (env `CICADA_GITHUB_OAUTH_ID`, `CICADA_GITHUB_OAUTH_SECRET`, and the Google equivalents).
+OIDC has a few extra knobs. `oidc.redirect_host` covers the case where the URL users' browsers reach the provider on differs from `oidc.provider` (host only, no path). `oidc.use_full_email = true` keeps the `@domain` in usernames instead of stripping it. `oidc.additional_audiences` is for providers that stamp audiences beyond the client id (the `Invalid audiences` error). `oidc.auto_redirect = true` sends unauthenticated users straight to the provider instead of the login page. For GitHub and Google, `client_id` / `client_secret` can also be written `id` / `secret` (env `CICADA_GITHUB_OAUTH_ID`, `CICADA_GITHUB_OAUTH_SECRET`, and the Google equivalents).
 
 Users can additionally enroll **passkeys** and **TOTP** two-factor from their profile once signed in.
 
-User registration behavior:
+User registration behavior is controlled by three options.
 
-- `enable_new_users = true` — new sign-ups are enabled immediately (default: registered but disabled until an admin enables them).
-- `disable_user_registration = true` — no sign-ups at all after the first user.
-- `lock_login_credentials_for = ["username", ...]` — prevent specific users (or `["__ALL__"]`) from changing their username/password; useful when identities are managed by your OIDC provider.
+- `enable_new_users = true` enables new sign-ups immediately. The default is that they are registered but disabled until an admin enables them.
+- `disable_user_registration = true` allows no sign-ups at all after the first user.
+- `lock_login_credentials_for = ["username", ...]` prevents specific users (or `["__ALL__"]`) from changing their username/password, which is useful when identities are managed by your OIDC provider.
 
 ## Sessions
 
 ```toml
-jwt_secret = "..."   # empty: random secret generated each startup
+jwt_secret = "..."   # empty means a random secret generated each startup
 jwt_ttl = "1-day"
 ```
 
 With an empty `jwt_secret`, all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
 
-Login attempts are rate limited per client IP (`5` failed attempts per `15` seconds by default) — tune with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or set `auth_rate_limit_disabled = true` behind your own protection.
+Login attempts are rate limited per client IP (`5` failed attempts per `15` seconds by default), and you tune that with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or set `auth_rate_limit_disabled = true` behind your own protection.
 
 ## Client IP and trusted proxies
 
-The client IP drives the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists) on users, devices and API keys. When Core sits behind a reverse proxy, the IP is taken from `X-Forwarded-For` / `X-Real-IP` — but only when the socket peer is a trusted proxy, otherwise anyone could spoof the headers:
+The client IP drives the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists) on users, devices and API keys. When Core sits behind a reverse proxy, the IP is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
 
 ```toml
-# CIDR ranges / IPs of the proxies in front of Core, or a keyword:
+# CIDR ranges / IPs of the proxies in front of Core, or a keyword.
 # "private" (loopback + RFC 1918 / ULA ranges, the default when empty),
-# "none" (never trust the headers), "all" (trust every peer; only
+# "none" (never trust the headers), "all" (trust every peer, only
 # when Core is unreachable except through the proxy).
 trusted_proxies = ["10.0.5.0/24"]
 ```
 
 The default trusts private ranges, which covers a proxy on the same host or container network. Set `trusted_proxies = ["none"]` when Core is reached directly, and never `"all"` on a Core exposed without a proxy.
 
-When the UI is hosted on a different origin than Core, add it to `cors_allowed_origins` and set `session_allow_cross_site = true` — this switches the session cookie to `SameSite=None` so the login flows work cross-site.
+When the UI is hosted on a different origin than Core, add it to `cors_allowed_origins` and set `session_allow_cross_site = true`, which switches the session cookie to `SameSite=None` so the login flows work cross-site.
 
 ## HTTPS
 
-Core serves plain HTTP on port `9220` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly:
+Core serves plain HTTP on port `9220` by default, expecting a reverse proxy to terminate TLS. To serve HTTPS directly, set these options.
 
 ```toml
 ssl_enabled = true
@@ -81,7 +81,7 @@ ssl_key_file = "/config/ssl/key.pem"
 ssl_cert_file = "/config/ssl/cert.pem"
 ```
 
-On the Periphery side, keep `core_request_timeout_secs` (default `10`) low — it bounds each request over the device websocket, so a long timeout means filesystem operations hang that long against a slow Core. An *unreachable* Core fails fast on its own: requests error immediately while the websocket is down, and Periphery reconnects with backoff (tunable via `ws_silence_timeout_secs`, `ws_reconnect_max_backoff_secs`). For mounts on the [http transport](./connect-devices.mdx#http-transport-fallback) there is no connection to observe, so keep `core_connect_timeout_secs` low as well — it bounds how long each request (and the bootstrap HTTP) waits on an unreachable Core.
+On the Periphery side, keep `core_request_timeout_secs` (default `10`) low, since it bounds each request over the device websocket, so a long timeout means filesystem operations hang that long against a slow Core. An *unreachable* Core fails fast on its own, so requests error immediately while the websocket is down, and Periphery reconnects with backoff (tunable via `ws_silence_timeout_secs`, `ws_reconnect_max_backoff_secs`). For mounts on the [http transport](./connect-devices.mdx#http-transport-fallback) there is no connection to observe, so keep `core_connect_timeout_secs` low as well, since it bounds how long each request (and the bootstrap HTTP) waits on an unreachable Core.
 
 ## Database
 
@@ -91,7 +91,7 @@ database.username = "cicada"     # overrides credentials in the uri
 database.password = "..."
 ```
 
-If the configured database does not exist, Core creates it on startup (the user needs the `CREATEDB` privilege — or create it manually). Migrations are embedded in the binary and run automatically.
+If the configured database does not exist, Core creates it on startup (the user needs the `CREATEDB` privilege, or you create the database manually). Migrations are embedded in the binary and run automatically.
 
 ## Logging
 
@@ -102,10 +102,10 @@ logging.otlp_endpoint = ""    # export traces via OpenTelemetry OTLP
 pretty_startup_config = true  # multi-line startup config log
 ```
 
-Both Core and Periphery log their (sanitized) resolved config on startup — useful for verifying what actually got loaded. `unsafe_unsanitized_startup_config = true` logs it unredacted; never leave that on.
+Both Core and Periphery log their (sanitized) resolved config on startup, which is useful for verifying what actually got loaded. `unsafe_unsanitized_startup_config = true` logs it unredacted, and you should never leave that on.
 
-With `logging.otlp_endpoint` set on both Core and Periphery, their traces join up: Periphery spans each sync pass of a mount (and each connection attempt), sends the W3C `traceparent` of that span along with the Core requests the pass makes, and Core parents its own spans for those requests under it — so one trace shows a mount syncing end to end, from the device's fetch through Core's handling of every request. Periphery also propagates the context over the [http transport](./connect-devices.mdx#http-transport-fallback) via the standard header. Core's write api spans carry the operator and the addressed resource, never secret material.
+With `logging.otlp_endpoint` set on both Core and Periphery, their traces join up. Periphery spans each sync pass of a mount (and each connection attempt), sends the W3C `traceparent` of that span along with the Core requests the pass makes, and Core parents its own spans for those requests under it, so one trace shows a mount syncing end to end, from the device's fetch through Core's handling of every request. Periphery also propagates the context over the [http transport](./connect-devices.mdx#http-transport-fallback) via the standard header. Core's write api spans carry the operator and the addressed resource, never secret material.
 
 ## Audit logs
 
-The [audit trail](../audit-logs.md) works out of the box. Two knobs: `audit_log_retention_days` (default `90`, `0` keeps records forever) sets how long records are kept before a background task prunes them, in hourly batched passes; `audit_read_dedupe_disabled = true` records every content read as its own row instead of collapsing repeated reads within a one hour window into one record with a count.
+The [audit trail](../audit-logs.md) works out of the box, with two knobs. `audit_log_retention_days` (default `90`, where `0` keeps records forever) sets how long records are kept before a background task prunes them, in hourly batched passes. `audit_read_dedupe_disabled = true` records every content read as its own row instead of collapsing repeated reads within a one hour window into one record with a count.
