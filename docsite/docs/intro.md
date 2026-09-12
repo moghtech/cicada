@@ -4,15 +4,16 @@ slug: /intro
 
 # What is Cicada?
 
-Cicada is a web application for managing secrets and configuration files, and delivering them to your servers, services, and containers.
+Cicada is an application for managing encrypted secrets and configuration files, and delivering them to your servers, services, and containers.
 
-- **Define config centrally**. Create virtual filesystems of folders and files in the UI or over the API, and mount them on any number of devices.
-- **Scope secrets to environments**. Store secrets in environments like `base`, `dev`, and `prod`, and layer environments to override values per deployment.
-- **Template your files**. Reference secrets inline (`[[SECRET_NAME]]`, `{{SECRET_NAME}}`, or `${SECRET_NAME}`), and Cicada interpolates them into the delivered files.
-- **Deliver in memory**. Files are mounted on devices via RAM-backed tmpfs (or live over FUSE), so secrets never touch disk.
-- **Control access centrally**. Policies grant groups of users and devices access to specific filesystems and secret environments, read-only or read-write.
-- **Encrypt everything at rest**. Secrets and file contents are encrypted with named encryption keys — held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, Vault / OpenBao, or Bitwarden / Vaultwarden).
-- **Checkpoint and roll back**. Files and secrets keep version history via checkpoints, and deletes archive rather than destroy.
+- [**Secret store and connector**](./secrets.md). Store secrets in environments like `app1-dev` and `app1-prod`, and layer environments to override values per deployment. Environments can also delegate secret storage to [external secret stores](./secrets.md#secret-providers), like Vault / OpenBao,
+and still handle delivery to applications.
+- [**Define config centrally**](./filesystems.md). Create virtual filesystems of folders and files and mount them on any number of devices.
+- [**Template your files**](./templates.md). Reference secrets inline (`[[SECRET_NAME]]`), and Cicada interpolates them into the delivered files.
+- [**Deliver in memory**](./mounts.md). Files are mounted on devices via RAM-backed tmpfs (or live over FUSE), so raw secrets never touch any disk.
+- [**Control access centrally**](./access-control.md). Policies grant groups of users and devices access to specific filesystems and secret environments, read-only or read-write.
+- [**Encrypt everything at rest**](./encryption.md). Secrets and file contents are encrypted with named encryption keys — held in memory, on disk, or anchored to an external KMS (OVHcloud KMS, OpenStack Barbican, Vault / OpenBao, or Bitwarden / Vaultwarden).
+- [**Checkpoint and roll back**](./checkpoints.md). Files and secrets keep version history via checkpoints, and deletes archive rather than destroy.
 
 There is no limit to the number of devices you can connect, and there never will be.
 
@@ -25,7 +26,7 @@ Cicada is composed of two components: **Core** and **Periphery**.
 | **Core** | Web server hosting the API and browser UI, backed by Postgres. Stores all filesystems and secrets encrypted at rest. |
 | **Periphery** | Small, stateless agent running on each connected device. Holds a realtime websocket to Core and mounts filesystems and secrets locally. Core pushes change notifications, and contents are delivered with secrets interpolated at delivery time. |
 
-Periphery authenticates to Core with an X25519 keypair over a Noise handshake. New devices can self-register using an **onboarding key**, so provisioning a fleet doesn't require touching the UI for every machine.
+Periphery authenticates to Core with an X25519 keypair over a Noise handshake. New devices can self-register using an [**onboarding key**](./setup/connect-devices.mdx#create-an-onboarding-key).
 
 ## Example: secret files for containers, in memory
 

@@ -27,7 +27,7 @@ The same applies to each device's Periphery `keys` volume: the device's identity
 :::warning
 This is the part backups can't capture. [Memory encryption keys](../encryption.md) are never persisted — not in the database, not on disk. A database backup contains only ciphertext, and after a restore you initialize the Memory keys just like after a restart, **using the key material you saved when the keys were created**.
 
-If that key material is lost, no backup will bring the encrypted data back. Store it in a password manager or KMS, treat it with the same care as the backups themselves — and note that whoever holds both a backup and the key material can decrypt everything.
+If that key material is lost, no backup will bring the encrypted data back. Store it in a password manager or KMS and treat it with the same care as the backups themselves. Note that whoever holds both a database backup and the key material can decrypt everything.
 :::
 
 ## Recovery, in order
