@@ -37,9 +37,6 @@ import { EncryptionKeysTable } from "@/pages/encryption/keys";
 type ProviderConfig = Types.KeyProviderRecord & {
   /** A new inline credential to store (never returned by the API). */
   credential: string;
-  /** Bitwarden only: a new master password to store with the
-   * client secret. */
-  password: string;
   /** OVH KMS only: a new mTLS access certificate PEM to store. */
   certificate: string;
   /** OVH KMS only: the private key PEM for `certificate`. */
@@ -153,7 +150,6 @@ export default function KeyProviderPage() {
     if (!provider) return;
     const {
       credential,
-      password,
       certificate,
       certificate_key,
       encryption_key,
@@ -162,7 +158,7 @@ export default function KeyProviderPage() {
       certificate_key_path,
       ...rest
     } = update;
-    const inline = !!(credential || password || certificate || certificate_key);
+    const inline = !!(credential || certificate || certificate_key);
     const files = !!(token_path || certificate_path || certificate_key_path);
     if (inline && files) {
       notifications.show({
@@ -184,7 +180,6 @@ export default function KeyProviderPage() {
         ...(inline
           ? {
               credential: credential || undefined,
-              password: password || undefined,
               certificate: certificate || undefined,
               certificate_key: certificate_key || undefined,
               encryption_key,
@@ -326,8 +321,8 @@ function ProviderConfig({
 }) {
   const kind = provider.kind;
   const ovh = kind === Types.KeyProviderKind.OvhKms;
+  const barbican = kind === Types.KeyProviderKind.Barbican;
   const { labels } = KIND_MODULES[kind];
-  const authEndpoint = labels.authEndpoint;
   const credentialId = labels.credentialId;
   const original: ProviderConfig = {
     ...provider,
@@ -337,7 +332,6 @@ function ProviderConfig({
     certificate_path: provider.certificate_path ?? "",
     certificate_key_path: provider.certificate_key_path ?? "",
     credential: "",
-    password: "",
     certificate: "",
     certificate_key: "",
   };
@@ -345,7 +339,6 @@ function ProviderConfig({
   // into one side greys the other out.
   const inline = !!(
     update.credential ||
-    update.password ||
     update.certificate ||
     update.certificate_key
   );
@@ -393,11 +386,12 @@ function ProviderConfig({
                 placeholder: labels.endpointPlaceholder,
               },
               auth_endpoint: {
-                label: authEndpoint?.label,
-                placeholder: authEndpoint?.placeholder,
-                description: authEndpoint?.description,
+                label: "Keystone Auth Endpoint",
+                placeholder: "https://keystone.example.com:5000",
+                description:
+                  "The Keystone identity endpoint the application credential authenticates against.",
                 type: "string",
-                hidden: !authEndpoint,
+                hidden: !barbican,
               },
               credential_id: {
                 label: credentialId?.label,
@@ -455,21 +449,6 @@ function ProviderConfig({
                   />
                 </ConfigItem>
               ),
-              password: (_, set) =>
-                labels.password ? (
-                  <ConfigItem
-                    label={`New ${labels.password.label}`}
-                    description="Stored encrypted alongside the client secret. Setting only one of the two keeps the other stored part."
-                  >
-                    <PasswordInput
-                      value={update.password ?? ""}
-                      onChange={(e) => set({ password: e.currentTarget.value })}
-                      placeholder={labels.password.placeholder}
-                      disabled={disabled || files}
-                      w={{ base: "100%", sm: 400 }}
-                    />
-                  </ConfigItem>
-                ) : null,
               certificate: (_, set) =>
                 ovh
                   ? pem(

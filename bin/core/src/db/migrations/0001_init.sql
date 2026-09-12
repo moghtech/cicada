@@ -33,8 +33,7 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 -- connection + credential, below, whose kind decides the store).
 -- An External key only carries its location on that provider in
 -- 'key' (the OvhKms-wrapped blob, the Barbican secret ref, the
--- Vault KV path, the Bitwarden item id) plus the OvhKms service
--- key id.
+-- Vault KV path) plus the OvhKms service key id.
 CREATE TABLE encryption_keys (
   id                      UUID PRIMARY KEY,
   name                    TEXT NOT NULL,
@@ -102,7 +101,7 @@ CREATE TABLE key_providers (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
   kind            TEXT NOT NULL CHECK (kind IN
-    ('OvhKms', 'Barbican', 'Vault', 'Bitwarden')),
+    ('OvhKms', 'Barbican', 'Vault')),
   endpoint        TEXT NOT NULL,
   -- Barbican: the Keystone identity endpoint.
   auth_endpoint   TEXT,
@@ -741,7 +740,7 @@ CREATE TABLE secret_providers (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
   kind            TEXT NOT NULL CHECK (kind IN
-    ('Vault', 'Barbican', 'Bitwarden')),
+    ('Vault', 'Barbican')),
   endpoint        TEXT NOT NULL,
   -- Barbican: the Keystone identity endpoint.
   auth_endpoint   TEXT,

@@ -16,7 +16,7 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{WriteArgs, restore_all_in_tx, trimmed},
-  clients::{KeyCredential, bitwarden, ensure_endpoint_no_userinfo},
+  clients::{KeyCredential, ensure_endpoint_no_userinfo},
   db::{
     query::{
       self,
@@ -27,8 +27,8 @@ use crate::{
   encryption::{
     encrypt_data,
     key_provider::{
-      ensure_bootstrap_kind, invalidate_key_provider,
-      probe_key_provider, resolve_provider_credential,
+      ensure_bootstrap_kind, probe_key_provider,
+      resolve_provider_credential,
     },
     rotate_encryption_key, rotate_envelope_key,
   },
@@ -73,25 +73,19 @@ fn validate_kind_config(
       }
     }
     KeyProviderKind::Vault => {}
-    KeyProviderKind::Bitwarden => {
-      bitwarden::validate_client_id(credential_id)?;
-    }
   }
   Ok(())
 }
 
 /// The inline credential parts of a create / update request:
-/// trimmed token, the certificate PEM with a separately passed
-/// private key PEM appended, and the Bitwarden master password
-/// (taken as given: surrounding whitespace can be part of it).
+/// trimmed token, and the certificate PEM with a separately
+/// passed private key PEM appended.
 fn inline_credential(
   credential: Option<String>,
   certificate: Option<String>,
   certificate_key: Option<String>,
-  password: Option<String>,
 ) -> mogh_error::Result<Option<KeyCredential>> {
   let token = trimmed(credential);
-  let password = password.filter(|p| !p.is_empty());
   let certificate =
     certificate.filter(|c| !c.trim().is_empty()).map(|c| {
       match certificate_key.as_ref().filter(|k| !k.trim().is_empty())
@@ -108,20 +102,18 @@ fn inline_credential(
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  if token.is_none() && certificate.is_none() && password.is_none() {
+  if token.is_none() && certificate.is_none() {
     return Ok(None);
   }
   Ok(Some(KeyCredential {
     token: token.map(secrecy::SecretString::from),
     certificate: certificate.map(secrecy::SecretString::from),
-    password: password.map(secrecy::SecretString::from),
   }))
 }
 
 /// The inline-credential request checks shared by create and
-/// update: `certificate` only for OvhKms, `password` only for
-/// Bitwarden, and no mixing with credential file paths on the
-/// Core host.
+/// update: `certificate` only for OvhKms, and no mixing with
+/// credential file paths on the Core host.
 fn validate_inline_credential(
   kind: KeyProviderKind,
   inline: &KeyCredential,
@@ -137,16 +129,6 @@ fn validate_inline_credential(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  if inline.password.is_some()
-    && !matches!(kind, KeyProviderKind::Bitwarden)
-  {
-    return Err(
-      anyhow!(
-        "'password' only applies to 'Bitwarden' kind providers"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
   if has_file_paths {
     return Err(
       anyhow!(
@@ -155,43 +137,6 @@ fn validate_inline_credential(
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
-  }
-  Ok(())
-}
-
-/// Whether an inline credential update leaves out a part the kind
-/// stores alongside the token (so the stored part must be kept):
-/// OvhKms token + certificate, Bitwarden token + password.
-fn misses_stored_part(
-  kind: KeyProviderKind,
-  inline: &KeyCredential,
-) -> bool {
-  match kind {
-    KeyProviderKind::OvhKms => {
-      inline.token.is_none() || inline.certificate.is_none()
-    }
-    KeyProviderKind::Bitwarden => {
-      inline.token.is_none() || inline.password.is_none()
-    }
-    KeyProviderKind::Barbican | KeyProviderKind::Vault => false,
-  }
-}
-
-/// A Bitwarden inline credential is complete with both parts: the
-/// API key client secret (`credential`) and the master password.
-/// Checked on the final (merged) parts, so a partial update can
-/// supply one and keep the stored other.
-fn ensure_bitwarden_parts(
-  kind: KeyProviderKind,
-  inline: &KeyCredential,
-) -> mogh_error::Result<()> {
-  if matches!(kind, KeyProviderKind::Bitwarden) {
-    // The one definition of a complete Bitwarden credential.
-    bitwarden::Credential::from_key_credential(inline)
-      .context(
-        "Bitwarden kind requires both 'credential' (the API key client secret) and 'password' (the account master password)",
-      )
-      .status_code(StatusCode::BAD_REQUEST)?;
   }
   Ok(())
 }
@@ -268,7 +213,6 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       kms_id = self.kms_id,
       inline_credential = self.credential.is_some(),
       inline_certificate = self.certificate.is_some(),
-      inline_password = self.password.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
       certificate_path = self.certificate_path,
@@ -308,9 +252,6 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
         auth_endpoint = None;
         kms_id = None;
       }
-      // credential_id is the API key client id; auth_endpoint the
-      // optional identity server override.
-      KeyProviderKind::Bitwarden => kms_id = None,
     }
     validate_kind_config(
       self.kind,
@@ -328,7 +269,6 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
       self.credential,
       self.certificate,
       self.certificate_key,
-      self.password,
     )?;
     let bootstrap = match (&inline, self.encryption_key) {
       (Some(inline), Some(id)) => {
@@ -337,7 +277,6 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
           inline,
           has_file_paths,
         )?;
-        ensure_bitwarden_parts(self.kind, inline)?;
         Some(bootstrap_key(&id).await?)
       }
       (Some(_), None) => {
@@ -448,7 +387,6 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       auth_endpoint = self.auth_endpoint,
       credential_updated = self.credential.is_some(),
       certificate_updated = self.certificate.is_some(),
-      password_updated = self.password.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
       certificate_path = self.certificate_path,
@@ -463,29 +401,21 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     let provider =
       query::key_provider::get_key_provider(&self.id.0).await?;
     if self.auth_endpoint.is_some()
-      && !provider.kind.uses_auth_endpoint()
+      && !matches!(provider.kind, KeyProviderKind::Barbican)
     {
       return Err(
         anyhow!(
-          "'auth_endpoint' can only be updated on kinds with an identity endpoint ('Barbican' / 'Bitwarden')"
+          "'auth_endpoint' can only be updated on 'Barbican' kind providers"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    // An empty string clears the identity endpoint override
-    // (Bitwarden; Barbican requires one, which the merged
-    // validation below refuses). An absent field leaves it.
-    let clear_auth_endpoint = self
-      .auth_endpoint
-      .as_deref()
-      .is_some_and(|a| a.trim().is_empty());
     if self.credential_id.is_some()
       && matches!(provider.kind, KeyProviderKind::OvhKms)
     {
       return Err(
         anyhow!(
-          "'credential_id' does not apply to '{}' kind providers",
-          provider.kind
+          "'credential_id' does not apply to 'OvhKms' kind providers"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
@@ -518,14 +448,10 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     // credential id on Barbican, which requires one, fails here).
     validate_kind_config(
       provider.kind,
-      if clear_auth_endpoint {
-        None
-      } else {
-        self
-          .auth_endpoint
-          .as_deref()
-          .or(provider.auth_endpoint.as_deref())
-      },
+      self
+        .auth_endpoint
+        .as_deref()
+        .or(provider.auth_endpoint.as_deref()),
       provider.kms_id.as_deref(),
       if clear_credential_id {
         None
@@ -552,27 +478,23 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       self.credential.take(),
       self.certificate.take(),
       self.certificate_key.take(),
-      self.password.take(),
     )?;
     let bootstrap_id = self.encryption_key.take();
     let credential = if let Some(mut inline) = inline {
       validate_inline_credential(provider.kind, &inline, file_field)?;
-      // OvhKms (token + certificate) and Bitwarden (client secret
-      // + master password) store their parts as one blob: a
+      // OvhKms stores token and certificate as one blob: a
       // partial update merges with the stored parts, so supplying
-      // a fresh token does not wipe the stored certificate /
-      // password.
-      if misses_stored_part(provider.kind, &inline)
+      // a fresh token does not wipe the stored certificate.
+      if matches!(provider.kind, KeyProviderKind::OvhKms)
         && provider.credential_set
+        && (inline.token.is_none() || inline.certificate.is_none())
         && let Some(stored) =
           resolve_provider_credential(&provider).await?
       {
         inline.token = inline.token.or(stored.token);
         inline.certificate =
           inline.certificate.or(stored.certificate);
-        inline.password = inline.password.or(stored.password);
       }
-      ensure_bitwarden_parts(provider.kind, &inline)?;
       let bootstrap_id = bootstrap_id
         .or_else(|| provider.encryption_key.clone())
         .context(
@@ -603,17 +525,12 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       }
       UpdateCredential::Keep
     };
-    let updated = query::key_provider::update_key_provider(
+    query::key_provider::update_key_provider(
       self,
       credential,
       clear_credential_id,
-      clear_auth_endpoint,
     )
-    .await?;
-    // A session logged in under the previous connection /
-    // credential must not outlive the update.
-    invalidate_key_provider(&updated.id.0);
-    Ok(updated)
+    .await
   }
 }
 
@@ -811,9 +728,6 @@ impl Resolve<WriteArgs> for DeleteKeyProvider {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     ensure_not_in_use(&self.id).await?;
-    // Cached sessions (account keys, decrypted vault) must not
-    // outlive the provider.
-    invalidate_key_provider(&self.id.0);
     query::key_provider::delete_key_provider(self.id.0).await
   }
 }
@@ -836,7 +750,6 @@ impl Resolve<WriteArgs> for BatchDeleteKeyProviders {
     client.admin_only()?;
     for id in &self.ids {
       ensure_not_in_use(id).await?;
-      invalidate_key_provider(&id.0);
     }
     query::key_provider::batch_delete_key_providers(self.ids).await
   }
@@ -858,7 +771,6 @@ impl Resolve<WriteArgs> for RestoreKeyProvider {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    invalidate_key_provider(&self.id.0);
     query::key_provider::restore_key_provider(self.id).await
   }
 }
@@ -879,9 +791,6 @@ impl Resolve<WriteArgs> for BatchRestoreKeyProviders {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    for id in &self.ids {
-      invalidate_key_provider(&id.0);
-    }
     restore_all_in_tx(self.ids, |tx, id| {
       Box::pin(query::key_provider::restore_key_provider_on(tx, id))
     })

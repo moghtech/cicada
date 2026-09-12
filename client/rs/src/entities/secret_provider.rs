@@ -4,7 +4,6 @@ use typeshare::typeshare;
 
 use crate::entities::{
   Iso8601Timestamp, U64, encryption_key::EncryptionKeyId,
-  secret_mapping::SecretMappingMode,
 };
 
 /// An external secret manager resolved during file interpolation.
@@ -32,22 +31,15 @@ pub struct SecretProviderRecord {
   /// The kind of secret provider.
   /// - Vault (also OpenBao)
   /// - Barbican
-  /// - Bitwarden (also Vaultwarden)
   pub kind: SecretProviderKind,
   /// For Vault providers, the server address,
   /// eg. `https://vault.example.com:8200`.
   /// For Barbican providers, the Key Manager endpoint,
   /// eg. `https://keymanager.example.com:9311`.
-  /// For Bitwarden providers, the server base address, serving
-  /// `/api` and `/identity`: the Vaultwarden address, or
-  /// `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.
   pub endpoint: String,
   /// For Barbican providers:
   /// The Keystone identity endpoint used to authenticate,
   /// eg. `https://keystone.example.com:5000`.
-  /// For Bitwarden providers (optional):
-  /// The identity server base address when it differs from
-  /// `{endpoint}/identity`, eg. `https://identity.bitwarden.com`.
   pub auth_endpoint: Option<String>,
   /// For Vault providers (optional):
   /// The AppRole role id. When set, the provider logs in through
@@ -55,8 +47,6 @@ pub struct SecretProviderRecord {
   /// `token_path` holds the secret id.
   /// For Barbican providers:
   /// The Keystone application credential id (UUID).
-  /// For Bitwarden providers:
-  /// The personal API key client id (`user.<uuid>`).
   pub credential_id: Option<String>,
   /// Whether an inline credential is stored (encrypted) on the
   /// database. The credential itself is write-only and never
@@ -71,9 +61,6 @@ pub struct SecretProviderRecord {
   /// `credential_id` is set.
   /// For Barbican providers, path to a file on the Core host
   /// containing the application credential secret.
-  /// For Bitwarden providers, path to a JSON file on the Core host
-  /// holding both parts of the credential:
-  /// `{"client_secret": "...", "password": "..."}`.
   /// Null when an inline credential is stored instead.
   pub token_path: Option<String>,
   /// How long fetched values are served from the Core memory
@@ -143,33 +130,6 @@ pub enum SecretProviderKind {
   /// by name, authenticated against Keystone with an application
   /// credential.
   Barbican,
-  /// Bitwarden or Vaultwarden (identical API) Password Manager
-  /// vault, reading login / secure note items. The vault is end to
-  /// end encrypted, so Core decrypts it: authenticated with a
-  /// personal API key (client id + secret) plus the account master
-  /// password.
-  Bitwarden,
-}
-
-impl SecretProviderKind {
-  /// Whether the kind authenticates against a separate identity
-  /// endpoint (`auth_endpoint`): required for Barbican (Keystone),
-  /// optional for the Bitwarden kinds (identity server override).
-  pub fn uses_auth_endpoint(&self) -> bool {
-    matches!(self, Self::Barbican | Self::Bitwarden)
-  }
-
-  /// Whether a mapping on this kind of provider can carry `field`
-  /// in the given mode: Vault reads a KV field in Path mode,
-  /// Bitwarden picks an item attribute (Path) or the map source
-  /// (Map). Barbican secrets have one value, nothing to pick.
-  pub fn field_applies(&self, mode: SecretMappingMode) -> bool {
-    match self {
-      Self::Vault => matches!(mode, SecretMappingMode::Path),
-      Self::Bitwarden => true,
-      Self::Barbican => false,
-    }
-  }
 }
 
 /// The sortable [crate::api::read::ListSecretProviders] columns. The
@@ -186,7 +146,7 @@ pub enum SecretProviderSortBy {
   CreatedAt,
   /// Sort by name (case insensitive), A to Z.
   Name,
-  /// Sort by kind (Barbican / Bitwarden / Vault).
+  /// Sort by kind (Barbican / Vault).
   Kind,
   /// Sort by endpoint, A to Z.
   Endpoint,

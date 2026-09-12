@@ -28,10 +28,11 @@ use crate::{
 pub fn create_key_provider() {}
 
 /// Create a key provider: the connection (endpoint + credential)
-/// remote encryption keys are reached through. Vault / Barbican /
-/// Bitwarden credentials are verified against the KMS before the provider is created (OvhKms has no permission-free probe:
-/// creating the first key exercises the KMS); create keys on it
-/// afterwards with [crate::api::write::CreateEncryptionKey].
+/// remote encryption keys are reached through. Vault / Barbican
+/// credentials are verified against the KMS before the provider
+/// is created (OvhKms has no permission-free probe: creating the
+/// first key exercises the KMS); create keys on it afterwards
+/// with [crate::api::write::CreateEncryptionKey].
 /// Admin only. Response: [CreateKeyProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -50,20 +51,14 @@ pub struct CreateKeyProvider {
   /// eg. `https://keymanager.example.com:9311`.
   /// For Vault kind (required), the server address,
   /// eg. `https://vault.example.com:8200`.
-  /// For Bitwarden kind (required), the server base address
-  /// serving `/api` and `/identity`: the Vaultwarden address, or
-  /// `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.
   ///
   /// Endpoints must not carry URL userinfo
   /// (`scheme://user:password@host`): 400. The credential belongs
   /// in `credential` / `token_path`. An endpoint is far less
   /// guarded (it reaches error messages and non-admin reads).
   pub endpoint: String,
-  /// Barbican kind (required): the Keystone identity endpoint
+  /// Barbican kind only (required). The Keystone identity endpoint
   /// used to authenticate, eg. `https://keystone.example.com:5000`.
-  /// Bitwarden kind (optional): the identity server base address
-  /// when it differs from
-  /// `{endpoint}/identity`, eg. `https://identity.bitwarden.com`.
   /// No URL userinfo, like `endpoint`.
   pub auth_endpoint: Option<String>,
   /// OvhKms kind only (required). The KMS (okms) domain id (UUID).
@@ -74,24 +69,14 @@ pub struct CreateKeyProvider {
   /// For Vault kind (optional), the AppRole role id. The provider
   /// then logs in through `auth/approle/login` and the credential
   /// holds the secret id.
-  /// For Bitwarden kind (required), the personal API key client
-  /// id (`user.<uuid>`).
   pub credential_id: Option<String>,
   /// The provider credential, stored on the database encrypted
   /// under `encryption_key`: for OvhKms, the bearer token; for
   /// Barbican, the application credential secret; for Vault, the
-  /// token, or the AppRole secret id when `credential_id` is set;
-  /// for Bitwarden, the API key client secret (with the master
-  /// password in `password`).
+  /// token, or the AppRole secret id when `credential_id` is set.
   /// Write-only: never returned by reads. Cannot be combined with
   /// the credential file path fields.
   pub credential: Option<String>,
-  /// Bitwarden kind only (required alongside `credential`): the
-  /// account master password, stored encrypted together with
-  /// `credential`. The vault is end to end encrypted, so the API
-  /// key alone cannot read it. Write-only. Not used with
-  /// `token_path` (the file carries both parts).
-  pub password: Option<String>,
   /// OvhKms kind only: the mTLS access certificate PEM, stored on
   /// the database encrypted under `encryption_key`. May also hold
   /// the private key (combined PEM) when `certificate_key` is not
@@ -114,9 +99,6 @@ pub struct CreateKeyProvider {
   /// For Vault kind (required), path to a file on the Core host
   /// containing the Vault token, or the AppRole secret id when
   /// `credential_id` is set.
-  /// For Bitwarden kind (required), path to a JSON file on the
-  /// Core host holding both parts of the credential:
-  /// `{"client_secret": "...", "password": "..."}`.
   /// Alternatively store the credential inline: see `credential`.
   pub token_path: Option<String>,
   /// OvhKms kind only (one of `token_path` / `certificate_path`
@@ -171,16 +153,13 @@ pub struct UpdateKeyProvider {
   /// in `credential` / `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
-  /// Barbican / Bitwarden kinds only.
-  /// Update the Keystone identity endpoint / the Bitwarden
-  /// identity server override (an empty string clears the
-  /// override). No URL userinfo, like `endpoint`.
+  /// Barbican kind only. Update the Keystone identity endpoint.
+  /// No URL userinfo, like `endpoint`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Keystone application credential id / Vault AppRole
-  /// role id / Bitwarden API key client id. An empty string clears
-  /// it (Vault only — Barbican and Bitwarden require one); an
-  /// absent field leaves it unchanged. Not used by OvhKms kind.
+  /// role id. An empty string clears it (Vault only — Barbican
+  /// requires one); an absent field leaves it unchanged.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential_id: Option<String>,
   /// Store the KMS credential inline on the database (encrypted
@@ -202,12 +181,6 @@ pub struct UpdateKeyProvider {
   /// OvhKms kind only. The private key PEM for `certificate`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_key: Option<String>,
-  /// Bitwarden kind only. Store the account master password
-  /// inline, alongside (or instead of) `credential`. A partial
-  /// update (only `credential` or only `password`) keeps the other
-  /// stored part; a provider on `token_path` needs both.
-  #[serde(skip_serializing_if = "Option::is_none")]
-  pub password: Option<String>,
   /// The local bootstrap key (Disk or Memory kind) for the inline
   /// credential. Only valid alongside `credential` /
   /// `certificate`; use [UpdateKeyProviderEncryptionKey] to move
@@ -215,8 +188,7 @@ pub struct UpdateKeyProvider {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
   /// Update the path to the bearer token / application credential
-  /// secret / Vault token / Bitwarden credential JSON file on the
-  /// Core host.
+  /// secret / Vault token file on the Core host.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
   /// OvhKms kind only. Update the path to the mTLS access
@@ -331,10 +303,9 @@ pub fn test_key_provider() {}
 
 /// Test a key provider against its KMS: verifies the endpoint and
 /// credential authenticate. Vault / Barbican probe the auth
-/// endpoint; Bitwarden logs in and unlocks the vault (so the
-/// master password is checked too); OvhKms unwraps one of the
-/// provider's keys (the call key loading makes, needing only
-/// `unwrapKey`), so it requires a key on the provider. Admin only.
+/// endpoint; OvhKms unwraps one of the provider's keys (the call
+/// key loading makes, needing only `unwrapKey`), so it requires a
+/// key on the provider. Admin only.
 /// Response: [TestKeyProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]

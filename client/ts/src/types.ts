@@ -205,10 +205,8 @@ export enum EncryptionKeyKind {
 	 * wrapped blob on the row), a secret in an OpenStack Key
 	 * Manager (Barbican, its secret ref on the row), a KV version 2
 	 * secret in a HashiCorp Vault or OpenBao (Vault, its KV
-	 * location on the row), or the password of a login item in a
-	 * Bitwarden or Vaultwarden vault (Bitwarden, the item id on the
-	 * row). The key is fetched (or unwrapped) through the provider
-	 * on first use
+	 * location on the row). The key is fetched (or unwrapped)
+	 * through the provider on first use
 	 * after each startup, so database access alone cannot decrypt
 	 * and no key material has to be re-entered on restart.
 	 */
@@ -622,14 +620,6 @@ export enum KeyProviderKind {
 	 * when a role id is configured.
 	 */
 	Vault = "Vault",
-	/**
-	 * A Bitwarden or Vaultwarden (identical API) Password Manager
-	 * vault. Keys are stored as the password of a login item; only
-	 * the item id is stored. The vault is end to end encrypted, so
-	 * Core decrypts it: authenticates with a personal API key
-	 * (client id + secret) plus the account master password.
-	 */
-	Bitwarden = "Bitwarden",
 }
 
 /**
@@ -661,7 +651,6 @@ export interface KeyProviderRecord {
 	 * - OvhKms
 	 * - Barbican
 	 * - Vault (also OpenBao)
-	 * - Bitwarden (also Vaultwarden)
 	 */
 	kind: KeyProviderKind;
 	/**
@@ -671,18 +660,12 @@ export interface KeyProviderRecord {
 	 * eg. `https://keymanager.example.com:9311`.
 	 * For Vault providers, the server address,
 	 * eg. `https://vault.example.com:8200`.
-	 * For Bitwarden providers, the server base address, serving
-	 * `/api` and `/identity`: the Vaultwarden address, or
-	 * `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.
 	 */
 	endpoint: string;
 	/**
 	 * For Barbican providers:
 	 * The Keystone identity endpoint used to authenticate,
 	 * eg. `https://keystone.example.com:5000`.
-	 * For Bitwarden providers (optional):
-	 * The identity server base address when it differs from
-	 * `{endpoint}/identity`, eg. `https://identity.bitwarden.com`.
 	 */
 	auth_endpoint?: string;
 	/**
@@ -696,8 +679,6 @@ export interface KeyProviderRecord {
 	 * For Vault providers (optional), the AppRole role id. The
 	 * provider then logs in through `auth/approle/login` and the
 	 * credential holds the secret id.
-	 * For Bitwarden providers, the personal API key client id
-	 * (`user.<uuid>`).
 	 */
 	credential_id?: string;
 	/**
@@ -722,9 +703,6 @@ export interface KeyProviderRecord {
 	 * For Vault providers, path to a file on the Core host
 	 * containing the Vault token, or the AppRole secret id when
 	 * `credential_id` is set.
-	 * For Bitwarden providers, path to a JSON file on the Core host
-	 * holding both parts of the credential:
-	 * `{"client_secret": "...", "password": "..."}`.
 	 * Null when an inline credential is stored instead.
 	 */
 	token_path?: string;
@@ -952,17 +930,14 @@ export enum SecretMappingMode {
 	/**
 	 * One remote secret holds every name as a key -> value map
 	 * (Vault: the KV secret's data; Barbican: a JSON object or
-	 * `KEY=VALUE` lines payload; Bitwarden: one vault item's custom
-	 * fields, or its notes). One fetch per TTL serves all names,
-	 * including misses.
+	 * `KEY=VALUE` lines payload). One fetch per TTL serves all
+	 * names, including misses.
 	 */
 	Map = "Map",
 	/**
 	 * Each name is its own remote secret under `path` (Vault: the
 	 * KV secret at `path/{name}`, reading `field`; Barbican: the
-	 * payload of the secret named `{path}{name}`; Bitwarden: the
-	 * item named `{name}` in the folder / collection `path`,
-	 * reading the attribute `field`).
+	 * payload of the secret named `{path}{name}`).
 	 */
 	Path = "Path",
 }
@@ -1024,11 +999,6 @@ export interface SecretMappingRecord {
 	 * For Barbican providers, the name of the secret holding the
 	 * map (Map mode), or the prefix prepended to each name
 	 * (Path mode, may be empty).
-	 * For Bitwarden providers, the vault item holding the map (Map
-	 * mode: its exact name, or `id:<uuid>`), or the folder /
-	 * collection each name is looked up in as an item name (Path
-	 * mode: its exact full name, prefixed `folder:` / `collection:`
-	 * when both exist; empty for the whole vault).
 	 * 
 	 * Vault Path mode names stay under this location: a name whose
 	 * `/`-separated components are not all non-empty and other than
@@ -1038,14 +1008,9 @@ export interface SecretMappingRecord {
 	 */
 	path: string;
 	/**
-	 * Path mode, Vault providers: the key within each fetched KV
-	 * secret holding the value. Default: `value`.
-	 * Bitwarden providers: in Map mode the map source, `fields`
-	 * (the item's custom fields, default) or `notes` (the item's
-	 * notes as a JSON object or `KEY=VALUE` lines); in Path mode
-	 * the item attribute holding the value, `password` (default),
-	 * `username`, `totp`, `notes`, `uri` or `field:<custom field>`.
-	 * Not used by Barbican providers.
+	 * Path mode, Vault providers only:
+	 * The key within each fetched KV secret holding the value.
+	 * Default: `value`.
 	 */
 	field?: string;
 	/** Created at as ISO8601 timestamp. */
@@ -1072,14 +1037,6 @@ export enum SecretProviderKind {
 	 * credential.
 	 */
 	Barbican = "Barbican",
-	/**
-	 * Bitwarden or Vaultwarden (identical API) Password Manager
-	 * vault, reading login / secure note items. The vault is end to
-	 * end encrypted, so Core decrypts it: authenticated with a
-	 * personal API key (client id + secret) plus the account master
-	 * password.
-	 */
-	Bitwarden = "Bitwarden",
 }
 
 /**
@@ -1107,7 +1064,6 @@ export interface SecretProviderRecord {
 	 * The kind of secret provider.
 	 * - Vault (also OpenBao)
 	 * - Barbican
-	 * - Bitwarden (also Vaultwarden)
 	 */
 	kind: SecretProviderKind;
 	/**
@@ -1115,18 +1071,12 @@ export interface SecretProviderRecord {
 	 * eg. `https://vault.example.com:8200`.
 	 * For Barbican providers, the Key Manager endpoint,
 	 * eg. `https://keymanager.example.com:9311`.
-	 * For Bitwarden providers, the server base address, serving
-	 * `/api` and `/identity`: the Vaultwarden address, or
-	 * `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.
 	 */
 	endpoint: string;
 	/**
 	 * For Barbican providers:
 	 * The Keystone identity endpoint used to authenticate,
 	 * eg. `https://keystone.example.com:5000`.
-	 * For Bitwarden providers (optional):
-	 * The identity server base address when it differs from
-	 * `{endpoint}/identity`, eg. `https://identity.bitwarden.com`.
 	 */
 	auth_endpoint?: string;
 	/**
@@ -1136,8 +1086,6 @@ export interface SecretProviderRecord {
 	 * `token_path` holds the secret id.
 	 * For Barbican providers:
 	 * The Keystone application credential id (UUID).
-	 * For Bitwarden providers:
-	 * The personal API key client id (`user.<uuid>`).
 	 */
 	credential_id?: string;
 	/**
@@ -1158,9 +1106,6 @@ export interface SecretProviderRecord {
 	 * `credential_id` is set.
 	 * For Barbican providers, path to a file on the Core host
 	 * containing the application credential secret.
-	 * For Bitwarden providers, path to a JSON file on the Core host
-	 * holding both parts of the credential:
-	 * `{"client_secret": "...", "password": "..."}`.
 	 * Null when an inline credential is stored instead.
 	 */
 	token_path?: string;
@@ -1374,8 +1319,7 @@ export interface EncryptionKeyRecord {
 	 * (never key material, except the OvhKms wrapped blob, which
 	 * is only usable through the KMS): the KMS-wrapped (JWE) master
 	 * key on an OvhKms provider, the secret ref on Barbican, the KV
-	 * v2 location (`mount/sub/path`) on Vault, the id (UUID) of the
-	 * vault item whose password holds the key on Bitwarden.
+	 * v2 location (`mount/sub/path`) on Vault.
 	 */
 	key?: string;
 	/**
@@ -2661,8 +2605,8 @@ export interface CreateDevice {
 /**
  * Create an encryption key. External keys are created on a key
  * provider, which holds the KMS connection and credential and
- * whose kind (OvhKms / Barbican / Vault / Bitwarden) decides
- * where the key lives.
+ * whose kind (OvhKms / Barbican / Vault) decides where the key
+ * lives.
  * Response: [CreateEncryptionKeyResponse].
  */
 export interface CreateEncryptionKey {
@@ -2681,8 +2625,6 @@ export interface CreateEncryptionKey {
 	 * does not exist yet (it is written there).
 	 * For External keys on a Vault provider, only used when no
 	 * secret exists at `path` yet (it is written there).
-	 * On a Bitwarden provider, only used when no item named `path`
-	 * exists yet (a login item holding it is created).
 	 * Not supported on an OvhKms provider, which generates the
 	 * key inside the KMS.
 	 */
@@ -2695,12 +2637,6 @@ export interface CreateEncryptionKey {
 	 * location (`mount/sub/path`) to hold the key. If a secret with
 	 * a `key` field already exists there, the key is loaded from
 	 * it, otherwise the key is written to it.
-	 * On a Bitwarden provider (required), the name of the vault
-	 * item holding the key, or `id:<uuid>` for an existing item. If
-	 * an item with that exact name exists (personal vault or shared
-	 * collection), the key is loaded from its password (login) or
-	 * notes (secure note); otherwise a login item of that name is
-	 * created in the personal vault. The record stores the item id.
 	 * Refused (400) for Memory / Database keys and for External
 	 * keys on OvhKms / Barbican providers, which have no location
 	 * to name.
@@ -2709,8 +2645,7 @@ export interface CreateEncryptionKey {
 	/**
 	 * External kind (required): the key provider holding the KMS
 	 * connection and credential the key is reached through. Its
-	 * kind (OvhKms / Barbican / Vault / Bitwarden) decides where
-	 * the key lives.
+	 * kind (OvhKms / Barbican / Vault) decides where the key lives.
 	 */
 	provider?: KeyProviderId;
 	/**
@@ -2857,10 +2792,11 @@ export interface CreateFilesystemProvider {
 
 /**
  * Create a key provider: the connection (endpoint + credential)
- * remote encryption keys are reached through. Vault / Barbican /
- * Bitwarden credentials are verified against the KMS before the provider is created (OvhKms has no permission-free probe:
- * creating the first key exercises the KMS); create keys on it
- * afterwards with [crate::api::write::CreateEncryptionKey].
+ * remote encryption keys are reached through. Vault / Barbican
+ * credentials are verified against the KMS before the provider
+ * is created (OvhKms has no permission-free probe: creating the
+ * first key exercises the KMS); create keys on it afterwards
+ * with [crate::api::write::CreateEncryptionKey].
  * Admin only. Response: [CreateKeyProviderResponse].
  */
 export interface CreateKeyProvider {
@@ -2875,9 +2811,6 @@ export interface CreateKeyProvider {
 	 * eg. `https://keymanager.example.com:9311`.
 	 * For Vault kind (required), the server address,
 	 * eg. `https://vault.example.com:8200`.
-	 * For Bitwarden kind (required), the server base address
-	 * serving `/api` and `/identity`: the Vaultwarden address, or
-	 * `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.
 	 * 
 	 * Endpoints must not carry URL userinfo
 	 * (`scheme://user:password@host`): 400. The credential belongs
@@ -2886,11 +2819,8 @@ export interface CreateKeyProvider {
 	 */
 	endpoint: string;
 	/**
-	 * Barbican kind (required): the Keystone identity endpoint
+	 * Barbican kind only (required). The Keystone identity endpoint
 	 * used to authenticate, eg. `https://keystone.example.com:5000`.
-	 * Bitwarden kind (optional): the identity server base address
-	 * when it differs from
-	 * `{endpoint}/identity`, eg. `https://identity.bitwarden.com`.
 	 * No URL userinfo, like `endpoint`.
 	 */
 	auth_endpoint?: string;
@@ -2905,29 +2835,17 @@ export interface CreateKeyProvider {
 	 * For Vault kind (optional), the AppRole role id. The provider
 	 * then logs in through `auth/approle/login` and the credential
 	 * holds the secret id.
-	 * For Bitwarden kind (required), the personal API key client
-	 * id (`user.<uuid>`).
 	 */
 	credential_id?: string;
 	/**
 	 * The provider credential, stored on the database encrypted
 	 * under `encryption_key`: for OvhKms, the bearer token; for
 	 * Barbican, the application credential secret; for Vault, the
-	 * token, or the AppRole secret id when `credential_id` is set;
-	 * for Bitwarden, the API key client secret (with the master
-	 * password in `password`).
+	 * token, or the AppRole secret id when `credential_id` is set.
 	 * Write-only: never returned by reads. Cannot be combined with
 	 * the credential file path fields.
 	 */
 	credential?: string;
-	/**
-	 * Bitwarden kind only (required alongside `credential`): the
-	 * account master password, stored encrypted together with
-	 * `credential`. The vault is end to end encrypted, so the API
-	 * key alone cannot read it. Write-only. Not used with
-	 * `token_path` (the file carries both parts).
-	 */
-	password?: string;
 	/**
 	 * OvhKms kind only: the mTLS access certificate PEM, stored on
 	 * the database encrypted under `encryption_key`. May also hold
@@ -2957,9 +2875,6 @@ export interface CreateKeyProvider {
 	 * For Vault kind (required), path to a file on the Core host
 	 * containing the Vault token, or the AppRole secret id when
 	 * `credential_id` is set.
-	 * For Bitwarden kind (required), path to a JSON file on the
-	 * Core host holding both parts of the credential:
-	 * `{"client_secret": "...", "password": "..."}`.
 	 * Alternatively store the credential inline: see `credential`.
 	 */
 	token_path?: string;
@@ -3191,22 +3106,11 @@ export interface CreateSecretMapping {
 	 * For Barbican providers, the name of the secret holding the
 	 * map (Map mode, required), or the prefix prepended to each
 	 * name (Path mode, may be empty).
-	 * For Bitwarden providers, the vault item holding the map (Map
-	 * mode, required: its exact name, or `id:<uuid>`), or the
-	 * folder / collection names are looked up in as item names
-	 * (Path mode: its exact full name, prefixed `folder:` /
-	 * `collection:` when both exist; empty for the whole vault).
 	 */
 	path?: string;
 	/**
-	 * Path mode, Vault providers (optional): the key within each
-	 * fetched KV secret holding the value. Default: `value`.
-	 * Bitwarden providers (optional): in Map mode the map source,
-	 * `fields` (the item's custom fields, default) or `notes` (the
-	 * item's notes as a JSON object or `KEY=VALUE` lines); in Path
-	 * mode the item attribute holding the value, `password`
-	 * (default), `username`, `totp`, `notes`, `uri` or
-	 * `field:<custom field name>`. Not used by Barbican providers.
+	 * Path mode, Vault providers only (optional). The key within
+	 * each fetched KV secret holding the value. Default: `value`.
 	 */
 	field?: string;
 }
@@ -3229,9 +3133,6 @@ export interface CreateSecretProvider {
 	 * eg. `https://vault.example.com:8200`.
 	 * For Barbican kind (required), the Key Manager endpoint,
 	 * eg. `https://keymanager.example.com:9311`.
-	 * For Bitwarden kind (required), the server base address
-	 * serving `/api` and `/identity`: the Vaultwarden address, or
-	 * `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.
 	 * 
 	 * Endpoints must not carry URL userinfo
 	 * (`scheme://user:password@host`): 400. The credential belongs
@@ -3240,11 +3141,8 @@ export interface CreateSecretProvider {
 	 */
 	endpoint: string;
 	/**
-	 * Barbican kind (required): the Keystone identity endpoint
+	 * Barbican kind only (required). The Keystone identity endpoint
 	 * used to authenticate, eg. `https://keystone.example.com:5000`.
-	 * Bitwarden kind (optional): the identity server base address
-	 * when it differs from
-	 * `{endpoint}/identity`, eg. `https://identity.bitwarden.com`.
 	 * No URL userinfo, like `endpoint`.
 	 */
 	auth_endpoint?: string;
@@ -3254,29 +3152,16 @@ export interface CreateSecretProvider {
 	 * `token_path` holds the secret id.
 	 * For Barbican kind (required), the Keystone application
 	 * credential id (UUID).
-	 * For Bitwarden kind (required), the personal API key client
-	 * id (`user.<uuid>`).
 	 */
 	credential_id?: string;
 	/**
 	 * The provider credential, stored on the database encrypted
 	 * under `encryption_key`: the Vault token (or AppRole secret
-	 * id when `credential_id` is set), the Barbican application
-	 * credential secret, or the Bitwarden API key client secret
-	 * (with the master password in `password`). Write-only: never
-	 * returned by reads.
+	 * id when `credential_id` is set), or the Barbican application
+	 * credential secret. Write-only: never returned by reads.
 	 * Exactly one of `credential` / `token_path` is required.
 	 */
 	credential?: string;
-	/**
-	 * Bitwarden kind only (required alongside `credential`): the
-	 * account master password, stored encrypted together with
-	 * `credential`. The vault is end to end encrypted, so the API
-	 * key alone cannot read it. Write-only: never returned by
-	 * reads. Not used with `token_path` (the file carries both
-	 * parts).
-	 */
-	password?: string;
 	/**
 	 * The encryption key for `credential`. Defaults to the instance
 	 * default key. Only valid with `credential`.
@@ -3285,9 +3170,8 @@ export interface CreateSecretProvider {
 	/**
 	 * Path to a file on the Core host holding the credential
 	 * `credential` would hold inline, read on use (so the file can
-	 * be rotated externally). For Bitwarden kind, a JSON file
-	 * holding both parts: `{"client_secret": "...", "password":
-	 * "..."}`. Exactly one of `credential` / `token_path` is required.
+	 * be rotated externally). Exactly one of `credential` /
+	 * `token_path` is required.
 	 */
 	token_path?: string;
 	/**
@@ -4669,7 +4553,7 @@ export enum KeyProviderSortBy {
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
-	/** Sort by kind (OvhKms / Barbican / Vault / Bitwarden). */
+	/** Sort by kind (OvhKms / Barbican / Vault). */
 	Kind = "Kind",
 	/** Sort by endpoint, A to Z. */
 	Endpoint = "Endpoint",
@@ -4995,7 +4879,7 @@ export enum SecretProviderSortBy {
 	CreatedAt = "CreatedAt",
 	/** Sort by name (case insensitive), A to Z. */
 	Name = "Name",
-	/** Sort by kind (Barbican / Bitwarden / Vault). */
+	/** Sort by kind (Barbican / Vault). */
 	Kind = "Kind",
 	/** Sort by endpoint, A to Z. */
 	Endpoint = "Endpoint",
@@ -5656,10 +5540,9 @@ export interface TestFilesystemProviderResponse {
 /**
  * Test a key provider against its KMS: verifies the endpoint and
  * credential authenticate. Vault / Barbican probe the auth
- * endpoint; Bitwarden logs in and unlocks the vault (so the
- * master password is checked too); OvhKms unwraps one of the
- * provider's keys (the call key loading makes, needing only
- * `unwrapKey`), so it requires a key on the provider. Admin only.
+ * endpoint; OvhKms unwraps one of the provider's keys (the call
+ * key loading makes, needing only `unwrapKey`), so it requires a
+ * key on the provider. Admin only.
  * Response: [TestKeyProviderResponse].
  */
 export interface TestKeyProvider {
@@ -5677,9 +5560,7 @@ export interface TestKeyProviderResponse {
 /**
  * Test a secret mapping against its provider's remote store,
  * bypassing the cache. Map mode fetches the map and returns the
- * names it holds; Path mode verifies authentication (and, on
- * Bitwarden, that the folder / collection exists, returning its
- * item names). Admin only.
+ * names it holds; Path mode verifies authentication. Admin only.
  * Response: [TestSecretMappingResponse].
  */
 export interface TestSecretMapping {
@@ -5691,9 +5572,7 @@ export interface TestSecretMapping {
 export interface TestSecretMappingResponse {
 	/**
 	 * Map mode: the names held by the remote map.
-	 * Path mode: the item names in the folder / collection for
-	 * Bitwarden providers; empty for the other kinds (only
-	 * authentication is verified).
+	 * Path mode: empty (only authentication is verified).
 	 */
 	names: string[];
 }
@@ -5817,9 +5696,9 @@ export interface UpdateEncryptionKey {
 	path?: string;
 	/**
 	 * External kind only. Move the key onto another key provider
-	 * of the same kind as its current one (eg. the same Vault or
-	 * Bitwarden account reached through a different connection /
-	 * credential). The key's location on the KMS (`key`, `key_id`)
+	 * of the same kind as its current one (eg. the same Vault
+	 * reached through a different connection / credential). The
+	 * key's location on the KMS (`key`, `key_id`)
 	 * is unchanged; a loaded key stays cached until uninitialized
 	 * or the next restart, when it loads through the new provider
 	 * and is verified as usual.
@@ -6066,17 +5945,14 @@ export interface UpdateKeyProvider {
 	 */
 	endpoint?: string;
 	/**
-	 * Barbican / Bitwarden kinds only.
-	 * Update the Keystone identity endpoint / the Bitwarden
-	 * identity server override (an empty string clears the
-	 * override). No URL userinfo, like `endpoint`.
+	 * Barbican kind only. Update the Keystone identity endpoint.
+	 * No URL userinfo, like `endpoint`.
 	 */
 	auth_endpoint?: string;
 	/**
 	 * Update the Keystone application credential id / Vault AppRole
-	 * role id / Bitwarden API key client id. An empty string clears
-	 * it (Vault only — Barbican and Bitwarden require one); an
-	 * absent field leaves it unchanged. Not used by OvhKms kind.
+	 * role id. An empty string clears it (Vault only — Barbican
+	 * requires one); an absent field leaves it unchanged.
 	 */
 	credential_id?: string;
 	/**
@@ -6100,13 +5976,6 @@ export interface UpdateKeyProvider {
 	/** OvhKms kind only. The private key PEM for `certificate`. */
 	certificate_key?: string;
 	/**
-	 * Bitwarden kind only. Store the account master password
-	 * inline, alongside (or instead of) `credential`. A partial
-	 * update (only `credential` or only `password`) keeps the other
-	 * stored part; a provider on `token_path` needs both.
-	 */
-	password?: string;
-	/**
 	 * The local bootstrap key (Disk or Memory kind) for the inline
 	 * credential. Only valid alongside `credential` /
 	 * `certificate`; use [UpdateKeyProviderEncryptionKey] to move
@@ -6115,8 +5984,7 @@ export interface UpdateKeyProvider {
 	encryption_key?: EncryptionKeyId;
 	/**
 	 * Update the path to the bearer token / application credential
-	 * secret / Vault token / Bitwarden credential JSON file on the
-	 * Core host.
+	 * secret / Vault token file on the Core host.
 	 */
 	token_path?: string;
 	/**
@@ -6378,10 +6246,9 @@ export interface UpdateSecretMapping {
 	/** Update the remote location names resolve under. */
 	path?: string;
 	/**
-	 * Vault (Path mode) / Bitwarden providers. Update the key
-	 * within each fetched KV secret holding the value, or the
-	 * Bitwarden map source / item attribute. An empty string clears
-	 * it (back to the default).
+	 * Path mode, Vault providers only. Update the key within each
+	 * fetched KV secret holding the value. An empty string clears
+	 * it (back to the `value` default).
 	 */
 	field?: string;
 }
@@ -6404,17 +6271,14 @@ export interface UpdateSecretProvider {
 	 */
 	endpoint?: string;
 	/**
-	 * Barbican / Bitwarden kinds only.
-	 * Update the Keystone identity endpoint / the Bitwarden
-	 * identity server override (an empty string clears the
-	 * override). No URL userinfo, like `endpoint`.
+	 * Barbican kind only. Update the Keystone identity endpoint.
+	 * No URL userinfo, like `endpoint`.
 	 */
 	auth_endpoint?: string;
 	/**
 	 * Update the Vault AppRole role id / Keystone application
-	 * credential id / Bitwarden API key client id. An empty string
-	 * clears it (Vault only — Barbican and Bitwarden require one);
-	 * an absent field leaves it unchanged.
+	 * credential id. An empty string clears it (Vault only —
+	 * Barbican requires one); an absent field leaves it unchanged.
 	 */
 	credential_id?: string;
 	/**
@@ -6424,13 +6288,6 @@ export interface UpdateSecretProvider {
 	 * provider off `token_path`. Cannot be combined with `token_path`.
 	 */
 	credential?: string;
-	/**
-	 * Bitwarden kind only. Store the account master password
-	 * inline, alongside (or instead of) `credential`. A partial
-	 * update (only `credential` or only `password`) keeps the other
-	 * stored part; a provider on `token_path` needs both.
-	 */
-	password?: string;
 	/**
 	 * The encryption key for `credential`. Only valid alongside
 	 * `credential`; use [UpdateSecretProviderEncryptionKey] to

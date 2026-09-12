@@ -195,7 +195,6 @@ pub async fn update_secret_provider(
   body: UpdateSecretProvider,
   credential: UpdateCredential,
   clear_credential_id: bool,
-  clear_auth_endpoint: bool,
 ) -> mogh_error::Result<SecretProviderRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
@@ -213,9 +212,6 @@ pub async fn update_secret_provider(
   });
   if clear_credential_id {
     update.set("credential_id", Option::<String>::None);
-  }
-  if clear_auth_endpoint {
-    update.set("auth_endpoint", Option::<String>::None);
   }
   let mut provider = update
     .fetch_updated(id, &mut *tx)

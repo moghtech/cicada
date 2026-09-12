@@ -2,7 +2,6 @@ import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
 import { Barbican } from "./barbican";
-import { Bitwarden } from "./bitwarden";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
 
@@ -25,8 +24,8 @@ export interface EncryptionKeyKindModule {
   /** Provider kind specific request fields, with empty initial
    * values: exactly these are sent along with the shared ones.
    * The key's location is the shared `path` request field for
-   * the kinds that have one (Vault's KV location, Bitwarden's
-   * item name), listed here like any other. */
+   * the kinds that have one (Vault's KV location), listed here
+   * like any other. */
   initialValues: Record<string, string>;
   /** Validators for the provider kind specific fields.
    * Only run while an External key on this provider kind is
@@ -55,7 +54,6 @@ export const PROVIDER_MODULES: Record<
   [Types.KeyProviderKind.OvhKms]: OvhKms,
   [Types.KeyProviderKind.Barbican]: Barbican,
   [Types.KeyProviderKind.Vault]: Vault,
-  [Types.KeyProviderKind.Bitwarden]: Bitwarden,
 };
 
 /** The module of the key provider kind an External key lives on;

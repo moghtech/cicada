@@ -141,48 +141,12 @@ func (m useStateUnlessChanged) PlanModifyInt64(ctx context.Context, req planmodi
 }
 
 // The provider / key kinds the API accepts, spelled once for the
-// `kind` validators (the per-kind predicates below name the kinds
-// they apply to explicitly).
+// `kind` validators.
 var (
-	secretProviderKinds = []string{"Vault", "Barbican", "Bitwarden"}
-	keyProviderKinds    = []string{"OvhKms", "Barbican", "Vault", "Bitwarden"}
+	secretProviderKinds = []string{"Vault", "Barbican"}
+	keyProviderKinds    = []string{"OvhKms", "Barbican", "Vault"}
 	encryptionKeyKinds  = []string{"Memory", "Disk", "Database", "External"}
 )
-
-// kindUsesAuthEndpoint reports whether a secret / key provider kind
-// takes `auth_endpoint`: the Keystone identity endpoint for Barbican
-// (required), the identity server override for Bitwarden (optional).
-// Shared by both provider resources so their validation and update
-// bodies agree on which kinds the field is sent for.
-func kindUsesAuthEndpoint(kind string) bool {
-	return kind == "Barbican" || kind == "Bitwarden"
-}
-
-// validateBitwardenCredential checks the two-part Bitwarden
-// credential of a secret / key provider: `credential_id` is
-// required, an inline `credential` needs `password`, and `password`
-// belongs to Bitwarden alone (refused for every other kind).
-// `resource` names the resource in diagnostics ("secret" / "key").
-// Shared by both provider resources so their rules cannot drift.
-func validateBitwardenCredential(kind string, credentialId, credential, password types.String, resource string, diags *diag.Diagnostics) {
-	if kind != "Bitwarden" {
-		if !password.IsNull() {
-			diags.AddAttributeError(path.Root("password"), "Config is only valid for Bitwarden "+resource+" providers",
-				"`password` (the account master password) only applies to `Bitwarden` providers.")
-		}
-		return
-	}
-	if credentialId.IsNull() {
-		diags.AddAttributeError(path.Root("kind"), "Missing Bitwarden connection config",
-			"`Bitwarden` providers require `credential_id` (the personal API key client id).")
-	}
-	// `password` without `credential` is a schema validator
-	// (AlsoRequires); the reverse pairing is kind dependent.
-	if !credential.IsNull() && password.IsNull() {
-		diags.AddAttributeError(path.Root("password"), "Missing Bitwarden master password",
-			"`Bitwarden` providers storing the credential inline require `password` alongside `credential` (a `token_path` file carries both parts).")
-	}
-}
 
 // optString returns a *string for a request body: nil when the value is null / unknown.
 func optString(v types.String) *string {

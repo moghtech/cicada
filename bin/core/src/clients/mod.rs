@@ -1,9 +1,8 @@
 //! HTTP clients for the external systems Cicada talks to:
-//! Vault / OpenBao, OpenStack (Keystone + Barbican), the OVHcloud
-//! KMS, and Bitwarden / Vaultwarden. Both the encryption-key
-//! subsystem and the secret provider subsystem build on these, so
-//! the clients (and the credential source types they share) live
-//! below either of them.
+//! Vault / OpenBao, OpenStack (Keystone + Barbican), and the
+//! OVHcloud KMS. Both the encryption-key subsystem and the secret
+//! provider subsystem build on these, so the clients (and the
+//! credential source types they share) live below either of them.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -15,17 +14,15 @@ use secrecy::{ExposeSecret as _, SecretString};
 use serde::{Deserialize, Serialize};
 
 pub mod barbican;
-pub mod bitwarden;
 pub mod git;
 pub mod okms;
 pub mod vault;
 
 /// A credential for an external system (Vault token / AppRole
 /// secret id, Keystone application credential secret, OVH bearer
-/// token, Bitwarden two-part credential JSON): the path of a file
-/// on the Core host, read on use, or a value held inline
-/// (decrypted from the database, or supplied directly when testing
-/// a candidate config).
+/// token): the path of a file on the Core host, read on use, or a
+/// value held inline (decrypted from the database, or supplied
+/// directly when testing a candidate config).
 ///
 /// Values are [SecretString]s: wiped when dropped, redacted by
 /// `Debug`, read through `expose_secret` at the call that sends
@@ -65,18 +62,13 @@ impl ProviderCredential {
 #[derive(Debug, Clone, Deserialize)]
 pub struct KeyCredential {
   /// OvhKms bearer token / Vault token (or AppRole secret id) /
-  /// Barbican application credential secret / Bitwarden API key
-  /// client secret.
+  /// Barbican application credential secret.
   #[serde(default)]
   pub token: Option<SecretString>,
   /// OvhKms mTLS access certificate PEM, with its private key
   /// appended.
   #[serde(default)]
   pub certificate: Option<SecretString>,
-  /// Bitwarden account master password (the vault is end to end
-  /// encrypted; the API key alone cannot read it).
-  #[serde(default)]
-  pub password: Option<SecretString>,
 }
 
 impl Serialize for KeyCredential {
@@ -86,7 +78,7 @@ impl Serialize for KeyCredential {
   ) -> Result<S::Ok, S::Error> {
     use serde::ser::SerializeStruct as _;
     let mut fields =
-      serializer.serialize_struct("KeyCredential", 3)?;
+      serializer.serialize_struct("KeyCredential", 2)?;
     if let Some(token) = &self.token {
       fields.serialize_field("token", token.expose_secret())?;
     }
@@ -95,9 +87,6 @@ impl Serialize for KeyCredential {
         "certificate",
         certificate.expose_secret(),
       )?;
-    }
-    if let Some(password) = &self.password {
-      fields.serialize_field("password", password.expose_secret())?;
     }
     fields.end()
   }

@@ -16,8 +16,7 @@ use mogh_error::{
 
 use crate::{
   clients::{
-    KeyCredential, barbican::Barbican, bitwarden::Bitwarden,
-    okms::Okms, vault::Vault,
+    KeyCredential, barbican::Barbican, okms::Okms, vault::Vault,
   },
   db::query,
   encryption::encryption_keys,
@@ -56,16 +55,6 @@ pub fn ensure_bootstrap_kind(
     );
   }
   Ok(())
-}
-
-/// Drop whatever a key provider's clients cache under its id (a
-/// Bitwarden session and vault snapshot): call on
-/// every provider-level write — connection / credential change,
-/// archive, purge, restore — like
-/// `secret_providers::invalidate_provider_mappings` does for
-/// secret providers. Vault key-provider clients cache nothing.
-pub fn invalidate_key_provider(id: &str) {
-  crate::clients::bitwarden::forget_session(id);
 }
 
 /// The active key provider an External key is reached through.
@@ -167,8 +156,7 @@ pub fn resolve_provider_credential<'a>(
 /// None resolves the provider's stored credential source.
 ///
 /// Vault and Barbican have permission-free auth probes, a
-/// Bitwarden probe logs in and unlocks the vault (so the master
-/// password is checked too). OVH KMS has none: listing service keys
+/// OVH KMS has none: listing service keys
 /// needs an IAM grant a wrap-only credential lacks, so a candidate
 /// OvhKms provider only gets its config checked (creating the
 /// first key exercises the KMS), and a stored one is tested by
@@ -240,11 +228,6 @@ pub async fn probe_key_provider(
     }
     KeyProviderKind::Vault => {
       Vault::from_key_provider(provider, "", credential)?
-        .probe()
-        .await?
-    }
-    KeyProviderKind::Bitwarden => {
-      Bitwarden::from_key_provider(provider, credential)?
         .probe()
         .await?
     }

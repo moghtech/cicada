@@ -353,22 +353,6 @@ async fn load_material(
             )?;
           Key::from_base64url(contents.trim().as_bytes())?
         }
-        KeyProviderKind::Bitwarden => {
-          let item_id = encryption_key.key.as_deref().context(
-            "Bitwarden encryption key missing stored item id",
-          )?;
-          let item =
-            crate::clients::bitwarden::Bitwarden::from_key_provider(
-              &provider, credential,
-            )?
-            .fetch_item(item_id)
-            .await
-            .context(
-              "Failed to fetch Bitwarden encryption key item",
-            )?;
-          let contents = item.key_material_or_err()?;
-          Key::from_base64url(contents.trim().as_bytes())?
-        }
       }
     }
   };

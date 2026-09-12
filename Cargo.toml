@@ -31,7 +31,7 @@ mogh_server = "1.7.0"
 async_timing_util = "1.1.0"
 
 # ASYNC
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 data-encoding = "2.11.1"
 tokio = { version = "1.53.1", features = ["full"] }
 futures-util = "0.3.34"
@@ -61,18 +61,6 @@ envy = "0.4.2"
 # CRYPTO / AUTH
 rustls = { version = "0.23.44", features = ["aws-lc-rs"] }
 bcrypt = "0.19.3"
-# Bitwarden vault crypto (clients/bitwarden/crypto.rs): AES-256-CBC +
-# HMAC-SHA256 EncStrings, PBKDF2 / Argon2id master keys, HKDF
-# stretching, RSA-OAEP organization keys. hmac / hkdf ride the
-# digest 0.11 generation with the sha2 above; rsa (with its own
-# sha2 re-export) and sha1 are the digest 0.10 generation it needs.
-aes = "0.8.4"
-cbc = { version = "0.1.2", features = ["alloc"] }
-hmac = "0.13.0"
-hkdf = "0.13.0"
-argon2 = "0.5.3"
-rsa = { version = "0.9.10", features = ["sha2"] }
-sha1 = "0.10.7"
 
 # ERROR
 anyhow = "1.0.104"
@@ -84,7 +72,7 @@ sqlx = { version = "0.9.0", default-features = false, features = ["runtime-tokio
 chrono = { version = "0.4.45", features = ["serde"] }
 
 # MISC
-uuid = { version = "1.26.1", features = ["v5", "v7"] }
+uuid = { version = "1.26.1", features = ["v7"] }
 typeshare = "1.0.5"
 colored = "3.1.1"
 dashmap = "6.2.1"

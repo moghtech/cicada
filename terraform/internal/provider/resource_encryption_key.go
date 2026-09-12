@@ -50,9 +50,8 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.Kind = types.StringValue(k.Kind)
 	m.Cipher = types.StringValue(k.Cipher)
 	// External keys keep their location on the provider's KMS (a
-	// Vault KV path, a Bitwarden item id) in the API's `key` column,
-	// never returned; the configured `path` in state stays
-	// authoritative.
+	// Vault KV path) in the API's `key` column, never returned; the
+	// configured `path` in state stays authoritative.
 	if !isExternalKeyKind(k.Kind) {
 		m.Path = types.StringPointerValue(k.Path)
 	}
@@ -104,9 +103,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"  - `Barbican`: the key is stored as a secret in the OpenStack Key Manager, keeping only the " +
 			"secret ref on the database row.\n" +
 			"  - `Vault`: the key is stored as a KV v2 secret at `path` in HashiCorp Vault or OpenBao, " +
-			"keeping only the KV location on the database row.\n" +
-			"  - `Bitwarden`: the key is stored as the password of a login item (named, or adopted, by " +
-			"`path`) in the Bitwarden or Vaultwarden vault, keeping only the item id on the database row.\n\n" +
+			"keeping only the KV location on the database row.\n\n" +
 			"Only `name`, `path` (on `Disk` keys), `key_provider` (to a provider of the same kind), `cipher` " +
 			"and `default` can be changed in place; changing `kind`, `key` or `key_id` (or `path` on an " +
 			"`External` key, whose remote location is fixed at creation) replaces the key.\n\n" +
@@ -117,7 +114,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"Because key names are unique and both keys briefly coexist, rotate to a **new** `name` as well. " +
 			"A destroy archives the key (Cicada's archive-before-delete); permanently delete it from the Archive page.\n\n" +
 			"~> `terraform import` of an `External` kind key cannot recover `path` (the API never returns " +
-			"the KV location / item id), so the first plan against a config with `path` set schedules a " +
+			"the KV location), so the first plan against a config with `path` set schedules a " +
 			"replacement. Prefer managing `External` keys from creation.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -146,8 +143,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"key": schema.StringAttribute{
 				MarkdownDescription: "`Disk` / `Database` / `External` kinds only: the base64url encoded 32 byte master key. " +
-					"If omitted, one is generated. For `Disk` keys, and `External` keys on a `Vault` / `Bitwarden` " +
-					"provider, it is only used when the key file / KV secret / vault item does not exist yet. " +
+					"If omitted, one is generated. For `Disk` keys, and `External` keys on a `Vault` " +
+					"provider, it is only used when the key file / KV secret does not exist yet. " +
 					"Refused for `External` keys on an `OvhKms` provider (the key is generated inside the KMS; " +
 					"migrate existing data with key rotation instead). The key is never read back from the API.",
 				Optional:      true,
@@ -158,15 +155,12 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "`Disk` kind (required): path to the base64 encoded key file " +
 					"on the Cicada Core host's local disk. If the file exists the key is loaded from it, " +
 					"otherwise the key is written to it. `External` kind: the key's location in the " +
-					"`key_provider`'s KMS, required on a `Vault` / `Bitwarden` provider and refused on " +
+					"`key_provider`'s KMS, required on a `Vault` provider and refused on " +
 					"`OvhKms` / `Barbican`. `Vault` provider: the KV v2 location " +
 					"(`mount/sub/path`) to hold the key. If a secret with a `key` field already exists " +
-					"there, the key is loaded from it, otherwise the key is written to it. `Bitwarden` " +
-					"provider: the name of the vault item to hold the key, or `id:<uuid>` for an existing " +
-					"item. If an item with that exact name exists (personal vault or shared collection), the " +
-					"key is loaded from its password (login item) or notes (secure note), otherwise a login " +
-					"item of that name is created in the personal vault. The location of an `External` key " +
-					"is fixed at creation and never read back from the API: changing it replaces the key.",
+					"there, the key is loaded from it, otherwise the key is written to it. The location " +
+					"of an `External` key is fixed at creation and never read back from the API: changing " +
+					"it replaces the key.",
 				Optional: true,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplaceIf(
@@ -175,16 +169,16 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 							res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("kind"), &kind)...)
 							res.RequiresReplace = isExternalKeyKind(kind.ValueString())
 						},
-						"Replaces the key when the remote location (KV path / vault item) of an External key changes.",
-						"Replaces the key when the remote location (KV path / vault item) of an `External` key changes.",
+						"Replaces the key when the remote location (KV path) of an External key changes.",
+						"Replaces the key when the remote location (KV path) of an `External` key changes.",
 					),
 				},
 			},
 			"key_provider": schema.StringAttribute{
 				MarkdownDescription: "`External` kind (required): the `cicada_key_provider` (`keyprov_...`) holding " +
-					"the KMS connection and credential; its kind (`OvhKms`, `Barbican`, `Vault` or `Bitwarden`) " +
+					"the KMS connection and credential; its kind (`OvhKms`, `Barbican` or `Vault`) " +
 					"decides where the key lives. Can be changed in place to another provider of the same kind " +
-					"(eg. the same Vault or Bitwarden reached through a different credential); the key's " +
+					"(eg. the same Vault reached through a different credential); the key's " +
 					"location on the KMS is unchanged.",
 				Optional: true,
 			},
@@ -230,11 +224,10 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	// `path` is the key file of a `Disk` key or the remote location of
-	// an `External` key. Whether an External key needs it (Vault /
-	// Bitwarden providers) or refuses it (OvhKms / Barbican) depends
-	// on the provider's kind, which only the server knows; likewise
-	// `key_id` (OvhKms only) and a pre-existing `key` (refused on
-	// OvhKms).
+	// an `External` key. Whether an External key needs it (Vault
+	// providers) or refuses it (OvhKms / Barbican) depends on the
+	// provider's kind, which only the server knows; likewise `key_id`
+	// (OvhKms only) and a pre-existing `key` (refused on OvhKms).
 	if kind == "Disk" && plan.Path.IsNull() {
 		res.Diagnostics.AddAttributeError(path.Root("path"), "Path is required for Disk encryption keys",
 			"`Disk` keys load their key from a file on the Cicada Core host at `path`.")

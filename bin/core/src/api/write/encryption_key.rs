@@ -77,20 +77,14 @@ fn adopt_existing_key(
   Ok((existing, encoded))
 }
 
-/// The note stored next to a key held in a remote secret store.
-fn key_note(name: &str) -> String {
-  format!("Cicada encryption key '{name}'. Do not edit or delete.")
-}
-
 const PATH_REQUIRED_VAULT: &str = "Keys on a Vault provider require 'path' (KV v2 location, `mount/sub/path`)";
-const PATH_REQUIRED_BITWARDEN: &str = "Keys on a Bitwarden provider require 'path' (the vault item to hold the key: its name, or `id:<uuid>` for an existing item)";
 const KEY_ID_REQUIRED_OKMS: &str = "Keys on an OvhKms provider require 'key_id' (the service key id wrapping the master key)";
 const NO_PROVIDED_KEY_OKMS: &str = "OvhKms keys are generated inside the KMS and cannot use a pre-existing key. \
   Create the key fresh and migrate existing data with key rotation.";
 
 /// Put an External key on its provider's KMS: generate it there
 /// (OvhKms), store the generated / provided key (Barbican, or a
-/// Vault / Bitwarden location holding nothing
+/// Vault location holding nothing
 /// yet), or adopt the key an existing location already holds
 /// (refusing a provided key that differs). Also proves the
 /// provider's config and credential work before anything is
@@ -124,7 +118,6 @@ async fn create_external_key(
     }
     Barbican => None,
     Vault => Some(path.context(PATH_REQUIRED_VAULT)),
-    Bitwarden => Some(path.context(PATH_REQUIRED_BITWARDEN)),
   }
   .transpose()
   .status_code(StatusCode::BAD_REQUEST)?;
@@ -187,42 +180,6 @@ async fn create_external_key(
       };
       (key, encoded_key, vault.kv_location())
     }
-    Bitwarden => {
-      let location = location.context("unreachable")?;
-      let bitwarden =
-        crate::clients::bitwarden::Bitwarden::from_key_provider(
-          provider, credential,
-        )
-        .status_code(StatusCode::BAD_REQUEST)?;
-      match bitwarden
-        .find_item(&location)
-        .await
-        .context("Failed to look up the Bitwarden key item")?
-      {
-        Some(item) => {
-          let material = item
-            .key_material_or_err()
-            .status_code(StatusCode::BAD_REQUEST)?;
-          let (key, encoded_key) = adopt(
-            &format!("Bitwarden item '{}'", item.name),
-            material,
-            &key,
-          )?;
-          (key, encoded_key, item.id.clone())
-        }
-        None => {
-          let id = bitwarden
-            .create_login_item(
-              &location,
-              &encoded_key,
-              &key_note(name),
-            )
-            .await
-            .context("Failed to create the Bitwarden key item")?;
-          (key, encoded_key, id)
-        }
-      }
-    }
   })
 }
 
@@ -274,7 +231,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     }
 
     // `path` names the key file (Disk) or the location on a KMS
-    // that has one (Vault / Bitwarden); anywhere
+    // that has one (Vault); anywhere
     // else it would be silently dropped, which a client (Terraform
     // keeps it in state, replacing the key on a later edit) cannot
     // tell from it being honoured.
@@ -282,7 +239,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       EncryptionKeyKind::Disk => true,
       EncryptionKeyKind::External => matches!(
         provider.as_ref().map(|provider| provider.kind),
-        Some(KeyProviderKind::Vault | KeyProviderKind::Bitwarden)
+        Some(KeyProviderKind::Vault)
       ),
       EncryptionKeyKind::Memory | EncryptionKeyKind::Database => {
         false
@@ -291,7 +248,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     if path.is_some() && !path_applies {
       return Err(
         anyhow!(
-          "'path' only applies to Disk keys and External keys on a Vault / Bitwarden provider"
+          "'path' only applies to Disk keys and External keys on a Vault provider"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );

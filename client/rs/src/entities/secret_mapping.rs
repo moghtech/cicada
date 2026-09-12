@@ -56,11 +56,6 @@ pub struct SecretMappingRecord {
   /// For Barbican providers, the name of the secret holding the
   /// map (Map mode), or the prefix prepended to each name
   /// (Path mode, may be empty).
-  /// For Bitwarden providers, the vault item holding the map (Map
-  /// mode: its exact name, or `id:<uuid>`), or the folder /
-  /// collection each name is looked up in as an item name (Path
-  /// mode: its exact full name, prefixed `folder:` / `collection:`
-  /// when both exist; empty for the whole vault).
   ///
   /// Vault Path mode names stay under this location: a name whose
   /// `/`-separated components are not all non-empty and other than
@@ -68,14 +63,9 @@ pub struct SecretMappingRecord {
   /// requested and resolves as a missing secret (so
   /// `${../other-team/password}` cannot read outside the mapping).
   pub path: String,
-  /// Path mode, Vault providers: the key within each fetched KV
-  /// secret holding the value. Default: `value`.
-  /// Bitwarden providers: in Map mode the map source, `fields`
-  /// (the item's custom fields, default) or `notes` (the item's
-  /// notes as a JSON object or `KEY=VALUE` lines); in Path mode
-  /// the item attribute holding the value, `password` (default),
-  /// `username`, `totp`, `notes`, `uri` or `field:<custom field>`.
-  /// Not used by Barbican providers.
+  /// Path mode, Vault providers only:
+  /// The key within each fetched KV secret holding the value.
+  /// Default: `value`.
   pub field: Option<String>,
   /// Created at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
@@ -113,16 +103,13 @@ crate::resource_id!(SecretMappingId, "secmap");
 pub enum SecretMappingMode {
   /// One remote secret holds every name as a key -> value map
   /// (Vault: the KV secret's data; Barbican: a JSON object or
-  /// `KEY=VALUE` lines payload; Bitwarden: one vault item's custom
-  /// fields, or its notes). One fetch per TTL serves all names,
-  /// including misses.
+  /// `KEY=VALUE` lines payload). One fetch per TTL serves all
+  /// names, including misses.
   #[default]
   Map,
   /// Each name is its own remote secret under `path` (Vault: the
   /// KV secret at `path/{name}`, reading `field`; Barbican: the
-  /// payload of the secret named `{path}{name}`; Bitwarden: the
-  /// item named `{name}` in the folder / collection `path`,
-  /// reading the attribute `field`).
+  /// payload of the secret named `{path}{name}`).
   Path,
 }
 

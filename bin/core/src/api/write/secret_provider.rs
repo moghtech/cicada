@@ -10,18 +10,13 @@ use cicada_client::{
     typeid::ResourceId as _,
   },
 };
-use mogh_encryption::Zeroizing;
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
-use secrecy::ExposeSecret as _;
 
 use crate::{
   api::write::{WriteArgs, restore_all_in_tx, trimmed},
-  clients::{
-    bitwarden::{self, Credential as BitwardenCredential},
-    ensure_endpoint_no_userinfo,
-  },
+  clients::ensure_endpoint_no_userinfo,
   db::{
     query::{
       self,
@@ -34,9 +29,7 @@ use crate::{
   encryption::{
     encrypt_data, rotate_encryption_key, rotate_envelope_key,
   },
-  secret_providers::{
-    invalidate_provider_mappings, probe_provider, resolve_credential,
-  },
+  secret_providers::{invalidate_provider_mappings, probe_provider},
 };
 
 /// The default TTL for provider value caching, in seconds.
@@ -50,133 +43,25 @@ fn validate_kind_config(
   auth_endpoint: Option<&str>,
   credential_id: Option<&str>,
 ) -> mogh_error::Result<()> {
-  match kind {
-    SecretProviderKind::Vault => {}
-    SecretProviderKind::Barbican => {
-      if auth_endpoint.is_none() {
-        return Err(
-          anyhow!(
-            "Barbican kind requires 'auth_endpoint' (Keystone identity endpoint)"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
-      if credential_id.is_none() {
-        return Err(
-          anyhow!(
-            "Barbican kind requires 'credential_id' (Keystone application credential id)"
-          )
-          .status_code(StatusCode::BAD_REQUEST),
-        );
-      }
+  if matches!(kind, SecretProviderKind::Barbican) {
+    if auth_endpoint.is_none() {
+      return Err(
+        anyhow!(
+          "Barbican kind requires 'auth_endpoint' (Keystone identity endpoint)"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
     }
-    SecretProviderKind::Bitwarden => {
-      bitwarden::validate_client_id(credential_id)?;
+    if credential_id.is_none() {
+      return Err(
+        anyhow!(
+          "Barbican kind requires 'credential_id' (Keystone application credential id)"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
     }
   }
   Ok(())
-}
-
-/// `password` is the second part of a Bitwarden credential and
-/// nothing else: 400 on other kinds.
-fn validate_password_kind(
-  kind: SecretProviderKind,
-  password: Option<&str>,
-) -> mogh_error::Result<()> {
-  if password.is_some()
-    && !matches!(kind, SecretProviderKind::Bitwarden)
-  {
-    return Err(
-      anyhow!(
-        "'password' only applies to 'Bitwarden' kind providers"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok(())
-}
-
-/// The inline credential a create stores: for Bitwarden the two
-/// parts (both required) as one JSON document, else the credential
-/// itself. Wiped on drop; encrypted right after.
-fn compose_credential(
-  kind: SecretProviderKind,
-  credential: Option<String>,
-  password: Option<String>,
-) -> mogh_error::Result<Option<Zeroizing<String>>> {
-  if !matches!(kind, SecretProviderKind::Bitwarden) {
-    return Ok(credential.map(Zeroizing::new));
-  }
-  match (credential.map(Zeroizing::new), password.map(Zeroizing::new)) {
-    (None, None) => Ok(None),
-    (Some(credential), Some(password)) => Ok(Some(
-      BitwardenCredential::new(&credential, &password)
-        .status_code(StatusCode::BAD_REQUEST)?
-        .to_json(),
-    )),
-    (Some(_), None) => Err(
-      anyhow!(
-        "Bitwarden kind requires 'password' (the account master password) alongside 'credential' (the API key client secret)"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    ),
-    (None, Some(_)) => Err(
-      anyhow!(
-        "'password' only applies alongside 'credential'; a 'token_path' file carries both parts"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    ),
-  }
-}
-
-/// The inline credential an update stores: for Bitwarden a single
-/// supplied part is merged with the stored other part (so rotating
-/// the API key does not need the master password re-entered), else
-/// the credential itself.
-async fn merge_credential(
-  provider: &SecretProviderRecord,
-  credential: Option<String>,
-  password: Option<String>,
-) -> mogh_error::Result<Option<Zeroizing<String>>> {
-  if !matches!(provider.kind, SecretProviderKind::Bitwarden) {
-    return Ok(credential.map(Zeroizing::new));
-  }
-  let (credential, password) = match (
-    credential.map(Zeroizing::new),
-    password.map(Zeroizing::new),
-  ) {
-    (None, None) => return Ok(None),
-    (Some(credential), Some(password)) => (credential, password),
-    (credential, password) => {
-      if !provider.credential_set {
-        return Err(
-            anyhow!(
-              "Bitwarden providers on 'token_path' need both 'credential' and 'password' to switch to an inline credential"
-            )
-            .status_code(StatusCode::BAD_REQUEST),
-          );
-      }
-      let stored = BitwardenCredential::from_source(
-        &resolve_credential(provider).await?,
-      )
-      .await?;
-      (
-        credential.unwrap_or_else(|| {
-          Zeroizing::new(
-            stored.client_secret.expose_secret().to_string(),
-          )
-        }),
-        password.unwrap_or_else(|| {
-          Zeroizing::new(stored.password.expose_secret().to_string())
-        }),
-      )
-    }
-  };
-  Ok(Some(
-    BitwardenCredential::new(&credential, &password)
-      .status_code(StatusCode::BAD_REQUEST)?
-      .to_json(),
-  ))
 }
 
 use super::credential_encryption_key;
@@ -192,7 +77,6 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
       endpoint = self.endpoint,
       auth_endpoint = self.auth_endpoint,
       inline_credential = self.credential.is_some(),
-      inline_password = self.password.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
       cache_ttl_secs = self.cache_ttl_secs,
@@ -211,8 +95,6 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     // plain http is a common (and contained) deployment.
     ensure_endpoint_no_userinfo(&endpoint)?;
     let credential = self.credential.filter(|c| !c.is_empty());
-    let password = self.password.filter(|p| !p.is_empty());
-    validate_password_kind(self.kind, password.as_deref())?;
     let token_path = trimmed(self.token_path);
     match (&credential, &token_path) {
       (None, None) => {
@@ -239,17 +121,14 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    let credential =
-      compose_credential(self.kind, credential, password)?;
     let mut auth_endpoint = trimmed(self.auth_endpoint);
     let credential_id = trimmed(self.credential_id);
     if let Some(auth_endpoint) = &auth_endpoint {
       ensure_endpoint_no_userinfo(auth_endpoint)?;
     }
 
-    if !self.kind.uses_auth_endpoint() {
-      // Vault: credential_id doubles as the optional AppRole role
-      // id, and there is no separate identity endpoint.
+    if matches!(self.kind, SecretProviderKind::Vault) {
+      // credential_id doubles as the optional AppRole role id.
       auth_endpoint = None;
     }
     validate_kind_config(
@@ -280,9 +159,7 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     };
     probe_provider(
       &candidate,
-      credential
-        .as_deref()
-        .map(|c| secrecy::SecretString::from(c.to_string())),
+      credential.clone().map(secrecy::SecretString::from),
     )
     .await
     .map_err(|e| {
@@ -341,7 +218,6 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       endpoint = self.endpoint,
       auth_endpoint = self.auth_endpoint,
       credential_updated = self.credential.is_some(),
-      password_updated = self.password.is_some(),
       encryption_key = super::span::id(&self.encryption_key),
       token_path = self.token_path,
       cache_ttl_secs = self.cache_ttl_secs,
@@ -355,25 +231,16 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     let provider =
       query::secret_provider::get_secret_provider(&self.id.0).await?;
     if self.auth_endpoint.is_some()
-      && !provider.kind.uses_auth_endpoint()
+      && !matches!(provider.kind, SecretProviderKind::Barbican)
     {
       return Err(
         anyhow!(
-          "'auth_endpoint' can only be updated on kinds with an identity endpoint ('Barbican' / 'Bitwarden')"
+          "'auth_endpoint' can only be updated on 'Barbican' kind providers"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
     let credential = self.credential.take().filter(|c| !c.is_empty());
-    let password = self.password.take().filter(|p| !p.is_empty());
-    validate_password_kind(provider.kind, password.as_deref())?;
-    // An empty string clears the identity endpoint override
-    // (Bitwarden; Barbican requires one, which the merged
-    // validation below refuses). An absent field leaves it.
-    let clear_auth_endpoint = self
-      .auth_endpoint
-      .as_deref()
-      .is_some_and(|a| a.trim().is_empty());
     self.endpoint = trimmed(self.endpoint);
     self.auth_endpoint = trimmed(self.auth_endpoint);
     for endpoint in
@@ -391,14 +258,10 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       .is_some_and(|id| id.trim().is_empty());
     self.credential_id = trimmed(self.credential_id);
     self.token_path = trimmed(self.token_path);
-    if (credential.is_some() || password.is_some())
-      && self.token_path.is_some()
-    {
+    if credential.is_some() && self.token_path.is_some() {
       return Err(
-        anyhow!(
-          "Provide only one of 'credential' / 'password' and 'token_path'"
-        )
-        .status_code(StatusCode::BAD_REQUEST),
+        anyhow!("Provide only one of 'credential' / 'token_path'")
+          .status_code(StatusCode::BAD_REQUEST),
       );
     }
     // Validate the merged config, so the update cannot blank
@@ -406,14 +269,10 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     // credential id on Barbican, which requires one, fails here).
     validate_kind_config(
       provider.kind,
-      if clear_auth_endpoint {
-        None
-      } else {
-        self
-          .auth_endpoint
-          .as_deref()
-          .or(provider.auth_endpoint.as_deref())
-      },
+      self
+        .auth_endpoint
+        .as_deref()
+        .or(provider.auth_endpoint.as_deref()),
       if clear_credential_id {
         None
       } else {
@@ -424,22 +283,15 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       },
     )?;
     let encryption_key = self.encryption_key.take();
-    // Either inline part counts: a Bitwarden password-only
-    // rotation may pick the key too.
-    if encryption_key.is_some()
-      && credential.is_none()
-      && password.is_none()
-    {
+    if encryption_key.is_some() && credential.is_none() {
       return Err(
         anyhow!(
-          "'encryption_key' only applies alongside 'credential' / 'password'; \
+          "'encryption_key' only applies alongside 'credential'; \
           use UpdateSecretProviderEncryptionKey to move the stored credential to another key"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    let credential =
-      merge_credential(&provider, credential, password).await?;
     let credential = match credential {
       Some(credential) => {
         let encryption_key = credential_encryption_key(
@@ -462,7 +314,6 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       self,
       credential,
       clear_credential_id,
-      clear_auth_endpoint,
     )
     .await?;
     // Drop the mappings' cached values so connection changes

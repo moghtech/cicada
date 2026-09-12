@@ -39,9 +39,6 @@ import SecretMappingsTable from "@/pages/environments/mappings";
 type ProviderConfig = Types.SecretProviderRecord & {
   /** A new inline credential to store (never returned by the API). */
   credential: string;
-  /** Bitwarden only: a new master password to store with the
-   * client secret. */
-  password: string;
 };
 
 export default function SecretProviderPage() {
@@ -143,17 +140,14 @@ export default function SecretProviderPage() {
     },
   );
 
-  /** Translate the config draft into the update requests: new
-   * inline credential material (with its key) or a new token
-   * path, never both. An encryption key change without new
-   * material moves the stored credential to that key, its own
-   * request. */
+  /** Translate the config draft into the update requests: a new
+   * credential (with its key) or a new token path, never both. An
+   * encryption key change without a new credential moves the
+   * stored credential to that key, its own request. */
   const save = async () => {
     if (!provider) return;
-    const { credential, password, encryption_key, token_path, ...rest } =
-      update;
-    const inline = !!(credential || password);
-    if (inline && token_path) {
+    const { credential, encryption_key, token_path, ...rest } = update;
+    if (credential && token_path) {
       notifications.show({
         message:
           "Set either a new credential or a credential file path, not both.",
@@ -162,23 +156,15 @@ export default function SecretProviderPage() {
       throw new Error("Conflicting credential update");
     }
     const moveKey =
-      !inline &&
+      !credential &&
       !token_path &&
       provider.credential_set &&
       encryption_key !== undefined;
-    if (Object.keys(rest).length || inline || token_path) {
+    if (Object.keys(rest).length || credential || token_path) {
       await updateProvider({
         id: provider.id,
         ...rest,
-        // Only the filled parts are sent: a partial two-part
-        // update keeps the other stored part.
-        ...(inline
-          ? {
-              credential: credential || undefined,
-              password: password || undefined,
-              encryption_key,
-            }
-          : {}),
+        ...(credential ? { credential, encryption_key } : {}),
         ...(token_path ? { token_path } : {}),
       });
     }
@@ -298,8 +284,8 @@ function ProviderConfig({
   disabled: boolean;
   onSave: () => Promise<unknown>;
 }) {
+  const vault = provider.kind === Types.SecretProviderKind.Vault;
   const { labels } = KIND_MODULES[provider.kind];
-  const authEndpoint = labels.authEndpoint;
   const credentialId = labels.credentialId;
   const original: ProviderConfig = {
     ...provider,
@@ -307,10 +293,7 @@ function ProviderConfig({
     credential_id: provider.credential_id ?? "",
     token_path: provider.token_path ?? "",
     credential: "",
-    password: "",
   };
-  // New inline credential material typed into either part.
-  const inline = !!(update.credential || update.password);
   return (
     <Config
       title="Config"
@@ -331,11 +314,12 @@ function ProviderConfig({
                 description: labels.endpointDescription,
               },
               auth_endpoint: {
-                label: authEndpoint?.label,
-                placeholder: authEndpoint?.placeholder,
-                description: authEndpoint?.description,
+                label: "Keystone Auth Endpoint",
+                placeholder: "https://keystone.example.com:5000",
+                description:
+                  "The Keystone identity endpoint the application credential authenticates against.",
                 type: "string",
-                hidden: !authEndpoint,
+                hidden: vault,
               },
               credential_id: {
                 label: credentialId?.label,
@@ -352,11 +336,11 @@ function ProviderConfig({
               "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other.",
             fields: {
               encryption_key: (_, set) =>
-                inline || provider.credential_set ? (
+                update.credential || provider.credential_set ? (
                   <ConfigItem
                     label="Encryption Key"
                     description={
-                      inline
+                      update.credential
                         ? "The key the new credential is encrypted under. Empty: the provider's current key, else the instance default."
                         : "The key the stored credential is encrypted under. Changing it re-encrypts the credential under the new key."
                     }
@@ -388,21 +372,6 @@ function ProviderConfig({
                   />
                 </ConfigItem>
               ),
-              password: (_, set) =>
-                labels.password ? (
-                  <ConfigItem
-                    label={`New ${labels.password.label}`}
-                    description="Stored encrypted alongside the client secret. Setting only one of the two keeps the other stored part."
-                  >
-                    <PasswordInput
-                      value={update.password ?? ""}
-                      onChange={(e) => set({ password: e.currentTarget.value })}
-                      placeholder={labels.password.placeholder}
-                      disabled={disabled}
-                      w={{ base: "100%", sm: 400 }}
-                    />
-                  </ConfigItem>
-                ) : null,
               token_path: {
                 label: labels.tokenPath,
                 placeholder: labels.tokenPathPlaceholder,

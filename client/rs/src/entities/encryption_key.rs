@@ -102,8 +102,7 @@ pub struct EncryptionKeyRecord {
   /// (never key material, except the OvhKms wrapped blob, which
   /// is only usable through the KMS): the KMS-wrapped (JWE) master
   /// key on an OvhKms provider, the secret ref on Barbican, the KV
-  /// v2 location (`mount/sub/path`) on Vault, the id (UUID) of the
-  /// vault item whose password holds the key on Bitwarden.
+  /// v2 location (`mount/sub/path`) on Vault.
   pub key: Option<String>,
   /// For External keys:
   /// The key provider holding the connection and credential the
@@ -209,10 +208,8 @@ pub enum EncryptionKeyKind {
   /// wrapped blob on the row), a secret in an OpenStack Key
   /// Manager (Barbican, its secret ref on the row), a KV version 2
   /// secret in a HashiCorp Vault or OpenBao (Vault, its KV
-  /// location on the row), or the password of a login item in a
-  /// Bitwarden or Vaultwarden vault (Bitwarden, the item id on the
-  /// row). The key is fetched (or unwrapped) through the provider
-  /// on first use
+  /// location on the row). The key is fetched (or unwrapped)
+  /// through the provider on first use
   /// after each startup, so database access alone cannot decrypt
   /// and no key material has to be re-entered on restart.
   External,

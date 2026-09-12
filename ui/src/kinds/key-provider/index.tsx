@@ -2,7 +2,6 @@ import { UseFormReturnType } from "@mantine/form";
 import { Types } from "cicada_client";
 import { ReactNode } from "react";
 import { Barbican } from "./barbican";
-import { Bitwarden } from "./bitwarden";
 import { OvhKms } from "./ovh";
 import { Vault } from "./vault";
 
@@ -25,8 +24,6 @@ export type CreateKeyProviderValues = {
   credential_id: string;
   credential_source: CredentialSource;
   credential: string;
-  /** Bitwarden only: the master password stored with `credential`. */
-  password: string;
   certificate: string;
   certificate_key: string;
   encryption_key: string;
@@ -81,7 +78,6 @@ export const KIND_MODULES: Record<
   [Types.KeyProviderKind.OvhKms]: OvhKms,
   [Types.KeyProviderKind.Barbican]: Barbican,
   [Types.KeyProviderKind.Vault]: Vault,
-  [Types.KeyProviderKind.Bitwarden]: Bitwarden,
 };
 
 /** One line explanation of the kind, shown on the provider's page. */
@@ -100,8 +96,6 @@ export function kindLabel(kind: Types.KeyProviderKind): string {
       return "Barbican";
     case Types.KeyProviderKind.Vault:
       return "Vault / OpenBao";
-    case Types.KeyProviderKind.Bitwarden:
-      return "Bitwarden / Vaultwarden";
   }
 }
 

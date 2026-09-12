@@ -69,7 +69,6 @@ pub(super) async fn key_providers_suite() {
       auth_endpoint: None,
       credential_id: None,
       credential: None,
-      password: None,
       certificate: None,
       certificate_key: None,
       encryption_key: None,
@@ -159,7 +158,6 @@ pub(super) async fn key_providers_suite() {
     ),
     kp::UpdateCredential::Clear,
     false,
-    false,
   )
   .await
   .unwrap();
@@ -188,7 +186,6 @@ pub(super) async fn key_providers_suite() {
       bootstrap.id.clone(),
       encrypted_data("switched"),
     ),
-    false,
     false,
   )
   .await
@@ -477,7 +474,6 @@ pub(super) async fn key_providers_suite() {
     kms_id: None,
     credential_id: None,
     credential: None,
-    password: None,
     certificate: None,
     certificate_key: None,
     encryption_key: None,
@@ -509,73 +505,6 @@ pub(super) async fn key_providers_suite() {
     kp::get_key_provider(&provider.id.0).await.unwrap().endpoint,
     "http://127.0.0.1:8200",
     "the refused update leaves the endpoint alone"
-  );
-
-  // Bitwarden key providers need both credential parts inline,
-  // a personal api key client id, and `password` is theirs alone:
-  // 400s before the KMS is reached.
-  let bitwarden_create =
-    |credential_id: Option<&str>,
-     credential: Option<&str>,
-     password: Option<&str>,
-     token_path: Option<&str>| {
-      CreateKeyProvider {
-        name: String::from("bw"),
-        kind: KeyProviderKind::Bitwarden,
-        endpoint: String::from("https://vw.example.com"),
-        auth_endpoint: None,
-        kms_id: None,
-        credential_id: credential_id.map(String::from),
-        credential: credential.map(String::from),
-        certificate: None,
-        certificate_key: None,
-        password: password.map(String::from),
-        encryption_key: credential.map(|_| bootstrap.id.clone()),
-        token_path: token_path.map(String::from),
-        certificate_path: None,
-        certificate_key_path: None,
-      }
-    };
-  let refused =
-    bitwarden_create(Some("user.1"), Some("secret"), None, None)
-      .resolve(&args)
-      .await
-      .expect_err("both parts are required inline");
-  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
-  assert!(
-    format!("{:#}", refused.error)
-      .contains("requires both 'credential'"),
-    "{:#}",
-    refused.error
-  );
-  let refused =
-    bitwarden_create(None, None, None, Some("/run/secrets/bw.json"))
-      .resolve(&args)
-      .await
-      .expect_err("the api key client id is required");
-  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
-  assert!(
-    format!("{:#}", refused.error)
-      .contains("requires 'credential_id'"),
-    "{:#}",
-    refused.error
-  );
-  let mut vault_with_password =
-    create_with_userinfo("https://vault.example.com");
-  vault_with_password.credential = Some(String::from("token"));
-  vault_with_password.password = Some(String::from("nope"));
-  vault_with_password.encryption_key = Some(bootstrap.id.clone());
-  vault_with_password.token_path = None;
-  let refused = vault_with_password
-    .resolve(&args)
-    .await
-    .expect_err("password is Bitwarden only");
-  assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
-  assert!(
-    format!("{:#}", refused.error)
-      .contains("'password' only applies to 'Bitwarden'"),
-    "{:#}",
-    refused.error
   );
 
   // Cleanup: the provider goes first (a bootstrap key purge is

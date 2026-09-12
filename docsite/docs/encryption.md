@@ -26,7 +26,7 @@ Because the key never touches the database, Disk keys avoid key / data colocatio
 
 ## Key providers
 
-**External** keys keep the master key **outside Cicada**, in an external KMS: OVH KMS, OpenStack Key Manager (Barbican), Vault / OpenBao, or Bitwarden / Vaultwarden. The connection to that KMS is a **Key Provider**: the endpoint and one credential, managed on the *Providers* tab of the Encryption page. An External key has a single kind, `External`, and is created *on* a provider — the provider's kind decides which KMS holds the key and what its settings mean (listed under each KMS below). The key carries only its own location on the provider (the wrapped blob, the secret ref, the KV path, or the vault item id), so one credential serves any number of keys on the same KMS: rotating to a fresh key against the same KMS, or rotating the KMS credential itself, touches one record. A key can be moved to another provider of the same kind (say, the same Vault reached through a different token); its location on the KMS stays.
+**External** keys keep the master key **outside Cicada**, in an external KMS: OVH KMS, OpenStack Key Manager (Barbican), or Vault / OpenBao. The connection to that KMS is a **Key Provider**: the endpoint and one credential, managed on the *Providers* tab of the Encryption page. An External key has a single kind, `External`, and is created *on* a provider — the provider's kind decides which KMS holds the key and what its settings mean (listed under each KMS below). The key carries only its own location on the provider (the wrapped blob, the secret ref, or the KV path), so one credential serves any number of keys on the same KMS: rotating to a fresh key against the same KMS, or rotating the KMS credential itself, touches one record. A key can be moved to another provider of the same kind (say, the same Vault reached through a different token); its location on the KMS stays.
 
 A key provider is configured with the connection settings of its kind (listed under each kind below) and a credential, supplied exactly one of two ways. Endpoints are plain base URLs: one carrying credentials in the URL itself (`https://user:password@kms.example.com`) is refused with `400` — credentials belong in the credential field, where they are encrypted and kept out of logs and error messages. The same applies to [secret and filesystem providers](./secrets.md#secret-providers).
 
@@ -39,7 +39,7 @@ The hierarchy is exactly two levels: bootstrap keys are self-loading local kinds
 
 A **Memory bootstrap key** gives an unseal posture: after every Core restart, the External keys on the providers it bootstraps stay unloadable until the Memory key's material is submitted through **Initialize** — nothing on the Core host can decrypt anything on its own. A **Disk bootstrap key** trades that for fully automatic startup while still protecting against offline disk theft.
 
-Creating a Vault, Barbican or Bitwarden provider verifies the credential against the KMS first, and the **Test Provider** action re-checks connectivity any time (for OVH KMS by unwrapping one of the provider's keys, so it needs a key on the provider). Provider changes apply the next time a key loads: keys already cached in Core memory keep working until Core restarts or they are **uninitialized**. A bootstrap key counts as in-use by the providers it wraps: it cannot be archived while they reference it, and bulk moves of a bootstrap key's items only accept another `Disk` / `Memory` key as the target when provider credentials are among them.
+Creating a Vault or Barbican provider verifies the credential against the KMS first, and the **Test Provider** action re-checks connectivity any time (for OVH KMS by unwrapping one of the provider's keys, so it needs a key on the provider). Provider changes apply the next time a key loads: keys already cached in Core memory keep working until Core restarts or they are **uninitialized**. A bootstrap key counts as in-use by the providers it wraps: it cannot be archived while they reference it, and bulk moves of a bootstrap key's items only accept another `Disk` / `Memory` key as the target when provider credentials are among them.
 
 Deleting a provider is refused while any *active* encryption key lives on it: delete the keys first. Like the other entities, deleting moves the provider to the [archive](./checkpoints.md#archive), from which it can be restored or permanently deleted. Archived keys keep referencing their provider — they cannot be restored while it is archived, and the provider cannot be permanently deleted until they are purged.
 
@@ -126,31 +126,6 @@ Startup loading, *Uninitialized* handling, Initialize / Uninitialize, archiving,
 
 :::warning
 Deleting the KV secret (or the token losing read access to it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the Cicada key never touches the Vault secret — clean it up in Vault when the key is permanently deleted.
-:::
-
-## Bitwarden / Vaultwarden keys
-
-External keys on a Bitwarden provider store the master key as the password of a login item in a [Bitwarden](https://bitwarden.com/) Password Manager vault — Bitwarden cloud (US `vault.bitwarden.com`, EU `vault.bitwarden.eu`) or a self-hosted [Vaultwarden](https://github.com/dani-garcia/vaultwarden) (identical API) — so no key material ever touches Cicada's database, which holds only the item id. The vault is end-to-end encrypted: the server only ever sees ciphertext, so on first use after each Core restart Core logs in with the account's API key, derives the master key from the master password (PBKDF2 or Argon2id, per the account's KDF settings), unlocks the vault and decrypts the item client-side, checks the key against the verification blob, and caches it in Core memory — no initialization step, and a stolen database or backup is useless without the Bitwarden account.
-
-A Bitwarden **key provider** is configured with:
-
-- **Server Address** — the base address serving `/api` and `/identity`: your Vaultwarden address, or `https://vault.bitwarden.com` / `https://vault.bitwarden.eu`.
-- **Identity Address** (optional) — the identity server base address when it differs from `{server}/identity`, eg. `https://identity.bitwarden.com`.
-- **API Key Client ID** — the account's personal API key `client_id` (`user.<uuid>`), from *Settings → Security → Keys* in the web vault. API-key login bypasses two-factor and new-device verification, which is what lets a headless Core log in.
-- The **API Key Client Secret** and the account **Master Password** — the two parts of the credential. Supplied inline (both stored encrypted under a bootstrap key), or as a `token_path` JSON file on the **Core host** holding both: `{"client_secret": "...", "password": "..."}`.
-
-An External **key** on it is configured with:
-
-- **Item** — the name of the login item to hold the key, or `id:<uuid>` for an existing item. The record stores the item id, so renaming the item in Bitwarden afterwards is safe.
-
-Like Disk key files, an existing item is the source of truth: if an item with that exact name exists (personal vault or a shared collection), the key is loaded from its password (login item) or notes (secure note) and checked against a supplied pre-existing key — a mismatch is refused with `400`; otherwise a login item of that name is created in the personal vault, with the note `Cicada encryption key '<name>'. Do not edit or delete.`. Either way the create response returns the raw key **once**; save it as a disaster-recovery backup, which can be submitted through the key's **Initialize** action if vault access is ever lost. Creating the key reads or stores the item immediately, proving the config and credentials work before anything is encrypted under it. Two or more items sharing the name is an error — pick one with `id:<uuid>`.
-
-Accounts on Bitwarden's new **v2 encryption** (COSE / XChaCha20) are not supported yet: Core detects them at login and fails with a clear error rather than misreading the vault. Every Vaultwarden account and the vast majority of Bitwarden cloud accounts use the legacy scheme.
-
-Startup loading, *Uninitialized* handling, Initialize / Uninitialize, archiving, and restore all behave exactly as for [OVH KMS keys](#ovh-kms-keys).
-
-:::warning
-Deleting the item (or moving it to the trash, editing its password, or the account losing access to the collection sharing it) makes the key unrecoverable without the backed up create-response key. Archiving or deleting the Cicada key never touches the Bitwarden item — clean it up in the vault when the key is permanently deleted.
 :::
 
 ## Database keys

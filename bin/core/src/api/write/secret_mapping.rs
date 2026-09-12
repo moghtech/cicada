@@ -13,7 +13,6 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{WriteArgs, trimmed},
-  clients::bitwarden,
   db::{
     query::{self, secret_mapping::CreateSecretMappingQuery},
     sql::{id_uuid, new_id},
@@ -30,14 +29,6 @@ fn validate_mapping_config(
   path: &str,
   field: Option<&str>,
 ) -> mogh_error::Result<()> {
-  if field.is_some() && !kind.field_applies(mode) {
-    return Err(
-      anyhow!(
-        "'field' does not apply to {mode} mode mappings on '{kind}' kind providers"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
   match kind {
     SecretProviderKind::Vault => {
       if path.trim_matches('/').is_empty() {
@@ -50,6 +41,14 @@ fn validate_mapping_config(
       }
     }
     SecretProviderKind::Barbican => {
+      if field.is_some() {
+        return Err(
+          anyhow!(
+            "'field' only applies to mappings on 'Vault' kind providers"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
       if matches!(mode, SecretMappingMode::Map) && path.is_empty() {
         return Err(
           anyhow!(
@@ -59,24 +58,6 @@ fn validate_mapping_config(
         );
       }
     }
-    SecretProviderKind::Bitwarden => match mode {
-      SecretMappingMode::Map => {
-        if path.trim().is_empty() {
-          return Err(
-            anyhow!(
-              "Bitwarden Map mode requires 'path' (the item holding the map: its exact name, or `id:<uuid>`)"
-            )
-            .status_code(StatusCode::BAD_REQUEST),
-          );
-        }
-        bitwarden::MapSource::parse(field)
-          .status_code(StatusCode::BAD_REQUEST)?;
-      }
-      SecretMappingMode::Path => {
-        bitwarden::Attribute::parse(field)
-          .status_code(StatusCode::BAD_REQUEST)?;
-      }
-    },
   }
   Ok(())
 }
@@ -223,23 +204,11 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     .await?;
     self.path = self.path.map(|p| p.trim().to_string());
     self.field = self.field.map(|f| f.trim().to_string());
-    let mode = self.mode.unwrap_or(mapping.mode);
-    // A stored `field` the new kind / mode has no use for (a Vault
-    // mapping switched from Path to Map, a mapping moved onto a
-    // Barbican provider) is cleared with the update rather than
-    // failing it: the caller did not ask for it, and nothing reads
-    // it any more.
-    if self.field.is_none()
-      && mapping.field.is_some()
-      && !provider.kind.field_applies(mode)
-    {
-      self.field = Some(String::new());
-    }
     // Validate the merged config, so the update cannot flip mode
     // or blank fields into a combination create would reject.
     validate_mapping_config(
       provider.kind,
-      mode,
+      self.mode.unwrap_or(mapping.mode),
       self.path.as_deref().unwrap_or(&mapping.path),
       // An empty string clears the field.
       match &self.field {
