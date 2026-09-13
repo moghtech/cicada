@@ -4,7 +4,7 @@ A complete Cicada backup has three parts, and only two of them are files on the 
 
 ## 1. The database
 
-All state lives in Postgres, including filesystems, files, secrets, users, policies, and checkpoints, with sensitive data encrypted at rest. Back it up with standard tooling.
+All state lives in Postgres (filesystems, files, secrets, users, policies, checkpoints), with sensitive data encrypted at rest. Back it up with standard tooling.
 
 ```bash
 docker exec cicada-database pg_dump -U cicada -d cicada | gzip > cicada-backup.sql.gz
@@ -18,16 +18,16 @@ gunzip -c cicada-backup.sql.gz | docker exec -i cicada-database psql -U cicada -
 
 ## 2. Core's keys and config
 
-The `keys` volume holds Core's X25519 private key (`/config/keys`). Devices pin Core's public key for the Noise handshake, so restoring with a *different* Core key means every device fails to authenticate until its configured `core_public_key` is updated (or refetched). Back the volume up alongside the database, together with your config file if you use one.
+The `keys` volume holds Core's X25519 private key (`/config/keys`). Devices pin Core's public key for the Noise handshake, so restoring with a *different* key means every device fails to authenticate until its `core_public_key` is updated or refetched. Back the volume up alongside the database, with your config file if you use one.
 
-The same applies to each device's Periphery `keys` volume, where the device's identity *is* its keypair. A device restored without its key must simply re-onboard.
+The same applies to each device's Periphery `keys` volume, since the device's identity *is* its keypair. A device restored without its key re-onboards.
 
 ## 3. Memory encryption key material
 
 :::warning
-This is the part backups can't capture. [Memory encryption keys](../encryption.md) are never persisted, neither in the database nor on disk. A database backup contains only ciphertext, and after a restore you initialize the Memory keys just like after a restart, **using the key material you saved when the keys were created**.
+This is the part backups can't capture. [Memory encryption keys](../encryption.md) are never persisted, in the database or on disk. A backup holds only ciphertext, and after a restore you initialize them just like after a restart, **using the key material you saved when the keys were created**.
 
-If that key material is lost, no backup will bring the encrypted data back. Store it in a password manager or KMS and treat it with the same care as the backups themselves. Note that whoever holds both a database backup and the key material can decrypt everything.
+If that material is lost, no backup brings the encrypted data back. Store it in a password manager or KMS with the same care as the backups themselves, remembering that whoever holds both can decrypt everything.
 :::
 
 ## Recovery, in order

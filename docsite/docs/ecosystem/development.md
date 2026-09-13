@@ -1,6 +1,6 @@
 # Development
 
-If you are looking to contribute to Cicada, this page is a launching point for setting up your Cicada development environment.
+A launching point for setting up a Cicada development environment.
 
 ## Dependencies
 
@@ -17,7 +17,7 @@ Running Cicada from [source](https://github.com/moghtech/cicada) requires the fo
 
 ### runnables-cli
 
-[mbecker20/runnables-cli](https://github.com/mbecker20/runnables-cli) can be used as a convenience CLI for running common project tasks found in `runfile.toml`. Otherwise, you can create your own project tasks by referencing the `cmd`s found in `runfile.toml`.
+[mbecker20/runnables-cli](https://github.com/mbecker20/runnables-cli) runs the common project tasks in `runfile.toml`. Otherwise, reference the `cmd`s there directly.
 
 ## Local setup
 
@@ -126,10 +126,10 @@ cd ui && npm run typecheck && npm run format:check && npx vitest --run
 cd terraform && go vet ./... && go test ./...
 ```
 
-Core's database tests are one big `#[sqlx::test]` called `full_db_suite`, running ~50 suites in sequence against a scratch database, so **the order of the suites is a contract**. New coverage appends a block at the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres (a second `cargo test -p cicada_core` in another terminal), since they compete for the connection pool and flake with `PoolTimedOut`.
+Core's database tests are one big `#[sqlx::test]` called `full_db_suite`, running ~50 suites in sequence against a scratch database, so **suite order is a contract**. New coverage appends to the end of the suite it belongs to rather than slotting into the middle. Never run **two `full_db_suite`s at once** against the same Postgres, since they compete for the connection pool and flake with `PoolTimedOut`.
 
 The docs build is worth running before touching [docsite/](#docsite-development), since `cd docsite && npm run build` fails on broken links, which nothing else catches.
 
 ## Docsite Development
 
-From `docsite/` (it has its own `runfile.toml`), use `run dev-docsite` to start the [Docusaurus](https://docusaurus.io/) Cicada docs site in development mode. Changes made to files in `./docsite` will be automatically reloaded by the server.
+From `docsite/` (it has its own `runfile.toml`), `run dev-docsite` starts the [Docusaurus](https://docusaurus.io/) site in development mode, reloading on changes.

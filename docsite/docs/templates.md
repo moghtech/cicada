@@ -1,6 +1,6 @@
 # Templates
 
-Any file in a [filesystem](./filesystems.md) can reference [secrets](./secrets.md) by name. When the file is delivered to a device, the references are **interpolated**, so Core resolves each one to the secret's value from the environments selected on the [mount](./mounts.md) as Periphery fetches the file. The stored file keeps only the reference, and the resolved value exists solely in memory on the device.
+Any file in a [filesystem](./filesystems.md) can reference [secrets](./secrets.md) by name. On delivery the references are **interpolated**, resolved by Core from the environments selected on the [mount](./mounts.md) as Periphery fetches the file. The stored file keeps only the reference, and the resolved value exists solely in device memory.
 
 ```yaml
 database:
@@ -11,7 +11,7 @@ api:
 
 ## Interpolation modes
 
-The reference syntax is configurable per filesystem (as the default) and per file (as an override), so you can pick whichever style doesn't collide with the file's own syntax.
+The reference syntax is set per filesystem and overridden per file, so you can pick whichever style doesn't collide with the file's own.
 
 | Mode | Reference | Escaped literal |
 |---|---|---|
@@ -26,9 +26,9 @@ Files default to `Inherit`, taking the mode from their filesystem.
 `EnvVar` mode matches only the `${SECRET_NAME}` form, and a bare `$SECRET_NAME` is never interpolated.
 :::
 
-Pick modes to avoid fighting the target format. A docker compose file already uses `${VAR}` for its own variable substitution, so keep compose files on `Brackets` mode. Conversely, a file format where `[[...]]` is meaningful (say, TOML section arrays) can use `CurlyBrackets` or `EnvVar` mode instead, or escape the literal occurrences.
+Pick modes to avoid fighting the target format. Docker compose already uses `${VAR}` for its own substitution, so keep compose files on `Brackets`. A format where `[[...]]` is meaningful, like TOML section arrays, can use `CurlyBrackets` or `EnvVar` instead, or escape the literal occurrences.
 
-Set a file's mode to `Disabled` when it should be delivered byte-for-byte as stored, no matter what it contains.
+Set `Disabled` when a file should be delivered byte-for-byte as stored.
 
 ## Which secrets are available
 
@@ -45,7 +45,7 @@ Two things must both be true for a secret to resolve.
 
 ## Missing secrets
 
-What happens when a referenced name doesn't exist in the selected environments is controlled per reference, with shell-style modifiers after the name.
+What happens when a name doesn't exist in the selected environments is set per reference, with shell-style modifiers after the name.
 
 | Reference | On missing secret |
 |---|---|
@@ -53,13 +53,13 @@ What happens when a referenced name doesn't exist in the selected environments i
 | `[[DB_PASSWORD:-hunter2]]` | Falls back to the default value `hunter2` |
 | `[[DB_PASSWORD:?set this in the prod environment]]` | Interpolation fails with your custom message |
 
-By default delivery fails loudly rather than handing your service a config with a hole in it, and the error shows up in the Periphery logs. Use `:-` defaults for genuinely optional values.
+Delivery fails loudly by default rather than handing your service a config with a hole in it, and the error shows up in the Periphery logs. Use `:-` defaults for optional values.
 
 ## Interpolated vs raw delivery
 
-By default mounts deliver the interpolated result. Two situations deliver the **raw template** instead.
+Mounts deliver the interpolated result by default. Two situations deliver the **raw template** instead.
 
-- Mounts with `rw=true` are writable and sync local edits back into Cicada, so they operate on the raw source. Combining `rw=true` with `interpolated=true` is rejected outright, since syncing back an interpolated file would overwrite your template in Cicada with resolved secret values.
-- Mounts explicitly setting `interpolated=false` are useful for editing workflows where you want the template itself on the device.
+- Mounts with `rw=true` sync local edits back into Cicada, so they operate on the raw source. Combining it with `interpolated=true` is rejected, since syncing back an interpolated file would overwrite the template with resolved values.
+- Mounts setting `interpolated=false`, for editing workflows that want the template itself on the device.
 
-This enables a clean edit/deliver split. One admin workstation mounts the filesystem with `rw=true` and edits templates in place with normal tools, while every service device mounts the same filesystem read-only and interpolated.
+That gives a clean edit/deliver split. An admin workstation mounts with `rw=true` and edits templates in place with normal tools, while every service device mounts the same filesystem read-only and interpolated.

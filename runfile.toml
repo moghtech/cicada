@@ -10,6 +10,11 @@ alias = "dp"
 description = "runs periphery"
 cmd = "CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p cicada_periphery"
 
+[dev-periphery2]
+alias = "dp2"
+description = "runs periphery2"
+cmd = "CICADA_CONFIG_PATH=.dev/periphery2.config.toml cargo run -p cicada_periphery"
+
 [dev-periphery-container]
 alias = "dpc"
 description = "runs periphery in container"
