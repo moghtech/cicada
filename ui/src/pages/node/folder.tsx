@@ -1,6 +1,7 @@
 import FilesystemSourceLink from "@/components/filesystem-source-link";
 import BatchDelete from "@/components/batch-delete";
 import ConfirmDelete from "@/components/confirm-delete";
+import SyncFilesystem from "@/components/sync-filesystem";
 import {
   Config,
   ConfigItem,
@@ -184,19 +185,20 @@ const FolderPage = ({
                     (await updateFilesystem({ id: filesystem?.id, name }))
         }
         action={
-          <ConfirmDelete
-            entityType={node ? "Folder" : "Filesystem"}
-            name={node ? node.name : (filesystem?.name ?? "")}
-            note="The item moves to the Archive, where it can be restored or permanently deleted."
-            onConfirm={async () =>
-              node
-                ? deleteFolder({ id: node.id })
-                : filesystem && deleteFilesystem({ id: filesystem.id })
-            }
-            loading={node ? deleteFolderPending : deleteFilesystemPending}
-            disabled={!!node && managed}
-            iconOnly
-          />
+          !(node && managed) && (
+            <ConfirmDelete
+              entityType={node ? "Folder" : "Filesystem"}
+              name={node ? node.name : (filesystem?.name ?? "")}
+              note="The item moves to the Archive, where it can be restored or permanently deleted."
+              onConfirm={async () =>
+                node
+                  ? deleteFolder({ id: node.id })
+                  : filesystem && deleteFilesystem({ id: filesystem.id })
+              }
+              loading={node ? deleteFolderPending : deleteFilesystemPending}
+              iconOnly
+            />
+          )
         }
       />
       {filesystem && unrotated > 0 && (
@@ -228,6 +230,7 @@ const FolderPage = ({
         </Alert>
       )}
       <Group>
+        {filesystem && managed && <SyncFilesystem filesystem={filesystem.id} />}
         {filesystem &&
           !managed &&
           Object.values(Types.NodeKind).map((kind) => (

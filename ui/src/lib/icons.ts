@@ -35,6 +35,7 @@ import {
   LayoutDashboard,
   Activity,
   HeartPulse,
+  RefreshCw,
 } from "lucide-react";
 
 export const ICONS = {
@@ -68,6 +69,7 @@ export const ICONS = {
   Create: Plus,
   Copy,
   Move: FolderInput,
+  Sync: RefreshCw,
   Delete: Trash2,
   Add: CirclePlus,
   Remove: CircleMinus,

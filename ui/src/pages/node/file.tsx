@@ -16,6 +16,7 @@ import { useNavigate } from "react-router-dom";
 import { History } from "lucide-react";
 import { useLocalStorage } from "@mantine/hooks";
 import ConfirmDelete from "@/components/confirm-delete";
+import SyncFilesystem from "@/components/sync-filesystem";
 import { Types } from "cicada_client";
 import { notifications } from "@mantine/notifications";
 import InitializeEncryptionKey from "@/components/initialize-encryption-key";
@@ -215,6 +216,7 @@ export default function FilePage({
         }
       />
       <Group>
+        {filesystem && managed && <SyncFilesystem filesystem={filesystem.id} />}
         {!managed && (
           <>
             <Button
