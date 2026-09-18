@@ -4,7 +4,10 @@ use typeshare::typeshare;
 
 use crate::{
   api::read::CicadaReadRequest,
-  entities::device::{DeviceId, DeviceRecord, DeviceSortBy},
+  entities::{
+    I64, Iso8601Timestamp,
+    device::{DeviceId, DeviceRecord, DeviceSortBy},
+  },
 };
 
 //
@@ -84,3 +87,48 @@ pub struct GetDevice {
 /// Response for [GetDevice].
 #[typeshare]
 pub type GetDeviceResponse = DeviceRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/read/GetDevicePublicKeyInfo",
+  description = "The public key the calling device signed the request with, and its age",
+  request_body(content = GetDevicePublicKeyInfo),
+  responses(
+    (status = 200, description = "The key info", body = GetDevicePublicKeyInfoResponse),
+    (status = 403, description = "Not a device client", body = mogh_error::Serror),
+    (status = 404, description = "The key is no longer on the device", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn get_device_public_key_info() {}
+
+/// The public key the calling device signed this request with (a
+/// websocket-tunneled request: the key its session was admitted
+/// under), and when it was added to the device. A periphery's
+/// `key_rotation_interval` counts from here. Device clients only,
+/// no id is taken. Response: [GetDevicePublicKeyInfoResponse].
+#[typeshare]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaReadRequest)]
+#[response(GetDevicePublicKeyInfoResponse)]
+#[error(mogh_error::Error)]
+pub struct GetDevicePublicKeyInfo {}
+
+/// Response for [GetDevicePublicKeyInfo].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct GetDevicePublicKeyInfoResponse {
+  /// The public key the request was signed with.
+  pub public_key: String,
+  /// When the key was added to the device.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub created_at: Iso8601Timestamp,
+  /// Seconds since `created_at`, by Core's clock, so the device's
+  /// own clock never enters the comparison.
+  pub age_seconds: I64,
+}

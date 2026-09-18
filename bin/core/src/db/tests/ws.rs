@@ -9,15 +9,24 @@ use super::*;
 fn ws_session_stands() {
   use std::net::{IpAddr, Ipv4Addr};
 
-  use cicada_client::entities::device::{DeviceId, DeviceRecord};
+  use cicada_client::entities::device::{
+    DeviceId, DevicePublicKey, DeviceRecord,
+  };
 
   use crate::ws::session_still_valid;
 
   let now = chrono::Utc::now();
+  fn key(public_key: &str) -> DevicePublicKey {
+    DevicePublicKey {
+      public_key: String::from(public_key),
+      created_at: chrono::Utc::now(),
+    }
+  }
+  let session_key = "ws-session-device-pk";
   let session = DeviceRecord {
     id: DeviceId::from_u128(1),
     name: String::from("ws-session-device"),
-    public_key: String::from("ws-session-device-pk"),
+    public_keys: vec![key(session_key)],
     enabled: true,
     groups: vec![String::from("ws-session-group")],
     connected: true,
@@ -35,7 +44,10 @@ fn ws_session_stands() {
   // Nothing changed: the session stands, from the connection's ip
   // in either spelling (the empty whitelist allows every ip).
   for ip in [TEST_IP, mapped] {
-    assert_eq!(session_still_valid(&session, &session, ip), Ok(()));
+    assert_eq!(
+      session_still_valid(&session, &session, session_key, ip),
+      Ok(())
+    );
   }
 
   let changed = |change: fn(&mut DeviceRecord)| {
@@ -45,9 +57,12 @@ fn ws_session_stands() {
   };
   for (fresh, reason) in [
     (changed(|d| d.enabled = false), "device disabled"),
+    // The key the session was signed with is gone (a rotation
+    // retired it, or an admin replaced it): the reconnect signs
+    // with a current key.
     (
-      changed(|d| d.public_key = String::from("ws-session-new-pk")),
-      "device public key changed",
+      changed(|d| d.public_keys = vec![key("ws-session-new-pk")]),
+      "device public key removed",
     ),
     // The dispatch resolves permissions from the connect-time
     // groups, so this must re-authenticate, not just re-resolve
@@ -64,17 +79,29 @@ fn ws_session_stands() {
     ),
   ] {
     assert_eq!(
-      session_still_valid(&fresh, &session, TEST_IP),
+      session_still_valid(&fresh, &session, session_key, TEST_IP),
       Err(reason)
     );
   }
+
+  // A key added beside the session's (the first step of a
+  // rotation) changes nothing for the session.
+  let added =
+    changed(|d| d.public_keys.push(key("ws-session-new-pk")));
+  assert_eq!(
+    session_still_valid(&added, &session, session_key, TEST_IP),
+    Ok(())
+  );
 
   // A whitelist the connection's ip is inside keeps it, IPv4
   // mapped connections included.
   let narrowed =
     changed(|d| d.cidr_whitelist = vec![String::from("10.1.2.0/24")]);
   for ip in [TEST_IP, mapped] {
-    assert_eq!(session_still_valid(&narrowed, &session, ip), Ok(()));
+    assert_eq!(
+      session_still_valid(&narrowed, &session, session_key, ip),
+      Ok(())
+    );
   }
 }
 
@@ -101,7 +128,7 @@ pub(super) async fn ws_interest_suite() {
 
   let device_record = query::device::create_device(CreateDevice {
     name: String::from("ws-interest-device"),
-    public_key: String::from("ws-interest-device-pk"),
+    public_keys: vec![String::from("ws-interest-device-pk")],
     enabled: true,
     groups: vec![String::from("ws-interest-group")],
     cidr_whitelist: Vec::new(),

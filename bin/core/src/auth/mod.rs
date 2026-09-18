@@ -38,7 +38,7 @@ use mogh_rate_limit::RateLimiter;
 
 use crate::{
   auth::middleware::{
-    deleted_user_unauthorized, find_verify_api_key,
+    Authenticated, deleted_user_unauthorized, find_verify_api_key,
     get_client_from_auth,
   },
   config::{core_config, core_keys},
@@ -275,7 +275,11 @@ impl AuthImpl for CicadaAuthImpl {
     mogh_error::Result<axum::extract::Request>,
   > {
     Box::pin(async move {
-      let (mut client, api_key) = get_client_from_auth(
+      let Authenticated {
+        mut client,
+        api_key,
+        device_key,
+      } = get_client_from_auth(
         auth,
         ip,
         require_user_enabled,
@@ -288,6 +292,9 @@ impl AuthImpl for CicadaAuthImpl {
       req.extensions_mut().insert(client);
       if let Some(api_key) = api_key {
         req.extensions_mut().insert(api_key);
+      }
+      if let Some(device_key) = device_key {
+        req.extensions_mut().insert(device_key);
       }
       Ok(req)
     })

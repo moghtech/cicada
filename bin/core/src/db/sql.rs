@@ -33,6 +33,18 @@ pub fn conflict_on_unique_violation(
       .downcast_ref::<sqlx::Error>()
       .and_then(|e| e.as_database_error())
       .and_then(|db| match db.code().as_deref() {
+        // A device public key is one device's: the table's primary
+        // key, not a name.
+        Some("23505")
+          if db.constraint() == Some("device_public_keys_pkey") =>
+        {
+          Some((
+            StatusCode::CONFLICT,
+            String::from(
+              "The public key is already registered to a device",
+            ),
+          ))
+        }
         Some("23505") => Some((
           StatusCode::CONFLICT,
           format!(

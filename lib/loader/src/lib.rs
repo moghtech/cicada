@@ -276,11 +276,13 @@ fn ensure_onboarded(
   match onboarding_client.write(CreateDevice {
     name: device_name.to_string(),
     enabled: true,
-    public_key: cperiphery_keys(&env.cicada_private_key)?
-      .load()
-      .public
-      .clone()
-      .into_inner(),
+    public_keys: vec![
+      cperiphery_keys(&env.cicada_private_key)?
+        .load()
+        .public
+        .clone()
+        .into_inner(),
+    ],
     groups: Vec::new(),
     // Empty inherits the onboarding key's whitelist on Core.
     cidr_whitelist: env.cicada_device_cidr_whitelist.clone(),

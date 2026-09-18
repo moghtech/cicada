@@ -91,13 +91,19 @@ type Policy struct {
 	UpdatedAt        string   `json:"updated_at"`
 }
 
+// One of a device's public keys, any of which authenticates it.
+type DevicePublicKey struct {
+	PublicKey string `json:"public_key"`
+	CreatedAt string `json:"created_at"`
+}
+
 type Device struct {
-	Id            string   `json:"id"`
-	Name          string   `json:"name"`
-	PublicKey     string   `json:"public_key"`
-	Enabled       bool     `json:"enabled"`
-	Groups        []string `json:"groups"`
-	CidrWhitelist []string `json:"cidr_whitelist"`
+	Id            string            `json:"id"`
+	Name          string            `json:"name"`
+	PublicKeys    []DevicePublicKey `json:"public_keys"`
+	Enabled       bool              `json:"enabled"`
+	Groups        []string          `json:"groups"`
+	CidrWhitelist []string          `json:"cidr_whitelist"`
 	// Liveness of the device's websocket to Core. Live state, not
 	// persisted; excluded from the Terraform resource model.
 	Connected        bool    `json:"connected"`
@@ -277,3 +283,13 @@ func (e KeyProvider) IsArchived() bool        { return e.Archived != nil }
 func (e SecretProvider) IsArchived() bool     { return e.Archived != nil }
 func (e FilesystemProvider) IsArchived() bool { return e.Archived != nil }
 func (e Environment) IsArchived() bool        { return e.Archived != nil }
+
+// PublicKeyStrings returns the device's public keys as plain strings,
+// for the Terraform set attribute.
+func (d *Device) PublicKeyStrings() []string {
+	keys := make([]string, 0, len(d.PublicKeys))
+	for _, key := range d.PublicKeys {
+		keys = append(keys, key.PublicKey)
+	}
+	return keys
+}

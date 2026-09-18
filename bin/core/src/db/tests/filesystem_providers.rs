@@ -689,6 +689,7 @@ pub(super) async fn managed_archive_purge_suite() {
       .await,
     api_key: None,
     token: None,
+    device_key: None,
     ip: TEST_IP,
   };
 

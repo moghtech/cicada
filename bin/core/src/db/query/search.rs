@@ -6,7 +6,7 @@ use mogh_error::anyhow::Context as _;
 
 use crate::db::{
   pool,
-  query::policy::hydrate_policies,
+  query::{device::PUBLIC_KEYS_COL, policy::hydrate_policies},
   row::{
     NODE_LIST_COLS, SECRET_LIST_COLS, device_record,
     encryption_key_record, environment_record, filesystem_record,
@@ -197,7 +197,7 @@ pub async fn search(
       .bind(keyword.clone())
       .fetch_all(pool()),
       query_dyn(format!(
-        "SELECT * FROM devices
+        "SELECT d.*, {PUBLIC_KEYS_COL} FROM devices d
          WHERE name ILIKE $1 OR name % $2
          {RANKING}"
       ))

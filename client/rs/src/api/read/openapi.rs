@@ -15,6 +15,7 @@ use crate::api::read;
     // DEVICE
     read::list_devices,
     read::get_device,
+    read::get_device_public_key_info,
     // ONBOARDING KEY
     read::list_onboarding_keys,
     read::get_onboarding_key,

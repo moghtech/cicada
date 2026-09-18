@@ -57,7 +57,9 @@ table, each file checksummed.
 - **Derived columns are required by the mappers**: filesystems
   (`provider_endpoint`, `unrotated_nodes`), environments
   (`unrotated_secrets`), secrets and secret mappings
-  (`environment_name`) are always selected with their query
+  (`environment_name`), and devices (`public_keys`, the key rows
+  aggregated as json by `query::device::PUBLIC_KEYS_COL`) are always
+  selected with their query
   module's `record_cols` / `environment_name_col` — in `SELECT`
   and `RETURNING` alike — so a write's read-back has the same
   shape as a Get; a row without them fails to map.

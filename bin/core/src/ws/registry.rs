@@ -171,6 +171,11 @@ impl PendingEvents {
 pub struct DeviceConnection {
   /// The device row as of connect (refreshed checks re-query).
   pub device: DeviceRecord,
+  /// The device public key the upgrade was signed with. The
+  /// session stands only while the device still has it: a key
+  /// rotation retiring it closes the session, and the periphery
+  /// reconnects under its new key.
+  pub public_key: String,
   pub remote_addr: Option<SocketAddr>,
   /// The client request ip at upgrade (forwarding headers from
   /// trusted proxies honored), re-checked against the device's
@@ -195,8 +200,10 @@ pub struct DeviceConnection {
 }
 
 impl DeviceConnection {
+  #[allow(clippy::too_many_arguments)]
   pub fn new(
     device: DeviceRecord,
+    public_key: String,
     remote_addr: Option<SocketAddr>,
     ip: IpAddr,
     periphery_version: String,
@@ -206,6 +213,7 @@ impl DeviceConnection {
   ) -> Arc<Self> {
     Arc::new(Self {
       device,
+      public_key,
       remote_addr,
       ip,
       connected_at: Utc::now(),
@@ -340,6 +348,18 @@ pub async fn shutdown_all() {
 /// reconnect re-authenticates against the fresh row.
 pub fn kick(device_id: &str, reason: &str) {
   if let Some(conn) = get(device_id) {
+    conn.cancel(Some(reason));
+  }
+}
+
+/// Kicks the device's connection only if it was admitted under
+/// `public_key`: a rotation retiring the old key closes the
+/// session signed with it, and leaves one already on the new key
+/// alone.
+pub fn kick_key(device_id: &str, public_key: &str, reason: &str) {
+  if let Some(conn) = get(device_id)
+    && conn.public_key == public_key
+  {
     conn.cancel(Some(reason));
   }
 }

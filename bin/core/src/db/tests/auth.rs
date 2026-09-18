@@ -93,7 +93,7 @@ pub(super) async fn auth_client_suite() {
 
   let device = query::device::create_device(CreateDevice {
     name: String::from("auth-suite-device"),
-    public_key: String::from("auth-suite-device-pk"),
+    public_keys: vec![String::from("auth-suite-device-pk")],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
@@ -101,8 +101,11 @@ pub(super) async fn auth_client_suite() {
   .await
   .unwrap();
 
-  let (client, _) =
-    resolve("Device", device.public_key.clone()).await.unwrap();
+  let client =
+    resolve("Device", device.public_keys[0].public_key.clone())
+      .await
+      .unwrap()
+      .client;
   assert!(matches!(client, Client::Device(_)));
 
   // Unknown public key: 401, the onboarding trigger.
@@ -124,10 +127,11 @@ pub(super) async fn auth_client_suite() {
     .execute(crate::db::pool())
     .await
     .unwrap();
-  let err = resolve("Device", device.public_key.clone())
-    .await
-    .err()
-    .unwrap();
+  let err =
+    resolve("Device", device.public_keys[0].public_key.clone())
+      .await
+      .err()
+      .unwrap();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
 
   // ==== onboarding keys ====
@@ -144,9 +148,10 @@ pub(super) async fn auth_client_suite() {
   )
   .await
   .unwrap();
-  let (client, _) = resolve("OnboardingKey", live.public_key.clone())
+  let client = resolve("OnboardingKey", live.public_key.clone())
     .await
-    .unwrap();
+    .unwrap()
+    .client;
   assert!(matches!(client, Client::OnboardingKey(_)));
 
   // A future expiry still authenticates.
@@ -595,7 +600,7 @@ pub(super) async fn metadata_read_suite() {
     query::device::create_device(
       cicada_client::api::write::CreateDevice {
         name: String::from("meta-device"),
-        public_key: String::from("meta-device-pk"),
+        public_keys: vec![String::from("meta-device-pk")],
         enabled: true,
         groups: vec![String::from("meta-readers")],
         cidr_whitelist: Vec::new(),
@@ -1397,7 +1402,9 @@ pub(super) async fn api_key_auth_suite() {
   use axum::http::{HeaderMap, StatusCode};
   use mogh_auth_server::RequestAuthentication;
 
-  use crate::auth::middleware::{Client, get_client_from_auth};
+  use crate::auth::middleware::{
+    Authenticated, Client, get_client_from_auth,
+  };
 
   let user = query::user::create_user(CreateUser {
     username: String::from("api-key-auth-user"),
@@ -1442,7 +1449,11 @@ pub(super) async fn api_key_auth_suite() {
     };
   let headers = HeaderMap::new();
 
-  let (client, session) = get_client_from_auth(
+  let Authenticated {
+    client,
+    api_key: session,
+    ..
+  } = get_client_from_auth(
     auth(&valid.key, secret),
     TEST_IP,
     true,
@@ -1496,7 +1507,11 @@ pub(super) async fn api_key_auth_suite() {
     Err(e) => e,
   };
   assert_eq!(err.status, StatusCode::UNAUTHORIZED);
-  let (client, session) = get_client_from_auth(
+  let Authenticated {
+    client,
+    api_key: session,
+    ..
+  } = get_client_from_auth(
     auth(&valid.key, secret),
     TEST_IP,
     false,

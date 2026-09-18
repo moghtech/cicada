@@ -26,7 +26,7 @@ Keys are self-service. A user manages **their own** from the profile page, and a
 
 ## Devices
 
-A device is a machine running the Periphery agent, authenticated by its public key. Disabled devices cannot access any files. Devices get their groups and [source IP whitelist](#source-ip-whitelists) from an admin, or from the [onboarding key](./setup/connect-devices.mdx) that registered them.
+A device is a machine running the Periphery agent, authenticated by its public keys: a request signed with any of them is that device, and a key belongs to one device. The list normally holds one key, and two while the Periphery [rotates its key pair](./setup/connect-devices.mdx#key-rotation) or an admin stages a replacement. A rotation ends with only the new key. Disabled devices cannot access any files. Devices get their groups and [source IP whitelist](#source-ip-whitelists) from an admin, or from the [onboarding key](./setup/connect-devices.mdx) that registered them.
 
 ## Source IP whitelists
 

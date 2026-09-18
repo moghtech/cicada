@@ -316,6 +316,7 @@ async fn read_current(
   .resolve(&ReadArgs {
     client: client.clone(),
     token: None,
+    device_key: None,
   })
   .await?;
   let (version, created_at) =
@@ -528,6 +529,7 @@ async fn write_secret(
         ip,
         api_key: None,
         token: None,
+        device_key: None,
       })
       .await;
       // Target the created id when the create succeeded, like the
@@ -562,6 +564,7 @@ async fn write_secret(
         ip,
         api_key: None,
         token: None,
+        device_key: None,
       })
       .await;
       // The target id is known before the call: record it whether
@@ -644,6 +647,7 @@ async fn archive_found_secret(
     ip,
     api_key: None,
     token: None,
+    device_key: None,
   })
   .await;
   // The Delete operation is refined to Archive at record time when
@@ -794,6 +798,7 @@ pub async fn undelete(
     ip,
     api_key: None,
     token: None,
+    device_key: None,
   })
   .await;
   audit::record(

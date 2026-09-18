@@ -21,7 +21,7 @@ use crate::{
   api::Variant,
   api::audit::{self, AuditTarget},
   auth::{
-    middleware::{ApiKeySession, Client},
+    middleware::{ApiKeySession, Client, DeviceSession},
     token::TokenSession,
   },
 };
@@ -56,6 +56,11 @@ pub struct WriteArgs {
   /// The token session when the request authenticated with a
   /// short lived api token (the token self-ops act on it).
   pub(crate) token: Option<TokenSession>,
+  /// The key a device request was signed with (every device
+  /// request has one: the http signature, or the websocket
+  /// session's key for tunneled requests).
+  /// [RetireOtherDevicePublicKeys] keeps it and removes the rest.
+  pub(crate) device_key: Option<DeviceSession>,
 }
 
 /// Span field helpers for the handlers' `#[instrument]` fields:
@@ -197,6 +202,8 @@ pub(crate) enum WriteRequest {
   // ==== DEVICE ====
   CreateDevice(CreateDevice),
   UpdateDevice(UpdateDevice),
+  AddDevicePublicKey(AddDevicePublicKey),
+  RetireOtherDevicePublicKeys(RetireOtherDevicePublicKeys),
   DeleteDevice(DeleteDevice),
   BatchDeleteDevices(BatchDeleteDevices),
   SendDeviceCommand(SendDeviceCommand),
@@ -348,6 +355,11 @@ impl WriteRequest {
       // ==== DEVICE ====
       CreateDevice(r) => AuditTarget::name(Device, &r.name),
       UpdateDevice(r) => AuditTarget::id(Device, &r.id),
+      // The device self-ops name no target: the actor is the
+      // device itself, and the record carries the actor.
+      AddDevicePublicKey(_) | RetireOtherDevicePublicKeys(_) => {
+        return Vec::new();
+      }
       DeleteDevice(r) => AuditTarget::id(Device, &r.id),
       BatchDeleteDevices(r) => {
         return AuditTarget::ids(Device, &r.ids);
@@ -672,6 +684,8 @@ impl WriteRequest {
       // moves, restores, rotations, refreshes, inits, tests.
       UpdateUser
       | UpdateDevice
+      | AddDevicePublicKey
+      | RetireOtherDevicePublicKeys
       | SendDeviceCommand
       | UpdateOnboardingKey
       | UpdateFilesystem
@@ -742,11 +756,14 @@ pub fn router() -> Router {
     ))
 }
 
+// Every argument is an extractor.
+#[allow(clippy::too_many_arguments)]
 async fn variant_handler(
   client: Extension<Client>,
   ip: mogh_auth_server::request_ip::RequestIp,
   api_key: Option<Extension<ApiKeySession>>,
   token: Option<Extension<TokenSession>>,
+  device_key: Option<Extension<DeviceSession>>,
   headers: axum::http::HeaderMap,
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
@@ -755,14 +772,17 @@ async fn variant_handler(
     "type": variant,
     "params": params,
   }))?;
-  handler(client, ip, api_key, token, headers, Json(req)).await
+  handler(client, ip, api_key, token, device_key, headers, Json(req))
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handler(
   Extension(client): Extension<Client>,
   mogh_auth_server::request_ip::RequestIp(ip): mogh_auth_server::request_ip::RequestIp,
   api_key: Option<Extension<ApiKeySession>>,
   token: Option<Extension<TokenSession>>,
+  device_key: Option<Extension<DeviceSession>>,
   headers: axum::http::HeaderMap,
   Json(request): Json<WriteRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
@@ -787,6 +807,7 @@ async fn handler(
       ip,
       api_key.map(|Extension(api_key)| api_key),
       token.map(|Extension(token)| token),
+      device_key.map(|Extension(device_key)| device_key),
     )
     .instrument(span),
   )
@@ -807,6 +828,7 @@ pub(crate) async fn dispatch(
   ip: std::net::IpAddr,
   api_key: Option<ApiKeySession>,
   token: Option<TokenSession>,
+  device_key: Option<DeviceSession>,
 ) -> mogh_error::Result<axum::response::Response> {
   // An onboarding key exists to register its device and nothing
   // else, so everything but [CreateDevice] is refused up front,
@@ -839,6 +861,7 @@ pub(crate) async fn dispatch(
       ip,
       api_key,
       token,
+      device_key,
     })
     .await
     .map_err(crate::db::sql::conflict_on_unique_violation);

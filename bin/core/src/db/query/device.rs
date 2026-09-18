@@ -1,8 +1,15 @@
 use cicada_client::{
   api::write::{CreateDevice, UpdateDevice},
-  entities::device::{DeviceId, DeviceRecord, DeviceSortBy},
+  entities::device::{
+    DeviceId, DevicePublicKey, DeviceRecord, DeviceSortBy,
+  },
 };
-use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
+use mogh_error::{
+  AddStatusCode, AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
+use sqlx::{Postgres, Row as _, Transaction};
+use uuid::Uuid;
 
 use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
@@ -55,6 +62,53 @@ impl SortWhitelist for DeviceSortBy {
   }
 }
 
+/// The device's public keys (`device_public_keys`) aggregated into
+/// one json column, oldest first. The row mapper
+/// (`row::device_record`) requires it, so every select of a device
+/// row lists `d.*, PUBLIC_KEYS_COL` over `devices d` (or over the
+/// `d` CTE of a delete: a data-modifying CTE and the subqueries of
+/// its outer statement share one snapshot, so the deleted device's
+/// keys are still visible to it).
+pub(crate) const PUBLIC_KEYS_COL: &str = "(SELECT COALESCE(json_agg(json_build_object('public_key', k.public_key, 'created_at', k.created_at) ORDER BY k.created_at, k.public_key), '[]'::json) FROM device_public_keys k WHERE k.device_id = d.id) AS public_keys";
+
+/// A public key as stored and matched: whitespace trimmed, never
+/// empty (400).
+pub fn normalize_public_key(
+  public_key: &str,
+) -> mogh_error::Result<String> {
+  let public_key = public_key.trim();
+  if public_key.is_empty() {
+    return Err(
+      anyhow!("A device public key cannot be empty")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(public_key.to_string())
+}
+
+/// [normalize_public_key] over a device's key list: entries
+/// trimmed, blanks dropped, repeats removed (order kept), and at
+/// least one key left (400): a device without a key could never
+/// authenticate again, and only an admin could repair it.
+pub fn normalize_public_keys(
+  public_keys: Vec<String>,
+) -> mogh_error::Result<Vec<String>> {
+  let mut keys: Vec<String> = Vec::with_capacity(public_keys.len());
+  for key in public_keys {
+    let key = key.trim();
+    if !key.is_empty() && !keys.iter().any(|k| k == key) {
+      keys.push(key.to_string());
+    }
+  }
+  if keys.is_empty() {
+    return Err(
+      anyhow!("A device needs at least one public key")
+        .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(keys)
+}
+
 /// `connected` is the live websocket registry's device id set
 /// (see `crate::ws::registry`), selected as a derived `connected`
 /// column so [DeviceSortBy::Connected] can order on it server
@@ -73,7 +127,8 @@ pub async fn list_all_devices(
   let terms_sql = terms_clause("name", 4, terms);
   bind_terms(
     query_dyn(format!(
-      "SELECT *, (id = ANY($3)) AS connected FROM devices
+      "SELECT d.*, {PUBLIC_KEYS_COL}, (d.id = ANY($3)) AS connected
+       FROM devices d
        WHERE TRUE{terms_sql}
        ORDER BY {order}
        LIMIT NULLIF($1, 0) OFFSET $2"
@@ -94,15 +149,10 @@ pub async fn list_all_devices(
 pub async fn get_device(
   device_id: &str,
 ) -> mogh_error::Result<DeviceRecord> {
-  sqlx::query("SELECT * FROM devices WHERE id = $1")
-    .bind(parse_id::<DeviceId>(device_id)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query database for device")?
-    .as_ref()
-    .map(device_record)
+  find_device_uuid(parse_id::<DeviceId>(device_id)?)
+    .await?
     .context("No device found with given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)
 }
 
 /// The device row by id, or None when it no longer exists — for
@@ -111,27 +161,66 @@ pub async fn get_device(
 pub async fn find_device(
   id: &DeviceId,
 ) -> mogh_error::Result<Option<DeviceRecord>> {
-  sqlx::query("SELECT * FROM devices WHERE id = $1")
-    .bind(parse_id::<DeviceId>(&id.0)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query database for device")?
-    .as_ref()
-    .map(device_record)
-    .transpose()
+  find_device_uuid(parse_id::<DeviceId>(&id.0)?).await
 }
 
+async fn find_device_uuid(
+  id: Uuid,
+) -> mogh_error::Result<Option<DeviceRecord>> {
+  query_dyn(format!(
+    "SELECT d.*, {PUBLIC_KEYS_COL} FROM devices d WHERE d.id = $1"
+  ))
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for device")?
+  .as_ref()
+  .map(device_record)
+  .transpose()
+}
+
+/// The device one of whose keys is `public_key` (the signature
+/// authentication lookup), or None.
 pub async fn find_device_with_public_key(
   public_key: String,
 ) -> mogh_error::Result<Option<DeviceRecord>> {
-  sqlx::query("SELECT * FROM devices WHERE public_key = $1")
-    .bind(public_key)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to query database for device")?
-    .as_ref()
-    .map(device_record)
-    .transpose()
+  query_dyn(format!(
+    "SELECT d.*, {PUBLIC_KEYS_COL} FROM devices d
+     WHERE d.id = (
+       SELECT device_id FROM device_public_keys WHERE public_key = $1
+     )"
+  ))
+  .bind(public_key)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for device")?
+  .as_ref()
+  .map(device_record)
+  .transpose()
+}
+
+/// One of the device's keys (with its `created_at`), or None when
+/// the device does not have it.
+pub async fn find_device_public_key(
+  device_id: &DeviceId,
+  public_key: &str,
+) -> mogh_error::Result<Option<DevicePublicKey>> {
+  sqlx::query(
+    "SELECT public_key, created_at FROM device_public_keys
+     WHERE device_id = $1 AND public_key = $2",
+  )
+  .bind(id_uuid(device_id)?)
+  .bind(public_key)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for device public key")?
+  .map(|row| {
+    Ok(DevicePublicKey {
+      public_key: row.try_get("public_key")?,
+      created_at: row.try_get("created_at")?,
+    })
+  })
+  .transpose()
 }
 
 /// Persist a connected device's last_seen (see
@@ -154,69 +243,265 @@ pub async fn set_device_last_seen(
   Ok(())
 }
 
+/// Adds the keys the device does not have yet. A key held by
+/// another device hits the primary key (23505, mapped to 409 by
+/// the dispatcher).
+async fn insert_public_keys(
+  tx: &mut Transaction<'_, Postgres>,
+  device_id: Uuid,
+  public_keys: &[String],
+  created_at: chrono::DateTime<chrono::Utc>,
+) -> mogh_error::Result<()> {
+  sqlx::query(
+    "INSERT INTO device_public_keys (public_key, device_id, created_at)
+     SELECT k, $1, $2 FROM unnest($3::text[]) AS k
+     WHERE NOT EXISTS (
+       SELECT 1 FROM device_public_keys e
+       WHERE e.public_key = k AND e.device_id = $1
+     )",
+  )
+  .bind(device_id)
+  .bind(created_at)
+  .bind(public_keys)
+  .execute(&mut **tx)
+  .await
+  .context("Failed to add device public keys")?;
+  Ok(())
+}
+
+/// Locks the device row for the rest of the transaction (key list
+/// changes serialize on it), 404 when the device is gone.
+async fn lock_device(
+  tx: &mut Transaction<'_, Postgres>,
+  device_id: Uuid,
+) -> mogh_error::Result<()> {
+  sqlx::query("SELECT id FROM devices WHERE id = $1 FOR UPDATE")
+    .bind(device_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .context("Failed to lock device")?
+    .map(|_| ())
+    .context("No device found with given ID")
+    .status_code(StatusCode::NOT_FOUND)
+}
+
+/// A key list change is a config change: bumps `updated_at` (the
+/// devices trigger leaves an explicit value alone).
+async fn touch_device(
+  tx: &mut Transaction<'_, Postgres>,
+  device_id: Uuid,
+) -> mogh_error::Result<()> {
+  sqlx::query("UPDATE devices SET updated_at = now() WHERE id = $1")
+    .bind(device_id)
+    .execute(&mut **tx)
+    .await
+    .context("Failed to touch device")?;
+  Ok(())
+}
+
 pub async fn create_device(
-  body: CreateDevice,
+  mut body: CreateDevice,
 ) -> mogh_error::Result<DeviceRecord> {
+  let public_keys =
+    normalize_public_keys(std::mem::take(&mut body.public_keys))?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin transaction")?;
   let mut insert = InsertBuilder::new("devices");
   set_fields!(insert, body: {
     name,
-    public_key,
     enabled,
     groups,
     cidr_whitelist,
   });
-  insert
-    .fetch_created(pool())
+  let row = insert
+    .fetch_created(&mut *tx)
     .await
-    .context("Failed to create Device on database")
-    .map(|row| device_record(&row))?
+    .context("Failed to create Device on database")?;
+  let id: Uuid = row.try_get("id")?;
+  let created_at = row.try_get("created_at")?;
+  insert_public_keys(&mut tx, id, &public_keys, created_at).await?;
+  tx.commit().await.context("Failed to commit transaction")?;
+  Ok(
+    find_device_uuid(id)
+      .await?
+      .context("Failed to read back the created device")?,
+  )
 }
 
+/// Updates the row fields, and when `public_keys` is given
+/// replaces the key list: keys kept keep their `created_at`,
+/// dropped ones are removed, new ones added.
 pub async fn update_device(
-  body: UpdateDevice,
+  mut body: UpdateDevice,
 ) -> mogh_error::Result<DeviceRecord> {
+  let public_keys = body
+    .public_keys
+    .take()
+    .map(normalize_public_keys)
+    .transpose()?;
+  let id = id_uuid(&body.id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin transaction")?;
   let mut update = UpdateBuilder::new("devices");
   set_opt_fields!(update, body: {
     name,
-    public_key,
     enabled,
     groups,
     cidr_whitelist,
   });
   update
-    .fetch_updated(id_uuid(&body.id)?, pool())
+    .fetch_updated(id, &mut *tx)
     .await
     .context("Failed to update device")?
-    .as_ref()
-    .map(device_record)
     .context("Failed to find device with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?
+    .status_code(StatusCode::NOT_FOUND)?;
+  if let Some(public_keys) = public_keys {
+    sqlx::query(
+      "DELETE FROM device_public_keys
+       WHERE device_id = $1 AND NOT (public_key = ANY($2))",
+    )
+    .bind(id)
+    .bind(&public_keys)
+    .execute(&mut *tx)
+    .await
+    .context("Failed to remove device public keys")?;
+    insert_public_keys(&mut tx, id, &public_keys, chrono::Utc::now())
+      .await?;
+  }
+  tx.commit().await.context("Failed to commit transaction")?;
+  Ok(
+    find_device_uuid(id)
+      .await?
+      .context("Failed to read back the updated device")?,
+  )
+}
+
+/// Adds one key to the device (no-op for a key it already has).
+pub async fn add_device_public_key(
+  id: &DeviceId,
+  public_key: &str,
+) -> mogh_error::Result<DeviceRecord> {
+  let public_key = normalize_public_key(public_key)?;
+  let id = id_uuid(id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin transaction")?;
+  lock_device(&mut tx, id).await?;
+  insert_public_keys(
+    &mut tx,
+    id,
+    std::slice::from_ref(&public_key),
+    chrono::Utc::now(),
+  )
+  .await?;
+  touch_device(&mut tx, id).await?;
+  tx.commit().await.context("Failed to commit transaction")?;
+  Ok(
+    find_device_uuid(id)
+      .await?
+      .context("Failed to read back the updated device")?,
+  )
+}
+
+/// Removes every key of the device except `keep`, in one
+/// transaction under the device row lock, so a key added
+/// concurrently either lands before (and is removed) or waits for
+/// the commit (and sees only `keep`). 404 when `keep` itself is no
+/// longer on the device: a session whose key was already retired
+/// must not strip the device of every key. Returns the removed
+/// keys, oldest first.
+pub async fn retire_other_device_public_keys(
+  id: &DeviceId,
+  keep: &str,
+) -> mogh_error::Result<Vec<DevicePublicKey>> {
+  let id = id_uuid(id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin transaction")?;
+  lock_device(&mut tx, id).await?;
+  let kept = sqlx::query(
+    "SELECT 1 FROM device_public_keys
+     WHERE device_id = $1 AND public_key = $2",
+  )
+  .bind(id)
+  .bind(keep)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to query device public key")?
+  .is_some();
+  if !kept {
+    return Err(
+      anyhow!(
+        "The key this request was signed with is no longer on the \
+        device"
+      )
+      .status_code(StatusCode::NOT_FOUND),
+    );
+  }
+  let mut retired = sqlx::query(
+    "DELETE FROM device_public_keys
+     WHERE device_id = $1 AND public_key <> $2
+     RETURNING public_key, created_at",
+  )
+  .bind(id)
+  .bind(keep)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to retire device public keys")?
+  .iter()
+  .map(|row| {
+    Ok(DevicePublicKey {
+      public_key: row.try_get("public_key")?,
+      created_at: row.try_get("created_at")?,
+    })
+  })
+  .collect::<mogh_error::Result<Vec<_>>>()?;
+  if !retired.is_empty() {
+    touch_device(&mut tx, id).await?;
+  }
+  tx.commit().await.context("Failed to commit transaction")?;
+  retired.sort_by(|a, b| {
+    (a.created_at, &a.public_key).cmp(&(b.created_at, &b.public_key))
+  });
+  Ok(retired)
 }
 
 pub async fn delete_device(
   id: String,
 ) -> mogh_error::Result<DeviceRecord> {
-  sqlx::query("DELETE FROM devices WHERE id = $1 RETURNING *")
-    .bind(parse_id::<DeviceId>(&id)?)
-    .fetch_optional(pool())
-    .await
-    .context("Failed to delete device")?
-    .as_ref()
-    .map(device_record)
-    .context("No Device matching given ID")
-    .status_code(StatusCode::NOT_FOUND)?
+  query_dyn(format!(
+    "WITH d AS (DELETE FROM devices WHERE id = $1 RETURNING *)
+     SELECT d.*, {PUBLIC_KEYS_COL} FROM d"
+  ))
+  .bind(parse_id::<DeviceId>(&id)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to delete device")?
+  .as_ref()
+  .map(device_record)
+  .context("No Device matching given ID")
+  .status_code(StatusCode::NOT_FOUND)?
 }
 
 pub async fn batch_delete_devices(
   ids: Vec<DeviceId>,
 ) -> mogh_error::Result<Vec<DeviceRecord>> {
   let ids = ids_uuid(&ids)?;
-  sqlx::query("DELETE FROM devices WHERE id = ANY($1) RETURNING *")
-    .bind(ids)
-    .fetch_all(pool())
-    .await
-    .context("Failed to delete devices")?
-    .iter()
-    .map(device_record)
-    .collect()
+  query_dyn(format!(
+    "WITH d AS (DELETE FROM devices WHERE id = ANY($1) RETURNING *)
+     SELECT d.*, {PUBLIC_KEYS_COL} FROM d"
+  ))
+  .bind(ids)
+  .fetch_all(pool())
+  .await
+  .context("Failed to delete devices")?
+  .iter()
+  .map(device_record)
+  .collect()
 }

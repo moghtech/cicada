@@ -1,8 +1,16 @@
-use cicada_client::api::read::{GetDevice, ListDevices};
+use cicada_client::api::read::{
+  GetDevice, GetDevicePublicKeyInfo, GetDevicePublicKeyInfoResponse,
+  ListDevices,
+};
+use mogh_error::{
+  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 use mogh_resolver::Resolve;
 
 use crate::{
   api::read::ReadArgs,
+  auth::middleware::Client,
   db::{
     query,
     sql::{Page, Sort},
@@ -39,5 +47,39 @@ impl Resolve<ReadArgs> for GetDevice {
     let mut device = query::device::get_device(&self.id.0).await?;
     registry::overlay_connection(&mut device);
     Ok(device)
+  }
+}
+
+impl Resolve<ReadArgs> for GetDevicePublicKeyInfo {
+  async fn resolve(
+    self,
+    ReadArgs {
+      client, device_key, ..
+    }: &ReadArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let Client::Device(device) = client else {
+      return Err(
+        anyhow!("This method is only for device clients")
+          .status_code(StatusCode::FORBIDDEN),
+      );
+    };
+    let public_key = &device_key
+      .as_ref()
+      .context("Device request without its signing key")?
+      .public_key;
+    // Read fresh: a websocket session outlives its key being
+    // retired (until the kick lands), and its device snapshot is
+    // from connect time.
+    let key = query::device::find_device_public_key(&device.id, public_key)
+      .await?
+      .context("The key this request was signed with is no longer on the device")
+      .status_code(StatusCode::NOT_FOUND)?;
+    Ok(GetDevicePublicKeyInfoResponse {
+      age_seconds: (chrono::Utc::now() - key.created_at)
+        .num_seconds()
+        .max(0),
+      public_key: key.public_key,
+      created_at: key.created_at,
+    })
   }
 }

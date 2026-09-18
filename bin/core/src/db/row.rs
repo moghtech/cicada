@@ -12,7 +12,7 @@ use cicada_client::entities::{
     CheckpointId, CheckpointListItem, CheckpointRecord,
     CheckpointTarget,
   },
-  device::{DeviceId, DeviceRecord},
+  device::{DeviceId, DevicePublicKey, DeviceRecord},
   encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
   environment::{
     ArchivedEnvironmentListItem, EnvironmentId, EnvironmentRecord,
@@ -176,7 +176,13 @@ pub fn device_record(r: &PgRow) -> mogh_error::Result<DeviceRecord> {
   Ok(DeviceRecord {
     id: get_id::<DeviceId>(r, "id")?,
     name: r.try_get("name")?,
-    public_key: r.try_get("public_key")?,
+    // Aggregated from device_public_keys by every device select,
+    // see `query::device::PUBLIC_KEYS_COL`.
+    public_keys: r
+      .try_get::<sqlx::types::Json<Vec<DevicePublicKey>>, _>(
+        "public_keys",
+      )?
+      .0,
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
     // Live-connection state overlaid by the read api

@@ -1,15 +1,10 @@
 #[macro_use]
 extern crate tracing;
 
-use std::{
-  sync::{OnceLock, atomic::AtomicBool},
-  time::Duration,
-};
+use std::{sync::atomic::AtomicBool, time::Duration};
 
 use anyhow::Context as _;
-use cicada_client::{
-  CicadaClient, entities::config::periphery::PeripheryConfig,
-};
+use cicada_client::entities::config::periphery::PeripheryConfig;
 use tracing::Instrument;
 
 use crate::config::{
@@ -24,13 +19,9 @@ mod mount;
 mod onboard;
 mod options;
 mod ready;
+mod rotate;
 mod secrets;
 mod ws;
-
-/// The underlying signed HTTP client: connection bootstrap
-/// (public key fetch, the websocket upgrade), onboarding, and the
-/// request path of `transport=http` mounts.
-static CICADA: OnceLock<CicadaClient> = OnceLock::new();
 
 /// Core requests for the given transport: the supervised
 /// websocket (fails fast while the socket is down) or plain
@@ -94,6 +85,11 @@ async fn app() -> anyhow::Result<()> {
     // supervisor's reconnect loop forever.
     validate_core_address(&config.core_address)?;
 
+    // A malformed rotation interval must fail here as well, not
+    // silently never rotate.
+    let key_rotation =
+      rotate::interval(&config.key_rotation_interval)?;
+
     rustls::crypto::aws_lc_rs::default_provider()
       .install_default()
       .map_err(|_| {
@@ -101,6 +97,14 @@ async fn app() -> anyhow::Result<()> {
           "Failed to install tls crypto provider",
         )
       })?;
+
+    // A key rotation a previous run left half done is finished
+    // first, and a key already past the interval rotated, over
+    // plain http: before the link exists, so no session is kicked
+    // while the mounts come up. A short lived periphery
+    // (auto_shutdown) never reaches the supervisor's first check,
+    // so this is where it rotates.
+    rotate::startup(key_rotation).await;
 
     // The websocket link to Core: api traffic rides it by
     // default (transport=http mounts aside), and it carries
@@ -128,6 +132,11 @@ async fn app() -> anyhow::Result<()> {
       );
       onboard::ensure_onboarded_http().await?;
     }
+
+    // The device is registered and reachable: from here it may
+    // rotate its key (on the interval, on Core's request, or to
+    // retry a resume that found Core unreachable above).
+    tokio::spawn(rotate::supervisor(key_rotation));
 
     anyhow::Ok(())
   }

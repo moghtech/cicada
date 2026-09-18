@@ -29,7 +29,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tracing::Instrument as _;
 
 use crate::{
-  auth::middleware::Client,
+  auth::middleware::{Client, DeviceSession},
   db::query::{
     environment::get_environment, filesystem::get_filesystem,
   },
@@ -79,6 +79,7 @@ pub fn router() -> Router {
 
 async fn handler(
   Extension(client): Extension<Client>,
+  device_key: Option<Extension<DeviceSession>>,
   connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
   mogh_auth_server::request_ip::RequestIp(ip): mogh_auth_server::request_ip::RequestIp,
   ws: WebSocketUpgrade,
@@ -87,6 +88,14 @@ async fn handler(
     return Err(
       anyhow!("The websocket api is only for device clients")
         .status_code(StatusCode::FORBIDDEN),
+    );
+  };
+  // Every device authentication records the key it was signed
+  // with (auth::middleware); the session is admitted under it.
+  let Some(Extension(DeviceSession { public_key })) = device_key
+  else {
+    return Err(
+      anyhow!("Device authentication did not record its key").into(),
     );
   };
   let remote_addr =
@@ -105,7 +114,7 @@ async fn handler(
     async move {
       let device_repr = format!("{} ({})", device.name, device.id.0);
       if let Err(e) =
-        connection(socket, device, remote_addr, ip).await
+        connection(socket, device, public_key, remote_addr, ip).await
       {
         debug!("DEVICE WS | {device_repr} | closed: {:#}", e.error);
       }
@@ -117,6 +126,7 @@ async fn handler(
 async fn connection(
   socket: WebSocket,
   device: cicada_client::entities::device::DeviceRecord,
+  public_key: String,
   remote_addr: Option<SocketAddr>,
   ip: IpAddr,
 ) -> mogh_error::Result<()> {
@@ -171,6 +181,7 @@ async fn connection(
   let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER);
   let conn = DeviceConnection::new(
     device.clone(),
+    public_key,
     remote_addr,
     ip,
     hello.version,
@@ -358,18 +369,29 @@ async fn reader(
 }
 
 /// Whether a live session is still valid, given the device row as
-/// it is now (`fresh`) and as the session was admitted with
-/// (`session`). The `Err` is the reason the device is kicked with.
+/// it is now (`fresh`), as the session was admitted with
+/// (`session`), and the key the session was admitted under
+/// (`public_key`). The `Err` is the reason the device is kicked
+/// with.
 pub(crate) fn session_still_valid(
   fresh: &cicada_client::entities::device::DeviceRecord,
   session: &cicada_client::entities::device::DeviceRecord,
+  public_key: &str,
   ip: IpAddr,
 ) -> Result<(), &'static str> {
   if !fresh.enabled {
     return Err("device disabled");
   }
-  if fresh.public_key != session.public_key {
-    return Err("device public key changed");
+  // The key this session was signed with must still be one of the
+  // device's: a rotation that retired it (or an admin replacing
+  // it) ends the session, and the reconnect signs with a current
+  // key. Keys added meanwhile change nothing here.
+  if !fresh
+    .public_keys
+    .iter()
+    .any(|key| key.public_key == public_key)
+  {
+    return Err("device public key removed");
   }
   // The dispatch resolves permissions from the connect-time
   // groups, so a group change has to re-authenticate rather than
@@ -400,7 +422,12 @@ async fn recheck_device(
   // this session adopt the other row's policies.
   match crate::db::query::device::find_device(&device.id).await {
     Ok(Some(fresh)) => {
-      match session_still_valid(&fresh, device, conn.ip) {
+      match session_still_valid(
+        &fresh,
+        device,
+        &conn.public_key,
+        conn.ip,
+      ) {
         Ok(()) => {
           let client = Client::Device(fresh);
           let mounts = registry::lock(&conn.mounts).clone();
@@ -457,6 +484,7 @@ async fn handle_request(
   let client = Client::Device(device.clone());
   let outbound = conn.outbound.clone();
   let ip = conn.ip;
+  let session_key = conn.public_key.clone();
   // Tunneled requests run outside the connection span: that one
   // lives as long as the socket (hours, days), and an exporter
   // ships a span only once it closes, so anything nested in it
@@ -482,7 +510,16 @@ async fn handle_request(
     let res = match channel {
       Channel::Read => match serde_json::from_value(request) {
         Ok(request) => {
-          crate::api::read::dispatch(request, client, None).await
+          // The tunneled request authenticates as the session's key.
+          crate::api::read::dispatch(
+            request,
+            client,
+            None,
+            Some(DeviceSession {
+              public_key: session_key,
+            }),
+          )
+          .await
         }
         Err(e) => Err(
           anyhow!("Unparseable read request: {e}")
@@ -491,8 +528,18 @@ async fn handle_request(
       },
       Channel::Write => match serde_json::from_value(request) {
         Ok(request) => {
-          crate::api::write::dispatch(request, client, ip, None, None)
-            .await
+          // The tunneled request authenticates as the session's key.
+          crate::api::write::dispatch(
+            request,
+            client,
+            ip,
+            None,
+            None,
+            Some(DeviceSession {
+              public_key: session_key,
+            }),
+          )
+          .await
         }
         Err(e) => Err(
           anyhow!("Unparseable write request: {e}")

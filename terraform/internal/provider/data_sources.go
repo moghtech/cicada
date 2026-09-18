@@ -404,7 +404,7 @@ func newDeviceDataSource() datasource.DataSource { return &deviceDataSource{} }
 type deviceDataSourceModel struct {
 	Id               types.String `tfsdk:"id"`
 	Name             types.String `tfsdk:"name"`
-	PublicKey        types.String `tfsdk:"public_key"`
+	PublicKeys       types.Set    `tfsdk:"public_keys"`
 	Enabled          types.Bool   `tfsdk:"enabled"`
 	Groups           types.Set    `tfsdk:"groups"`
 	CidrWhitelist    types.Set    `tfsdk:"cidr_whitelist"`
@@ -425,7 +425,7 @@ func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 		Attributes: map[string]schema.Attribute{
 			"id":                schema.StringAttribute{MarkdownDescription: "The device id (`dev_...`).", Required: true},
 			"name":              computedString("The device name."),
-			"public_key":        computedString("The device public key."),
+			"public_keys":       computedStringSet("The device public keys, any of which authenticates it."),
 			"enabled":           computedBool("Whether the device has access."),
 			"groups":            computedStringSet("The groups the device belongs to."),
 			"cidr_whitelist":    computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the device's requests; empty allows all ips."),
@@ -451,7 +451,7 @@ func (d *deviceDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	}
 	m.Id = types.StringValue(device.Id)
 	m.Name = types.StringValue(device.Name)
-	m.PublicKey = types.StringValue(device.PublicKey)
+	m.PublicKeys = stringSetValue(ctx, device.PublicKeyStrings(), &res.Diagnostics)
 	m.Enabled = types.BoolValue(device.Enabled)
 	m.Groups = stringSetValue(ctx, device.Groups, &res.Diagnostics)
 	m.CidrWhitelist = stringSetValue(ctx, device.CidrWhitelist, &res.Diagnostics)

@@ -53,7 +53,7 @@ use ulid::Ulid;
 use crate::{
   auth::{
     CicadaAuthImpl,
-    middleware::{Client, get_client_from_auth},
+    middleware::{Authenticated, Client, get_client_from_auth},
     token::{
       TOKEN_PREFIX, TokenSession, mint_api_token, renew_api_token,
       resolve_api_token, revoke_api_token,
@@ -332,7 +332,7 @@ async fn static_credential_client(
     return Ok(Client::User(user));
   }
 
-  let (client, _) = get_client_from_auth(
+  let Authenticated { client, .. } = get_client_from_auth(
     RequestAuthentication::ApiKey { key, secret },
     ip,
     true,

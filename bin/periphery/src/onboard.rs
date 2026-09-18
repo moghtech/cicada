@@ -1,4 +1,7 @@
-use std::time::Duration;
+use std::{
+  sync::{Arc, RwLock},
+  time::Duration,
+};
 
 use anyhow::{Context as _, anyhow};
 use cicada_client::{
@@ -11,12 +14,32 @@ use crate::config::{
   core_public_key, periphery_config, periphery_keys,
 };
 
+/// The underlying signed HTTP client: connection bootstrap (public
+/// key fetch, the websocket upgrade), onboarding, and the request
+/// path of `transport=http` mounts. A key rotation swaps it for a
+/// client signing with the new key ([swap_cicada]); callers take
+/// the current one per request ([try_cicada]).
+static CICADA: RwLock<Option<Arc<CicadaClient>>> = RwLock::new(None);
+
+fn cicada() -> Option<Arc<CicadaClient>> {
+  CICADA.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Replaces the client: from here every http request (and the next
+/// websocket upgrade) signs with the new client's key.
+pub fn swap_cicada(cicada: CicadaClient) -> Arc<CicadaClient> {
+  let cicada = Arc::new(cicada);
+  *CICADA.write().unwrap_or_else(|e| e.into_inner()) =
+    Some(cicada.clone());
+  cicada
+}
+
 /// Initializes the Cicada client on first call. Building it fetches
 /// Core's public key when `core_public_key` is not configured, so this
 /// fails while Core is unreachable and the caller should retry.
 /// Blocking (the key fetch is a blocking HTTP request).
-pub fn try_cicada() -> anyhow::Result<&'static CicadaClient> {
-  if let Some(cicada) = crate::CICADA.get() {
+pub fn try_cicada() -> anyhow::Result<Arc<CicadaClient>> {
+  if let Some(cicada) = cicada() {
     return Ok(cicada);
   }
   let config = periphery_config();
@@ -32,7 +55,15 @@ pub fn try_cicada() -> anyhow::Result<&'static CicadaClient> {
   .context("Failed to build Cicada client")?;
   // A concurrent initializer may have won, in which case
   // this client is simply dropped in favor of the stored one.
-  Ok(crate::CICADA.get_or_init(|| cicada))
+  let mut slot = CICADA.write().unwrap_or_else(|e| e.into_inner());
+  Ok(match &*slot {
+    Some(stored) => stored.clone(),
+    None => {
+      let cicada = Arc::new(cicada);
+      *slot = Some(cicada.clone());
+      cicada
+    }
+  })
 }
 
 /// The HTTP client every periphery request (that is not tunneled
@@ -155,7 +186,9 @@ pub fn onboard_device() -> anyhow::Result<()> {
   match onboarding_client.write(CreateDevice {
     name: config.device_name.clone(),
     enabled: true,
-    public_key: periphery_keys().load().public.clone().into_inner(),
+    public_keys: vec![
+      periphery_keys().load().public.clone().into_inner(),
+    ],
     groups: Vec::new(),
     // Empty inherits the onboarding key's whitelist on Core.
     cidr_whitelist: config.device_cidr_whitelist.clone(),

@@ -18,6 +18,7 @@ export type ReadResponses = {
   // ==== DEVICE ====
   ListDevices: Types.ListDevicesResponse;
   GetDevice: Types.GetDeviceResponse;
+  GetDevicePublicKeyInfo: Types.GetDevicePublicKeyInfoResponse;
 
   // ==== ONBOARDING KEY ====
   ListOnboardingKeys: Types.ListOnboardingKeysResponse;
@@ -106,6 +107,8 @@ export type WriteResponses = {
   // ==== DEVICE ====
   CreateDevice: Types.CreateDeviceResponse;
   UpdateDevice: Types.UpdateDeviceResponse;
+  AddDevicePublicKey: Types.AddDevicePublicKeyResponse;
+  RetireOtherDevicePublicKeys: Types.RetireOtherDevicePublicKeysResponse;
   DeleteDevice: Types.DeleteDeviceResponse;
   BatchDeleteDevices: Types.BatchDeleteDevicesResponse;
   SendDeviceCommand: Types.SendDeviceCommandResponse;

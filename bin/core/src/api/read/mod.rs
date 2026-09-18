@@ -15,7 +15,10 @@ use crate::config::{core_config, core_keys};
 use crate::{
   api::Variant,
   api::audit::{self, AuditTarget, NodeLocator},
-  auth::{middleware::Client, token::TokenSession},
+  auth::{
+    middleware::{Client, DeviceSession},
+    token::TokenSession,
+  },
   db::query::user::get_user,
 };
 
@@ -46,6 +49,10 @@ pub struct ReadArgs {
   /// The token session when the request authenticated with a
   /// short lived api token ([GetApiTokenInfo] reads it).
   pub(crate) token: Option<TokenSession>,
+  /// The key a device request was signed with (the http signature,
+  /// or the websocket session's key for tunneled requests), see
+  /// [GetDevicePublicKeyInfo].
+  pub(crate) device_key: Option<DeviceSession>,
 }
 
 /// The sort for a listing whose rows are redacted for non admins:
@@ -91,6 +98,7 @@ pub(crate) enum ReadRequest {
   // ==== DEVICE ====
   ListDevices(ListDevices),
   GetDevice(GetDevice),
+  GetDevicePublicKeyInfo(GetDevicePublicKeyInfo),
 
   // ==== ONBOARDING KEY ====
   ListOnboardingKeys(ListOnboardingKeys),
@@ -198,6 +206,7 @@ impl ReadRequest {
       | GetUser(_)
       | ListDevices(_)
       | GetDevice(_)
+      | GetDevicePublicKeyInfo(_)
       | ListOnboardingKeys(_)
       | GetOnboardingKey(_)
       | ListPolicies(_)
@@ -310,6 +319,7 @@ pub fn router() -> Router {
 async fn variant_handler(
   client: Extension<Client>,
   token: Option<Extension<TokenSession>>,
+  device_key: Option<Extension<DeviceSession>>,
   headers: axum::http::HeaderMap,
   Path(Variant { variant }): Path<Variant>,
   Json(params): Json<serde_json::Value>,
@@ -318,12 +328,13 @@ async fn variant_handler(
     "type": variant,
     "params": params,
   }))?;
-  handler(client, token, headers, Json(req)).await
+  handler(client, token, device_key, headers, Json(req)).await
 }
 
 async fn handler(
   Extension(client): Extension<Client>,
   token: Option<Extension<TokenSession>>,
+  device_key: Option<Extension<DeviceSession>>,
   headers: axum::http::HeaderMap,
   Json(request): Json<ReadRequest>,
 ) -> mogh_error::Result<axum::response::Response> {
@@ -341,9 +352,14 @@ async fn handler(
       )
     },
   );
-  dispatch(request, client, token.map(|Extension(token)| token))
-    .instrument(span)
-    .await
+  dispatch(
+    request,
+    client,
+    token.map(|Extension(token)| token),
+    device_key.map(|Extension(device_key)| device_key),
+  )
+  .instrument(span)
+  .await
 }
 
 /// Transport-agnostic read dispatch: auditing and resolution for
@@ -353,6 +369,7 @@ pub(crate) async fn dispatch(
   request: ReadRequest,
   client: Client,
   token: Option<TokenSession>,
+  device_key: Option<DeviceSession>,
 ) -> mogh_error::Result<axum::response::Response> {
   // Onboarding keys can't be used to directly access read api.
   client.not_onboarding_key()?;
@@ -367,6 +384,7 @@ pub(crate) async fn dispatch(
     .resolve(&ReadArgs {
       client: client.clone(),
       token,
+      device_key,
     })
     .await;
 

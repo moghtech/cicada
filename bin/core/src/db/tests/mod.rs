@@ -194,6 +194,7 @@ fn write_args(
     ip: TEST_IP,
     api_key: None,
     token: None,
+    device_key: None,
   }
 }
 
@@ -204,6 +205,7 @@ fn read_args(
   crate::api::ReadArgs {
     client,
     token: None,
+    device_key: None,
   }
 }
 
@@ -322,6 +324,7 @@ async fn full_db_suite(pool: PgPool) {
   filesystem_key_rotation_suite(&encryption_key).await;
   environments_suite(&encryption_key).await;
   devices_suite().await;
+  device_keys_suite().await;
   archive_suite().await;
   policies_suite(&filesystem).await;
   groups_suite().await;

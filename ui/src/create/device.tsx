@@ -75,7 +75,12 @@ function CreateDeviceForm({ close }: { close: () => void }) {
       gap="md"
       onClick={(e) => e.stopPropagation()}
       renderRoot={(props) => (
-        <form {...props} onSubmit={form.onSubmit((form) => mutate(form))} />
+        <form
+          {...props}
+          onSubmit={form.onSubmit(({ public_key, ...form }) =>
+            mutate({ ...form, public_keys: [public_key] }),
+          )}
+        />
       )}
     >
       <TextInput
@@ -88,6 +93,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
       <TextInput
         {...form.getInputProps("public_key")}
         label="Public Key"
+        description="More keys can be added on the device page."
         placeholder="Enter key"
         key={form.key("public_key")}
       />

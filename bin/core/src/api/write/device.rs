@@ -1,11 +1,14 @@
 use cicada_client::api::write::{
-  BatchDeleteDevices, CreateDevice, DeleteDevice, SendDeviceCommand,
-  SendDeviceCommandResponse, UpdateDevice,
+  AddDevicePublicKey, BatchDeleteDevices, CreateDevice, DeleteDevice,
+  RetireOtherDevicePublicKeys, RetireOtherDevicePublicKeysResponse,
+  SendDeviceCommand, SendDeviceCommandResponse, UpdateDevice,
 };
 use cicada_client::api::ws::{CoreWsFrame, WsCommand};
+use cicada_client::entities::device::DeviceRecord;
 use mogh_auth_server::middleware::check_cidr_whitelist;
 use mogh_error::{
-  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
 };
 use mogh_resolver::Resolve;
 
@@ -101,8 +104,9 @@ impl Resolve<WriteArgs> for UpdateDevice {
     }
     let device = query::device::update_device(self).await?;
     // Any update can affect the session (enabled, groups → policy
-    // resolution): kick the live connection so the reconnect
-    // re-authenticates against the fresh row.
+    // resolution, the key it was signed with): kick the live
+    // connection so the reconnect re-authenticates against the
+    // fresh row.
     registry::kick(&device.id.0, "device updated");
     Ok(device)
   }
@@ -183,5 +187,81 @@ impl Resolve<WriteArgs> for SendDeviceCommand {
       None => false,
     };
     Ok(SendDeviceCommandResponse { delivered })
+  }
+}
+
+//
+
+/// The device self-ops act on the device the request authenticated
+/// as: no id is taken, so a device (or whoever holds one of its
+/// keys) can never touch another device's keys. Admins manage a
+/// device's keys through [UpdateDevice].
+fn own_device(client: &Client) -> mogh_error::Result<&DeviceRecord> {
+  match client {
+    Client::Device(device) => Ok(device),
+    _ => Err(
+      anyhow!(
+        "This method is only for device clients (admins set a \
+        device's public keys with UpdateDevice)"
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    ),
+  }
+}
+
+impl Resolve<WriteArgs> for AddDevicePublicKey {
+  #[instrument(
+    "AddDevicePublicKey",
+    skip_all,
+    fields(operator = %client, public_key = self.public_key)
+  )]
+  async fn resolve(
+    self,
+    WriteArgs { client, .. }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let device = own_device(client)?;
+    // Adding a key changes nothing for the live session (it keeps
+    // its own key), so no kick: the rotation must not drop the
+    // mounts' connection before the new key is even in use.
+    query::device::add_device_public_key(&device.id, &self.public_key)
+      .await
+  }
+}
+
+impl Resolve<WriteArgs> for RetireOtherDevicePublicKeys {
+  #[instrument(
+    "RetireOtherDevicePublicKeys",
+    skip_all,
+    fields(operator = %client)
+  )]
+  async fn resolve(
+    self,
+    WriteArgs {
+      client, device_key, ..
+    }: &WriteArgs,
+  ) -> Result<Self::Response, Self::Error> {
+    let device = own_device(client)?;
+    // The key that signed this request is the one kept (for a
+    // websocket-tunneled request: the session's key, which is why a
+    // rotation sends this over plain http under its new key).
+    let keep = &device_key
+      .as_ref()
+      .context("Device request without its signing key")?
+      .public_key;
+    let retired = query::device::retire_other_device_public_keys(
+      &device.id, keep,
+    )
+    .await?;
+    // Only a session admitted under a retired key: the rotating
+    // periphery's own socket (which reconnects under the new key),
+    // or one opened with a key someone else added.
+    for key in &retired {
+      registry::kick_key(
+        &device.id.0,
+        &key.public_key,
+        "device public key removed",
+      );
+    }
+    Ok(RetireOtherDevicePublicKeysResponse { retired })
   }
 }

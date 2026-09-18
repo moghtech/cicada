@@ -13,6 +13,8 @@ use crate::api::write;
     // DEVICE
     write::create_device,
     write::update_device,
+    write::add_device_public_key,
+    write::retire_other_device_public_keys,
     write::delete_device,
     write::batch_delete_devices,
     write::send_device_command,

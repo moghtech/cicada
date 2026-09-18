@@ -225,4 +225,13 @@ pub enum ChangeEvent {
 pub enum DeviceCommand {
   /// Sync every mount now, bypassing change detection gates.
   ForceSync {},
+  /// Rotate the device's key pair now: the periphery generates a
+  /// new pair, registers its public key ([AddDevicePublicKey]),
+  /// switches to it, and retires every other key of the device
+  /// ([RetireOtherDevicePublicKeys]). Skipped (logged) by a
+  /// periphery whose private key is not a writable file.
+  ///
+  /// [AddDevicePublicKey]: crate::api::write::AddDevicePublicKey
+  /// [RetireOtherDevicePublicKeys]: crate::api::write::RetireOtherDevicePublicKeys
+  RotateKey {},
 }

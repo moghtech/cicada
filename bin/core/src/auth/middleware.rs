@@ -28,6 +28,38 @@ pub struct ApiKeySession {
   pub id: ApiKeyId,
 }
 
+/// The key a device request was signed with: one of the device's
+/// [public_keys](cicada_client::entities::device::DeviceRecord::public_keys).
+/// A websocket session is admitted under one key and stands only
+/// while the device still has it;
+/// [RetireOtherDevicePublicKeys](cicada_client::api::write::RetireOtherDevicePublicKeys)
+/// keeps the key its own request authenticated with and removes
+/// the rest.
+#[derive(Clone)]
+pub struct DeviceSession {
+  pub public_key: String,
+}
+
+/// What a request's credentials resolved to, see
+/// [get_client_from_auth].
+pub struct Authenticated {
+  pub client: Client,
+  /// The api key behind api key credentials.
+  pub api_key: Option<ApiKeySession>,
+  /// The key a device request was signed with.
+  pub device_key: Option<DeviceSession>,
+}
+
+impl Authenticated {
+  fn client(client: Client) -> Self {
+    Self {
+      client,
+      api_key: None,
+      device_key: None,
+    }
+  }
+}
+
 #[derive(Clone)]
 pub enum Client {
   /// The user
@@ -163,7 +195,8 @@ impl std::fmt::Display for Client {
 }
 
 /// The [Client] for the request's authentication, plus the
-/// [ApiKeySession] when it authenticated with api key credentials.
+/// [ApiKeySession] when it authenticated with api key credentials
+/// and the [DeviceSession] when a device signed it.
 ///
 /// `ip` is the client request ip (the `RequestIp` extractor, which
 /// believes forwarding headers only from the configured trusted
@@ -175,7 +208,7 @@ pub async fn get_client_from_auth(
   ip: IpAddr,
   require_user_enabled: bool,
   headers: &HeaderMap,
-) -> mogh_error::Result<(Client, Option<ApiKeySession>)> {
+) -> mogh_error::Result<Authenticated> {
   match auth {
     RequestAuthentication::Jwt(jwt) => {
       let user_id = get_jwt_user_id(&CicadaAuthImpl, &jwt)?;
@@ -184,7 +217,7 @@ pub async fn get_client_from_auth(
         .map_err(deleted_user_unauthorized)?;
       check_cidr_whitelist(ip, &user.cidr_whitelist)?;
       if !require_user_enabled || user.enabled {
-        Ok((Client::User(user), None))
+        Ok(Authenticated::client(Client::User(user)))
       } else {
         Err(
           anyhow!("Invalid client credentials")
@@ -198,7 +231,11 @@ pub async fn get_client_from_auth(
       let user = query::user::get_user_entity(key.user.0).await?;
       check_cidr_whitelist(ip, &user.cidr_whitelist)?;
       if !require_user_enabled || user.enabled {
-        Ok((Client::User(user), Some(ApiKeySession { id: key.id })))
+        Ok(Authenticated {
+          client: Client::User(user),
+          api_key: Some(ApiKeySession { id: key.id }),
+          device_key: None,
+        })
       } else {
         Err(
           anyhow!("Invalid client credentials")
@@ -232,11 +269,12 @@ pub async fn get_client_from_auth(
           // UNAUTHORIZED so a not yet onboarded periphery knows to
           // attempt onboarding rather than treating it as a Core
           // failure.
-          let device =
-            query::device::find_device_with_public_key(public_key)
-              .await?
-              .context("Invalid client credentials")
-              .status_code(StatusCode::UNAUTHORIZED)?;
+          let device = query::device::find_device_with_public_key(
+            public_key.clone(),
+          )
+          .await?
+          .context("Invalid client credentials")
+          .status_code(StatusCode::UNAUTHORIZED)?;
           // FORBIDDEN like the disabled case below: the device is
           // known, re-onboarding cannot help.
           check_cidr_whitelist(ip, &device.cidr_whitelist)?;
@@ -244,7 +282,11 @@ pub async fn get_client_from_auth(
             // Devices syncing over plain http have no websocket
             // feeding last_seen: record it here (throttled).
             crate::ws::registry::note_device_seen(&device);
-            Ok((Client::Device(device), None))
+            Ok(Authenticated {
+              client: Client::Device(device),
+              api_key: None,
+              device_key: Some(DeviceSession { public_key }),
+            })
           } else {
             // FORBIDDEN, distinct from the 401 above: the device
             // is known, so onboarding (CreateDevice) cannot help —
@@ -282,7 +324,9 @@ pub async fn get_client_from_auth(
             );
           }
 
-          Ok((Client::OnboardingKey(onboarding_key), None))
+          Ok(Authenticated::client(Client::OnboardingKey(
+            onboarding_key,
+          )))
         }
       }
     }

@@ -12,9 +12,12 @@ pub struct DeviceRecord {
   pub id: DeviceId,
   /// The name of the Device
   pub name: String,
-  /// The device public key.
-  /// This is used to authenticate device requests.
-  pub public_key: String,
+  /// The device public keys. A request signed by any of them
+  /// authenticates as this device. More than one exists while a
+  /// key rotation is in flight (the periphery registers its new
+  /// key before retiring the old one), or when an admin staged a
+  /// replacement key.
+  pub public_keys: Vec<DevicePublicKey>,
   /// Whether device is enabled.
   /// Disabled devices cannot access any files.
   pub enabled: bool,
@@ -81,4 +84,17 @@ pub enum DeviceSortBy {
   CreatedAt,
   /// Sort by last update time, most recent first.
   UpdatedAt,
+}
+
+/// One of a device's public keys, see [DeviceRecord::public_keys].
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct DevicePublicKey {
+  /// The public key (SPKI, base64: the form the onboarding key and
+  /// device pages show, and the one signed requests resolve to).
+  pub public_key: String,
+  /// When the key was added to the device, as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub created_at: Iso8601Timestamp,
 }

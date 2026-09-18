@@ -371,6 +371,7 @@ pub(super) async fn token_auth_suite() {
       client: client.clone(),
       api_key: Some(ApiKeySession { id: key.id.clone() }),
       token: None,
+      device_key: None,
       ip: TEST_IP,
     };
     // Any other auth kind cannot mint.
@@ -396,12 +397,14 @@ pub(super) async fn token_auth_suite() {
       client: client.clone(),
       api_key: None,
       token: Some(session.clone()),
+      device_key: None,
       ip: TEST_IP,
     };
     let info = GetApiTokenInfo {}
       .resolve(&ReadArgs {
         client: client.clone(),
         token: Some(session.clone()),
+        device_key: None,
       })
       .await
       .unwrap();

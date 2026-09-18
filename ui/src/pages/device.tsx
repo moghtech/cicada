@@ -6,10 +6,20 @@ import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Button, Group, Text } from "@mantine/core";
+import {
+  ActionIcon,
+  Badge,
+  Button,
+  Group,
+  Stack,
+  Text,
+  TextInput,
+  Tooltip,
+} from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
-import { Cable, RefreshCw } from "lucide-react";
+import { Types } from "cicada_client";
+import { Cable, KeyRound, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
   Config,
   ConfigItem,
@@ -69,6 +79,23 @@ export default function DevicePage() {
             : "The device is not connected, the command was not delivered.",
           color: delivered ? "green" : "yellow",
         });
+      },
+    },
+  );
+
+  const { mutate: rotateKey, isPending: rotateKeyPending } = useWrite(
+    "SendDeviceCommand",
+    {
+      onSuccess: ({ delivered }) => {
+        notifications.show({
+          message: delivered
+            ? "Rotation requested: the device generates a new key pair, registers it, and retires the old key (skipped if its private key is not a writable file)."
+            : "The device is not connected, the command was not delivered.",
+          color: delivered ? "green" : "yellow",
+        });
+        if (delivered) {
+          setTimeout(() => inv(["GetDevice"], ["ListDevices"]), 3000);
+        }
       },
     },
   );
@@ -138,6 +165,21 @@ export default function DevicePage() {
                 }
               >
                 Force sync
+              </Button>
+              <Button
+                variant="default"
+                size="xs"
+                leftSection={<KeyRound size="1rem" />}
+                disabled={!device.connected}
+                loading={rotateKeyPending}
+                onClick={() =>
+                  rotateKey({
+                    device: device.id,
+                    command: { type: "RotateKey", params: {} },
+                  })
+                }
+              >
+                Rotate key
               </Button>
             </Group>
             {device.connected && device.mounts && device.mounts.length > 0 && (
@@ -216,7 +258,10 @@ export default function DevicePage() {
           <Config
             title="Config"
             icon={<ICONS.Config size="1.2rem" />}
-            original={device}
+            original={{
+              ...device,
+              public_keys: device.public_keys.map((key) => key.public_key),
+            }}
             update={update}
             setUpdate={setUpdate}
             onSave={() => updateDevice({ id: device.id, ...update })}
@@ -251,6 +296,24 @@ export default function DevicePage() {
                   },
                 },
                 {
+                  label: "Public keys",
+                  labelHidden: true,
+                  fields: {
+                    public_keys: (public_keys, set) => (
+                      <ConfigItem
+                        label="Public keys"
+                        description="A request signed with any of these keys is this device. More than one may exist while the device rotates its key pair, or when a replacement key is staged here. A rotation keeps only the device's new key."
+                      >
+                        <PublicKeysInput
+                          value={public_keys}
+                          added={device.public_keys}
+                          onChange={(public_keys) => set({ public_keys })}
+                        />
+                      </ConfigItem>
+                    ),
+                  },
+                },
+                {
                   label: "Source IPs",
                   labelHidden: true,
                   fields: {
@@ -268,16 +331,6 @@ export default function DevicePage() {
                     ),
                   },
                 },
-                {
-                  label: "Public Key",
-                  labelHidden: true,
-                  fields: {
-                    public_key: {
-                      description:
-                        "Set the device public key. Devices sign requests using their configured key-pair.",
-                    },
-                  },
-                },
               ],
             }}
           />
@@ -286,5 +339,72 @@ export default function DevicePage() {
         </EntityPage>
       )}
     </PageGuard>
+  );
+}
+
+/** The device's public keys: any of them authenticates it. The
+ * list is edited as a whole (UpdateDevice replaces it), so the
+ * Config save applies the adds and removes together. Keys kept
+ * keep their `created_at`, shown under the ones already on the
+ * device. */
+function PublicKeysInput({
+  value,
+  added,
+  onChange,
+}: {
+  value: string[];
+  added: Types.DevicePublicKey[];
+  onChange: (public_keys: string[]) => void;
+}) {
+  return (
+    <Stack gap="md" w={{ base: "100%", md: 580 }}>
+      {value.map((key, i) => {
+        const added_at = added.find((k) => k.public_key === key)?.created_at;
+        return (
+          <TextInput
+            key={i}
+            value={key}
+            placeholder="Enter public key"
+            ff="monospace"
+            description={
+              added_at && `Added ${new Date(added_at).toLocaleString()}`
+            }
+            inputWrapperOrder={["input", "description"]}
+            onChange={(e) =>
+              onChange(
+                value.map((k, index) => (index === i ? e.target.value : k)),
+              )
+            }
+            rightSection={
+              <Tooltip
+                label={
+                  value.length === 1
+                    ? "A device must have at least one key"
+                    : "Remove this key"
+                }
+              >
+                <ActionIcon
+                  variant="subtle"
+                  color="red"
+                  disabled={value.length === 1}
+                  onClick={() =>
+                    onChange(value.filter((_, index) => index !== i))
+                  }
+                >
+                  <Trash2 size="1rem" />
+                </ActionIcon>
+              </Tooltip>
+            }
+          />
+        );
+      })}
+      <Button
+        variant="default"
+        leftSection={<Plus size="1rem" />}
+        onClick={() => onChange([...value, ""])}
+      >
+        Add key
+      </Button>
+    </Stack>
   );
 }

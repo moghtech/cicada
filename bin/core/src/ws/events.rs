@@ -203,6 +203,8 @@ pub async fn change_events(
     | BatchDeleteUsers(_)
     | CreateDevice(_)
     | UpdateDevice(_)
+    | AddDevicePublicKey(_)
+    | RetireOtherDevicePublicKeys(_)
     | DeleteDevice(_)
     | BatchDeleteDevices(_)
     | SendDeviceCommand(_)

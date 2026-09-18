@@ -441,7 +441,7 @@ pub(super) async fn resolver_guards_suite() {
   let device = query::device::create_device(
     cicada_client::api::write::CreateDevice {
       name: String::from("guard-device"),
-      public_key: String::from("guard-device-pk"),
+      public_keys: vec![String::from("guard-device-pk")],
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
@@ -454,6 +454,7 @@ pub(super) async fn resolver_guards_suite() {
       let (outbound, rx) = tokio::sync::mpsc::channel(8);
       let conn = DeviceConnection::new(
         device.clone(),
+        String::from("guard-device-pk"),
         None,
         TEST_IP,
         String::from("9.9.9"),
@@ -474,7 +475,7 @@ pub(super) async fn resolver_guards_suite() {
     UpdateDevice {
       id: device.id.clone(),
       name: Some(String::from("guard-device-renamed")),
-      public_key: None,
+      public_keys: None,
       enabled: None,
       groups: None,
       cidr_whitelist: None,
@@ -865,6 +866,7 @@ pub(super) async fn resolver_guards_suite() {
       TEST_IP,
       None,
       None,
+      None,
     )
     .await
   };
@@ -893,7 +895,7 @@ pub(super) async fn resolver_guards_suite() {
   dispatch(WriteRequest::CreateDevice(
     cicada_client::api::write::CreateDevice {
       name: String::from("guard-onboarded-device"),
-      public_key: String::from("guard-onboarded-device-pk"),
+      public_keys: vec![String::from("guard-onboarded-device-pk")],
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
@@ -977,6 +979,7 @@ pub(super) async fn resolver_guards_suite() {
     .resolve(&crate::api::ReadArgs {
       client: admin.clone(),
       token: Some(session.clone()),
+      device_key: None,
     })
     .await
     .unwrap();

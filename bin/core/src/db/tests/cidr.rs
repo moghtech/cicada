@@ -23,7 +23,7 @@ pub(super) async fn cidr_whitelist_suite() {
 
   use crate::auth::{
     CicadaAuthImpl,
-    middleware::{Client, get_client_from_auth},
+    middleware::{Authenticated, Client, get_client_from_auth},
     token::{mint_api_token, resolve_api_token},
   };
 
@@ -85,7 +85,11 @@ pub(super) async fn cidr_whitelist_suite() {
   // Inside the user's whitelist, also as an IPv4-mapped IPv6
   // address.
   for ip in [INSIDE, NEIGHBOR, MAPPED] {
-    let (client, session) = resolve(ip).await.unwrap();
+    let Authenticated {
+      client,
+      api_key: session,
+      ..
+    } = resolve(ip).await.unwrap();
     assert!(matches!(client, Client::User(u) if u.id.0 == user.id.0));
     assert!(session.is_some());
   }
@@ -113,7 +117,11 @@ pub(super) async fn cidr_whitelist_suite() {
       &headers,
     )
   };
-  let (client, session) = resolve_jwt(INSIDE).await.unwrap();
+  let Authenticated {
+    client,
+    api_key: session,
+    ..
+  } = resolve_jwt(INSIDE).await.unwrap();
   assert!(matches!(client, Client::User(u) if u.id.0 == user.id.0));
   assert!(session.is_none(), "a jwt carries no api key session");
   assert!(resolve_jwt(MAPPED).await.is_ok());
@@ -156,7 +164,7 @@ pub(super) async fn cidr_whitelist_suite() {
   unauthorized(resolve_jwt(INSIDE).await, "jwt, disabled user");
   // Outside the whitelist is checked first: 403 even when disabled.
   forbidden(resolve_jwt(OUTSIDE).await, "jwt, disabled user outside");
-  let (client, _) = get_client_from_auth(
+  let Authenticated { client, .. } = get_client_from_auth(
     RequestAuthentication::Jwt(jwt.clone()),
     INSIDE,
     false,
@@ -266,7 +274,7 @@ pub(super) async fn cidr_whitelist_suite() {
 
   let device = query::device::create_device(CreateDevice {
     name: String::from("cidr-device"),
-    public_key: String::from("cidr-device-pk"),
+    public_keys: vec![String::from("cidr-device-pk")],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: vec![String::from("192.168.0.0/16")],
@@ -279,14 +287,16 @@ pub(super) async fn cidr_whitelist_suite() {
     .insert("x-api-type", HeaderValue::from_static("Device"));
   let resolve_device = |ip| {
     get_client_from_auth(
-      RequestAuthentication::PublicKey(device.public_key.clone()),
+      RequestAuthentication::PublicKey(
+        device.public_keys[0].public_key.clone(),
+      ),
       ip,
       true,
       &device_headers,
     )
   };
   let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
-  let (client, _) = resolve_device(lan).await.unwrap();
+  let client = resolve_device(lan).await.unwrap().client;
   assert!(
     matches!(client, Client::Device(d) if d.id.0 == device.id.0)
   );
@@ -297,7 +307,7 @@ pub(super) async fn cidr_whitelist_suite() {
   query::device::update_device(UpdateDevice {
     id: device.id.clone(),
     name: None,
-    public_key: None,
+    public_keys: None,
     enabled: None,
     groups: None,
     cidr_whitelist: Some(Vec::new()),
@@ -334,7 +344,8 @@ pub(super) async fn cidr_whitelist_suite() {
       &onboarding_headers,
     )
   };
-  let (client, _) = resolve_onboarding(lan).await.unwrap();
+  let Authenticated { client, .. } =
+    resolve_onboarding(lan).await.unwrap();
   assert!(
     matches!(client, Client::OnboardingKey(k) if k.id.0 == onboarding_key.id.0)
   );
@@ -345,7 +356,8 @@ pub(super) async fn cidr_whitelist_suite() {
   // A device registered through the key inherits its whitelist
   // when it declares none (groups are always the key's), and keeps
   // its own (`device_cidr_whitelist` on the periphery) otherwise.
-  let (onboarding_client, _) = resolve_onboarding(lan).await.unwrap();
+  let onboarding_client =
+    resolve_onboarding(lan).await.unwrap().client;
   // Args carry the ip the key authenticated from (the auth path
   // already checked it against the key's list), like the handler.
   let wargs_onboarding = crate::api::write::WriteArgs {
@@ -353,10 +365,11 @@ pub(super) async fn cidr_whitelist_suite() {
     ip: lan,
     api_key: None,
     token: None,
+    device_key: None,
   };
   let onboarded = CreateDevice {
     name: String::from("cidr-onboarded-device"),
-    public_key: String::from("cidr-onboarded-device-pk"),
+    public_keys: vec![String::from("cidr-onboarded-device-pk")],
     enabled: true,
     groups: vec![String::from("not-the-keys-groups")],
     cidr_whitelist: Vec::new(),
@@ -368,7 +381,7 @@ pub(super) async fn cidr_whitelist_suite() {
   assert!(onboarded.groups.is_empty());
   let onboarded = CreateDevice {
     name: String::from("cidr-onboarded-device-own"),
-    public_key: String::from("cidr-onboarded-device-own-pk"),
+    public_keys: vec![String::from("cidr-onboarded-device-own-pk")],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: vec![String::from(" 192.168.1.0/24 ")],
@@ -380,7 +393,7 @@ pub(super) async fn cidr_whitelist_suite() {
   bad_request(
     CreateDevice {
       name: String::from("cidr-onboarded-device-bad"),
-      public_key: String::from("cidr-onboarded-device-bad-pk"),
+      public_keys: vec![String::from("cidr-onboarded-device-bad-pk")],
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: vec![String::from("nope")],
@@ -395,7 +408,9 @@ pub(super) async fn cidr_whitelist_suite() {
   bad_request(
     CreateDevice {
       name: String::from("cidr-onboarded-device-locked"),
-      public_key: String::from("cidr-onboarded-device-locked-pk"),
+      public_keys: vec![String::from(
+        "cidr-onboarded-device-locked-pk",
+      )],
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: vec![String::from("10.0.0.0/8")],
@@ -431,7 +446,7 @@ pub(super) async fn cidr_whitelist_suite() {
   let device = UpdateDevice {
     id: device.id.clone(),
     name: None,
-    public_key: None,
+    public_keys: None,
     enabled: None,
     groups: None,
     cidr_whitelist: Some(vec![
@@ -463,7 +478,7 @@ pub(super) async fn cidr_whitelist_suite() {
   let device = UpdateDevice {
     id: device.id.clone(),
     name: None,
-    public_key: None,
+    public_keys: None,
     enabled: None,
     groups: None,
     cidr_whitelist: Some(vec![
@@ -481,7 +496,7 @@ pub(super) async fn cidr_whitelist_suite() {
       UpdateDevice {
         id: device.id.clone(),
         name: None,
-        public_key: None,
+        public_keys: None,
         enabled: None,
         groups: None,
         cidr_whitelist: Some(vec![String::from(invalid)]),
@@ -493,7 +508,7 @@ pub(super) async fn cidr_whitelist_suite() {
     bad_request(
       CreateDevice {
         name: String::from("cidr-device-invalid"),
-        public_key: String::from("cidr-device-invalid-pk"),
+        public_keys: vec![String::from("cidr-device-invalid-pk")],
         enabled: true,
         groups: Vec::new(),
         cidr_whitelist: vec![String::from(invalid)],
@@ -612,7 +627,7 @@ pub(super) async fn cidr_whitelist_suite() {
   // refuses that, and only for onboarding key clients.
   let elsewhere = CreateDevice {
     name: String::from("cidr-device-elsewhere"),
-    public_key: String::from("cidr-device-elsewhere-pk"),
+    public_keys: vec![String::from("cidr-device-elsewhere-pk")],
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: vec![String::from("192.168.5.0/24")],
@@ -624,7 +639,9 @@ pub(super) async fn cidr_whitelist_suite() {
   // ...and the created device really is locked to that range.
   assert!(
     get_client_from_auth(
-      RequestAuthentication::PublicKey(elsewhere.public_key.clone()),
+      RequestAuthentication::PublicKey(
+        elsewhere.public_keys[0].public_key.clone()
+      ),
       IpAddr::V4(Ipv4Addr::new(192, 168, 5, 5)),
       true,
       &device_headers,
@@ -634,7 +651,9 @@ pub(super) async fn cidr_whitelist_suite() {
   );
   forbidden(
     get_client_from_auth(
-      RequestAuthentication::PublicKey(elsewhere.public_key.clone()),
+      RequestAuthentication::PublicKey(
+        elsewhere.public_keys[0].public_key.clone(),
+      ),
       TEST_IP,
       true,
       &device_headers,

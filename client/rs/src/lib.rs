@@ -63,6 +63,26 @@ pub struct CicadaClient {
 }
 
 impl CicadaClient {
+  /// The same client (address, client type, Core public key, http
+  /// client) signing with another private key: a periphery key
+  /// rotation probes and then adopts its new key this way, without
+  /// fetching Core's public key again.
+  pub fn with_private_key(
+    &self,
+    private_key: &Pkcs8PrivateKey,
+  ) -> anyhow::Result<CicadaClient> {
+    Ok(CicadaClient {
+      reqwest: self.reqwest.clone(),
+      address: self.address.clone(),
+      auth_address: self.auth_address.clone(),
+      client_type: self.client_type,
+      private_key: Pkcs8PrivateKey::maybe_raw_bytes(
+        private_key.as_str(),
+      )?,
+      core_public_key: self.core_public_key,
+    })
+  }
+
   /// Configure a new cicada client for the given
   /// address / client type / private key,
   /// then finish with [CicadaClientBuilder::build].

@@ -112,7 +112,7 @@ pub(super) async fn permissions_suite() {
       crate::db::sql::new_id().as_u128(),
     ),
     name: String::from("perm-device"),
-    public_key: String::new(),
+    public_keys: Vec::new(),
     enabled: true,
     groups: vec![String::from("perm-devs")],
     connected: false,

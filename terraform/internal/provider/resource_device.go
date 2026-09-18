@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -10,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -28,7 +30,7 @@ type deviceResource struct{ baseResource }
 type deviceModel struct {
 	Id            types.String `tfsdk:"id"`
 	Name          types.String `tfsdk:"name"`
-	PublicKey     types.String `tfsdk:"public_key"`
+	PublicKeys    types.Set    `tfsdk:"public_keys"`
 	Enabled       types.Bool   `tfsdk:"enabled"`
 	Groups        types.Set    `tfsdk:"groups"`
 	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
@@ -39,7 +41,7 @@ type deviceModel struct {
 func (m *deviceModel) fromApi(ctx context.Context, d *client.Device, diags *diag.Diagnostics) {
 	m.Id = types.StringValue(d.Id)
 	m.Name = types.StringValue(d.Name)
-	m.PublicKey = types.StringValue(d.PublicKey)
+	m.PublicKeys = stringSetValue(ctx, d.PublicKeyStrings(), diags)
 	m.Enabled = types.BoolValue(d.Enabled)
 	m.Groups = stringSetValue(ctx, d.Groups, diags)
 	m.CidrWhitelist = stringSetValue(ctx, d.CidrWhitelist, diags)
@@ -56,7 +58,7 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 		MarkdownDescription: "A Cicada device (a Periphery instance). Devices authenticate with their key pair " +
 			"and receive access to filesystems through the policies of their groups. " +
 			"Devices are usually onboarded automatically with a `cicada_onboarding_key`; use this resource " +
-			"to register a device with a known public key directly.",
+			"to register a device with known public keys directly.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The device id (`dev_...`).",
@@ -67,9 +69,18 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				MarkdownDescription: "The name of the device.",
 				Required:            true,
 			},
-			"public_key": schema.StringAttribute{
-				MarkdownDescription: "The device's public key (SPKI PEM), used to authenticate its requests.",
-				Required:            true,
+			"public_keys": schema.SetAttribute{
+				MarkdownDescription: "The device's public keys (SPKI, base64, as `cicada_onboarding_key.public_key` returns one), any of which authenticates its requests; at least one. " +
+					"A Periphery rotating its own key pair (`key_rotation_interval`) changes this list on the server, " +
+					"so add `lifecycle { ignore_changes = [public_keys] }` to a device whose Periphery rotates.",
+				ElementType: types.StringType,
+				Required:    true,
+				// Core trims keys and drops blanks, which would leave
+				// the applied set out of step with the planned one.
+				Validators: []validator.Set{
+					setvalidator.SizeAtLeast(1),
+					setvalidator.ValueStringsAre(noSurroundingSpace),
+				},
 			},
 			"enabled": schema.BoolAttribute{
 				MarkdownDescription: "Whether the device has access. Defaults to `true`.",
@@ -107,7 +118,7 @@ func (r *deviceResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 	body := map[string]any{
 		"name":           plan.Name.ValueString(),
-		"public_key":     plan.PublicKey.ValueString(),
+		"public_keys":    stringSetToSlice(ctx, plan.PublicKeys, &res.Diagnostics),
 		"enabled":        plan.Enabled.ValueBool(),
 		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
 		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
@@ -148,10 +159,19 @@ func (r *deviceResource) Update(ctx context.Context, req resource.UpdateRequest,
 	body := map[string]any{
 		"id":             state.Id.ValueString(),
 		"name":           plan.Name.ValueString(),
-		"public_key":     plan.PublicKey.ValueString(),
 		"enabled":        plan.Enabled.ValueBool(),
 		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
 		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+	}
+	// UpdateDevice replaces the whole key list, so it is sent only
+	// when the configuration changes it. A Periphery may rotate its
+	// key between refresh and apply: under `ignore_changes =
+	// [public_keys]` the plan carries the refreshed list, and sending
+	// that back with an unrelated change would drop the new key
+	// (locking the device out) or restore the retired one.
+	sendKeys := !plan.PublicKeys.Equal(state.PublicKeys)
+	if sendKeys {
+		body["public_keys"] = stringSetToSlice(ctx, plan.PublicKeys, &res.Diagnostics)
 	}
 	if res.Diagnostics.HasError() {
 		return
@@ -161,7 +181,13 @@ func (r *deviceResource) Update(ctx context.Context, req resource.UpdateRequest,
 		res.Diagnostics.AddError("Failed to update device", err.Error())
 		return
 	}
+	planned := plan.PublicKeys
 	plan.fromApi(ctx, &device, &res.Diagnostics)
+	if !sendKeys {
+		// The applied state must match the plan; a rotation that
+		// landed meanwhile shows up at the next refresh.
+		plan.PublicKeys = planned
+	}
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 

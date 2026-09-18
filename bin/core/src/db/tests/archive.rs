@@ -21,6 +21,7 @@ pub(super) async fn batch_restore_suite() {
       .await,
     api_key: None,
     token: None,
+    device_key: None,
     ip: TEST_IP,
   };
   let user_args = WriteArgs {
@@ -28,6 +29,7 @@ pub(super) async fn batch_restore_suite() {
       .await,
     api_key: None,
     token: None,
+    device_key: None,
     ip: TEST_IP,
   };
 
@@ -67,6 +69,7 @@ pub(super) async fn batch_restore_suite() {
         .resolve(&ReadArgs {
           client,
           token: None,
+          device_key: None,
         })
         .await
         .unwrap()
@@ -105,7 +108,7 @@ pub(super) async fn batch_restore_suite() {
       query::device::create_device(
         cicada_client::api::write::CreateDevice {
           name: String::from("batch-restore-device"),
-          public_key: String::from("batch-restore-device-pk"),
+          public_keys: vec![String::from("batch-restore-device-pk")],
           enabled: true,
           groups: Vec::new(),
           cidr_whitelist: Vec::new(),
@@ -1661,7 +1664,7 @@ pub(super) async fn batch_delete_suite() {
     devices.push(
       query::device::create_device(CreateDevice {
         name: String::from(name),
-        public_key: format!("{name}-pk"),
+        public_keys: vec![format!("{name}-pk")],
         enabled: true,
         groups: Vec::new(),
         cidr_whitelist: Vec::new(),

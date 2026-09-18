@@ -335,6 +335,17 @@ pub async fn supervisor() {
         // instead of reconnecting at once. Two peripheries sharing
         // a device key otherwise supersede each other in a tight
         // loop, every reconnect a full resync of every mount.
+        // A rotation retired the key this session was admitted
+        // under: nothing is wrong, reconnect at once under the new
+        // key (the client already signs with it).
+        if kicked
+          .as_deref()
+          .is_some_and(|reason| reason.contains("public key removed"))
+        {
+          info!("Reconnecting under the rotated device key");
+          backoff = INITIAL_BACKOFF;
+          continue;
+        }
         if kicked.is_some() || connected_at.elapsed() < HEALTHY_AFTER
         {
           warn!(
@@ -462,7 +473,17 @@ async fn run_connection(
   let mut kicked = None;
   loop {
     tokio::select! {
-      _ = conn.closed() => return kicked,
+      _ = conn.closed() => {
+        // Core queues its courtesy Kick right before closing, so
+        // both are often ready together and the close may win the
+        // select: take a Kick still sitting in the channel, so the
+        // reason (and the reconnect policy it decides) is known.
+        while let Ok(WsPush::Kick(reason)) = push_rx.try_recv() {
+          note_kick(&reason);
+          kicked = Some(reason);
+        }
+        return kicked;
+      }
       push = push_rx.recv() => {
         match push {
           None => return kicked,
@@ -475,14 +496,12 @@ async fn run_connection(
             info!("Core requested a sync of every mount");
             wake_all();
           }
+          Some(WsPush::Command(DeviceCommand::RotateKey {})) => {
+            info!("Core requested a device key rotation");
+            crate::rotate::request();
+          }
           Some(WsPush::Kick(reason)) => {
-            if reason.contains("superseded") {
-              warn!(
-                "Core is closing the connection: {reason} | another periphery connected with this device's key — two instances sharing one private key kick each other off in turns, give each its own device"
-              );
-            } else {
-              info!("Core is closing the connection: {reason}");
-            }
+            note_kick(&reason);
             kicked = Some(reason);
           }
         }
@@ -492,6 +511,17 @@ async fn run_connection(
       conn.close();
       return kicked;
     }
+  }
+}
+
+/// Logs Core's reason for closing the connection.
+fn note_kick(reason: &str) {
+  if reason.contains("superseded") {
+    warn!(
+      "Core is closing the connection: {reason} | another periphery connected with this device's key — two instances sharing one private key kick each other off in turns, give each its own device"
+    );
+  } else {
+    info!("Core is closing the connection: {reason}");
   }
 }
 

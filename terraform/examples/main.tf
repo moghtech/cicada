@@ -180,9 +180,9 @@ resource "cicada_onboarding_key" "app" {
 }
 
 resource "cicada_device" "manual" {
-  name       = "tf-manual-device"
-  public_key = cicada_onboarding_key.app.public_key
-  groups     = ["app-servers"]
+  name        = "tf-manual-device"
+  public_keys = [cicada_onboarding_key.app.public_key]
+  groups      = ["app-servers"]
 }
 
 resource "cicada_user" "deployer" {

@@ -5,7 +5,7 @@ use typeshare::typeshare;
 use crate::{
   api::write::CicadaWriteRequest,
   api::ws::DeviceCommand,
-  entities::device::{DeviceId, DeviceRecord},
+  entities::device::{DeviceId, DevicePublicKey, DeviceRecord},
 };
 
 //
@@ -33,8 +33,9 @@ pub fn create_device() {}
 pub struct CreateDevice {
   /// The name of the device
   pub name: String,
-  /// The public key of the device
-  pub public_key: String,
+  /// The public keys of the device (at least one). A request
+  /// signed by any of them authenticates as this device.
+  pub public_keys: Vec<String>,
   /// Whether device is enabled. Default: true
   #[serde(default = "default_enabled")]
   pub enabled: bool,
@@ -84,9 +85,12 @@ pub struct UpdateDevice {
   /// The name of the device
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// The public key of the device
+  /// Replace the public keys of the device (at least one). Keys
+  /// already on the device keep their `created_at`; a key still in
+  /// use by a live websocket session that is dropped here kicks
+  /// that session. Refused (400) when empty.
   #[serde(skip_serializing_if = "Option::is_none")]
-  pub public_key: Option<String>,
+  pub public_keys: Option<Vec<String>>,
   /// Whether the device is enabled / has access.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
@@ -104,6 +108,94 @@ pub struct UpdateDevice {
 /// Response for [UpdateDevice].
 #[typeshare]
 pub type UpdateDeviceResponse = DeviceRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/AddDevicePublicKey",
+  description = "Add a public key to the calling device",
+  request_body(content = AddDevicePublicKey),
+  responses(
+    (status = 200, description = "The updated device", body = AddDevicePublicKeyResponse),
+    (status = 403, description = "Not a device client", body = mogh_error::Serror),
+    (status = 409, description = "The key is registered to another device", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn add_device_public_key() {}
+
+/// Add a public key to the calling device, the first step of a
+/// periphery key rotation: signed with a key the device already
+/// has, it registers the new one, so requests signed with either
+/// authenticate from here on. Device clients only (admins set a
+/// device's keys with [UpdateDevice]); the target is the device
+/// the request authenticated as, no id is taken. Idempotent for a
+/// key already on the device; a key on another device is a
+/// conflict (409). Response: [AddDevicePublicKeyResponse].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(AddDevicePublicKeyResponse)]
+#[error(mogh_error::Error)]
+pub struct AddDevicePublicKey {
+  /// The public key to add
+  pub public_key: String,
+}
+
+/// Response for [AddDevicePublicKey].
+#[typeshare]
+pub type AddDevicePublicKeyResponse = DeviceRecord;
+
+//
+
+#[cfg(feature = "utoipa")]
+#[utoipa::path(
+  post,
+  path = "/write/RetireOtherDevicePublicKeys",
+  description = "Remove every public key of the calling device but the one signing the request",
+  request_body(content = RetireOtherDevicePublicKeys),
+  responses(
+    (status = 200, description = "The keys removed", body = RetireOtherDevicePublicKeysResponse),
+    (status = 403, description = "Not a device client", body = mogh_error::Serror),
+    (status = 404, description = "The signing key is no longer on the device", body = mogh_error::Serror),
+    (status = 500, description = "Request failed", body = mogh_error::Serror)
+  ),
+)]
+pub fn retire_other_device_public_keys() {}
+
+/// Remove every public key of the calling device except the one
+/// this request is signed with, the last step of a periphery key
+/// rotation: signed with the new key, it retires the old one along
+/// with any other key registered meanwhile (by whoever held a
+/// device key, or an admin staging a replacement), so no extra key
+/// survives a rotation. One transaction, so no key can slip in
+/// between. A websocket-tunneled request is signed with its
+/// session's key, which is the one kept: a rotation sends this as
+/// a plain signed HTTP request under the new key. Live sessions
+/// authenticated with a removed key are closed. Device clients
+/// only, no id is taken; 404 when the signing key itself is no
+/// longer on the device. Response:
+/// [RetireOtherDevicePublicKeysResponse].
+#[typeshare]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[empty_traits(CicadaWriteRequest)]
+#[response(RetireOtherDevicePublicKeysResponse)]
+#[error(mogh_error::Error)]
+pub struct RetireOtherDevicePublicKeys {}
+
+/// Response for [RetireOtherDevicePublicKeys].
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RetireOtherDevicePublicKeysResponse {
+  /// The keys removed, oldest first (empty when the signing key
+  /// was the only one).
+  pub retired: Vec<DevicePublicKey>,
+}
 
 //
 

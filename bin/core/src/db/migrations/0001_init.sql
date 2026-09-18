@@ -246,7 +246,6 @@ CREATE INDEX api_tokens_expires ON api_tokens(expires_at);
 CREATE TABLE devices (
   id          UUID PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
-  public_key  TEXT NOT NULL UNIQUE,
   enabled     BOOLEAN NOT NULL DEFAULT FALSE,
   groups      TEXT[] NOT NULL DEFAULT '{}',
   -- Liveness for the websocket api: when the device last had a
@@ -263,6 +262,25 @@ CREATE TABLE devices (
 
 CREATE INDEX devices_name_trgm
   ON devices USING GIN (name gin_trgm_ops);
+
+-- The public keys a device authenticates with: a request signed by
+-- any of them is the device. A key belongs to exactly one device
+-- (the primary key), which the auth lookup and the one-connection-
+-- per-device websocket registry rely on. A device holds more than
+-- one key only transiently: a periphery rotating its key pair adds
+-- the new public key (signed with the old), switches, then retires
+-- the old (signed with the new); an admin can also stage a
+-- replacement. The device write layer keeps at least one key per
+-- device. Read together with the device row as an aggregated
+-- `public_keys` json column (db/query/device.rs).
+CREATE TABLE device_public_keys (
+  public_key  TEXT PRIMARY KEY,
+  device_id   UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  created_at  TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX device_public_keys_device_id
+  ON device_public_keys (device_id);
 
 CREATE TABLE onboarding_keys (
   id          UUID PRIMARY KEY,

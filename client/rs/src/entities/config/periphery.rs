@@ -89,6 +89,8 @@ pub struct Env {
   pub cicada_device_cidr_whitelist: Option<Vec<String>>,
   /// Override `core_public_key`
   pub cicada_core_public_key: Option<String>,
+  /// Override `key_rotation_interval`
+  pub cicada_key_rotation_interval: Option<String>,
 
   /// Override `filesystems`.
   ///
@@ -258,6 +260,29 @@ pub struct PeripheryConfig {
   /// If not specified, will be retreived from the Core '/public_key' route.
   #[serde(default)]
   pub core_public_key: String,
+
+  /// Rotate the device key pair on its own once the key is this
+  /// old: a new pair is generated, its public key registered
+  /// on Core (signed with the current key) and verified, the new
+  /// key made live, and the old one retired on Core (signed with
+  /// the new key). No operator involved, and a rotation
+  /// interrupted at any step resumes on the next start. Measured
+  /// from when Core added the key to the device (by Core's clock,
+  /// so restarts, copies of the key file and this host's clock
+  /// do not matter), and checked at every start (a short lived
+  /// periphery with `auto_shutdown` still rotates) and hourly
+  /// after. Only for a
+  /// `file:` `private_key` in a writable directory
+  /// (`CICADA_PRIVATE_KEY_FILE` passes the contents inline). An
+  /// admin can also trigger a rotation from the device page while
+  /// the device is connected.
+  ///
+  /// Supports `90` (seconds), `30s`, `5m`, `12h`, `30d` syntax,
+  /// at least 60s.
+  ///
+  /// Default: empty (disabled)
+  #[serde(default)]
+  pub key_rotation_interval: String,
 
   /// Specify environment mounts: the secrets of one or more
   /// environments written to a file in `.env` syntax, or to a
@@ -551,6 +576,7 @@ impl Default for PeripheryConfig {
       device_name: Default::default(),
       device_cidr_whitelist: Default::default(),
       core_public_key: Default::default(),
+      key_rotation_interval: Default::default(),
       default_mount_root: default_mount_root(),
       default_mount_root_perm: Default::default(),
       default_mount_root_user: Default::default(),
@@ -592,6 +618,7 @@ impl PeripheryConfig {
       device_name: self.device_name.clone(),
       device_cidr_whitelist: self.device_cidr_whitelist.clone(),
       core_public_key: self.core_public_key.clone(),
+      key_rotation_interval: self.key_rotation_interval.clone(),
       default_mount_root: self.default_mount_root.clone(),
       default_mount_root_perm: self.default_mount_root_perm.clone(),
       default_mount_root_user: self.default_mount_root_user.clone(),

@@ -80,6 +80,22 @@ core_tls_insecure_skip_verify = false
 ## (the Docker images override this to "file:/config/keys/cperiphery.key")
 private_key = "file:/config/keys/cperiphery.key"
 
+## Rotate the device key pair on its own once the key is this old,
+## counted from when Core added it to the device (by Core's clock).
+## The new public key is registered on Core (signed with the current
+## key) and verified before the switch, then the old key is retired
+## (signed with the new one); an interrupted rotation resumes on the
+## next start. The age is checked at every start (so a short lived
+## periphery with auto_shutdown still rotates) and hourly after.
+## Only for a `file:` private key (not CICADA_PRIVATE_KEY_FILE,
+## which passes the contents inline) in a writable directory.
+## Admins can also trigger a rotation from the device page.
+## Supports `90` (seconds), `30s`, `5m`, `12h`, `30d` syntax.
+## Minimum: 60s
+## Env: CICADA_KEY_ROTATION_INTERVAL
+## Default: "" (disabled)
+# key_rotation_interval = "30d"
+
 ## Make Onboarding Keys in Access page.
 ## Not needed if device is already onboarded.
 ## Env: CICADA_ONBOARDING_KEY or CICADA_ONBOARDING_KEY_FILE
