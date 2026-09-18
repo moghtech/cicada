@@ -2,8 +2,12 @@ use std::net::IpAddr;
 
 use axum::http::{HeaderMap, StatusCode};
 use cicada_client::entities::{
-  ClientType, api_key::ApiKeyId, device::DeviceRecord,
-  onboarding_key::OnboardingKeyRecord, user::UserEntity,
+  ClientType,
+  api_key::ApiKeyId,
+  device::{DEVICE_KEY_EXPIRED, DeviceRecord},
+  onboarding_key::OnboardingKeyRecord,
+  recovery_key::RecoveryKeyRecord,
+  user::UserEntity,
 };
 use mogh_auth_server::{
   RequestAuthentication,
@@ -68,6 +72,11 @@ pub enum Client {
   Device(DeviceRecord),
   /// The onboarding key
   OnboardingKey(OnboardingKeyRecord),
+  /// A recovery key (unused, unexpired), with the device it
+  /// recovers: good for [RecoverDevice] alone.
+  ///
+  /// [RecoverDevice]: cicada_client::api::write::RecoverDevice
+  RecoveryKey(RecoveryKeyRecord, Box<DeviceRecord>),
 }
 
 impl Client {
@@ -79,6 +88,7 @@ impl Client {
       Client::OnboardingKey(onboarding_key_record) => {
         onboarding_key_record.sanitize()
       }
+      Client::RecoveryKey(_, device) => device.sanitize(),
     }
   }
 
@@ -112,14 +122,26 @@ impl Client {
     }
   }
 
-  /// Only user clients (admin or not): devices and onboarding
-  /// keys are refused. Guards the instance-metadata reads
-  /// (providers, encryption keys, secret mappings) that devices
-  /// have no business enumerating — periphery consumes rendered
-  /// content, never provider topology.
+  pub fn not_recovery_key(&self) -> mogh_error::Result<()> {
+    if matches!(self, Client::RecoveryKey(..)) {
+      Err(
+        anyhow!("This method is not for recovery key type clients")
+          .status_code(StatusCode::FORBIDDEN),
+      )
+    } else {
+      Ok(())
+    }
+  }
+
+  /// Only user clients (admin or not): devices, onboarding keys
+  /// and recovery keys are refused. Guards the instance-metadata
+  /// reads (providers, encryption keys, secret mappings) that
+  /// devices have no business enumerating — periphery consumes
+  /// rendered content, never provider topology.
   pub fn users_only(&self) -> mogh_error::Result<()> {
     self.not_device()?;
-    self.not_onboarding_key()
+    self.not_onboarding_key()?;
+    self.not_recovery_key()
   }
 
   pub fn into_user(self) -> mogh_error::Result<UserEntity> {
@@ -190,6 +212,10 @@ impl std::fmt::Display for Client {
         "ONBOARDING KEY: {} ({})",
         client.name, client.id.0
       )),
+      Client::RecoveryKey(key, device) => f.write_fmt(format_args!(
+        "RECOVERY KEY: {} ({})",
+        device.name, key.id.0
+      )),
     }
   }
 }
@@ -247,7 +273,7 @@ pub async fn get_client_from_auth(
       let client_type = headers
         .get("x-api-type")
         .context(
-          "Missing X-API-TYPE: User, Device, or OnboardingKey",
+          "Missing X-API-TYPE: User, Device, OnboardingKey, or RecoveryKey",
         )?
         .to_str()
         .context("X-API-TYPE is not valid UTF-8")?
@@ -278,6 +304,25 @@ pub async fn get_client_from_auth(
           // FORBIDDEN like the disabled case below: the device is
           // known, re-onboarding cannot help.
           check_cidr_whitelist(ip, &device.cidr_whitelist)?;
+          // FORBIDDEN too, after the disabled check (a disabled
+          // device cannot be recovered, so the periphery should not
+          // try): the key is known, it just aged out. The periphery
+          // matches "public key expired" to try its recovery key.
+          let expired = device
+            .public_keys
+            .iter()
+            .find(|key| key.public_key == public_key)
+            .and_then(|key| key.expires_at)
+            .is_some_and(|expires| expires <= chrono::Utc::now());
+          if device.enabled && expired {
+            return Err(
+              anyhow!(
+                "{DEVICE_KEY_EXPIRED}: an admin can create a recovery \
+                key for the device"
+              )
+              .status_code(StatusCode::FORBIDDEN),
+            );
+          }
           if device.enabled {
             // Devices syncing over plain http have no websocket
             // feeding last_seen: record it here (throttled).
@@ -326,6 +371,43 @@ pub async fn get_client_from_auth(
 
           Ok(Authenticated::client(Client::OnboardingKey(
             onboarding_key,
+          )))
+        }
+        ClientType::RecoveryKey => {
+          // UNAUTHORIZED for every unusable key (unknown, consumed,
+          // expired), like the onboarding keys: the state is not
+          // disclosed to whoever presents one.
+          let invalid = || {
+            anyhow!("Invalid client credentials")
+              .status_code(StatusCode::UNAUTHORIZED)
+          };
+          let key =
+            query::recovery_key::find_recovery_key_with_public_key(
+              public_key,
+            )
+            .await?
+            .ok_or_else(invalid)?;
+          if key.consumed_at.is_some()
+            || key
+              .expires_at
+              .is_some_and(|expires| expires <= chrono::Utc::now())
+          {
+            return Err(invalid());
+          }
+          let device = query::device::find_device(&key.device)
+            .await?
+            .ok_or_else(invalid)?;
+          // The request acts as the device: its whitelist applies.
+          check_cidr_whitelist(ip, &device.cidr_whitelist)?;
+          if !device.enabled {
+            return Err(
+              anyhow!("Device is disabled")
+                .status_code(StatusCode::FORBIDDEN),
+            );
+          }
+          Ok(Authenticated::client(Client::RecoveryKey(
+            key,
+            Box::new(device),
           )))
         }
       }

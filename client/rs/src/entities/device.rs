@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::api::ws::MountInfo;
-use crate::entities::Iso8601Timestamp;
+use crate::entities::{Iso8601Timestamp, U64};
 
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,6 +18,15 @@ pub struct DeviceRecord {
   /// key before retiring the old one), or when an admin staged a
   /// replacement key.
   pub public_keys: Vec<DevicePublicKey>,
+  /// How long each public key authenticates, in seconds (at least
+  /// an hour), counted from the later of the key's creation and
+  /// the last change of this value: a change never expires a key
+  /// at once, and gives an expired one a fresh lifetime. A key
+  /// past it is refused (403), so the periphery rotates before
+  /// then (once a third of the lifetime is left) and a device that
+  /// could not needs a recovery key. 0: keys never expire.
+  #[serde(default)]
+  pub key_max_age_secs: U64,
   /// Whether device is enabled.
   /// Disabled devices cannot access any files.
   pub enabled: bool,
@@ -86,6 +95,12 @@ pub enum DeviceSortBy {
   UpdatedAt,
 }
 
+/// The start of Core's 403 message for a device key past its
+/// [max age](DeviceRecord::key_max_age_secs). A periphery tells it
+/// apart from the other 403 (a disabled device) by this text, to
+/// try its recovery key: Core's message must keep starting with it.
+pub const DEVICE_KEY_EXPIRED: &str = "Device public key expired";
+
 /// One of a device's public keys, see [DeviceRecord::public_keys].
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,4 +112,11 @@ pub struct DevicePublicKey {
   /// When the key was added to the device, as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
+  /// When the key stops authenticating: the device's
+  /// [DeviceRecord::key_max_age_secs] after the later of
+  /// `created_at` and the last change of that value, or null when
+  /// the device's keys never expire.
+  #[serde(default)]
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub expires_at: Option<Iso8601Timestamp>,
 }

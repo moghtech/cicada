@@ -386,12 +386,20 @@ pub(crate) fn session_still_valid(
   // device's: a rotation that retired it (or an admin replacing
   // it) ends the session, and the reconnect signs with a current
   // key. Keys added meanwhile change nothing here.
-  if !fresh
+  let Some(key) = fresh
     .public_keys
     .iter()
-    .any(|key| key.public_key == public_key)
-  {
+    .find(|key| key.public_key == public_key)
+  else {
     return Err("device public key removed");
+  };
+  // Nor may a session outlive its key: the reconnect is refused
+  // (403) until the device recovers.
+  if key
+    .expires_at
+    .is_some_and(|expires| expires <= chrono::Utc::now())
+  {
+    return Err("device public key expired");
   }
   // The dispatch resolves permissions from the connect-time
   // groups, so a group change has to re-authenticate rather than

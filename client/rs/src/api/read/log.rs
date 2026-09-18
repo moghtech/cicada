@@ -50,6 +50,12 @@ pub struct ListLogs {
   /// Empty: all targets.
   #[serde(default)]
   pub targets: Vec<String>,
+  /// Only list logs involving these resources, as their actor or
+  /// as their target (matched like `targets`): a device's own
+  /// requests together with the requests that changed it, or
+  /// handed it a recovery key. Empty: no filter.
+  #[serde(default)]
+  pub involving: Vec<String>,
   /// Only list logs targeting these kinds of resources.
   /// Empty: all target kinds.
   #[serde(default)]

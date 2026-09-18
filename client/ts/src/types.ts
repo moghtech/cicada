@@ -15,7 +15,16 @@ export interface DevicePublicKey {
 	public_key: string;
 	/** When the key was added to the device, as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
+	/**
+	 * When the key stops authenticating: the device's
+	 * [DeviceRecord::key_max_age_secs] after the later of
+	 * `created_at` and the last change of that value, or null when
+	 * the device's keys never expire.
+	 */
+	expires_at?: Iso8601Timestamp;
 }
+
+export type U64 = number;
 
 /** The kind of a device mount. */
 export enum MountKind {
@@ -66,6 +75,16 @@ export interface DeviceRecord {
 	 * replacement key.
 	 */
 	public_keys: DevicePublicKey[];
+	/**
+	 * How long each public key authenticates, in seconds (at least
+	 * an hour), counted from the later of the key's creation and
+	 * the last change of this value: a change never expires a key
+	 * at once, and gives an expired one a fresh lifetime. A key
+	 * past it is refused (403), so the periphery rotates before
+	 * then (once a third of the lifetime is left) and a device that
+	 * could not needs a recovery key. 0: keys never expire.
+	 */
+	key_max_age_secs?: U64;
 	/**
 	 * Whether device is enabled.
 	 * Disabled devices cannot access any files.
@@ -309,8 +328,6 @@ export interface EncryptionKeyEntity {
 export type BatchDeleteEncryptionKeysResponse = EncryptionKeyEntity[];
 
 export type EnvironmentId = string;
-
-export type U64 = number;
 
 /**
  * A secret environment: the container secrets live in — to
@@ -852,6 +869,12 @@ export interface OnboardingKeyRecord {
 	 * get these groups.
 	 */
 	groups: string[];
+	/**
+	 * Devices which onboard using this key get this
+	 * [key_max_age_secs](crate::entities::device::DeviceRecord::key_max_age_secs).
+	 * 0: their keys never expire.
+	 */
+	device_key_max_age_secs?: U64;
 	/** Expiry timestamp, or null for no expiry. */
 	expires_at?: Iso8601Timestamp;
 	/**
@@ -934,6 +957,45 @@ export interface PolicyRecord {
 
 /** Response for [BatchDeletePolicies]. */
 export type BatchDeletePoliciesResponse = PolicyRecord[];
+
+export type RecoveryKeyId = string;
+
+/**
+ * A single-use credential that restores one device's access: the
+ * periphery started with it (`CICADA_RECOVERY_KEY`) after its own
+ * key stopped authenticating (expired, lost, never rotated) signs
+ * [RecoverDevice](crate::api::write::RecoverDevice) with it, which
+ * replaces the device's public keys with the periphery's new one
+ * and consumes the recovery key.
+ */
+export interface RecoveryKeyRecord {
+	/** The unique recovery key id */
+	id: RecoveryKeyId;
+	/** The device the key recovers. */
+	device: DeviceId;
+	/**
+	 * The recovery public key, which authenticates the recovery
+	 * request. The private key is shown once, at creation.
+	 */
+	public_key: string;
+	/**
+	 * Expiry timestamp, or null for no expiry. An expired recovery
+	 * key cannot be used.
+	 */
+	expires_at?: Iso8601Timestamp;
+	/**
+	 * When the key recovered the device, or null while unused. A
+	 * consumed key cannot be used again.
+	 */
+	consumed_at?: Iso8601Timestamp;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [BatchDeleteRecoveryKeys]. */
+export type BatchDeleteRecoveryKeysResponse = RecoveryKeyRecord[];
 
 export type SecretMappingId = string;
 
@@ -1446,6 +1508,9 @@ export type DeleteOnboardingKeyResponse = OnboardingKeyRecord;
 /** Response for [DeletePolicy]. */
 export type DeletePolicyResponse = PolicyRecord;
 
+/** Response for [DeleteRecoveryKey]. */
+export type DeleteRecoveryKeyResponse = RecoveryKeyRecord;
+
 /** Response for [DeleteSecretMapping]. */
 export type DeleteSecretMappingResponse = SecretMappingRecord;
 
@@ -1821,6 +1886,7 @@ export enum ClientType {
 	User = "User",
 	Device = "Device",
 	OnboardingKey = "OnboardingKey",
+	RecoveryKey = "RecoveryKey",
 }
 
 /**
@@ -1856,6 +1922,7 @@ export enum LogTargetKind {
 	User = "User",
 	Device = "Device",
 	OnboardingKey = "OnboardingKey",
+	RecoveryKey = "RecoveryKey",
 	ApiKey = "ApiKey",
 }
 
@@ -1985,6 +2052,9 @@ export type ListOnboardingKeysResponse = OnboardingKeyRecord[];
 /** Response for [ListPolicies]. */
 export type ListPoliciesResponse = PolicyRecord[];
 
+/** Response for [ListRecoveryKeys]. */
+export type ListRecoveryKeysResponse = RecoveryKeyRecord[];
+
 /** Response for [ListSecretMappings]. */
 export type ListSecretMappingsResponse = SecretMappingRecord[];
 
@@ -2035,6 +2105,9 @@ export type ListUsersResponse = UserListItem[];
 
 /** Response for [MoveNode]. */
 export type MoveNodeResponse = NodeEntity;
+
+/** Response for [RecoverDevice]. */
+export type RecoverDeviceResponse = DeviceRecord;
 
 /** Response for [RefreshFilesystemProvider]. */
 export type RefreshFilesystemProviderResponse = FilesystemProviderRecord;
@@ -2345,6 +2418,15 @@ export interface BatchDeletePolicies {
 }
 
 /**
+ * Batch delete recovery keys. Admin only.
+ * Response: [BatchDeleteRecoveryKeysResponse].
+ */
+export interface BatchDeleteRecoveryKeys {
+	/** The recovery key IDs */
+	ids: RecoveryKeyId[];
+}
+
+/**
  * Batch delete secret mappings. Admin only.
  * Response: [BatchDeleteSecretMappingsResponse].
  */
@@ -2646,6 +2728,13 @@ export interface CreateDevice {
 	 * Empty means all ips allowed.
 	 */
 	cidr_whitelist?: string[];
+	/**
+	 * How long each public key authenticates after it was added,
+	 * in seconds: 0 (never expires, the default) or at least 3600.
+	 * A device onboarding with an onboarding key always gets the
+	 * key's `device_key_max_age_secs` instead.
+	 */
+	key_max_age_secs?: U64;
 }
 
 /**
@@ -3036,6 +3125,12 @@ export interface CreateOnboardingKey {
 	 */
 	expires?: U64;
 	/**
+	 * Devices which onboard using this key get this
+	 * `key_max_age_secs`: 0 (their keys never expire, the default)
+	 * or at least 3600.
+	 */
+	device_key_max_age_secs?: U64;
+	/**
 	 * Devices which onboard using this key will automatically
 	 * get these groups.
 	 */
@@ -3091,6 +3186,34 @@ export interface CreatePolicy {
 	 * environments (create / update / delete).
 	 */
 	secret_write?: boolean;
+}
+
+/**
+ * Create a single-use recovery key for a device, to hand to its
+ * periphery (`CICADA_RECOVERY_KEY`) when the device's own key no
+ * longer authenticates. Admin only. The private key is in the
+ * response and nowhere else. Response: [CreateRecoveryKeyResponse].
+ */
+export interface CreateRecoveryKey {
+	/** The device the key recovers. */
+	device: DeviceId;
+	/**
+	 * Expiry timestamp in unix milliseconds.
+	 * Passing 0 or omitting means no expiry.
+	 * A value outside the representable timestamp range is a 400.
+	 */
+	expires?: U64;
+}
+
+/** Response for [CreateRecoveryKey]. */
+export interface CreateRecoveryKeyResponse {
+	/**
+	 * The recovery private key, for the periphery's
+	 * `CICADA_RECOVERY_KEY`. Only its public key is stored.
+	 */
+	private_key: string;
+	/** The created recovery key record */
+	created: RecoveryKeyRecord;
 }
 
 /** Create secret. Response: [CreateSecretResponse]. */
@@ -3401,6 +3524,15 @@ export interface DeleteOnboardingKey {
 export interface DeletePolicy {
 	/** The policy ID */
 	id: PolicyId;
+}
+
+/**
+ * Delete a recovery key. Admin only.
+ * Response: [DeleteRecoveryKeyResponse].
+ */
+export interface DeleteRecoveryKey {
+	/** The recovery key ID */
+	id: RecoveryKeyId;
 }
 
 /**
@@ -3772,11 +3904,22 @@ export interface GetDevicePublicKeyInfoResponse {
 	public_key: string;
 	/** When the key was added to the device. */
 	created_at: Iso8601Timestamp;
-	/**
-	 * Seconds since `created_at`, by Core's clock, so the device's
-	 * own clock never enters the comparison.
-	 */
+	/** Seconds since `created_at`, by Core's clock */
 	age_seconds: I64;
+	/**
+	 * The device's `key_max_age_secs`, 0 when its keys never
+	 * expire. The key's lifetime counts from the later of its
+	 * creation and the last change of this, see `expires_in_seconds`.
+	 */
+	max_age_seconds: I64;
+	/** When the key stops authenticating, or null when it never does. */
+	expires_at?: Iso8601Timestamp;
+	/**
+	 * Seconds until `expires_at` by Core's clock (0 once past), or
+	 * null when the key never expires. A periphery rotates once this
+	 * is down to a third of `max_age_seconds`.
+	 */
+	expires_in_seconds?: I64;
 }
 
 /** Get an encryption key. Response: [EncryptionKeyEntity]. */
@@ -4693,6 +4836,13 @@ export interface ListLogs {
 	 */
 	targets?: string[];
 	/**
+	 * Only list logs involving these resources, as their actor or
+	 * as their target (matched like `targets`): a device's own
+	 * requests together with the requests that changed it, or
+	 * handed it a recovery key. Empty: no filter.
+	 */
+	involving?: string[];
+	/**
 	 * Only list logs targeting these kinds of resources.
 	 * Empty: all target kinds.
 	 */
@@ -4882,6 +5032,16 @@ export interface ListPolicies {
 	 * (see [PolicySortBy]).
 	 */
 	sort_desc?: boolean;
+}
+
+/**
+ * List a device's recovery keys, newest first (consumed and
+ * expired ones included). Admin only.
+ * Response: [ListRecoveryKeysResponse].
+ */
+export interface ListRecoveryKeys {
+	/** The device ID */
+	device: DeviceId;
 }
 
 /**
@@ -5187,6 +5347,20 @@ export interface NodeRecord {
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
 	updated_at: Iso8601Timestamp;
+}
+
+/**
+ * Replace the public keys of the recovery key's device with
+ * `public_key`, and consume the recovery key, in one transaction.
+ * Signed with the recovery key (`X-API-TYPE: RecoveryKey`), the
+ * only request such a key can make. Sessions opened with the
+ * replaced keys are closed. A disabled device is refused (403)
+ * without consuming the key: recovery restores the key, not
+ * access an admin revoked. Response: [RecoverDeviceResponse].
+ */
+export interface RecoverDevice {
+	/** The device's new public key: its only key from here on. */
+	public_key: string;
 }
 
 /**
@@ -5797,6 +5971,14 @@ export interface UpdateDevice {
 	 * (400 Bad Request).
 	 */
 	cidr_whitelist?: string[];
+	/**
+	 * How long each public key authenticates, in seconds: 0 (never
+	 * expires) or at least 3600. A change restarts the count for
+	 * the keys already on the device (from the change), so it never
+	 * expires a key at once, and gives an expired one a fresh
+	 * lifetime. The same value again changes nothing.
+	 */
+	key_max_age_secs?: U64;
 }
 
 /** Update an encryption key. Response: [UpdateEncryptionKeyResponse]. */
@@ -6275,6 +6457,12 @@ export interface UpdateOnboardingKey {
 	 * (400 Bad Request).
 	 */
 	cidr_whitelist?: string[];
+	/**
+	 * Devices which onboard using this key from now on get this
+	 * `key_max_age_secs`: 0 (never expires) or at least 3600.
+	 * Devices already onboarded keep theirs.
+	 */
+	device_key_max_age_secs?: U64;
 }
 
 /** Update a policy. Response: [UpdatePolicyResponse]. */
@@ -6588,6 +6776,7 @@ export type ReadRequest =
 	| { type: "GetDevicePublicKeyInfo", params: GetDevicePublicKeyInfo }
 	| { type: "ListOnboardingKeys", params: ListOnboardingKeys }
 	| { type: "GetOnboardingKey", params: GetOnboardingKey }
+	| { type: "ListRecoveryKeys", params: ListRecoveryKeys }
 	| { type: "ListPolicies", params: ListPolicies }
 	| { type: "GetPolicy", params: GetPolicy }
 	| { type: "ListFilesystems", params: ListFilesystems }
@@ -6704,6 +6893,10 @@ export type WriteRequest =
 	| { type: "UpdateOnboardingKey", params: UpdateOnboardingKey }
 	| { type: "DeleteOnboardingKey", params: DeleteOnboardingKey }
 	| { type: "BatchDeleteOnboardingKeys", params: BatchDeleteOnboardingKeys }
+	| { type: "CreateRecoveryKey", params: CreateRecoveryKey }
+	| { type: "DeleteRecoveryKey", params: DeleteRecoveryKey }
+	| { type: "BatchDeleteRecoveryKeys", params: BatchDeleteRecoveryKeys }
+	| { type: "RecoverDevice", params: RecoverDevice }
 	| { type: "CreateFilesystem", params: CreateFilesystem }
 	| { type: "UpdateFilesystem", params: UpdateFilesystem }
 	| { type: "DeleteFilesystem", params: DeleteFilesystem }

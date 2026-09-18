@@ -5,7 +5,10 @@ use typeshare::typeshare;
 use crate::{
   api::write::CicadaWriteRequest,
   api::ws::DeviceCommand,
-  entities::device::{DeviceId, DevicePublicKey, DeviceRecord},
+  entities::{
+    U64,
+    device::{DeviceId, DevicePublicKey, DeviceRecord},
+  },
 };
 
 //
@@ -47,6 +50,12 @@ pub struct CreateDevice {
   /// Empty means all ips allowed.
   #[serde(default)]
   pub cidr_whitelist: Vec<String>,
+  /// How long each public key authenticates after it was added,
+  /// in seconds: 0 (never expires, the default) or at least 3600.
+  /// A device onboarding with an onboarding key always gets the
+  /// key's `device_key_max_age_secs` instead.
+  #[serde(default)]
+  pub key_max_age_secs: U64,
 }
 
 fn default_enabled() -> bool {
@@ -103,6 +112,13 @@ pub struct UpdateDevice {
   /// (400 Bad Request).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cidr_whitelist: Option<Vec<String>>,
+  /// How long each public key authenticates, in seconds: 0 (never
+  /// expires) or at least 3600. A change restarts the count for
+  /// the keys already on the device (from the change), so it never
+  /// expires a key at once, and gives an expired one a fresh
+  /// lifetime. The same value again changes nothing.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub key_max_age_secs: Option<U64>,
 }
 
 /// Response for [UpdateDevice].

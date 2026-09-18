@@ -83,6 +83,10 @@ pub struct Env {
   pub cicada_onboarding_key: Option<String>,
   /// Override `onboarding_key` from file
   pub cicada_onboarding_key_file: Option<PathBuf>,
+  /// Override `recovery_key`
+  pub cicada_recovery_key: Option<String>,
+  /// Override `recovery_key` from file
+  pub cicada_recovery_key_file: Option<PathBuf>,
   /// Override `device_name`
   pub cicada_device_name: Option<String>,
   /// Override `device_cidr_whitelist` (comma separated)
@@ -241,6 +245,16 @@ pub struct PeripheryConfig {
   /// Provide an onboarding key to use with the new Device
   /// creation flow.
   pub onboarding_key: Option<String>,
+
+  /// A single-use recovery key an admin created for this device
+  /// (device page, Recovery keys), for when the device's own key
+  /// no longer authenticates: expired, lost with its volume, or
+  /// replaced. On a refused key, Periphery generates a new key
+  /// pair, and the recovery key replaces the device's public keys
+  /// on Core with the new one. Ignored (with a warning to remove
+  /// it) while the device's key authenticates. Needs a `file:`
+  /// `private_key`.
+  pub recovery_key: Option<String>,
 
   /// The device name to onboard as.
   /// Note. This name is only used during onboarding.
@@ -573,6 +587,7 @@ impl Default for PeripheryConfig {
       sync_debounce_ms: default_sync_debounce_ms(),
       private_key: default_private_key(),
       onboarding_key: Default::default(),
+      recovery_key: Default::default(),
       device_name: Default::default(),
       device_cidr_whitelist: Default::default(),
       core_public_key: Default::default(),
@@ -613,6 +628,10 @@ impl PeripheryConfig {
       },
       onboarding_key: self
         .onboarding_key
+        .as_ref()
+        .map(|key| empty_or_redacted(key)),
+      recovery_key: self
+        .recovery_key
         .as_ref()
         .map(|key| empty_or_redacted(key)),
       device_name: self.device_name.clone(),

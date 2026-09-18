@@ -122,6 +122,7 @@ pub(super) async fn permissions_suite() {
     created_at: chrono::Utc::now(),
     updated_at: chrono::Utc::now(),
     cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
   });
 
   let create_fs = async |name: &str| {

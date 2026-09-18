@@ -93,6 +93,9 @@ private_key = "file:/config/keys/cperiphery.key"
 ## Supports `90` (seconds), `30s`, `5m`, `12h`, `30d` syntax.
 ## Minimum: 60s
 ## Env: CICADA_KEY_ROTATION_INTERVAL
+## When the device's keys expire on Core (key max age), the key also
+## rotates once a third of the key's lifetime is left, whether or not
+## this is set.
 ## Default: "" (disabled)
 # key_rotation_interval = "30d"
 
@@ -100,6 +103,15 @@ private_key = "file:/config/keys/cperiphery.key"
 ## Not needed if device is already onboarded.
 ## Env: CICADA_ONBOARDING_KEY or CICADA_ONBOARDING_KEY_FILE
 # onboarding_key = "O_MYKEY_O"
+
+## A single-use recovery key from the device page (Recovery keys),
+## for when the device's own key no longer authenticates (expired,
+## lost, or replaced): Periphery then generates a new key pair and
+## the recovery key makes it the device's only key on Core.
+## Ignored (with a warning to remove it) while the device key works.
+## Needs a `file:` private_key.
+## Env: CICADA_RECOVERY_KEY or CICADA_RECOVERY_KEY_FILE
+# recovery_key = "R_MYKEY_R"
 
 ## When onboarding, create the device with this name.
 ## Not needed if device is already onboarded.

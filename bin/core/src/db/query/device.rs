@@ -62,14 +62,64 @@ impl SortWhitelist for DeviceSortBy {
   }
 }
 
+/// When a key of device `d` stops authenticating: the device's
+/// `key_max_age_secs` after the later of the key's `created_at`
+/// and the last change of the max age (`key_max_age_set_at`), so
+/// a change never expires a key at once; NULL when the device's
+/// keys never expire. `{k}` is the key row's alias.
+macro_rules! key_expires_sql {
+  ($k:literal) => {
+    concat!(
+      "CASE WHEN d.key_max_age_secs > 0 THEN GREATEST(",
+      $k,
+      ".created_at, d.key_max_age_set_at) \
+       + d.key_max_age_secs * interval '1 second' END"
+    )
+  };
+}
+
 /// The device's public keys (`device_public_keys`) aggregated into
-/// one json column, oldest first. The row mapper
+/// one json column, oldest first, each with its `expires_at`. The row mapper
 /// (`row::device_record`) requires it, so every select of a device
 /// row lists `d.*, PUBLIC_KEYS_COL` over `devices d` (or over the
 /// `d` CTE of a delete: a data-modifying CTE and the subqueries of
 /// its outer statement share one snapshot, so the deleted device's
 /// keys are still visible to it).
-pub(crate) const PUBLIC_KEYS_COL: &str = "(SELECT COALESCE(json_agg(json_build_object('public_key', k.public_key, 'created_at', k.created_at) ORDER BY k.created_at, k.public_key), '[]'::json) FROM device_public_keys k WHERE k.device_id = d.id) AS public_keys";
+pub(crate) const PUBLIC_KEYS_COL: &str = concat!(
+  "(SELECT COALESCE(json_agg(json_build_object(",
+  "'public_key', k.public_key, 'created_at', k.created_at, ",
+  "'expires_at', ",
+  key_expires_sql!("k"),
+  ") ORDER BY k.created_at, k.public_key), '[]'::json) ",
+  "FROM device_public_keys k WHERE k.device_id = d.id) AS public_keys"
+);
+
+/// The shortest nonzero `key_max_age_secs`: a rotation reconnects
+/// the websocket, and the periphery rotates at two thirds of the
+/// age, so anything shorter reads as a typo.
+pub const MIN_KEY_MAX_AGE_SECS: u64 = 60 * 60;
+/// The longest `key_max_age_secs` (100 years), keeping the expiry
+/// arithmetic in range.
+pub const MAX_KEY_MAX_AGE_SECS: u64 = 100 * 365 * 24 * 60 * 60;
+
+/// Validates a `key_max_age_secs` / `device_key_max_age_secs`: 0
+/// (never expires) or [MIN_KEY_MAX_AGE_SECS] ..=
+/// [MAX_KEY_MAX_AGE_SECS], 400 otherwise.
+pub fn validate_key_max_age(secs: u64) -> mogh_error::Result<i64> {
+  if secs != 0
+    && !(MIN_KEY_MAX_AGE_SECS..=MAX_KEY_MAX_AGE_SECS).contains(&secs)
+  {
+    return Err(
+      anyhow!(
+        "Invalid key max age {secs}s: 0 (never expires), or \
+        {MIN_KEY_MAX_AGE_SECS}s (an hour) up to \
+        {MAX_KEY_MAX_AGE_SECS}s (100 years)"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(secs as i64)
+}
 
 /// A public key as stored and matched: whitespace trimmed, never
 /// empty (400).
@@ -199,26 +249,34 @@ pub async fn find_device_with_public_key(
   .transpose()
 }
 
-/// One of the device's keys (with its `created_at`), or None when
-/// the device does not have it.
+/// One of the device's keys (with its `created_at` and
+/// `expires_at`) and the device's `key_max_age_secs`, or None when
+/// the device does not have the key.
 pub async fn find_device_public_key(
   device_id: &DeviceId,
   public_key: &str,
-) -> mogh_error::Result<Option<DevicePublicKey>> {
-  sqlx::query(
-    "SELECT public_key, created_at FROM device_public_keys
-     WHERE device_id = $1 AND public_key = $2",
-  )
+) -> mogh_error::Result<Option<(DevicePublicKey, u64)>> {
+  sqlx::query(concat!(
+    "SELECT k.public_key, k.created_at, d.key_max_age_secs, ",
+    key_expires_sql!("k"),
+    " AS expires_at
+     FROM device_public_keys k JOIN devices d ON d.id = k.device_id
+     WHERE k.device_id = $1 AND k.public_key = $2"
+  ))
   .bind(id_uuid(device_id)?)
   .bind(public_key)
   .fetch_optional(pool())
   .await
   .context("Failed to query database for device public key")?
   .map(|row| {
-    Ok(DevicePublicKey {
-      public_key: row.try_get("public_key")?,
-      created_at: row.try_get("created_at")?,
-    })
+    Ok((
+      DevicePublicKey {
+        public_key: row.try_get("public_key")?,
+        created_at: row.try_get("created_at")?,
+        expires_at: row.try_get("expires_at")?,
+      },
+      row.try_get::<i64, _>("key_max_age_secs")? as u64,
+    ))
   })
   .transpose()
 }
@@ -270,19 +328,21 @@ async fn insert_public_keys(
 }
 
 /// Locks the device row for the rest of the transaction (key list
-/// changes serialize on it), 404 when the device is gone.
+/// changes serialize on it), 404 when the device is gone. Returns
+/// whether the device is enabled.
 async fn lock_device(
   tx: &mut Transaction<'_, Postgres>,
   device_id: Uuid,
-) -> mogh_error::Result<()> {
-  sqlx::query("SELECT id FROM devices WHERE id = $1 FOR UPDATE")
-    .bind(device_id)
-    .fetch_optional(&mut **tx)
-    .await
-    .context("Failed to lock device")?
-    .map(|_| ())
-    .context("No device found with given ID")
-    .status_code(StatusCode::NOT_FOUND)
+) -> mogh_error::Result<bool> {
+  sqlx::query_scalar(
+    "SELECT enabled FROM devices WHERE id = $1 FOR UPDATE",
+  )
+  .bind(device_id)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to lock device")?
+  .context("No device found with given ID")
+  .status_code(StatusCode::NOT_FOUND)
 }
 
 /// A key list change is a config change: bumps `updated_at` (the
@@ -314,6 +374,7 @@ pub async fn create_device(
     enabled,
     groups,
     cidr_whitelist,
+    key_max_age_secs => validate_key_max_age(body.key_max_age_secs)?,
   });
   let row = insert
     .fetch_created(&mut *tx)
@@ -347,11 +408,31 @@ pub async fn update_device(
     .await
     .context("Failed to begin transaction")?;
   let mut update = UpdateBuilder::new("devices");
+  let key_max_age_secs = body
+    .key_max_age_secs
+    .map(validate_key_max_age)
+    .transpose()?;
+  // The keys' expiry counts from the last max age change (see
+  // key_expires_sql), a change of value: the same value sent again
+  // (Terraform re-sends every field on an update) must not move it.
+  if let Some(new_max_age) = key_max_age_secs
+    && let Some(current) = sqlx::query_scalar::<_, i64>(
+      "SELECT key_max_age_secs FROM devices WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to lock device")?
+    && current != new_max_age
+  {
+    update.set("key_max_age_set_at", chrono::Utc::now());
+  }
   set_opt_fields!(update, body: {
     name,
     enabled,
     groups,
     cidr_whitelist,
+    key_max_age_secs => key_max_age_secs,
   });
   update
     .fetch_updated(id, &mut *tx)
@@ -444,11 +525,14 @@ pub async fn retire_other_device_public_keys(
       .status_code(StatusCode::NOT_FOUND),
     );
   }
-  let mut retired = sqlx::query(
-    "DELETE FROM device_public_keys
-     WHERE device_id = $1 AND public_key <> $2
-     RETURNING public_key, created_at",
-  )
+  let mut retired = sqlx::query(concat!(
+    "DELETE FROM device_public_keys k USING devices d
+     WHERE d.id = k.device_id AND k.device_id = $1
+       AND k.public_key <> $2
+     RETURNING k.public_key, k.created_at, ",
+    key_expires_sql!("k"),
+    " AS expires_at"
+  ))
   .bind(id)
   .bind(keep)
   .fetch_all(&mut *tx)
@@ -459,6 +543,7 @@ pub async fn retire_other_device_public_keys(
     Ok(DevicePublicKey {
       public_key: row.try_get("public_key")?,
       created_at: row.try_get("created_at")?,
+      expires_at: row.try_get("expires_at")?,
     })
   })
   .collect::<mogh_error::Result<Vec<_>>>()?;
@@ -470,6 +555,66 @@ pub async fn retire_other_device_public_keys(
     (a.created_at, &a.public_key).cmp(&(b.created_at, &b.public_key))
   });
   Ok(retired)
+}
+
+/// Uses the recovery key `recovery_key_id`: sets its
+/// `consumed_at` (only if unused and unexpired, 401 otherwise) and
+/// replaces the device's public keys with `public_key`, in one
+/// transaction. A disabled device (403) or a key held by another
+/// device (23505 → 409) rolls everything back, the recovery key
+/// included. Returns the recovered device.
+pub async fn recover_device(
+  recovery_key_id: Uuid,
+  public_key: &str,
+) -> mogh_error::Result<DeviceRecord> {
+  let public_key = normalize_public_key(public_key)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin transaction")?;
+  // The UPDATE row lock serializes concurrent uses: the second
+  // sees consumed_at set and matches nothing.
+  let device_id: Uuid = sqlx::query_scalar(
+    "UPDATE recovery_keys SET consumed_at = now()
+     WHERE id = $1 AND consumed_at IS NULL
+       AND (expires_at IS NULL OR expires_at > now())
+     RETURNING device_id",
+  )
+  .bind(recovery_key_id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to consume recovery key")?
+  .context("Invalid client credentials")
+  .status_code(StatusCode::UNAUTHORIZED)?;
+  if !lock_device(&mut tx, device_id).await? {
+    // Dropping the transaction keeps the recovery key unused.
+    return Err(
+      anyhow!(
+        "Device is disabled: recovery restores its key, not the \
+        access an admin revoked"
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    );
+  }
+  sqlx::query("DELETE FROM device_public_keys WHERE device_id = $1")
+    .bind(device_id)
+    .execute(&mut *tx)
+    .await
+    .context("Failed to remove device public keys")?;
+  insert_public_keys(
+    &mut tx,
+    device_id,
+    std::slice::from_ref(&public_key),
+    chrono::Utc::now(),
+  )
+  .await?;
+  touch_device(&mut tx, device_id).await?;
+  tx.commit().await.context("Failed to commit transaction")?;
+  Ok(
+    find_device_uuid(device_id)
+      .await?
+      .context("Failed to read back the recovered device")?,
+  )
 }
 
 pub async fn delete_device(

@@ -37,6 +37,7 @@ pub mod node;
 pub mod onboarding_key;
 /// Give users and devices access to files
 pub mod policy;
+pub mod recovery_key;
 /// Store encrypted secret information
 /// which can be interpolated into files.
 pub mod secret;
@@ -107,6 +108,7 @@ pub enum ClientType {
   User,
   Device,
   OnboardingKey,
+  RecoveryKey,
 }
 
 /// Set the checkpointing mode for files

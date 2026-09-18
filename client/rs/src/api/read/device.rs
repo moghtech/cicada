@@ -128,7 +128,17 @@ pub struct GetDevicePublicKeyInfoResponse {
   /// When the key was added to the device.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
-  /// Seconds since `created_at`, by Core's clock, so the device's
-  /// own clock never enters the comparison.
+  /// Seconds since `created_at`, by Core's clock
   pub age_seconds: I64,
+  /// The device's `key_max_age_secs`, 0 when its keys never
+  /// expire. The key's lifetime counts from the later of its
+  /// creation and the last change of this, see `expires_in_seconds`.
+  pub max_age_seconds: I64,
+  /// When the key stops authenticating, or null when it never does.
+  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+  pub expires_at: Option<Iso8601Timestamp>,
+  /// Seconds until `expires_at` by Core's clock (0 once past), or
+  /// null when the key never expires. A periphery rotates once this
+  /// is down to a third of `max_age_seconds`.
+  pub expires_in_seconds: Option<I64>,
 }

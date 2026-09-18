@@ -400,6 +400,7 @@ pub(super) async fn search_suite() {
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
   })
   .await
   .unwrap();
@@ -411,6 +412,7 @@ pub(super) async fn search_suite() {
       expires_at: None,
       groups: None,
       cidr_whitelist: Vec::new(),
+      device_key_max_age_secs: 0,
     },
   )
   .await
@@ -694,6 +696,7 @@ pub(super) async fn sorting_suite() {
         enabled,
         groups: Vec::new(),
         cidr_whitelist: Vec::new(),
+        key_max_age_secs: 0,
       })
       .await
       .unwrap(),
@@ -734,6 +737,7 @@ pub(super) async fn sorting_suite() {
         expires_at: None,
         groups: None,
         cidr_whitelist: Vec::new(),
+        device_key_max_age_secs: 0,
       },
     )
     .await

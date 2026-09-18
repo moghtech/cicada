@@ -1,9 +1,13 @@
+import BatchDelete from "@/components/batch-delete";
 import ConfirmDelete from "@/components/confirm-delete";
+import ExpiresIn from "@/components/expires-in";
 import { AccessBadge, GroupPoliciesSection } from "@/components/group-policies";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import LogsSection from "@/components/logs-table";
+import CreateRecoveryKey from "@/create/recovery-key";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
@@ -18,6 +22,7 @@ import {
 } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
+import { RowSelectionState } from "@tanstack/react-table";
 import { Types } from "cicada_client";
 import { Cable, KeyRound, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
@@ -28,7 +33,9 @@ import {
   EntityPage,
   PageGuard,
   Section,
+  StatusBadge,
 } from "mogh_ui";
+import { useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
 export default function DevicePage() {
@@ -261,6 +268,7 @@ export default function DevicePage() {
             original={{
               ...device,
               public_keys: device.public_keys.map((key) => key.public_key),
+              key_max_age_secs: device.key_max_age_secs ?? 0,
             }}
             update={update}
             setUpdate={setUpdate}
@@ -314,6 +322,27 @@ export default function DevicePage() {
                   },
                 },
                 {
+                  label: "Key max age",
+                  labelHidden: true,
+                  fields: {
+                    key_max_age_secs: (key_max_age_secs, set) => (
+                      <ConfigItem
+                        label="Key max age"
+                        description="How long each public key authenticates, counted from when it was added or from the last change of this value, whichever is later. The Periphery rotates its key once a third of that is left; a key past it is refused, and the device then needs a recovery key. A change never expires a key at once, and gives an expired key a fresh lifetime."
+                      >
+                        <KeyMaxAgeSelector
+                          value={key_max_age_secs ?? 0}
+                          saved={device.key_max_age_secs ?? 0}
+                          onChange={(key_max_age_secs) =>
+                            set({ key_max_age_secs })
+                          }
+                          w={{ base: "100%", sm: "400" }}
+                        />
+                      </ConfigItem>
+                    ),
+                  },
+                },
+                {
                   label: "Source IPs",
                   labelHidden: true,
                   fields: {
@@ -335,7 +364,9 @@ export default function DevicePage() {
             }}
           />
 
-          <LogsSection lock={{ actor: device.id }} />
+          <RecoveryKeysSection device={device} />
+
+          <LogsSection lock={{ involving: device.id }} />
         </EntityPage>
       )}
     </PageGuard>
@@ -345,8 +376,8 @@ export default function DevicePage() {
 /** The device's public keys: any of them authenticates it. The
  * list is edited as a whole (UpdateDevice replaces it), so the
  * Config save applies the adds and removes together. Keys kept
- * keep their `created_at`, shown under the ones already on the
- * device. */
+ * keep their `created_at`, shown (with the saved expiry) under the
+ * ones already on the device. */
 function PublicKeysInput({
   value,
   added,
@@ -359,16 +390,14 @@ function PublicKeysInput({
   return (
     <Stack gap="md" w={{ base: "100%", md: 580 }}>
       {value.map((key, i) => {
-        const added_at = added.find((k) => k.public_key === key)?.created_at;
+        const saved = added.find((k) => k.public_key === key);
         return (
           <TextInput
             key={i}
             value={key}
             placeholder="Enter public key"
             ff="monospace"
-            description={
-              added_at && `Added ${new Date(added_at).toLocaleString()}`
-            }
+            description={saved && <PublicKeyDates publicKey={saved} />}
             inputWrapperOrder={["input", "description"]}
             onChange={(e) =>
               onChange(
@@ -406,5 +435,139 @@ function PublicKeysInput({
         Add key
       </Button>
     </Stack>
+  );
+}
+
+/** When a saved device key was added, and when it expires (or
+ * expired, in the warning color) when the device's keys expire. */
+function PublicKeyDates({ publicKey }: { publicKey: Types.DevicePublicKey }) {
+  const { created_at, expires_at } = publicKey;
+  const expired = !!expires_at && new Date(expires_at).getTime() <= Date.now();
+  return (
+    <>
+      Added {new Date(created_at).toLocaleString()}
+      {expires_at && (
+        <>
+          {" | "}
+          <Text span inherit c={expired ? "Warning" : undefined}>
+            {expired ? "Expired" : "Expires"}{" "}
+            {new Date(expires_at).toLocaleString()}
+          </Text>
+        </>
+      )}
+    </>
+  );
+}
+
+/** Whether a recovery key can still recover its device. */
+function recoveryKeyStatus(
+  key: Types.RecoveryKeyRecord,
+): "Active" | "Expired" | "Consumed" {
+  if (key.consumed_at) return "Consumed";
+  if (key.expires_at && new Date(key.expires_at).getTime() <= Date.now()) {
+    return "Expired";
+  }
+  return "Active";
+}
+
+const RECOVERY_KEY_INTENTS = {
+  Active: "Good",
+  Expired: "Critical",
+  Consumed: "Neutral",
+} as const;
+
+/** The device's recovery keys (consumed and expired ones included),
+ * newest first, with create and batch delete. */
+function RecoveryKeysSection({ device }: { device: Types.DeviceRecord }) {
+  const inv = useInvalidate();
+  const { data } = useRead("ListRecoveryKeys", { device: device.id });
+  const [selected, setSelected] = useState<RowSelectionState>({});
+  // Only the listed keys: one deleted meanwhile has no row to
+  // name it in the delete confirm.
+  const selectedIds = useMemo(
+    () => data?.filter((key) => selected[key.id]).map((key) => key.id) ?? [],
+    [data, selected],
+  );
+  const { mutateAsync: batchDelete, isPending: batchDeletePending } = useWrite(
+    "BatchDeleteRecoveryKeys",
+    {
+      onSuccess: (deleted) => {
+        notifications.show({
+          message: `Deleted ${deleted.length} recovery key${deleted.length === 1 ? "" : "s"}.`,
+          color: "green",
+        });
+        inv(["ListRecoveryKeys"]);
+        setSelected({});
+      },
+    },
+  );
+  return (
+    <Section
+      title="Recovery Keys"
+      icon={<ICONS.RecoveryKey size="1.3rem" />}
+      description="Single-use keys to restore the device's access when its own key is refused (expired, lost or replaced): the Periphery started with one registers a new key pair in place of the device's keys."
+      actions={
+        <Group>
+          <CreateRecoveryKey device={device} />
+          <BatchDelete
+            entity="Recovery Key"
+            items={data}
+            selectedIds={selectedIds}
+            label={(key) =>
+              `Created ${new Date(key.created_at).toLocaleString()} (${recoveryKeyStatus(key)})`
+            }
+            onDelete={(ids) => batchDelete({ ids })}
+            loading={batchDeletePending}
+          />
+        </Group>
+      }
+    >
+      {!!data?.length && (
+        <DataTable
+          tableKey={`${device.id}-recovery-keys-table-v1`}
+          data={data}
+          selectOptions={{
+            selectKey: (key) => key.id,
+            state: [selected, setSelected],
+          }}
+          columns={[
+            {
+              header: "Status",
+              id: "status",
+              accessorFn: recoveryKeyStatus,
+              cell: ({ row: { original: key } }) => {
+                const status = recoveryKeyStatus(key);
+                return (
+                  <Group gap="xs" wrap="nowrap">
+                    <StatusBadge
+                      text={status}
+                      intent={RECOVERY_KEY_INTENTS[status]}
+                    />
+                    {key.consumed_at && (
+                      <Text fz="sm" c="dimmed">
+                        {new Date(key.consumed_at).toLocaleString()}
+                      </Text>
+                    )}
+                  </Group>
+                );
+              },
+            },
+            {
+              header: "Created",
+              accessorKey: "created_at",
+              cell: ({ row }) =>
+                new Date(row.original.created_at).toLocaleString(),
+            },
+            {
+              header: "Expires In",
+              accessorKey: "expires_at",
+              cell: ({ row }) => (
+                <ExpiresIn expires_at={row.original.expires_at} />
+              ),
+            },
+          ]}
+        />
+      )}
+    </Section>
   );
 }

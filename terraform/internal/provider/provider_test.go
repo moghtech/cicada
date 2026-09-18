@@ -95,3 +95,42 @@ func TestCidrWhitelistElements(t *testing.T) {
 		}
 	}
 }
+
+// TestKeyMaxAge checks the `key_max_age_secs` /
+// `device_key_max_age_secs` validator against the range Core accepts:
+// 0 (never expires) or an hour up to 100 years.
+func TestKeyMaxAge(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		secs int64
+		ok   bool
+	}{
+		{0, true},
+		{3600, true},
+		{90 * 24 * 60 * 60, true},
+		{3153600000, true},
+		{1, false},
+		{3599, false},
+		{3153600001, false},
+		{-1, false},
+		{-3600, false},
+	}
+	for _, c := range cases {
+		var res validator.Int64Response
+		req := validator.Int64Request{
+			Path:        path.Root("key_max_age_secs"),
+			ConfigValue: types.Int64Value(c.secs),
+		}
+		keyMaxAge{}.ValidateInt64(ctx, req, &res)
+		if res.Diagnostics.HasError() == c.ok {
+			t.Errorf("%d: diagnostics = %v, want ok = %v", c.secs, res.Diagnostics, c.ok)
+		}
+	}
+	for _, v := range []types.Int64{types.Int64Null(), types.Int64Unknown()} {
+		var res validator.Int64Response
+		keyMaxAge{}.ValidateInt64(ctx, validator.Int64Request{Path: path.Root("key_max_age_secs"), ConfigValue: v}, &res)
+		if res.Diagnostics.HasError() {
+			t.Errorf("%v: diagnostics = %v, want none", v, res.Diagnostics)
+		}
+	}
+}

@@ -256,6 +256,16 @@ CREATE TABLE devices (
   -- Source ip whitelist (CIDR ranges / bare ips) enforced on every
   -- request of the device. Empty means all ips allowed.
   cidr_whitelist TEXT[] NOT NULL DEFAULT '{}',
+  -- How long each of the device's public keys authenticates after
+  -- its created_at, in seconds. 0: never expires. The write layer
+  -- keeps nonzero values at an hour or more.
+  key_max_age_secs BIGINT NOT NULL DEFAULT 0
+    CHECK (key_max_age_secs >= 0),
+  -- When key_max_age_secs last changed: a key's expiry counts from
+  -- the later of its created_at and this, so a change never
+  -- expires a key at once (and gives an expired one a fresh
+  -- lifetime).
+  key_max_age_set_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );
@@ -292,12 +302,32 @@ CREATE TABLE onboarding_keys (
   -- Source ip whitelist (CIDR ranges / bare ips) enforced on every
   -- request presenting the key. Empty means all ips allowed.
   cidr_whitelist TEXT[] NOT NULL DEFAULT '{}',
+  -- The key_max_age_secs of the devices it onboards.
+  device_key_max_age_secs BIGINT NOT NULL DEFAULT 0
+    CHECK (device_key_max_age_secs >= 0),
   created_at  TIMESTAMPTZ NOT NULL,
   updated_at  TIMESTAMPTZ NOT NULL
 );
 
 CREATE INDEX onboarding_keys_name_trgm
   ON onboarding_keys USING GIN (name gin_trgm_ops);
+
+-- Single-use credentials restoring one device's access when its
+-- own key no longer authenticates: a request signed with one
+-- (RecoverDevice) replaces the device's public keys with the new
+-- key it carries and sets consumed_at, in one transaction. Only
+-- the public key is stored. Deleted with their device.
+CREATE TABLE recovery_keys (
+  id          UUID PRIMARY KEY,
+  device_id   UUID NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  public_key  TEXT NOT NULL UNIQUE,
+  expires_at  TIMESTAMPTZ,
+  consumed_at TIMESTAMPTZ,
+  created_at  TIMESTAMPTZ NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX recovery_keys_device_id ON recovery_keys (device_id);
 
 -- Filesystem providers: git hosts (base endpoint + credential)
 -- that populate filesystems by materialized sync. Each sourced
@@ -875,7 +905,8 @@ CREATE TABLE logs (
   -- The request method, eg. 'CreateSecret'.
   method       TEXT NOT NULL,
   actor_type   TEXT NOT NULL
-    CHECK (actor_type IN ('User', 'Device', 'OnboardingKey')),
+    CHECK (actor_type IN
+      ('User', 'Device', 'OnboardingKey', 'RecoveryKey')),
   actor_id     UUID NOT NULL,
   -- The username / device name at request time.
   actor_name   TEXT NOT NULL,
@@ -1032,6 +1063,9 @@ CREATE TRIGGER devices_updated_at
   FOR EACH ROW EXECUTE FUNCTION devices_bump_updated_at();
 CREATE TRIGGER onboarding_keys_updated_at
   BEFORE UPDATE ON onboarding_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER recovery_keys_updated_at
+  BEFORE UPDATE ON recovery_keys
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 -- Sync status stamps (filesystems.synced_commit / last_sync /
 -- last_error, filesystem_providers.last_sync) are telemetry, not

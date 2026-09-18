@@ -24,6 +24,9 @@ export type ReadResponses = {
   ListOnboardingKeys: Types.ListOnboardingKeysResponse;
   GetOnboardingKey: Types.GetOnboardingKeyResponse;
 
+  // ==== RECOVERY KEY ====
+  ListRecoveryKeys: Types.ListRecoveryKeysResponse;
+
   // ==== POLICY ====
   ListPolicies: Types.ListPoliciesResponse;
   GetPolicy: Types.GetPolicyResponse;
@@ -118,6 +121,12 @@ export type WriteResponses = {
   UpdateOnboardingKey: Types.UpdateOnboardingKeyResponse;
   DeleteOnboardingKey: Types.DeleteOnboardingKeyResponse;
   BatchDeleteOnboardingKeys: Types.BatchDeleteOnboardingKeysResponse;
+
+  // ==== RECOVERY KEY ====
+  CreateRecoveryKey: Types.CreateRecoveryKeyResponse;
+  DeleteRecoveryKey: Types.DeleteRecoveryKeyResponse;
+  BatchDeleteRecoveryKeys: Types.BatchDeleteRecoveryKeysResponse;
+  RecoverDevice: Types.RecoverDeviceResponse;
 
   // ==== FILESYSTEM ====
   CreateFilesystem: Types.CreateFilesystemResponse;

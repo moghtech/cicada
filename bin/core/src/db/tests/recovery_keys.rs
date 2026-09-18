@@ -1,0 +1,779 @@
+use super::*;
+
+/// Device key expiry: `key_max_age_secs` is 0 or an hour..100
+/// years (400 otherwise); each key expires `created_at` plus it,
+/// reported on the record and by [GetDevicePublicKeyInfo]; an
+/// expired key is refused with 403 "public key expired" (after the
+/// disabled check, since a disabled device cannot recover); a
+/// changed max age applies to the keys already on the device; and
+/// an onboarding key hands its `device_key_max_age_secs` to the
+/// devices it registers, whatever they ask for.
+///
+/// [GetDevicePublicKeyInfo]: cicada_client::api::read::GetDevicePublicKeyInfo
+pub(super) async fn device_key_expiry_suite() {
+  use axum::http::{HeaderMap, HeaderValue, StatusCode};
+  use chrono::TimeDelta;
+  use cicada_client::api::{
+    read::GetDevicePublicKeyInfo,
+    write::{
+      CreateDevice, CreateOnboardingKey, UpdateDevice,
+      UpdateOnboardingKey,
+    },
+  };
+  use cicada_client::entities::device::DEVICE_KEY_EXPIRED;
+  use mogh_auth_server::RequestAuthentication;
+  use mogh_resolver::Resolve as _;
+
+  use crate::api::{ReadArgs, WriteArgs};
+  use crate::auth::middleware::{
+    Client, DeviceSession, get_client_from_auth,
+  };
+
+  let admin = user_client("expiry-admin", true, Vec::new()).await;
+  let create = |name: &str, key: &str, max_age: u64| CreateDevice {
+    name: String::from(name),
+    public_keys: vec![String::from(key)],
+    enabled: true,
+    groups: Vec::new(),
+    cidr_whitelist: Vec::new(),
+    key_max_age_secs: max_age,
+  };
+  let update =
+    |device: &cicada_client::entities::device::DeviceRecord| {
+      UpdateDevice {
+        id: device.id.clone(),
+        name: None,
+        public_keys: None,
+        enabled: None,
+        groups: None,
+        cidr_whitelist: None,
+        key_max_age_secs: None,
+      }
+    };
+
+  // ==== validation ====
+
+  for bad in [1, 3599, 100 * 365 * 24 * 60 * 60 + 1] {
+    let err = query::device::create_device(create(
+      "expiry-bad",
+      "expiry-bad-pk",
+      bad,
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad}");
+  }
+  let forever = query::device::create_device(create(
+    "expiry-forever",
+    "expiry-forever-pk",
+    0,
+  ))
+  .await
+  .unwrap();
+  assert_eq!(forever.key_max_age_secs, 0);
+  assert!(forever.public_keys[0].expires_at.is_none());
+
+  // ==== an hour's keys ====
+
+  let device = query::device::create_device(create(
+    "expiry-device",
+    "expiry-pk",
+    3600,
+  ))
+  .await
+  .unwrap();
+  assert_eq!(device.key_max_age_secs, 3600);
+  let key = &device.public_keys[0];
+  assert_eq!(
+    key.expires_at,
+    Some(key.created_at + TimeDelta::hours(1))
+  );
+
+  let mut headers = HeaderMap::new();
+  headers.insert("x-api-type", HeaderValue::from_static("Device"));
+  let resolve = |public_key: &str| {
+    get_client_from_auth(
+      RequestAuthentication::PublicKey(String::from(public_key)),
+      TEST_IP,
+      true,
+      &headers,
+    )
+  };
+  resolve("expiry-pk").await.unwrap();
+
+  let device_client = Client::Device(device.clone());
+  let info = GetDevicePublicKeyInfo {}
+    .resolve(&ReadArgs {
+      client: device_client.clone(),
+      token: None,
+      device_key: Some(DeviceSession {
+        public_key: String::from("expiry-pk"),
+      }),
+    })
+    .await
+    .unwrap();
+  assert_eq!(info.max_age_seconds, 3600);
+  assert_eq!(info.expires_at, key.expires_at);
+  assert!((0..60).contains(&info.age_seconds));
+  assert!(
+    (3540..=3600).contains(&info.expires_in_seconds.unwrap()),
+    "{:?}",
+    info.expires_in_seconds
+  );
+
+  // Aged past it: refused as expired. The lifetime counts from the
+  // later of the key's creation and the last max age change, so
+  // both are backdated.
+  sqlx::query(
+    "UPDATE device_public_keys
+     SET created_at = now() - interval '2 hours' WHERE public_key = $1",
+  )
+  .bind("expiry-pk")
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  sqlx::query(
+    "UPDATE devices SET key_max_age_set_at = now() - interval '2 hours'
+     WHERE id = $1",
+  )
+  .bind(crate::db::sql::id_uuid(&device.id).unwrap())
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let err = resolve("expiry-pk").await.err().unwrap();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(
+    format!("{:#}", err.error).contains(DEVICE_KEY_EXPIRED),
+    "{:#}",
+    err.error
+  );
+  // Disabled wins: recovery could not help that one.
+  query::device::update_device(UpdateDevice {
+    enabled: Some(false),
+    ..update(&device)
+  })
+  .await
+  .unwrap();
+  let err = resolve("expiry-pk").await.err().unwrap();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(format!("{:#}", err.error).contains("disabled"));
+  query::device::update_device(UpdateDevice {
+    enabled: Some(true),
+    ..update(&device)
+  })
+  .await
+  .unwrap();
+
+  // A changed max age counts from the change for the keys already
+  // there: raising it gives the expired key a fresh lifetime, and
+  // shortening it never expires a key at once.
+  let err = query::device::update_device(UpdateDevice {
+    key_max_age_secs: Some(10),
+    ..update(&device)
+  })
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  let before = chrono::Utc::now();
+  let raised = query::device::update_device(UpdateDevice {
+    key_max_age_secs: Some(3 * 3600),
+    ..update(&device)
+  })
+  .await
+  .unwrap();
+  let expires = raised.public_keys[0].expires_at.unwrap();
+  assert!(
+    expires >= before + TimeDelta::hours(3)
+      && expires <= chrono::Utc::now() + TimeDelta::hours(3),
+    "{expires}"
+  );
+  resolve("expiry-pk").await.unwrap();
+  let shortened = query::device::update_device(UpdateDevice {
+    key_max_age_secs: Some(3600),
+    ..update(&device)
+  })
+  .await
+  .unwrap();
+  let expires = shortened.public_keys[0].expires_at.unwrap();
+  assert!(expires >= before + TimeDelta::hours(1), "{expires}");
+  resolve("expiry-pk").await.unwrap();
+  // The same value sent again (Terraform re-sends every field on an
+  // update) leaves the lifetime where it was.
+  tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+  let resent = query::device::update_device(UpdateDevice {
+    key_max_age_secs: Some(3600),
+    ..update(&device)
+  })
+  .await
+  .unwrap();
+  assert_eq!(
+    resent.public_keys[0].expires_at,
+    shortened.public_keys[0].expires_at
+  );
+  let cleared = query::device::update_device(UpdateDevice {
+    key_max_age_secs: Some(0),
+    ..update(&device)
+  })
+  .await
+  .unwrap();
+  assert!(cleared.public_keys[0].expires_at.is_none());
+
+  // ==== onboarding keys hand theirs down ====
+
+  let write_args = |client: Client| WriteArgs {
+    client,
+    ip: TEST_IP,
+    api_key: None,
+    token: None,
+    device_key: None,
+  };
+  let create_key = |max_age: u64| CreateOnboardingKey {
+    name: String::from("expiry-onboarding"),
+    private_key: None,
+    enabled: true,
+    expires: 0,
+    device_key_max_age_secs: max_age,
+    groups: None,
+    cidr_whitelist: None,
+  };
+  let err = create_key(59)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  let onboarding = create_key(7200)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap()
+    .created;
+  assert_eq!(onboarding.device_key_max_age_secs, 7200);
+  // The device asks for keys that never expire, and gets the key's.
+  let onboarded =
+    create("expiry-onboarded", "expiry-onboarded-pk", 0)
+      .resolve(&write_args(Client::OnboardingKey(onboarding.clone())))
+      .await
+      .unwrap();
+  assert_eq!(onboarded.key_max_age_secs, 7200);
+  assert!(onboarded.public_keys[0].expires_at.is_some());
+  let updated = UpdateOnboardingKey {
+    id: onboarding.id.clone(),
+    name: None,
+    public_key: None,
+    enabled: None,
+    groups: None,
+    cidr_whitelist: None,
+    device_key_max_age_secs: Some(0),
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(updated.device_key_max_age_secs, 0);
+  // Devices onboarded before keep theirs.
+  assert_eq!(
+    query::device::get_device(&onboarded.id.0)
+      .await
+      .unwrap()
+      .key_max_age_secs,
+    7200
+  );
+
+  for device in [forever, device, onboarded] {
+    query::device::delete_device(device.id.0).await.unwrap();
+  }
+  query::onboarding_key::delete_onboarding_key(onboarding.id.0)
+    .await
+    .unwrap();
+}
+
+/// Recovery keys: admin-only create / list / delete; a
+/// `R_..._R` private key whose public half authenticates as
+/// `X-API-TYPE: RecoveryKey` while unused, unexpired and the device
+/// enabled (401 / 403 otherwise); good for [RecoverDevice] alone;
+/// which replaces every key of the device with the new one and
+/// consumes the recovery key atomically (a disabled device or a
+/// key held elsewhere rolls back, the recovery key stays unused),
+/// closes the sessions on the old keys, and works once. Deleting
+/// the device deletes its recovery keys.
+///
+/// [RecoverDevice]: cicada_client::api::write::RecoverDevice
+pub(super) async fn recovery_keys_suite() {
+  use axum::http::{HeaderMap, HeaderValue, StatusCode};
+  use cicada_client::{
+    api::{
+      read::ListRecoveryKeys,
+      write::{
+        BatchDeleteRecoveryKeys, CreateDevice, CreateRecoveryKey,
+        DeleteRecoveryKey, RecoverDevice, UpdateDevice,
+      },
+    },
+    entities::{
+      ClientType,
+      device::{DeviceId, DeviceRecord},
+      log::{LogOperation, LogTargetKind},
+      typeid::ResourceId as _,
+    },
+  };
+  use mogh_auth_server::RequestAuthentication;
+  use mogh_resolver::Resolve as _;
+
+  use crate::api::{
+    ReadArgs, WriteArgs, read::ReadRequest, write::WriteRequest,
+  };
+  use crate::auth::middleware::{Client, get_client_from_auth};
+  use crate::db::sql::conflict_on_unique_violation;
+  use crate::ws::registry::{self, DeviceConnection, Interest};
+
+  let admin = user_client("recovery-admin", true, Vec::new()).await;
+  let user = user_client("recovery-user", false, Vec::new()).await;
+  let write_args = |client: Client| WriteArgs {
+    client,
+    ip: TEST_IP,
+    api_key: None,
+    token: None,
+    device_key: None,
+  };
+  let read_args = |client: Client| ReadArgs {
+    client,
+    token: None,
+    device_key: None,
+  };
+  let create_device = |name: &str, keys: &[&str]| {
+    query::device::create_device(CreateDevice {
+      name: String::from(name),
+      public_keys: keys.iter().map(|k| String::from(*k)).collect(),
+      enabled: true,
+      groups: Vec::new(),
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+    })
+  };
+  let key_list = |device: &DeviceRecord| {
+    device
+      .public_keys
+      .iter()
+      .map(|k| k.public_key.clone())
+      .collect::<Vec<_>>()
+  };
+  let set_enabled = |device: &DeviceRecord, enabled: bool| {
+    query::device::update_device(UpdateDevice {
+      id: device.id.clone(),
+      name: None,
+      public_keys: None,
+      enabled: Some(enabled),
+      groups: None,
+      cidr_whitelist: None,
+      key_max_age_secs: None,
+    })
+  };
+  let mut headers = HeaderMap::new();
+  headers
+    .insert("x-api-type", HeaderValue::from_static("RecoveryKey"));
+  let resolve_recovery = |public_key: &str| {
+    get_client_from_auth(
+      RequestAuthentication::PublicKey(String::from(public_key)),
+      TEST_IP,
+      true,
+      &headers,
+    )
+  };
+  let mut device_headers = HeaderMap::new();
+  device_headers
+    .insert("x-api-type", HeaderValue::from_static("Device"));
+  let resolve_device = |public_key: &str| {
+    get_client_from_auth(
+      RequestAuthentication::PublicKey(String::from(public_key)),
+      TEST_IP,
+      true,
+      &device_headers,
+    )
+  };
+  let list = async |device: &DeviceRecord| {
+    query::recovery_key::list_recovery_keys(&device.id).await
+  };
+
+  let device = create_device(
+    "recovery-device",
+    &["recovery-old-a", "recovery-old-b"],
+  )
+  .await
+  .unwrap();
+  let other = create_device("recovery-other", &["recovery-other-pk"])
+    .await
+    .unwrap();
+  let create_key = |expires: u64| CreateRecoveryKey {
+    device: device.id.clone(),
+    expires,
+  };
+
+  // ==== admin only ====
+
+  let err = create_key(0)
+    .resolve(&write_args(user.clone()))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = ListRecoveryKeys {
+    device: device.id.clone(),
+  }
+  .resolve(&read_args(user.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = CreateRecoveryKey {
+    device: DeviceId::from_u128(42),
+    expires: 0,
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  let err = ListRecoveryKeys {
+    device: DeviceId::from_u128(42),
+  }
+  .resolve(&read_args(admin.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+  // ==== create, and authenticate with it ====
+
+  let created = create_key(0)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert!(
+    created.private_key.starts_with("R_")
+      && created.private_key.ends_with("_R")
+  );
+  let recovery = created.created;
+  assert_eq!(recovery.device.0, device.id.0);
+  assert!(
+    recovery.consumed_at.is_none() && recovery.expires_at.is_none()
+  );
+  let listed = ListRecoveryKeys {
+    device: device.id.clone(),
+  }
+  .resolve(&read_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(listed.len(), 1);
+  let recovery_client =
+    resolve_recovery(&recovery.public_key).await.unwrap().client;
+  assert!(matches!(
+    &recovery_client,
+    Client::RecoveryKey(key, d)
+      if key.id.0 == recovery.id.0 && d.id.0 == device.id.0
+  ));
+
+  // ==== good for RecoverDevice alone ====
+
+  let err = crate::api::write::dispatch(
+    WriteRequest::CreateRecoveryKey(create_key(0)),
+    recovery_client.clone(),
+    TEST_IP,
+    None,
+    None,
+    None,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = crate::api::read::dispatch(
+    ReadRequest::ListRecoveryKeys(ListRecoveryKeys {
+      device: device.id.clone(),
+    }),
+    recovery_client.clone(),
+    TEST_IP,
+    None,
+    None,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // And nobody else can recover a device.
+  for client in [admin.clone(), Client::Device(device.clone())] {
+    let err = RecoverDevice {
+      public_key: String::from("recovery-new"),
+    }
+    .resolve(&write_args(client))
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN);
+  }
+
+  // ==== failed recoveries leave the key unused ====
+
+  // A disabled device: refused at authentication, and by the
+  // transaction for a client admitted before the disable.
+  set_enabled(&device, false).await.unwrap();
+  assert_eq!(
+    resolve_recovery(&recovery.public_key)
+      .await
+      .err()
+      .unwrap()
+      .status,
+    StatusCode::FORBIDDEN
+  );
+  let err = RecoverDevice {
+    public_key: String::from("recovery-new"),
+  }
+  .resolve(&write_args(recovery_client.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  set_enabled(&device, true).await.unwrap();
+  // A key another device holds.
+  let err = RecoverDevice {
+    public_key: String::from("recovery-other-pk"),
+  }
+  .resolve(&write_args(recovery_client.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(
+    conflict_on_unique_violation(err).status,
+    StatusCode::CONFLICT
+  );
+  assert!(list(&device).await.unwrap()[0].consumed_at.is_none());
+  assert_eq!(
+    key_list(&query::device::get_device(&device.id.0).await.unwrap()),
+    ["recovery-old-a", "recovery-old-b"]
+  );
+  assert_eq!(
+    key_list(&query::device::get_device(&other.id.0).await.unwrap()),
+    ["recovery-other-pk"]
+  );
+
+  // ==== recover ====
+
+  let (outbound, _rx) = tokio::sync::mpsc::channel(8);
+  let session = DeviceConnection::new(
+    device.clone(),
+    String::from("recovery-old-a"),
+    None,
+    TEST_IP,
+    String::from("9.9.9"),
+    Vec::new(),
+    Interest::default(),
+    outbound,
+  );
+  registry::insert(session.clone());
+  let recovered = RecoverDevice {
+    public_key: String::from(" recovery-new "),
+  }
+  .resolve(&write_args(recovery_client.clone()))
+  .await
+  .unwrap();
+  assert_eq!(key_list(&recovered), ["recovery-new"]);
+  assert!(session.is_cancelled());
+  registry::remove(&session);
+  for old in ["recovery-old-a", "recovery-old-b"] {
+    assert_eq!(
+      resolve_device(old).await.err().unwrap().status,
+      StatusCode::UNAUTHORIZED
+    );
+  }
+  resolve_device("recovery-new").await.unwrap();
+  assert!(list(&device).await.unwrap()[0].consumed_at.is_some());
+
+  // ==== once ====
+
+  assert_eq!(
+    resolve_recovery(&recovery.public_key)
+      .await
+      .err()
+      .unwrap()
+      .status,
+    StatusCode::UNAUTHORIZED
+  );
+  // Even for a client admitted before the first use (a race).
+  let err = RecoverDevice {
+    public_key: String::from("recovery-newer"),
+  }
+  .resolve(&write_args(recovery_client.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+  assert_eq!(
+    key_list(&query::device::get_device(&device.id.0).await.unwrap()),
+    ["recovery-new"]
+  );
+
+  // ==== expired keys are unusable ====
+
+  let expired = create_key(
+    (chrono::Utc::now() - chrono::TimeDelta::minutes(1))
+      .timestamp_millis() as u64,
+  )
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap()
+  .created;
+  assert_eq!(
+    resolve_recovery(&expired.public_key)
+      .await
+      .err()
+      .unwrap()
+      .status,
+    StatusCode::UNAUTHORIZED
+  );
+
+  // ==== the audit trail takes the RecoveryKey actor ====
+
+  query::log::create_log(query::log::CreateLogQuery {
+    operation: LogOperation::Update,
+    method: String::from("RecoverDevice"),
+    actor_type: ClientType::RecoveryKey,
+    actor_id: uuid::Uuid::from_u128(recovery.id.to_u128().unwrap()),
+    actor_name: device.name.clone(),
+    ip: TEST_IP,
+    target_type: Some(LogTargetKind::Device),
+    target_id: Some(uuid::Uuid::from_u128(
+      device.id.to_u128().unwrap(),
+    )),
+    target_name: Some(device.name.clone()),
+    target_filesystem: None,
+    target_environments: Vec::new(),
+    error: None,
+    read_dedupe_disabled: false,
+  })
+  .await
+  .unwrap();
+  // A read by the device itself, next to the recovery that
+  // targeted it: the `involving` filter (the device page) lists
+  // both, where `actors` and `targets` list one each.
+  let device_uuid =
+    uuid::Uuid::from_u128(device.id.to_u128().unwrap());
+  query::log::create_log(query::log::CreateLogQuery {
+    operation: LogOperation::Read,
+    method: String::from("GetVersion"),
+    actor_type: ClientType::Device,
+    actor_id: device_uuid,
+    actor_name: device.name.clone(),
+    ip: TEST_IP,
+    target_type: None,
+    target_id: None,
+    target_name: None,
+    target_filesystem: None,
+    target_environments: Vec::new(),
+    error: None,
+    read_dedupe_disabled: false,
+  })
+  .await
+  .unwrap();
+  let logs = async |filters: query::log::LogFilters| {
+    query::log::list_logs(
+      filters,
+      &[],
+      crate::db::sql::Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|log| log.method)
+    .collect::<Vec<_>>()
+  };
+  assert_eq!(
+    logs(query::log::LogFilters {
+      involving: vec![device_uuid],
+      ..Default::default()
+    })
+    .await,
+    ["GetVersion", "RecoverDevice"]
+  );
+  assert_eq!(
+    logs(query::log::LogFilters {
+      actors: vec![device_uuid],
+      ..Default::default()
+    })
+    .await,
+    ["GetVersion"]
+  );
+  assert_eq!(
+    logs(query::log::LogFilters {
+      targets: vec![device_uuid],
+      ..Default::default()
+    })
+    .await,
+    ["RecoverDevice"]
+  );
+  // The logs suite counts rows: leave none behind.
+  sqlx::query(
+    "DELETE FROM logs WHERE actor_id = $1 OR target_id = $1",
+  )
+  .bind(device_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  sqlx::query("DELETE FROM logs WHERE actor_type = 'RecoveryKey'")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  assert_eq!(
+    query::log::target_name(
+      LogTargetKind::RecoveryKey,
+      uuid::Uuid::from_u128(expired.id.to_u128().unwrap()),
+    )
+    .await
+    .unwrap()
+    .as_deref(),
+    Some("recovery-device")
+  );
+
+  // ==== delete ====
+
+  let deleted = DeleteRecoveryKey {
+    id: recovery.id.clone(),
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(deleted.id.0, recovery.id.0);
+  let err = DeleteRecoveryKey {
+    id: recovery.id.clone(),
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  let spare = create_key(0)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap()
+    .created;
+  let err = BatchDeleteRecoveryKeys {
+    ids: vec![spare.id.clone()],
+  }
+  .resolve(&write_args(user.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let deleted = BatchDeleteRecoveryKeys {
+    ids: vec![spare.id.clone(), expired.id.clone()],
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(deleted.len(), 2);
+  assert!(list(&device).await.unwrap().is_empty());
+
+  // ==== deleted with the device ====
+
+  let last = create_key(0)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap()
+    .created;
+  query::device::delete_device(device.id.0.clone())
+    .await
+    .unwrap();
+  assert!(
+    query::recovery_key::find_recovery_key_with_public_key(
+      last.public_key
+    )
+    .await
+    .unwrap()
+    .is_none()
+  );
+  query::device::delete_device(other.id.0).await.unwrap();
+}

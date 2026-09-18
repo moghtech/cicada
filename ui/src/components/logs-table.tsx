@@ -40,6 +40,15 @@ const ACTOR_ICONS: Record<Types.ClientType, typeof ICONS.User> = {
   User: ICONS.User,
   Device: ICONS.Device,
   OnboardingKey: ICONS.OnboardingKey,
+  RecoveryKey: ICONS.RecoveryKey,
+};
+
+/** What kind of client an actor is, for display. */
+export const ACTOR_LABELS: Record<Types.ClientType, string> = {
+  User: "User",
+  Device: "Device",
+  OnboardingKey: "Onboarding key",
+  RecoveryKey: "Recovery key",
 };
 
 const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
@@ -57,6 +66,7 @@ const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   User: ICONS.User,
   Device: ICONS.Device,
   OnboardingKey: ICONS.OnboardingKey,
+  RecoveryKey: ICONS.RecoveryKey,
   ApiKey: ICONS.Access,
 };
 
@@ -105,8 +115,11 @@ function targetLink(target: Types.LogTarget): string | undefined {
       return id ? `/devices/${id}` : undefined;
     case Types.LogTargetKind.OnboardingKey:
       return id ? `/onboarding-keys/${id}` : undefined;
-    // Api keys only appear on their owner's profile.
+    // Api keys only appear on their owner's profile, and recovery
+    // keys have no page of their own (the target is named after
+    // their device).
     case Types.LogTargetKind.ApiKey:
+    case Types.LogTargetKind.RecoveryKey:
       return undefined;
   }
 }
@@ -157,8 +170,10 @@ function EnvironmentBadges({
   );
 }
 
-/** Where an actor links: the user / device / onboarding key page. */
-function actorLink(actor: Types.LogActor): string {
+/** Where an actor links: the user / device / onboarding key page.
+ * A recovery key has no page (its actor is named after the device
+ * it recovered, the id is the key's), so it doesn't link. */
+function actorLink(actor: Types.LogActor): string | undefined {
   switch (actor.kind) {
     case Types.ClientType.User:
       return `/users/${actor.id}`;
@@ -166,6 +181,8 @@ function actorLink(actor: Types.LogActor): string {
       return `/devices/${actor.id}`;
     case Types.ClientType.OnboardingKey:
       return `/onboarding-keys/${actor.id}`;
+    case Types.ClientType.RecoveryKey:
+      return undefined;
   }
 }
 
@@ -231,8 +248,13 @@ const MULTI_SELECT_STYLES = {
  * - `target`: the requests that read or changed this resource (a
  *   filesystem's include its nodes, an environment's the file
  *   reads interpolated with it).
+ * - `involving`: both, for a resource that acts and is acted on (a
+ *   device: its own requests, next to the admin's changes to it and
+ *   the recovery key that recovered it). The selectors stay, to
+ *   narrow within.
  */
-export type LogsLock = { actor: string } | { target: string };
+export type LogsLock =
+  { actor: string } | { target: string } | { involving: string };
 
 export interface LogsTableProps {
   /** Persists the table sort; distinct per lock kind, since the
@@ -255,6 +277,10 @@ export function LogsTable({
 }: LogsTableProps) {
   const lockedActor = lock && "actor" in lock ? lock.actor : undefined;
   const lockedTarget = lock && "target" in lock ? lock.target : undefined;
+  const involving = useMemo(
+    () => (lock && "involving" in lock ? [lock.involving] : []),
+    [lock],
+  );
 
   const [operations, setOperations] = useFilterList("operations", urlFilters);
   const [users, setUsers] = useFilterList("users", urlFilters);
@@ -294,7 +320,7 @@ export function LogsTable({
     useListPage({
       tableKey,
       sortKeys: Object.values(Types.LogSortBy),
-      deps: [operationFilter, actors, targets, kindFilter, ips],
+      deps: [operationFilter, actors, targets, involving, kindFilter, ips],
     });
   const { data, error } = useRead(
     "ListLogs",
@@ -302,6 +328,7 @@ export function LogsTable({
       operations: operationFilter,
       actors,
       targets,
+      involving,
       target_kinds: kindFilter,
       ips,
       ...params,
@@ -441,16 +468,24 @@ export function LogsTable({
                   header: "Actor",
                   accessorFn: (log: Types.LogRecord) => log.actor.name,
                   cell: ({ row }: { row: { original: Types.LogRecord } }) => {
-                    const Icon = ACTOR_ICONS[row.original.actor.kind];
+                    const { kind, id } = row.original.actor;
+                    const Icon = ACTOR_ICONS[kind];
                     const link = actorLink(row.original.actor);
                     return (
-                      <Tooltip label={row.original.actor.id} openDelay={500}>
+                      <Tooltip
+                        label={`${ACTOR_LABELS[kind]} (${id})`}
+                        openDelay={500}
+                      >
                         <Group
                           gap="0.5rem"
                           wrap="nowrap"
                           w="fit-content"
-                          className="hover-underline"
-                          renderRoot={(props) => <Link to={link} {...props} />}
+                          className={link ? "hover-underline" : undefined}
+                          renderRoot={
+                            link
+                              ? (props) => <Link to={link} {...props} />
+                              : undefined
+                          }
                         >
                           <Icon size="1rem" />
                           <Text>{row.original.actor.name}</Text>

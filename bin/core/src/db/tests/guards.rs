@@ -445,6 +445,7 @@ pub(super) async fn resolver_guards_suite() {
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
     },
   )
   .await
@@ -479,6 +480,7 @@ pub(super) async fn resolver_guards_suite() {
       enabled: None,
       groups: None,
       cidr_whitelist: None,
+      key_max_age_secs: None,
     }
     .resolve(&wargs(client))
     .await
@@ -810,6 +812,7 @@ pub(super) async fn resolver_guards_suite() {
         expires_at: None,
         groups: Some(vec![String::from("guard-group")]),
         cidr_whitelist: Vec::new(),
+        device_key_max_age_secs: 0,
       },
     )
     .await
@@ -899,6 +902,7 @@ pub(super) async fn resolver_guards_suite() {
       enabled: true,
       groups: Vec::new(),
       cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
     },
   ))
   .await
@@ -955,6 +959,7 @@ pub(super) async fn resolver_guards_suite() {
       operations: Vec::new(),
       actors: Vec::new(),
       targets: Vec::new(),
+      involving: Vec::new(),
       target_kinds: Vec::new(),
       ips: ips.iter().map(|ip| ip.to_string()).collect(),
       terms: Vec::new(),

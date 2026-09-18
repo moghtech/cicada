@@ -107,6 +107,8 @@ pub struct CreateOnboardingKeyQuery {
   pub expires_at: Option<Iso8601Timestamp>,
   pub groups: Option<Vec<String>>,
   pub cidr_whitelist: Vec<String>,
+  /// Validated, see [super::device::validate_key_max_age].
+  pub device_key_max_age_secs: i64,
 }
 
 pub async fn create_onboarding_key(
@@ -120,6 +122,7 @@ pub async fn create_onboarding_key(
     expires_at => query.expires_at,
     groups => query.groups.unwrap_or_default(),
     cidr_whitelist,
+    device_key_max_age_secs,
   });
   insert
     .fetch_created(pool())
@@ -131,6 +134,10 @@ pub async fn create_onboarding_key(
 pub async fn update_onboarding_key(
   body: UpdateOnboardingKey,
 ) -> mogh_error::Result<OnboardingKeyRecord> {
+  let device_key_max_age_secs = body
+    .device_key_max_age_secs
+    .map(super::device::validate_key_max_age)
+    .transpose()?;
   let mut update = UpdateBuilder::new("onboarding_keys");
   set_opt_fields!(update, body: {
     name,
@@ -138,6 +145,7 @@ pub async fn update_onboarding_key(
     enabled,
     groups,
     cidr_whitelist,
+    device_key_max_age_secs => device_key_max_age_secs,
   });
   update
     .fetch_updated(id_uuid(&body.id)?, pool())

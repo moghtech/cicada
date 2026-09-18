@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -34,6 +35,7 @@ type deviceModel struct {
 	Enabled       types.Bool   `tfsdk:"enabled"`
 	Groups        types.Set    `tfsdk:"groups"`
 	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
+	KeyMaxAgeSecs types.Int64  `tfsdk:"key_max_age_secs"`
 	CreatedAt     types.String `tfsdk:"created_at"`
 	UpdatedAt     types.String `tfsdk:"updated_at"`
 }
@@ -45,6 +47,7 @@ func (m *deviceModel) fromApi(ctx context.Context, d *client.Device, diags *diag
 	m.Enabled = types.BoolValue(d.Enabled)
 	m.Groups = stringSetValue(ctx, d.Groups, diags)
 	m.CidrWhitelist = stringSetValue(ctx, d.CidrWhitelist, diags)
+	m.KeyMaxAgeSecs = types.Int64Value(d.KeyMaxAgeSecs)
 	m.CreatedAt = types.StringValue(d.CreatedAt)
 	m.UpdatedAt = types.StringValue(d.UpdatedAt)
 }
@@ -72,7 +75,8 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"public_keys": schema.SetAttribute{
 				MarkdownDescription: "The device's public keys (SPKI, base64, as `cicada_onboarding_key.public_key` returns one), any of which authenticates its requests; at least one. " +
 					"A Periphery rotating its own key pair (`key_rotation_interval`) changes this list on the server, " +
-					"so add `lifecycle { ignore_changes = [public_keys] }` to a device whose Periphery rotates.",
+					"so add `lifecycle { ignore_changes = [public_keys] }` to a device whose Periphery rotates " +
+					"(including every device with a nonzero `key_max_age_secs`).",
 				ElementType: types.StringType,
 				Required:    true,
 				// Core trims keys and drops blanks, which would leave
@@ -104,6 +108,17 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:     setdefault.StaticValue(emptyStringSet()),
 				Validators:  cidrWhitelistValidators(),
 			},
+			"key_max_age_secs": schema.Int64Attribute{
+				MarkdownDescription: "How long each public key authenticates after it was added to the device, in seconds: " +
+					"`0` (default) for keys that never expire, otherwise 3600 (an hour) up to 3153600000 (100 years). " +
+					"A key past it is refused, so the device's Periphery rotates its key pair on its own once a third of the lifetime is left; " +
+					"a device that could not rotate in time needs a recovery key (device page). " +
+					"The lifetime counts from the later of the key's creation and the last change of this value, so a change never expires a key at once.",
+				Optional:   true,
+				Computed:   true,
+				Default:    int64default.StaticInt64(0),
+				Validators: []validator.Int64{keyMaxAge{}},
+			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
@@ -117,11 +132,12 @@ func (r *deviceResource) Create(ctx context.Context, req resource.CreateRequest,
 		return
 	}
 	body := map[string]any{
-		"name":           plan.Name.ValueString(),
-		"public_keys":    stringSetToSlice(ctx, plan.PublicKeys, &res.Diagnostics),
-		"enabled":        plan.Enabled.ValueBool(),
-		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
-		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"name":             plan.Name.ValueString(),
+		"public_keys":      stringSetToSlice(ctx, plan.PublicKeys, &res.Diagnostics),
+		"enabled":          plan.Enabled.ValueBool(),
+		"groups":           stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"cidr_whitelist":   stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"key_max_age_secs": plan.KeyMaxAgeSecs.ValueInt64(),
 	}
 	if res.Diagnostics.HasError() {
 		return
@@ -157,11 +173,12 @@ func (r *deviceResource) Update(ctx context.Context, req resource.UpdateRequest,
 		return
 	}
 	body := map[string]any{
-		"id":             state.Id.ValueString(),
-		"name":           plan.Name.ValueString(),
-		"enabled":        plan.Enabled.ValueBool(),
-		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
-		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"id":               state.Id.ValueString(),
+		"name":             plan.Name.ValueString(),
+		"enabled":          plan.Enabled.ValueBool(),
+		"groups":           stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"cidr_whitelist":   stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"key_max_age_secs": plan.KeyMaxAgeSecs.ValueInt64(),
 	}
 	// UpdateDevice replaces the whole key list, so it is sent only
 	// when the configuration changes it. A Periphery may rotate its

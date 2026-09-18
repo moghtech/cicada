@@ -32,6 +32,7 @@ use cicada_client::entities::{
   node::{ArchivedNodeListItem, NodeId, NodeListItem, NodeRecord},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
   policy::{PolicyId, PolicyRecord},
+  recovery_key::{RecoveryKeyId, RecoveryKeyRecord},
   secret::{SecretId, SecretListItem, SecretRecord},
   secret_mapping::{SecretMappingId, SecretMappingRecord},
   secret_provider::{SecretProviderId, SecretProviderRecord},
@@ -183,6 +184,7 @@ pub fn device_record(r: &PgRow) -> mogh_error::Result<DeviceRecord> {
         "public_keys",
       )?
       .0,
+    key_max_age_secs: r.try_get::<i64, _>("key_max_age_secs")? as u64,
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
     // Live-connection state overlaid by the read api
@@ -206,8 +208,25 @@ pub fn onboarding_key_record(
     public_key: r.try_get("public_key")?,
     enabled: r.try_get("enabled")?,
     groups: r.try_get("groups")?,
+    device_key_max_age_secs: r
+      .try_get::<i64, _>("device_key_max_age_secs")?
+      as u64,
     expires_at: get_opt_ts(r, "expires_at")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn recovery_key_record(
+  r: &PgRow,
+) -> mogh_error::Result<RecoveryKeyRecord> {
+  Ok(RecoveryKeyRecord {
+    id: get_id::<RecoveryKeyId>(r, "id")?,
+    device: get_id::<DeviceId>(r, "device_id")?,
+    public_key: r.try_get("public_key")?,
+    expires_at: get_opt_ts(r, "expires_at")?,
+    consumed_at: get_opt_ts(r, "consumed_at")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })

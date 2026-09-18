@@ -68,6 +68,7 @@ impl Resolve<ReadArgs> for ListLogs {
         operations: self.operations,
         actors: filter_ids(&self.actors),
         targets: filter_ids(&self.targets),
+        involving: filter_ids(&self.involving),
         target_kinds: self.target_kinds,
         ips: filter_ips(&self.ips)?,
       },

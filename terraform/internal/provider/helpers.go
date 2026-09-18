@@ -273,6 +273,38 @@ func (v cidrOrIp) ValidateString(ctx context.Context, req validator.StringReques
 	}
 }
 
+// The `key_max_age_secs` / `device_key_max_age_secs` range Core
+// accepts besides 0 (never expires): an hour up to 100 years.
+const (
+	minKeyMaxAgeSecs int64 = 60 * 60
+	maxKeyMaxAgeSecs int64 = 100 * 365 * 24 * 60 * 60
+)
+
+// keyMaxAge checks a device key max age: 0 (never expires) or
+// minKeyMaxAgeSecs ..= maxKeyMaxAgeSecs, which Core otherwise refuses
+// (400) mid-apply.
+type keyMaxAge struct{}
+
+func (keyMaxAge) Description(context.Context) string {
+	return fmt.Sprintf("must be 0 (keys never expire) or between %d (an hour) and %d (100 years)",
+		minKeyMaxAgeSecs, maxKeyMaxAgeSecs)
+}
+
+func (v keyMaxAge) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (v keyMaxAge) ValidateInt64(ctx context.Context, req validator.Int64Request, res *validator.Int64Response) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	secs := req.ConfigValue.ValueInt64()
+	if secs != 0 && (secs < minKeyMaxAgeSecs || secs > maxKeyMaxAgeSecs) {
+		res.Diagnostics.AddAttributeError(req.Path, "Invalid key max age",
+			fmt.Sprintf("%d: %s.", secs, v.Description(ctx)))
+	}
+}
+
 // permRegex validates file permissions: 3 or 4 octal digits.
 var permRegex = regexp.MustCompile(`^[0-7]{3,4}$`)
 

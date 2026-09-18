@@ -1,4 +1,5 @@
 import { CopyButton, useManageAuth, useShiftKeyListener } from "mogh_ui";
+import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import { useInvalidate } from "@/lib/hooks";
 import {
@@ -41,24 +42,13 @@ export default function CreateApiKey() {
   );
 }
 
-const EXPIRES_OPTIONS = ["90 days", "180 days", "1 year", "Never"] as const;
+const EXPIRES_OPTIONS = [
+  "90 days",
+  "180 days",
+  "1 year",
+  "Never",
+] as const satisfies readonly ExpiresOption[];
 type ExpiresOptions = (typeof EXPIRES_OPTIONS)[number];
-const ONE_DAY_MS = 1000 * 60 * 60 * 24;
-
-function expiresTimestamp(option: ExpiresOptions): number {
-  const now = Date.now();
-  switch (option) {
-    case "90 days":
-      return now + ONE_DAY_MS * 90;
-    case "180 days":
-      return now + ONE_DAY_MS * 180;
-    case "1 year":
-      return now + ONE_DAY_MS * 365;
-    case "Never":
-      return 0;
-  }
-}
-
 function CreateApiKeyForm({ close }: { close: () => void }) {
   const inv = useInvalidate();
   const [created, setCreated] =

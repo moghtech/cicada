@@ -1,5 +1,5 @@
 import ActivityChart from "@/components/activity-chart";
-import { LogsTable } from "@/components/logs-table";
+import { ACTOR_LABELS, LogsTable } from "@/components/logs-table";
 import { useRead, useSetTitle, useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import {
@@ -416,12 +416,16 @@ const ACTOR_ICONS: Record<Types.ClientType, LucideIcon> = {
   User: ICONS.User,
   Device: ICONS.Device,
   OnboardingKey: ICONS.OnboardingKey,
+  RecoveryKey: ICONS.RecoveryKey,
 };
 
-const ACTOR_PATHS: Record<Types.ClientType, string> = {
+/** The actor pages. Recovery keys have none: their actor is named
+ * after the device they recovered, the id is the key's. */
+const ACTOR_PATHS: Record<Types.ClientType, string | undefined> = {
   User: "/users",
   Device: "/devices",
   OnboardingKey: "/onboarding-keys",
+  RecoveryKey: undefined,
 };
 
 function ActivitySection() {
@@ -495,8 +499,11 @@ function ActivitySection() {
             rows={(data?.actors ?? []).map((actor) => ({
               key: actor.id,
               icon: ACTOR_ICONS[actor.kind],
+              iconLabel: ACTOR_LABELS[actor.kind],
               name: actor.name,
-              path: `${ACTOR_PATHS[actor.kind]}/${actor.id}`,
+              path:
+                ACTOR_PATHS[actor.kind] &&
+                `${ACTOR_PATHS[actor.kind]}/${actor.id}`,
               value: actor.requests,
               errors: actor.errors,
             }))}
@@ -576,10 +583,13 @@ function Figure({
 interface RankingRow {
   key: string;
   icon?: LucideIcon;
+  /** The icon's tooltip, eg. the kind of client. */
+  iconLabel?: string;
   /** Null when the resource has since been permanently deleted. */
   name: string | undefined;
   archived?: boolean;
-  path: string;
+  /** Where the name links, none: plain text. */
+  path?: string;
   value: number;
   errors: number;
   breakdown?: string;
@@ -617,19 +627,25 @@ function Ranking({
             <Group gap="xs" justify="space-between" wrap="nowrap">
               <Group gap={6} wrap="nowrap" style={{ minWidth: 0 }}>
                 {row.icon && (
-                  <row.icon size="0.9rem" style={{ flexShrink: 0 }} />
+                  <Tooltip label={row.iconLabel} disabled={!row.iconLabel}>
+                    <row.icon size="0.9rem" style={{ flexShrink: 0 }} />
+                  </Tooltip>
                 )}
                 {row.name === undefined ? (
                   <Text fz="sm" c="dimmed" fs="italic">
                     Deleted
                   </Text>
-                ) : (
+                ) : row.path ? (
                   <Text
                     component={Link}
                     to={row.path}
                     fz="sm"
                     className="hover-underline text-ellipsis"
                   >
+                    {row.name}
+                  </Text>
+                ) : (
+                  <Text fz="sm" className="text-ellipsis">
                     {row.name}
                   </Text>
                 )}

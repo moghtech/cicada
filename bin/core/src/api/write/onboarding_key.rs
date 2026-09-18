@@ -1,20 +1,14 @@
-use cicada_client::{
-  api::write::{
-    BatchDeleteOnboardingKeys, CreateOnboardingKey,
-    CreateOnboardingKeyResponse, DeleteOnboardingKey,
-    UpdateOnboardingKey,
-  },
-  entities::Iso8601Timestamp,
+use cicada_client::api::write::{
+  BatchDeleteOnboardingKeys, CreateOnboardingKey,
+  CreateOnboardingKeyResponse, DeleteOnboardingKey,
+  UpdateOnboardingKey,
 };
 use mogh_auth_server::rand::random_string;
-use mogh_error::{
-  AddStatusCode as _, StatusCode, anyhow::Context as _,
-};
 use mogh_pki::EncodedKeyPair;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
+  api::write::{WriteArgs, expires_at_from_millis},
   auth::normalize_cidr_whitelist,
   db::query::{self, onboarding_key::CreateOnboardingKeyQuery},
 };
@@ -53,24 +47,7 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
     .public
     .into_inner();
 
-    let expires = if self.expires == 0 {
-      None
-    } else {
-      Some(
-        i64::try_from(self.expires)
-          .ok()
-          .and_then(|millis| {
-            Iso8601Timestamp::from_timestamp(millis / 1_000, 0)
-          })
-          // A millisecond value outside chrono's range would wrap
-          // negative and land as "never expires". Refuse it instead.
-          .context(
-            "Invalid 'expires': not a representable unix \
-            millisecond timestamp",
-          )
-          .status_code(StatusCode::BAD_REQUEST)?,
-      )
-    };
+    let expires = expires_at_from_millis(self.expires)?;
 
     let created = query::onboarding_key::create_onboarding_key(
       CreateOnboardingKeyQuery {
@@ -81,6 +58,9 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
         expires_at: expires,
         cidr_whitelist: normalize_cidr_whitelist(
           self.cidr_whitelist.unwrap_or_default(),
+        )?,
+        device_key_max_age_secs: query::device::validate_key_max_age(
+          self.device_key_max_age_secs,
         )?,
       },
     )

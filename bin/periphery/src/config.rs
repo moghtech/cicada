@@ -244,6 +244,11 @@ pub fn periphery_config() -> &'static PeripheryConfig {
         env.cicada_private_key,
       )
       .unwrap_or(config.private_key),
+      recovery_key: maybe_read_item_from_file(
+        env.cicada_recovery_key_file,
+        env.cicada_recovery_key,
+      )
+      .or(config.recovery_key),
       onboarding_key: maybe_read_item_from_file(
         env.cicada_onboarding_key_file,
         env.cicada_onboarding_key,

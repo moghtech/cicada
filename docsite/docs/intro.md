@@ -229,7 +229,7 @@ services:
 
 Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate with, layered with `+` (`?env=base+prod`).
 
-The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other, granted access by [policy](./access-control.md), listed in the UI, cut off by disabling it, and recorded in the [audit log](./audit-logs.md).
+The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. It cannot rotate that key or use a recovery key yet, so onboard it with a key whose device key max age is `Never`: with a [max age](./setup/connect-devices.mdx#key-expiry), its key would expire and only deleting the device brings it back. From there it is a device like any other, granted access by [policy](./access-control.md), listed in the UI, cut off by disabling it, and recorded in the [audit log](./audit-logs.md).
 
 A config source that fails to load is reported and skipped rather than aborting startup, so an unreachable Core leaves Komodo starting on its other sources. Watch the startup logs.
 

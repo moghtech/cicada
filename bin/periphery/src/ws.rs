@@ -299,6 +299,11 @@ pub async fn supervisor() {
             "Connected to Core websocket as device {}",
             conn.welcome.device_id.0
           );
+          crate::recover::warn_if_unused();
+          // A reconnect may follow a device update (a max age set
+          // or shortened), or the onboarding / recovery the startup
+          // check could not ask past.
+          crate::rotate::check_soon();
           *link
             .connection
             .write()
@@ -422,17 +427,18 @@ async fn connect(
   };
 
   let status = e.downcast_ref::<http::StatusCode>().copied();
-  if status == Some(http::StatusCode::UNAUTHORIZED) {
-    // Not a known device: attempt onboarding, then retry the
-    // connect immediately.
+  let expired = crate::onboard::key_expired(&e);
+  if status == Some(http::StatusCode::UNAUTHORIZED) || expired {
+    // Not a known device, or its key expired: recover or onboard,
+    // then retry the connect immediately.
     let span = tracing::Span::current();
     match tokio::task::spawn_blocking(move || {
-      span.in_scope(crate::onboard::onboard_device)
+      span.in_scope(|| crate::onboard::regain_access(expired))
     })
     .await
     {
       Ok(Ok(())) => return Connect::Onboarded,
-      Ok(Err(e)) => error!("Onboarding failed | {e:#}"),
+      Ok(Err(e)) => error!("{e:#}"),
       Err(e) => error!("Onboarding task failed | {e:?}"),
     }
   } else if status == Some(http::StatusCode::FORBIDDEN) {

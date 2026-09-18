@@ -26,6 +26,9 @@ services:
       CICADA_FILESYSTEMS: "my-filesystem|kind=fuse|envs=base,prod|uid=1000"
       CICADA_ONBOARDING_KEY: my-onboarding-key
       CICADA_DEVICE_NAME: my-device-name
+      ## Single-use key from the device page, for when the device key
+      ## no longer authenticates (expired / lost). Remove after use.
+      # CICADA_RECOVERY_KEY: my-recovery-key
     # The image's built-in healthcheck reports healthy once every
     # configured mount is served, so dependent containers can wait
     # with `depends_on: condition: service_healthy`.

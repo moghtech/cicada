@@ -1,12 +1,13 @@
 import { useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
-import { Button, Popover, Stack, TextInput } from "@mantine/core";
+import { Button, Popover, Select, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import GroupMultiSelector from "@/components/group-multi-selector";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
+import { keyMaxAgeOptions } from "@/components/key-max-age-selector";
 
 export default function CreateDevice() {
   const [opened, { open, close, toggle }] = useDisclosure(false);
@@ -54,6 +55,8 @@ function CreateDeviceForm({ close }: { close: () => void }) {
     groups: string[];
     cidr_whitelist: string[];
     public_key: string;
+    /** Seconds, as the select's string value. */
+    key_max_age_secs: string;
   }>({
     mode: "uncontrolled",
     initialValues: {
@@ -62,6 +65,7 @@ function CreateDeviceForm({ close }: { close: () => void }) {
       groups: [],
       cidr_whitelist: [],
       public_key: "",
+      key_max_age_secs: "0",
     },
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
@@ -77,8 +81,12 @@ function CreateDeviceForm({ close }: { close: () => void }) {
       renderRoot={(props) => (
         <form
           {...props}
-          onSubmit={form.onSubmit(({ public_key, ...form }) =>
-            mutate({ ...form, public_keys: [public_key] }),
+          onSubmit={form.onSubmit(({ public_key, key_max_age_secs, ...form }) =>
+            mutate({
+              ...form,
+              public_keys: [public_key],
+              key_max_age_secs: Number(key_max_age_secs),
+            }),
           )}
         />
       )}
@@ -96,6 +104,15 @@ function CreateDeviceForm({ close }: { close: () => void }) {
         description="More keys can be added on the device page."
         placeholder="Enter key"
         key={form.key("public_key")}
+      />
+      <Select
+        {...form.getInputProps("key_max_age_secs")}
+        label="Key max age"
+        description="How long each key authenticates after it was added. The Periphery rotates its key before then."
+        data={keyMaxAgeOptions()}
+        allowDeselect={false}
+        comboboxProps={{ withinPortal: false }}
+        key={form.key("key_max_age_secs")}
       />
       <GroupMultiSelector
         {...form.getInputProps("groups")}

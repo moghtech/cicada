@@ -204,6 +204,7 @@ pub enum LogTargetKind {
   User,
   Device,
   OnboardingKey,
+  RecoveryKey,
   ApiKey,
 }
 
@@ -217,7 +218,8 @@ impl LogTargetKind {
       filesystem_provider::FilesystemProviderId,
       key_provider::KeyProviderId, node::NodeId,
       onboarding_key::OnboardingKeyId, policy::PolicyId,
-      secret::SecretId, secret_mapping::SecretMappingId,
+      recovery_key::RecoveryKeyId, secret::SecretId,
+      secret_mapping::SecretMappingId,
       secret_provider::SecretProviderId, user::UserId,
     };
     match self {
@@ -237,6 +239,7 @@ impl LogTargetKind {
       LogTargetKind::User => Some(UserId::PREFIX),
       LogTargetKind::Device => Some(DeviceId::PREFIX),
       LogTargetKind::OnboardingKey => Some(OnboardingKeyId::PREFIX),
+      LogTargetKind::RecoveryKey => Some(RecoveryKeyId::PREFIX),
       LogTargetKind::ApiKey => Some(ApiKeyId::PREFIX),
     }
   }
@@ -245,12 +248,14 @@ impl LogTargetKind {
 /// The [ResourceId::PREFIX] for actor ids of the given client type.
 pub fn actor_id_prefix(kind: ClientType) -> &'static str {
   use crate::entities::{
-    device::DeviceId, onboarding_key::OnboardingKeyId, user::UserId,
+    device::DeviceId, onboarding_key::OnboardingKeyId,
+    recovery_key::RecoveryKeyId, user::UserId,
   };
   match kind {
     ClientType::User => UserId::PREFIX,
     ClientType::Device => DeviceId::PREFIX,
     ClientType::OnboardingKey => OnboardingKeyId::PREFIX,
+    ClientType::RecoveryKey => RecoveryKeyId::PREFIX,
   }
 }
 

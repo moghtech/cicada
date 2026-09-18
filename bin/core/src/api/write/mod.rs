@@ -2,7 +2,7 @@ use axum::{Extension, Router, extract::Path, routing::post};
 use cicada_client::api::write::*;
 use futures_util::future::BoxFuture;
 use mogh_error::anyhow::Context as _;
-use mogh_error::{Json, Response};
+use mogh_error::{AddStatusCode as _, Json, Response, StatusCode};
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,6 +13,7 @@ use typeshare::typeshare;
 use ulid::Ulid;
 
 use cicada_client::entities::{
+  Iso8601Timestamp,
   log::{LogOperation, LogTargetKind},
   typeid::decode_any,
 };
@@ -39,6 +40,7 @@ mod names;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
+pub mod recovery_key;
 pub mod secret;
 pub mod secret_mapping;
 pub mod secret_provider;
@@ -61,6 +63,25 @@ pub struct WriteArgs {
   /// session's key for tunneled requests).
   /// [RetireOtherDevicePublicKeys] keeps it and removes the rest.
   pub(crate) device_key: Option<DeviceSession>,
+}
+
+/// An `expires` request field (unix milliseconds, 0 for never) as
+/// the stored expiry. A value outside chrono's range would wrap
+/// negative and land as "never expires": refused (400) instead.
+pub(crate) fn expires_at_from_millis(
+  millis: u64,
+) -> mogh_error::Result<Option<Iso8601Timestamp>> {
+  if millis == 0 {
+    return Ok(None);
+  }
+  i64::try_from(millis)
+    .ok()
+    .and_then(|millis| Iso8601Timestamp::from_timestamp(millis / 1_000, 0))
+    .map(Some)
+    .context(
+      "Invalid 'expires': not a representable unix millisecond timestamp",
+    )
+    .status_code(StatusCode::BAD_REQUEST)
 }
 
 /// Span field helpers for the handlers' `#[instrument]` fields:
@@ -213,6 +234,12 @@ pub(crate) enum WriteRequest {
   UpdateOnboardingKey(UpdateOnboardingKey),
   DeleteOnboardingKey(DeleteOnboardingKey),
   BatchDeleteOnboardingKeys(BatchDeleteOnboardingKeys),
+
+  // ==== RECOVERY KEY ====
+  CreateRecoveryKey(CreateRecoveryKey),
+  DeleteRecoveryKey(DeleteRecoveryKey),
+  BatchDeleteRecoveryKeys(BatchDeleteRecoveryKeys),
+  RecoverDevice(RecoverDevice),
 
   // ==== FILESYSTEM ====
   CreateFilesystem(CreateFilesystem),
@@ -375,6 +402,19 @@ impl WriteRequest {
       BatchDeleteOnboardingKeys(r) => {
         return AuditTarget::ids(OnboardingKey, &r.ids);
       }
+
+      // ==== RECOVERY KEY ====
+      // A new recovery key is recorded against its device (its
+      // target), so the logs filtered by the device show it was
+      // handed one.
+      CreateRecoveryKey(r) => AuditTarget::id(Device, &r.device),
+      DeleteRecoveryKey(r) => AuditTarget::id(RecoveryKey, &r.id),
+      BatchDeleteRecoveryKeys(r) => {
+        return AuditTarget::ids(RecoveryKey, &r.ids);
+      }
+      // The request names no device: the dispatcher targets the
+      // one the recovery key recovers.
+      RecoverDevice(_) => return Vec::new(),
 
       // ==== FILESYSTEM ====
       CreateFilesystem(r) => AuditTarget::name(Filesystem, &r.name),
@@ -634,6 +674,7 @@ impl WriteRequest {
       CreateUser
       | CreateDevice
       | CreateOnboardingKey
+      | CreateRecoveryKey
       | CreateFilesystem
       | CreateNode
       | CopyNode
@@ -655,6 +696,8 @@ impl WriteRequest {
       | BatchDeleteDevices
       | DeleteOnboardingKey
       | BatchDeleteOnboardingKeys
+      | DeleteRecoveryKey
+      | BatchDeleteRecoveryKeys
       | DeleteFilesystem
       | BatchDeleteFilesystems
       | DeleteNode
@@ -688,6 +731,7 @@ impl WriteRequest {
       | RetireOtherDevicePublicKeys
       | SendDeviceCommand
       | UpdateOnboardingKey
+      | RecoverDevice
       | UpdateFilesystem
       | RestoreFilesystem
       | BatchRestoreFilesystems
@@ -831,12 +875,17 @@ pub(crate) async fn dispatch(
   device_key: Option<DeviceSession>,
 ) -> mogh_error::Result<axum::response::Response> {
   // An onboarding key exists to register its device and nothing
-  // else, so everything but [CreateDevice] is refused up front,
-  // like the read dispatcher's blanket guard. The handlers gate
-  // this as well, but the batch writes would answer an empty
-  // 200 [] instead of 403.
-  if !matches!(request, WriteRequest::CreateDevice(_)) {
-    client.not_onboarding_key()?;
+  // else, and a recovery key to recover its device, so everything
+  // else is refused up front, like the read dispatcher's blanket
+  // guard. The handlers gate this as well, but the batch writes
+  // would answer an empty 200 [] instead of 403.
+  match (&client, &request) {
+    (Client::OnboardingKey(_), WriteRequest::CreateDevice(_))
+    | (Client::RecoveryKey(..), WriteRequest::RecoverDevice(_)) => {}
+    _ => {
+      client.not_onboarding_key()?;
+      client.not_recovery_key()?;
+    }
   }
 
   let req_id = Ulid::generate();
@@ -845,6 +894,10 @@ pub(crate) async fn dispatch(
   info!("WRITE REQUEST {req_id} | METHOD: {method} | {client}",);
 
   let mut targets = request.audit_targets();
+  if let Client::RecoveryKey(_, device) = &client {
+    targets
+      .extend(AuditTarget::id(LogTargetKind::Device, &device.id));
+  }
   let operation = request.audit_operation();
   // Computed before the resolve: deletes need the rows still
   // present to narrow the events. Published only on success.

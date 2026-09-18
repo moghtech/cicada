@@ -24,6 +24,9 @@ pub struct LogFilters {
   pub actors: Vec<Uuid>,
   /// Target ids to include. Empty: all.
   pub targets: Vec<Uuid>,
+  /// Ids to include as actor or as target (matched like
+  /// `targets`). Empty: all.
+  pub involving: Vec<Uuid>,
   /// Target kinds to include. Empty: all.
   pub target_kinds: Vec<LogTargetKind>,
   /// Client ip networks to include: a record matches when its ip
@@ -90,6 +93,15 @@ pub async fn list_logs(
     ));
     next += 1;
   }
+  if !filters.involving.is_empty() {
+    clauses.push_str(&format!(
+      " AND (actor_id = ANY(${next}) \
+        OR target_id = ANY(${next}) \
+        OR target_filesystem = ANY(${next}) \
+        OR target_environments && ${next})"
+    ));
+    next += 1;
+  }
   if !target_kinds.is_empty() {
     clauses.push_str(&format!(" AND target_type = ANY(${next})"));
     next += 1;
@@ -115,6 +127,9 @@ pub async fn list_logs(
   }
   if !filters.targets.is_empty() {
     query = query.bind(filters.targets);
+  }
+  if !filters.involving.is_empty() {
+    query = query.bind(filters.involving);
   }
   if !target_kinds.is_empty() {
     query = query.bind(target_kinds);
@@ -292,6 +307,12 @@ pub async fn target_name(
     LogTargetKind::User => ("users", "username"),
     LogTargetKind::Device => ("devices", "name"),
     LogTargetKind::OnboardingKey => ("onboarding_keys", "name"),
+    // Recovery keys have no name of their own: the device they
+    // recover names them.
+    LogTargetKind::RecoveryKey => (
+      "recovery_keys",
+      "(SELECT d.name FROM devices d WHERE d.id = recovery_keys.device_id)",
+    ),
     LogTargetKind::ApiKey => ("api_keys", "name"),
   };
   Ok(

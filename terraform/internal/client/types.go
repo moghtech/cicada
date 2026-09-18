@@ -95,6 +95,9 @@ type Policy struct {
 type DevicePublicKey struct {
 	PublicKey string `json:"public_key"`
 	CreatedAt string `json:"created_at"`
+	// When the key stops authenticating (CreatedAt plus the device's
+	// KeyMaxAgeSecs), or nil when the device's keys never expire.
+	ExpiresAt *string `json:"expires_at"`
 }
 
 type Device struct {
@@ -104,6 +107,9 @@ type Device struct {
 	Enabled       bool              `json:"enabled"`
 	Groups        []string          `json:"groups"`
 	CidrWhitelist []string          `json:"cidr_whitelist"`
+	// Seconds each public key authenticates after it was added; 0:
+	// never expires.
+	KeyMaxAgeSecs int64 `json:"key_max_age_secs"`
 	// Liveness of the device's websocket to Core. Live state, not
 	// persisted; excluded from the Terraform resource model.
 	Connected        bool    `json:"connected"`
@@ -207,15 +213,16 @@ type FilesystemProvider struct {
 }
 
 type OnboardingKey struct {
-	Id            string   `json:"id"`
-	Name          string   `json:"name"`
-	PublicKey     string   `json:"public_key"`
-	Enabled       bool     `json:"enabled"`
-	Groups        []string `json:"groups"`
-	ExpiresAt     *string  `json:"expires_at"`
-	CidrWhitelist []string `json:"cidr_whitelist"`
-	CreatedAt     string   `json:"created_at"`
-	UpdatedAt     string   `json:"updated_at"`
+	Id                  string   `json:"id"`
+	Name                string   `json:"name"`
+	PublicKey           string   `json:"public_key"`
+	Enabled             bool     `json:"enabled"`
+	Groups              []string `json:"groups"`
+	DeviceKeyMaxAgeSecs int64    `json:"device_key_max_age_secs"`
+	ExpiresAt           *string  `json:"expires_at"`
+	CidrWhitelist       []string `json:"cidr_whitelist"`
+	CreatedAt           string   `json:"created_at"`
+	UpdatedAt           string   `json:"updated_at"`
 }
 
 type CreateOnboardingKeyResponse struct {

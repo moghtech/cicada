@@ -20,6 +20,7 @@ fn ws_session_stands() {
     DevicePublicKey {
       public_key: String::from(public_key),
       created_at: chrono::Utc::now(),
+      expires_at: None,
     }
   }
   let session_key = "ws-session-device-pk";
@@ -36,6 +37,7 @@ fn ws_session_stands() {
     cidr_whitelist: Vec::new(),
     created_at: now,
     updated_at: now,
+    key_max_age_secs: 0,
   };
   // How a dual-stack socket reports TEST_IP.
   let mapped =
@@ -77,12 +79,31 @@ fn ws_session_stands() {
       }),
       "device outside its ip whitelist",
     ),
+    // The session's key aged out (the periodic recheck ends it;
+    // the reconnect is refused until the device recovers).
+    (
+      changed(|d| {
+        d.public_keys[0].expires_at =
+          Some(chrono::Utc::now() - chrono::TimeDelta::seconds(1))
+      }),
+      "device public key expired",
+    ),
   ] {
     assert_eq!(
       session_still_valid(&fresh, &session, session_key, TEST_IP),
       Err(reason)
     );
   }
+
+  // A key expiring later changes nothing yet.
+  let expiring = changed(|d| {
+    d.public_keys[0].expires_at =
+      Some(chrono::Utc::now() + chrono::TimeDelta::hours(1))
+  });
+  assert_eq!(
+    session_still_valid(&expiring, &session, session_key, TEST_IP),
+    Ok(())
+  );
 
   // A key added beside the session's (the first step of a
   // rotation) changes nothing for the session.
@@ -132,6 +153,7 @@ pub(super) async fn ws_interest_suite() {
     enabled: true,
     groups: vec![String::from("ws-interest-group")],
     cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
   })
   .await
   .unwrap();
@@ -248,6 +270,7 @@ pub(super) async fn ws_interest_suite() {
         expires_at: None,
         groups: Some(vec![String::from("ws-interest-group")]),
         cidr_whitelist: Vec::new(),
+        device_key_max_age_secs: 0,
       },
     )
     .await

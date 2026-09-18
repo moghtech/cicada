@@ -39,6 +39,7 @@ pub mod log;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
+pub mod recovery_key;
 pub mod search;
 pub mod secret;
 pub mod secret_mapping;
@@ -104,6 +105,7 @@ pub(crate) enum ReadRequest {
   // ==== ONBOARDING KEY ====
   ListOnboardingKeys(ListOnboardingKeys),
   GetOnboardingKey(GetOnboardingKey),
+  ListRecoveryKeys(ListRecoveryKeys),
 
   // ==== POLICY ====
   ListPolicies(ListPolicies),
@@ -210,6 +212,7 @@ impl ReadRequest {
       | GetDevicePublicKeyInfo(_)
       | ListOnboardingKeys(_)
       | GetOnboardingKey(_)
+      | ListRecoveryKeys(_)
       | ListPolicies(_)
       | GetPolicy(_)
       | ListFilesystems(_)
@@ -376,8 +379,10 @@ pub(crate) async fn dispatch(
   token: Option<TokenSession>,
   device_key: Option<DeviceSession>,
 ) -> mogh_error::Result<axum::response::Response> {
-  // Onboarding keys can't be used to directly access read api.
+  // Onboarding / recovery keys can't be used to directly access
+  // read api.
   client.not_onboarding_key()?;
+  client.not_recovery_key()?;
 
   let req_id = Ulid::generate();
   let method: ReadRequestMethod = (&request).into();

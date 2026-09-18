@@ -70,16 +70,24 @@ impl Resolve<ReadArgs> for GetDevicePublicKeyInfo {
     // Read fresh: a websocket session outlives its key being
     // retired (until the kick lands), and its device snapshot is
     // from connect time.
-    let key = query::device::find_device_public_key(&device.id, public_key)
-      .await?
-      .context("The key this request was signed with is no longer on the device")
-      .status_code(StatusCode::NOT_FOUND)?;
+    let (key, max_age) =
+      query::device::find_device_public_key(&device.id, public_key)
+        .await?
+        .context(
+          "The key this request was signed with is no longer on the device",
+        )
+        .status_code(StatusCode::NOT_FOUND)?;
     Ok(GetDevicePublicKeyInfoResponse {
       age_seconds: (chrono::Utc::now() - key.created_at)
         .num_seconds()
         .max(0),
+      max_age_seconds: max_age as i64,
       public_key: key.public_key,
       created_at: key.created_at,
+      expires_in_seconds: key.expires_at.map(|expires| {
+        (expires - chrono::Utc::now()).num_seconds().max(0)
+      }),
+      expires_at: key.expires_at,
     })
   }
 }

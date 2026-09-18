@@ -19,6 +19,8 @@ use crate::api::read;
     // ONBOARDING KEY
     read::list_onboarding_keys,
     read::get_onboarding_key,
+    // RECOVERY KEY
+    read::list_recovery_keys,
     // FILESYSTEM
     read::list_filesystems,
     read::get_filesystem,

@@ -19,6 +19,7 @@ mod mount;
 mod onboard;
 mod options;
 mod ready;
+mod recover;
 mod rotate;
 mod secrets;
 mod ws;
@@ -104,7 +105,7 @@ async fn app() -> anyhow::Result<()> {
     // while the mounts come up. A short lived periphery
     // (auto_shutdown) never reaches the supervisor's first check,
     // so this is where it rotates.
-    rotate::startup(key_rotation).await;
+    let key_max_age = rotate::startup(key_rotation).await;
 
     // The websocket link to Core: api traffic rides it by
     // default (transport=http mounts aside), and it carries
@@ -136,7 +137,7 @@ async fn app() -> anyhow::Result<()> {
     // The device is registered and reachable: from here it may
     // rotate its key (on the interval, on Core's request, or to
     // retry a resume that found Core unreachable above).
-    tokio::spawn(rotate::supervisor(key_rotation));
+    tokio::spawn(rotate::supervisor(key_rotation, key_max_age));
 
     anyhow::Ok(())
   }

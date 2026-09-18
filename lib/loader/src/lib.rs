@@ -286,6 +286,8 @@ fn ensure_onboarded(
     groups: Vec::new(),
     // Empty inherits the onboarding key's whitelist on Core.
     cidr_whitelist: env.cicada_device_cidr_whitelist.clone(),
+    // Core applies the onboarding key's device_key_max_age_secs.
+    key_max_age_secs: 0,
   }) {
     Ok(_) => {
       info!(

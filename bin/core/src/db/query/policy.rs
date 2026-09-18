@@ -241,6 +241,14 @@ pub async fn list_policies_for_client(
         .status_code(StatusCode::FORBIDDEN),
       );
     }
+    Client::RecoveryKey(..) => {
+      return Err(
+        mogh_error::anyhow::anyhow!(
+          "RecoveryKey clients do not have policies"
+        )
+        .status_code(StatusCode::FORBIDDEN),
+      );
+    }
   };
   let mut conn = pool()
     .acquire()

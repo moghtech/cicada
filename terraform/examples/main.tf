@@ -177,12 +177,20 @@ resource "cicada_policy" "app_readers" {
 resource "cicada_onboarding_key" "app" {
   name   = "tf-app-onboarding"
   groups = ["app-servers"]
+  # Onboarded devices' keys expire after 90 days (their Periphery
+  # rotates at 60).
+  device_key_max_age_secs = 90 * 24 * 60 * 60
 }
 
 resource "cicada_device" "manual" {
-  name        = "tf-manual-device"
-  public_keys = [cicada_onboarding_key.app.public_key]
-  groups      = ["app-servers"]
+  name             = "tf-manual-device"
+  public_keys      = [cicada_onboarding_key.app.public_key]
+  groups           = ["app-servers"]
+  key_max_age_secs = 30 * 24 * 60 * 60
+  # A Periphery rotating its key changes the list on the server.
+  lifecycle {
+    ignore_changes = [public_keys]
+  }
 }
 
 resource "cicada_user" "deployer" {
@@ -241,3 +249,5 @@ output "policy_filesystem_names" { value = data.cicada_policy.by_name.filesystem
 output "user_admin" { value = data.cicada_user.by_name.admin }
 output "enckey_init" { value = data.cicada_encryption_key.by_name.initialized }
 output "device_connected" { value = data.cicada_device.manual.connected }
+output "device_key_max_age" { value = data.cicada_device.manual.key_max_age_secs }
+output "onboarded_key_max_age" { value = data.cicada_onboarding_key.app.device_key_max_age_secs }

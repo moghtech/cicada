@@ -14,6 +14,7 @@ pub mod log;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
+pub mod recovery_key;
 pub mod search;
 pub mod secret;
 pub mod secret_mapping;

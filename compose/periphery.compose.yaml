@@ -15,6 +15,9 @@ services:
       CICADA_FILESYSTEMS: "my-filesystem|envs=base,prod|uid=1000"
       CICADA_ONBOARDING_KEY: my-onboarding-key
       CICADA_DEVICE_NAME: my-device-name
+      ## Single-use key from the device page, for when the device key
+      ## no longer authenticates (expired / lost). Remove after use.
+      # CICADA_RECOVERY_KEY: my-recovery-key
       ## Shutdown / clear secrets from tmpfs after configured time period
       # CICADA_AUTO_SHUTDOWN: 30s
 

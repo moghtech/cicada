@@ -97,6 +97,7 @@ pub(super) async fn auth_client_suite() {
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
   })
   .await
   .unwrap();
@@ -144,6 +145,7 @@ pub(super) async fn auth_client_suite() {
       expires_at: None,
       groups: None,
       cidr_whitelist: Vec::new(),
+      device_key_max_age_secs: 0,
     },
   )
   .await
@@ -165,6 +167,7 @@ pub(super) async fn auth_client_suite() {
       ),
       groups: None,
       cidr_whitelist: Vec::new(),
+      device_key_max_age_secs: 0,
     },
   )
   .await
@@ -184,6 +187,7 @@ pub(super) async fn auth_client_suite() {
       ),
       groups: None,
       cidr_whitelist: Vec::new(),
+      device_key_max_age_secs: 0,
     },
   )
   .await
@@ -206,6 +210,7 @@ pub(super) async fn auth_client_suite() {
       expires_at: None,
       groups: None,
       cidr_whitelist: Vec::new(),
+      device_key_max_age_secs: 0,
     },
   )
   .await
@@ -331,6 +336,7 @@ pub(super) async fn auth_client_suite() {
         enabled: None,
         groups: None,
         cidr_whitelist: None,
+        device_key_max_age_secs: None,
       }),
       WriteRequest::DeletePolicy(DeletePolicy {
         id: PolicyId::from_u128(1),
@@ -604,6 +610,7 @@ pub(super) async fn metadata_read_suite() {
         enabled: true,
         groups: vec![String::from("meta-readers")],
         cidr_whitelist: Vec::new(),
+        key_max_age_secs: 0,
       },
     )
     .await
@@ -618,6 +625,7 @@ pub(super) async fn metadata_read_suite() {
         expires_at: None,
         groups: None,
         cidr_whitelist: Vec::new(),
+        device_key_max_age_secs: 0,
       },
     )
     .await

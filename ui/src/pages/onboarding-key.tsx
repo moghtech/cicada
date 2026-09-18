@@ -1,6 +1,7 @@
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import ConfirmDelete from "@/components/confirm-delete";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import KeyMaxAgeSelector from "@/components/key-max-age-selector";
 import LogsSection from "@/components/logs-table";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
@@ -77,6 +78,10 @@ export default function OnboardingKeyPage() {
   const groupsChanged =
     groups.length !== savedGroups.length ||
     groups.some((entry, i) => entry !== savedGroups[i]);
+  // And the key max age it hands its devices.
+  const savedKeyMaxAge = onboardingKey?.device_key_max_age_secs ?? 0;
+  const [keyMaxAge, setKeyMaxAge] = useState(savedKeyMaxAge);
+  useEffect(() => setKeyMaxAge(savedKeyMaxAge), [savedKeyMaxAge]);
 
   return (
     <PageGuard
@@ -162,6 +167,31 @@ export default function OnboardingKeyPage() {
                 })
               }
               disabled={!groupsChanged}
+            >
+              <Save size="1rem" />
+            </ActionIcon>
+          </Group>
+
+          <Group>
+            <Text ff="monospace">Device key max age:</Text>
+
+            <KeyMaxAgeSelector
+              w={550}
+              maw="90vw"
+              value={keyMaxAge}
+              saved={savedKeyMaxAge}
+              onChange={setKeyMaxAge}
+              description="Devices onboarded with this key get this key max age. Devices onboarded earlier keep theirs."
+            />
+
+            <ActionIcon
+              onClick={() =>
+                updateOnboardingKey({
+                  id: onboardingKey.id,
+                  device_key_max_age_secs: keyMaxAge,
+                })
+              }
+              disabled={keyMaxAge === savedKeyMaxAge}
             >
               <Save size="1rem" />
             </ActionIcon>

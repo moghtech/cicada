@@ -208,6 +208,7 @@ pub(super) async fn logs_suite() {
       operations: vec![LogOperation::Delete],
       actors: vec![alice],
       targets: vec![secret],
+      involving: Vec::new(),
       target_kinds: vec![LogTargetKind::Secret],
       ips: vec!["10.0.0.0/8".parse().unwrap()],
     },

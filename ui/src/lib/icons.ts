@@ -36,6 +36,7 @@ import {
   Activity,
   HeartPulse,
   RefreshCw,
+  LifeBuoy,
 } from "lucide-react";
 
 export const ICONS = {
@@ -46,6 +47,7 @@ export const ICONS = {
   User,
   Device: Server,
   OnboardingKey: KeyRound,
+  RecoveryKey: LifeBuoy,
   Policy: FileLock,
   Filesystem: HardDrive,
   Archive,

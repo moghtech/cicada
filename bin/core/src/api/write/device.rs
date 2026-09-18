@@ -37,6 +37,7 @@ impl Resolve<WriteArgs> for CreateDevice {
   ) -> Result<Self::Response, Self::Error> {
     // Only allow onboarding keys and admin level users
     client.not_device()?;
+    client.not_recovery_key()?;
     client.only_admin_users()?;
     // If called by onboarding key, make sure it gets exactly
     // these groups, and if no specific whitelist passed then also the
@@ -46,6 +47,9 @@ impl Resolve<WriteArgs> for CreateDevice {
       // ⚠️ MUST override the groups coming from the client,
       // ⚠️ otherwise client can set arbitrary groups.
       self.groups = key.groups.clone();
+      // ⚠️ Same for the key lifetime: a device must not opt its
+      // ⚠️ own keys out of expiring.
+      self.key_max_age_secs = key.device_key_max_age_secs;
       // If incoming request cidr whitelist is empty,
       // use the onboarding key cidr whitelist.
       if self.cidr_whitelist.is_empty()

@@ -28,6 +28,7 @@ pub(super) async fn devices_suite() {
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
   })
   .await
   .unwrap();
@@ -510,6 +511,7 @@ pub(super) async fn device_keys_suite() {
     enabled: true,
     groups: Vec::new(),
     cidr_whitelist: Vec::new(),
+    key_max_age_secs: 0,
   };
   let key_list =
     |device: &cicada_client::entities::device::DeviceRecord| {
@@ -792,6 +794,7 @@ pub(super) async fn device_keys_suite() {
     enabled: None,
     groups: None,
     cidr_whitelist: None,
+    key_max_age_secs: None,
   })
   .await
   .unwrap_err();
@@ -806,6 +809,7 @@ pub(super) async fn device_keys_suite() {
     enabled: None,
     groups: None,
     cidr_whitelist: None,
+    key_max_age_secs: None,
   })
   .await
   .unwrap();

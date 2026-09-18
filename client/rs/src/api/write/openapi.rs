@@ -23,6 +23,11 @@ use crate::api::write;
     write::update_onboarding_key,
     write::delete_onboarding_key,
     write::batch_delete_onboarding_keys,
+    // RECOVERY KEY
+    write::create_recovery_key,
+    write::delete_recovery_key,
+    write::batch_delete_recovery_keys,
+    write::recover_device,
     // FILESYSTEM
     write::create_filesystem,
     write::update_filesystem,

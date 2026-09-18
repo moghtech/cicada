@@ -1,4 +1,5 @@
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
+import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
 import { CopyButton, useShiftKeyListener } from "mogh_ui";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import {
@@ -16,6 +17,7 @@ import { notifications } from "@mantine/notifications";
 import { CircleCheckBig, Plus } from "lucide-react";
 import { useState } from "react";
 import GroupMultiSelector from "@/components/group-multi-selector";
+import { keyMaxAgeOptions } from "@/components/key-max-age-selector";
 
 export default function CreateOnboardingKey() {
   const [opened, { open, close, toggle }] = useDisclosure(false);
@@ -45,24 +47,13 @@ export default function CreateOnboardingKey() {
   );
 }
 
-const EXPIRES_OPTIONS = ["1 day", "7 days", "30 days", "Never"] as const;
+const EXPIRES_OPTIONS = [
+  "1 day",
+  "7 days",
+  "30 days",
+  "Never",
+] as const satisfies readonly ExpiresOption[];
 type ExpiresOptions = (typeof EXPIRES_OPTIONS)[number];
-const ONE_DAY_MS = 1000 * 60 * 60 * 24;
-
-function expiresTimestamp(option: ExpiresOptions): number {
-  const now = Date.now();
-  switch (option) {
-    case "1 day":
-      return now + ONE_DAY_MS;
-    case "7 days":
-      return now + ONE_DAY_MS * 7;
-    case "30 days":
-      return now + ONE_DAY_MS * 30;
-    case "Never":
-      return 0;
-  }
-}
-
 function CreateOnboardingKeyForm({ close }: { close: () => void }) {
   const inv = useInvalidate();
   const [createdPrivateKey, setCreatedPrivateKey] = useState<string | null>(
@@ -85,6 +76,8 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
   const form = useForm<{
     name: string;
     expires: ExpiresOptions;
+    /** Seconds, as the select's string value. */
+    device_key_max_age_secs: string;
     groups: string[];
     cidr_whitelist: string[];
     private_key: string;
@@ -93,6 +86,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
     initialValues: {
       name: "",
       expires: "1 day",
+      device_key_max_age_secs: "0",
       groups: [],
       cidr_whitelist: [],
       private_key: "",
@@ -141,6 +135,7 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
             mutate({
               ...form,
               expires: expiresTimestamp(form.expires),
+              device_key_max_age_secs: Number(form.device_key_max_age_secs),
               enabled: true,
             }),
           )}
@@ -161,7 +156,15 @@ function CreateOnboardingKeyForm({ close }: { close: () => void }) {
         comboboxProps={{ withinPortal: false }}
         key={form.key("expires")}
       />
-
+      <Select
+        {...form.getInputProps("device_key_max_age_secs")}
+        label="Device key max age"
+        description="Devices onboarded with this key get this key max age."
+        data={keyMaxAgeOptions()}
+        allowDeselect={false}
+        comboboxProps={{ withinPortal: false }}
+        key={form.key("device_key_max_age_secs")}
+      />
       <GroupMultiSelector
         {...form.getInputProps("groups")}
         label="Groups"

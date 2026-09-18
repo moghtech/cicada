@@ -302,6 +302,13 @@ pub fn record(
       key.id.to_u128(),
       key.name.clone(),
     ),
+    // Named after the device it recovers (recovery keys have no
+    // name of their own).
+    Client::RecoveryKey(key, device) => (
+      ClientType::RecoveryKey,
+      key.id.to_u128(),
+      device.name.clone(),
+    ),
   };
   let method = method.to_string();
   let actor_id = match actor_id {

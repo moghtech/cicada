@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::entities::Iso8601Timestamp;
+use crate::entities::{Iso8601Timestamp, U64};
 
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -20,6 +20,11 @@ pub struct OnboardingKeyRecord {
   /// Devices which onboard using this key will automatically
   /// get these groups.
   pub groups: Vec<String>,
+  /// Devices which onboard using this key get this
+  /// [key_max_age_secs](crate::entities::device::DeviceRecord::key_max_age_secs).
+  /// 0: their keys never expire.
+  #[serde(default)]
+  pub device_key_max_age_secs: U64,
   /// Expiry timestamp, or null for no expiry.
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub expires_at: Option<Iso8601Timestamp>,

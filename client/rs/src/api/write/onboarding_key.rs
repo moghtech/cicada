@@ -48,6 +48,11 @@ pub struct CreateOnboardingKey {
   /// never a key that silently never expires.
   #[serde(default)]
   pub expires: U64,
+  /// Devices which onboard using this key get this
+  /// `key_max_age_secs`: 0 (their keys never expire, the default)
+  /// or at least 3600.
+  #[serde(default)]
+  pub device_key_max_age_secs: U64,
   /// Devices which onboard using this key will automatically
   /// get these groups.
   pub groups: Option<Vec<String>>,
@@ -117,6 +122,11 @@ pub struct UpdateOnboardingKey {
   /// (400 Bad Request).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cidr_whitelist: Option<Vec<String>>,
+  /// Devices which onboard using this key from now on get this
+  /// `key_max_age_secs`: 0 (never expires) or at least 3600.
+  /// Devices already onboarded keep theirs.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub device_key_max_age_secs: Option<U64>,
 }
 
 /// Response for [UpdateOnboardingKey].

@@ -31,17 +31,18 @@ func newOnboardingKeyResource() resource.Resource { return &onboardingKeyResourc
 type onboardingKeyResource struct{ baseResource }
 
 type onboardingKeyModel struct {
-	Id            types.String `tfsdk:"id"`
-	Name          types.String `tfsdk:"name"`
-	PrivateKey    types.String `tfsdk:"private_key"`
-	PublicKey     types.String `tfsdk:"public_key"`
-	Enabled       types.Bool   `tfsdk:"enabled"`
-	Expires       types.Int64  `tfsdk:"expires"`
-	ExpiresAt     types.String `tfsdk:"expires_at"`
-	Groups        types.Set    `tfsdk:"groups"`
-	CidrWhitelist types.Set    `tfsdk:"cidr_whitelist"`
-	CreatedAt     types.String `tfsdk:"created_at"`
-	UpdatedAt     types.String `tfsdk:"updated_at"`
+	Id                  types.String `tfsdk:"id"`
+	Name                types.String `tfsdk:"name"`
+	PrivateKey          types.String `tfsdk:"private_key"`
+	PublicKey           types.String `tfsdk:"public_key"`
+	Enabled             types.Bool   `tfsdk:"enabled"`
+	Expires             types.Int64  `tfsdk:"expires"`
+	ExpiresAt           types.String `tfsdk:"expires_at"`
+	Groups              types.Set    `tfsdk:"groups"`
+	CidrWhitelist       types.Set    `tfsdk:"cidr_whitelist"`
+	DeviceKeyMaxAgeSecs types.Int64  `tfsdk:"device_key_max_age_secs"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
 // fromApi maps the record. `private_key` is only known at creation, so it is kept from state.
@@ -54,6 +55,7 @@ func (m *onboardingKeyModel) fromApi(ctx context.Context, k *client.OnboardingKe
 	m.Expires = expiresValue(k.ExpiresAt, m.Expires, diags)
 	m.Groups = stringSetValue(ctx, k.Groups, diags)
 	m.CidrWhitelist = stringSetValue(ctx, k.CidrWhitelist, diags)
+	m.DeviceKeyMaxAgeSecs = types.Int64Value(k.DeviceKeyMaxAgeSecs)
 	m.CreatedAt = types.StringValue(k.CreatedAt)
 	m.UpdatedAt = types.StringValue(k.UpdatedAt)
 }
@@ -148,6 +150,15 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Default:     setdefault.StaticValue(emptyStringSet()),
 				Validators:  cidrWhitelistValidators(),
 			},
+			"device_key_max_age_secs": schema.Int64Attribute{
+				MarkdownDescription: "The `key_max_age_secs` given to devices onboarded with this key (see `cicada_device`): " +
+					"`0` (default) for device keys that never expire, otherwise 3600 (an hour) up to 3153600000 (100 years). " +
+					"Changing it only affects devices onboarded afterwards; devices already onboarded keep theirs.",
+				Optional:   true,
+				Computed:   true,
+				Default:    int64default.StaticInt64(0),
+				Validators: []validator.Int64{keyMaxAge{}},
+			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
@@ -161,12 +172,13 @@ func (r *onboardingKeyResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 	body := map[string]any{
-		"name":           plan.Name.ValueString(),
-		"private_key":    optString(plan.PrivateKey),
-		"enabled":        plan.Enabled.ValueBool(),
-		"expires":        plan.Expires.ValueInt64(),
-		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
-		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"name":                    plan.Name.ValueString(),
+		"private_key":             optString(plan.PrivateKey),
+		"enabled":                 plan.Enabled.ValueBool(),
+		"expires":                 plan.Expires.ValueInt64(),
+		"groups":                  stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"cidr_whitelist":          stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"device_key_max_age_secs": plan.DeviceKeyMaxAgeSecs.ValueInt64(),
 	}
 	if res.Diagnostics.HasError() {
 		return
@@ -203,11 +215,12 @@ func (r *onboardingKeyResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 	body := map[string]any{
-		"id":             state.Id.ValueString(),
-		"name":           plan.Name.ValueString(),
-		"enabled":        plan.Enabled.ValueBool(),
-		"groups":         stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
-		"cidr_whitelist": stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"id":                      state.Id.ValueString(),
+		"name":                    plan.Name.ValueString(),
+		"enabled":                 plan.Enabled.ValueBool(),
+		"groups":                  stringSetToSlice(ctx, plan.Groups, &res.Diagnostics),
+		"cidr_whitelist":          stringSetToSlice(ctx, plan.CidrWhitelist, &res.Diagnostics),
+		"device_key_max_age_secs": plan.DeviceKeyMaxAgeSecs.ValueInt64(),
 	}
 	if res.Diagnostics.HasError() {
 		return
