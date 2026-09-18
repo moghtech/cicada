@@ -6,8 +6,9 @@ use crate::entities::{
   ClientType, Iso8601Timestamp, U64, typeid::ResourceId,
 };
 
-/// The audit trail: who (the authenticated user / device), when,
-/// and what (the request method and the resource it addressed).
+/// The audit trail: who (the authenticated user / device) and from
+/// which ip, when, and what (the request method and the resource
+/// it addressed).
 /// Every write api request is recorded; read requests are recorded
 /// when they can return sensitive content (decrypted secret
 /// values, file / checkpoint contents). Metadata reads (lists,
@@ -19,9 +20,10 @@ use crate::entities::{
 /// addressing several resources (batch deletes) produce one record per
 /// resource, so filtering by a target surfaces every operation
 /// that touched it. Repeated successful reads of the same resource
-/// by the same client within a dedupe window collapse into one record
-/// with an incremented `count`. `created_at` is the first read in
-/// the window, `updated_at` the latest.
+/// by the same client from the same ip within a dedupe window
+/// collapse into one record with an incremented `count`.
+/// `created_at` is the first read in the window, `updated_at` the
+/// latest.
 ///
 /// Records never store request payloads: secret values and file
 /// contents stay out of the audit logs.
@@ -38,6 +40,12 @@ pub struct LogRecord {
   pub method: String,
   /// The authenticated client which made the request.
   pub actor: LogActor,
+  /// The client ip the request came from: the socket peer, or the
+  /// forwarded client address when the peer is one of Core's
+  /// `trusted_proxies` (the same ip the source ip whitelists
+  /// check). Device websocket requests carry the ip the connection
+  /// was opened from.
+  pub ip: String,
   /// The resource the request addressed, if it addressed one.
   pub target: Option<LogTarget>,
   /// The error message when the request failed. Null for
@@ -45,9 +53,10 @@ pub struct LogRecord {
   pub error: Option<String>,
   /// The number of identical requests this record covers.
   /// Successful reads of the same resource by the same client
-  /// within the dedupe window increment the count on one record
-  /// instead of recording a row each; writes and failed requests
-  /// always record one row per request (count stays 1).
+  /// from the same ip within the dedupe window increment the count
+  /// on one record instead of recording a row each; writes and
+  /// failed requests always record one row per request (count
+  /// stays 1).
   pub count: U64,
   // ===============
   // = TIMESTAMPS =

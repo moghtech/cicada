@@ -57,7 +57,7 @@ Login attempts are rate limited per client IP (`5` failed attempts per `15` seco
 
 ## Client IP and trusted proxies
 
-The client IP drives the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
+The client IP drives the rate limiter and the [source IP whitelists](../access-control.md#source-ip-whitelists), and is recorded on every [audit log](../audit-logs.md). Behind a reverse proxy it is taken from `X-Forwarded-For` / `X-Real-IP`, but only when the socket peer is a trusted proxy, since otherwise anyone could spoof the headers.
 
 ```toml
 # CIDR ranges / IPs of the proxies in front of Core, or a keyword.

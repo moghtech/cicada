@@ -21,6 +21,7 @@ import {
 import { Types } from "cicada_client";
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import IdMultiSelector from "@/components/id-multi-selector";
 import { TablePagination } from "@/components/pagination";
 import { useRead, useUser } from "@/lib/hooks";
@@ -267,6 +268,7 @@ export function LogsTable({
     urlFilters,
   );
   const [kinds, setKinds] = useFilterList("kinds", urlFilters);
+  const [ips, setIps] = useFilterList("ips", urlFilters);
 
   const actors = useMemo(
     () => (lockedActor ? [lockedActor] : [...users, ...devices]),
@@ -292,7 +294,7 @@ export function LogsTable({
     useListPage({
       tableKey,
       sortKeys: Object.values(Types.LogSortBy),
-      deps: [operationFilter, actors, targets, kindFilter],
+      deps: [operationFilter, actors, targets, kindFilter, ips],
     });
   const { data, error } = useRead(
     "ListLogs",
@@ -301,6 +303,7 @@ export function LogsTable({
       actors,
       targets,
       target_kinds: kindFilter,
+      ips,
       ...params,
     },
     { placeholderData: keepPreviousData },
@@ -457,6 +460,18 @@ export function LogsTable({
                   },
                 },
               ]),
+          // Kept when pinned to an actor: the addresses a user or
+          // device made its requests from are the point there.
+          {
+            id: "ip",
+            header: "IP",
+            accessorKey: "ip",
+            cell: ({ row }) => (
+              <Text ff="monospace" fz="sm">
+                {row.original.ip}
+              </Text>
+            ),
+          },
           {
             id: "status",
             header: "Status",
@@ -551,13 +566,28 @@ export function LogsTable({
           styles={MULTI_SELECT_STYLES}
           maw={{ base: "100%", xs: 300 }}
         />
+        <Tooltip
+          label="Filter by client ip: bare ips or CIDR ranges (10.0.0.0/8)"
+          openDelay={500}
+        >
+          <CidrWhitelistInput
+            value={ips}
+            onChange={setIps}
+            // Like the other filters, no placeholder once set: the
+            // pills fill the field.
+            placeholder={ips.length ? undefined : "All ips"}
+            maw={{ base: "100%", xs: 300 }}
+          />
+        </Tooltip>
         <SearchInput value={search} onSearch={setSearch} />
 
         <TablePagination page={page} setPage={setPage} count={data?.length} />
       </Group>
       {error ? (
         <Text c="red" fz="sm">
-          Failed to load logs.
+          {/* A 400 says why, eg. a malformed ip filter entry. */}
+          {(error as { result?: { error?: string } }).result?.error ??
+            "Failed to load logs."}
         </Text>
       ) : null}
       {Table}
@@ -584,8 +614,8 @@ export default function LogsSection({ lock, ...props }: LogsSectionProps) {
       icon={<ICONS.Log size="1.2rem" />}
       description={
         byActor
-          ? "Every request this client made, newest first. Filter by operation, filesystem, target kind or search within them."
-          : "Every request that read or changed this resource, newest first (a filesystem's include its files, an environment's the file reads interpolated with it). Filter by operation, actor, target kind or search within them."
+          ? "Every request this client made, newest first. Filter by operation, filesystem, target kind, ip range or search within them."
+          : "Every request that read or changed this resource, newest first (a filesystem's include its files, an environment's the file reads interpolated with it). Filter by operation, actor, target kind, ip range or search within them."
       }
       {...props}
     >

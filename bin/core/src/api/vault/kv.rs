@@ -233,9 +233,10 @@ pub async fn data(
   match method {
     Method::GET => match name {
       Some(name) => {
-        read_secret(client, environment, name, query.version).await
+        read_secret(client, ip, environment, name, query.version)
+          .await
       }
-      None => read_environment(client, environment).await,
+      None => read_environment(client, ip, environment).await,
     },
     // KV v2 PATCH is a merge; with single value secrets it
     // degenerates to a write.
@@ -276,6 +277,7 @@ pub async fn data(
 /// cicada -> cicada roundtrip needs no configuration).
 async fn read_secret(
   client: Client,
+  ip: IpAddr,
   environment: String,
   name: String,
   version: Option<i64>,
@@ -290,6 +292,7 @@ async fn read_secret(
     LogOperation::Read,
     "VaultKvRead",
     &client,
+    ip,
     name_targets(&environment, &name),
     res.as_ref().err(),
   );
@@ -366,6 +369,7 @@ async fn read_version(
 /// expectations. Read only.
 async fn read_environment(
   client: Client,
+  ip: IpAddr,
   environment: String,
 ) -> Result<Response, VaultError> {
   let res = read_environment_map(&client, &environment).await;
@@ -373,6 +377,7 @@ async fn read_environment(
     LogOperation::Read,
     "VaultKvRead",
     &client,
+    ip,
     AuditTarget::name(LogTargetKind::Environment, &environment)
       .into_iter()
       .collect(),
@@ -539,6 +544,7 @@ async fn write_secret(
         LogOperation::Create,
         "VaultKvWrite",
         &client,
+        ip,
         match res.as_ref().ok() {
           Some(secret) => {
             AuditTarget::id(LogTargetKind::Secret, &secret.id)
@@ -573,6 +579,7 @@ async fn write_secret(
         LogOperation::Update,
         "VaultKvWrite",
         &client,
+        ip,
         AuditTarget::id(LogTargetKind::Secret, &secret_id)
           .into_iter()
           .collect(),
@@ -656,6 +663,7 @@ async fn archive_found_secret(
     LogOperation::Delete,
     method,
     &client,
+    ip,
     AuditTarget::id(LogTargetKind::Secret, &secret.id)
       .into_iter()
       .collect(),
@@ -805,6 +813,7 @@ pub async fn undelete(
     LogOperation::Update,
     "VaultKvUndelete",
     &client,
+    ip,
     AuditTarget::id(LogTargetKind::Secret, &secret.id)
       .into_iter()
       .collect(),
@@ -833,6 +842,7 @@ pub async fn undelete(
 pub async fn destroy(
   method: Method,
   Extension(client): Extension<Client>,
+  RequestIp(ip): RequestIp,
   Path(path): Path<String>,
   body: Bytes,
 ) -> Result<Response, VaultError> {
@@ -891,6 +901,7 @@ pub async fn destroy(
     LogOperation::Delete,
     "VaultKvDestroy",
     &client,
+    ip,
     res
       .as_ref()
       .map(|ids| AuditTarget::ids(LogTargetKind::Checkpoint, ids))
@@ -1390,6 +1401,7 @@ mod test_suite {
           destroy(
             Method::POST,
             Extension(outsider.clone()),
+            RequestIp(TEST_IP),
             Path(String::from(path)),
             Bytes::from(r#"{"versions": ["1"]}"#),
           )
@@ -1500,6 +1512,7 @@ mod test_suite {
         destroy(
           Method::POST,
           Extension(admin.clone()),
+          RequestIp(TEST_IP),
           Path(String::from("kv-env/app/token")),
           versions("[3]"),
         )
@@ -1511,6 +1524,7 @@ mod test_suite {
       destroy(
         Method::POST,
         Extension(admin.clone()),
+        RequestIp(TEST_IP),
         Path(String::from("kv-env/app/token")),
         versions(r#"[1, "2"]"#),
       )

@@ -879,6 +879,11 @@ CREATE TABLE logs (
   actor_id     UUID NOT NULL,
   -- The username / device name at request time.
   actor_name   TEXT NOT NULL,
+  -- The client ip the request came from: the socket peer, or the
+  -- forwarded client address when the peer is a trusted proxy
+  -- (the same ip the source ip whitelists check). Device websocket
+  -- requests carry the ip the connection was opened from.
+  ip           INET NOT NULL,
   -- The resource the request addressed, if any: kind, plus id
   -- and/or name depending on how the request referenced it.
   target_type  TEXT,
@@ -912,9 +917,11 @@ CREATE TABLE logs (
   -- stays NULL): every failure is worth its own record.
   count        BIGINT NOT NULL DEFAULT 1,
   read_window  TIMESTAMPTZ,
-  -- What the terms filter matches.
+  -- What the terms filter matches. host() is the bare address
+  -- (no /32 suffix).
   search_text  TEXT NOT NULL GENERATED ALWAYS AS (
     method || ' ' || actor_name || ' ' || coalesce(target_name, '')
+      || ' ' || host(ip)
   ) STORED,
   created_at   TIMESTAMPTZ NOT NULL,
   updated_at   TIMESTAMPTZ NOT NULL
@@ -934,6 +941,11 @@ CREATE INDEX logs_target_filesystem
 CREATE INDEX logs_target_environments
   ON logs USING GIN (target_environments)
   WHERE target_environments IS NOT NULL;
+-- Serves the ips filter (`ip <<= ANY($ranges)`). GiST inet_ops,
+-- not btree: a btree only turns `<<=` into an index range for a
+-- single constant network, while GiST serves the array form with
+-- a bitmap scan (one index search per range).
+CREATE INDEX logs_ip ON logs USING GIST (ip inet_ops);
 -- Serves the server-side Method sort (method, then created_at DESC
 -- / id DESC within a method). Logs is the one table that grows
 -- without bound, so without this every Method-sorted page is a full
@@ -956,10 +968,12 @@ CREATE INDEX logs_search_trgm
 -- environments are part of the key. Reading the same file with a
 -- different environment set reveals different secrets, so it gets
 -- its own row (array comparison treats NULL elements as equal, so
--- unresolved names dedupe among themselves too).
+-- unresolved names dedupe among themselves too). So is the client
+-- ip: the same client reading from a second address gets a second
+-- row, so a new source address never hides in another row's count.
 CREATE UNIQUE INDEX logs_read_dedupe ON logs (
   actor_id, method, target_type, target_id, target_name,
-  target_environments, read_window
+  target_environments, ip, read_window
 ) NULLS NOT DISTINCT
 WHERE read_window IS NOT NULL;
 

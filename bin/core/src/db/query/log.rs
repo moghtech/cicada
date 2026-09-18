@@ -26,6 +26,10 @@ pub struct LogFilters {
   pub targets: Vec<Uuid>,
   /// Target kinds to include. Empty: all.
   pub target_kinds: Vec<LogTargetKind>,
+  /// Client ip networks to include: a record matches when its ip
+  /// lies within any of them (bare ips are single host networks).
+  /// Empty: all.
+  pub ips: Vec<ipnet::IpNet>,
 }
 
 impl SortWhitelist for LogSortBy {
@@ -90,6 +94,10 @@ pub async fn list_logs(
     clauses.push_str(&format!(" AND target_type = ANY(${next})"));
     next += 1;
   }
+  if !filters.ips.is_empty() {
+    clauses.push_str(&format!(" AND ip <<= ANY(${next})"));
+    next += 1;
+  }
   let terms_sql = terms_clause("search_text", next, terms);
   let mut query = query_dyn(format!(
     "SELECT * FROM logs \
@@ -111,6 +119,9 @@ pub async fn list_logs(
   if !target_kinds.is_empty() {
     query = query.bind(target_kinds);
   }
+  if !filters.ips.is_empty() {
+    query = query.bind(filters.ips);
+  }
   bind_terms(query, terms)
     .fetch_all(pool())
     .await
@@ -126,6 +137,8 @@ pub struct CreateLogQuery {
   pub actor_type: ClientType,
   pub actor_id: Uuid,
   pub actor_name: String,
+  /// The client ip the request came from.
+  pub ip: std::net::IpAddr,
   pub target_type: Option<LogTargetKind>,
   pub target_id: Option<Uuid>,
   pub target_name: Option<String>,
@@ -155,9 +168,10 @@ pub struct AuditEnvironment {
   pub name: String,
 }
 
-/// Successful reads of the same resource by the same client whose
-/// request times fall in the same window collapse into one log row
-/// with an incremented count, via the `logs_read_dedupe` upsert.
+/// Successful reads of the same resource by the same client from
+/// the same ip whose request times fall in the same window collapse
+/// into one log row with an incremented count, via the
+/// `logs_read_dedupe` upsert.
 const READ_DEDUPE_WINDOW: chrono::TimeDelta =
   chrono::TimeDelta::hours(1);
 
@@ -184,7 +198,7 @@ pub async fn create_log(
   if read_window.is_some() {
     insert.on_conflict(
       "ON CONFLICT (actor_id, method, target_type, target_id, \
-      target_name, target_environments, read_window) \
+      target_name, target_environments, ip, read_window) \
       WHERE read_window IS NOT NULL \
       DO UPDATE SET count = logs.count + 1",
     );
@@ -209,6 +223,7 @@ pub async fn create_log(
     .set("actor_type", body.actor_type.as_ref().to_string())
     .set("actor_id", body.actor_id)
     .set("actor_name", body.actor_name)
+    .set("ip", body.ip)
     .set(
       "target_type",
       body.target_type.map(|kind| kind.as_ref().to_string()),

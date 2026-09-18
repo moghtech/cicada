@@ -1909,8 +1909,9 @@ export interface LogTarget {
 }
 
 /**
- * The audit trail: who (the authenticated user / device), when,
- * and what (the request method and the resource it addressed).
+ * The audit trail: who (the authenticated user / device) and from
+ * which ip, when, and what (the request method and the resource
+ * it addressed).
  * Every write api request is recorded; read requests are recorded
  * when they can return sensitive content (decrypted secret
  * values, file / checkpoint contents). Metadata reads (lists,
@@ -1922,9 +1923,10 @@ export interface LogTarget {
  * addressing several resources (batch deletes) produce one record per
  * resource, so filtering by a target surfaces every operation
  * that touched it. Repeated successful reads of the same resource
- * by the same client within a dedupe window collapse into one record
- * with an incremented `count`. `created_at` is the first read in
- * the window, `updated_at` the latest.
+ * by the same client from the same ip within a dedupe window
+ * collapse into one record with an incremented `count`.
+ * `created_at` is the first read in the window, `updated_at` the
+ * latest.
  * 
  * Records never store request payloads: secret values and file
  * contents stay out of the audit logs.
@@ -1941,6 +1943,14 @@ export interface LogRecord {
 	method: string;
 	/** The authenticated client which made the request. */
 	actor: LogActor;
+	/**
+	 * The client ip the request came from: the socket peer, or the
+	 * forwarded client address when the peer is one of Core's
+	 * `trusted_proxies` (the same ip the source ip whitelists
+	 * check). Device websocket requests carry the ip the connection
+	 * was opened from.
+	 */
+	ip: string;
 	/** The resource the request addressed, if it addressed one. */
 	target?: LogTarget;
 	/**
@@ -1951,9 +1961,10 @@ export interface LogRecord {
 	/**
 	 * The number of identical requests this record covers.
 	 * Successful reads of the same resource by the same client
-	 * within the dedupe window increment the count on one record
-	 * instead of recording a row each; writes and failed requests
-	 * always record one row per request (count stays 1).
+	 * from the same ip within the dedupe window increment the count
+	 * on one record instead of recording a row each; writes and
+	 * failed requests always record one row per request (count
+	 * stays 1).
 	 */
 	count: U64;
 	/** Created at as ISO8601 timestamp. */
@@ -4687,8 +4698,17 @@ export interface ListLogs {
 	 */
 	target_kinds?: LogTargetKind[];
 	/**
-	 * Only list entries whose method, actor name or target name
-	 * contains every term as a case insensitive substring.
+	 * Only list logs whose client ip lies within one of these CIDR
+	 * ranges (`10.0.0.0/8`, `2001:db8::/32`) or equals one of these
+	 * bare ips. IPv4-mapped IPv6 entries match as their IPv4 form,
+	 * like the recorded ips. Blank entries are ignored, an invalid
+	 * one is a 400. Empty: all ips.
+	 */
+	ips?: string[];
+	/**
+	 * Only list entries whose method, actor name, target name or
+	 * client ip contains every term as a case insensitive
+	 * substring.
 	 * Empty: no term filter.
 	 */
 	terms?: string[];

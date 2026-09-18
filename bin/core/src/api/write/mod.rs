@@ -895,6 +895,7 @@ pub(crate) async fn dispatch(
     operation,
     method,
     &client,
+    ip,
     targets,
     res.as_ref().err(),
   );

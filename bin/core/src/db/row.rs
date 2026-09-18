@@ -708,6 +708,7 @@ pub fn log_record(r: &PgRow) -> mogh_error::Result<LogRecord> {
       id: actor_id,
       name: r.try_get("actor_name")?,
     },
+    ip: r.try_get::<std::net::IpAddr, _>("ip")?.to_string(),
     target,
     error: r.try_get("error")?,
     count: r.try_get::<i64, _>("count")? as u64,

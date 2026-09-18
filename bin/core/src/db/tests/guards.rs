@@ -950,12 +950,13 @@ pub(super) async fn resolver_guards_suite() {
     assert_eq!(err.status, StatusCode::FORBIDDEN);
   }
   // The audit log is admin-only too.
-  let list_logs = async |client: &Client| {
+  let list_logs = async |client: &Client, ips: &[&str]| {
     ListLogs {
       operations: Vec::new(),
       actors: Vec::new(),
       targets: Vec::new(),
       target_kinds: Vec::new(),
+      ips: ips.iter().map(|ip| ip.to_string()).collect(),
       terms: Vec::new(),
       limit: Some(1),
       page: None,
@@ -965,8 +966,20 @@ pub(super) async fn resolver_guards_suite() {
     .resolve(&args(client))
     .await
   };
-  list_logs(&admin).await.unwrap();
-  let err = list_logs(&member).await.unwrap_err();
+  list_logs(&admin, &[]).await.unwrap();
+  let err = list_logs(&member, &[]).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // A malformed ips filter entry is refused rather than dropped,
+  // but only once the caller passed the admin check: a member
+  // learns nothing from its filters.
+  list_logs(&admin, &["10.0.0.0/8", " ", "2001:db8::1"])
+    .await
+    .unwrap();
+  let err = list_logs(&admin, &["10.0.0.0/8", "10.0.0.0/33"])
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  let err = list_logs(&member, &["garbage"]).await.unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
   // GetApiTokenInfo acts on the presented token session, whoever
   // the client is; without one it is a BAD_REQUEST.

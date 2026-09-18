@@ -514,6 +514,7 @@ async fn handle_request(
           crate::api::read::dispatch(
             request,
             client,
+            ip,
             None,
             Some(DeviceSession {
               public_key: session_key,

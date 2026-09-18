@@ -1,14 +1,15 @@
 //! Records the audit trail (the `logs` table): who made the
-//! request, the method, and the resource(s) it addressed. Every
-//! write request is recorded; reads only when they can return
-//! sensitive content (see `ReadRequest::audit_targets`). Repeated
-//! successful reads of the same resource by the same client within
-//! a window collapse into one record with an incremented count
+//! request and from which ip, the method, and the resource(s) it
+//! addressed. Every write request is recorded; reads only when
+//! they can return sensitive content (see
+//! `ReadRequest::audit_targets`). Repeated successful reads of the
+//! same resource by the same client from the same ip within a
+//! window collapse into one record with an incremented count
 //! (see `db::query::log::create_log`). Recording runs on a spawned
 //! task and never fails the request: a failure to record is logged
 //! and dropped.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, net::IpAddr};
 
 use cicada_client::{
   api::read::{FindNode, FindNodeWithPath},
@@ -279,11 +280,13 @@ pub fn attach_created_id(targets: &mut [AuditTarget], id: Uuid) {
 
 /// Records one audit log per target (one target-less log for
 /// requests that address no particular resource), on a spawned
-/// task so the response is never delayed.
+/// task so the response is never delayed. `ip` is the client ip
+/// the request came from (see `mogh_auth_server::request_ip`).
 pub fn record(
   operation: LogOperation,
   method: impl std::fmt::Display,
   client: &Client,
+  ip: IpAddr,
   targets: Vec<AuditTarget>,
   error: Option<&mogh_error::Error>,
 ) {
@@ -372,6 +375,7 @@ pub fn record(
         actor_type,
         actor_id,
         actor_name: actor_name.clone(),
+        ip,
         target_type,
         target_id,
         target_name,

@@ -54,8 +54,16 @@ pub struct ListLogs {
   /// Empty: all target kinds.
   #[serde(default)]
   pub target_kinds: Vec<LogTargetKind>,
-  /// Only list entries whose method, actor name or target name
-  /// contains every term as a case insensitive substring.
+  /// Only list logs whose client ip lies within one of these CIDR
+  /// ranges (`10.0.0.0/8`, `2001:db8::/32`) or equals one of these
+  /// bare ips. IPv4-mapped IPv6 entries match as their IPv4 form,
+  /// like the recorded ips. Blank entries are ignored, an invalid
+  /// one is a 400. Empty: all ips.
+  #[serde(default)]
+  pub ips: Vec<String>,
+  /// Only list entries whose method, actor name, target name or
+  /// client ip contains every term as a case insensitive
+  /// substring.
   /// Empty: no term filter.
   #[serde(default)]
   pub terms: Vec<String>,

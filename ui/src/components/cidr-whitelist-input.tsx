@@ -19,9 +19,10 @@ export interface CidrWhitelistInputProps extends Omit<
   onChange: (value: string[]) => void;
 }
 
-/** Free text entry of a source ip whitelist: CIDR ranges or bare
- * ips. Entries are validated server side (400 on an invalid one),
- * so the input only splits and trims. */
+/** Free text entry of an ip list: CIDR ranges or bare ips (source
+ * ip whitelists, the audit logs ip filter). Entries are validated
+ * server side (400 on an invalid one), so the input only splits and
+ * trims. */
 export default function CidrWhitelistInput({
   value = [],
   onChange,

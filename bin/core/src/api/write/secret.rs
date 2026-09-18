@@ -271,7 +271,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
   )]
   async fn resolve(
     self,
-    WriteArgs { client, .. }: &WriteArgs,
+    WriteArgs { client, ip, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     let entries = env_file::parse(&self.env_file)?;
 
@@ -484,6 +484,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         LogOperation::Create,
         method,
         client,
+        *ip,
         create_targets,
         None,
       );
@@ -493,6 +494,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         LogOperation::Update,
         method,
         client,
+        *ip,
         update_targets,
         None,
       );
@@ -502,6 +504,7 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         LogOperation::Delete,
         method,
         client,
+        *ip,
         delete_targets,
         None,
       );

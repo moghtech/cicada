@@ -2,6 +2,8 @@ use cicada_client::{
   api::read::{GetActivity, ListLogs},
   entities::typeid::decode_any,
 };
+use mogh_auth_server::request_ip::cidr::parse_cidr;
+use mogh_error::{AddStatusCodeError as _, StatusCode};
 use mogh_resolver::Resolve;
 use uuid::Uuid;
 
@@ -29,6 +31,32 @@ fn filter_ids(ids: &[String]) -> Vec<Uuid> {
   }
 }
 
+/// The networks for the ips filter: CIDR ranges or bare ips
+/// (single host networks), IPv4-mapped entries canonicalized to
+/// IPv4 like the recorded ips, host bits cleared. Blank entries (a
+/// trailing comma in a typed list) are skipped. Unlike a malformed
+/// id, a malformed range is refused (400) rather than dropped: the
+/// filter would silently widen or match nothing, and either reads
+/// like an answer.
+fn filter_ips(
+  ips: &[String],
+) -> mogh_error::Result<Vec<ipnet::IpNet>> {
+  ips
+    .iter()
+    .map(|entry| entry.trim())
+    .filter(|entry| !entry.is_empty())
+    .map(|entry| {
+      parse_cidr(entry).map(|net| net.trunc()).map_err(|_| {
+        mogh_error::anyhow::anyhow!(
+          "Invalid ips filter entry '{entry}': expected an ip \
+          (10.1.2.3) or a CIDR range (10.0.0.0/8)"
+        )
+        .status_code(StatusCode::BAD_REQUEST)
+      })
+    })
+    .collect()
+}
+
 impl Resolve<ReadArgs> for ListLogs {
   async fn resolve(
     self,
@@ -41,6 +69,7 @@ impl Resolve<ReadArgs> for ListLogs {
         actors: filter_ids(&self.actors),
         targets: filter_ids(&self.targets),
         target_kinds: self.target_kinds,
+        ips: filter_ips(&self.ips)?,
       },
       &self.terms,
       Page::api(self.limit, self.page),
@@ -107,5 +136,47 @@ mod tests {
       ]),
       vec![Uuid::from_u128(7), Uuid::from_u128(u128::MAX)]
     );
+  }
+
+  /// Ranges and bare ips parse to networks with the host bits
+  /// cleared and IPv4-mapped entries canonicalized; blanks are
+  /// skipped; anything malformed is a 400.
+  #[test]
+  fn filter_ips_parse_or_refuse() {
+    let ips = |entries: &[&str]| {
+      filter_ips(
+        &entries.iter().map(|e| e.to_string()).collect::<Vec<_>>(),
+      )
+    };
+    assert!(ips(&[]).unwrap().is_empty());
+    assert!(ips(&["", "  "]).unwrap().is_empty());
+    let parsed = ips(&[
+      " 10.1.2.3/8",
+      "192.168.1.7",
+      "2001:db8::1/32",
+      "::1",
+      "::ffff:1.2.3.4",
+      "::ffff:10.0.0.0/104",
+    ])
+    .unwrap()
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>();
+    assert_eq!(
+      parsed,
+      [
+        "10.0.0.0/8",
+        "192.168.1.7/32",
+        "2001:db8::/32",
+        "::1/128",
+        "1.2.3.4/32",
+        "10.0.0.0/8",
+      ]
+    );
+    for bad in ["garbage", "10.0.0.0/33", "10.0.0", "2001:db8::/129"]
+    {
+      let err = ips(&["10.0.0.0/8", bad]).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
   }
 }

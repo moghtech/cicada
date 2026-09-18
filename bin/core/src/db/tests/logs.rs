@@ -22,6 +22,7 @@ pub(super) async fn logs_suite() {
     actor_type: ClientType::User,
     actor_id: alice,
     actor_name: String::from("alice"),
+    ip: TEST_IP,
     target_type: None,
     target_id: None,
     target_name: None,
@@ -39,6 +40,7 @@ pub(super) async fn logs_suite() {
     actor_type: ClientType::User,
     actor_id: alice,
     actor_name: String::from("alice"),
+    ip: TEST_IP,
     target_type: Some(LogTargetKind::Secret),
     target_id: None,
     target_name: Some(String::from("db-password")),
@@ -56,6 +58,7 @@ pub(super) async fn logs_suite() {
     actor_type: ClientType::Device,
     actor_id: laptop,
     actor_name: String::from("laptop"),
+    ip: TEST_IP,
     target_type: Some(LogTargetKind::Filesystem),
     target_id: Some(filesystem),
     target_name: None,
@@ -73,6 +76,7 @@ pub(super) async fn logs_suite() {
     actor_type: ClientType::User,
     actor_id: alice,
     actor_name: String::from("alice"),
+    ip: TEST_IP,
     target_type: Some(LogTargetKind::Secret),
     target_id: Some(secret),
     target_name: None,
@@ -198,13 +202,14 @@ pub(super) async fn logs_suite() {
   .await
   .unwrap();
   assert_eq!(on_secrets.len(), 2);
-  // Filters compose: alice's failed secret deletes.
+  // Filters compose: alice's failed secret deletes from 10/8.
   let combined = query::log::list_logs(
     LogFilters {
       operations: vec![LogOperation::Delete],
       actors: vec![alice],
       targets: vec![secret],
       target_kinds: vec![LogTargetKind::Secret],
+      ips: vec!["10.0.0.0/8".parse().unwrap()],
     },
     &[],
     Page::ALL,
@@ -415,6 +420,7 @@ pub(super) async fn logs_suite() {
         actor_type: ClientType::User,
         actor_id,
         actor_name: String::from(actor_name),
+        ip: TEST_IP,
         target_type: Some(LogTargetKind::Node),
         target_id: Some(node),
         target_name: Some(String::from("notes.txt")),
@@ -452,6 +458,7 @@ pub(super) async fn logs_suite() {
       actor_type: ClientType::User,
       actor_id: alice,
       actor_name: String::from("alice"),
+      ip: TEST_IP,
       target_type: Some(LogTargetKind::Node),
       target_id: Some(node),
       target_name: Some(String::from("notes.txt")),
@@ -474,6 +481,7 @@ pub(super) async fn logs_suite() {
       actor_type: ClientType::User,
       actor_id: alice,
       actor_name: String::from("alice"),
+      ip: TEST_IP,
       target_type: Some(LogTargetKind::Node),
       target_id: Some(node),
       target_name: Some(String::from("notes.txt")),
@@ -536,6 +544,7 @@ pub(super) async fn logs_suite() {
         actor_type: ClientType::User,
         actor_id: alice,
         actor_name: String::from("alice"),
+        ip: TEST_IP,
         target_type: Some(LogTargetKind::Node),
         target_id: Some(node),
         target_name: Some(String::from("notes.txt")),
@@ -901,6 +910,7 @@ pub(super) async fn logs_suite() {
       actor_type: ClientType::User,
       actor_id: alice,
       actor_name: String::from("alice"),
+      ip: TEST_IP,
       target_type: None,
       target_id: None,
       target_name: None,
@@ -1125,6 +1135,7 @@ pub(super) async fn logs_suite() {
         actor_type: ClientType::User,
         actor_id: alice,
         actor_name: String::from("alice"),
+        ip: TEST_IP,
         target_type: None,
         target_id: None,
         target_name: None,
@@ -1239,6 +1250,95 @@ pub(super) async fn logs_suite() {
     );
   }
 
+  // ==== Client ip: on every row as the bare address, part of the
+  // read dedupe key, term searchable ====
+  {
+    let roaming_ip: std::net::IpAddr = "2001:db8::7".parse().unwrap();
+    let read_from = |ip| {
+      query::log::create_log(CreateLogQuery {
+        operation: LogOperation::Read,
+        method: String::from("IpReadFile"),
+        actor_type: ClientType::User,
+        actor_id: alice,
+        actor_name: String::from("alice"),
+        ip,
+        target_type: Some(LogTargetKind::Node),
+        target_id: Some(node),
+        target_name: Some(String::from("notes.txt")),
+        target_filesystem: Some(filesystem),
+        target_environments: Vec::new(),
+        read_dedupe_disabled: false,
+        error: None,
+      })
+    };
+    let office = read_from(TEST_IP).await.unwrap();
+    assert_eq!(office.ip, "10.1.2.3");
+    // The same client reading from a second address gets a second
+    // row, so a new source address never hides in another row's
+    // count. Reads from one address still collapse.
+    let roaming = read_from(roaming_ip).await.unwrap();
+    assert_ne!(roaming.id.0, office.id.0);
+    assert_eq!(roaming.ip, "2001:db8::7");
+    assert_eq!(roaming.count, 1);
+    let roaming_again = read_from(roaming_ip).await.unwrap();
+    assert_eq!(roaming_again.id.0, roaming.id.0);
+    assert_eq!(roaming_again.count, 2);
+    assert_eq!(read_from(TEST_IP).await.unwrap().count, 2);
+    // Terms match the bare address (no /32 or /128 suffix).
+    let search = async |ip: &str| {
+      query::log::list_logs(
+        LogFilters::default(),
+        &[String::from("IpReadFile"), String::from(ip)],
+        Page::ALL,
+        Default::default(),
+      )
+      .await
+      .unwrap()
+    };
+    let from_roaming = search("2001:DB8::7").await;
+    assert_eq!(from_roaming.len(), 1);
+    assert_eq!(from_roaming[0].id.0, roaming.id.0);
+    assert_eq!(from_roaming[0].ip, "2001:db8::7");
+    let from_office = search("10.1.2.3").await;
+    assert_eq!(from_office.len(), 1);
+    assert_eq!(from_office[0].id.0, office.id.0);
+    assert!(search("10.1.2.3/32").await.is_empty());
+    // The ips filter matches by containment: a range covers every
+    // address inside it (bare ips are single host networks), the
+    // families never cross, and the entries OR together.
+    let within = async |ranges: &[&str]| {
+      let mut ids = query::log::list_logs(
+        LogFilters {
+          ips: ranges.iter().map(|r| r.parse().unwrap()).collect(),
+          ..Default::default()
+        },
+        &[String::from("IpReadFile")],
+        Page::ALL,
+        Default::default(),
+      )
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|log| log.id.0)
+      .collect::<Vec<_>>();
+      ids.sort();
+      ids
+    };
+    let (office_id, roaming_id) =
+      (office.id.0.as_str(), roaming.id.0.as_str());
+    let mut both = [office_id, roaming_id];
+    both.sort();
+    assert_eq!(within(&["10.0.0.0/8"]).await, [office_id]);
+    assert_eq!(within(&["10.1.2.3/32"]).await, [office_id]);
+    assert!(within(&["10.1.2.4/32"]).await.is_empty());
+    assert!(within(&["192.168.0.0/16"]).await.is_empty());
+    assert_eq!(within(&["2001:db8::/32"]).await, [roaming_id]);
+    assert_eq!(within(&["10.0.0.0/8", "2001:db8::/32"]).await, both);
+    assert_eq!(within(&["0.0.0.0/0", "::/0"]).await, both);
+    assert_eq!(within(&["0.0.0.0/0"]).await, [office_id]);
+    assert_eq!(within(&["::/0"]).await, [roaming_id]);
+  }
+
   // Purge so later suites see an unchanged db.
   sqlx::query("DELETE FROM logs")
     .execute(crate::db::pool())
@@ -1326,11 +1426,14 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Delete,
     "AuditEnrichDeleteArchives",
     &client,
+    TEST_IP,
     fs_target(),
     None,
   );
   let logs = wait_logs("AuditEnrichDeleteArchives", 1).await;
   assert_eq!(logs[0].operation, LogOperation::Archive);
+  // The request's client ip lands on the record.
+  assert_eq!(logs[0].ip, TEST_IP.to_string());
   let target = logs[0].target.as_ref().unwrap();
   assert_eq!(target.kind, LogTargetKind::Filesystem);
   assert_eq!(
@@ -1345,6 +1448,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Delete,
     "AuditEnrichDeleteFailed",
     &client,
+    TEST_IP,
     fs_target(),
     Some(&mogh_error::Error::msg("filesystem is busy")),
   );
@@ -1359,6 +1463,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Delete,
     "AuditEnrichDeleteRemoves",
     &client,
+    TEST_IP,
     fs_target(),
     None,
   );
@@ -1439,6 +1544,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichFolderRead",
     &client,
+    TEST_IP,
     vec![AuditTarget::id(LogTargetKind::Node, &folder.id).unwrap()],
     None,
   );
@@ -1446,6 +1552,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichFileRead",
     &client,
+    TEST_IP,
     vec![AuditTarget::id(LogTargetKind::Node, &file.id).unwrap()],
     None,
   );
@@ -1465,6 +1572,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichMarkerRead",
     &client,
+    TEST_IP,
     vec![AuditTarget::id(LogTargetKind::Node, &file.id).unwrap()],
     None,
   );
@@ -1497,6 +1605,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Update,
     "AuditEnrichBatchRestore",
     &client,
+    TEST_IP,
     targets,
     None,
   );
@@ -1529,6 +1638,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichLocatorFind",
     &client,
+    TEST_IP,
     vec![
       AuditTarget::node(NodeLocator::Find(
         FindNode::with_parent_name(
@@ -1572,6 +1682,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichInterpolatedFind",
     &client,
+    TEST_IP,
     vec![
       AuditTarget::node(NodeLocator::Find(
         FindNode::with_parent_name(
@@ -1590,6 +1701,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichInterpolatedGet",
     &client,
+    TEST_IP,
     vec![
       AuditTarget::id(LogTargetKind::Node, &file.id)
         .unwrap()
@@ -1636,6 +1748,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichUninterpolatedGet",
     &client,
+    TEST_IP,
     vec![
       AuditTarget::id(LogTargetKind::Node, &file.id)
         .unwrap()
@@ -1657,6 +1770,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichLocatorGhost",
     &client,
+    TEST_IP,
     vec![
       AuditTarget::node(NodeLocator::Find(
         FindNode::with_parent_name(
@@ -1685,6 +1799,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichLocatorGhostPath",
     &client,
+    TEST_IP,
     vec![
       AuditTarget::node(NodeLocator::Path(FindNodeWithPath {
         filesystem: ghost_fs.clone(),
@@ -1707,6 +1822,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Read,
     "AuditEnrichLocatorFsFallback",
     &client,
+    TEST_IP,
     vec![
       AuditTarget::node(NodeLocator::Find(FindNode::with_inode(
         fs.id.clone(),
@@ -1740,6 +1856,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Create,
     "AuditEnrichCopyCreate",
     &client,
+    TEST_IP,
     targets,
     None,
   );
@@ -1793,6 +1910,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Update,
     "AuditEnrichBytesWrite",
     &client,
+    TEST_IP,
     targets,
     None,
   );
@@ -1842,6 +1960,7 @@ pub(super) async fn audit_enrich_suite() {
     LogOperation::Create,
     "AuditEnrichCopyNodeTargets",
     &client,
+    TEST_IP,
     targets,
     None,
   );
@@ -1902,6 +2021,7 @@ pub(super) async fn audit_enrich_suite() {
       LogOperation::Read,
       "AuditEnrichSecretById",
       &client,
+      TEST_IP,
       vec![
         AuditTarget::id(LogTargetKind::Secret, &secret.id).unwrap(),
       ],
@@ -1924,6 +2044,7 @@ pub(super) async fn audit_enrich_suite() {
       LogOperation::Create,
       "AuditEnrichSecretCreate",
       &client,
+      TEST_IP,
       vec![
         AuditTarget::name(LogTargetKind::Secret, "audit-enrich-new")
           .unwrap()
@@ -1942,6 +2063,7 @@ pub(super) async fn audit_enrich_suite() {
       LogOperation::Create,
       "AuditEnrichSecretGhostCreate",
       &client,
+      TEST_IP,
       vec![
         AuditTarget::name(
           LogTargetKind::Secret,
@@ -1969,6 +2091,7 @@ pub(super) async fn audit_enrich_suite() {
         LogOperation::Read,
         method,
         &client,
+        TEST_IP,
         vec![
           AuditTarget::name(
             LogTargetKind::Secret,
@@ -1994,6 +2117,7 @@ pub(super) async fn audit_enrich_suite() {
       LogOperation::Read,
       "AuditEnrichSecretFindUnknown",
       &client,
+      TEST_IP,
       vec![
         AuditTarget::name(
           LogTargetKind::Secret,
@@ -2076,6 +2200,7 @@ pub(super) async fn logs_retention_suite() {
       actor_type: ClientType::User,
       actor_id: alice,
       actor_name: String::from("alice"),
+      ip: TEST_IP,
       target_type: Some(LogTargetKind::Node),
       target_id: Some(node),
       target_name: Some(String::from("retention.txt")),

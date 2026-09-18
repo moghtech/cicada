@@ -1,5 +1,6 @@
 use axum::{Extension, Router, extract::Path, routing::post};
 use cicada_client::api::read::*;
+use mogh_auth_server::request_ip::RequestIp;
 use mogh_error::{Json, Response};
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
@@ -318,6 +319,7 @@ pub fn router() -> Router {
 
 async fn variant_handler(
   client: Extension<Client>,
+  ip: RequestIp,
   token: Option<Extension<TokenSession>>,
   device_key: Option<Extension<DeviceSession>>,
   headers: axum::http::HeaderMap,
@@ -328,11 +330,12 @@ async fn variant_handler(
     "type": variant,
     "params": params,
   }))?;
-  handler(client, token, device_key, headers, Json(req)).await
+  handler(client, ip, token, device_key, headers, Json(req)).await
 }
 
 async fn handler(
   Extension(client): Extension<Client>,
+  RequestIp(ip): RequestIp,
   token: Option<Extension<TokenSession>>,
   device_key: Option<Extension<DeviceSession>>,
   headers: axum::http::HeaderMap,
@@ -355,6 +358,7 @@ async fn handler(
   dispatch(
     request,
     client,
+    ip,
     token.map(|Extension(token)| token),
     device_key.map(|Extension(device_key)| device_key),
   )
@@ -368,6 +372,7 @@ async fn handler(
 pub(crate) async fn dispatch(
   request: ReadRequest,
   client: Client,
+  ip: std::net::IpAddr,
   token: Option<TokenSession>,
   device_key: Option<DeviceSession>,
 ) -> mogh_error::Result<axum::response::Response> {
@@ -400,6 +405,7 @@ pub(crate) async fn dispatch(
       LogOperation::Read,
       method,
       &client,
+      ip,
       targets,
       res.as_ref().err(),
     );
