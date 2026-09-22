@@ -117,18 +117,19 @@ pub async fn update_issuer(
 }
 
 /// Deletes the stored issuer and the users of its rules.
+/// Returns the deleted row's id and name (for its record).
 pub async fn delete_issuer(
   issuer_id: String,
-) -> mogh_error::Result<TrustedIssuerId> {
+) -> mogh_error::Result<(TrustedIssuerId, String)> {
   let deleted = query::delete_trusted_issuer(&issuer_id).await;
   CACHE.invalidate();
-  let (id, deleted) = deleted?;
+  let (id, name, deleted) = deleted?;
   if deleted > 0 {
     info!(
       "Deleted {deleted} user(s) of trusted issuer '{issuer_id}'"
     );
   }
-  Ok(id)
+  Ok((id, name))
 }
 
 /// The user a verified workload acts as (and whether this exchange

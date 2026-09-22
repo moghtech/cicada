@@ -90,7 +90,9 @@ pub(super) async fn workload_identity_suite() {
   assert_eq!(err.status, mogh_error::StatusCode::CONFLICT);
   for err in [
     ti::update_issuer(issuer("unknown", Vec::new())).await,
-    ti::delete_issuer(String::from("unknown")).await,
+    ti::delete_issuer(String::from("unknown"))
+      .await
+      .map(|(id, _)| id),
   ] {
     assert_eq!(
       err.unwrap_err().status,

@@ -372,7 +372,10 @@ pub struct CoreConfig {
   /// seconds old: passwords, usernames, 2FA, linked logins, new api
   /// keys. Older sessions get `403` and have to log in again, so a
   /// leaked session token is not enough to take an account over
-  /// for good. `0` disables the check.
+  /// for good. The login provider / trusted issuer requests alone
+  /// also take the api key of a super admin (Terraform, scripts),
+  /// which has no login to be recent, and is refused everything
+  /// else. `0` disables the check.
   /// Default: `900` (15 minutes).
   #[serde(default = "default_reauthentication_window_seconds")]
   pub reauthentication_window_seconds: u64,

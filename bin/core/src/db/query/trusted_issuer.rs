@@ -11,7 +11,7 @@ use sqlx::{Row as _, postgres::PgRow};
 use crate::db::{
   pool,
   query::user::WorkloadRuleGrant,
-  row::get_id,
+  row::{get_id, get_ts},
   sql::{InsertBuilder, conflict_on_unique_violation},
 };
 
@@ -78,18 +78,20 @@ pub async fn list_trusted_issuer_records()
     .context("Failed to query for TrustedIssuers")?
     .iter()
     .filter_map(|row| {
-      let issuer = trusted_issuer(row)
-        .inspect_err(|e| {
-          warn!("Skipping trusted issuer | {:#}", e.error)
+      (|| -> mogh_error::Result<TrustedIssuerRecord> {
+        let issuer = trusted_issuer(row)?;
+        Ok(TrustedIssuerRecord {
+          id: get_id::<TrustedIssuerId>(row, "id")?,
+          issuer_id: issuer.id.clone(),
+          issuer,
+          created_at: get_ts(row, "created_at")?,
+          updated_at: get_ts(row, "updated_at")?,
         })
-        .ok()?;
-      let id = get_id::<TrustedIssuerId>(row, "id").ok()?;
-      Some(TrustedIssuerRecord {
-        id,
-        issuer_id: issuer.id,
-        name: issuer.name,
-        enabled: issuer.enabled,
+      })()
+      .inspect_err(|e| {
+        warn!("Skipping trusted issuer | {:#}", e.error)
       })
+      .ok()
     })
     .collect(),
   )
@@ -203,24 +205,33 @@ pub async fn update_trusted_issuer(
   Ok((id, deleted))
 }
 
-/// Deletes the stored issuer along with the users of its rules, in
-/// one transaction. Returns the id of the deleted row and the
-/// number of users deleted.
+/// Deletes the stored issuer with the auth id and the users of its
+/// rules. Returns the row's id and name (the record's, once the
+/// row is gone) and how many users went with it.
 pub async fn delete_trusted_issuer(
   issuer_id: &str,
-) -> mogh_error::Result<(TrustedIssuerId, u64)> {
+) -> mogh_error::Result<(TrustedIssuerId, String, u64)> {
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to start transaction")?;
-  let id = sqlx::query(
-    "DELETE FROM trusted_issuers WHERE issuer_id = $1 RETURNING id",
+  // The name comes along for the audit record: the row is gone.
+  let (id, name) = sqlx::query(
+    "DELETE FROM trusted_issuers WHERE issuer_id = $1 \
+    RETURNING id, config->>'name' AS name",
   )
   .bind(issuer_id)
   .fetch_optional(&mut *tx)
   .await
   .context("Failed to delete trusted issuer")?
-  .map(|row| get_id::<TrustedIssuerId>(&row, "id"))
+  .map(|row| -> mogh_error::Result<_> {
+    Ok((
+      get_id::<TrustedIssuerId>(&row, "id")?,
+      row
+        .try_get::<Option<String>, _>("name")?
+        .unwrap_or_default(),
+    ))
+  })
   .transpose()?
   .ok_or_else(|| anyhow!("No trusted issuer found with given ID"))
   .status_code(StatusCode::NOT_FOUND)?;
@@ -233,5 +244,5 @@ pub async fn delete_trusted_issuer(
   tx.commit()
     .await
     .context("Failed to commit trusted issuer delete")?;
-  Ok((id, deleted))
+  Ok((id, name, deleted))
 }

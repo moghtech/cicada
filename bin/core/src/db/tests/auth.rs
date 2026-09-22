@@ -1591,27 +1591,35 @@ pub(super) async fn api_key_auth_suite() {
         .unwrap(),
       user.id.0
     );
-    for (label, credentials) in [
-      ("api key", auth(&valid.key, secret)),
-      (
-        "device key",
-        RequestAuthentication::PublicKey(String::from(
-          "api-key-auth-device-pk",
-        )),
-      ),
-    ] {
-      let err = manage(credentials).await.err().unwrap();
-      assert_eq!(err.status, StatusCode::FORBIDDEN, "{label}");
-    }
+    // An api key names its user as well (the auth server then
+    // refuses it every request the app has not opened to keys);
+    // verified like the request apis verify one.
+    assert_eq!(
+      manage(auth(&valid.key, secret)).await.unwrap(),
+      user.id.0,
+      "api key"
+    );
+    let err = manage(auth(&valid.key, "wrong")).await.err().unwrap();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED, "wrong secret");
+    // Device keys never reach the management api.
+    let err = manage(RequestAuthentication::PublicKey(String::from(
+      "api-key-auth-device-pk",
+    )))
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "device key");
     // A disabled user: the auth server's manage middleware loads
     // the user without checking `enabled`, so this is where it is
-    // refused.
+    // refused, whatever the credential.
     set_enabled(false).await.unwrap();
-    let err = manage(RequestAuthentication::Jwt(jwt.clone()))
-      .await
-      .err()
-      .unwrap();
-    assert_eq!(err.status, StatusCode::UNAUTHORIZED, "disabled user");
+    for (label, credentials) in [
+      ("disabled user", RequestAuthentication::Jwt(jwt.clone())),
+      ("disabled user's api key", auth(&valid.key, secret)),
+    ] {
+      let err = manage(credentials).await.err().unwrap();
+      assert_eq!(err.status, StatusCode::UNAUTHORIZED, "{label}");
+    }
     // A jwt naming a user that no longer exists is 401 too (not
     // the 404 of the plain lookup), on both surfaces.
     query::user::delete_user(user.id.clone()).await.unwrap();

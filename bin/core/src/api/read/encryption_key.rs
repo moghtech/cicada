@@ -118,6 +118,19 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
         &self.id
       ),
     )?;
+    // The configuration is the super admins' (ListLoginProviders is
+    // theirs); an admin sees where the secret rests, nothing else.
+    let login_providers = if client.as_user()?.super_admin {
+      login_providers
+    } else {
+      login_providers
+        .into_iter()
+        .map(|mut record| {
+          record.config = None;
+          record
+        })
+        .collect()
+    };
     Ok(GetEncryptionKeyUsageResponse {
       filesystems,
       environments,

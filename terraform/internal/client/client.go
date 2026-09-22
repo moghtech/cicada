@@ -99,6 +99,14 @@ func (c *Client) Write(ctx context.Context, reqType string, params any, out any)
 	return c.call(ctx, "/write/"+reqType, params, out)
 }
 
+// Manage calls `/auth/manage/{reqType}`, the auth api's management
+// requests. Most of them only take a login session; the login
+// provider and trusted issuer ones also take the api key of a super
+// admin, which is what the resources use.
+func (c *Client) Manage(ctx context.Context, reqType string, params any, out any) error {
+	return c.call(ctx, "/auth/manage/"+reqType, params, out)
+}
+
 func (c *Client) call(ctx context.Context, path string, params any, out any) error {
 	if params == nil {
 		params = map[string]any{}

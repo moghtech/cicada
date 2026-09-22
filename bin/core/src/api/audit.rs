@@ -143,6 +143,15 @@ impl AuditTarget {
     })
   }
 
+  /// With the name snapshot known up front. A hard delete takes
+  /// the row, and with it the name the record would otherwise look
+  /// up once written, so callers deleting a row they hold name it
+  /// here.
+  pub fn named(mut self, name: impl Into<String>) -> AuditTarget {
+    self.name = Some(name.into());
+    self
+  }
+
   /// The targets for a batch request's typed ids.
   pub fn ids<T: ResourceId>(
     kind: LogTargetKind,
@@ -275,6 +284,59 @@ pub fn attach_created_id(targets: &mut [AuditTarget], id: Uuid) {
   });
   if let Some(target) = created {
     target.id = Some(id);
+  }
+}
+
+/// Whether a delete of the kind keeps the row (archives it), so
+/// the record can still look its name up afterwards; the other
+/// kinds are removed outright. Mirrors `target_archived`.
+fn archives_on_delete(kind: LogTargetKind) -> bool {
+  matches!(
+    kind,
+    LogTargetKind::Filesystem
+      | LogTargetKind::Node
+      | LogTargetKind::Environment
+      | LogTargetKind::Secret
+      | LogTargetKind::FilesystemProvider
+      | LogTargetKind::SecretProvider
+      | LogTargetKind::KeyProvider
+      | LogTargetKind::EncryptionKey
+  )
+}
+
+/// Names the id targets of a delete which have no name yet, from
+/// their rows while they are there: a hard deleted row (a user, a
+/// login provider) is gone by the time the record is written, and
+/// its name with it. Archiving kinds keep the row and are left to
+/// the enrichment, which leaves a name it finds in place. The
+/// lookups run concurrently, so a batch delete pays one round
+/// trip, not one per id.
+pub async fn snapshot_names(targets: &mut [AuditTarget]) {
+  let lookups = targets.iter().map(|target| async move {
+    match target.id {
+      Some(id)
+        if target.name.is_none()
+          && !archives_on_delete(target.kind) =>
+      {
+        target_name(target.kind, id)
+          .await
+          .inspect_err(|e| {
+            error!(
+              "Failed to snapshot the audit log target name: {:#}",
+              e.error
+            )
+          })
+          .ok()
+          .flatten()
+      }
+      _ => None,
+    }
+  });
+  let names = futures_util::future::join_all(lookups).await;
+  for (target, name) in targets.iter_mut().zip(names) {
+    if let Some(name) = name {
+      target.name = Some(name);
+    }
   }
 }
 

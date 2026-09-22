@@ -101,6 +101,12 @@ export function useOmniSearch(): {
             onClick: () => nav("/encryption-keys?tab=providers"),
           },
           isAdmin && {
+            id: "Login",
+            label: "Login",
+            leftSection: <ICONS.LoginProvider size="1.3rem" />,
+            onClick: () => nav("/access?tab=login"),
+          },
+          isAdmin && {
             id: "Users",
             label: "Users",
             leftSection: <ICONS.User size="1.3rem" />,

@@ -25,6 +25,16 @@ exec(gen_command, { cwd: repo_root }, (error, _stdout, stderr) => {
   console.log("finished.");
 });
 
+// Types the api shares with mogh_auth_client: the configuration
+// the login provider / trusted issuer records carry. typeshare only
+// sees this repo, so they are aliased to the auth client's own
+// definitions.
+const MOGH_AUTH_TYPES = [
+  "ExternalLoginProviderConfig",
+  "TokenExchangeConfig",
+  "TrustedIssuer",
+];
+
 function fix_types() {
   const contents = readFileSync(types_path);
   const fixed = contents
@@ -32,5 +42,16 @@ function fix_types() {
     // Apply fixes
     .replaceAll("IndexSet", "Array")
     .replaceAll("IndexMap", "Record");
-  writeFileSync(types_path, fixed);
+  const aliases = [
+    "",
+    "// ===== Shared with mogh_auth_client (see generate_types.mjs) =====",
+    "",
+    'import type { Types as MoghAuthTypes } from "mogh_auth_client";',
+    "",
+    ...MOGH_AUTH_TYPES.map(
+      (name) => `export type ${name} = MoghAuthTypes.${name};`,
+    ),
+    "",
+  ].join("\n");
+  writeFileSync(types_path, fixed + aliases);
 }

@@ -1,6 +1,10 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
+use mogh_auth_client::config::{
+  ExternalLoginProviderConfig, TokenExchangeConfig,
+};
+
 use crate::entities::{
   Iso8601Timestamp, encryption_key::EncryptionKeyId,
   external_login::ExternalLoginKind,
@@ -48,9 +52,19 @@ pub struct LoginProviderRecord {
   pub enabled: bool,
   /// Whether new user registration using the provider is disabled.
   pub registration_disabled: bool,
-  /// Whether tokens issued by the provider can be exchanged for a
-  /// Cicada token at `POST /auth/token` (RFC 8693 Token Exchange).
-  pub token_exchange: bool,
+  /// Whether, and whose, tokens issued by the provider can be
+  /// exchanged for a Cicada token at `POST /auth/token` (RFC 8693
+  /// Token Exchange), as the auth api's `token_exchange`.
+  pub token_exchange: TokenExchangeConfig,
+  /// The provider's configuration as the auth api holds it (the
+  /// kind's parameters), with the client secret blanked:
+  /// `secret_set` says whether one is stored. For super admins, who
+  /// manage the providers; null where an admin sees the record
+  /// (an encryption key's usage).
+  pub config: Option<ExternalLoginProviderConfig>,
+  /// The redirect / callback URI to register at the provider
+  /// (`{host}/auth/external/{slug}/callback`).
+  pub redirect_uri: String,
   /// Whether a client secret is stored (encrypted) on the
   /// database. The secret itself is write-only and never returned.
   pub secret_set: bool,

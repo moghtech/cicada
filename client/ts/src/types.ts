@@ -1964,10 +1964,24 @@ export interface LoginProviderRecord {
 	/** Whether new user registration using the provider is disabled. */
 	registration_disabled: boolean;
 	/**
-	 * Whether tokens issued by the provider can be exchanged for a
-	 * Cicada token at `POST /auth/token` (RFC 8693 Token Exchange).
+	 * Whether, and whose, tokens issued by the provider can be
+	 * exchanged for a Cicada token at `POST /auth/token` (RFC 8693
+	 * Token Exchange), as the auth api's `token_exchange`.
 	 */
-	token_exchange: boolean;
+	token_exchange: TokenExchangeConfig;
+	/**
+	 * The provider's configuration as the auth api holds it (the
+	 * kind's parameters), with the client secret blanked:
+	 * `secret_set` says whether one is stored. For super admins, who
+	 * manage the providers; null where an admin sees the record
+	 * (an encryption key's usage).
+	 */
+	config?: ExternalLoginProviderConfig;
+	/**
+	 * The redirect / callback URI to register at the provider
+	 * (`{host}/auth/external/{slug}/callback`).
+	 */
+	redirect_uri: string;
 	/**
 	 * Whether a client secret is stored (encrypted) on the
 	 * database. The secret itself is write-only and never returned.
@@ -2225,7 +2239,7 @@ export type TrustedIssuerId = string;
 /**
  * A trusted issuer stored on the database, as Cicada records it:
  * the audit log names the issuer by `id`, the auth api by
- * `issuer_id`. The configuration lives on the auth api.
+ * `issuer_id`, and the configuration is the auth api's.
  */
 export interface TrustedIssuerRecord {
 	/** The unique trusted issuer id */
@@ -2235,10 +2249,15 @@ export interface TrustedIssuerRecord {
 	 * the one stored on the users of its rules.
 	 */
 	issuer_id: string;
-	/** The display name. */
-	name: string;
-	/** Whether the issuer's workloads can exchange tokens. */
-	enabled: boolean;
+	/**
+	 * The issuer as the auth api holds it: name, status, url, keys,
+	 * audiences and rules (nothing about an issuer is secret).
+	 */
+	issuer: TrustedIssuer;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
 }
 
 /** Response for [ListTrustedIssuers]. */
@@ -4998,8 +5017,9 @@ export interface ListKeyProviders {
 
 /**
  * List the external login providers stored on the database, in
- * creation order: their identity, status and the encryption key
- * their client secret rests under. Admin only.
+ * creation order: their identity, status, configuration (client
+ * secret blanked) and the encryption key their client secret rests
+ * under. Super admin only, like the providers' management.
  * 
  * The providers' configuration is managed (and listed, by super
  * admins) over the auth api: `provider_id` joins a record with
@@ -7270,3 +7290,11 @@ export type WriteRequest =
 	| { type: "RenewApiToken", params: RenewApiToken }
 	| { type: "RevokeApiToken", params: RevokeApiToken };
 
+
+// ===== Shared with mogh_auth_client (see generate_types.mjs) =====
+
+import type { Types as MoghAuthTypes } from "mogh_auth_client";
+
+export type ExternalLoginProviderConfig = MoghAuthTypes.ExternalLoginProviderConfig;
+export type TokenExchangeConfig = MoghAuthTypes.TokenExchangeConfig;
+export type TrustedIssuer = MoghAuthTypes.TrustedIssuer;

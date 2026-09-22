@@ -13,7 +13,6 @@ import SuperAdminOnly from "@/pages/access/super-admin-only";
  * of all) below its configuration. */
 export default function TrustedIssuer() {
   const { trustedIssuer } = useParams() as { trustedIssuer: string };
-  useSetTitle("Trusted Issuers");
   return (
     <SuperAdminOnly what="trusted issuers">
       <IssuerPage id={trustedIssuer} />
@@ -32,17 +31,24 @@ function IssuerPage({ id }: { id: string }) {
   const record = records?.find(
     (record) => record.id === id || record.issuer_id === id,
   );
-  const byRecordId = id.startsWith("issuer_");
-  if (byRecordId && !records) return null;
-  if (byRecordId && !record) return <NotFound />;
-  const issuerId = record?.issuer_id ?? id;
+  // The auth api's listing (the page's own query) names the
+  // issuers from the Core config, which have no record.
+  const { data: issuers } = useTrustedIssuers();
+  const name =
+    record?.issuer.name ??
+    issuers?.find((item) => item.issuer.id === id)?.issuer.name;
+  useSetTitle(name ? `${name} | Trusted Issuer` : "Trusted Issuer");
+  // Until the records are in, a stored issuer would pass for one
+  // from the config (and lock its logs by name).
+  if (!records) return null;
+  if (id.startsWith("issuer_") && !record) return <NotFound />;
   return (
     <TrustedIssuerPage
-      id={issuerId}
+      id={record?.issuer_id ?? id}
       backTo="/access?tab=login"
       groupOptions={groups?.map((group) => group.name) ?? []}
     >
-      <IssuerLogs issuerId={issuerId} recordId={record?.id} />
+      <IssuerLogs recordId={record?.id} name={name} />
     </TrustedIssuerPage>
   );
 }
@@ -51,23 +57,13 @@ const DESCRIPTION =
   "Every login of this issuer's workloads (each acts as the user of the rule its token matched), newest first, next to the requests that changed the issuer. Filter by operation, user, ip range or search within them.";
 
 /** A stored issuer's logs are keyed by its record. One from the
- * Core config has no record: its logins are recorded by its name,
- * which the auth api's listing knows. */
-function IssuerLogs({
-  issuerId,
-  recordId,
-}: {
-  issuerId: string;
-  recordId?: string;
-}) {
-  const { data: issuers } = useTrustedIssuers({ enabled: !recordId });
+ * Core config has no record: its logins are recorded by its name. */
+function IssuerLogs({ recordId, name }: { recordId?: string; name?: string }) {
   if (recordId) {
     return (
       <LogsSection lock={{ target: recordId }} description={DESCRIPTION} />
     );
   }
-  const name = issuers?.find((item) => item.issuer.id === issuerId)?.issuer
-    .name;
   if (!name) return null;
   return (
     <LogsSection

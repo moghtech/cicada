@@ -40,7 +40,8 @@ use cicada_client::entities::{
   user::{UserId, UserListItem, UserRecord, UserWorkload},
 };
 use mogh_auth_client::config::{
-  ExternalLoginProviderConfig, TokenExchangeConfig,
+  ExternalLoginProvider, ExternalLoginProviderConfig,
+  TokenExchangeConfig,
 };
 use mogh_error::anyhow::{Context as _, anyhow};
 use sqlx::{Row as _, postgres::PgRow};
@@ -64,7 +65,10 @@ fn get_opt_id<T: ResourceId>(
   )
 }
 
-fn get_ts(r: &PgRow, col: &str) -> sqlx::Result<Iso8601Timestamp> {
+pub fn get_ts(
+  r: &PgRow,
+  col: &str,
+) -> sqlx::Result<Iso8601Timestamp> {
   r.try_get::<DateTime<Utc>, _>(col)
 }
 
@@ -222,7 +226,34 @@ pub fn login_provider_record_with(
     kind: crate::auth::login_provider::login_kind(config.kind()),
     enabled: config.enabled(),
     registration_disabled: r.try_get("registration_disabled")?,
-    token_exchange: token_exchange.enabled,
+    token_exchange: token_exchange.clone(),
+    // The stored configuration has the secret blanked (it lives in
+    // the envelope); blanked again here, so a config with one put
+    // back never reaches the record.
+    config: Some({
+      let mut config = config.clone();
+      config.client_secret_mut().clear();
+      config
+    }),
+    // As the auth server spells it for the provider (a stored one
+    // is never under a reserved id, so it is the `/external/{slug}`
+    // form; a row from before slugs keeps its auth id there).
+    redirect_uri: {
+      use mogh_auth_server::AuthImpl as _;
+      let provider = ExternalLoginProvider {
+        id: r.try_get("provider_id")?,
+        name: r.try_get("name")?,
+        slug: r.try_get("slug")?,
+        registration_disabled: r.try_get("registration_disabled")?,
+        token_exchange: token_exchange.clone(),
+        config: config.clone(),
+      };
+      mogh_auth_server::provider::external::redirect_uri(
+        crate::auth::CicadaAuthImpl.host(),
+        crate::auth::CicadaAuthImpl.path(),
+        &provider,
+      )
+    },
     // The secret envelope itself is never mapped onto the record:
     // it is write-only over the API, and read via
     // get_login_provider_credential when resolving.

@@ -1,5 +1,7 @@
 package client
 
+import "encoding/json"
+
 // Entity types mirroring `cicada_client::entities`.
 
 type Filesystem struct {
@@ -258,6 +260,152 @@ type Environment struct {
 	Archived  *string `json:"archived"`
 	CreatedAt string  `json:"created_at"`
 	UpdatedAt string  `json:"updated_at"`
+}
+
+// LoginProvider is Cicada's record of a stored external login
+// provider (ListLoginProviders): the auth id its urls and the auth
+// api use, next to the record id the audit log names it by, its
+// configuration as the auth api holds it (client secret blanked),
+// and the encryption key the secret rests under.
+type LoginProvider struct {
+	Id                   string              `json:"id"`
+	ProviderId           string              `json:"provider_id"`
+	Name                 string              `json:"name"`
+	Slug                 string              `json:"slug"`
+	Kind                 string              `json:"kind"`
+	Enabled              bool                `json:"enabled"`
+	RegistrationDisabled bool                `json:"registration_disabled"`
+	TokenExchange        TokenExchangeConfig `json:"token_exchange"`
+	// The configuration is only handed to super admins (nil for an
+	// admin), which managing a provider needs anyway.
+	Config *ProviderConfig `json:"config"`
+	// The client secret is write-only: the API only reports
+	// whether one is stored, and the key it is encrypted under.
+	SecretSet     bool    `json:"secret_set"`
+	EncryptionKey *string `json:"encryption_key"`
+	RedirectUri   string  `json:"redirect_uri"`
+	CreatedAt     string  `json:"created_at"`
+	UpdatedAt     string  `json:"updated_at"`
+}
+
+type TokenExchangeConfig struct {
+	Enabled         bool     `json:"enabled"`
+	Audiences       []string `json:"audiences"`
+	MaxTokenAgeSecs int64    `json:"max_token_age_secs"`
+}
+
+// ProviderConfig is the auth api's kind tagged provider
+// configuration: `Oidc`, `Github` or `Google`, with the kind's
+// parameters.
+type ProviderConfig struct {
+	Kind   string         `json:"kind"`
+	Params ProviderParams `json:"params"`
+}
+
+// ProviderParams holds the parameters of every kind, as decoded
+// from a record: `Github` and `Google` use enabled + client id +
+// client secret, `Oidc` all of them (the rest stay zero for the
+// OAuth kinds). Requests are built per kind by the resource.
+type ProviderParams struct {
+	Enabled             bool     `json:"enabled"`
+	ClientId            string   `json:"client_id"`
+	ClientSecret        string   `json:"client_secret"`
+	Provider            string   `json:"provider"`
+	RedirectHost        string   `json:"redirect_host"`
+	UseFullEmail        bool     `json:"use_full_email"`
+	AdditionalAudiences []string `json:"additional_audiences"`
+	AutoRedirect        bool     `json:"auto_redirect"`
+	AdditionalScopes    []string `json:"additional_scopes"`
+	GroupsClaim         string   `json:"groups_claim"`
+	AllowedGroups       []string `json:"allowed_groups"`
+	AdminGroups         []string `json:"admin_groups"`
+}
+
+// ExternalLoginProvider is a provider as the auth api holds it,
+// what its Create / Update requests answer with.
+type ExternalLoginProvider struct {
+	Id                   string              `json:"id"`
+	Name                 string              `json:"name"`
+	Slug                 string              `json:"slug"`
+	RegistrationDisabled bool                `json:"registration_disabled"`
+	TokenExchange        TokenExchangeConfig `json:"token_exchange"`
+	Config               ProviderConfig      `json:"config"`
+}
+
+type ExternalLoginProviderListItem struct {
+	Provider    ExternalLoginProvider `json:"provider"`
+	ReadOnly    bool                  `json:"read_only"`
+	RedirectUri string                `json:"redirect_uri"`
+}
+
+// TrustedIssuerRecord is Cicada's record of a stored trusted issuer
+// (ListTrustedIssuers): the record id the audit log names it by,
+// the auth id, and the issuer as the auth api holds it.
+type TrustedIssuerRecord struct {
+	Id        string        `json:"id"`
+	IssuerId  string        `json:"issuer_id"`
+	Issuer    TrustedIssuer `json:"issuer"`
+	CreatedAt string        `json:"created_at"`
+	UpdatedAt string        `json:"updated_at"`
+}
+
+type TrustedIssuer struct {
+	Id              string            `json:"id"`
+	Name            string            `json:"name"`
+	Enabled         bool              `json:"enabled"`
+	Issuer          string            `json:"issuer"`
+	Keys            TrustedIssuerKeys `json:"keys"`
+	Audiences       []string          `json:"audiences"`
+	MaxTokenAgeSecs int64             `json:"max_token_age_secs"`
+	Rules           []WorkloadRule    `json:"rules"`
+}
+
+// TrustedIssuerKeys is the source tagged key set config: `Discovery`
+// carries no params (`{}`), `JwksUri` and `Static` a string (the url,
+// the JWKS json).
+type TrustedIssuerKeys struct {
+	Source string          `json:"source"`
+	Params json.RawMessage `json:"params"`
+}
+
+// NewTrustedIssuerKeys builds the config for a source and its value
+// (ignored for `Discovery`).
+func NewTrustedIssuerKeys(source, value string) TrustedIssuerKeys {
+	var params json.RawMessage = []byte("{}")
+	if source != "Discovery" {
+		params, _ = json.Marshal(value)
+	}
+	return TrustedIssuerKeys{Source: source, Params: params}
+}
+
+// Value is the string param of a `JwksUri` / `Static` source, empty
+// for `Discovery`.
+func (k TrustedIssuerKeys) Value() string {
+	var value string
+	if len(k.Params) > 0 && json.Unmarshal(k.Params, &value) == nil {
+		return value
+	}
+	return ""
+}
+
+type WorkloadRule struct {
+	Id           string          `json:"id"`
+	Name         string          `json:"name"`
+	Enabled      bool            `json:"enabled"`
+	Claims       []WorkloadClaim `json:"claims"`
+	Groups       []string        `json:"groups"`
+	Admin        bool            `json:"admin"`
+	TokenTtlSecs int64           `json:"token_ttl_secs"`
+}
+
+type WorkloadClaim struct {
+	Claim   string `json:"claim"`
+	Pattern string `json:"pattern"`
+}
+
+type TrustedIssuerListItem struct {
+	Issuer   TrustedIssuer `json:"issuer"`
+	ReadOnly bool          `json:"read_only"`
 }
 
 type Version struct {

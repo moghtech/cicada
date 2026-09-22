@@ -1,5 +1,8 @@
+use mogh_auth_client::config::TrustedIssuer;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
+
+use crate::entities::Iso8601Timestamp;
 
 /// The id of a token issuer trusted for workload identity, as
 /// stored on the database. The issuers are managed, and listed,
@@ -16,7 +19,7 @@ crate::resource_id!(TrustedIssuerId, "issuer");
 
 /// A trusted issuer stored on the database, as Cicada records it:
 /// the audit log names the issuer by `id`, the auth api by
-/// `issuer_id`. The configuration lives on the auth api.
+/// `issuer_id`, and the configuration is the auth api's.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -26,8 +29,13 @@ pub struct TrustedIssuerRecord {
   /// The id of the issuer on the auth api (`TrustedIssuer.id`),
   /// the one stored on the users of its rules.
   pub issuer_id: String,
-  /// The display name.
-  pub name: String,
-  /// Whether the issuer's workloads can exchange tokens.
-  pub enabled: bool,
+  /// The issuer as the auth api holds it: name, status, url, keys,
+  /// audiences and rules (nothing about an issuer is secret).
+  pub issuer: TrustedIssuer,
+  /// Created at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub created_at: Iso8601Timestamp,
+  /// Updated at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub updated_at: Iso8601Timestamp,
 }

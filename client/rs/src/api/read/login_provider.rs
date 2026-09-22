@@ -23,8 +23,9 @@ use crate::{
 pub fn list_login_providers() {}
 
 /// List the external login providers stored on the database, in
-/// creation order: their identity, status and the encryption key
-/// their client secret rests under. Admin only.
+/// creation order: their identity, status, configuration (client
+/// secret blanked) and the encryption key their client secret rests
+/// under. Super admin only, like the providers' management.
 ///
 /// The providers' configuration is managed (and listed, by super
 /// admins) over the auth api: `provider_id` joins a record with

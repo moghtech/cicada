@@ -18,18 +18,22 @@ use crate::{
   encryption::{rotate_encryption_key, rotate_envelope_key},
 };
 
-/// The providers themselves are managed over the auth api, by
-/// acting super admins only (see `AuthUser::is_admin`): a login
-/// provider can mint admins. Where their client secret rests is
-/// held to the same bar.
-fn super_admin_only(client: &Client) -> mogh_error::Result<()> {
+/// Login providers and trusted issuers are managed by super admins
+/// only, over the auth api (see `AuthUser::is_admin`): a provider
+/// can mint admins, an issuer hands out tokens. Holds the providers'
+/// listing, and where a provider's client secret rests, to that bar.
+pub(crate) fn super_admin_only(
+  client: &Client,
+) -> mogh_error::Result<()> {
   client.admin_only()?;
   if client.as_user()?.super_admin {
     Ok(())
   } else {
     Err(
-      anyhow!("Only a super admin can manage login providers")
-        .status_code(StatusCode::FORBIDDEN),
+      anyhow!(
+        "Only a super admin can manage login providers and trusted issuers"
+      )
+      .status_code(StatusCode::FORBIDDEN),
     )
   }
 }

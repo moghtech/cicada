@@ -98,7 +98,21 @@ pub(super) async fn login_providers_suite() {
   assert_eq!(created.slug, "oidc-lpoidc0000000001");
   assert_eq!(created.kind, ExternalLoginKind::Oidc);
   assert!(created.enabled);
-  assert!(created.token_exchange);
+  assert!(created.token_exchange.enabled);
+  // The record carries the configuration with the secret blanked,
+  // and the auth server's redirect uri for the slug.
+  assert_eq!(
+    created.config.as_ref().unwrap().client_secret(),
+    "",
+    "the record never carries the secret"
+  );
+  assert_eq!(
+    created.redirect_uri,
+    format!(
+      "{}/auth/external/oidc-lpoidc0000000001/callback",
+      crate::config::core_config().host
+    )
+  );
   assert!(created.secret_set);
   assert_eq!(
     created.encryption_key.as_ref().map(|key| key.0.as_str()),
@@ -171,7 +185,7 @@ pub(super) async fn login_providers_suite() {
   .unwrap();
   assert_eq!(github.kind, ExternalLoginKind::Github);
   assert!(!github.enabled);
-  assert!(!github.token_exchange);
+  assert!(!github.token_exchange.enabled);
   assert!(github.registration_disabled);
   assert!(!github.secret_set);
   assert!(github.encryption_key.is_none());

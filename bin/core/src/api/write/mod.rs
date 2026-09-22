@@ -914,6 +914,10 @@ pub(crate) async fn dispatch(
       .extend(AuditTarget::id(LogTargetKind::Device, &device.id));
   }
   let operation = request.audit_operation();
+  // The name of a row this request removes has to be taken now.
+  if operation == LogOperation::Delete {
+    audit::snapshot_names(&mut targets).await;
+  }
   // Computed before the resolve: deletes need the rows still
   // present to narrow the events. Published only on success.
   // With no device connected there is nobody to notify, so the

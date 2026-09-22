@@ -6,8 +6,11 @@
 //! The hooks receive ids, never the request: [layer] runs on the
 //! nested router and puts what a record needs (the client ip, the
 //! request method, the caller when the request carries a session
-//! jwt) in a task local, which the hooks read through [record].
-//! Hooks called outside a request (tests, startup) record nothing.
+//! jwt) in a task local, which the hooks read through [record]. A
+//! request carrying an api key instead (the provider and issuer
+//! management, for automation) is named by the credential override
+//! once it has verified the key ([set_actor]). Hooks called outside
+//! a request (tests, startup) record nothing.
 //!
 //! Only successful writes and the hooks' own failures are
 //! recorded: a request the auth server refuses before its hook
@@ -19,7 +22,10 @@
 //! auth server's `record_login` hook, once per granted session or
 //! token (`Login` operations); refused ones are not.
 
-use std::net::IpAddr;
+use std::{
+  net::IpAddr,
+  sync::{Arc, OnceLock},
+};
 
 use axum::{
   body::Body, extract::Request, middleware::Next, response::Response,
@@ -42,8 +48,9 @@ struct RequestContext {
   /// The auth api request name (`CreateApiKey`), or the flow
   /// for the browser navigations (`ExternalLoginCallback`).
   method: String,
-  /// The user of the session jwt the request carries, if any.
-  actor: Option<Uuid>,
+  /// The caller: the user of the session jwt the request carries,
+  /// or of its api key once verified ([set_actor]).
+  actor: Arc<OnceLock<Uuid>>,
 }
 
 tokio::task_local! {
@@ -90,9 +97,27 @@ pub async fn scoped<T>(
   let context = RequestContext {
     ip,
     method: method.into(),
-    actor,
+    actor: Arc::new(actor.map(OnceLock::from).unwrap_or_default()),
   };
   CONTEXT.scope(context, fut).await
+}
+
+/// Names the caller of the request in progress, for its records:
+/// the credential override calls it once it has verified an api
+/// key (a session jwt names the caller from the layer already; a
+/// second name for the same request is left alone). Nothing
+/// happens outside a request.
+pub fn set_actor(user_id: &str) {
+  let Some(actor) = UserId(user_id.to_string())
+    .to_u128()
+    .ok()
+    .map(Uuid::from_u128)
+  else {
+    return;
+  };
+  let _ = CONTEXT.try_with(|context| {
+    let _ = context.actor.set(actor);
+  });
 }
 
 /// The request name, from the path, or for the untyped roots from
@@ -162,7 +187,7 @@ pub fn record(
   let subject = subject
     .and_then(|id| UserId(id.to_string()).to_u128().ok())
     .map(Uuid::from_u128);
-  let Some(actor) = context.actor.or(subject) else {
+  let Some(actor) = context.actor.get().copied().or(subject) else {
     return;
   };
   record_actor(

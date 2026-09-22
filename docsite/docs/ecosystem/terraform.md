@@ -1,6 +1,6 @@
 # Terraform Provider
 
-The Cicada Terraform/OpenTofu provider manages Cicada resources as code, covering filesystems, files, environments and secrets, env files, secret providers and mappings, policies, devices, encryption keys, key providers, onboarding keys, and users. It lives in the [`terraform/` directory of the repo](https://github.com/moghtech/cicada/tree/main/terraform).
+The Cicada Terraform/OpenTofu provider manages Cicada resources as code, covering filesystems, files, environments and secrets, env files, secret providers and mappings, policies, devices, encryption keys, key providers, onboarding keys, users, login providers and trusted issuers. It lives in the [`terraform/` directory of the repo](https://github.com/moghtech/cicada/tree/main/terraform).
 
 ```hcl
 provider "cicada" {
@@ -65,6 +65,7 @@ A few things are worth knowing.
 - `cicada_onboarding_key.private_key` is returned only at creation and kept (sensitive) in state, and `expires` cannot be changed after creation.
 - `cicada_encryption_key` updates only its name, `default`, `cipher` (`XChaCha20Poly1305` or `Aes256Gcm`, see [Ciphers](../encryption.md#ciphers)), a `Disk` key's `path`, and for `External` keys `key_provider`. `kind`, `key`, `key_id`, and an `External` key's `path` force a replacement, and Core refuses to delete a key still referenced by data, so use `create_before_destroy` when rotating. `External` keys live on a `cicada_key_provider`, whose kind decides which KMS holds them and which cannot be destroyed while keys remain on it.
 - `cicada_filesystem_provider` is the git host (base URL + token), and a `cicada_filesystem` points at it with `filesystem_provider`, naming its repository with `repo` plus optional `git_ref` and `subpath`. Destroying a provider archives it, and the sources keep those filesystems locked until it is permanently deleted from the Archive page.
+- `cicada_login_provider` and `cicada_trusted_issuer` manage the [stored login providers](../setup/advanced.mdx#stored-login-providers) and [trusted issuers](../setup/advanced.mdx#workload-identity), and always need a super-admin key. They send the auth API's own management requests (`/auth/manage/CreateExternalLoginProvider` ... `DeleteTrustedIssuer`), which take a super admin's API key for these alone (see [the API docs](./api.md#other-requests-worth-knowing)); with `jwt` auth they only work within the reauthentication window of a fresh login. A provider's `client_secret` is write-only and stored under `encryption_key`; its `slug` and `redirect_uri` are what to register at the provider. An issuer's rules keep their identity, and their user, by `name` across updates, so renaming a rule replaces its user.
 - In `EnvVar` interpolation mode, write placeholders as `$${SECRET}` in HCL, since Terraform claims the `${...}` syntax for itself.
 
 A full worked example covering every resource and data source is in [`terraform/examples/main.tf`](https://github.com/moghtech/cicada/blob/main/terraform/examples/main.tf).

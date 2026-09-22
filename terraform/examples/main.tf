@@ -199,6 +199,37 @@ resource "cicada_user" "deployer" {
   groups   = ["deployers"]
 }
 
+# Login providers and trusted issuers need a super-admin key.
+resource "cicada_login_provider" "sso" {
+  name          = "tf-company-sso"
+  kind          = "Oidc"
+  provider_url  = "https://sso.example.com/realms/main"
+  client_id     = "cicada"
+  client_secret = "sso-client-secret"
+  groups_claim  = "groups"
+  admin_groups  = ["cicada-admins"]
+  # A CLI holding a user's token from this provider swaps it for
+  # a Cicada token at POST /auth/token.
+  token_exchange_enabled   = true
+  token_exchange_audiences = ["cicada-cli"]
+  encryption_key           = cicada_encryption_key.dev.id
+}
+
+resource "cicada_trusted_issuer" "github_actions" {
+  name       = "tf-github-actions"
+  issuer_url = "https://token.actions.githubusercontent.com"
+  audiences  = ["https://cicada.example.com"]
+  rules = [{
+    name = "deploy"
+    claims = [
+      { claim = "repository", pattern = "org/app" },
+      { claim = "ref", pattern = "refs/heads/main" },
+    ]
+    groups         = ["deployers"]
+    token_ttl_secs = 900
+  }]
+}
+
 data "cicada_filesystem" "by_name" {
   name       = cicada_filesystem.app.name
   depends_on = [cicada_filesystem.app]
@@ -233,6 +264,11 @@ data "cicada_encryption_key" "by_name" {
   depends_on = [cicada_encryption_key.dev]
 }
 
+data "cicada_login_provider" "sso" { id = cicada_login_provider.sso.id }
+data "cicada_trusted_issuer" "github_actions" {
+  name       = cicada_trusted_issuer.github_actions.name
+  depends_on = [cicada_trusted_issuer.github_actions]
+}
 data "cicada_device" "manual" { id = cicada_device.manual.id }
 data "cicada_onboarding_key" "app" { id = cicada_onboarding_key.app.id }
 data "cicada_environments" "all" { depends_on = [cicada_environment.prod] }

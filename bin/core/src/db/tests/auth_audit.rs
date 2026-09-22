@@ -13,7 +13,9 @@ pub(super) async fn auth_audit_suite() {
   };
   use cicada_client::entities::typeid::ResourceId as _;
   use mogh_auth_client::config::{TrustedIssuer, TrustedIssuerKeys};
-  use mogh_auth_server::{AuthImpl as _, Login, LoginKind};
+  use mogh_auth_server::{
+    AuthImpl as _, Login, LoginKind, RequestAuthentication,
+  };
   use tower::ServiceExt as _;
 
   use crate::{auth::CicadaAuthImpl, db::query::log::LogFilters};
@@ -55,16 +57,25 @@ pub(super) async fn auth_audit_suite() {
     .jwt;
 
   // A stored issuer, for the workload login's target.
-  crate::auth::trusted_issuer::create_issuer(TrustedIssuer {
-    id: String::from("wlIssuerAudit001"),
-    name: String::from("Audit CI"),
-    enabled: true,
-    issuer: String::from("https://ci.example.com"),
-    keys: TrustedIssuerKeys::Discovery {},
-    audiences: Vec::new(),
-    max_token_age_secs: 0,
-    rules: Vec::new(),
-  })
+  fn issuer_fixture(id: &str) -> TrustedIssuer {
+    TrustedIssuer {
+      id: String::from(id),
+      name: String::from(if id == "wlIssuerAudit001" {
+        "Audit CI"
+      } else {
+        "Audit Key CI"
+      }),
+      enabled: true,
+      issuer: String::from("https://ci.example.com"),
+      keys: TrustedIssuerKeys::Discovery {},
+      audiences: vec![String::from("cicada")],
+      max_token_age_secs: 0,
+      rules: Vec::new(),
+    }
+  }
+  crate::auth::trusted_issuer::create_issuer(issuer_fixture(
+    "wlIssuerAudit001",
+  ))
   .await
   .unwrap();
   let issuer_id =
@@ -74,11 +85,13 @@ pub(super) async fn auth_audit_suite() {
       .unwrap();
 
   // The logins the auth server reports, as the user of each.
-  let login = |kind: LoginKind| Login {
-    user_id: alice.id.0.clone(),
-    username: String::from("auth-audit-alice"),
-    kind,
-    second_factor: None,
+  let login = |kind: LoginKind| {
+    Login::of(
+      &crate::auth::AuthUser(alice.clone()),
+      TEST_IP,
+      kind,
+      None,
+    )
   };
   let local_login = login(LoginKind::Local);
   let provider_login = login(LoginKind::Provider {
@@ -281,6 +294,183 @@ pub(super) async fn auth_audit_suite() {
   .unwrap();
   assert_eq!(logs.len(), 1);
   assert_eq!(logs[0].method, "TokenExchange");
+
+  // An api key on the management surface: the credential override
+  // verifies it (the secret, the key's whitelist, the user) and
+  // names the key's user for the records; the auth server lets it
+  // manage providers and issuers and nothing else.
+  let super_admin = query::user::create_user(CreateUser {
+    username: String::from("auth-audit-super"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(true),
+    super_admin: Some(true),
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  let dispatch_client = crate::auth::middleware::Client::User(
+    query::user::get_user_entity(super_admin.id.0.clone())
+      .await
+      .unwrap(),
+  );
+  CicadaAuthImpl
+    .create_api_key(
+      super_admin.id.0.clone(),
+      mogh_auth_client::api::manage::CreateApiKey {
+        name: String::from("audit-key-key"),
+        expires: 0,
+        cidr_whitelist: Vec::new(),
+      },
+      String::from("K_auditkeykey_K"),
+      bcrypt::hash("audit-key-secret", 4).unwrap(),
+    )
+    .await
+    .unwrap();
+  let key_auth = |secret: &str| RequestAuthentication::ApiKey {
+    key: String::from("K_auditkeykey_K"),
+    secret: String::from(secret),
+  };
+  assert_eq!(
+    CicadaAuthImpl
+      .get_user_id_from_request_authentication(
+        key_auth("audit-key-secret"),
+        TEST_IP
+      )
+      .await
+      .unwrap(),
+    super_admin.id.0
+  );
+  assert!(
+    CicadaAuthImpl
+      .get_user_id_from_request_authentication(
+        key_auth("wrong"),
+        TEST_IP
+      )
+      .await
+      .is_err()
+  );
+  assert_eq!(
+    CicadaAuthImpl
+      .get_user_id_from_request_authentication(
+        RequestAuthentication::PublicKey(String::from("device")),
+        TEST_IP
+      )
+      .await
+      .unwrap_err()
+      .status,
+    403
+  );
+  // Through the layer, as the auth server serves a key request:
+  // the override names the caller, the hook records the row.
+  let keyed = Router::new()
+    .route(
+      "/manage/CreateTrustedIssuer",
+      post(move || async move {
+        CicadaAuthImpl
+          .get_user_id_from_request_authentication(
+            key_auth("audit-key-secret"),
+            TEST_IP,
+          )
+          .await?;
+        CicadaAuthImpl
+          .create_trusted_issuer(issuer_fixture("wlIssuerAuditKey1"))
+          .await
+          .map(|_| "ok")
+      }),
+    )
+    .route(
+      "/manage/DeleteTrustedIssuer",
+      post(move || async move {
+        CicadaAuthImpl
+          .get_user_id_from_request_authentication(
+            key_auth("audit-key-secret"),
+            TEST_IP,
+          )
+          .await?;
+        CicadaAuthImpl
+          .delete_trusted_issuer(String::from("wlIssuerAuditKey1"))
+          .await
+          .map(|_| "ok")
+      }),
+    )
+    .layer(axum::middleware::from_fn(crate::auth::audit::layer));
+  let response = keyed
+    .clone()
+    .oneshot(request("/manage/CreateTrustedIssuer", None))
+    .await
+    .unwrap();
+  assert_eq!(response.status(), 200);
+  let logs = wait_logs("CreateTrustedIssuer", 1).await;
+  let log = logs
+    .iter()
+    .find(|log| log.actor.id == super_admin.id.0)
+    .unwrap();
+  assert_eq!(log.operation, LogOperation::Create);
+  assert_eq!(log.actor.name, "auth-audit-super");
+  assert_eq!(log.ip, TEST_IP.to_string());
+  let target = log.target.as_ref().unwrap();
+  assert_eq!(target.kind, LogTargetKind::TrustedIssuer);
+  assert_eq!(target.name.as_deref(), Some("Audit Key CI"));
+  let keyed_id = target.id.clone().unwrap();
+  let response = keyed
+    .oneshot(request("/manage/DeleteTrustedIssuer", None))
+    .await
+    .unwrap();
+  assert_eq!(response.status(), 200);
+  let logs = wait_logs("DeleteTrustedIssuer", 1).await;
+  let log = logs
+    .iter()
+    .find(|log| log.actor.id == super_admin.id.0)
+    .unwrap();
+  assert_eq!(log.operation, LogOperation::Delete);
+  // The row is gone; its name was taken along.
+  let target = log.target.as_ref().unwrap();
+  assert_eq!(target.id.as_deref(), Some(keyed_id.as_str()));
+  assert_eq!(target.name.as_deref(), Some("Audit Key CI"));
+
+  // The write dispatcher snapshots the names of what a request
+  // deletes before it runs, for the same reason.
+  let temp = query::user::create_user(CreateUser {
+    username: String::from("auth-audit-temp"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: None,
+    super_admin: None,
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  crate::api::write::dispatch(
+    crate::api::write::WriteRequest::DeleteUser(
+      cicada_client::api::write::DeleteUser {
+        id: temp.id.clone(),
+      },
+    ),
+    dispatch_client,
+    TEST_IP,
+    None,
+    None,
+    None,
+  )
+  .await
+  .unwrap();
+  let logs = wait_logs("DeleteUser", 1).await;
+  let log = logs
+    .iter()
+    .find(|log| {
+      log.target.as_ref().and_then(|target| target.id.as_deref())
+        == Some(temp.id.0.as_str())
+    })
+    .unwrap();
+  assert_eq!(
+    log.target.as_ref().unwrap().name.as_deref(),
+    Some("auth-audit-temp")
+  );
 
   // The same hook outside a request records nothing, and works.
   let before = wait_logs("CreateApiKey", 1).await.len();

@@ -148,6 +148,8 @@ func (p *cicadaProvider) Resources(_ context.Context) []func() resource.Resource
 		newEncryptionKeyResource,
 		newOnboardingKeyResource,
 		newUserResource,
+		newLoginProviderResource,
+		newTrustedIssuerResource,
 	}
 }
 
@@ -167,5 +169,7 @@ func (p *cicadaProvider) DataSources(_ context.Context) []func() datasource.Data
 		newOnboardingKeyDataSource,
 		newUserDataSource,
 		newEnvironmentsDataSource,
+		newLoginProviderDataSource,
+		newTrustedIssuerDataSource,
 	}
 }

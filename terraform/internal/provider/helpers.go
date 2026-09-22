@@ -228,6 +228,9 @@ func emptyStringSet() types.Set {
 	return types.SetValueMust(types.StringType, []attr.Value{})
 }
 
+// slugPattern is what the API accepts as a login provider slug.
+var slugPattern = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+
 // cidrWhitelistValidators are the element validators every
 // `cidr_whitelist` set shares. The API trims each entry and 400s a
 // whitelist it cannot parse, so an entry it would normalize (padded
@@ -399,6 +402,14 @@ func readEntity[T any](ctx context.Context, c *client.Client, reqType string, pa
 // Delete. An already gone (404) entity is not an error.
 func deleteEntity(ctx context.Context, c *client.Client, reqType, id, label string, diags *diag.Diagnostics) {
 	if err := c.Write(ctx, reqType, map[string]any{"id": id}, nil); err != nil && !client.IsNotFound(err) {
+		diags.AddError("Failed to delete "+label, err.Error())
+	}
+}
+
+// deleteManaged is deleteEntity for the auth api's management
+// requests (login providers, trusted issuers).
+func deleteManaged(ctx context.Context, c *client.Client, reqType, id, label string, diags *diag.Diagnostics) {
+	if err := c.Manage(ctx, reqType, map[string]any{"id": id}, nil); err != nil && !client.IsNotFound(err) {
 		diags.AddError("Failed to delete "+label, err.Error())
 	}
 }

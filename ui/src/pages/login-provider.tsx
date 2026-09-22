@@ -12,7 +12,6 @@ import SuperAdminOnly from "@/pages/access/super-admin-only";
  * logins through it, first of all) below its configuration. */
 export default function LoginProvider() {
   const { loginProvider } = useParams() as { loginProvider: string };
-  useSetTitle("Login Providers");
   return (
     <SuperAdminOnly what="login providers">
       <ProviderPage id={loginProvider} />
@@ -29,13 +28,23 @@ function ProviderPage({ id }: { id: string }) {
   const record = records?.find(
     (record) => record.id === id || record.provider_id === id,
   );
-  const byRecordId = id.startsWith("loginprov_");
-  if (byRecordId && !records) return null;
-  if (byRecordId && !record) return <NotFound />;
-  const providerId = record?.provider_id ?? id;
+  // The auth api's listing (the page's own query) names the
+  // providers from the Core config, which have no record.
+  const { data: providers } = useExternalLoginProviders();
+  const name =
+    record?.name ??
+    providers?.find((item) => item.provider.id === id)?.provider.name;
+  useSetTitle(name ? `${name} | Login Provider` : "Login Provider");
+  // Until the records are in, a stored provider would pass for one
+  // from the config (and lock its logs by name).
+  if (!records) return null;
+  if (id.startsWith("loginprov_") && !record) return <NotFound />;
   return (
-    <LoginProviderPage id={providerId} backTo="/access?tab=login">
-      <ProviderLogs providerId={providerId} recordId={record?.id} />
+    <LoginProviderPage
+      id={record?.provider_id ?? id}
+      backTo="/access?tab=login"
+    >
+      <ProviderLogs recordId={record?.id} name={name} />
     </LoginProviderPage>
   );
 }
@@ -44,25 +53,19 @@ const DESCRIPTION =
   "Every login through this provider, newest first, next to the requests that changed it. Filter by operation, user, ip range or search within them.";
 
 /** A stored provider's logs are keyed by its record. One from the
- * Core config has no record: its logins are recorded by its name,
- * which the auth api's listing knows. */
+ * Core config has no record: its logins are recorded by its name. */
 function ProviderLogs({
-  providerId,
   recordId,
+  name,
 }: {
-  providerId: string;
   recordId?: string;
+  name?: string;
 }) {
-  const { data: providers } = useExternalLoginProviders({
-    enabled: !recordId,
-  });
   if (recordId) {
     return (
       <LogsSection lock={{ target: recordId }} description={DESCRIPTION} />
     );
   }
-  const name = providers?.find((item) => item.provider.id === providerId)
-    ?.provider.name;
   if (!name) return null;
   return (
     <LogsSection

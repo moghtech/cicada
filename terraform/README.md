@@ -5,8 +5,8 @@ A [Terraform](https://www.terraform.io) / [OpenTofu](https://opentofu.org) provi
 [read](https://docs.rs/cicada_client/latest/cicada_client/api/read/index.html) /
 [write](https://docs.rs/cicada_client/latest/cicada_client/api/write/index.html) API.
 
-It lets you declare your filesystems, files, secrets, policies, devices, keys and users
-alongside the rest of your infrastructure, eg. create a filesystem plus the onboarding key
+It lets you declare your filesystems, files, secrets, policies, devices, keys, users,
+login providers and trusted issuers alongside the rest of your infrastructure, eg. create a filesystem plus the onboarding key
 a Periphery container uses to mount it, in the same apply as the container itself.
 
 ```hcl
@@ -90,6 +90,11 @@ An admin key manages plain users fine: the provider sends `admin` / `super_admin
 update only when the value actually changes, so renaming or regrouping an admin user does
 not need the elevated key.
 
+`cicada_login_provider` and `cicada_trusted_issuer` always need a super-admin key: a login
+provider can sign users up and make them admins, a trusted issuer hands out tokens. They send
+the auth api's own management requests (`/auth/manage/...`), which take an api key for these
+alone; with `jwt` auth they only work within the reauthentication window of a fresh login.
+
 ## Resources
 
 | Resource                 | Notes                                                                                                                   |
@@ -108,13 +113,15 @@ not need the elevated key.
 | `cicada_encryption_key`  | `Memory`, `Disk`, `Database` or `External`. `External` keys live in the KMS of the `cicada_key_provider` set as `key_provider`, whose kind decides the store: `OvhKms` generates the key inside the KMS, wrapped by the service key `key_id`; `Barbican` stores it as a secret; `Vault` holds it in the KV secret at `path` (fixed at creation, never read back). `cipher` picks `XChaCha20Poly1305` (default) or `Aes256Gcm` for new data under the key. Only `name`, `default`, `cipher`, `key_provider` (same provider kind) and (`Disk` kind) `path` update in place. `Memory` keys must be initialized after each Core restart. Always set `create_before_destroy` (see below). |
 | `cicada_onboarding_key`  | `private_key` is returned once at creation and kept in state (sensitive). `expires` cannot be changed. `cidr_whitelist` restricts the source ips the key may onboard devices from (CIDR ranges / bare ips; empty allows all); onboarded devices inherit it unless they declare their own. `device_key_max_age_secs` is the `key_max_age_secs` onboarded devices get (`0`, the default, never expires); changing it leaves devices already onboarded as they are. |
 | `cicada_user`            | Local user. `password` is only set at creation; changing it replaces the user. `admin` / `super_admin` need a super-admin key (see [Authentication](#authentication)). `cidr_whitelist` restricts the source ips the user's logins and API calls are accepted from (CIDR ranges / bare ips; empty allows all); the provider's own user cannot whitelist itself out (400). |
+| `cicada_login_provider`  | An external login provider users log in with (`kind` = `Oidc`, `Github` or `Google`; only `kind` forces a replacement), `enabled` by default, with `registration_disabled` to stop sign ups. `client_secret` is write-only, stored encrypted under `encryption_key` (only valid with a secret); dropping it from the config clears the stored secret. `slug` names the provider in its urls: derived from `name` at creation unless set, then kept across renames; `redirect_uri` is the callback to register at the provider. The OIDC attributes (`provider_url`, `groups_claim`, `allowed_groups`, `admin_groups`, ...) only apply to `Oidc`; `token_exchange_*` lets CLIs exchange the provider's tokens. `id` is the auth id, `record_id` the `loginprov_...` id the audit log and the encryption key requests use; import takes either. Needs a **super-admin** key. Destroying deletes the provider and every user's link to it. |
+| `cicada_trusted_issuer`  | A token issuer trusted for [workload identity](https://mogh.tech/cicada/setup/advanced#workload-identity): `issuer_url`, `keys_source` (`Discovery`, `JwksUri` or `Static` with `keys`), `audiences` (1 to 16), `max_token_age_secs` and up to 64 `rules` (name, at least one `claims` pattern, `groups`, `admin`, `token_ttl_secs`, `enabled`). Rules keep their identity, and their user, by `name` across updates, so renaming a rule replaces its user. `id` is the auth id, `record_id` the `issuer_...` id the audit log uses; import takes either. Needs a **super-admin** key. Destroying deletes the issuer and the users of its rules. |
 
 All resources support `import` by id, eg. `tofu import cicada_filesystem.app fs_01m0...`.
 Importing a `cicada_secret` / `cicada_node` never adopts the stored `data` (the provider only tracks a value it
 wrote), so a config that sets `data` plans one write of that value after the import.
 The same goes for the write-only fields the API never returns: `credential` (and `certificate` /
-`certificate_key`) on the secret, filesystem and key providers, `key` on encryption keys, `password` on users
-and `private_key` on onboarding keys. After an import the first plan shows them as additions: the providers
+`certificate_key`) on the secret, filesystem and key providers, `client_secret` on login providers, `key` on
+encryption keys, `password` on users and `private_key` on onboarding keys. After an import the first plan shows them as additions: the providers
 re-send their credential in place, while `key`, `password` and `private_key` cannot change after creation, so
 a config setting them schedules a replacement — leave them out of an imported resource's config to keep it.
 
@@ -129,8 +136,8 @@ with `environments`), `cicada_secret` (id, or name + environment), `cicada_secre
 (id / name), `cicada_secret_mapping` (id / name), `cicada_filesystem_provider` (id / name),
 `cicada_policy` (id / name), `cicada_device` (id), `cicada_key_provider` (id / name),
 `cicada_encryption_key` (id / name),
-`cicada_onboarding_key` (id), `cicada_user` (id / username), `cicada_environment` (id / name)
-and `cicada_environments`.
+`cicada_onboarding_key` (id), `cicada_user` (id / username), `cicada_environment` (id / name),
+`cicada_login_provider` (id / name), `cicada_trusted_issuer` (id / name) and `cicada_environments`.
 
 `cicada_node` with `interpolated = true` is a handy way to render a file with secrets filled in
 and hand the result to another provider:

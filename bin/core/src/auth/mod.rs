@@ -20,7 +20,7 @@ use mogh_auth_client::{
 use mogh_auth_server::{
   AuthImpl, Login, LoginKind, RequestAuthentication,
   api_key::{AuthApiKey, BoxAuthApiKey},
-  middleware::get_jwt_user_id,
+  middleware::{check_cidr_whitelist, get_jwt_user_id},
   provider::{
     external::ExternalLoginInfo, jwt::JwtProvider,
     passkey::PasskeyProvider, workload::WorkloadIdentity,
@@ -406,42 +406,47 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
-  /// This authenticates the `/auth/manage` profile surface only
-  /// (the request apis come through
-  /// [Self::handle_request_authentication], where api keys, device
-  /// keys and onboarding keys are all valid credentials).
+  /// This authenticates the `/auth/manage` surface only (the
+  /// request apis come through
+  /// [Self::handle_request_authentication], where device keys and
+  /// onboarding keys are credentials as well).
   ///
   /// Managing a profile — password, 2FA enrollment, minting and
-  /// deleting api keys — is for interactive sessions, so only a
-  /// jwt is accepted here: a leaked api key must not be able to
-  /// unenroll 2FA or mint replacement credentials (403). A
-  /// disabled user's still valid jwt is refused as well (401);
-  /// the auth server's manage middleware loads the user without
-  /// checking `enabled` itself.
+  /// deleting api keys — is for interactive sessions: a leaked api
+  /// key must not be able to unenroll 2FA or mint replacement
+  /// credentials, and the auth server refuses a credential without
+  /// a login those requests. An api key is accepted here for what
+  /// it can do: the login provider and trusted issuer management
+  /// (super admins, for Terraform and scripts). Device keys are
+  /// refused (403). A disabled user's still valid credential is
+  /// refused as well (401); the auth server's manage middleware
+  /// loads the user without checking `enabled` itself.
   fn get_user_id_from_request_authentication(
     &self,
     auth: RequestAuthentication,
-    _ip: IpAddr,
+    ip: IpAddr,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
-    let jwt = match auth {
-      RequestAuthentication::Jwt(jwt) => jwt,
-      RequestAuthentication::ApiKey { .. }
-      | RequestAuthentication::PublicKey(_) => {
-        return Box::pin(async {
-          Err(
-            anyhow!(
-              "This method is only for login session (jwt) clients"
-            )
-            .status_code(StatusCode::FORBIDDEN),
-          )
-        });
-      }
-    };
     Box::pin(async move {
-      let user_id = get_jwt_user_id(&CicadaAuthImpl, &jwt)?;
-      // The user's own cidr whitelist is checked by the caller
-      // (mogh_auth_server's get_user_from_request_authentication)
-      // once it has loaded the user.
+      let user_id = match auth {
+        RequestAuthentication::Jwt(jwt) => {
+          get_jwt_user_id(&CicadaAuthImpl, &jwt)?
+        }
+        // Verified as the request apis verify a key: the secret,
+        // and the key's own whitelist. The user's whitelist is the
+        // caller's check (mogh_auth_server's
+        // get_user_from_request_authentication), for both.
+        RequestAuthentication::ApiKey { key, secret } => {
+          let key = find_verify_api_key(key, &secret).await?;
+          check_cidr_whitelist(ip, &key.cidr_whitelist)?;
+          key.user.0
+        }
+        RequestAuthentication::PublicKey(_) => {
+          return Err(
+            anyhow!("Device keys can't use the auth management api")
+              .status_code(StatusCode::FORBIDDEN),
+          );
+        }
+      };
       let user = get_user(&user_id)
         .await
         .map_err(deleted_user_unauthorized)?;
@@ -451,6 +456,9 @@ impl AuthImpl for CicadaAuthImpl {
             .status_code(StatusCode::UNAUTHORIZED),
         );
       }
+      // The records of this request name the caller (a session
+      // is named by the audit layer already).
+      audit::set_actor(&user_id);
       Ok(user_id)
     })
   }
@@ -658,6 +666,7 @@ impl AuthImpl for CicadaAuthImpl {
         |deleted| match deleted {
           Ok(deleted) => {
             AuditTarget::id(LogTargetKind::LoginProvider, &deleted.id)
+              .map(|target| target.named(&deleted.name))
           }
           Err(_) => {
             AuditTarget::name(LogTargetKind::LoginProvider, &id)
@@ -859,8 +868,9 @@ impl AuthImpl for CicadaAuthImpl {
         LogOperation::Delete,
         None,
         |deleted| match deleted {
-          Ok(row) => {
+          Ok((row, name)) => {
             AuditTarget::id(LogTargetKind::TrustedIssuer, row)
+              .map(|target| target.named(name))
           }
           Err(_) => {
             AuditTarget::name(LogTargetKind::TrustedIssuer, &id)
@@ -1107,6 +1117,7 @@ impl AuthImpl for CicadaAuthImpl {
         |deleted| match deleted {
           Ok(deleted) => {
             AuditTarget::id(LogTargetKind::ApiKey, &deleted.id)
+              .map(|target| target.named(&deleted.name))
           }
           Err(_) => None,
         },
