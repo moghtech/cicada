@@ -2,20 +2,14 @@ import { TabbedPage } from "mogh_ui";
 import NotFound from "@/components/not-found";
 import { useUser } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import LoginPage from "./login";
 import UsersPage from "./users";
 import DevicesPage from "./devices";
 import OnboardingKeysPage from "./onboarding-keys";
 import PoliciesPage from "./policies";
 import LogsPage from "./logs";
-import LoginProvidersPage from "./login-providers";
 
-type Tab =
-  | "Login"
-  | "Users"
-  | "Devices"
-  | "Onboarding"
-  | "Policies"
-  | "Logs";
+type Tab = "Login" | "Users" | "Devices" | "Onboarding" | "Policies" | "Logs";
 
 export default function AccessTabs() {
   // Every tab lists admin-only resources: the sidebar hides the
@@ -30,7 +24,7 @@ export default function AccessTabs() {
         {
           tab: "Login",
           icon: ICONS.LoginProvider,
-          content: LoginProvidersPage,
+          content: LoginPage,
         },
         { tab: "Users", icon: ICONS.User, content: UsersPage },
         { tab: "Devices", icon: ICONS.Device, content: DevicesPage },

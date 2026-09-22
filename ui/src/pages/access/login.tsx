@@ -7,7 +7,7 @@ import { useRead } from "@/lib/hooks";
  * the providers from the Core config are listed read only, the
  * stored ones can be edited. Their client secrets are encrypted
  * under an encryption key; which one shows on the key's page. */
-export default function LoginProvidersPage() {
+export default function LoginPage() {
   return (
     <SuperAdminOnly what="login providers">
       <LoginProvidersTable link={(id) => `/login-providers/${id}`} withBorder />
