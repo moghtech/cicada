@@ -25,8 +25,8 @@ cmd = "docker compose run -it --pull=always --rm --remove-orphans cicada"
 alias = "ni"
 description = "installs javascript dependencies for client and frontend"
 cmd = """
-cd client/ts && npm install &&
-cd ../../ui && npm install
+cd client/ts && npm install --prefer-online &&
+cd ../../ui && npm install --prefer-online
 """
 
 [gen-client]

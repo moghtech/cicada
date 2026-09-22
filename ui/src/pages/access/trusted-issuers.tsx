@@ -19,6 +19,7 @@ function IssuersTable() {
   const { data: groups } = useRead("ListGroups", { limit: 0 });
   return (
     <TrustedIssuersTable
+      link={(id) => `/trusted-issuers/${id}`}
       groupOptions={groups?.map((group) => group.name) ?? []}
       description="Machines exchange the token their platform issues them for a short lived Cicada token at POST /auth/token (or the Vault api's auth/jwt/login). The first enabled rule whose claims all match decides; each rule acts as its own user, with the rule's groups and admin flag. Issuers from the Core config are read only."
     />

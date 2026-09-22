@@ -107,6 +107,8 @@ pub fn static_providers() -> Vec<ExternalLoginProvider> {
       .map(|(name, config, token_exchange)| ExternalLoginProvider {
         id: config.kind().reserved_id().to_string(),
         name: name.to_string(),
+        // Empty: the urls use the reserved id (`/auth/oidc/callback`).
+        slug: String::new(),
         // The config has no per provider switch:
         // 'disable_user_registration' covers all of them.
         registration_disabled: false,
@@ -210,6 +212,7 @@ async fn load_provider(
   ExternalLoginProvider {
     id: record.provider_id,
     name: record.name,
+    slug: record.slug,
     registration_disabled: record.registration_disabled,
     token_exchange,
     config,
@@ -321,6 +324,7 @@ pub async fn create_provider(
       id,
       provider_id: provider.id,
       name: provider.name,
+      slug: provider.slug,
       registration_disabled: provider.registration_disabled,
       config,
       token_exchange: token_exchange_json(&provider.token_exchange)?,
@@ -408,6 +412,7 @@ pub async fn update_provider(
     query::update_login_provider(UpdateLoginProviderQuery {
       id: record.id,
       name: provider.name,
+      slug: provider.slug,
       registration_disabled: provider.registration_disabled,
       config,
       token_exchange: token_exchange_json(&provider.token_exchange)?,

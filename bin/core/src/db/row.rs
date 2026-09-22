@@ -218,6 +218,7 @@ pub fn login_provider_record_with(
     id: get_id::<LoginProviderId>(r, "id")?,
     provider_id: r.try_get("provider_id")?,
     name: r.try_get("name")?,
+    slug: r.try_get("slug")?,
     kind: crate::auth::login_provider::login_kind(config.kind()),
     enabled: config.enabled(),
     registration_disabled: r.try_get("registration_disabled")?,

@@ -35,6 +35,8 @@ const FilesystemProvider = lazy(() => import("@/pages/filesystem-provider"));
 const Encryption = lazy(() => import("@/pages/encryption"));
 const EncryptionKey = lazy(() => import("@/pages/encryption-key"));
 const KeyProvider = lazy(() => import("@/pages/key-provider"));
+const LoginProvider = lazy(() => import("@/pages/login-provider"));
+const TrustedIssuer = lazy(() => import("@/pages/trusted-issuer"));
 const UserDisabled = lazy(() => import("@/pages/user-disabled"));
 const Archive = lazy(() => import("@/pages/archive"));
 
@@ -83,6 +85,14 @@ export const Router = () => {
             <Route path="checkpoints/:checkpoint" element={<Checkpoint />} />
             <Route path="profile" element={<Profile />} />
             <Route path="access" element={<Access />} />
+            <Route
+              path="login-providers/:loginProvider"
+              element={<LoginProvider />}
+            />
+            <Route
+              path="trusted-issuers/:trustedIssuer"
+              element={<TrustedIssuer />}
+            />
             <Route path="users/:user" element={<User />} />
             <Route path="devices/:device" element={<Device />} />
             <Route path="policies/:policy" element={<Policy />} />

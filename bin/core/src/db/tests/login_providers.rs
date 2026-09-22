@@ -49,6 +49,7 @@ pub(super) async fn login_providers_suite() {
     ExternalLoginProvider {
       id: String::from(id),
       name: format!("OIDC {id}"),
+      slug: format!("oidc-{}", id.to_lowercase()),
       registration_disabled: false,
       token_exchange: TokenExchangeConfig {
         enabled: true,
@@ -94,6 +95,7 @@ pub(super) async fn login_providers_suite() {
       .unwrap();
   assert_eq!(created.provider_id, "lpOidc0000000001");
   assert_eq!(created.name, "OIDC lpOidc0000000001");
+  assert_eq!(created.slug, "oidc-lpoidc0000000001");
   assert_eq!(created.kind, ExternalLoginKind::Oidc);
   assert!(created.enabled);
   assert!(created.token_exchange);
@@ -143,12 +145,20 @@ pub(super) async fn login_providers_suite() {
     .await
     .unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::CONFLICT);
+  // Neither are slugs (the auth server checks them first; the
+  // index catches a race, and rows edited behind the api).
+  let mut same_slug = oidc("lpOidc0000000002", "other");
+  same_slug.slug = String::from("oidc-lpoidc0000000001");
+  let err = lp::create_provider(same_slug).await.unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::CONFLICT);
+  assert_eq!(lpq::list_login_providers().await.unwrap().len(), 1);
 
   // A provider without a client secret holds no envelope, and
   // references no key.
   let github = lp::create_provider(ExternalLoginProvider {
     id: String::from("lpGithub00000001"),
     name: String::from("Github"),
+    slug: String::from("company-github"),
     registration_disabled: true,
     token_exchange: Default::default(),
     config: ExternalLoginProviderConfig::Github(NamedOauthConfig {

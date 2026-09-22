@@ -268,6 +268,13 @@ CREATE TABLE login_providers (
   -- (external_logins.provider_id). Never reused.
   provider_id            TEXT NOT NULL UNIQUE,
   name                   TEXT NOT NULL,
+  -- The part of the provider's login / callback urls naming it
+  -- (/auth/external/{slug}/callback): lowercase letters, digits and
+  -- single hyphens, unique among the providers (the auth server also
+  -- checks it against the ones from the Core config), defaulting to
+  -- the name. The users' links carry provider_id, never the slug, so
+  -- it can change (which changes the redirect URI to register).
+  slug                   TEXT NOT NULL,
   registration_disabled  BOOLEAN NOT NULL DEFAULT FALSE,
   config                 JSONB NOT NULL
     CHECK (config->>'kind' IN ('Oidc', 'Github', 'Google')),
@@ -300,6 +307,7 @@ CREATE TABLE login_providers (
   updated_at             TIMESTAMPTZ NOT NULL
 );
 
+CREATE UNIQUE INDEX login_providers_slug ON login_providers(slug);
 CREATE INDEX login_providers_encryption_key
   ON login_providers(encryption_key)
   WHERE encryption_key IS NOT NULL;

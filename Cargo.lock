@@ -3438,9 +3438,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_client"
-version = "4.0.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae2353a42922bc882e360e5fbc4bfa96b4244d3138a8a76dce5f800cd1d0283d"
+checksum = "3854dc6150e35bf26ed47fc676ceb05dcff3f4af6b3d90caa93a2891550da7e5"
 dependencies = [
  "anyhow",
  "mogh_error",
@@ -3457,9 +3457,9 @@ dependencies = [
 
 [[package]]
 name = "mogh_auth_server"
-version = "4.1.0"
+version = "4.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69fcf3ded3312969562fff5bca2f33ed1c208cb3f0549d8b42b8b0f3d83eead5"
+checksum = "4fb8a49dd9426b099c64a89c466aeeace3fc98ea81fe5d9f5b25fd8a8c5712ab"
 dependencies = [
  "anyhow",
  "axum",

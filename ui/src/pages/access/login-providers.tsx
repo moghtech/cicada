@@ -9,7 +9,7 @@ import SuperAdminOnly from "./super-admin-only";
 export default function LoginProvidersPage() {
   return (
     <SuperAdminOnly what="login providers">
-      <LoginProvidersTable description="Users can log in with these providers. Providers from the Core config are read only. A stored provider's client secret is encrypted under the default encryption key; move it from the key's page." />
+      <LoginProvidersTable link={(id) => `/login-providers/${id}`} />
     </SuperAdminOnly>
   );
 }

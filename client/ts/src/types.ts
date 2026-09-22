@@ -1948,6 +1948,11 @@ export interface LoginProviderRecord {
 	/** The display name, eg. shown on the login button. */
 	name: string;
 	/**
+	 * The slug naming the provider in its login / callback urls
+	 * (`/auth/external/{slug}/callback`). Unique among the providers.
+	 */
+	slug: string;
+	/**
 	 * The kind of login provider.
 	 * - **Oidc**
 	 * - **Github**

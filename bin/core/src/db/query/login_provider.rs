@@ -121,6 +121,7 @@ pub struct CreateLoginProviderQuery {
   pub id: Uuid,
   pub provider_id: String,
   pub name: String,
+  pub slug: String,
   pub registration_disabled: bool,
   /// The kind tagged configuration json, client secret blanked.
   pub config: serde_json::Value,
@@ -138,6 +139,7 @@ pub async fn create_login_provider(
   insert
     .set("provider_id", body.provider_id)
     .set("name", body.name)
+    .set("slug", body.slug)
     .set("registration_disabled", body.registration_disabled)
     .set("config", body.config)
     .set("token_exchange", body.token_exchange);
@@ -167,6 +169,7 @@ pub enum UpdateSecret {
 pub struct UpdateLoginProviderQuery {
   pub id: LoginProviderId,
   pub name: String,
+  pub slug: String,
   pub registration_disabled: bool,
   /// The kind tagged configuration json, client secret blanked.
   pub config: serde_json::Value,
@@ -183,6 +186,7 @@ pub async fn update_login_provider(
   let mut update = UpdateBuilder::new("login_providers");
   update
     .set("name", body.name)
+    .set("slug", body.slug)
     .set("registration_disabled", body.registration_disabled)
     .set("config", body.config)
     .set("token_exchange", body.token_exchange);
@@ -208,7 +212,8 @@ pub async fn update_login_provider(
   update
     .fetch_updated(id_uuid(&body.id)?, pool())
     .await
-    .context("Failed to update login provider")?
+    .context("Failed to update login provider")
+    .map_err(|e| conflict_on_unique_violation(e.into()))?
     .as_ref()
     .map(login_provider_record)
     .context("No login provider found with given ID")

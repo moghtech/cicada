@@ -559,8 +559,8 @@ function EncryptionKeyUsage({
         title="Login Provider Client Secrets"
         tableKey="enckey-usage-login-providers-v1"
         data={usage.login_providers}
-        link={() => ({
-          to: "/access?tab=login-providers",
+        link={(provider) => ({
+          to: `/login-providers/${provider.provider_id}`,
           icon: <ICONS.LoginProvider size="1rem" />,
         })}
         extra={[{ header: "Kind", accessorKey: "kind" }]}

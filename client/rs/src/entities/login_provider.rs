@@ -36,6 +36,9 @@ pub struct LoginProviderRecord {
   pub provider_id: String,
   /// The display name, eg. shown on the login button.
   pub name: String,
+  /// The slug naming the provider in its login / callback urls
+  /// (`/auth/external/{slug}/callback`). Unique among the providers.
+  pub slug: String,
   /// The kind of login provider.
   /// - **Oidc**
   /// - **Github**
