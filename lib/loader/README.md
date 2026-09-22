@@ -1,37 +1,88 @@
 # Cicada Loader
 
-Enable applications to load configurations remotely from Cicada.
+Enable applications to load their configuration straight from
+[Cicada](https://github.com/moghtech/cicada): files interpolated
+with secrets, and secret environments themselves. The process
+authenticates as a Cicada **device** with its own key pair, and is a
+device like any other: granted access by policy, listed on the device
+page, rotating its key, recovering with a recovery key, notified of
+changes.
+
+Through `mogh_config` (feature `cicada`), `cicada://` paths do the
+same with no code: `cicada://my-app/config.yaml?env=base+prod` loads a
+file, `cicada://.env?env=base+prod` the environments as an env file.
 
 ## Example
 
 ```rust
-#[derive(Deserialize)]
+#[derive(serde::Deserialize)]
 struct Env {
   /// Filesystem name or id, then the path inside it,
   /// eg. `my-app/config.yaml`.
-  cicada_path: PathBuf,
+  cicada_path: std::path::PathBuf,
 }
-
 let env = envy::from_env::<Env>()?;
 
-// Load contents from cicada, interpolated with the given secret
+// Load a file from cicada, interpolated with the given secret
 // environments (in order, later wins on collisions). Parses the
-// `CICADA_...` env vars for config on the first call.
+// `CICADA_...` env vars for config on the first call, onboarding
+// the device when Core does not know it yet.
 let contents = cicada_loader::load(
   &env.cicada_path,
   vec!["base".into(), "prod".into()],
 )?;
+let config = serde_yaml_ng::from_str::<AppConfig>(&contents)?;
 
 // Or with the environments in `CICADA_ENVIRONMENTS`
 // (the same as passing an empty list).
 let contents = cicada_loader::load_from_env(&env.cicada_path)?;
 
-// Parse the file into app configuration
-let config = serde_yaml_ng::from_str::<AppConfig>(&contents)?;
+// A stack of environments, deserialized the way `envy` reads the
+// process environment (names match fields case-insensitively,
+// values coerce, comma separated lists become `Vec`s).
+#[derive(serde::Deserialize)]
+struct Secrets {
+  db_password: String,
+  port: u16,
+}
+let secrets: Secrets =
+  cicada_loader::load_env_as(vec!["base".into(), "prod".into()])?;
+
+// The same stack in `.env` syntax, or as name / value pairs.
+let env_file = cicada_loader::load_env(vec!["prod".into()])?;
+let vars = cicada_loader::load_env_vars(vec!["prod".into()])?;
+
+// Optional: the background thread. It holds the websocket to Core
+// (change notifications, device commands) and rotates the key on
+// schedule. `CICADA_BACKGROUND=true` starts it without this call.
+let _background = cicada_loader::spawn()?;
+cicada_loader::on_change(|change| {
+  println!("configuration changed: {change}");
+});
+// Or wait for changes where it suits the application.
+let mut changes = cicada_loader::subscribe();
+if let Some(change) = changes.wait(std::time::Duration::from_secs(60)) {
+  // reload: `load` now returns the new contents from the cache
+}
 ```
 
-Both return `anyhow::Result<String>`; initialization must not run
-concurrently, and under an async runtime belongs in a blocking task.
+Loads return `anyhow::Result`s and are blocking: under an async
+runtime they belong in a blocking task. They are safe to call from
+several threads at once. Applications owning a tokio runtime can run
+the background on it with `cicada_loader::run(shutdown).await`
+instead of `spawn`.
+
+Without the background, every load is a request to Core. With it
+running and connected, a path loaded before is served from a cache
+the background keeps current: changes on Core arrive over the
+websocket and the loaded entries are re-fetched and compared, so
+`on_change` / `subscribe` fire only when contents really changed
+(typically within a second). While the link is down (Core
+unreachable, the device disabled) loads fetch directly again, so a
+refused device is refused, not served stale secrets. Callbacks run
+on a background thread of the loader, never the caller's; a
+subscriber that fell far behind is told every loaded entry changed.
+Everything loaded stays cached for the process lifetime.
 
 ## Env
 
@@ -39,19 +90,58 @@ concurrently, and under an async runtime belongs in a blocking task.
 # The address of Cicada Core API. `CICADA_ADDRESS` is an accepted
 # alias; when both are set, `CICADA_CORE_ADDRESS` wins (with a warning).
 CICADA_ADDRESS=https://cicada.example.com
-# Mount /config/keys to app container for auth persistence.
-# Default: file:/config/keys/cperiphery.key
+# Mount /config/keys to the app container for auth persistence.
+# Only a `file:` key can rotate. Default: file:/config/keys/cperiphery.key
 CICADA_PRIVATE_KEY=file:/config/keys/cperiphery.key
+# The same as CICADA_PRIVATE_KEY=file:<path>.
+CICADA_PRIVATE_KEY_FILE=/config/keys/cperiphery.key
 # Only required on first auth onboard (and persisted keys).
 # Either the key itself, or a file holding it.
 CICADA_ONBOARDING_KEY=O_..._O
 CICADA_ONBOARDING_KEY_FILE=/run/secrets/onboarding_key
 CICADA_DEVICE_NAME=My-App
-# Secret environments to interpolate with when `load` is given none
-# (`load_from_env`), in order (later wins on collisions), comma
-# separated. Default: none.
+# The source ip whitelist to onboard with (CIDR ranges / bare ips,
+# comma separated). Empty inherits the onboarding key's. Default: none.
+CICADA_DEVICE_CIDR_WHITELIST=
+# Secret environments to use when `load` / `load_env*` are given none,
+# in order (later wins on collisions), comma separated. Default: none.
 # The device must be granted these environments by policy.
+# (Periphery reads the same variable name as env file *mount* specs.)
 CICADA_ENVIRONMENTS=base,prod
+# A single-use recovery key from the device page, for when Core
+# refuses the device key (expired, or replaced). Used on the first
+# load; remove it once used. Either the key, or a file holding it.
+CICADA_RECOVERY_KEY=R_..._R
+CICADA_RECOVERY_KEY_FILE=/run/secrets/recovery_key
+# Rotate the device key once it is this old (30d, 12h; at least 60s).
+# Empty disables scheduled rotation. The key still rotates on request
+# from the device page and before it expires under a max age, and a
+# rotation interrupted by a crash finishes on the next load.
+# Implies CICADA_BACKGROUND. Default: empty.
+CICADA_KEY_ROTATION_INTERVAL=30d
+# Run the background thread from the first load on (the websocket
+# link with change notifications, scheduled rotation, device commands)
+# without the app calling `spawn`. Unset: only when CICADA_EXIT_ON_CHANGE
+# or CICADA_KEY_ROTATION_INTERVAL needs it. `false` never. Set but
+# empty counts as unset, for every optional variable here. Default: unset
+CICADA_BACKGROUND=true
+# Exit the process when loaded configuration changes on Core, so a
+# restart-managed container comes back with the new configuration.
+# `true` exits with 75 (EX_TEMPFAIL, non-zero so `restart: on-failure`
+# restarts too), a number exits with that code. Implies
+# CICADA_BACKGROUND. Default: false
+CICADA_EXIT_ON_CHANGE=true
+# How long a burst of change notifications settles before the loaded
+# entries are re-fetched, in milliseconds. Default: 500
+CICADA_SYNC_DEBOUNCE_MS=500
+# Re-fetch every loaded entry on this interval (5m, 1h) as a backstop
+# against a missed notification. Each pass re-reads every file (an
+# audited content read each); environment stacks are only re-read when
+# their fingerprint moved. Default: empty (off)
+CICADA_SYNC_INTERVAL=
+# Websocket liveness and reconnection, in seconds. Defaults: 50, 300
+CICADA_WS_SILENCE_TIMEOUT_SECS=50
+CICADA_WS_RECONNECT_MAX_BACKOFF_SECS=300
 # Core's public key, to skip fetching it from Core's /public_key.
 # Default: fetched.
 CICADA_CORE_PUBLIC_KEY=
@@ -61,3 +151,19 @@ CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=false
 CICADA_CORE_CONNECT_TIMEOUT_SECS=5
 CICADA_CORE_REQUEST_TIMEOUT_SECS=10
 ```
+
+## Paths
+
+The first component of a path names the filesystem (name or id), the
+rest is the file inside it: `my-app/config.yaml` and
+`/my-app/config.yaml` both load `config.yaml` at the root of
+filesystem `my-app`. The path `.env` is reserved: it loads the
+environments themselves in `.env` syntax (a filesystem called `.env`
+stays addressable by its id).
+
+## Example binary
+
+`cargo run -p cicada_loader --example watch -- app/config.yaml .env --env app`
+loads the given paths, starts the background and prints every change
+with the reloaded hashes; the `CICADA_...` variables come from the
+environment.

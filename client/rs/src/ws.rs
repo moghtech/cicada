@@ -741,6 +741,7 @@ mod connection_tests {
         WsHello {
           protocol: WS_PROTOCOL,
           version: "test".into(),
+          agent: None,
           mounts: Vec::new(),
         },
         &WsConnectOptions::default(),

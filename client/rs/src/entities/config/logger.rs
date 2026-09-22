@@ -161,6 +161,10 @@ impl mogh_logger::LogConfig for &LogConfig {
       [
         "ccore",
         "cperiphery",
+        // The device runtime (onboarding, rotation, the Core link)
+        // Periphery and the loader share logs under the client.
+        "cicada_client",
+        "cicada_loader",
         "mogh_pki",
         "mogh_server",
         "mogh_auth_server",

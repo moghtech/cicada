@@ -222,6 +222,10 @@ services:
       # The variables below are only needed once to onboard
       CICADA_ONBOARDING_KEY: O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O
       CICADA_DEVICE_NAME: komodo
+      # Optional: rotate the device key monthly, and restart when the
+      # loaded config changes in Cicada (needs `restart` set, as here)
+      CICADA_KEY_ROTATION_INTERVAL: 30d
+      CICADA_EXIT_ON_CHANGE: "true"
     volumes:
       # Komodo mounts this already, and the Cicada device key joins it at 'cperiphery.key'
       - keys:/config/keys
@@ -229,11 +233,11 @@ services:
 
 Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate with, layered with `+` (`?env=base+prod`).
 
-The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. It cannot rotate that key or use a recovery key yet, so onboard it with a key whose device key max age is `Never`: with a [max age](./setup/connect-devices.mdx#key-expiry), its key would expire and only deleting the device brings it back. From there it is a device like any other, granted access by [policy](./access-control.md), listed in the UI, cut off by disabling it, and recorded in the [audit log](./audit-logs.md).
+The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](./access-control.md), listed in the UI with the files it loaded, cut off by disabling it, recorded in the [audit log](./audit-logs.md), rotating its key on the interval or from the device page, recovering with a [recovery key](./setup/connect-devices.mdx#recovery-keys), and, with the background thread running (`CICADA_BACKGROUND`, `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` start it), told when the loaded configuration changes. Content loaded from Cicada is taken as is: the config library's `${VAR}` and `$(command)` interpolation does not run over it. See [Application Loader](./setup/application-loader.md).
 
 A config source that fails to load is reported and skipped rather than aborting startup, so an unreachable Core leaves Komodo starting on its other sources. Watch the startup logs.
 
-Anything built on the same config library integrates the same way, taking a `cicada://` path wherever it accepts config file paths.
+Anything built on the same config library integrates the same way, taking a `cicada://` path wherever it accepts config file paths. Rust applications can also use the [loader crate](./setup/application-loader.md) directly, loading files or whole secret environments.
 
 ## Central access control
 

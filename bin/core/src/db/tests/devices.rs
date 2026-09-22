@@ -114,6 +114,7 @@ pub(super) async fn devices_suite() {
     None,
     TEST_IP,
     String::from("9.9.9"),
+    Some(String::from("cicada_loader")),
     vec![MountInfo {
       filesystem: Some(String::from("fs_x")),
       environments: Vec::new(),
@@ -143,6 +144,7 @@ pub(super) async fn devices_suite() {
   .unwrap();
   assert!(overlaid.connected);
   assert_eq!(overlaid.periphery_version.as_deref(), Some("9.9.9"));
+  assert_eq!(overlaid.agent.as_deref(), Some("cicada_loader"));
   assert_eq!(overlaid.mounts.len(), 1);
   assert!(overlaid.last_seen_at.is_some());
 
@@ -160,6 +162,7 @@ pub(super) async fn devices_suite() {
   .unwrap();
   assert!(!plain.connected);
   assert_eq!(plain.periphery_version, None);
+  assert_eq!(plain.agent, None);
   assert!(plain.mounts.is_empty());
   assert_eq!(plain.last_seen_at, Some(t1));
 
@@ -748,6 +751,7 @@ pub(super) async fn device_keys_suite() {
       None,
       TEST_IP,
       String::from("9.9.9"),
+      None,
       Vec::new(),
       Interest::default(),
       outbound,

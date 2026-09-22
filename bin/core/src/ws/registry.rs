@@ -182,8 +182,12 @@ pub struct DeviceConnection {
   /// `cidr_whitelist` on every periodic recheck.
   pub ip: IpAddr,
   pub connected_at: DateTime<Utc>,
-  /// Reported by the device's Hello frame.
+  /// Reported by the device's Hello frame: the agent's version.
   pub periphery_version: String,
+  /// Reported by the device's Hello frame: `None` is Periphery,
+  /// `cicada_loader` an application loading its configuration
+  /// in-process.
+  pub agent: Option<String>,
   /// Declared by Hello; a repeat Hello (a device refreshing its
   /// resolved mounts) replaces it.
   pub mounts: Mutex<Vec<MountInfo>>,
@@ -207,6 +211,7 @@ impl DeviceConnection {
     remote_addr: Option<SocketAddr>,
     ip: IpAddr,
     periphery_version: String,
+    agent: Option<String>,
     mounts: Vec<MountInfo>,
     interest: Interest,
     outbound: mpsc::Sender<CoreWsFrame>,
@@ -218,6 +223,7 @@ impl DeviceConnection {
       ip,
       connected_at: Utc::now(),
       periphery_version,
+      agent,
       mounts: Mutex::new(mounts),
       interest: Mutex::new(interest),
       last_seen: AtomicI64::new(Utc::now().timestamp_millis()),
@@ -443,6 +449,7 @@ pub fn overlay_connection(record: &mut DeviceRecord) {
   if let Some(conn) = get(&record.id.0) {
     record.connected = true;
     record.periphery_version = Some(conn.periphery_version.clone());
+    record.agent = conn.agent.clone();
     record.mounts = lock(&conn.mounts).clone();
     record.last_seen_at = Some(conn.last_seen());
   }

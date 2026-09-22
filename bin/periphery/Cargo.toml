@@ -15,15 +15,12 @@ cicada_client = { workspace = true, features = ["periphery"] }
 mogh_secret_file.workspace = true
 mogh_config.workspace = true
 mogh_logger.workspace = true
-mogh_pki.workspace = true
 # EXTERNAL
 futures-util.workspace = true
-http.workspace = true
 colored.workspace = true
 tracing.workspace = true
 dotenvy.workspace = true
 anyhow.workspace = true
-rustls.workspace = true
 fuser.workspace = true
 tokio.workspace = true
 envy.workspace = true
@@ -32,5 +29,4 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 notify.workspace = true
-rand.workspace = true
 zeroize.workspace = true

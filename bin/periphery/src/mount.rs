@@ -1,7 +1,6 @@
 use std::{
   os::unix::ffi::OsStrExt as _,
   path::Path,
-  sync::atomic::Ordering,
   time::{Duration, Instant},
 };
 
@@ -632,11 +631,11 @@ pub async fn mounts() -> anyhow::Result<()> {
           } else {
             error!("Failed to mount {label} | {e:#}")
           }
-        } else if !crate::SHOULD_SHUTDOWN.load(Ordering::SeqCst) {
+        } else if !crate::should_shutdown() {
           warn!("Mount of {label} has finished unexpectedly")
         }
 
-        if crate::SHOULD_SHUTDOWN.load(Ordering::SeqCst) {
+        if crate::should_shutdown() {
           return false;
         }
 

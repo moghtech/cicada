@@ -24,6 +24,9 @@ pub mod openapi;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+#[cfg(feature = "device")]
+pub mod device;
+
 mod request;
 
 /// The header a request carries its W3C trace context in

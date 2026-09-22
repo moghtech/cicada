@@ -32,6 +32,7 @@ fn ws_session_stands() {
     groups: vec![String::from("ws-session-group")],
     connected: true,
     periphery_version: None,
+    agent: None,
     mounts: Vec::new(),
     last_seen_at: None,
     cidr_whitelist: Vec::new(),

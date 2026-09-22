@@ -459,6 +459,7 @@ pub(super) async fn resolver_guards_suite() {
         None,
         TEST_IP,
         String::from("9.9.9"),
+        None,
         Vec::new(),
         Interest::default(),
         outbound,

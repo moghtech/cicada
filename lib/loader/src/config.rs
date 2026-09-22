@@ -1,7 +1,9 @@
-use std::{path::PathBuf, sync::OnceLock};
+//! The loader's configuration: the `CICADA_...` environment.
+
+use std::{path::PathBuf, time::Duration};
 
 use anyhow::Context as _;
-use mogh_pki::{RotatableKeyPair, SpkiPublicKey};
+use cicada_client::device::DeviceConfig;
 use serde::{Deserialize, Deserializer};
 use tracing::warn;
 
@@ -12,7 +14,7 @@ use tracing::warn;
 /// Non-exhaustive: it is only ever built by deserializing the
 /// environment, so new variables can be added without breaking
 /// dependents.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[non_exhaustive]
 pub struct Env {
   /// Address of Cicada Core. Required, either under this name or
@@ -45,34 +47,169 @@ pub struct Env {
   /// To load from file, use `private_key = "file:/path/to/private.key"`.
   ///
   /// If a file is specified and does not exist, will try to generate one at the path
-  /// and use it going forward.
+  /// and use it going forward. Only a `file:` key can rotate.
   ///
   /// Default: file:/config/keys/cperiphery.key
   #[serde(default = "default_private_key")]
   pub cicada_private_key: String,
+  /// The path of the private key file, the same as
+  /// `CICADA_PRIVATE_KEY=file:<path>` (generated when missing,
+  /// rotatable). Takes precedence over `CICADA_PRIVATE_KEY`.
+  #[serde(default, deserialize_with = "empty_is_none")]
+  pub cicada_private_key_file: Option<PathBuf>,
   /// Provide an onboarding key to use with the new Device
   /// creation flow.
+  #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_onboarding_key: Option<String>,
   /// Set `CICADA_ONBOARDING_KEY` with file
+  #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_onboarding_key_file: Option<PathBuf>,
+  /// A single-use recovery key an admin created on the device page,
+  /// for when Core refuses the device key (expired under a max age,
+  /// or replaced): the loader generates a new key and recovers with
+  /// it on its first load. Remove it once used. Needs a `file:`
+  /// private key.
+  #[serde(default, deserialize_with = "empty_is_none")]
+  pub cicada_recovery_key: Option<String>,
+  /// Set `CICADA_RECOVERY_KEY` with file
+  #[serde(default, deserialize_with = "empty_is_none")]
+  pub cicada_recovery_key_file: Option<PathBuf>,
   /// The device name to onboard as.
   /// Note. This name is only used during onboarding.
   /// Every device needs a unique name paired with public key.
+  #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_device_name: Option<String>,
   /// The source ip whitelist to onboard the device with (CIDR
   /// ranges / bare ips, comma separated). Only used during
   /// onboarding; empty inherits the onboarding key's whitelist.
   #[serde(default, deserialize_with = "deserialize_list")]
   pub cicada_device_cidr_whitelist: Vec<String>,
-  /// The secret environments [crate::load] interpolates with when
-  /// given none ([crate::load_from_env]), in order (later
-  /// environments win on secret name collisions), comma separated.
-  /// The device must be granted them by policy. Default: none.
+  /// The secret environments [crate::load] and the `load_env`
+  /// functions use when given none, in order (later environments
+  /// win on secret name collisions), comma separated. The device
+  /// must be granted them by policy. Default: none.
+  ///
+  /// Periphery reads a variable of the same name as environment
+  /// *mount* specs: a container running both needs separate
+  /// environments.
   #[serde(default, deserialize_with = "deserialize_list")]
   pub cicada_environments: Vec<String>,
+  /// Rotate the device key once it is this old (`30d`, `12h`; at
+  /// least `60s`). Empty disables scheduled rotation; the key still
+  /// rotates on Core's request (the device page) and before it
+  /// expires under a max age, and a rotation left half done by a
+  /// crash finishes on the next load. Implies `CICADA_BACKGROUND`.
+  #[serde(default)]
+  pub cicada_key_rotation_interval: String,
+  /// Treat the websocket as dead after this long without any
+  /// inbound frame (Core pings every 20s). Default: `50`.
+  #[serde(default = "default_ws_silence_timeout_secs")]
+  pub cicada_ws_silence_timeout_secs: u64,
+  /// The longest wait between websocket reconnection attempts.
+  /// Default: `300`.
+  #[serde(default = "default_ws_reconnect_max_backoff_secs")]
+  pub cicada_ws_reconnect_max_backoff_secs: u64,
+  /// Run the loader's background thread (the websocket link with
+  /// change notifications, scheduled key rotation, Core's device
+  /// commands) from the first load on, without the application
+  /// calling [crate::spawn]. `true` starts it, `false` never does,
+  /// unset starts it when `CICADA_EXIT_ON_CHANGE` or
+  /// `CICADA_KEY_ROTATION_INTERVAL` needs it.
+  #[serde(default, deserialize_with = "empty_is_none")]
+  pub cicada_background: Option<bool>,
+  /// Exit the process when loaded configuration changes on Core,
+  /// so a restart-managed container comes back with the new
+  /// configuration: `true` exits with code 75 (`EX_TEMPFAIL`,
+  /// non-zero so `restart: on-failure` restarts too), a number
+  /// exits with that code, `false` (default) never exits. Implies
+  /// `CICADA_BACKGROUND`.
+  #[serde(default, deserialize_with = "deserialize_exit_on_change")]
+  pub cicada_exit_on_change: ExitOnChange,
+  /// How long a burst of change notifications settles before the
+  /// loaded entries are re-fetched. Default: `500`.
+  #[serde(default = "default_sync_debounce_ms")]
+  pub cicada_sync_debounce_ms: u64,
+  /// Re-fetch every loaded entry on this interval (`5m`, `1h`) as a
+  /// backstop against a missed notification. Each pass is an
+  /// audited content read per entry, so it is off by default
+  /// (empty).
+  #[serde(default)]
+  pub cicada_sync_interval: String,
+}
+
+/// What [crate::load] does when loaded configuration changes on
+/// Core: nothing, or exit the process with a code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExitOnChange {
+  #[default]
+  Off,
+  Code(i32),
+}
+
+impl ExitOnChange {
+  /// `EX_TEMPFAIL`: "temporary failure, try again", and non-zero so
+  /// every restart policy restarts.
+  pub const DEFAULT_CODE: i32 = 75;
+
+  pub fn is_on(self) -> bool {
+    matches!(self, ExitOnChange::Code(_))
+  }
+}
+
+fn deserialize_exit_on_change<'de, D>(
+  deserializer: D,
+) -> Result<ExitOnChange, D::Error>
+where
+  D: Deserializer<'de>,
+{
+  let raw = String::deserialize(deserializer)?;
+  parse_exit_on_change(&raw).map_err(serde::de::Error::custom)
+}
+
+fn parse_exit_on_change(raw: &str) -> Result<ExitOnChange, String> {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "" | "false" | "off" | "no" => Ok(ExitOnChange::Off),
+    "true" | "on" | "yes" => {
+      Ok(ExitOnChange::Code(ExitOnChange::DEFAULT_CODE))
+    }
+    code => code.parse::<i32>().map(ExitOnChange::Code).map_err(|_| {
+      format!(
+        "expected true, false or an exit code for CICADA_EXIT_ON_CHANGE, found {raw:?}"
+      )
+    }),
+  }
 }
 
 impl Env {
+  /// Parses the `CICADA_...` environment, reading the `_FILE`
+  /// variables. Errors instead of panicking: a library surfaces a
+  /// bad environment through the caller's `Result`.
+  pub fn from_env() -> anyhow::Result<Env> {
+    let mut env = envy::from_env::<Env>()
+      .context("Failed to parse the CICADA_... environment")?;
+    env.resolve_files()?;
+    Ok(env)
+  }
+
+  fn resolve_files(&mut self) -> anyhow::Result<()> {
+    if self.cicada_onboarding_key.is_none()
+      && let Some(path) = &self.cicada_onboarding_key_file
+    {
+      self.cicada_onboarding_key =
+        Some(read_file_var("CICADA_ONBOARDING_KEY_FILE", path)?);
+    }
+    if self.cicada_recovery_key.is_none()
+      && let Some(path) = &self.cicada_recovery_key_file
+    {
+      self.cicada_recovery_key =
+        Some(read_file_var("CICADA_RECOVERY_KEY_FILE", path)?);
+    }
+    if let Some(path) = &self.cicada_private_key_file {
+      self.cicada_private_key = format!("file:{}", path.display());
+    }
+    Ok(())
+  }
+
   /// The configured Core address: `CICADA_CORE_ADDRESS`, or its
   /// alias `CICADA_ADDRESS`. When both are set the canonical one
   /// wins and the other is reported, rather than failing the load
@@ -95,6 +232,174 @@ impl Env {
       }
     }
   }
+
+  /// Whether the background thread starts on the first load, see
+  /// `CICADA_BACKGROUND`.
+  pub fn background_enabled(&self) -> bool {
+    let implied = self.cicada_exit_on_change.is_on()
+      || !self.cicada_key_rotation_interval.trim().is_empty();
+    match self.cicada_background {
+      Some(enabled) => {
+        if !enabled && implied {
+          warn!(
+            "CICADA_BACKGROUND=false: CICADA_EXIT_ON_CHANGE has no effect and the device key only rotates at startup"
+          );
+        }
+        enabled
+      }
+      None => implied,
+    }
+  }
+
+  /// The environments a load uses: the given ones, or
+  /// `CICADA_ENVIRONMENTS` when given none.
+  pub fn default_environments(
+    &self,
+    environments: Vec<String>,
+  ) -> Vec<String> {
+    if environments.is_empty() {
+      self.cicada_environments.clone()
+    } else {
+      environments
+    }
+  }
+
+  /// The parsed `CICADA_SYNC_INTERVAL`, `None` when empty.
+  pub(crate) fn sync_interval(
+    &self,
+  ) -> anyhow::Result<Option<Duration>> {
+    let raw = self.cicada_sync_interval.trim();
+    if raw.is_empty() {
+      return Ok(None);
+    }
+    cicada_client::entities::config::parse_duration(raw)
+      .map(Some)
+      .with_context(|| {
+        format!("Invalid CICADA_SYNC_INTERVAL: '{raw}'")
+      })
+  }
+
+  pub(crate) fn device_config(&self) -> anyhow::Result<DeviceConfig> {
+    Ok(DeviceConfig {
+      core_address: self.core_address()?.to_string(),
+      core_tls_insecure_skip_verify: self
+        .cicada_core_tls_insecure_skip_verify,
+      core_connect_timeout_secs: self
+        .cicada_core_connect_timeout_secs,
+      core_request_timeout_secs: self
+        .cicada_core_request_timeout_secs,
+      private_key: self.cicada_private_key.clone(),
+      onboarding_key: self.cicada_onboarding_key.clone(),
+      recovery_key: self.cicada_recovery_key.clone(),
+      device_name: self
+        .cicada_device_name
+        .clone()
+        .unwrap_or_default(),
+      device_cidr_whitelist: self
+        .cicada_device_cidr_whitelist
+        .clone(),
+      core_public_key: self.cicada_core_public_key.clone(),
+      key_rotation_interval: self
+        .cicada_key_rotation_interval
+        .clone(),
+      ws_silence_timeout_secs: self.cicada_ws_silence_timeout_secs,
+      ws_reconnect_max_backoff_secs: self
+        .cicada_ws_reconnect_max_backoff_secs,
+      agent: Some(String::from("cicada_loader")),
+      version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+  }
+}
+
+/// Secrets never reach a log: the keys are redacted, a `file:` key
+/// spec is shown.
+impl std::fmt::Debug for Env {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn redacted(value: &str) -> &str {
+      if value.is_empty() { "" } else { "<redacted>" }
+    }
+    f.debug_struct("Env")
+      .field("cicada_core_address", &self.cicada_core_address)
+      .field("cicada_address", &self.cicada_address)
+      .field(
+        "cicada_core_tls_insecure_skip_verify",
+        &self.cicada_core_tls_insecure_skip_verify,
+      )
+      .field("cicada_core_public_key", &self.cicada_core_public_key)
+      .field(
+        "cicada_core_connect_timeout_secs",
+        &self.cicada_core_connect_timeout_secs,
+      )
+      .field(
+        "cicada_core_request_timeout_secs",
+        &self.cicada_core_request_timeout_secs,
+      )
+      .field(
+        "cicada_private_key",
+        &if self.cicada_private_key.starts_with("file:") {
+          self.cicada_private_key.as_str()
+        } else {
+          redacted(&self.cicada_private_key)
+        },
+      )
+      .field("cicada_private_key_file", &self.cicada_private_key_file)
+      .field(
+        "cicada_onboarding_key",
+        &self.cicada_onboarding_key.as_deref().map(redacted),
+      )
+      .field(
+        "cicada_onboarding_key_file",
+        &self.cicada_onboarding_key_file,
+      )
+      .field(
+        "cicada_recovery_key",
+        &self.cicada_recovery_key.as_deref().map(redacted),
+      )
+      .field(
+        "cicada_recovery_key_file",
+        &self.cicada_recovery_key_file,
+      )
+      .field("cicada_device_name", &self.cicada_device_name)
+      .field(
+        "cicada_device_cidr_whitelist",
+        &self.cicada_device_cidr_whitelist,
+      )
+      .field("cicada_environments", &self.cicada_environments)
+      .field(
+        "cicada_key_rotation_interval",
+        &self.cicada_key_rotation_interval,
+      )
+      .field(
+        "cicada_ws_silence_timeout_secs",
+        &self.cicada_ws_silence_timeout_secs,
+      )
+      .field(
+        "cicada_ws_reconnect_max_backoff_secs",
+        &self.cicada_ws_reconnect_max_backoff_secs,
+      )
+      .field("cicada_background", &self.cicada_background)
+      .field("cicada_exit_on_change", &self.cicada_exit_on_change)
+      .field("cicada_sync_debounce_ms", &self.cicada_sync_debounce_ms)
+      .field("cicada_sync_interval", &self.cicada_sync_interval)
+      .finish()
+  }
+}
+
+/// Reads a `_FILE` variable's file, trimmed. The error names the
+/// variable; nothing here panics (a library must not take the host
+/// down over its environment).
+fn read_file_var(
+  name: &str,
+  path: &std::path::Path,
+) -> anyhow::Result<String> {
+  Ok(
+    std::fs::read_to_string(path)
+      .with_context(|| {
+        format!("Failed to read {name} at {}", path.display())
+      })?
+      .trim()
+      .to_string(),
+  )
 }
 
 fn default_private_key() -> String {
@@ -107,6 +412,37 @@ fn default_connect_timeout_secs() -> u64 {
 
 fn default_request_timeout_secs() -> u64 {
   10
+}
+
+fn default_ws_silence_timeout_secs() -> u64 {
+  50
+}
+
+fn default_ws_reconnect_max_backoff_secs() -> u64 {
+  300
+}
+
+fn default_sync_debounce_ms() -> u64 {
+  500
+}
+
+/// An optional variable: set but empty (`CICADA_BACKGROUND=`, as a
+/// compose `VAR=${VAR}` with the host variable unset produces) is
+/// unset, not a value that fails to parse.
+fn empty_is_none<'de, D, T>(
+  deserializer: D,
+) -> Result<Option<T>, D::Error>
+where
+  D: Deserializer<'de>,
+  T: std::str::FromStr,
+  T::Err: std::fmt::Display,
+{
+  let raw = String::deserialize(deserializer)?;
+  let raw = raw.trim();
+  if raw.is_empty() {
+    return Ok(None);
+  }
+  raw.parse::<T>().map(Some).map_err(serde::de::Error::custom)
 }
 
 /// A comma separated list, entries trimmed and empties dropped
@@ -130,49 +466,19 @@ fn split_list(raw: &str) -> Vec<String> {
     .collect()
 }
 
-/// First call wins: the pair is parsed once per process, and later
-/// calls return the cached pair regardless of `spec` (there is only
-/// the one env). Errors instead of panicking — this is a library,
-/// so a malformed CICADA_PRIVATE_KEY must surface through the
-/// caller's Result, not abort the host process.
-pub(crate) fn cperiphery_keys(
-  spec: &str,
-) -> anyhow::Result<&'static RotatableKeyPair> {
-  static PERIPHERY_KEYS: OnceLock<RotatableKeyPair> = OnceLock::new();
-  if let Some(keys) = PERIPHERY_KEYS.get() {
-    return Ok(keys);
-  }
-  let keys = RotatableKeyPair::from_private_key_spec(
-    mogh_pki::PkiKind::OneWay,
-    spec,
-  )
-  .context("Invalid CICADA_PRIVATE_KEY")?;
-  Ok(PERIPHERY_KEYS.get_or_init(|| keys))
-}
-
-/// See [cperiphery_keys]: first call wins, errors over panics.
-pub(crate) fn core_public_key(
-  spec: &str,
-) -> anyhow::Result<Option<&'static SpkiPublicKey>> {
-  static CORE_PUBLIC_KEY: OnceLock<Option<SpkiPublicKey>> =
-    OnceLock::new();
-  if let Some(key) = CORE_PUBLIC_KEY.get() {
-    return Ok(key.as_ref());
-  }
-  let key = if spec.is_empty() {
-    None
-  } else {
-    Some(
-      SpkiPublicKey::from_spec(spec)
-        .context("Invalid CICADA_CORE_PUBLIC_KEY")?,
-    )
-  };
-  Ok(CORE_PUBLIC_KEY.get_or_init(|| key).as_ref())
-}
-
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn env(vars: &[(&str, &str)]) -> Env {
+    envy::from_iter::<_, Env>(
+      vars
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect::<Vec<_>>(),
+    )
+    .unwrap()
+  }
 
   #[test]
   fn environments_list_is_comma_split_and_trimmed() {
@@ -183,15 +489,6 @@ mod tests {
 
   #[test]
   fn core_address_accepts_the_alias() {
-    let env = |vars: &[(&str, &str)]| {
-      envy::from_iter::<_, Env>(
-        vars
-          .iter()
-          .map(|(k, v)| (k.to_string(), v.to_string()))
-          .collect::<Vec<_>>(),
-      )
-      .unwrap()
-    };
     // Canonical alone.
     assert_eq!(
       env(&[(
@@ -228,24 +525,166 @@ mod tests {
 
   #[test]
   fn env_defaults_apply() {
-    let env: Env = envy::from_iter([(
-      "CICADA_CORE_ADDRESS".to_string(),
-      "https://cicada.example.com".to_string(),
-    )])
-    .unwrap();
+    let env =
+      env(&[("CICADA_CORE_ADDRESS", "https://cicada.example.com")]);
     assert!(env.cicada_environments.is_empty());
     assert_eq!(env.cicada_core_connect_timeout_secs, 5);
     assert_eq!(env.cicada_core_request_timeout_secs, 10);
     assert_eq!(env.cicada_private_key, default_private_key());
+    assert_eq!(env.cicada_ws_silence_timeout_secs, 50);
+    assert_eq!(env.cicada_ws_reconnect_max_backoff_secs, 300);
+    assert_eq!(env.cicada_sync_debounce_ms, 500);
+    assert_eq!(env.cicada_exit_on_change, ExitOnChange::Off);
+    assert_eq!(env.cicada_background, None);
+    assert!(!env.background_enabled());
+    assert_eq!(env.sync_interval().unwrap(), None);
+    let config = env.device_config().unwrap();
+    assert_eq!(config.agent.as_deref(), Some("cicada_loader"));
+    assert_eq!(config.version, env!("CARGO_PKG_VERSION"));
+  }
 
-    let env: Env = envy::from_iter([
-      (
-        "CICADA_CORE_ADDRESS".to_string(),
-        "https://cicada.example.com".to_string(),
-      ),
-      ("CICADA_ENVIRONMENTS".to_string(), "base, prod".to_string()),
-    ])
-    .unwrap();
+  #[test]
+  fn environments_parse_and_default() {
+    let env = env(&[
+      ("CICADA_CORE_ADDRESS", "https://cicada.example.com"),
+      ("CICADA_ENVIRONMENTS", "base, prod"),
+    ]);
     assert_eq!(env.cicada_environments, ["base", "prod"]);
+    assert_eq!(
+      env.default_environments(Vec::new()),
+      vec!["base".to_string(), "prod".to_string()]
+    );
+    assert_eq!(
+      env.default_environments(vec!["dev".into()]),
+      vec!["dev".to_string()]
+    );
+  }
+
+  #[test]
+  fn exit_on_change_parses() {
+    assert_eq!(parse_exit_on_change("").unwrap(), ExitOnChange::Off);
+    assert_eq!(
+      parse_exit_on_change("false").unwrap(),
+      ExitOnChange::Off
+    );
+    assert_eq!(
+      parse_exit_on_change("true").unwrap(),
+      ExitOnChange::Code(75)
+    );
+    assert_eq!(
+      parse_exit_on_change(" 3 ").unwrap(),
+      ExitOnChange::Code(3)
+    );
+    assert_eq!(
+      parse_exit_on_change("0").unwrap(),
+      ExitOnChange::Code(0)
+    );
+    assert!(parse_exit_on_change("soon").is_err());
+    let env = env(&[
+      ("CICADA_CORE_ADDRESS", "https://cicada.example.com"),
+      ("CICADA_EXIT_ON_CHANGE", "true"),
+    ]);
+    assert_eq!(env.cicada_exit_on_change, ExitOnChange::Code(75));
+  }
+
+  #[test]
+  fn background_is_explicit_or_implied() {
+    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    // Explicit wins both ways.
+    assert!(
+      env(&[core, ("CICADA_BACKGROUND", "true")])
+        .background_enabled()
+    );
+    assert!(
+      !env(&[
+        core,
+        ("CICADA_BACKGROUND", "false"),
+        ("CICADA_EXIT_ON_CHANGE", "true"),
+      ])
+      .background_enabled()
+    );
+    // Implied by what needs it.
+    assert!(
+      env(&[core, ("CICADA_EXIT_ON_CHANGE", "true")])
+        .background_enabled()
+    );
+    assert!(
+      env(&[core, ("CICADA_KEY_ROTATION_INTERVAL", "30d")])
+        .background_enabled()
+    );
+    // A recovery key alone is a one-shot repair: nothing to run.
+    assert!(
+      !env(&[core, ("CICADA_RECOVERY_KEY", "R_x_R")])
+        .background_enabled()
+    );
+  }
+
+  #[test]
+  fn empty_variables_are_unset() {
+    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let parsed = env(&[
+      core,
+      ("CICADA_BACKGROUND", ""),
+      ("CICADA_PRIVATE_KEY_FILE", ""),
+      ("CICADA_ONBOARDING_KEY", " "),
+      ("CICADA_RECOVERY_KEY_FILE", ""),
+      ("CICADA_DEVICE_NAME", ""),
+    ]);
+    assert_eq!(parsed.cicada_background, None);
+    assert_eq!(parsed.cicada_private_key_file, None);
+    assert_eq!(parsed.cicada_onboarding_key, None);
+    assert_eq!(parsed.cicada_recovery_key_file, None);
+    assert_eq!(parsed.cicada_device_name, None);
+    let parsed = env(&[core, ("CICADA_BACKGROUND", "false")]);
+    assert_eq!(parsed.cicada_background, Some(false));
+    let bad = envy::from_iter::<_, Env>(
+      [core, ("CICADA_BACKGROUND", "maybe")]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect::<Vec<_>>(),
+    );
+    assert!(bad.is_err());
+  }
+
+  #[test]
+  fn sync_interval_parses_or_errors() {
+    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    assert_eq!(
+      env(&[core, ("CICADA_SYNC_INTERVAL", "5m")])
+        .sync_interval()
+        .unwrap(),
+      Some(Duration::from_secs(300))
+    );
+    assert!(
+      env(&[core, ("CICADA_SYNC_INTERVAL", "soon")])
+        .sync_interval()
+        .is_err()
+    );
+  }
+
+  #[test]
+  fn file_variables_resolve_without_panicking() {
+    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    // A missing file is an error naming the variable.
+    let mut parsed = env(&[
+      core,
+      ("CICADA_RECOVERY_KEY_FILE", "/nonexistent/recovery.key"),
+    ]);
+    let err = parsed.resolve_files().unwrap_err().to_string();
+    assert!(err.contains("CICADA_RECOVERY_KEY_FILE"), "{err}");
+    // The private key file is the `file:` spec.
+    let mut parsed =
+      env(&[core, ("CICADA_PRIVATE_KEY_FILE", "/keys/app.key")]);
+    parsed.resolve_files().unwrap();
+    assert_eq!(parsed.cicada_private_key, "file:/keys/app.key");
+    // Redacted debug output.
+    let parsed = env(&[
+      core,
+      ("CICADA_ONBOARDING_KEY", "O_secret_O"),
+      ("CICADA_PRIVATE_KEY", "inline-private-key"),
+    ]);
+    let debug = format!("{parsed:?}");
+    assert!(!debug.contains("O_secret_O"));
+    assert!(!debug.contains("inline-private-key"));
   }
 }

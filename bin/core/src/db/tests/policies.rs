@@ -117,6 +117,7 @@ pub(super) async fn permissions_suite() {
     groups: vec![String::from("perm-devs")],
     connected: false,
     periphery_version: None,
+    agent: None,
     mounts: Vec::new(),
     last_seen_at: None,
     created_at: chrono::Utc::now(),

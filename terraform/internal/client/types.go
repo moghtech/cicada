@@ -116,9 +116,13 @@ type Device struct {
 	// persisted; excluded from the Terraform resource model.
 	Connected        bool    `json:"connected"`
 	PeripheryVersion *string `json:"periphery_version"`
-	LastSeenAt       *string `json:"last_seen_at"`
-	CreatedAt        string  `json:"created_at"`
-	UpdatedAt        string  `json:"updated_at"`
+	// Which agent holds the connection: nil is Periphery,
+	// "cicada_loader" an application loading its configuration
+	// in-process.
+	Agent      *string `json:"agent"`
+	LastSeenAt *string `json:"last_seen_at"`
+	CreatedAt  string  `json:"created_at"`
+	UpdatedAt  string  `json:"updated_at"`
 }
 
 type EncryptionKey struct {

@@ -54,8 +54,11 @@ const EVENT_DEBOUNCE: Duration = Duration::from_millis(300);
 /// marks the connection dead (a peer that stops reading never
 /// surfaces as a TCP error on its own).
 const SEND_TIMEOUT: Duration = Duration::from_secs(40);
-/// Accepted repeat Hellos are spaced at least this far apart.
-const HELLO_THROTTLE: Duration = Duration::from_secs(5);
+/// Accepted repeat Hellos are spaced at least this far apart
+/// (shared with the clients, which pace their re-declarations by
+/// it).
+const HELLO_THROTTLE: Duration =
+  cicada_client::api::ws::HELLO_THROTTLE;
 /// The device row is re-checked (still present + enabled) and the
 /// event interest re-resolved on this interval, covering changes
 /// that bypass the device write resolvers' kick.
@@ -166,14 +169,29 @@ async fn connection(
       anyhow!("Protocol mismatch: {}", hello.protocol).into(),
     );
   }
-  if hello.version != env!("CARGO_PKG_VERSION") {
-    warn!(
-      "DEVICE WS | {} ({}) | periphery v{} does not match core v{}",
-      device.name,
-      device.id.0,
-      hello.version,
-      env!("CARGO_PKG_VERSION")
-    );
+  match &hello.agent {
+    // Periphery releases in lockstep with Core: skew is worth a
+    // warning.
+    None => {
+      if hello.version != env!("CARGO_PKG_VERSION") {
+        warn!(
+          "DEVICE WS | {} ({}) | periphery v{} does not match core v{}",
+          device.name,
+          device.id.0,
+          hello.version,
+          env!("CARGO_PKG_VERSION")
+        );
+      }
+    }
+    // A named agent (an application embedding cicada_loader)
+    // reports its crate version, which does not track Core's
+    // release: report it, do not compare.
+    Some(agent) => {
+      info!(
+        "DEVICE WS | {} ({}) | agent {agent} v{}",
+        device.name, device.id.0, hello.version
+      );
+    }
   }
 
   let client = Client::Device(device.clone());
@@ -185,6 +203,7 @@ async fn connection(
     remote_addr,
     ip,
     hello.version,
+    hello.agent,
     hello.mounts,
     interest,
     outbound,
@@ -816,6 +835,7 @@ mod tests {
     DeviceWsFrame::Hello(WsHello {
       protocol: WS_PROTOCOL,
       version: "test".into(),
+      agent: None,
       mounts: Vec::new(),
     })
   }

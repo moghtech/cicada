@@ -83,7 +83,7 @@ environments = [
 ]
 ```
 
-A spec starts with one or more environments (name or id, `,`- or `+`-separated) merged in order, later ones winning on collisions. Entries resolved through [secret mappings](./secrets.md#secret-providers) are included, local secrets taking priority, and secret descriptions become `#` comments above their entries. The device must be granted every listed environment by [policy](./access-control.md).
+A spec starts with one or more environments (name or id, `,`- or `+`-separated) merged in order, later ones winning on collisions. Entries resolved through [secret mappings](./secrets.md#secret-providers) are included, local secrets taking priority, and secret descriptions become `#` comments above their entries. The device must be granted every listed environment by [policy](./access-control.md). An application that can load in-process gets the same content without a file through the [loader](./setup/application-loader.md).
 
 | Parameter | Aliases | Default | Meaning |
 |---|---|---|---|

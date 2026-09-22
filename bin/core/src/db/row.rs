@@ -312,6 +312,7 @@ pub fn device_record(r: &PgRow) -> mogh_error::Result<DeviceRecord> {
     // (crate::ws::registry::overlay_connection).
     connected: false,
     periphery_version: None,
+    agent: None,
     mounts: Vec::new(),
     last_seen_at: get_opt_ts(r, "last_seen_at")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,

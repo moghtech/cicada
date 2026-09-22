@@ -1,7 +1,7 @@
 [package]
 name = "cicada_client"
 description = "Client for the Cicada configuration system"
-version = "0.18.0"
+version = "0.19.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -12,8 +12,12 @@ blocking = ["reqwest/blocking", "mogh_auth_client/blocking"]
 logger = ["dep:mogh_logger"]
 utoipa = ["dep:utoipa", "mogh_auth_client/utoipa", "mogh_error/utoipa"]
 ws = ["dep:tokio-tungstenite", "dep:tokio", "dep:futures-util", "dep:rustls"]
+# The device runtime shared by Periphery and cicada_loader (onboarding,
+# recovery, key rotation, the supervised websocket link). Implies
+# `blocking`, which is not additive: the whole client turns blocking.
+device = ["blocking", "ws", "dep:rand"]
 core = ["blocking", "logger", "utoipa", "dep:mogh_server"]
-periphery = ["blocking", "logger", "ws"]
+periphery = ["logger", "device"]
 
 [dependencies]
 # MOGH
@@ -30,6 +34,7 @@ tokio-tungstenite = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
 chrono.workspace = true
 serde_json.workspace = true
 typeshare.workspace = true

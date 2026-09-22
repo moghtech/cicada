@@ -39,6 +39,14 @@ export enum MountKind {
 	 * secret.
 	 */
 	SecretDir = "SecretDir",
+	/**
+	 * Content an application holds in memory through
+	 * `cicada_loader`: an interpolated file (`mountpoint` is its
+	 * cicada path, `filesystem/path`), or a stack of environments
+	 * loaded as an env file (`filesystem` None, `mountpoint`
+	 * `.env`). Nothing is written to disk.
+	 */
+	Loader = "Loader",
 }
 
 /**
@@ -98,10 +106,17 @@ export interface DeviceRecord {
 	 */
 	connected?: boolean;
 	/**
-	 * The periphery version the connected device reported.
+	 * The version the connected device's agent reported (the
+	 * periphery version, or the `agent`'s crate version).
 	 * Live state, not persisted.
 	 */
 	periphery_version?: string;
+	/**
+	 * Which agent holds the connection: `None` is Periphery,
+	 * `cicada_loader` an application loading its configuration
+	 * in-process. Live state, not persisted.
+	 */
+	agent?: string;
 	/**
 	 * The mounts the connected device declared.
 	 * Live state, not persisted.

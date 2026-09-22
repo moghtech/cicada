@@ -12,6 +12,7 @@ const sidebars: SidebarsConfig = {
       },
       items: [
         "setup/connect-devices",
+        "setup/application-loader",
         "setup/advanced",
         "setup/backup",
       ],

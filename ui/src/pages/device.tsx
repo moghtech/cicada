@@ -140,7 +140,7 @@ export default function DevicePage() {
               device.connected
                 ? `Connected to Core${
                     device.periphery_version
-                      ? ` | periphery v${device.periphery_version}`
+                      ? ` | ${device.agent ?? "periphery"} v${device.periphery_version}`
                       : ""
                   }`
                 : device.last_seen_at
@@ -212,7 +212,9 @@ export default function DevicePage() {
                           ? "Env File"
                           : row.original.kind === "SecretDir"
                             ? "Secret Dir"
-                            : row.original.kind}
+                            : row.original.kind === "Loader"
+                              ? "Loader"
+                              : row.original.kind}
                       </Badge>
                     ),
                   },

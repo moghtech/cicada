@@ -1,0 +1,99 @@
+//! Loads cicada paths and watches them for changes, the way an
+//! embedding application would:
+//!
+//! ```sh
+//! CICADA_CORE_ADDRESS=http://localhost:9120 \
+//! CICADA_PRIVATE_KEY=file:.dev/keys/loader.key \
+//! CICADA_ONBOARDING_KEY=O_..._O CICADA_DEVICE_NAME=loader-dev \
+//! cargo run -p cicada_loader --example watch -- \
+//!   app/config.yaml .env --env app
+//! ```
+//!
+//! Every path (a file, or the reserved `.env` for the environments)
+//! is loaded and its size and hash printed, then the background
+//! starts (unless `CICADA_BACKGROUND` did) and each change is
+//! printed as it arrives, with the reloaded hashes.
+
+// An example links every dependency of the crate; the lint is per
+// target.
+#![allow(unused_crate_dependencies)]
+
+use std::{
+  hash::{Hash as _, Hasher as _},
+  path::Path,
+  time::Duration,
+};
+
+fn main() -> anyhow::Result<()> {
+  mogh_logger::init(
+    &cicada_client::entities::config::logger::LogConfig::default(),
+  )?;
+
+  let mut paths = Vec::new();
+  let mut environments = Vec::new();
+  let mut args = std::env::args().skip(1);
+  while let Some(arg) = args.next() {
+    if arg == "--env" {
+      let envs = args.next().unwrap_or_default();
+      environments.extend(
+        envs
+          .split(['+', ','])
+          .map(str::trim)
+          .filter(|env| !env.is_empty())
+          .map(String::from),
+      );
+    } else {
+      paths.push(arg);
+    }
+  }
+  if paths.is_empty() {
+    anyhow::bail!(
+      "usage: watch <cicada path>... [--env base+prod]  (eg. app/config.yaml .env --env app)"
+    );
+  }
+
+  for path in &paths {
+    report(path, &environments)?;
+  }
+
+  cicada_loader::on_change(|change| {
+    println!("[callback] {change}");
+  });
+  let mut changes = cicada_loader::subscribe();
+  if !cicada_loader::background_running() {
+    cicada_loader::spawn()?;
+  }
+  println!("watching for changes...");
+  loop {
+    if let Some(change) = changes.wait(Duration::from_secs(3600)) {
+      println!("[change] {change}");
+      for loaded in &change.loaded {
+        let path = match loaded {
+          cicada_loader::Loaded::File {
+            filesystem, path, ..
+          } => format!("{filesystem}/{}", path.display()),
+          cicada_loader::Loaded::Environments { .. } => {
+            String::from(".env")
+          }
+          _ => continue,
+        };
+        report(&path, &environments)?;
+      }
+    }
+  }
+}
+
+/// Loads one path and prints its size and hash (never the
+/// contents: they hold secrets).
+fn report(path: &str, environments: &[String]) -> anyhow::Result<()> {
+  let contents =
+    cicada_loader::load(Path::new(path), environments.to_vec())?;
+  let mut hasher = std::hash::DefaultHasher::new();
+  contents.hash(&mut hasher);
+  println!(
+    "{path}: {} bytes, hash {:016x}",
+    contents.len(),
+    hasher.finish()
+  );
+  Ok(())
+}

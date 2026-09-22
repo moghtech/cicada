@@ -1,26 +1,23 @@
 #[macro_use]
 extern crate tracing;
 
-use std::{sync::atomic::AtomicBool, time::Duration};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use cicada_client::entities::config::periphery::PeripheryConfig;
 use tracing::Instrument;
 
-use crate::config::{
-  core_public_key, periphery_config, periphery_keys,
-};
+use crate::config::periphery_config;
+pub use crate::device::device;
 
 mod api;
 mod config;
+mod device;
 mod environment;
 mod filesystem;
 mod mount;
-mod onboard;
 mod options;
 mod ready;
-mod recover;
-mod rotate;
 mod secrets;
 mod ws;
 
@@ -31,23 +28,15 @@ fn api(transport: options::Transport) -> api::Api {
   api::Api::new(transport)
 }
 
-static SHOULD_SHUTDOWN: AtomicBool = AtomicBool::new(false);
-
+/// Whether the process shutdown began (see [device::SHUTDOWN]).
 fn should_shutdown() -> bool {
-  SHOULD_SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
+  device::SHUTDOWN.is_triggered()
 }
 
 /// Blocking sleep in short increments, returning early (with `true`)
 /// if shutdown is requested, so long waits never delay shutdown.
 fn sleep_unless_shutdown(duration: Duration) -> bool {
-  let deadline = std::time::Instant::now() + duration;
-  while std::time::Instant::now() < deadline {
-    if should_shutdown() {
-      return true;
-    }
-    std::thread::sleep(Duration::from_millis(250));
-  }
-  should_shutdown()
+  device::SHUTDOWN.sleep_unless_triggered(duration)
 }
 
 async fn app() -> anyhow::Result<()> {
@@ -73,31 +62,16 @@ async fn app() -> anyhow::Result<()> {
     // so clear it before anything below can fail.
     ready::clear_marker();
 
-    // Init + log public key. Will crash if invalid private key here.
-    info!("Public Key: {}", periphery_keys().load().public);
+    // Init the device + log its public key. Crashes here on an
+    // invalid private key, core_public_key, core_address or
+    // key_rotation_interval: a config typo must fail at startup,
+    // not panic later on a blocking thread (where it becomes an
+    // eternal JoinError retry loop) or feed the supervisor's
+    // reconnect loop forever.
+    let device = device::init()?;
+    info!("Public Key: {}", device.keys().load().public);
 
-    // Force the core_public_key parse: a malformed value must
-    // crash here at startup, not panic later on a blocking thread
-    // (where it becomes an eternal JoinError retry loop).
-    let _ = core_public_key();
-
-    // Same for the core address: an empty or malformed value can
-    // never connect, so it must fail here rather than feed the
-    // supervisor's reconnect loop forever.
-    validate_core_address(&config.core_address)?;
-
-    // A malformed rotation interval must fail here as well, not
-    // silently never rotate.
-    let key_rotation =
-      rotate::interval(&config.key_rotation_interval)?;
-
-    rustls::crypto::aws_lc_rs::default_provider()
-      .install_default()
-      .map_err(|_| {
-        anyhow::Error::msg(
-          "Failed to install tls crypto provider",
-        )
-      })?;
+    cicada_client::device::install_crypto_provider();
 
     // A key rotation a previous run left half done is finished
     // first, and a key already past the interval rotated, over
@@ -105,7 +79,7 @@ async fn app() -> anyhow::Result<()> {
     // while the mounts come up. A short lived periphery
     // (auto_shutdown) never reaches the supervisor's first check,
     // so this is where it rotates.
-    let key_max_age = rotate::startup(key_rotation).await;
+    let key_max_age = device.rotation_startup().await;
 
     // The websocket link to Core: api traffic rides it by
     // default (transport=http mounts aside), and it carries
@@ -114,8 +88,7 @@ async fn app() -> anyhow::Result<()> {
     // the process lifetime, and spans its own attempts and
     // connections: a span over the whole of it would never close,
     // and so never export.
-    ws::init();
-    ws::seed_mounts(options::preliminary_mount_infos());
+    ws::set_mounts(options::preliminary_mount_infos());
     tokio::spawn(ws::supervisor());
 
     if options::any_ws_transport() {
@@ -131,13 +104,16 @@ async fn app() -> anyhow::Result<()> {
       info!(
         "No mount uses the websocket transport, not waiting for the Core connection"
       );
-      onboard::ensure_onboarded_http().await?;
+      device.wait_for_access().await?;
     }
 
     // The device is registered and reachable: from here it may
     // rotate its key (on the interval, on Core's request, or to
     // retry a resume that found Core unreachable above).
-    tokio::spawn(rotate::supervisor(key_rotation, key_max_age));
+    tokio::spawn(cicada_client::device::rotation::supervisor(
+      device.clone(),
+      key_max_age,
+    ));
 
     anyhow::Ok(())
   }
@@ -156,32 +132,6 @@ async fn app() -> anyhow::Result<()> {
   ws::shutdown_link();
 
   res
-}
-
-/// Rejects a `core_address` that can never connect (empty,
-/// unsupported scheme, no host), so startup fails with a clear
-/// error instead of the websocket supervisor retrying it forever.
-/// Applies the client's normalization first: `ws(s)://` is
-/// accepted, and a bare `host[:port]` defaults to `https://`.
-fn validate_core_address(address: &str) -> anyhow::Result<()> {
-  let address = address.trim();
-  if address.is_empty() {
-    anyhow::bail!(
-      "core_address is not configured (set `core_address` in the periphery config, or CICADA_CORE_ADDRESS / its alias CICADA_ADDRESS)"
-    );
-  }
-  let normalized = cicada_client::http_address(address);
-  let url = cicada_client::reqwest::Url::parse(&normalized)
-    .with_context(|| format!("Invalid core_address '{address}'"))?;
-  if !matches!(url.scheme(), "http" | "https") {
-    anyhow::bail!(
-      "Invalid core_address '{address}': must start with http://, https://, ws:// or wss://"
-    );
-  }
-  if url.host_str().is_none_or(str::is_empty) {
-    anyhow::bail!("Invalid core_address '{address}': missing host");
-  }
-  Ok(())
 }
 
 /// The parsed `auto_shutdown` config: `None` when empty (disabled).
@@ -249,7 +199,7 @@ async fn main() -> anyhow::Result<()> {
   tokio::select! {
     res = &mut app => res?,
     _ = shutdown => {
-      SHOULD_SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+      device::SHUTDOWN.trigger();
       // Wake mount threads waiting on their triggers.
       ws::notify_shutdown();
       // Mounts are about to be cleared, so stop reporting ready.
@@ -374,32 +324,5 @@ mod tests {
     .await
     .expect("auto shutdown should fire after the delay");
     assert!(start.elapsed() >= Duration::from_millis(50));
-  }
-
-  #[test]
-  fn core_address_validates() {
-    for ok in [
-      "http://localhost:9120",
-      "https://cicada.example.com",
-      "https://cicada.example.com/",
-      "http://[::1]:9120",
-      " https://cicada.example.com ",
-      "ws://localhost:9120",
-      "wss://cicada.example.com",
-      "cicada.example.com",
-      "localhost:9120",
-      "[::1]:9120",
-    ] {
-      assert!(validate_core_address(ok).is_ok(), "{ok}");
-    }
-    for bad in [
-      "",
-      "   ",
-      "ftp://cicada.example.com",
-      "http://",
-      "http://exa mple.com",
-    ] {
-      assert!(validate_core_address(bad).is_err(), "{bad}");
-    }
   }
 }

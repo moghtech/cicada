@@ -1,24 +1,69 @@
 //! # Cicada Loader
 //!
-//! Lets an application load its configuration files straight from
-//! Cicada at startup, with secrets interpolated: no Periphery agent
-//! or mount needed. The process authenticates as a Cicada device
-//! with its own key pair (generated on first use), onboarding
-//! itself with an onboarding key when Core does not know it yet.
+//! Lets an application load its configuration straight from Cicada,
+//! with secrets interpolated: no Periphery agent or mount needed.
+//! The process authenticates as a Cicada **device** with its own
+//! key pair (generated on first use), onboarding itself with an
+//! onboarding key when Core does not know it yet. From there it is
+//! a device like any other: granted access by policy, listed on the
+//! device page, rotating its key on a schedule or on request,
+//! recovering with a recovery key, receiving change notifications.
 //!
 //! Everything is configured through `CICADA_...` environment
-//! variables, see [config::Env]; the client is initialized once per
-//! process on the first call and reused after that.
+//! variables, see [config::Env]; the loader is initialized once per
+//! process on the first load and reused after that.
+//!
+//! ## Loading
 //!
 //! ```no_run
 //! # fn main() -> anyhow::Result<()> {
-//! // Filesystem name or id first, then the path inside it;
+//! // A file: filesystem name or id first, then the path inside it;
 //! // interpolated with the given secret environments (an empty
 //! // list means those in `CICADA_ENVIRONMENTS`).
 //! let contents = cicada_loader::load(
 //!   std::path::Path::new("my-app/config.yaml"),
 //!   vec!["base".into(), "prod".into()],
 //! )?;
+//!
+//! // A stack of environments, as name / value pairs deserialized
+//! // the way `envy` reads the process environment.
+//! #[derive(serde::Deserialize)]
+//! struct AppEnv {
+//!   db_password: String,
+//!   port: u16,
+//! }
+//! let env: AppEnv =
+//!   cicada_loader::load_env_as(vec!["base".into(), "prod".into()])?;
+//! # let _ = (contents, env.db_password, env.port);
+//! # Ok(()) }
+//! ```
+//!
+//! The reserved path `.env` loads the environments themselves in
+//! `.env` syntax (`cicada://.env?env=base+prod` in a `mogh_config`
+//! path list), see [load_env].
+//!
+//! ## Background
+//!
+//! Loads alone need no background: each one is a signed http
+//! request to Core. The optional background thread ([spawn], or
+//! [run] on your own tokio runtime, or `CICADA_BACKGROUND=true`)
+//! adds what Periphery has: the websocket link to Core with pushed
+//! change notifications, scheduled key rotation and Core's device
+//! commands (rotate key, force sync). With it running and connected,
+//! loads serve a cache the background keeps current (while the link
+//! is down they fetch directly again), and [on_change] /
+//! [subscribe] tell the application when loaded contents changed,
+//! which only a real content change does. `CICADA_EXIT_ON_CHANGE`
+//! exits the process instead, for restart-managed containers.
+//! Everything loaded stays cached for the process lifetime, so the
+//! background can compare and declare it.
+//!
+//! ```no_run
+//! # fn main() -> anyhow::Result<()> {
+//! let _background = cicada_loader::spawn()?;
+//! cicada_loader::on_change(|change| {
+//!   println!("configuration changed: {change}");
+//! });
 //! # Ok(()) }
 //! ```
 //!
@@ -28,34 +73,58 @@
 //! a bad environment.
 
 use std::{
-  path::{Component, Path, PathBuf},
-  sync::OnceLock,
+  path::Path,
+  sync::{Arc, Mutex, OnceLock},
   time::Duration,
 };
 
-use anyhow::{Context as _, anyhow};
+use anyhow::Context as _;
 use cicada_client::{
-  CicadaClient, CicadaClientState,
-  api::{
-    read::{FindNodeWithPath, GetFilesystem},
-    write::CreateDevice,
-  },
-  entities::ClientType,
+  CicadaClient,
+  device::{Device, MaxAge},
 };
-use mogh_pki::Pkcs8PrivateKey;
-use tracing::info;
 
+mod background;
+mod cache;
 pub mod config;
+mod env;
+mod notify;
+mod path;
 
-use crate::config::{Env, core_public_key, cperiphery_keys};
+// Used by the `watch` example only; the lint runs per target.
+#[cfg(test)]
+use mogh_logger as _;
 
-/// The process wide client plus what [load] needs from the env.
-struct Loader {
-  cicada: CicadaClient,
-  environments: Vec<String>,
+pub use background::{Handle, background_running, run, spawn};
+pub use config::ExitOnChange;
+pub use env::{EnvVar, load_env, load_env_as, load_env_vars};
+pub use notify::{
+  Change, Changes, Loaded, Trigger, on_change, subscribe,
+};
+
+use crate::{
+  cache::{Cache, EnvForm, Fetch as _, Key},
+  config::Env,
+  path::CicadaPath,
+};
+
+/// The process wide loader.
+pub(crate) struct Loader {
+  env: Env,
+  device: Arc<Device>,
+  cache: Cache,
+  /// What the startup rotation check learned, for the rotation
+  /// supervisor's schedule.
+  startup_max_age: MaxAge,
+  /// The parsed `CICADA_SYNC_INTERVAL`.
+  sync_interval: Option<Duration>,
 }
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
+/// Serializes the first initialization: concurrent first loads (a
+/// config library loading several paths from several threads) wait
+/// for the one in flight instead of each onboarding.
+static INIT: Mutex<()> = Mutex::new(());
 
 /// Loads the file at `path` from Cicada, interpolated with the
 /// given secret environments (in order, later ones winning on
@@ -66,24 +135,37 @@ static LOADER: OnceLock<Loader> = OnceLock::new();
 /// The first component of `path` names the filesystem (name or
 /// id), the rest is the file's path inside it: `my-app/config.yaml`
 /// and `/my-app/config.yaml` both load `config.yaml` at the root of
-/// filesystem `my-app`.
+/// filesystem `my-app`. The path `.env` is reserved: it loads the
+/// environments themselves in `.env` syntax, see [load_env].
 ///
-/// If needed, performs the one time initialization of the Cicada
-/// client from the environment (see [cicada]).
+/// If needed, performs the one time initialization of the loader
+/// from the environment (see [cicada]). Safe to call from any
+/// thread, concurrently; blocking, so under an async runtime it
+/// belongs in a blocking task.
 ///
-/// Ensure this method is **not** called more than once concurrently.
-/// Async runtimes like tokio must run this in blocking task / thread.
+/// Without the background running every call fetches from Core.
+/// With it running and its link to Core connected, a path loaded
+/// before is served from the cache the background keeps current
+/// (see [on_change] for when it changes), and a new path is fetched
+/// and added to it. While the link is down (Core unreachable, the
+/// device disabled), loads fetch directly again, so a refused device
+/// is refused here too rather than served stale secrets.
 pub fn load(
   path: &Path,
   environments: Vec<String>,
 ) -> anyhow::Result<String> {
   let loader = loader()?;
-  let environments = if environments.is_empty() {
-    loader.environments.clone()
-  } else {
-    environments
-  };
-  load_with(&loader.cicada, path, environments)
+  let environments = loader.env.default_environments(environments);
+  match CicadaPath::parse(path)? {
+    CicadaPath::EnvFile => loader.load_env_file(environments),
+    CicadaPath::File { filesystem, path } => {
+      loader.load_file(Key::File {
+        filesystem,
+        path,
+        environments,
+      })
+    }
+  }
 }
 
 /// [load] with the environments configured in `CICADA_ENVIRONMENTS`.
@@ -91,227 +173,143 @@ pub fn load_from_env(path: &Path) -> anyhow::Result<String> {
   load(path, Vec::new())
 }
 
-fn load_with(
-  cicada: &CicadaClient,
-  path: &Path,
-  environments: Vec<String>,
-) -> anyhow::Result<String> {
-  // A leading `/` or `./` is not a filesystem name.
-  let mut components = path.components().filter(|component| {
-    !matches!(component, Component::RootDir | Component::CurDir)
-  });
-
-  let filesystem = match components.next() {
-    Some(Component::Normal(name)) => name
-      .to_str()
-      .context("Filesystem name is not valid unicode")?
-      .to_string(),
-    Some(other) => {
-      return Err(anyhow!(
-        "Invalid path {path:?}: expected a filesystem name or id, found {other:?}"
-      ));
-    }
-    None => {
-      return Err(anyhow!(
-        "Invalid path {path:?}: missing the filesystem name or id"
-      ));
-    }
-  };
-
-  let filesystem = cicada
-    .read(GetFilesystem { id: filesystem })
-    .context("Failed to get filesystem")?;
-
-  // The rest of the components are the path under filesystem
-  let path = components.collect::<PathBuf>();
-
-  cicada
-    .read(FindNodeWithPath {
-      filesystem: filesystem.id,
-      path,
-      interpolated: true,
-      environments,
-    })
-    .context("Failed to find file")?
-    .data
-    .context("Node has no data available")
-}
-
 /// The process wide Cicada client, initialized on the first call
 /// from the environment ([config::Env]). This includes the key
 /// generation, the authentication check and the device onboarding
-/// when necessary.
-///
-/// Ensure this method is **not** called more than once concurrently.
-pub fn cicada() -> anyhow::Result<&'static CicadaClient> {
-  Ok(&loader()?.cicada)
+/// when necessary. Take it per request: a key rotation replaces it
+/// with one signing with the new key.
+pub fn cicada() -> anyhow::Result<Arc<CicadaClient>> {
+  loader()?.device.client()
 }
 
-fn loader() -> anyhow::Result<&'static Loader> {
-  // Early return if already init.
-  // Just make sure this fn isn't called multiple times concurrently
+/// The loader, initialized on the first call. Blocking.
+pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
   if let Some(loader) = LOADER.get() {
     return Ok(loader);
   }
+  let _initializing = INIT.lock().unwrap_or_else(|e| e.into_inner());
+  if let Some(loader) = LOADER.get() {
+    return Ok(loader);
+  }
+  let env = Env::from_env()?;
+  let sync_interval = env.sync_interval()?;
+  let device = Arc::new(
+    Device::new(env.device_config()?, background::SHUTDOWN.clone())
+      .context("Invalid CICADA_... environment")?,
+  );
+  // A key rotation a previous run left half done is finished first,
+  // and a key already past its interval (or near its expiry)
+  // rotated, over plain http, before anything else. A short lived
+  // process never reaches the background's checks, so this is
+  // where it rotates. Quiet when the device is not onboarded yet.
+  let startup_max_age = device.rotation_startup_blocking();
+  device.ensure_access()?;
+  let loader = LOADER.get_or_init(|| Loader {
+    env,
+    device,
+    cache: Cache::default(),
+    startup_max_age,
+    sync_interval,
+  });
+  if loader.env.background_enabled() {
+    background::auto_start();
+  }
+  Ok(loader)
+}
 
-  let mut env = envy::from_env::<Env>()
-    .context("Failed to parse the CICADA_... environment")?;
+impl Loader {
+  /// Whether loads serve the cache: the background keeps it current
+  /// only while its link to Core is up.
+  fn cache_serves(&self) -> bool {
+    background_running() && self.device.link().is_connected()
+  }
 
-  if env.cicada_onboarding_key.is_none()
-    && let Some(path) = &env.cicada_onboarding_key_file
-  {
-    env.cicada_onboarding_key = Some(
-      std::fs::read_to_string(path)
-        .with_context(|| {
-          format!(
-            "Failed to read CICADA_ONBOARDING_KEY_FILE at {}",
-            path.display()
-          )
-        })?
-        .trim()
-        .to_string(),
+  /// Declares what was loaded to Core, so the device page shows it
+  /// and Core pushes the change events it concerns. Stored until
+  /// the link connects, then sent as a repeat Hello.
+  fn declare_all(&self) {
+    self.device.link().set_mounts(self.cache.mount_infos());
+  }
+
+  /// [Self::declare_all] for a newly loaded entry, which the
+  /// background also refreshes once Core knows it.
+  fn declare(&self, key: &Key) {
+    background::declared(key.clone());
+    self.declare_all();
+  }
+
+  fn load_file(&self, key: Key) -> anyhow::Result<String> {
+    if self.cache_serves()
+      && let Some(contents) = self.cache.cached_file(&key)
+    {
+      return Ok(contents.to_string());
+    }
+    let client = self.device.client()?;
+    let known_id = self.cache.filesystem_id(&key);
+    let (filesystem_id, contents) =
+      client.file(&key, known_id.as_ref())?;
+    let result = contents.to_string();
+    if self.cache.store_file(key.clone(), filesystem_id, contents) {
+      self.declare(&key);
+    }
+    Ok(result)
+  }
+
+  fn load_env_file(
+    &self,
+    environments: Vec<String>,
+  ) -> anyhow::Result<String> {
+    no_environments(&environments)?;
+    let key = Key::Env { environments };
+    if self.cache_serves()
+      && let Some(contents) = self.cache.cached_env_file(&key)
+    {
+      return Ok(contents.to_string());
+    }
+    let contents =
+      self.device.client()?.env_file(key.environments())?;
+    let result = contents.to_string();
+    if self.cache.store_env(
+      key.clone(),
+      EnvForm::File,
+      Some(contents),
+      None,
+    ) {
+      self.declare(&key);
+    }
+    Ok(result)
+  }
+
+  fn load_env_vars(
+    &self,
+    environments: Vec<String>,
+  ) -> anyhow::Result<Vec<EnvVar>> {
+    no_environments(&environments)?;
+    let key = Key::Env { environments };
+    if self.cache_serves()
+      && let Some(vars) = self.cache.cached_env_vars(&key)
+    {
+      return Ok(vars);
+    }
+    let vars = self.device.client()?.env_vars(key.environments())?;
+    if self.cache.store_env(
+      key.clone(),
+      EnvForm::Vars,
+      None,
+      Some(vars.clone()),
+    ) {
+      self.declare(&key);
+    }
+    Ok(vars)
+  }
+}
+
+/// Core refuses an empty environment list; say why before asking.
+fn no_environments(environments: &[String]) -> anyhow::Result<()> {
+  if environments.is_empty() {
+    anyhow::bail!(
+      "No environments given, and CICADA_ENVIRONMENTS is empty"
     );
   }
-
-  let cicada = CicadaClient::builder(
-    env.core_address()?.to_string(),
-    ClientType::Device,
-    &cperiphery_keys(&env.cicada_private_key)?.load().private,
-  )
-  .core_public_key(core_public_key(&env.cicada_core_public_key)?)
-  .reqwest(reqwest_client(&env)?)
-  .build()
-  .context("Failed to build the Cicada client")?;
-
-  ensure_onboarded(&cicada, &env)?;
-
-  // A concurrent initializer may have won, in which case this
-  // client is simply dropped in favor of the stored one.
-  Ok(LOADER.get_or_init(|| Loader {
-    cicada,
-    environments: env.cicada_environments,
-  }))
-}
-
-/// Bounded: a library caller must never hang on an unreachable
-/// Core.
-fn reqwest_client(
-  env: &Env,
-) -> anyhow::Result<cicada_client::reqwest::blocking::Client> {
-  cicada_client::reqwest::blocking::Client::builder()
-    .connect_timeout(Duration::from_secs(
-      env.cicada_core_connect_timeout_secs,
-    ))
-    .timeout(Duration::from_secs(
-      env.cicada_core_request_timeout_secs,
-    ))
-    .danger_accept_invalid_certs(
-      env.cicada_core_tls_insecure_skip_verify,
-    )
-    .build()
-    .context("Failed to build http client")
-}
-
-/// Probes authentication and onboards the device when Core does
-/// not know it. Only an unauthenticated (401) probe triggers
-/// onboarding: an unreachable Core, a rate limit or a disabled
-/// device are reported as such rather than retried as a new
-/// device.
-fn ensure_onboarded(
-  cicada: &CicadaClient,
-  env: &Env,
-) -> anyhow::Result<()> {
-  match cicada.get_client_state() {
-    CicadaClientState::Ok => {
-      info!("Authenticated with Cicada Core");
-      return Ok(());
-    }
-    CicadaClientState::NotAuthenticated => {}
-    CicadaClientState::RateLimited => {
-      return Err(anyhow!(
-        "Cicada Core is rate limiting this client, retry later"
-      ));
-    }
-    CicadaClientState::OtherError(e) => {
-      let disabled = e
-        .downcast_ref::<cicada_client::reqwest::StatusCode>()
-        == Some(&cicada_client::reqwest::StatusCode::FORBIDDEN);
-      return Err(if disabled {
-        e.context("This device is disabled on Cicada Core")
-      } else {
-        e.context("Failed to reach Cicada Core")
-      });
-    }
-  }
-
-  info!(
-    "Not authenticated with Cicada Core, attempting onboarding..."
-  );
-
-  let Some(onboarding_key) = &env.cicada_onboarding_key else {
-    return Err(anyhow!(
-      "Unable to authenticate with Cicada and no CICADA_ONBOARDING_KEY is configured."
-    ));
-  };
-
-  let Some(device_name) = &env.cicada_device_name else {
-    return Err(anyhow!(
-      "Unable to authenticate with Cicada and no CICADA_DEVICE_NAME is configured."
-    ));
-  };
-
-  let onboarding_key =
-    Pkcs8PrivateKey::from_maybe_raw_bytes(onboarding_key)
-      .context("Invalid CICADA_ONBOARDING_KEY")?;
-  let onboarding_client = CicadaClient::builder(
-    env.core_address()?,
-    ClientType::OnboardingKey,
-    &onboarding_key,
-  )
-  .core_public_key(core_public_key(&env.cicada_core_public_key)?)
-  .reqwest(reqwest_client(env)?)
-  .build()
-  .context("Failed to build the onboarding client")?;
-
-  match onboarding_client.write(CreateDevice {
-    name: device_name.to_string(),
-    enabled: true,
-    public_keys: vec![
-      cperiphery_keys(&env.cicada_private_key)?
-        .load()
-        .public
-        .clone()
-        .into_inner(),
-    ],
-    groups: Vec::new(),
-    // Empty inherits the onboarding key's whitelist on Core.
-    cidr_whitelist: env.cicada_device_cidr_whitelist.clone(),
-    // Core applies the onboarding key's device_key_max_age_secs.
-    key_max_age_secs: 0,
-  }) {
-    Ok(_) => {
-      info!(
-        device_name = env.cicada_device_name,
-        "Device onboarded successfully"
-      );
-      Ok(())
-    }
-    // Conflict: the device already exists — a concurrent first
-    // [load] from another thread onboarded it (the caller's
-    // contract asks for one at a time, but the loser of the race
-    // must not fail), or the name is taken by a different key. Not
-    // an error either way: the stored client's requests resolve
-    // which (they authenticate, or 401 again).
-    Err(e)
-      if e.downcast_ref::<cicada_client::reqwest::StatusCode>()
-        == Some(&cicada_client::reqwest::StatusCode::CONFLICT) =>
-    {
-      info!(
-        device_name = env.cicada_device_name,
-        "Device already exists on Cicada Core (onboarded concurrently, or the name is taken)"
-      );
-      Ok(())
-    }
-    Err(e) => Err(e.context("Failed to create device")),
-  }
+  Ok(())
 }

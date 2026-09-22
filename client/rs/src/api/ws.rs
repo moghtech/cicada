@@ -34,6 +34,15 @@ pub const WS_PROTOCOL: u32 = 1;
 /// is not the one core speaks.
 pub const WS_CLOSE_PROTOCOL_MISMATCH: u16 = 4001;
 
+/// Core accepts repeat [WsHello]s (a device refreshing its mount
+/// declaration) at most this often, dropping the rest silently:
+/// each one costs policy and reference resolution. A device
+/// re-declaring several times in a row (an application loading its
+/// config files one after the other) coalesces them and waits this
+/// long between sends.
+pub const HELLO_THROTTLE: std::time::Duration =
+  std::time::Duration::from_secs(5);
+
 /// Maximum size of a single websocket message (and of a single
 /// frame within it), applied by both ends, ie Core's upgrade config
 /// and the device's connector. Anything larger closes the
@@ -81,9 +90,17 @@ pub enum CoreWsFrame {
 pub struct WsHello {
   /// [WS_PROTOCOL] the device speaks. Mismatch closes the socket.
   pub protocol: u32,
-  /// The periphery version, for visibility; skew only warns
-  /// (core / periphery release in lockstep).
+  /// The connecting agent's version, for visibility. For
+  /// Periphery (no `agent`) it is the periphery version, and skew
+  /// against Core warns (core / periphery release in lockstep).
   pub version: String,
+  /// Which agent holds the connection: `None` is Periphery (older
+  /// peripheries send nothing), `cicada_loader` an application
+  /// loading its configuration in-process. A named agent's
+  /// `version` is its crate version, which does not track Core's
+  /// release, so it is reported, not compared.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub agent: Option<String>,
   /// The device's configured mounts, resolved by Core to the
   /// filesystems / environments this connection subscribes to.
   #[serde(default)]
@@ -189,6 +206,12 @@ pub enum MountKind {
   /// Environments exported as a directory holding one file per
   /// secret.
   SecretDir,
+  /// Content an application holds in memory through
+  /// `cicada_loader`: an interpolated file (`mountpoint` is its
+  /// cicada path, `filesystem/path`), or a stack of environments
+  /// loaded as an env file (`filesystem` None, `mountpoint`
+  /// `.env`). Nothing is written to disk.
+  Loader,
 }
 
 /// An invalidation pushed to subscribed devices: something that

@@ -552,6 +552,7 @@ pub(super) async fn recovery_keys_suite() {
     None,
     TEST_IP,
     String::from("9.9.9"),
+    None,
     Vec::new(),
     Interest::default(),
     outbound,

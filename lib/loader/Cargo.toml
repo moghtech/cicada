@@ -1,16 +1,22 @@
 [package]
 name = "cicada_loader"
 description = "Enable apps to load configurations from Cicada"
-version = "0.18.0"
+version = "0.19.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-cicada_client = { workspace = true, features = ["blocking"] }
-mogh_pki.workspace = true
+cicada_client = { workspace = true, features = ["device"] }
 tracing.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 envy.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The `watch` example logs through mogh_logger.
+cicada_client = { workspace = true, features = ["device", "logger"] }
+mogh_logger.workspace = true

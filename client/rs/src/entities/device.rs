@@ -36,10 +36,16 @@ pub struct DeviceRecord {
   /// this Core. Live state, not persisted.
   #[serde(default)]
   pub connected: bool,
-  /// The periphery version the connected device reported.
+  /// The version the connected device's agent reported (the
+  /// periphery version, or the `agent`'s crate version).
   /// Live state, not persisted.
   #[serde(default)]
   pub periphery_version: Option<String>,
+  /// Which agent holds the connection: `None` is Periphery,
+  /// `cicada_loader` an application loading its configuration
+  /// in-process. Live state, not persisted.
+  #[serde(default)]
+  pub agent: Option<String>,
   /// The mounts the connected device declared.
   /// Live state, not persisted.
   #[serde(default)]

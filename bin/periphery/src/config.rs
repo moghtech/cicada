@@ -9,43 +9,11 @@ use cicada_client::{
 };
 use colored::Colorize;
 use mogh_config::ConfigLoader;
-use mogh_pki::{RotatableKeyPair, SpkiPublicKey};
 use mogh_secret_file::maybe_read_item_from_file;
 
 use crate::options::{
   EnvironmentMountOptions, FilesystemMountOptions,
 };
-
-/// Should call in startup to ensure Periphery errors without valid private key.
-pub fn periphery_keys() -> &'static RotatableKeyPair {
-  static PERIPHERY_KEYS: OnceLock<RotatableKeyPair> = OnceLock::new();
-  PERIPHERY_KEYS.get_or_init(|| {
-    RotatableKeyPair::from_private_key_spec(
-      mogh_pki::PkiKind::OneWay,
-      &periphery_config().private_key,
-    )
-    .unwrap()
-  })
-}
-
-/// Panics on a malformed key: called once during startup (see
-/// main.rs) so a config typo fails fast at boot, instead of
-/// panicking later on a request thread mid-retry.
-pub fn core_public_key() -> Option<&'static SpkiPublicKey> {
-  static CORE_PUBLIC_KEY: OnceLock<Option<SpkiPublicKey>> =
-    OnceLock::new();
-  CORE_PUBLIC_KEY
-    .get_or_init(|| {
-      if periphery_config().core_public_key.is_empty() {
-        return None;
-      }
-      Some(
-        SpkiPublicKey::from_spec(&periphery_config().core_public_key)
-          .expect("Invalid core_public_key in periphery config"),
-      )
-    })
-    .as_ref()
-}
 
 /// The configured filesystem specs, empty entries dropped: a blank
 /// line or a trailing `;` in `CICADA_FILESYSTEMS`, or an empty

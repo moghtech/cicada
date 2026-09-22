@@ -109,7 +109,7 @@ run gen-client
 
 ### Running tests
 
-There are four suites, one per part of the project.
+There is a suite per part of the project.
 
 ```bash
 # Core, unit tests plus the database suite, which needs a live Postgres
@@ -118,6 +118,14 @@ DATABASE_URL=postgres://cicada:cicada@localhost:5432/cicada cargo test -p cicada
 # Periphery, unit tests, no services required
 # (a couple of mount tests are #[ignore]d, since they need root)
 cargo test -p cicada_periphery
+
+# Client: the shared device runtime (blocking client), and the async
+# websocket tests against an in-process fake Core
+cargo test -p cicada_client --features device
+cargo test -p cicada_client --features ws
+
+# Application loader (unit tests and doctests)
+cargo test -p cicada_loader --all-targets && cargo test -p cicada_loader --doc
 
 # Web UI, types, formatting, and the vitest suite
 cd ui && npm run typecheck && npm run format:check && npx vitest --run

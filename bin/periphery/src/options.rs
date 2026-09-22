@@ -142,31 +142,10 @@ fn default_sync_interval() -> Duration {
   })
 }
 
-/// Parses durations like `60`, `60s`, `5m`, `2h`, `1d`.
-/// Bare numbers are seconds.
-pub fn parse_duration(input: &str) -> anyhow::Result<Duration> {
-  let input = input.trim();
-  let (value, unit) = match input.find(|c: char| !c.is_ascii_digit())
-  {
-    Some(i) => input.split_at(i),
-    None => (input, "s"),
-  };
-  let value = value
-    .parse::<u64>()
-    .with_context(|| format!("Invalid duration value in {input}"))?;
-  let secs = match unit.trim() {
-    "s" => value,
-    "m" => value * 60,
-    "h" => value * 60 * 60,
-    "d" => value * 60 * 60 * 24,
-    unit => {
-      return Err(anyhow!(
-        "Invalid duration unit '{unit}', expected one of: s, m, h, d"
-      ));
-    }
-  };
-  Ok(Duration::from_secs(secs))
-}
+/// The duration syntax of `sync=`, `default_sync_interval` and
+/// `auto_shutdown` (`60`, `60s`, `5m`, `2h`, `1d`), shared with the
+/// other config fields that take one.
+pub use cicada_client::entities::config::parse_duration;
 
 /// Splits a spec's parameters (everything after the first `|`) into
 /// a `key -> value` map. Entries without a `=` are dropped with a
@@ -824,38 +803,6 @@ mod tests {
       created_at: Default::default(),
       updated_at: Default::default(),
     }]
-  }
-
-  #[test]
-  fn parses_durations() {
-    assert_eq!(
-      parse_duration("60").unwrap(),
-      Duration::from_secs(60)
-    );
-    assert_eq!(
-      parse_duration("90s").unwrap(),
-      Duration::from_secs(90)
-    );
-    assert_eq!(
-      parse_duration("5m").unwrap(),
-      Duration::from_secs(5 * 60)
-    );
-    assert_eq!(
-      parse_duration("2h").unwrap(),
-      Duration::from_secs(2 * 60 * 60)
-    );
-    assert_eq!(
-      parse_duration("1d").unwrap(),
-      Duration::from_secs(24 * 60 * 60)
-    );
-    assert_eq!(
-      parse_duration(" 30 s ").unwrap(),
-      Duration::from_secs(30)
-    );
-    assert!(parse_duration("").is_err());
-    assert!(parse_duration("m").is_err());
-    assert!(parse_duration("5x").is_err());
-    assert!(parse_duration("1.5m").is_err());
   }
 
   #[test]
