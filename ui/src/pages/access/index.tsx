@@ -8,15 +8,13 @@ import OnboardingKeysPage from "./onboarding-keys";
 import PoliciesPage from "./policies";
 import LogsPage from "./logs";
 import LoginProvidersPage from "./login-providers";
-import TrustedIssuersPage from "./trusted-issuers";
 
 type Tab =
+  | "Login"
   | "Users"
   | "Devices"
   | "Onboarding"
   | "Policies"
-  | "Login Providers"
-  | "Trusted Issuers"
   | "Logs";
 
 export default function AccessTabs() {
@@ -29,6 +27,11 @@ export default function AccessTabs() {
     <TabbedPage<Tab>
       storageKey="devices-tab-v1"
       tabs={[
+        {
+          tab: "Login",
+          icon: ICONS.LoginProvider,
+          content: LoginProvidersPage,
+        },
         { tab: "Users", icon: ICONS.User, content: UsersPage },
         { tab: "Devices", icon: ICONS.Device, content: DevicesPage },
         {
@@ -40,20 +43,6 @@ export default function AccessTabs() {
           tab: "Policies",
           icon: ICONS.Policy,
           content: PoliciesPage,
-        },
-        // Both take a super admin (they can mint admins); the tabs
-        // stay in place for every admin so a remembered selection
-        // and the audit log's links always resolve, and the pages
-        // say who may use them.
-        {
-          tab: "Login Providers",
-          icon: ICONS.LoginProvider,
-          content: LoginProvidersPage,
-        },
-        {
-          tab: "Trusted Issuers",
-          icon: ICONS.TrustedIssuer,
-          content: TrustedIssuersPage,
         },
         {
           tab: "Logs",

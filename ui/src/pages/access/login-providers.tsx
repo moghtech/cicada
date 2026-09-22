@@ -1,5 +1,6 @@
-import { LoginProvidersTable } from "mogh_ui";
+import { LoginProvidersTable, TrustedIssuersTable } from "mogh_ui";
 import SuperAdminOnly from "./super-admin-only";
+import { useRead } from "@/lib/hooks";
 
 /** The external login providers (OIDC / Github / Google) users can
  * log in with, managed over the auth api. The table is mogh_ui's:
@@ -9,7 +10,20 @@ import SuperAdminOnly from "./super-admin-only";
 export default function LoginProvidersPage() {
   return (
     <SuperAdminOnly what="login providers">
-      <LoginProvidersTable link={(id) => `/login-providers/${id}`} />
+      <LoginProvidersTable link={(id) => `/login-providers/${id}`} withBorder />
+      <IssuersTable />
     </SuperAdminOnly>
+  );
+}
+
+function IssuersTable() {
+  // Admin only, like the tab: never requested for anyone else.
+  const { data: groups } = useRead("ListGroups", { limit: 0 });
+  return (
+    <TrustedIssuersTable
+      link={(id) => `/trusted-issuers/${id}`}
+      groupOptions={groups?.map((group) => group.name) ?? []}
+      withBorder
+    />
   );
 }

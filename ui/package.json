@@ -24,7 +24,7 @@
     "cicada_client": "file:../client/ts",
     "lucide-react": "^1.47.0",
     "mogh_auth_client": "^4.2.0",
-    "mogh_ui": "^2.1.0",
+    "mogh_ui": "^2.1.1",
     "monaco-editor": "^0.56.0",
     "monaco-yaml": "^5.5.1",
     "react": "^19.3.0",
