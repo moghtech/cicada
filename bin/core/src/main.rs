@@ -77,6 +77,14 @@ async fn app() -> mogh_error::Result<()> {
         .instrument(info_span!("InitializeEncryptionKeys")),
     );
 
+    // Bring the users of the config's workload identity rules in
+    // line with it (rules removed, changed or disabled since the
+    // last start). Never blocks startup.
+    tokio::spawn(
+      crate::auth::trusted_issuer::sync_static_workload_users()
+        .instrument(info_span!("SyncWorkloadUsers")),
+    );
+
     // The loops below run for the process lifetime, and their
     // spans with them: log context only, never exported (a span
     // exports once it closes). They are roots rather than children

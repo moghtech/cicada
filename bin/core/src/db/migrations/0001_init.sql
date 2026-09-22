@@ -184,22 +184,144 @@ CREATE TABLE users (
   -- Source ip whitelist (CIDR ranges / bare ips) enforced on every
   -- login and api call of the user. Empty means all ips allowed.
   cidr_whitelist     TEXT[] NOT NULL DEFAULT '{}',
+  -- Set on the user of a workload identity rule (trusted_issuers
+  -- below): the auth ids of the trusted issuer and of its rule.
+  -- Such a user only ever acts through the short lived tokens its
+  -- workloads get by token exchange, with the groups / admin flag
+  -- of the rule, applied on every exchange. It never holds a login
+  -- credential of its own, which would outlive the rule, and is
+  -- never a super admin.
+  workload_issuer    TEXT,
+  workload_rule      TEXT,
+  -- The subject (`sub`) of the latest token exchanged for the
+  -- user: which repository / run / service account used it last.
+  workload_subject   TEXT NOT NULL DEFAULT '',
   created_at         TIMESTAMPTZ NOT NULL,
-  updated_at         TIMESTAMPTZ NOT NULL
+  updated_at         TIMESTAMPTZ NOT NULL,
+  CONSTRAINT users_workload CHECK (
+    (workload_issuer IS NULL AND workload_rule IS NULL)
+    OR (
+      workload_issuer IS NOT NULL
+      AND workload_rule IS NOT NULL
+      AND NOT super_admin
+      AND password = ''
+      AND passkey IS NULL
+      AND totp_secret = ''
+    )
+  )
 );
 
 CREATE INDEX users_username_trgm
   ON users USING GIN (username gin_trgm_ops);
+-- One user per workload identity rule.
+CREATE UNIQUE INDEX users_workload_rule
+  ON users (workload_issuer, workload_rule)
+  WHERE workload_issuer IS NOT NULL;
 
+-- A user's link to their identity at an external login provider.
+-- External ids are only unique per provider, so the link is keyed
+-- by (provider_id, external_id): the same id issued by another
+-- provider must never find this user.
 CREATE TABLE external_logins (
   id           UUID PRIMARY KEY,
   user_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  -- The login provider's auth id: login_providers.provider_id for
+  -- a stored provider, or the reserved id ('oidc' / 'github' /
+  -- 'google') of one from the Core config. No foreign key for the
+  -- latter's sake; deleting a stored provider deletes its links in
+  -- the same transaction.
+  provider_id  TEXT NOT NULL,
+  -- The provider's kind when the link was made (display only).
   kind         TEXT NOT NULL CHECK (kind IN ('Oidc', 'Github', 'Google')),
   external_id  TEXT NOT NULL,
+  -- What this link mapped onto the user (OIDC group mapping), so
+  -- it can be taken away again, by the next login once the
+  -- provider stops reporting it, by an unlink, or by the
+  -- provider's deletion, without touching what was granted inside
+  -- Cicada or through another link.
+  -- groups: the reported groups this link put into users.groups
+  -- (a reported group the user already held otherwise is not
+  -- recorded, and so never taken away).
+  -- admin: whether the provider's latest report had the user in
+  -- its admin groups, ie. whether users.admin rests on this link.
+  groups       TEXT[] NOT NULL DEFAULT '{}',
+  admin        BOOLEAN NOT NULL DEFAULT FALSE,
   created_at   TIMESTAMPTZ NOT NULL,
   updated_at   TIMESTAMPTZ NOT NULL,
-  UNIQUE (user_id, kind),
-  UNIQUE (kind, external_id)
+  UNIQUE (user_id, provider_id),
+  UNIQUE (provider_id, external_id)
+);
+
+-- External login providers (OIDC / Github / Google) managed over
+-- the auth api by super admins, next to the ones configured in the
+-- Core config (which are never stored here). The auth server owns
+-- the shape of the configuration, so it is stored as it arrives
+-- (config, the kind tagged ExternalLoginProviderConfig json) with
+-- one exception: the client secret is blanked out of the json and
+-- stored envelope encrypted under an encryption key, like every
+-- other provider credential. A provider without a client secret
+-- (a public OIDC client) holds no envelope and no key.
+CREATE TABLE login_providers (
+  id                     UUID PRIMARY KEY,
+  -- The id the auth server generated for the provider: part of its
+  -- login / callback urls and stored on the users' links
+  -- (external_logins.provider_id). Never reused.
+  provider_id            TEXT NOT NULL UNIQUE,
+  name                   TEXT NOT NULL,
+  registration_disabled  BOOLEAN NOT NULL DEFAULT FALSE,
+  config                 JSONB NOT NULL
+    CHECK (config->>'kind' IN ('Oidc', 'Github', 'Google')),
+  -- The auth server's TokenExchangeConfig json: whether tokens the
+  -- provider issues can be exchanged for a Cicada token (RFC 8693).
+  -- '{}' is its default, disabled.
+  token_exchange         JSONB NOT NULL DEFAULT '{}',
+  encryption_key         UUID
+    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  credential_key         TEXT,
+  credential_key_nonce   TEXT,
+  credential_data        TEXT,
+  credential_data_nonce  TEXT,
+  CONSTRAINT login_providers_credential_envelope CHECK (
+    (
+      encryption_key IS NULL
+      AND credential_key IS NULL
+      AND credential_key_nonce IS NULL
+      AND credential_data IS NULL
+      AND credential_data_nonce IS NULL
+    ) OR (
+      encryption_key IS NOT NULL
+      AND credential_key IS NOT NULL
+      AND credential_key_nonce IS NOT NULL
+      AND credential_data IS NOT NULL
+      AND credential_data_nonce IS NOT NULL
+    )
+  ),
+  created_at             TIMESTAMPTZ NOT NULL,
+  updated_at             TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX login_providers_encryption_key
+  ON login_providers(encryption_key)
+  WHERE encryption_key IS NOT NULL;
+
+-- Token issuers trusted for workload identity, managed over the
+-- auth api by super admins, next to the ones configured in the
+-- Core config (which are never stored here). Machines exchange the
+-- token their platform issues them (a CI job's OIDC token, a
+-- Kubernetes service account token) for a short lived Cicada token;
+-- the issuer's rules decide which tokens are accepted, and each
+-- rule acts as its own user (users.workload_issuer / workload_rule).
+-- The auth server owns the shape, so the whole TrustedIssuer is
+-- stored as it arrives. It holds nothing secret: issuer url,
+-- audiences, claim patterns and (public) verification keys.
+CREATE TABLE trusted_issuers (
+  id          UUID PRIMARY KEY,
+  -- The id the auth server generated for the issuer, stored on the
+  -- users of its rules. Never reused.
+  issuer_id   TEXT NOT NULL UNIQUE,
+  config      JSONB NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL
 );
 
 CREATE TABLE api_keys (
@@ -1026,11 +1148,36 @@ CREATE TRIGGER encryption_keys_updated_at
 CREATE TRIGGER key_providers_updated_at
   BEFORE UPDATE ON key_providers
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+-- users.workload_subject is telemetry (which workload used the
+-- user last, rewritten by every token exchange of a rule matched
+-- by many repositories / refs), not a change of the user: like
+-- devices.last_seen_at below, writes touching only it must not
+-- bump updated_at.
+CREATE FUNCTION users_bump_updated_at() RETURNS trigger
+LANGUAGE plpgsql AS
+$$
+BEGIN
+  IF to_jsonb(NEW) - 'updated_at' - 'workload_subject'
+     IS DISTINCT FROM
+     to_jsonb(OLD) - 'updated_at' - 'workload_subject'
+  THEN
+    NEW.updated_at = now();
+  END IF;
+  RETURN NEW;
+END
+$$;
+
 CREATE TRIGGER users_updated_at
   BEFORE UPDATE ON users
-  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+  FOR EACH ROW EXECUTE FUNCTION users_bump_updated_at();
 CREATE TRIGGER external_logins_updated_at
   BEFORE UPDATE ON external_logins
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER login_providers_updated_at
+  BEFORE UPDATE ON login_providers
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER trusted_issuers_updated_at
+  BEFORE UPDATE ON trusted_issuers
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 CREATE TRIGGER api_keys_updated_at
   BEFORE UPDATE ON api_keys

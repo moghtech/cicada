@@ -22,7 +22,10 @@
 //! can carry the api key statically as `<key>:<secret>` (or the
 //! bare `K_.._KS_.._S` concatenation); such static credentials are
 //! cached briefly so polling clients do not pay the bcrypt
-//! verification per request.
+//! verification per request. A Cicada session jwt is accepted
+//! too: the one the auth api hands a user, and the one a
+//! workload gets from the JWT auth method (`auth/jwt/login`, see
+//! [jwt]) or the auth server's token exchange.
 
 use std::{
   collections::HashMap,
@@ -43,6 +46,7 @@ use mogh_auth_server::{
   AuthImpl as _, RequestAuthentication,
   middleware::check_cidr_whitelist, request_ip::RequestIp,
 };
+use mogh_error::AddStatusCode as _;
 use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_rate_limit::WithFailureRateLimit as _;
 use serde::Deserialize;
@@ -62,6 +66,7 @@ use crate::{
   db::query::user::get_user_entity,
 };
 
+mod jwt;
 mod kv;
 
 /// The db-backed KV handler suite, run from `crate::db::tests`'
@@ -86,6 +91,11 @@ pub fn router() -> Router {
     .route(
       "/auth/approle/login",
       axum::routing::post(approle_login).put(approle_login),
+    )
+    // The JWT auth method: workload identity and provider tokens.
+    .route(
+      "/auth/jwt/login",
+      axum::routing::post(jwt::login).put(jwt::login),
     )
     .merge(
       Router::new()
@@ -236,6 +246,21 @@ type TokenCache = HashMap<[u8; 32], Instant>;
 static TOKEN_CACHE: LazyLock<Mutex<TokenCache>> =
   LazyLock::new(Default::default);
 
+/// What the presented `X-Vault-Token` is, for the token self
+/// endpoints (lookup / renew / revoke).
+#[derive(Clone)]
+enum VaultSession {
+  /// A static api key credential: no lease.
+  Static,
+  /// A short lived api token (AppRole login): renewable, revocable.
+  ApiToken(TokenSession),
+  /// A Cicada session jwt: expires, neither renewable nor
+  /// revocable (a new one comes from logging in again).
+  Jwt {
+    expires: chrono::DateTime<chrono::Utc>,
+  },
+}
+
 async fn authenticate(
   RequestIp(ip): RequestIp,
   mut req: Request,
@@ -244,9 +269,7 @@ async fn authenticate(
   match client_for_request(req.headers(), ip).await {
     Ok((client, session)) => {
       req.extensions_mut().insert(client);
-      if let Some(session) = session {
-        req.extensions_mut().insert(session);
-      }
+      req.extensions_mut().insert(session);
       next.run(req).await
     }
     Err(e) => {
@@ -268,7 +291,7 @@ async fn authenticate(
 async fn client_for_request(
   headers: &HeaderMap,
   ip: IpAddr,
-) -> mogh_error::Result<(Client, Option<TokenSession>)> {
+) -> mogh_error::Result<(Client, VaultSession)> {
   let token = headers
     .get("x-vault-token")
     .context("Missing X-Vault-Token")?
@@ -283,7 +306,33 @@ async fn client_for_request(
   if token.starts_with(TOKEN_PREFIX) && !token.contains(':') {
     let (client, session) =
       resolve_api_token(token, ip, true).await?;
-    return Ok((client, Some(session)));
+    return Ok((client, VaultSession::ApiToken(session)));
+  }
+
+  // A Cicada session jwt (an HMAC check and one user lookup, no
+  // bcrypt, so not rate limited either): everything the request
+  // apis check for a jwt, ie the user's whitelist and `enabled`.
+  if looks_like_jwt(token) {
+    // The expiry for lookup-self; the request apis' own jwt path
+    // below verifies the token again (a second HMAC, cheap) so the
+    // user, whitelist and `enabled` checks stay in one place.
+    let expires = CicadaAuthImpl
+      .jwt_provider()
+      .decode_claims(token)
+      .ok()
+      .and_then(|claims| {
+        chrono::DateTime::from_timestamp(claims.exp as i64, 0)
+      })
+      .context("Invalid client credentials")
+      .status_code(StatusCode::UNAUTHORIZED)?;
+    let Authenticated { client, .. } = get_client_from_auth(
+      RequestAuthentication::Jwt(token.to_string()),
+      ip,
+      true,
+      headers,
+    )
+    .await?;
+    return Ok((client, VaultSession::Jwt { expires }));
   }
 
   // Static api key credentials: a cache miss pays a bcrypt
@@ -296,7 +345,17 @@ async fn client_for_request(
       &ip,
     )
     .await
-    .map(|client| (client, None))
+    .map(|client| (client, VaultSession::Static))
+}
+
+/// Three base64url segments: a jwt, never an api key (`K_..`,
+/// `S_..`) or a `key:secret` pair.
+fn looks_like_jwt(token: &str) -> bool {
+  !token.contains(':')
+    && token.split('.').count() == 3
+    && token.bytes().all(|byte| {
+      byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)
+    })
 }
 
 /// The `<key>:<secret>` (or bare `K_.._KS_.._S`) api key
@@ -582,16 +641,25 @@ fn increment_seconds(
 /// increment given), capped at its hard max — after which the
 /// client re-authenticates through AppRole login.
 async fn renew_self(
-  session: Option<Extension<TokenSession>>,
+  Extension(session): Extension<VaultSession>,
   headers: HeaderMap,
   body: axum::body::Bytes,
 ) -> Result<Response, VaultError> {
-  let Some(Extension(session)) = session else {
-    return Err(VaultError::bad_request(
-      "lease is not renewable: static api key credentials have no \
-       lease (log in through auth/approle/login for a renewable \
-       token)",
-    ));
+  let session = match session {
+    VaultSession::ApiToken(session) => session,
+    VaultSession::Static => {
+      return Err(VaultError::bad_request(
+        "lease is not renewable: static api key credentials have \
+         no lease (log in through auth/approle/login for a \
+         renewable token)",
+      ));
+    }
+    VaultSession::Jwt { .. } => {
+      return Err(VaultError::bad_request(
+        "lease is not renewable: a session token lives for its \
+         ttl (log in again for a new one)",
+      ));
+    }
   };
   // Bytes, not Json: Vault clients do not send a json content
   // type header, and `bao token renew` sends no body at all.
@@ -617,12 +685,20 @@ async fn renew_self(
 
 /// Revokes the presented token immediately.
 async fn revoke_self(
-  session: Option<Extension<TokenSession>>,
+  Extension(session): Extension<VaultSession>,
 ) -> Result<Response, VaultError> {
-  let Some(Extension(session)) = session else {
-    return Err(VaultError::bad_request(
-      "static api key credentials have no token to revoke",
-    ));
+  let session = match session {
+    VaultSession::ApiToken(session) => session,
+    VaultSession::Static => {
+      return Err(VaultError::bad_request(
+        "static api key credentials have no token to revoke",
+      ));
+    }
+    VaultSession::Jwt { .. } => {
+      return Err(VaultError::bad_request(
+        "a session token cannot be revoked: it expires with its ttl",
+      ));
+    }
   };
   revoke_api_token(&session).await?;
   Ok(StatusCode::NO_CONTENT.into_response())
@@ -630,32 +706,56 @@ async fn revoke_self(
 
 /// Token self lookup, used by clients to validate credentials on
 /// startup (including cicada's own Vault secret provider probe).
-/// Short lived tokens report their real ttl; static api key
-/// credentials report a non-expiring token.
+/// Short lived tokens and session jwts report their real ttl;
+/// static api key credentials report a non-expiring token.
 async fn lookup_self(
   Extension(client): Extension<Client>,
-  session: Option<Extension<TokenSession>>,
+  Extension(session): Extension<VaultSession>,
   headers: HeaderMap,
 ) -> Result<Response, VaultError> {
   let user = client.as_user().map_err(VaultError::from)?;
-  let (id, ttl, expire_time, renewable) = match session {
-    Some(Extension(session)) => (
+  let expire_time = |expires: chrono::DateTime<chrono::Utc>| {
+    json!(
+      expires.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+    )
+  };
+  let (id, ttl, expire_time, renewable, display_name) = match session
+  {
+    VaultSession::ApiToken(session) => (
       presented_token(&headers),
       session.ttl_seconds(),
-      json!(
-        session
-          .expires
-          .to_rfc3339_opts(chrono::SecondsFormat::Micros, true,)
-      ),
+      expire_time(session.expires),
       true,
+      format!("cicada-api-key ({})", user.username),
     ),
-    None => (String::new(), 0, json!(null), false),
+    VaultSession::Jwt { expires } => (
+      presented_token(&headers),
+      (expires - chrono::Utc::now()).num_seconds().max(0),
+      expire_time(expires),
+      false,
+      format!(
+        "{} ({})",
+        if user.workload.is_some() {
+          "cicada-jwt-workload"
+        } else {
+          "cicada-jwt"
+        },
+        user.username
+      ),
+    ),
+    VaultSession::Static => (
+      String::new(),
+      0,
+      json!(null),
+      false,
+      format!("cicada-api-key ({})", user.username),
+    ),
   };
   Ok(respond(json!({
     "accessor": "",
     "creation_time": 0,
     "creation_ttl": 0,
-    "display_name": format!("cicada-api-key ({})", user.username),
+    "display_name": display_name,
     "entity_id": user.id.0,
     "expire_time": expire_time,
     "explicit_max_ttl": 0,
@@ -798,7 +898,7 @@ mod test_suite {
     assert!(!cached());
     let (client, session) = resolve(TEST_IP).await.unwrap();
     assert!(matches!(client, Client::User(u) if u.id.0 == user.id.0));
-    assert!(session.is_none());
+    assert!(matches!(session, VaultSession::Static));
     assert!(cached());
     // ...then the cached path.
     assert!(resolve(TEST_IP).await.is_ok());
@@ -911,5 +1011,128 @@ mod test_suite {
         "rate limited ip, valid credentials",
       );
     }
+
+    // ==== session jwts ====
+
+    // A Cicada session jwt is a token too: the user's whitelist
+    // and `enabled` apply, and the session reports its expiry
+    // (no lease to renew or revoke).
+    use mogh_auth_server::AuthImpl as _;
+    let jwt_header = |jwt: &str| {
+      let mut headers = HeaderMap::new();
+      headers
+        .insert("x-vault-token", HeaderValue::from_str(jwt).unwrap());
+      headers
+    };
+    let jwt = crate::auth::CicadaAuthImpl
+      .jwt_provider()
+      .encode_sub(&user.id.0)
+      .unwrap()
+      .jwt;
+    assert!(looks_like_jwt(&jwt));
+    assert!(!looks_like_jwt(&token));
+    assert!(!looks_like_jwt("K_abc_KS_def_S"));
+    let headers = jwt_header(&jwt);
+    let (client, session) =
+      client_for_request(&headers, TEST_IP).await.unwrap();
+    assert!(matches!(client, Client::User(u) if u.id.0 == user.id.0));
+    let VaultSession::Jwt { expires } = session else {
+      panic!("a jwt session");
+    };
+    assert!(expires > chrono::Utc::now());
+    set_user(vec![String::from("203.0.113.0/24")])
+      .await
+      .unwrap();
+    refused(
+      client_for_request(&headers, TEST_IP).await,
+      StatusCode::FORBIDDEN,
+      "jwt, outside user whitelist",
+    );
+    set_user(Vec::new()).await.unwrap();
+    query::user::update_user(UpdateUser {
+      id: user.id.clone(),
+      username: None,
+      enabled: Some(false),
+      groups: None,
+      admin: None,
+      super_admin: None,
+      cidr_whitelist: None,
+    })
+    .await
+    .unwrap();
+    refused(
+      client_for_request(&headers, TEST_IP).await,
+      StatusCode::UNAUTHORIZED,
+      "jwt, user disabled",
+    );
+    // A forged one is refused (cheaply: no bcrypt, no lookup).
+    let forged = mogh_auth_server::provider::jwt::JwtProvider::new(
+      b"other", 60_000,
+    )
+    .encode_sub(&user.id.0)
+    .unwrap()
+    .jwt;
+    refused(
+      client_for_request(&jwt_header(&forged), TEST_IP).await,
+      StatusCode::UNAUTHORIZED,
+      "forged jwt",
+    );
+    // A workload user's exchanged token is a session jwt, which is
+    // how workloads reach the Vault api at all (they hold no api
+    // key). It says so in the token lookup.
+    let (workload, _) = query::user::get_or_create_workload_user(
+      query::user::WorkloadUser {
+        issuer_id: String::from("vault-suite-ci"),
+        rule_id: String::from("reader"),
+        rule_name: String::from("Vault Reader"),
+        groups: vec![String::from("readers")],
+        admin: false,
+        subject: String::from("repo:org/app"),
+      },
+    )
+    .await
+    .unwrap();
+    let jwt = crate::auth::CicadaAuthImpl
+      .jwt_provider()
+      .encode_sub(&workload.id.0)
+      .unwrap()
+      .jwt;
+    let headers = jwt_header(&jwt);
+    let (client, session) =
+      client_for_request(&headers, TEST_IP).await.unwrap();
+    let Ok(response) = lookup_self(
+      Extension(client),
+      Extension(session),
+      headers.clone(),
+    )
+    .await
+    else {
+      panic!("lookup-self with a jwt")
+    };
+    let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+      .await
+      .unwrap();
+    let body: serde_json::Value =
+      serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+      body["data"]["display_name"],
+      "cicada-jwt-workload (workload-vault-reader)"
+    );
+    assert_eq!(body["data"]["renewable"], false);
+    assert!(body["data"]["ttl"].as_i64().unwrap() > 0);
+    assert_eq!(body["data"]["id"], jwt);
+    // Neither renewable nor revocable.
+    let (_, session) =
+      client_for_request(&headers, TEST_IP).await.unwrap();
+    let renewed = renew_self(
+      Extension(session.clone()),
+      headers.clone(),
+      axum::body::Bytes::new(),
+    )
+    .await;
+    assert!(renewed.is_err());
+    assert!(revoke_self(Extension(session)).await.is_err());
+    // Leave no rule-less workload user for the later suites.
+    query::user::delete_user(workload.id).await.unwrap();
   }
 }

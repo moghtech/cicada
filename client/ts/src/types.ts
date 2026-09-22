@@ -1268,23 +1268,77 @@ export interface ExternalLoginRecord {
 	/** The user which this method logs in */
 	user: UserId;
 	/**
-	 * The type of login.
+	 * The auth id of the login provider the user is linked to: the
+	 * `provider_id` of a stored
+	 * [LoginProviderRecord](crate::entities::login_provider::LoginProviderRecord),
+	 * or the reserved id (`oidc` / `github` / `google`) of a
+	 * provider from the Core config. This is the id the auth api's
+	 * `UnlinkExternalLogin` takes.
+	 */
+	provider_id: string;
+	/**
+	 * The kind of the provider when the login was linked.
 	 * - **Oidc**
 	 * - **Github**
 	 * - **Google**
 	 */
 	kind: ExternalLoginKind;
 	/**
-	 * The login method external id.
+	 * The user's id at the provider. Only unique per provider.
 	 * - **Oidc**: The OIDC user subject identifier
 	 * - **Github**: The Github user id
 	 * - **Google**: The Google user id
 	 */
 	external_id: string;
+	/**
+	 * The groups this login mapped onto the user (OIDC group
+	 * mapping): the groups the provider reported which the user did
+	 * not already hold otherwise. They are part of the user's
+	 * `groups` until the provider stops reporting them, the login
+	 * is unlinked, or its provider is deleted.
+	 */
+	groups: string[];
+	/**
+	 * Whether the provider had the user in its admin groups on the
+	 * latest login. The user's admin flag then rests on this login:
+	 * it is taken away with it (unlink, provider deletion), unless
+	 * another login says the same or the user is a super admin.
+	 */
+	admin: boolean;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
 	updated_at: Iso8601Timestamp;
+}
+
+/**
+ * Marks the user of a workload identity rule: machines (CI jobs,
+ * Kubernetes service accounts, ...) whose platform token matches
+ * the rule exchange it for a short lived Cicada token at
+ * `POST /auth/token`, and act as this user.
+ * 
+ * There is one such user per rule, created on the rule's first
+ * use and deleted with the rule. Its `groups` and `admin` flag
+ * are the rule's, applied on every exchange, and cannot be edited
+ * on the user. It holds no login credential of its own (no
+ * password, 2FA, api keys or linked logins), and is never a super
+ * admin. Disabling the user refuses the tokens it was issued, its
+ * `cidr_whitelist` restricts where its workloads may come from.
+ */
+export interface UserWorkload {
+	/**
+	 * The auth id of the trusted issuer the rule belongs to: a
+	 * stored one's (see the auth api's `ListTrustedIssuers`), or the
+	 * `id` of one from the Core config (`trusted_issuers`).
+	 */
+	issuer_id: string;
+	/** The id of the rule within the issuer. */
+	rule_id: string;
+	/**
+	 * The subject (`sub`) of the latest token exchanged for the
+	 * user: which repository / run / service account used it last.
+	 */
+	last_subject: string;
 }
 
 /** Users queryable from the API */
@@ -1327,6 +1381,11 @@ export interface UserEntity {
 	 * Empty means all ips allowed.
 	 */
 	cidr_whitelist?: string[];
+	/**
+	 * Set on the user of a workload identity rule, null on every
+	 * other user. See [UserWorkload].
+	 */
+	workload?: UserWorkload;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -1855,6 +1914,74 @@ export type ListGroupsResponse = GroupEntity[];
 /** Response for [ListKeyProviders]. */
 export type ListKeyProvidersResponse = KeyProviderRecord[];
 
+export type LoginProviderId = string;
+
+/**
+ * An external login provider (OIDC / Github / Google) stored on
+ * the database, as Cicada sees it: its identity, status and the
+ * encryption key its client secret rests under.
+ * 
+ * The providers themselves — name, configuration, client secret —
+ * are managed by super admins over the auth api
+ * (`/auth/manage/{List, Create, Update, Delete}ExternalLoginProvider`),
+ * which owns the shape of their configuration; any number can
+ * exist next to the ones from the Core config (`oidc`,
+ * `github_oauth`, `google_oauth`), which are never stored and do
+ * not appear here.
+ * 
+ * The client secret is stored like every other provider
+ * credential: envelope encrypted under an encryption key (the
+ * instance default key when the provider is created), write-only
+ * over the api. Move it to another key with
+ * [UpdateLoginProviderEncryptionKey](crate::api::write::UpdateLoginProviderEncryptionKey).
+ */
+export interface LoginProviderRecord {
+	/** The unique login provider id */
+	id: LoginProviderId;
+	/**
+	 * The id of the provider on the auth api: the one its login /
+	 * callback urls (`/auth/external/{provider_id}/login`) and the
+	 * `ExternalLoginProvider` management requests use, and the one
+	 * stored on the users' external logins.
+	 */
+	provider_id: string;
+	/** The display name, eg. shown on the login button. */
+	name: string;
+	/**
+	 * The kind of login provider.
+	 * - **Oidc**
+	 * - **Github**
+	 * - **Google**
+	 */
+	kind: ExternalLoginKind;
+	/** Whether users can log in with the provider. */
+	enabled: boolean;
+	/** Whether new user registration using the provider is disabled. */
+	registration_disabled: boolean;
+	/**
+	 * Whether tokens issued by the provider can be exchanged for a
+	 * Cicada token at `POST /auth/token` (RFC 8693 Token Exchange).
+	 */
+	token_exchange: boolean;
+	/**
+	 * Whether a client secret is stored (encrypted) on the
+	 * database. The secret itself is write-only and never returned.
+	 */
+	secret_set: boolean;
+	/**
+	 * The encryption key the client secret is encrypted under.
+	 * Null when the provider has no client secret.
+	 */
+	encryption_key?: EncryptionKeyId;
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [ListLoginProviders]. */
+export type ListLoginProvidersResponse = LoginProviderRecord[];
+
 export type LogId = string;
 
 /** The audited operation classes. */
@@ -1916,6 +2043,8 @@ export enum LogTargetKind {
 	SecretMapping = "SecretMapping",
 	FilesystemProvider = "FilesystemProvider",
 	KeyProvider = "KeyProvider",
+	LoginProvider = "LoginProvider",
+	TrustedIssuer = "TrustedIssuer",
 	EncryptionKey = "EncryptionKey",
 	Checkpoint = "Checkpoint",
 	Policy = "Policy",
@@ -2094,6 +2223,11 @@ export interface UserListItem {
 	 * Empty means all ips allowed.
 	 */
 	cidr_whitelist?: string[];
+	/**
+	 * Set on the user of a workload identity rule, null on every
+	 * other user. See [UserWorkload].
+	 */
+	workload?: UserWorkload;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -2151,6 +2285,9 @@ export type RotateFilesystemProviderEnvelopeKeyResponse = FilesystemProviderReco
 /** Response for [RotateKeyProviderEnvelopeKey]. */
 export type RotateKeyProviderEnvelopeKeyResponse = KeyProviderRecord;
 
+/** Response for [RotateLoginProviderEnvelopeKey]. */
+export type RotateLoginProviderEnvelopeKeyResponse = LoginProviderRecord;
+
 /** Response for [RotateNodeEnvelopeKey]. */
 export type RotateNodeEnvelopeKeyResponse = NodeEntity;
 
@@ -2159,6 +2296,16 @@ export type RotateSecretEnvelopeKeyResponse = SecretEntity;
 
 /** Response for [RotateSecretProviderEnvelopeKey]. */
 export type RotateSecretProviderEnvelopeKeyResponse = SecretProviderRecord;
+
+/**
+ * The id of a token issuer trusted for workload identity, as
+ * stored on the database. There is no Cicada entity behind it:
+ * the issuers are managed, and listed, over the auth api
+ * (`/auth/manage/ListTrustedIssuers`, whose items carry the auth
+ * server's own `id`). This one names the stored issuer in the
+ * audit log.
+ */
+export type TrustedIssuerId = string;
 
 /** Response for [UpdateApiKey]. */
 export type UpdateApiKeyResponse = ApiKeyRecord;
@@ -2192,6 +2339,9 @@ export type UpdateKeyProviderEncryptionKeyResponse = KeyProviderRecord;
 
 /** Response for [UpdateKeyProvider]. */
 export type UpdateKeyProviderResponse = KeyProviderRecord;
+
+/** Response for [UpdateLoginProviderEncryptionKey]. */
+export type UpdateLoginProviderEncryptionKeyResponse = LoginProviderRecord;
 
 /** Response for [UpdateNodeDataBytes]. */
 export type UpdateNodeDataBytesResponse = NodeEntity;
@@ -3968,6 +4118,11 @@ export interface GetEncryptionKeyUsageResponse {
 	 * this key (as their bootstrap key).
 	 */
 	key_providers: KeyProviderRecord[];
+	/**
+	 * Login providers whose client secret is encrypted with this
+	 * key.
+	 */
+	login_providers: LoginProviderRecord[];
 }
 
 /**
@@ -4801,6 +4956,20 @@ export interface ListKeyProviders {
 }
 
 /**
+ * List the external login providers stored on the database, in
+ * creation order: their identity, status and the encryption key
+ * their client secret rests under. Admin only.
+ * 
+ * The providers' configuration is managed (and listed, by super
+ * admins) over the auth api: `provider_id` joins a record with
+ * the auth api's `ListExternalLoginProviders` item. Providers
+ * from the Core config are not stored and do not appear here.
+ * Response: [ListLoginProvidersResponse].
+ */
+export interface ListLoginProviders {
+}
+
+/**
  * The sortable [crate::api::read::ListLogs] columns. The
  * serialized variant names double as the UI table's column ids.
  */
@@ -5604,6 +5773,11 @@ export interface RotateEncryptionKeyResponse {
 	 * key when nonzero.
 	 */
 	key_providers: number;
+	/**
+	 * Number of login provider client secrets moved to the target
+	 * key.
+	 */
+	login_providers: number;
 }
 
 /**
@@ -5636,6 +5810,22 @@ export interface RotateFilesystemProviderEnvelopeKey {
 export interface RotateKeyProviderEnvelopeKey {
 	/** The key provider ID */
 	id: KeyProviderId;
+}
+
+/**
+ * Re-encrypt a login provider's stored client secret with a
+ * freshly generated envelope key. No-op for providers without a
+ * client secret. Super admin only.
+ * 
+ * Compare-and-swap on the secret it read: an update of the
+ * provider storing a fresh client secret in between makes this
+ * fail with 409 rather than reverting it.
+ * Just retry in this case.
+ * Response: [RotateLoginProviderEnvelopeKeyResponse].
+ */
+export interface RotateLoginProviderEnvelopeKey {
+	/** The login provider ID */
+	id: LoginProviderId;
 }
 
 /** Rotate a filesystem node's envelope encryption key. Response: [RotateNodeEnvelopeKeyResponse]. */
@@ -6322,6 +6512,26 @@ export interface UpdateKeyProviderEncryptionKey {
 	encryption_key: EncryptionKeyId;
 }
 
+/**
+ * Move a login provider's stored client secret to another
+ * encryption key, by re-encrypting its envelope key with the new
+ * master key. No-op for providers without a client secret.
+ * Super admin only, like the providers' management over the auth
+ * api.
+ * 
+ * Compare-and-swap on the secret it read: an update of the
+ * provider storing a fresh client secret in between makes this
+ * fail with 409 rather than reverting it.
+ * Just retry in this case.
+ * Response: [UpdateLoginProviderEncryptionKeyResponse].
+ */
+export interface UpdateLoginProviderEncryptionKey {
+	/** The login provider ID */
+	id: LoginProviderId;
+	/** The new encryption key ID */
+	encryption_key: EncryptionKeyId;
+}
+
 /** Update a filesystem node. Response: [UpdateNodeResponse]. */
 export interface UpdateNode {
 	/** The node id */
@@ -6725,6 +6935,11 @@ export interface UserRecord {
 	 * Empty means all ips allowed.
 	 */
 	cidr_whitelist?: string[];
+	/**
+	 * Set on the user of a workload identity rule, null on every
+	 * other user. See [UserWorkload].
+	 */
+	workload?: UserWorkload;
 	/** Created at as ISO8601 timestamp. */
 	created_at: Iso8601Timestamp;
 	/** Updated at as ISO8601 timestamp. */
@@ -6813,6 +7028,7 @@ export type ReadRequest =
 	| { type: "ListKeyProviders", params: ListKeyProviders }
 	| { type: "ListArchivedKeyProviders", params: ListArchivedKeyProviders }
 	| { type: "GetKeyProvider", params: GetKeyProvider }
+	| { type: "ListLoginProviders", params: ListLoginProviders }
 	| { type: "ListEncryptionKeys", params: ListEncryptionKeys }
 	| { type: "ListArchivedEncryptionKeys", params: ListArchivedEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
@@ -6968,6 +7184,8 @@ export type WriteRequest =
 	| { type: "BatchDeleteKeyProviders", params: BatchDeleteKeyProviders }
 	| { type: "RestoreKeyProvider", params: RestoreKeyProvider }
 	| { type: "BatchRestoreKeyProviders", params: BatchRestoreKeyProviders }
+	| { type: "UpdateLoginProviderEncryptionKey", params: UpdateLoginProviderEncryptionKey }
+	| { type: "RotateLoginProviderEnvelopeKey", params: RotateLoginProviderEnvelopeKey }
 	| { type: "CreateEncryptionKey", params: CreateEncryptionKey }
 	| { type: "UpdateEncryptionKey", params: UpdateEncryptionKey }
 	| { type: "InitializeEncryptionKey", params: InitializeEncryptionKey }

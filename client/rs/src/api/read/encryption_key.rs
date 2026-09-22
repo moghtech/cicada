@@ -13,6 +13,7 @@ use crate::{
     filesystem::FilesystemRecord,
     filesystem_provider::FilesystemProviderRecord,
     key_provider::{KeyProviderId, KeyProviderRecord},
+    login_provider::LoginProviderRecord,
     node::NodeListItem,
     secret::SecretListItem,
     secret_provider::SecretProviderRecord,
@@ -197,4 +198,7 @@ pub struct GetEncryptionKeyUsageResponse {
   /// Key providers whose inline KMS credential is encrypted with
   /// this key (as their bootstrap key).
   pub key_providers: Vec<KeyProviderRecord>,
+  /// Login providers whose client secret is encrypted with this
+  /// key.
+  pub login_providers: Vec<LoginProviderRecord>,
 }

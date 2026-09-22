@@ -198,6 +198,8 @@ pub enum LogTargetKind {
   SecretMapping,
   FilesystemProvider,
   KeyProvider,
+  LoginProvider,
+  TrustedIssuer,
   EncryptionKey,
   Checkpoint,
   Policy,
@@ -216,11 +218,12 @@ impl LogTargetKind {
       encryption_key::EncryptionKeyId, environment::EnvironmentId,
       filesystem::FilesystemId,
       filesystem_provider::FilesystemProviderId,
-      key_provider::KeyProviderId, node::NodeId,
-      onboarding_key::OnboardingKeyId, policy::PolicyId,
-      recovery_key::RecoveryKeyId, secret::SecretId,
-      secret_mapping::SecretMappingId,
-      secret_provider::SecretProviderId, user::UserId,
+      key_provider::KeyProviderId, login_provider::LoginProviderId,
+      node::NodeId, onboarding_key::OnboardingKeyId,
+      policy::PolicyId, recovery_key::RecoveryKeyId,
+      secret::SecretId, secret_mapping::SecretMappingId,
+      secret_provider::SecretProviderId,
+      trusted_issuer::TrustedIssuerId, user::UserId,
     };
     match self {
       LogTargetKind::Filesystem => Some(FilesystemId::PREFIX),
@@ -233,6 +236,8 @@ impl LogTargetKind {
         Some(FilesystemProviderId::PREFIX)
       }
       LogTargetKind::KeyProvider => Some(KeyProviderId::PREFIX),
+      LogTargetKind::LoginProvider => Some(LoginProviderId::PREFIX),
+      LogTargetKind::TrustedIssuer => Some(TrustedIssuerId::PREFIX),
       LogTargetKind::EncryptionKey => Some(EncryptionKeyId::PREFIX),
       LogTargetKind::Checkpoint => Some(CheckpointId::PREFIX),
       LogTargetKind::Policy => Some(PolicyId::PREFIX),

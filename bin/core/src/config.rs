@@ -5,7 +5,9 @@ use cicada_client::entities::config::{
   logger::LogConfig,
 };
 use colored::Colorize as _;
-use mogh_auth_client::config::{NamedOauthConfig, OidcConfig};
+use mogh_auth_client::config::{
+  NamedOauthConfig, OidcConfig, TokenExchangeConfig,
+};
 use mogh_config::ConfigLoader;
 use mogh_error::anyhow::Context as _;
 use mogh_pki::RotatableKeyPair;
@@ -142,6 +144,18 @@ pub fn core_config() -> &'static CoreConfig {
         auto_redirect: env
           .cicada_oidc_auto_redirect
           .unwrap_or(config.oidc.auto_redirect),
+        additional_scopes: env
+          .cicada_oidc_additional_scopes
+          .unwrap_or(config.oidc.additional_scopes),
+        groups_claim: env
+          .cicada_oidc_groups_claim
+          .unwrap_or(config.oidc.groups_claim),
+        allowed_groups: env
+          .cicada_oidc_allowed_groups
+          .unwrap_or(config.oidc.allowed_groups),
+        admin_groups: env
+          .cicada_oidc_admin_groups
+          .unwrap_or(config.oidc.admin_groups),
       },
       github_oauth: NamedOauthConfig {
         enabled: env
@@ -165,6 +179,35 @@ pub fn core_config() -> &'static CoreConfig {
           .cicada_google_oauth_client_secret
           .unwrap_or(config.google_oauth.client_secret),
       },
+      oidc_token_exchange: TokenExchangeConfig {
+        enabled: env
+          .cicada_oidc_token_exchange_enabled
+          .unwrap_or(config.oidc_token_exchange.enabled),
+        audiences: env
+          .cicada_oidc_token_exchange_audiences
+          .unwrap_or(config.oidc_token_exchange.audiences),
+        max_token_age_secs: env
+          .cicada_oidc_token_exchange_max_token_age_secs
+          .unwrap_or(config.oidc_token_exchange.max_token_age_secs),
+      },
+      google_oauth_token_exchange: TokenExchangeConfig {
+        enabled: env
+          .cicada_google_oauth_token_exchange_enabled
+          .unwrap_or(config.google_oauth_token_exchange.enabled),
+        audiences: env
+          .cicada_google_oauth_token_exchange_audiences
+          .unwrap_or(config.google_oauth_token_exchange.audiences),
+        max_token_age_secs: env
+          .cicada_google_oauth_token_exchange_max_token_age_secs
+          .unwrap_or(
+            config.google_oauth_token_exchange.max_token_age_secs,
+          ),
+      },
+      // Config file only: the rules don't fit environment variables.
+      trusted_issuers: config.trusted_issuers,
+      reauthentication_window_seconds: env
+        .cicada_reauthentication_window_seconds
+        .unwrap_or(config.reauthentication_window_seconds),
       auth_rate_limit_disabled: env
         .cicada_auth_rate_limit_disabled
         .unwrap_or(config.auth_rate_limit_disabled),

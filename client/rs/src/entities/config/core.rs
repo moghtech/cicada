@@ -1,7 +1,8 @@
 use std::{path::PathBuf, sync::OnceLock};
 
 use mogh_auth_client::config::{
-  NamedOauthConfig, OidcConfig, empty_or_redacted,
+  NamedOauthConfig, OidcConfig, TokenExchangeConfig, TrustedIssuer,
+  empty_or_redacted,
 };
 use serde::Deserialize;
 
@@ -92,6 +93,8 @@ pub struct Env {
   pub cicada_local_auth: Option<bool>,
   /// Override `disable_user_registration`
   pub cicada_disable_user_registration: Option<bool>,
+  /// Override `reauthentication_window_seconds`
+  pub cicada_reauthentication_window_seconds: Option<u64>,
   /// Override `enable_new_users`
   pub cicada_enable_new_users: Option<bool>,
   /// Override `lock_login_credentials_for`
@@ -119,6 +122,20 @@ pub struct Env {
   pub cicada_oidc_additional_audiences_file: Option<PathBuf>,
   /// Override `oidc_auto_redirect`
   pub cicada_oidc_auto_redirect: Option<bool>,
+  /// Override `oidc_additional_scopes`
+  pub cicada_oidc_additional_scopes: Option<Vec<String>>,
+  /// Override `oidc_groups_claim`
+  pub cicada_oidc_groups_claim: Option<String>,
+  /// Override `oidc_allowed_groups`
+  pub cicada_oidc_allowed_groups: Option<Vec<String>>,
+  /// Override `oidc_admin_groups`
+  pub cicada_oidc_admin_groups: Option<Vec<String>>,
+  /// Override `oidc_token_exchange.enabled`
+  pub cicada_oidc_token_exchange_enabled: Option<bool>,
+  /// Override `oidc_token_exchange.audiences`
+  pub cicada_oidc_token_exchange_audiences: Option<Vec<String>>,
+  /// Override `oidc_token_exchange.max_token_age_secs`
+  pub cicada_oidc_token_exchange_max_token_age_secs: Option<u64>,
 
   /// Override `github_oauth.enabled`
   pub cicada_github_oauth_enabled: Option<bool>,
@@ -149,6 +166,14 @@ pub struct Env {
   /// Override `google_oauth.secret` from file
   #[serde(alias = "cicada_google_oauth_secret_file")]
   pub cicada_google_oauth_client_secret_file: Option<PathBuf>,
+  /// Override `google_oauth_token_exchange.enabled`
+  pub cicada_google_oauth_token_exchange_enabled: Option<bool>,
+  /// Override `google_oauth_token_exchange.audiences`
+  pub cicada_google_oauth_token_exchange_audiences:
+    Option<Vec<String>>,
+  /// Override `google_oauth_token_exchange.max_token_age_secs`
+  pub cicada_google_oauth_token_exchange_max_token_age_secs:
+    Option<u64>,
 
   /// Override `auth_rate_limit_disabled`
   pub cicada_auth_rate_limit_disabled: Option<bool>,
@@ -314,6 +339,44 @@ pub struct CoreConfig {
   #[serde(default)]
   pub google_oauth: NamedOauthConfig,
 
+  /// Let tokens issued by the OIDC provider (`oidc`) be exchanged
+  /// for a Cicada token at `POST /auth/token` (RFC 8693 Token
+  /// Exchange), without sending the user through the browser.
+  /// The user must have logged in with the provider once.
+  /// Default: disabled.
+  #[serde(default)]
+  pub oidc_token_exchange: TokenExchangeConfig,
+
+  /// [Self::oidc_token_exchange] for the Google provider
+  /// (`google_oauth`). Github issues no signed tokens to exchange.
+  /// Default: disabled.
+  #[serde(default)]
+  pub google_oauth_token_exchange: TokenExchangeConfig,
+
+  /// Token issuers trusted for workload identity: machines (CI
+  /// jobs, Kubernetes service accounts, ...) exchange the token
+  /// their platform issues them for a short lived Cicada token at
+  /// `POST /auth/token`, instead of holding an api key. Each rule
+  /// of an issuer acts as its own user, with the rule's groups.
+  ///
+  /// Config file only. Every rule needs an `id` unique within its
+  /// issuer (`a-z A-Z 0-9 - _`). More issuers can be stored on the
+  /// database over the auth api by super admins.
+  /// Default: none.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub trusted_issuers: Vec<TrustedIssuer>,
+
+  /// Requests of the auth management api which change how a user
+  /// (or, for the login provider / trusted issuer requests, anyone)
+  /// can log in are only accepted with a login at most this many
+  /// seconds old: passwords, usernames, 2FA, linked logins, new api
+  /// keys. Older sessions get `403` and have to log in again, so a
+  /// leaked session token is not enough to take an account over
+  /// for good. `0` disables the check.
+  /// Default: `900` (15 minutes).
+  #[serde(default = "default_reauthentication_window_seconds")]
+  pub reauthentication_window_seconds: u64,
+
   // =================
   // = Rate Limiting =
   // =================
@@ -465,6 +528,10 @@ fn default_jwt_ttl() -> Timelength {
   Timelength::OneDay
 }
 
+fn default_reauthentication_window_seconds() -> u64 {
+  15 * 60
+}
+
 fn default_auth_rate_limit_max_attempts() -> u16 {
   5
 }
@@ -507,6 +574,11 @@ impl Default for CoreConfig {
       oidc: Default::default(),
       github_oauth: Default::default(),
       google_oauth: Default::default(),
+      oidc_token_exchange: Default::default(),
+      google_oauth_token_exchange: Default::default(),
+      trusted_issuers: Default::default(),
+      reauthentication_window_seconds:
+        default_reauthentication_window_seconds(),
       auth_rate_limit_disabled: Default::default(),
       auth_rate_limit_max_attempts:
         default_auth_rate_limit_max_attempts(),
@@ -557,6 +629,12 @@ impl CoreConfig {
       oidc: config.oidc,
       github_oauth: config.github_oauth,
       google_oauth: config.google_oauth,
+      oidc_token_exchange: config.oidc_token_exchange,
+      google_oauth_token_exchange: config.google_oauth_token_exchange,
+      // Public by nature: issuer urls, claim patterns, key sets.
+      trusted_issuers: config.trusted_issuers,
+      reauthentication_window_seconds: config
+        .reauthentication_window_seconds,
       logging: config.logging,
       pretty_startup_config: config.pretty_startup_config,
       unsafe_unsanitized_startup_config: config

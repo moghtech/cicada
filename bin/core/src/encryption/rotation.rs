@@ -17,6 +17,7 @@ use cicada_client::entities::{
   filesystem::FilesystemId,
   filesystem_provider::FilesystemProviderRecord,
   key_provider::KeyProviderRecord,
+  login_provider::LoginProviderRecord,
   node::NodeRecord,
   secret::SecretRecord,
   secret_provider::SecretProviderRecord,
@@ -29,8 +30,8 @@ use super::{envelope::rotate_encryption_key, keys::encryption_keys};
 
 /// A row holding an envelope under a master key, as the rotations
 /// see it: implemented by the node / secret / checkpoint records
-/// (their data envelope) and the three provider records (their
-/// inline credential).
+/// (their data envelope) and the four provider records (their
+/// inline credential; login providers: their client secret).
 trait RotationRow {
   const NOUN: &'static str;
   fn name(&self) -> &str;
@@ -271,6 +272,39 @@ impl RotationRow for FilesystemProviderRecord {
   }
 }
 
+impl RotationRow for LoginProviderRecord {
+  const NOUN: &'static str = "login provider client secret";
+  fn name(&self) -> &str {
+    &self.name
+  }
+  fn associated_data(&self) -> &String {
+    &self.id.0
+  }
+  fn encryption_key(&self) -> Option<&EncryptionKeyId> {
+    self.encryption_key.as_ref()
+  }
+  async fn take_envelope(
+    &mut self,
+  ) -> mogh_error::Result<Option<EncryptedData>> {
+    query::login_provider::get_login_provider_credential(&self.id)
+      .await
+  }
+  async fn write_if(
+    &self,
+    key: &EncryptionKeyId,
+    data: EncryptedData,
+    expected_key: &str,
+  ) -> mogh_error::Result<bool> {
+    query::login_provider::update_login_provider_credential_if(
+      &self.id,
+      key,
+      data,
+      expected_key,
+    )
+    .await
+  }
+}
+
 /// The outcome of moving one row.
 enum Moved {
   /// The rewrapped envelope landed.
@@ -465,6 +499,7 @@ pub struct KeyContentsMoved {
   pub secret_providers: u32,
   pub key_providers: u32,
   pub filesystem_providers: u32,
+  pub login_providers: u32,
 }
 
 /// Shared failure posture for the key-wide rotation sets, like
@@ -542,7 +577,7 @@ impl RotationTally {
 }
 
 /// Move every row holding data under `from` onto `to`: nodes,
-/// secrets, checkpoints, and the three provider credential kinds.
+/// secrets, checkpoints, and the four provider credential kinds.
 /// `dependent_key_providers` is the (already validated) list of
 /// key providers bootstrapped by `from`. Both keys must already be
 /// loaded and usable. See [RotationTally] for the failure posture.
@@ -618,6 +653,17 @@ pub async fn rotate_key_contents(
     to,
     &mut tally,
     &mut moved.filesystem_providers,
+  )
+  .await;
+  rotate_set(
+    query::login_provider::list_login_providers_by_encryption_key(
+      from,
+    )
+    .await?,
+    from,
+    to,
+    &mut tally,
+    &mut moved.login_providers,
   )
   .await;
 

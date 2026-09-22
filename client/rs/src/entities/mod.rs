@@ -30,6 +30,9 @@ pub mod group;
 pub mod key_provider;
 /// The audit trail of read / write api requests.
 pub mod log;
+/// External login providers (OIDC / Github / Google) stored on
+/// the database.
+pub mod login_provider;
 /// Nodes represent entries in a filesystem.
 /// They represent either Files or Folders.
 pub mod node;
@@ -43,6 +46,8 @@ pub mod recovery_key;
 pub mod secret;
 pub mod secret_mapping;
 pub mod secret_provider;
+/// Token issuers trusted for workload identity (audit log ids only).
+pub mod trusted_issuer;
 /// Call the Cicada API using API keys.
 pub mod typeid;
 /// Cicada users.

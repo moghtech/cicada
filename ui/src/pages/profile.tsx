@@ -117,21 +117,8 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
       <LinkedLogins
         refetchUser={refetchUser}
         passwordSet={user?.password}
-        oidcLinkedId={
-          user?.external_logins?.find(
-            (l) => l.kind === Types.ExternalLoginKind.Oidc,
-          )?.external_id
-        }
-        githubLinkedId={
-          user?.external_logins?.find(
-            (l) => l.kind === Types.ExternalLoginKind.Github,
-          )?.external_id
-        }
-        googleLinkedId={
-          user?.external_logins?.find(
-            (l) => l.kind === Types.ExternalLoginKind.Google,
-          )?.external_id
-        }
+        // Links are per provider (any number of them), not per kind.
+        linkedLogins={user?.external_logins}
       />
 
       <Fieldset legend={<Text size="lg">2FA</Text>}>

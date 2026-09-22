@@ -82,6 +82,16 @@ disable_user_registration = false
 ## Default: empty list
 lock_login_credentials_for = []
 
+## Requests which change how a user can log in (password, username, 2FA,
+## linked logins, new api keys) or how anyone can (login providers,
+## trusted issuers) need a login at most this many seconds old. Older
+## sessions get 403 and have to log in again, second factor included,
+## so a leaked session token is not enough to take an account over.
+## 0 disables the check.
+## Env: CICADA_REAUTHENTICATION_WINDOW_SECONDS
+## Default: 900 (15 minutes)
+reauthentication_window_seconds = 900
+
 ## Optionally provide a specific jwt secret.
 ## Passing nothing or an empty string will cause one to be generated on every startup.
 ## This means users will have to log in again if Cicada restarts.
@@ -160,6 +170,73 @@ oidc.additional_audiences = []
 ## Default: false
 oidc.auto_redirect = false
 
+## Additional scopes to request from the provider,
+## on top of `openid`, `profile` and `email`.
+## The `groups` scope is requested automatically when group mapping
+## is used and the provider advertises it. Other scopes the groups
+## claim needs, eg. `roles`, must be added here.
+## Env: CICADA_OIDC_ADDITIONAL_SCOPES
+## Default: empty
+oidc.additional_scopes = []
+
+## The claim holding the groups the user belongs to, eg. `groups`.
+## Nested claims are reached with a dotted path, eg. `realm_access.roles`.
+##
+## When set, the groups the provider reports are mapped onto the
+## user's Cicada groups on every OIDC login: reported groups are added,
+## and groups a previous login added which the provider no longer
+## reports are removed. Groups granted inside Cicada are left alone.
+## Unlinking the login takes the groups it added away again.
+##
+## Empty (default) disables group mapping, unless `allowed_groups` or
+## `admin_groups` are set, in which case the claim defaults to `groups`.
+## Env: CICADA_OIDC_GROUPS_CLAIM
+## Default: empty
+oidc.groups_claim = ""
+
+## Only allow OIDC login, signup and linking for users in at least
+## one of these groups (or in `admin_groups`). Users the provider
+## sends no group information for are rejected.
+## Env: CICADA_OIDC_ALLOWED_GROUPS
+## Default: empty (all users allowed)
+oidc.allowed_groups = []
+
+## Users in at least one of these groups are Cicada admins: the admin
+## flag is granted on OIDC login / signup (new admins are created
+## enabled), and taken away again once the provider stops reporting
+## the group, or the login is unlinked. The super admin flag is never
+## touched, and a super admin is never demoted by the provider.
+## Env: CICADA_OIDC_ADMIN_GROUPS
+## Default: empty (the admin flag is only managed inside Cicada)
+oidc.admin_groups = []
+
+## Let tokens issued by the OIDC provider be exchanged for a Cicada
+## token at `POST /auth/token` (RFC 8693 Token Exchange), without
+## sending the user through the browser, eg. for a CLI. The user must
+## have logged in with the provider once, and must not need a second
+## factor for external logins.
+##
+## WARNING. Whoever holds a valid token of a user can log in as them.
+## Only enable this where it is needed.
+##
+## Env: CICADA_OIDC_TOKEN_EXCHANGE_ENABLED
+## Default: false
+oidc_token_exchange.enabled = false
+
+## Audiences (`aud`) accepted on exchanged tokens in addition to
+## `oidc.client_id`: the client ids of the other apps (eg. the CLI)
+## registered at the provider. Tokens the provider issues to every
+## app listed here can log in to Cicada.
+## Env: CICADA_OIDC_TOKEN_EXCHANGE_AUDIENCES
+## Default: empty
+oidc_token_exchange.audiences = []
+
+## Only accept tokens issued at most this many seconds ago.
+## 0 accepts tokens until they expire, which can be hours.
+## Env: CICADA_OIDC_TOKEN_EXCHANGE_MAX_TOKEN_AGE_SECS
+## Default: 0
+oidc_token_exchange.max_token_age_secs = 0
+
 #########
 # OAUTH #
 #########
@@ -178,6 +255,12 @@ google_oauth.id = ""
 ## Required if google_oauth is enabled.
 google_oauth.secret = ""
 
+## Token exchange for Google tokens, see `oidc_token_exchange`.
+## (Github issues no signed tokens to exchange.)
+## Env: CICADA_GOOGLE_OAUTH_TOKEN_EXCHANGE_ENABLED, _AUDIENCES, _MAX_TOKEN_AGE_SECS
+## Default: disabled
+google_oauth_token_exchange.enabled = false
+
 ## Github
 
 ## Env: CICADA_GITHUB_OAUTH_ENABLED
@@ -191,6 +274,67 @@ github_oauth.id = ""
 ## Env: CICADA_GITHUB_OAUTH_SECRET or CICADA_GITHUB_OAUTH_SECRET_FILE
 ## Required if github_oauth is enabled.
 github_oauth.secret = ""
+
+#####################
+# WORKLOAD IDENTITY #
+#####################
+
+## Token issuers trusted for workload identity. Machines (CI jobs,
+## Kubernetes service accounts, ...) exchange the token their platform
+## issues them for a short lived Cicada token at `POST /auth/token`
+## (RFC 8693 Token Exchange), so they need no long lived api key.
+##
+## The rules of an issuer decide which tokens are accepted: the first
+## enabled rule whose claims all match. Each rule acts as its own user
+## (`workload-<rule name>`), created on first use with the groups / admin
+## flag of the rule, which are applied again on every exchange. Policies
+## grant those groups access like any other. The user holds no credential
+## of its own and is never a super admin; disable it to stop a rule at once.
+##
+## Config file only (no environment variables). Every rule needs an `id`
+## unique within its issuer (a-z A-Z 0-9 - _), which identifies its user:
+## changing it starts a new user. On the next start, users of rules taken
+## out of the config are deleted, and changed rules are applied to their
+## users (a disabled rule leaves its user with nothing), so tokens issued
+## before the restart don't keep what the rule no longer grants. More
+## issuers can be stored on the database by super admins over the auth api.
+##
+## - Use an audience specific to this Cicada, eg. its url, which the
+##   workload requests its token for. A platform's default audience is
+##   shared with everything else trusting the platform.
+## - Prefer claims which can't be changed or reused over names, eg. Github's
+##   `repository_id` over `repository`, and keep wildcards narrow.
+## - `keys`: `{ source = "Discovery", params = {} }` (default,
+##   `{issuer}/.well-known/openid-configuration`), `{ source = "JwksUri",
+##   params = "https://..." }`, or `{ source = "Static", params = "<jwks json>" }`
+##   for issuers Core can't reach (most Kubernetes clusters:
+##   `kubectl get --raw /openid/v1/jwks`).
+## - Failed exchanges count against the auth rate limit below by client ip.
+##   Hosted CI runners share ips, keep it generous if workloads come from them.
+##
+## NOTE. In TOML every key after a `[[table]]` header belongs to that table,
+## so these blocks have to go at the very END of the config file.
+##
+## Default: none
+# [[trusted_issuers]]
+# id = "github"
+# name = "Github Actions"
+# enabled = true
+# issuer = "https://token.actions.githubusercontent.com"
+# audiences = ["https://cicada.example.com"]
+# max_token_age_secs = 300
+#
+# [[trusted_issuers.rules]]
+# id = "deploy"
+# name = "Deploy"
+# enabled = true
+# claims = [
+#   { claim = "repository_id", pattern = "123456789" },
+#   { claim = "ref", pattern = "refs/heads/main" },
+# ]
+# groups = ["deployers"]
+# admin = false
+# token_ttl_secs = 900
 
 ######################
 # AUTH RATE LIMITING #

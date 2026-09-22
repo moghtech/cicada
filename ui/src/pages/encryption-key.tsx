@@ -419,7 +419,8 @@ function usageTotal(usage: Types.GetEncryptionKeyUsageResponse) {
     usage.checkpoints.length +
     usage.secret_providers.length +
     usage.filesystem_providers.length +
-    usage.key_providers.length
+    usage.key_providers.length +
+    usage.login_providers.length
   );
 }
 
@@ -445,7 +446,8 @@ function UsageTable<T extends { name: string; archived?: string | null }>({
   title: string;
   tableKey: string;
   data: T[];
-  link: (row: T) => { to: string; icon: ReactNode };
+  /** `to` is left out for resources without a page of their own. */
+  link: (row: T) => { to?: string; icon: ReactNode };
   extra?: UsageColumn<T>[];
 }) {
   if (data.length === 0) return null;
@@ -552,6 +554,17 @@ function EncryptionKeyUsage({
         })}
         extra={[{ header: "Kind", accessorKey: "kind" }]}
       />
+
+      <UsageTable
+        title="Login Provider Client Secrets"
+        tableKey="enckey-usage-login-providers-v1"
+        data={usage.login_providers}
+        link={() => ({
+          to: "/access?tab=login-providers",
+          icon: <ICONS.LoginProvider size="1rem" />,
+        })}
+        extra={[{ header: "Kind", accessorKey: "kind" }]}
+      />
     </Section>
   );
 }
@@ -573,7 +586,7 @@ function BulkMove({
         message:
           `Moved ${moved.filesystems} filesystems, ${moved.environments} environments, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
-          `${moved.secret_providers + moved.filesystem_providers} provider credentials ` +
+          `${moved.secret_providers + moved.filesystem_providers + moved.login_providers} provider credentials ` +
           `and ${moved.key_providers} key provider credentials.`,
         color: "green",
       });
@@ -674,10 +687,18 @@ function UsageLink({
   icon,
   name,
 }: {
-  to: string;
+  to?: string;
   icon: ReactNode;
   name: string;
 }) {
+  if (!to) {
+    return (
+      <Group gap="xs" wrap="nowrap" w="fit-content">
+        {icon}
+        {name}
+      </Group>
+    );
+  }
   return (
     <Group
       renderRoot={(props) => <Link to={to} {...props} />}

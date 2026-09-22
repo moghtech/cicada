@@ -94,7 +94,13 @@ pub fn app() -> Router {
       "/public_key",
       get(|| async { core_keys().load().public().to_string() }),
     )
-    .nest("/auth", mogh_auth_server::api::router::<CicadaAuthImpl>())
+    // The auth surface records its writes to the audit trail from
+    // its hooks, against the request context the layer provides.
+    .nest(
+      "/auth",
+      mogh_auth_server::api::router::<CicadaAuthImpl>()
+        .layer(axum::middleware::from_fn(crate::auth::audit::layer)),
+    )
     .nest("/user", user_router())
     .nest("/read", read::router())
     .nest("/write", write::router())

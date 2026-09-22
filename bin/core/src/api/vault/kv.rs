@@ -1683,7 +1683,9 @@ mod test_suite {
     let body = body_json(
       crate::api::vault::lookup_self(
         Extension(token_client.clone()),
-        Some(Extension(session.clone())),
+        Extension(crate::api::vault::VaultSession::ApiToken(
+          session.clone(),
+        )),
         headers.clone(),
       )
       .await,
@@ -1696,7 +1698,7 @@ mod test_suite {
     let body = body_json(
       crate::api::vault::lookup_self(
         Extension(admin.clone()),
-        None,
+        Extension(crate::api::vault::VaultSession::Static),
         HeaderMap::new(),
       )
       .await,
@@ -1710,7 +1712,9 @@ mod test_suite {
     // ttl and the token keeps resolving.
     let body = body_json(
       crate::api::vault::renew_self(
-        Some(Extension(session.clone())),
+        Extension(crate::api::vault::VaultSession::ApiToken(
+          session.clone(),
+        )),
         headers.clone(),
         Bytes::from(r#"{"increment": "90m"}"#),
       )
@@ -1723,7 +1727,7 @@ mod test_suite {
     assert_eq!(
       err_status(
         crate::api::vault::renew_self(
-          None,
+          Extension(crate::api::vault::VaultSession::Static),
           HeaderMap::new(),
           Bytes::new()
         )
@@ -1732,11 +1736,19 @@ mod test_suite {
       StatusCode::BAD_REQUEST,
     );
     assert_eq!(
-      err_status(crate::api::vault::revoke_self(None).await),
+      err_status(
+        crate::api::vault::revoke_self(Extension(
+          crate::api::vault::VaultSession::Static
+        ))
+        .await
+      ),
       StatusCode::BAD_REQUEST,
     );
     let res = ok(
-      crate::api::vault::revoke_self(Some(Extension(session))).await,
+      crate::api::vault::revoke_self(Extension(
+        crate::api::vault::VaultSession::ApiToken(session),
+      ))
+      .await,
     );
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     assert!(

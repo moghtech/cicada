@@ -60,6 +60,8 @@ const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   SecretMapping: ICONS.SecretMapping,
   FilesystemProvider: ICONS.FilesystemProvider,
   KeyProvider: ICONS.KeyProvider,
+  LoginProvider: ICONS.LoginProvider,
+  TrustedIssuer: ICONS.TrustedIssuer,
   EncryptionKey: ICONS.EncryptionKey,
   Checkpoint: ICONS.Checkpoint,
   Policy: ICONS.Policy,
@@ -115,6 +117,12 @@ function targetLink(target: Types.LogTarget): string | undefined {
       return id ? `/devices/${id}` : undefined;
     case Types.LogTargetKind.OnboardingKey:
       return id ? `/onboarding-keys/${id}` : undefined;
+    // Login providers and trusted issuers are managed on the
+    // access page's tabs.
+    case Types.LogTargetKind.LoginProvider:
+      return "/access?tab=login-providers";
+    case Types.LogTargetKind.TrustedIssuer:
+      return "/access?tab=trusted-issuers";
     // Api keys only appear on their owner's profile, and recovery
     // keys have no page of their own (the target is named after
     // their device).

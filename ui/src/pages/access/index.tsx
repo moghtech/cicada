@@ -7,8 +7,17 @@ import DevicesPage from "./devices";
 import OnboardingKeysPage from "./onboarding-keys";
 import PoliciesPage from "./policies";
 import LogsPage from "./logs";
+import LoginProvidersPage from "./login-providers";
+import TrustedIssuersPage from "./trusted-issuers";
 
-type Tab = "Users" | "Devices" | "Onboarding" | "Policies" | "Logs";
+type Tab =
+  | "Users"
+  | "Devices"
+  | "Onboarding"
+  | "Policies"
+  | "Login Providers"
+  | "Trusted Issuers"
+  | "Logs";
 
 export default function AccessTabs() {
   // Every tab lists admin-only resources: the sidebar hides the
@@ -31,6 +40,20 @@ export default function AccessTabs() {
           tab: "Policies",
           icon: ICONS.Policy,
           content: PoliciesPage,
+        },
+        // Both take a super admin (they can mint admins); the tabs
+        // stay in place for every admin so a remembered selection
+        // and the audit log's links always resolve, and the pages
+        // say who may use them.
+        {
+          tab: "Login Providers",
+          icon: ICONS.LoginProvider,
+          content: LoginProvidersPage,
+        },
+        {
+          tab: "Trusted Issuers",
+          icon: ICONS.TrustedIssuer,
+          content: TrustedIssuersPage,
         },
         {
           tab: "Logs",

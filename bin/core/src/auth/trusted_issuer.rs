@@ -1,0 +1,174 @@
+//! Workload identity behind [CicadaAuthImpl](super::CicadaAuthImpl):
+//! machines (CI jobs, Kubernetes service accounts, ...) exchange
+//! the token their platform issues them for a short lived Cicada
+//! token at `POST /auth/token` (RFC 8693), instead of holding an
+//! api key. The auth server verifies the token against a trusted
+//! issuer and matches it to one of the issuer's rules; Cicada
+//! stores the issuers, and keeps one user per rule.
+//!
+//! Like the login providers, the issuers have two sources, merged
+//! by the auth server (static first): the `trusted_issuers` of the
+//! Core config (read only over the api), and the `trusted_issuers`
+//! table, managed by super admins over the auth api. Nothing about
+//! an issuer is secret, so unlike a login provider it is stored as
+//! it arrives.
+//!
+//! The user of a rule ([get_or_create_workload_user]) is an
+//! ordinary user to the rest of Cicada: policies grant its groups
+//! access, the audit trail names it. What sets it apart is that
+//! the rule alone defines it, see
+//! [UserWorkload](cicada_client::entities::user::UserWorkload).
+
+use std::time::Duration;
+
+use cicada_client::entities::{
+  trusted_issuer::TrustedIssuerId, user::UserRecord,
+};
+use mogh_auth_client::config::TrustedIssuer;
+use mogh_auth_server::provider::workload::WorkloadIdentity;
+
+use crate::{
+  auth::load_cache::LoadCache,
+  config::core_config,
+  db::query::{
+    trusted_issuer as query,
+    user::{
+      WorkloadUser, apply_workload_rules,
+      get_or_create_workload_user as get_or_create,
+      prune_workload_users,
+    },
+  },
+};
+
+/// The auth server asks for the stored issuers on every
+/// (unauthenticated) token exchange.
+static CACHE: LoadCache<Vec<TrustedIssuer>> =
+  LoadCache::new(Duration::from_secs(30));
+
+/// The trusted issuers of the Core config.
+pub fn static_issuers() -> Vec<TrustedIssuer> {
+  core_config().trusted_issuers.clone()
+}
+
+pub async fn list_issuers() -> mogh_error::Result<Vec<TrustedIssuer>>
+{
+  CACHE
+    .read_or_load(query::list_trusted_issuers, Vec::clone)
+    .await
+}
+
+pub async fn create_issuer(
+  issuer: TrustedIssuer,
+) -> mogh_error::Result<TrustedIssuerId> {
+  let created = query::create_trusted_issuer(&issuer).await;
+  CACHE.invalidate();
+  created
+}
+
+/// Replaces the stored issuer. The write takes the users of its
+/// rules along: deleted with a removed rule, stripped with a
+/// disabled one, see
+/// [update_trusted_issuer](query::update_trusted_issuer).
+pub async fn update_issuer(
+  issuer: TrustedIssuer,
+) -> mogh_error::Result<TrustedIssuerId> {
+  let updated = query::update_trusted_issuer(&issuer).await;
+  CACHE.invalidate();
+  let (id, deleted) = updated?;
+  if deleted > 0 {
+    info!(
+      "Deleted {deleted} user(s) of rules removed from trusted \
+      issuer '{}' ({})",
+      issuer.name, issuer.id
+    );
+  }
+  Ok(id)
+}
+
+/// Deletes the stored issuer and the users of its rules.
+pub async fn delete_issuer(
+  issuer_id: String,
+) -> mogh_error::Result<TrustedIssuerId> {
+  let deleted = query::delete_trusted_issuer(&issuer_id).await;
+  CACHE.invalidate();
+  let (id, deleted) = deleted?;
+  if deleted > 0 {
+    info!(
+      "Deleted {deleted} user(s) of trusted issuer '{issuer_id}'"
+    );
+  }
+  Ok(id)
+}
+
+/// The user a verified workload acts as (and whether this exchange
+/// created it), see
+/// [get_or_create_workload_user](crate::db::query::user::get_or_create_workload_user).
+pub async fn get_or_create_workload_user(
+  identity: WorkloadIdentity,
+) -> mogh_error::Result<(UserRecord, bool)> {
+  let subject = identity
+    .claims
+    .get("sub")
+    .and_then(|subject| subject.as_str())
+    .unwrap_or_default()
+    .to_string();
+  get_or_create(WorkloadUser {
+    issuer_id: identity.issuer_id,
+    rule_id: identity.rule_id,
+    rule_name: identity.rule_name,
+    groups: identity.groups,
+    admin: identity.admin,
+    subject,
+  })
+  .await
+}
+
+/// Brings the workload users in line with the Core config, whose
+/// changes are only seen at startup (stored issuers do this with
+/// their own writes): the users of rules taken out of it are
+/// deleted, and the ones of the rules still there get the rule's
+/// groups and admin flag as they are now, or nothing while the
+/// rule is disabled. With a fixed `jwt_secret` the tokens issued
+/// before the restart are still valid, and must not keep what the
+/// rule no longer grants. Spawned once at Core startup; a failure
+/// is logged, and the next exchange applies the rule either way.
+pub async fn sync_static_workload_users() {
+  for issuer in static_issuers() {
+    match apply_workload_rules(
+      crate::db::pool(),
+      &issuer.id,
+      &query::rule_grants(&issuer),
+    )
+    .await
+    {
+      Ok(0) => {}
+      Ok(changed) => info!(
+        "Applied the rules of trusted issuer '{}' ({}) to {changed} \
+        user(s)",
+        issuer.name, issuer.id
+      ),
+      Err(e) => warn!(
+        "Failed to apply the rules of trusted issuer '{}' ({}) | {:#}",
+        issuer.name, issuer.id, e.error
+      ),
+    }
+  }
+  let static_rules = static_issuers()
+    .into_iter()
+    .flat_map(|issuer| {
+      issuer
+        .rules
+        .into_iter()
+        .map(move |rule| (issuer.id.clone(), rule.id))
+    })
+    .collect::<Vec<_>>();
+  match prune_workload_users(&static_rules).await {
+    Ok(0) => {}
+    Ok(pruned) => info!(
+      "Deleted {pruned} workload user(s) whose rule no longer exists"
+    ),
+    Err(e) => {
+      warn!("Failed to prune stale workload users | {:#}", e.error)
+    }
+  }
+}

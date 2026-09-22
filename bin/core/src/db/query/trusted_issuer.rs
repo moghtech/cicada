@@ -1,0 +1,185 @@
+use cicada_client::entities::trusted_issuer::TrustedIssuerId;
+use mogh_auth_client::config::TrustedIssuer;
+use mogh_error::{
+  AddStatusCode, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
+use sqlx::{Row as _, postgres::PgRow};
+
+use crate::db::{
+  pool,
+  query::user::WorkloadRuleGrant,
+  row::get_id,
+  sql::{InsertBuilder, conflict_on_unique_violation},
+};
+
+/// The auth server's TrustedIssuer of a stored row. The `issuer_id`
+/// column is the identity: the json's own copy is never trusted
+/// over it.
+fn trusted_issuer(row: &PgRow) -> mogh_error::Result<TrustedIssuer> {
+  let issuer_id: String = row.try_get("issuer_id")?;
+  let config = row.try_get::<serde_json::Value, _>("config")?;
+  let mut issuer: TrustedIssuer = serde_json::from_value(config)
+    .with_context(|| {
+      format!("Invalid trusted issuer '{issuer_id}' in database")
+    })?;
+  issuer.id = issuer_id;
+  Ok(issuer)
+}
+
+fn issuer_json(
+  issuer: &TrustedIssuer,
+) -> mogh_error::Result<serde_json::Value> {
+  Ok(
+    serde_json::to_value(issuer)
+      .context("Failed to serialize trusted issuer")?,
+  )
+}
+
+/// The stored trusted issuers in creation order. A row that no
+/// longer maps (a shape the auth server no longer understands) is
+/// logged and left out rather than failing the listing: one bad
+/// row must not stop every other issuer's workloads.
+pub async fn list_trusted_issuers()
+-> mogh_error::Result<Vec<TrustedIssuer>> {
+  Ok(
+    sqlx::query(
+      "SELECT * FROM trusted_issuers ORDER BY created_at, id",
+    )
+    .fetch_all(pool())
+    .await
+    .context("Failed to query for TrustedIssuers")?
+    .iter()
+    .filter_map(|row| {
+      trusted_issuer(row)
+        .inspect_err(|e| {
+          warn!("Skipping trusted issuer | {:#}", e.error)
+        })
+        .ok()
+    })
+    .collect(),
+  )
+}
+
+/// Returns the id of the stored row (the audit log's name for it).
+pub async fn create_trusted_issuer(
+  issuer: &TrustedIssuer,
+) -> mogh_error::Result<TrustedIssuerId> {
+  let mut insert = InsertBuilder::new("trusted_issuers");
+  insert
+    .set("issuer_id", issuer.id.clone())
+    .set("config", issuer_json(issuer)?);
+  let row = insert
+    .fetch_created(pool())
+    .await
+    .context("Failed to create TrustedIssuer on database")
+    .map_err(|e| conflict_on_unique_violation(e.into()))?;
+  Ok(get_id::<TrustedIssuerId>(&row, "id")?)
+}
+
+/// What each rule of the issuer currently grants its user: the
+/// rule's groups and admin flag, or nothing while the rule or the
+/// whole issuer is disabled.
+pub fn rule_grants(issuer: &TrustedIssuer) -> Vec<WorkloadRuleGrant> {
+  issuer
+    .rules
+    .iter()
+    .map(|rule| {
+      let granted = issuer.enabled && rule.enabled;
+      WorkloadRuleGrant {
+        rule_id: rule.id.clone(),
+        groups: if granted {
+          rule.groups.clone()
+        } else {
+          Vec::new()
+        },
+        admin: granted && rule.admin,
+      }
+    })
+    .collect()
+}
+
+/// Replaces the stored issuer, in one transaction with what the
+/// change means for the users of its rules, since it must reach
+/// the tokens they already hold (issued minutes ago, valid for up
+/// to `jwt_ttl`) and not just their next exchange:
+///
+/// - the users of rules it no longer has are deleted,
+/// - the users of the rules it keeps get the rule's groups and
+///   admin flag as they are now, or nothing while the rule (or the
+///   issuer) is disabled: the way to stop a compromised workload.
+///
+/// Returns the id of the stored row and the number of users deleted.
+pub async fn update_trusted_issuer(
+  issuer: &TrustedIssuer,
+) -> mogh_error::Result<(TrustedIssuerId, u64)> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  let id = sqlx::query(
+    "UPDATE trusted_issuers SET config = $2 WHERE issuer_id = $1 \
+    RETURNING id",
+  )
+  .bind(&issuer.id)
+  .bind(issuer_json(issuer)?)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to update trusted issuer")?
+  .map(|row| get_id::<TrustedIssuerId>(&row, "id"))
+  .transpose()?
+  .ok_or_else(|| anyhow!("No trusted issuer found with given ID"))
+  .status_code(StatusCode::NOT_FOUND)?;
+  let rules = issuer
+    .rules
+    .iter()
+    .map(|rule| rule.id.clone())
+    .collect::<Vec<_>>();
+  let deleted = crate::db::query::user::delete_workload_users(
+    &mut tx, &issuer.id, &rules,
+  )
+  .await?;
+  crate::db::query::user::apply_workload_rules(
+    &mut *tx,
+    &issuer.id,
+    &rule_grants(issuer),
+  )
+  .await?;
+  tx.commit()
+    .await
+    .context("Failed to commit trusted issuer update")?;
+  Ok((id, deleted))
+}
+
+/// Deletes the stored issuer along with the users of its rules, in
+/// one transaction. Returns the id of the deleted row and the
+/// number of users deleted.
+pub async fn delete_trusted_issuer(
+  issuer_id: &str,
+) -> mogh_error::Result<(TrustedIssuerId, u64)> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  let id = sqlx::query(
+    "DELETE FROM trusted_issuers WHERE issuer_id = $1 RETURNING id",
+  )
+  .bind(issuer_id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to delete trusted issuer")?
+  .map(|row| get_id::<TrustedIssuerId>(&row, "id"))
+  .transpose()?
+  .ok_or_else(|| anyhow!("No trusted issuer found with given ID"))
+  .status_code(StatusCode::NOT_FOUND)?;
+  let deleted = crate::db::query::user::delete_workload_users(
+    &mut tx,
+    issuer_id,
+    &[],
+  )
+  .await?;
+  tx.commit()
+    .await
+    .context("Failed to commit trusted issuer delete")?;
+  Ok((id, deleted))
+}

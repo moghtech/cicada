@@ -36,6 +36,7 @@ pub mod environment;
 pub mod filesystem;
 pub mod filesystem_provider;
 pub mod key_provider;
+pub mod login_provider;
 mod names;
 pub mod node;
 pub mod onboarding_key;
@@ -336,6 +337,10 @@ pub(crate) enum WriteRequest {
   RestoreKeyProvider(RestoreKeyProvider),
   BatchRestoreKeyProviders(BatchRestoreKeyProviders),
 
+  // ==== LOGIN PROVIDER ====
+  UpdateLoginProviderEncryptionKey(UpdateLoginProviderEncryptionKey),
+  RotateLoginProviderEnvelopeKey(RotateLoginProviderEnvelopeKey),
+
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey(CreateEncryptionKey),
   UpdateEncryptionKey(UpdateEncryptionKey),
@@ -607,6 +612,14 @@ impl WriteRequest {
         return AuditTarget::ids(KeyProvider, &r.ids);
       }
 
+      // ==== LOGIN PROVIDER ====
+      UpdateLoginProviderEncryptionKey(r) => {
+        AuditTarget::id(LoginProvider, &r.id)
+      }
+      RotateLoginProviderEnvelopeKey(r) => {
+        AuditTarget::id(LoginProvider, &r.id)
+      }
+
       // ==== ENCRYPTION KEY ====
       CreateEncryptionKey(r) => {
         AuditTarget::name(EncryptionKey, &r.name)
@@ -776,6 +789,8 @@ impl WriteRequest {
       | TestKeyProvider
       | RestoreKeyProvider
       | BatchRestoreKeyProviders
+      | UpdateLoginProviderEncryptionKey
+      | RotateLoginProviderEnvelopeKey
       | UpdateEncryptionKey
       | InitializeEncryptionKey
       | UninitializeEncryptionKey

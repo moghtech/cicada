@@ -67,25 +67,42 @@ pub(super) async fn users_suite() {
         cidr_whitelist: None,
       }
     },
-    Some((ExternalLoginKind::Github, String::from("github-id-1"))),
+    Some(query::user::ExternalLoginLink {
+      provider_id: String::from("github"),
+      kind: ExternalLoginKind::Github,
+      external_id: String::from("github-id-1"),
+      report: Default::default(),
+    }),
   )
   .await
   .unwrap();
   let found = query::user::find_user_with_external_login(
-    ExternalLoginKind::Github,
+    String::from("github"),
     String::from("github-id-1"),
   )
   .await
   .unwrap()
   .expect("external user should be findable");
   assert_eq!(found.id.0, external_user_id);
+  // External ids are only unique per provider: the same id issued
+  // by another provider must not find (log in as) the user.
+  assert!(
+    query::user::find_user_with_external_login(
+      String::from("another-provider"),
+      String::from("github-id-1"),
+    )
+    .await
+    .unwrap()
+    .is_none()
+  );
   let entity = query::user::get_user_entity(external_user_id.clone())
     .await
     .unwrap();
   assert_eq!(entity.external_logins.len(), 1);
   assert!(!entity.password);
 
-  // Duplicate external id must fail without leaving an orphan user
+  // Duplicate external id (at the same provider) must fail without
+  // leaving an orphan user
   let count_before: i64 =
     sqlx::query_scalar("SELECT COUNT(*) FROM users")
       .fetch_one(crate::db::pool())
@@ -102,7 +119,12 @@ pub(super) async fn users_suite() {
       super_admin: None,
       cidr_whitelist: None,
     },
-    Some((ExternalLoginKind::Github, String::from("github-id-1"))),
+    Some(query::user::ExternalLoginLink {
+      provider_id: String::from("github"),
+      kind: ExternalLoginKind::Github,
+      external_id: String::from("github-id-1"),
+      report: Default::default(),
+    }),
   )
   .await
   .expect_err("duplicate external id should fail");

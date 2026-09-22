@@ -13,16 +13,34 @@ pub struct ExternalLoginRecord {
   pub id: ExternalLoginId,
   /// The user which this method logs in
   pub user: UserId,
-  /// The type of login.
+  /// The auth id of the login provider the user is linked to: the
+  /// `provider_id` of a stored
+  /// [LoginProviderRecord](crate::entities::login_provider::LoginProviderRecord),
+  /// or the reserved id (`oidc` / `github` / `google`) of a
+  /// provider from the Core config. This is the id the auth api's
+  /// `UnlinkExternalLogin` takes.
+  pub provider_id: String,
+  /// The kind of the provider when the login was linked.
   /// - **Oidc**
   /// - **Github**
   /// - **Google**
   pub kind: ExternalLoginKind,
-  /// The login method external id.
+  /// The user's id at the provider. Only unique per provider.
   /// - **Oidc**: The OIDC user subject identifier
   /// - **Github**: The Github user id
   /// - **Google**: The Google user id
   pub external_id: String,
+  /// The groups this login mapped onto the user (OIDC group
+  /// mapping): the groups the provider reported which the user did
+  /// not already hold otherwise. They are part of the user's
+  /// `groups` until the provider stops reporting them, the login
+  /// is unlinked, or its provider is deleted.
+  pub groups: Vec<String>,
+  /// Whether the provider had the user in its admin groups on the
+  /// latest login. The user's admin flag then rests on this login:
+  /// it is taken away with it (unlink, provider deletion), unless
+  /// another login says the same or the user is a super admin.
+  pub admin: bool,
   // ===============
   // = TIMESTAMPS =
   // ===============

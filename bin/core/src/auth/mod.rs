@@ -9,23 +9,21 @@ use cicada_client::{
   api::write::CreateUser,
   entities::{
     Iso8601Timestamp,
-    external_login::ExternalLoginKind,
+    log::{LogOperation, LogTargetKind},
     user::{UserId, UserRecord},
   },
 };
 use mogh_auth_client::{
-  api::login::LoginProvider,
-  config::{NamedOauthConfig, OidcConfig},
+  config::{ExternalLoginProvider, TrustedIssuer},
   passkey::Passkey,
 };
-// use cicada_client::entities::user::u
 use mogh_auth_server::{
   AuthImpl, RequestAuthentication,
   api_key::{AuthApiKey, BoxAuthApiKey},
   middleware::get_jwt_user_id,
   provider::{
-    jwt::JwtProvider, oidc::SubjectIdentifier,
-    passkey::PasskeyProvider,
+    external::ExternalLoginInfo, jwt::JwtProvider,
+    passkey::PasskeyProvider, workload::WorkloadIdentity,
   },
   rand::random_string,
   user::{AuthUserImpl, BoxAuthUser},
@@ -37,6 +35,8 @@ use mogh_pki::RotatableKeyPair;
 use mogh_rate_limit::RateLimiter;
 
 use crate::{
+  api::audit::AuditTarget,
+  auth::audit::{record, recorded, user_target},
   auth::middleware::{
     Authenticated, deleted_user_unauthorized, find_verify_api_key,
     get_client_from_auth,
@@ -52,8 +52,12 @@ use crate::{
 };
 
 pub mod api_key;
+pub mod audit;
+mod load_cache;
+pub mod login_provider;
 pub mod middleware;
 pub mod token;
+pub mod trusted_issuer;
 
 static JWT_PROVIDER: LazyLock<JwtProvider> = LazyLock::new(|| {
   let config = core_config();
@@ -95,7 +99,7 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
     )
   });
 
-pub struct AuthUser(UserRecord);
+pub struct AuthUser(pub(crate) UserRecord);
 
 impl AuthUserImpl for AuthUser {
   fn id(&self) -> &str {
@@ -137,6 +141,24 @@ impl AuthUserImpl for AuthUser {
 
   fn external_skip_2fa(&self) -> bool {
     self.0.external_skip_2fa
+  }
+
+  /// Who may manage the stored external login providers over the
+  /// auth api: acting super admins only. A provider under someone's
+  /// control can sign up users and, through its admin groups, make
+  /// them admins, and granting the admin flag is the super admin's
+  /// privilege everywhere else (see `api::write::user`).
+  fn is_admin(&self) -> bool {
+    self.0.enabled && self.0.admin && self.0.super_admin
+  }
+
+  /// The user of a workload identity rule. The auth server then
+  /// refuses it the whole management api (passwords, 2FA, api keys,
+  /// linked logins, ...): a workload must not mint itself a
+  /// credential that outlives its rule. Cicada's own api has no
+  /// request creating a credential for the caller.
+  fn is_workload(&self) -> bool {
+    self.0.workload.is_some()
   }
 
   /// Enforced by the auth server on every login flow, and by
@@ -186,8 +208,8 @@ pub(crate) fn expires_at(
 }
 
 /// The [CreateUser] body of a registration through the auth
-/// surface, shared by all four sign up flows (local, OIDC, GitHub,
-/// Google). The very first user of an instance is created enabled
+/// surface, shared by the local and the external sign up flows.
+/// The very first user of an instance is created enabled
 /// and as the super admin. Every user after it follows `enable_new_users`
 /// and carries no flags.
 ///
@@ -213,6 +235,34 @@ fn sign_up_user_body(
   }
 }
 
+/// A sign up's record: the created user is its own actor and its
+/// target. A failed insert has no actor to record against (the
+/// auth server logs it).
+fn record_sign_up(created: &mogh_error::Result<String>) {
+  if let Ok(user_id) = created {
+    record(
+      LogOperation::Create,
+      Some(user_id),
+      user_target(user_id),
+      None,
+    );
+  }
+}
+
+/// The `external_logins` row for a user authenticated by an
+/// external login provider.
+fn external_login_link(info: ExternalLoginInfo) -> ExternalLoginLink {
+  ExternalLoginLink {
+    provider_id: info.provider_id,
+    kind: login_provider::login_kind(info.kind),
+    external_id: info.external_id,
+    report: ExternalUserReport {
+      groups: info.groups,
+      admin: info.admin,
+    },
+  }
+}
+
 pub struct CicadaAuthImpl;
 
 impl AuthImpl for CicadaAuthImpl {
@@ -224,16 +274,41 @@ impl AuthImpl for CicadaAuthImpl {
     "Cicada"
   }
 
+  /// The auth api is nested at the default [AuthImpl::path]
+  /// (`/auth`) on it: external login callbacks land on
+  /// `{host}/auth/...`, finished logins redirect back to `{host}`.
   fn host(&self) -> &str {
-    static AUTH_HOST: LazyLock<String> =
-      LazyLock::new(|| format!("{}/auth", core_config().host));
-    &AUTH_HOST
+    &core_config().host
   }
 
   fn post_link_redirect(&self) -> &str {
     static POST_LINK_REDIRECT: LazyLock<String> =
       LazyLock::new(|| format!("{}/profile", core_config().host));
     &POST_LINK_REDIRECT
+  }
+
+  /// A failed external login (registration disabled, not in an
+  /// allowed group, denied at the provider) sends the browser back
+  /// to the login page with the reason, which the UI shows, rather
+  /// than leaving the user on a page of JSON.
+  ///
+  /// `disableAutoLogin` keeps the login page from sending them
+  /// straight back to a provider with `auto_redirect`: the provider
+  /// would sign them in again silently, the callback fail again,
+  /// and the browser loop between the two forever.
+  fn external_login_error_redirect(&self) -> Option<&str> {
+    static LOGIN_PAGE: LazyLock<String> = LazyLock::new(|| {
+      format!("{}/login?disableAutoLogin=true", core_config().host)
+    });
+    Some(&LOGIN_PAGE)
+  }
+
+  /// Every credential accepted by
+  /// [Self::get_user_id_from_request_authentication] is a jwt of
+  /// [Self::jwt_provider], so the window applies to all of the
+  /// management api.
+  fn reauthentication_window_secs(&self) -> u64 {
+    core_config().reauthentication_window_seconds
   }
 
   fn get_user(
@@ -396,11 +471,13 @@ impl AuthImpl for CicadaAuthImpl {
     _no_users_exist: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
-      sign_up_user(
+      let created = sign_up_user(
         sign_up_user_body(username, Some(hashed_password), None),
         None,
       )
-      .await
+      .await;
+      record_sign_up(&created);
+      created
     })
   }
 
@@ -423,16 +500,22 @@ impl AuthImpl for CicadaAuthImpl {
     user_id: String,
     username: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async {
-      update_user_fields(
-        user_id,
-        UpdateUserFields {
-          name: Some(username),
-          ..Default::default()
-        },
+    Box::pin(async move {
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        update_user_fields(
+          user_id.clone(),
+          UpdateUserFields {
+            name: Some(username),
+            ..Default::default()
+          },
+        )
+        .await
+        .map(|_| ()),
       )
-      .await
-      .map(|_| ())
     })
   }
 
@@ -441,221 +524,365 @@ impl AuthImpl for CicadaAuthImpl {
     user_id: String,
     password: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async {
-      update_user_fields(
-        user_id,
-        UpdateUserFields {
-          password: Some(password),
-          ..Default::default()
+    Box::pin(async move {
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        update_user_fields(
+          user_id.clone(),
+          UpdateUserFields {
+            password: Some(password),
+            ..Default::default()
+          },
+        )
+        .await
+        .map(|_| ()),
+      )
+    })
+  }
+
+  // ==================
+  // = EXTERNAL LOGIN =
+  // ==================
+
+  /// The `oidc` / `github_oauth` / `google_oauth` providers of the
+  /// Core config, see [login_provider::static_providers].
+  fn static_external_providers(&self) -> Vec<ExternalLoginProvider> {
+    login_provider::static_providers()
+  }
+
+  fn list_external_providers(
+    &self,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<Vec<ExternalLoginProvider>>,
+  > {
+    Box::pin(login_provider::list_providers())
+  }
+
+  fn get_external_provider(
+    &self,
+    id: String,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<Option<ExternalLoginProvider>>,
+  > {
+    Box::pin(login_provider::get_provider(id))
+  }
+
+  fn create_external_provider(
+    &self,
+    provider: ExternalLoginProvider,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let name = provider.name.clone();
+      recorded(
+        LogOperation::Create,
+        None,
+        |created| match created {
+          Ok(created) => {
+            AuditTarget::id(LogTargetKind::LoginProvider, &created.id)
+          }
+          Err(_) => {
+            AuditTarget::name(LogTargetKind::LoginProvider, name)
+          }
+        },
+        login_provider::create_provider(provider).await,
+      )
+      .map(|_| ())
+    })
+  }
+
+  fn update_external_provider(
+    &self,
+    provider: ExternalLoginProvider,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let name = provider.name.clone();
+      recorded(
+        LogOperation::Update,
+        None,
+        |updated| match updated {
+          Ok(updated) => {
+            AuditTarget::id(LogTargetKind::LoginProvider, &updated.id)
+          }
+          Err(_) => {
+            AuditTarget::name(LogTargetKind::LoginProvider, name)
+          }
+        },
+        login_provider::update_provider(provider).await,
+      )
+      .map(|_| ())
+    })
+  }
+
+  fn delete_external_provider(
+    &self,
+    id: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      recorded(
+        LogOperation::Delete,
+        None,
+        |deleted| match deleted {
+          Ok(deleted) => {
+            AuditTarget::id(LogTargetKind::LoginProvider, &deleted.id)
+          }
+          Err(_) => {
+            AuditTarget::name(LogTargetKind::LoginProvider, &id)
+          }
+        },
+        login_provider::delete_provider(id.clone()).await,
+      )
+      .map(|_| ())
+    })
+  }
+
+  fn find_user_with_external_login(
+    &self,
+    provider_id: String,
+    external_id: String,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<Option<BoxAuthUser>>,
+  > {
+    Box::pin(async move {
+      let user =
+        find_user_with_external_login(provider_id, external_id)
+          .await?
+          .map(|user| Box::new(AuthUser(user)) as BoxAuthUser);
+      Ok(user)
+    })
+  }
+
+  /// See [Self::sign_up_local_user] on `no_users_exist`.
+  ///
+  /// The groups the provider reports (OIDC group mapping) become
+  /// the new user's groups, and a user in one of the provider's
+  /// admin groups is created as an enabled admin, whatever
+  /// `enable_new_users` says: onboarding admins through the
+  /// provider is what the admin groups are for.
+  fn sign_up_external_user(
+    &self,
+    username: String,
+    info: ExternalLoginInfo,
+    _no_users_exist: bool,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
+    Box::pin(async move {
+      let admin = info.admin == Some(true);
+      let groups = info.groups.clone();
+      let body =
+        sign_up_user_body(username, None, info.avatar_url.clone());
+      let created = sign_up_user(
+        move |no_users_exist| {
+          let body = body(no_users_exist);
+          CreateUser {
+            enabled: body.enabled || admin,
+            admin: Some(no_users_exist || admin),
+            groups,
+            ..body
+          }
+        },
+        Some(external_login_link(info)),
+      )
+      .await;
+      record_sign_up(&created);
+      created
+    })
+  }
+
+  /// Maps the provider's groups / admin groups onto the user on
+  /// every external login, see
+  /// [sync_external_user](crate::db::query::user::sync_external_user).
+  fn sync_external_user(
+    &self,
+    user_id: String,
+    info: ExternalLoginInfo,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let synced = sync_external_user(
+        user_id.clone(),
+        info.provider_id,
+        ExternalUserReport {
+          groups: info.groups,
+          admin: info.admin,
         },
       )
-      .await
+      .await;
+      // Only the logins that changed the user leave a record.
+      if !matches!(synced, Ok(false)) {
+        record(
+          LogOperation::Update,
+          Some(&user_id),
+          user_target(&user_id),
+          synced.as_ref().err(),
+        );
+      }
+      synced.map(|_| ())
+    })
+  }
+
+  fn link_external_login(
+    &self,
+    user_id: String,
+    info: ExternalLoginInfo,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        link_external_login(
+          UserId(user_id.clone()),
+          external_login_link(info),
+        )
+        .await
+        .map(|_| ()),
+      )
+    })
+  }
+
+  fn unlink_external_login(
+    &self,
+    user_id: String,
+    provider_id: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        unlink_external_login(user_id.clone(), provider_id)
+          .await
+          .map(|_| ()),
+      )
+    })
+  }
+
+  // =====================
+  // = WORKLOAD IDENTITY =
+  // =====================
+
+  /// The `trusted_issuers` of the Core config.
+  fn static_trusted_issuers(&self) -> Vec<TrustedIssuer> {
+    trusted_issuer::static_issuers()
+  }
+
+  fn list_trusted_issuers(
+    &self,
+  ) -> mogh_auth_server::DynFuture<
+    mogh_error::Result<Vec<TrustedIssuer>>,
+  > {
+    Box::pin(trusted_issuer::list_issuers())
+  }
+
+  fn create_trusted_issuer(
+    &self,
+    issuer: TrustedIssuer,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let name = issuer.name.clone();
+      recorded(
+        LogOperation::Create,
+        None,
+        |created| match created {
+          Ok(id) => AuditTarget::id(LogTargetKind::TrustedIssuer, id),
+          Err(_) => {
+            AuditTarget::name(LogTargetKind::TrustedIssuer, name)
+          }
+        },
+        trusted_issuer::create_issuer(issuer).await,
+      )
       .map(|_| ())
     })
   }
 
-  // =============
-  // = OIDC AUTH =
-  // =============
-
-  fn oidc_config(&self) -> Option<&OidcConfig> {
-    Some(&core_config().oidc)
-  }
-
-  fn find_user_with_oidc_subject(
+  fn update_trusted_issuer(
     &self,
-    subject: SubjectIdentifier,
-  ) -> mogh_auth_server::DynFuture<
-    mogh_error::Result<Option<BoxAuthUser>>,
-  > {
+    issuer: TrustedIssuer,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
-      let user = find_user_with_external_login(
-        ExternalLoginKind::Oidc,
-        subject.into(),
+      let name = issuer.name.clone();
+      recorded(
+        LogOperation::Update,
+        None,
+        |updated| match updated {
+          Ok(id) => AuditTarget::id(LogTargetKind::TrustedIssuer, id),
+          Err(_) => {
+            AuditTarget::name(LogTargetKind::TrustedIssuer, name)
+          }
+        },
+        trusted_issuer::update_issuer(issuer).await,
       )
-      .await?
-      .map(|user| Box::new(AuthUser(user)) as BoxAuthUser);
-      Ok(user)
+      .map(|_| ())
     })
   }
 
-  /// See [Self::sign_up_local_user] on `no_users_exist`.
-  fn sign_up_oidc_user(
+  fn delete_trusted_issuer(
     &self,
-    username: String,
-    subject: SubjectIdentifier,
-    _no_users_exist: bool,
+    id: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      recorded(
+        LogOperation::Delete,
+        None,
+        |deleted| match deleted {
+          Ok(row) => {
+            AuditTarget::id(LogTargetKind::TrustedIssuer, row)
+          }
+          Err(_) => {
+            AuditTarget::name(LogTargetKind::TrustedIssuer, &id)
+          }
+        },
+        trusted_issuer::delete_issuer(id.clone()).await,
+      )
+      .map(|_| ())
+    })
+  }
+
+  fn get_or_create_workload_user(
+    &self,
+    identity: WorkloadIdentity,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
-      sign_up_user(
-        sign_up_user_body(username, None, None),
-        Some((ExternalLoginKind::Oidc, subject.into())),
-      )
-      .await
+      let user =
+        trusted_issuer::get_or_create_workload_user(identity).await;
+      // The exchanges themselves are logins (the auth server logs
+      // them); the user a rule's first one creates is a write.
+      if let Ok((user, true)) = &user {
+        record(
+          LogOperation::Create,
+          Some(&user.id.0),
+          user_target(&user.id.0),
+          None,
+        );
+      }
+      user.map(|(user, _)| user.id.0)
     })
   }
 
-  fn link_oidc_login(
+  fn unlink_local_login(
     &self,
     user_id: String,
-    subject: SubjectIdentifier,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
-      link_external_login(
-        UserId(user_id),
-        ExternalLoginKind::Oidc,
-        subject.into(),
-      )
-      .await
-      .map(|_| ())
-    })
-  }
-
-  // ===============
-  // = GITHUB AUTH =
-  // ===============
-
-  fn github_config(&self) -> Option<&NamedOauthConfig> {
-    Some(&core_config().github_oauth)
-  }
-
-  fn find_user_with_github_id(
-    &self,
-    github_id: String,
-  ) -> mogh_auth_server::DynFuture<
-    mogh_error::Result<Option<BoxAuthUser>>,
-  > {
-    Box::pin(async move {
-      let user = find_user_with_external_login(
-        ExternalLoginKind::Github,
-        github_id,
-      )
-      .await?
-      .map(|user| Box::new(AuthUser(user)) as BoxAuthUser);
-      Ok(user)
-    })
-  }
-
-  fn link_github_login(
-    &self,
-    user_id: String,
-    github_id: String,
-    _avatar_url: String,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async move {
-      link_external_login(
-        UserId(user_id),
-        ExternalLoginKind::Github,
-        github_id,
-      )
-      .await
-      .map(|_| ())
-    })
-  }
-
-  /// See [Self::sign_up_local_user] on `no_users_exist`.
-  fn sign_up_github_user(
-    &self,
-    username: String,
-    github_id: String,
-    avatar: String,
-    _no_users_exist: bool,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
-    Box::pin(async move {
-      sign_up_user(
-        sign_up_user_body(username, None, Some(avatar)),
-        Some((ExternalLoginKind::Github, github_id)),
-      )
-      .await
-    })
-  }
-
-  // ===============
-  // = GOOGLE AUTH =
-  // ===============
-
-  fn google_config(&self) -> Option<&NamedOauthConfig> {
-    Some(&core_config().google_oauth)
-  }
-
-  fn find_user_with_google_id(
-    &self,
-    google_id: String,
-  ) -> mogh_auth_server::DynFuture<
-    mogh_error::Result<Option<BoxAuthUser>>,
-  > {
-    Box::pin(async move {
-      let user = find_user_with_external_login(
-        ExternalLoginKind::Google,
-        google_id,
-      )
-      .await?
-      .map(|user| Box::new(AuthUser(user)) as BoxAuthUser);
-      Ok(user)
-    })
-  }
-
-  fn link_google_login(
-    &self,
-    user_id: String,
-    google_id: String,
-    _avatar_url: String,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async move {
-      link_external_login(
-        UserId(user_id),
-        ExternalLoginKind::Google,
-        google_id,
-      )
-      .await
-      .map(|_| ())
-    })
-  }
-
-  /// See [Self::sign_up_local_user] on `no_users_exist`.
-  fn sign_up_google_user(
-    &self,
-    username: String,
-    google_id: String,
-    avatar: String,
-    _no_users_exist: bool,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
-    Box::pin(async move {
-      sign_up_user(
-        sign_up_user_body(username, None, Some(avatar)),
-        Some((ExternalLoginKind::Google, google_id)),
-      )
-      .await
-    })
-  }
-
-  // ==========
-  // = UNLINK =
-  // ==========
-
-  fn unlink_login(
-    &self,
-    user_id: String,
-    provider: LoginProvider,
-  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async move {
-      let kind = match provider {
-        LoginProvider::Local => {
-          // Handle password updates using field updater
-          let update = UpdateUserFields {
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        // The empty hash means password login is not set up.
+        update_user_fields(
+          user_id.clone(),
+          UpdateUserFields {
             password: Some(String::new()),
             ..Default::default()
-          };
-          return update_user_fields(user_id, update)
-            .await
-            .map(|_| ());
-        }
-        LoginProvider::Oidc => ExternalLoginKind::Oidc,
-        LoginProvider::Github => ExternalLoginKind::Github,
-        LoginProvider::Google => ExternalLoginKind::Google,
-      };
-      unlink_external_login(user_id, kind).await?;
-      Ok(())
+          },
+        )
+        .await
+        .map(|_| ()),
+      )
     })
   }
 
@@ -668,8 +895,16 @@ impl AuthImpl for CicadaAuthImpl {
     user_id: String,
     passkey: Option<Passkey>,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async {
-      update_user_passkey(user_id, passkey).await.map(|_| ())
+    Box::pin(async move {
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        update_user_passkey(user_id.clone(), passkey)
+          .await
+          .map(|_| ()),
+      )
     })
   }
 
@@ -683,16 +918,22 @@ impl AuthImpl for CicadaAuthImpl {
     totp_secret: String,
     _hashed_recovery_codes: Vec<String>,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async {
-      update_user_fields(
-        user_id,
-        UpdateUserFields {
-          totp_secret: Some(totp_secret),
-          ..Default::default()
-        },
+    Box::pin(async move {
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        update_user_fields(
+          user_id.clone(),
+          UpdateUserFields {
+            totp_secret: Some(totp_secret),
+            ..Default::default()
+          },
+        )
+        .await
+        .map(|_| ()),
       )
-      .await
-      .map(|_| ())
     })
   }
 
@@ -700,16 +941,22 @@ impl AuthImpl for CicadaAuthImpl {
     &self,
     user_id: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(async {
-      update_user_fields(
-        user_id,
-        UpdateUserFields {
-          totp_secret: Some(String::new()),
-          ..Default::default()
-        },
+    Box::pin(async move {
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        update_user_fields(
+          user_id.clone(),
+          UpdateUserFields {
+            totp_secret: Some(String::new()),
+            ..Default::default()
+          },
+        )
+        .await
+        .map(|_| ()),
       )
-      .await
-      .map(|_| ())
     })
   }
 
@@ -722,15 +969,21 @@ impl AuthImpl for CicadaAuthImpl {
     external_skip_2fa: bool,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
-      update_user_fields(
-        user_id,
-        UpdateUserFields {
-          external_skip_2fa: Some(external_skip_2fa),
-          ..Default::default()
-        },
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        update_user_fields(
+          user_id.clone(),
+          UpdateUserFields {
+            external_skip_2fa: Some(external_skip_2fa),
+            ..Default::default()
+          },
+        )
+        .await
+        .map(|_| ()),
       )
-      .await
-      .map(|_| ())
     })
   }
 
@@ -773,17 +1026,28 @@ impl AuthImpl for CicadaAuthImpl {
     let expires = expires_at(body.expires);
     Box::pin(async move {
       let expires = expires?;
-      create_api_key(CreateApiKeyQuery {
-        user: UserId(user_id),
-        name: body.name,
-        key,
-        secret: hashed_secret,
-        enabled: true,
-        expires_at: expires,
-        // Already trimmed + validated by the auth server.
-        cidr_whitelist: body.cidr_whitelist,
-      })
-      .await
+      let name = body.name.clone();
+      recorded(
+        LogOperation::Create,
+        Some(&user_id),
+        |created| match created {
+          Ok(created) => {
+            AuditTarget::id(LogTargetKind::ApiKey, &created.id)
+          }
+          Err(_) => AuditTarget::name(LogTargetKind::ApiKey, name),
+        },
+        create_api_key(CreateApiKeyQuery {
+          user: UserId(user_id.clone()),
+          name: body.name,
+          key,
+          secret: hashed_secret,
+          enabled: true,
+          expires_at: expires,
+          // Already trimmed + validated by the auth server.
+          cidr_whitelist: body.cidr_whitelist,
+        })
+        .await,
+      )
       .map(|_| ())
     })
   }
@@ -805,9 +1069,20 @@ impl AuthImpl for CicadaAuthImpl {
     &self,
     key: String,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
-    Box::pin(
-      async move { delete_api_key_with_key(key).await.map(|_| ()) },
-    )
+    Box::pin(async move {
+      recorded(
+        LogOperation::Delete,
+        None,
+        |deleted| match deleted {
+          Ok(deleted) => {
+            AuditTarget::id(LogTargetKind::ApiKey, &deleted.id)
+          }
+          Err(_) => None,
+        },
+        delete_api_key_with_key(key).await,
+      )
+      .map(|_| ())
+    })
   }
 }
 

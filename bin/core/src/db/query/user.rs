@@ -15,7 +15,8 @@ use mogh_error::{
 use sqlx::{Postgres, Transaction};
 
 use crate::db::sql::{
-  conflict_on_unique_violation, id_uuid, ids_uuid, maybe_id, parse_id,
+  conflict_on_unique_violation, id_uuid, ids_uuid, maybe_id, new_id,
+  parse_id,
 };
 use crate::db::{
   pool,
@@ -160,6 +161,7 @@ fn entity(
     admin: user.admin,
     super_admin: user.super_admin,
     cidr_whitelist: user.cidr_whitelist,
+    workload: user.workload,
     created_at: user.created_at,
     updated_at: user.updated_at,
   }
@@ -194,8 +196,15 @@ pub async fn list_users_by_ids(
     .collect()
 }
 
+/// Counts the users who can sign in. The users of workload identity
+/// rules are left out: a CI job exchanging a token on a fresh
+/// instance (a trusted issuer from the Core config) must not take
+/// the place of the first sign up, who becomes the super admin.
+const COUNT_SIGN_IN_USERS: &str =
+  "SELECT COUNT(*) FROM users WHERE workload_issuer IS NULL";
+
 pub async fn no_users_exist() -> mogh_error::Result<bool> {
-  let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+  let count: i64 = sqlx::query_scalar(COUNT_SIGN_IN_USERS)
     .fetch_one(pool())
     .await
     .context("Failed to query database for user")?;
@@ -215,16 +224,46 @@ pub async fn find_user_with_username(
     .transpose()
 }
 
+/// A user's identity at an external login provider, as stored on
+/// the `external_logins` row linking the two.
+pub struct ExternalLoginLink {
+  /// The provider's auth id (see `external_logins.provider_id`).
+  pub provider_id: String,
+  pub kind: ExternalLoginKind,
+  pub external_id: String,
+  /// What the provider reported about the user (OIDC group
+  /// mapping), recorded on the link by [sign_up_user]: a new user
+  /// holds nothing otherwise, so everything reported is the
+  /// link's. [link_external_login] ignores it, the auth server
+  /// follows a link with [sync_external_user].
+  pub report: ExternalUserReport,
+}
+
+/// What an external login provider reported about a user on a
+/// successful authentication (OIDC group mapping).
+#[derive(Default)]
+pub struct ExternalUserReport {
+  /// The user's full list of groups at the provider. None: no
+  /// group information, the user's groups are left as they are.
+  pub groups: Option<Vec<String>>,
+  /// Whether the user is in one of the provider's admin groups.
+  /// None: not configured / unknown, the flag is left as it is.
+  pub admin: Option<bool>,
+}
+
+/// External ids are only unique per provider: the lookup matches
+/// the provider as well, or another provider issuing the same id
+/// would log in as the user.
 pub async fn find_user_with_external_login(
-  kind: ExternalLoginKind,
+  provider_id: String,
   external_id: String,
 ) -> mogh_error::Result<Option<UserRecord>> {
   sqlx::query(
     "SELECT u.* FROM users u
      JOIN external_logins e ON e.user_id = u.id
-     WHERE e.kind = $1 AND e.external_id = $2",
+     WHERE e.provider_id = $1 AND e.external_id = $2",
   )
-  .bind(kind.as_ref())
+  .bind(provider_id)
   .bind(external_id)
   .fetch_optional(pool())
   .await
@@ -234,9 +273,11 @@ pub async fn find_user_with_external_login(
   .transpose()
 }
 
-/// The registration insert behind all four sign up flows of the
-/// auth surface (local, OIDC, GitHub, Google), together with the
-/// external login row when the flow has one.
+/// The registration insert behind the sign up flows of the auth
+/// surface (local, and every external login provider), together
+/// with the external login row when the flow has one. The groups
+/// an external login maps onto the user belong in `body` as well
+/// as on the link (see [sync_external_user]).
 ///
 /// The first user of an instance becomes its super admin, which can race.
 /// The insert therefore runs inside the [SuperAdminGuard]'s advisory lock
@@ -245,10 +286,10 @@ pub async fn find_user_with_external_login(
 /// plain user.
 pub async fn sign_up_user(
   body: impl FnOnce(bool) -> CreateUser,
-  external_login: Option<(ExternalLoginKind, String)>,
+  external_login: Option<ExternalLoginLink>,
 ) -> mogh_error::Result<String> {
   let mut guard = SuperAdminGuard::begin().await?;
-  let users: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+  let users: i64 = sqlx::query_scalar(COUNT_SIGN_IN_USERS)
     .fetch_one(&mut *guard.tx)
     .await
     .context("Failed to query database for user")?;
@@ -273,12 +314,15 @@ pub async fn sign_up_user(
     .map_err(|e| conflict_on_unique_violation(e.into()))?;
   let user_id: Uuid = sqlx::Row::try_get(&user_row, "id")
     .context("Failed to read created user id")?;
-  if let Some((kind, external_id)) = external_login {
+  if let Some(link) = external_login {
     let mut insert = InsertBuilder::new("external_logins");
     insert
       .set("user_id", user_id)
-      .set("kind", kind.as_ref().to_string())
-      .set("external_id", external_id);
+      .set("provider_id", link.provider_id)
+      .set("kind", link.kind.as_ref().to_string())
+      .set("external_id", link.external_id)
+      .set("groups", dedupe(link.report.groups.unwrap_or_default()))
+      .set("admin", link.report.admin == Some(true));
     insert
       .fetch_created(&mut *guard.tx)
       .await
@@ -291,16 +335,20 @@ pub async fn sign_up_user(
   Ok(UserId::from_u128(user_id.as_u128()).0)
 }
 
+/// Links the login to the user. The link starts out having mapped
+/// nothing: the auth server follows a link with
+/// [sync_external_user], which maps the provider's report onto
+/// the user and records on the link what that changed.
 pub async fn link_external_login(
   user: UserId,
-  kind: ExternalLoginKind,
-  external_id: String,
+  link: ExternalLoginLink,
 ) -> mogh_error::Result<ExternalLoginRecord> {
   let mut insert = InsertBuilder::new("external_logins");
   insert
     .set("user_id", id_uuid(&user)?)
-    .set("kind", kind.as_ref().to_string())
-    .set("external_id", external_id);
+    .set("provider_id", link.provider_id)
+    .set("kind", link.kind.as_ref().to_string())
+    .set("external_id", link.external_id);
   insert
     .fetch_created(pool())
     .await
@@ -309,24 +357,560 @@ pub async fn link_external_login(
     .map(|row| external_login_record(&row))?
 }
 
+/// Removes the user's link to the provider, taking what it mapped
+/// onto the user with it (see [remove_link_grants]).
 pub async fn unlink_external_login(
   user_id: String,
-  kind: ExternalLoginKind,
+  provider_id: String,
 ) -> mogh_error::Result<ExternalLoginRecord> {
-  sqlx::query(
+  let user_id = parse_id::<UserId>(&user_id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+  remove_link_grants(&mut tx, Some(user_id), &provider_id).await?;
+  let login = sqlx::query(
     "DELETE FROM external_logins
-     WHERE user_id = $1 AND kind = $2
+     WHERE user_id = $1 AND provider_id = $2
      RETURNING *",
   )
-  .bind(parse_id::<UserId>(&user_id)?)
-  .bind(kind.as_ref())
-  .fetch_optional(pool())
+  .bind(user_id)
+  .bind(provider_id)
+  .fetch_optional(&mut *tx)
   .await
   .context("Failed to delete external login")?
   .as_ref()
   .map(external_login_record)
   .context("Missing external login deletion response.")
-  .status_code(StatusCode::NOT_FOUND)?
+  .status_code(StatusCode::NOT_FOUND)??;
+  tx.commit()
+    .await
+    .context("Failed to commit external login delete")?;
+  Ok(login)
+}
+
+/// Takes what a provider's links mapped onto their users off those
+/// users again, ahead of the links' removal: of `user` alone (an
+/// unlink), or of every user linked to the provider (the
+/// provider's deletion). Access a login provider granted must not
+/// outlive the link it was granted through: deleting a provider
+/// (a compromised one, say) revokes what it handed out.
+///
+/// - The groups the link put on the user (`external_logins.groups`),
+///   except the ones another of the user's links maps too.
+/// - The admin flag, when the link's provider had the user in its
+///   admin groups and no other link's does. Never a super admin's
+///   (see [sync_external_user]), so no [SuperAdminGuard] either.
+pub async fn remove_link_grants(
+  tx: &mut Transaction<'_, Postgres>,
+  user: Option<Uuid>,
+  provider_id: &str,
+) -> mogh_error::Result<()> {
+  sqlx::query(
+    "UPDATE users u SET groups = ARRAY(
+       SELECT g FROM unnest(u.groups) WITH ORDINALITY AS t(g, n)
+       WHERE g <> ALL(l.groups)
+          OR EXISTS(
+            SELECT 1 FROM external_logins o
+            WHERE o.user_id = u.id
+              AND o.provider_id <> l.provider_id
+              AND g = ANY(o.groups)
+          )
+       ORDER BY n
+     )
+     FROM external_logins l
+     WHERE l.user_id = u.id
+       AND l.provider_id = $1
+       AND ($2::uuid IS NULL OR u.id = $2)
+       AND u.groups && l.groups",
+  )
+  .bind(provider_id)
+  .bind(user)
+  .execute(&mut **tx)
+  .await
+  .context("Failed to remove the external login's groups")?;
+  sqlx::query(
+    "UPDATE users u SET admin = FALSE
+     FROM external_logins l
+     WHERE l.user_id = u.id
+       AND l.provider_id = $1
+       AND ($2::uuid IS NULL OR u.id = $2)
+       AND l.admin AND u.admin AND NOT u.super_admin
+       AND NOT EXISTS(
+         SELECT 1 FROM external_logins o
+         WHERE o.user_id = u.id
+           AND o.provider_id <> l.provider_id
+           AND o.admin
+       )",
+  )
+  .bind(provider_id)
+  .bind(user)
+  .execute(&mut **tx)
+  .await
+  .context("Failed to remove the external login's admin flag")?;
+  Ok(())
+}
+
+/// Maps what the provider reported onto the user, on every
+/// external login (and directly after a sign up / link):
+///
+/// - **groups**: the reported groups are added to the user's, and
+///   the ones this link added on an earlier login which the
+///   provider no longer reports are removed. The link remembers
+///   what it put there (`external_logins.groups`, see
+///   [link_owned_groups]): a group the user holds otherwise,
+///   granted inside Cicada, is never recorded, and so never taken
+///   away, and neither is one another of the user's links maps.
+/// - **admin**: the flag follows the provider, and the link
+///   remembers the report, with one exception: a super admin is
+///   never demoted. The super admin flag is only managed inside
+///   Cicada, and demoting its holder could leave the instance
+///   without an acting super admin. It also means the writes here
+///   can not stand a super admin down, so they do not need the
+///   [SuperAdminGuard].
+///
+/// The user row is locked for the duration, so two logins of the
+/// same user can not interleave their group math. Returns whether
+/// the user changed (the audit log records the logins that did).
+pub async fn sync_external_user(
+  user_id: String,
+  provider_id: String,
+  report: ExternalUserReport,
+) -> mogh_error::Result<bool> {
+  if report.groups.is_none() && report.admin.is_none() {
+    return Ok(false);
+  }
+  let mut changed = false;
+  let user_id = parse_id::<UserId>(&user_id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+  let current: Vec<String> = sqlx::query_scalar(
+    "SELECT groups FROM users WHERE id = $1 FOR UPDATE",
+  )
+  .bind(user_id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to query database for user")?
+  .context("No user found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?;
+
+  if let Some(reported) = report.groups {
+    let reported = dedupe(reported);
+    let links: Vec<(String, Vec<String>)> = sqlx::query_as(
+      "SELECT provider_id, groups FROM external_logins
+       WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await
+    .context("Failed to query database for external logins")?;
+    let mut previous = &Vec::new();
+    let mut others = Vec::new();
+    for (link_provider_id, groups) in &links {
+      if *link_provider_id == provider_id {
+        previous = groups;
+      } else {
+        others.extend(groups);
+      }
+    }
+    let groups =
+      merge_link_groups(&current, previous, &others, &reported);
+    if groups != current {
+      sqlx::query("UPDATE users SET groups = $2 WHERE id = $1")
+        .bind(user_id)
+        .bind(groups)
+        .execute(&mut *tx)
+        .await
+        .context("Failed to update user groups")?;
+      changed = true;
+    }
+    let owned =
+      link_owned_groups(&current, previous, &others, reported);
+    if owned != *previous {
+      sqlx::query(
+        "UPDATE external_logins SET groups = $3
+         WHERE user_id = $1 AND provider_id = $2",
+      )
+      .bind(user_id)
+      .bind(&provider_id)
+      .bind(owned)
+      .execute(&mut *tx)
+      .await
+      .context("Failed to update external login groups")?;
+    }
+  }
+
+  if let Some(admin) = report.admin {
+    let flagged = sqlx::query(
+      "UPDATE users SET admin = $2
+       WHERE id = $1 AND admin <> $2 AND ($2 OR NOT super_admin)",
+    )
+    .bind(user_id)
+    .bind(admin)
+    .execute(&mut *tx)
+    .await
+    .context("Failed to update user admin flag")?
+    .rows_affected();
+    changed |= flagged > 0;
+    sqlx::query(
+      "UPDATE external_logins SET admin = $3
+       WHERE user_id = $1 AND provider_id = $2 AND admin <> $3",
+    )
+    .bind(user_id)
+    .bind(&provider_id)
+    .bind(admin)
+    .execute(&mut *tx)
+    .await
+    .context("Failed to update external login admin flag")?;
+  }
+
+  tx.commit()
+    .await
+    .context("Failed to commit external user sync")?;
+  Ok(changed)
+}
+
+fn dedupe(groups: Vec<String>) -> Vec<String> {
+  let mut deduped = Vec::with_capacity(groups.len());
+  for group in groups {
+    if !deduped.contains(&group) {
+      deduped.push(group);
+    }
+  }
+  deduped
+}
+
+/// The user's groups after a link's sync: `current` without the
+/// groups the link put there before (`previous`) that are neither
+/// `reported` any more nor mapped by another link (`others`),
+/// then the newly reported ones appended. Order is kept.
+fn merge_link_groups(
+  current: &[String],
+  previous: &[String],
+  others: &[&String],
+  reported: &[String],
+) -> Vec<String> {
+  let mut groups = current
+    .iter()
+    .filter(|group| {
+      !previous.contains(group)
+        || reported.contains(group)
+        || others.contains(group)
+    })
+    .cloned()
+    .collect::<Vec<_>>();
+  for group in reported {
+    if !groups.contains(group) {
+      groups.push(group.clone());
+    }
+  }
+  groups
+}
+
+// =====================
+// = WORKLOAD IDENTITY =
+// =====================
+
+/// The user of a workload identity rule, as the verified token
+/// exchange defines it.
+pub struct WorkloadUser {
+  /// The auth ids of the trusted issuer and its matched rule,
+  /// which identify the user.
+  pub issuer_id: String,
+  pub rule_id: String,
+  /// The name of the rule, to name a new user after.
+  pub rule_name: String,
+  /// The full definition of what the user can do.
+  pub groups: Vec<String>,
+  pub admin: bool,
+  /// The subject of the exchanged token.
+  pub subject: String,
+}
+
+/// Subjects are as long as the issuer likes.
+const MAX_WORKLOAD_SUBJECT_LENGTH: usize = 512;
+
+pub async fn find_workload_user(
+  issuer_id: &str,
+  rule_id: &str,
+) -> mogh_error::Result<Option<UserRecord>> {
+  sqlx::query(
+    "SELECT * FROM users
+     WHERE workload_issuer = $1 AND workload_rule = $2",
+  )
+  .bind(issuer_id)
+  .bind(rule_id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for workload user")?
+  .as_ref()
+  .map(user_record)
+  .transpose()
+}
+
+/// The user of the rule, created on its first use, with the rule's
+/// groups and admin flag applied, on every exchange: they are the
+/// full definition of what the user can do, whatever the row said
+/// before. Unchanged rows are not written.
+///
+/// None of the sign up logic applies: the user is created enabled
+/// (the rule is the approval `enable_new_users` stands for), never
+/// takes the first user's super admin flag, and `enabled` is the
+/// admin's switch afterwards: a disabled user is refused here (403,
+/// untouched), rather than handed a token every request would then
+/// reject as bad credentials. The user never holds the super admin
+/// flag (by CHECK), so none of these writes can stand a super admin
+/// down and they need no [SuperAdminGuard].
+pub async fn get_or_create_workload_user(
+  workload: WorkloadUser,
+) -> mogh_error::Result<(UserRecord, bool)> {
+  let subject = workload
+    .subject
+    .chars()
+    .take(MAX_WORKLOAD_SUBJECT_LENGTH)
+    .collect::<String>();
+  let groups = dedupe(workload.groups);
+
+  if let Some(user) =
+    find_workload_user(&workload.issuer_id, &workload.rule_id).await?
+  {
+    if !user.enabled {
+      return Err(
+        anyhow!(
+          "The user of this workload ('{}') is disabled",
+          user.username
+        )
+        .status_code(StatusCode::FORBIDDEN),
+      );
+    }
+    let last_subject = user
+      .workload
+      .as_ref()
+      .map(|workload| workload.last_subject.as_str());
+    if user.groups == groups
+      && user.admin == workload.admin
+      && last_subject == Some(subject.as_str())
+    {
+      return Ok((user, false));
+    }
+    // Still guarded on `enabled`: disabling the user in between
+    // wins (the refusal then comes with the next exchange).
+    return sqlx::query(
+      "UPDATE users
+       SET groups = $2, admin = $3, workload_subject = $4
+       WHERE id = $1 AND enabled
+       RETURNING *",
+    )
+    .bind(id_uuid(&user.id)?)
+    .bind(groups)
+    .bind(workload.admin)
+    .bind(subject)
+    .fetch_optional(pool())
+    .await
+    .context("Failed to apply workload rule to its user")?
+    .as_ref()
+    .map(user_record)
+    .unwrap_or(Ok(user))
+    .map(|user| (user, false));
+  }
+
+  // `workload-{rule name}`, made unique with the rule id if it is
+  // taken (by a sign in user, or a rule of the same name on another
+  // issuer), and with a random tail should even that be.
+  let base = workload_username(&workload.rule_name, "");
+  let suffix = format!("-{}", username_chars(&workload.rule_id));
+  let candidates = [
+    base,
+    workload_username(&workload.rule_name, &suffix),
+    workload_username(
+      &workload.rule_name,
+      &format!("{suffix}-{}", &new_id().simple().to_string()[24..]),
+    ),
+  ];
+  let mut conflict = None;
+  for username in candidates {
+    let mut insert = InsertBuilder::new("users");
+    insert
+      .set("username", username)
+      .set("enabled", true)
+      .set("groups", groups.clone())
+      .set("admin", workload.admin)
+      .set("workload_issuer", workload.issuer_id.clone())
+      .set("workload_rule", workload.rule_id.clone())
+      .set("workload_subject", subject.clone());
+    let e = match insert.fetch_created(pool()).await {
+      Ok(row) => return user_record(&row).map(|user| (user, true)),
+      Err(e) => conflict_on_unique_violation(
+        mogh_error::Error::from(e)
+          .error
+          .context("Failed to create workload user on database")
+          .into(),
+      ),
+    };
+    if e.status != StatusCode::CONFLICT {
+      return Err(e);
+    }
+    // Which unique index? Another first exchange of the rule won
+    // (issuer, rule): its user is ours. Otherwise the username is
+    // taken: on to the next one.
+    if let Some(user) =
+      find_workload_user(&workload.issuer_id, &workload.rule_id)
+        .await?
+    {
+      return Ok((user, false));
+    }
+    conflict = Some(e);
+  }
+  Err(conflict.expect("at least one username was tried"))
+}
+
+/// Usernames allow `a-z A-Z 0-9 . _ @ -`; the rest becomes `-`.
+fn username_chars(value: &str) -> String {
+  value
+    .chars()
+    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+    .collect::<String>()
+    .to_lowercase()
+}
+
+/// `workload-{rule name}{suffix}` in the characters and the length
+/// usernames allow, the name giving way to the suffix.
+fn workload_username(rule_name: &str, suffix: &str) -> String {
+  const PREFIX: &str = "workload-";
+  // mogh_auth_server::validations::MAX_USERNAME_LENGTH
+  const MAX_LENGTH: usize = 100;
+  let name = username_chars(rule_name.trim());
+  let room = MAX_LENGTH.saturating_sub(PREFIX.len() + suffix.len());
+  format!("{PREFIX}{}{suffix}", &name[..name.len().min(room)])
+}
+
+/// What a rule currently grants its user: its groups and admin
+/// flag, or nothing at all while the rule (or its issuer) is
+/// disabled.
+pub struct WorkloadRuleGrant {
+  pub rule_id: String,
+  pub groups: Vec<String>,
+  pub admin: bool,
+}
+
+/// Applies the issuer's rules to the users they already have, when
+/// the rules change (a stored issuer's update, the Core config at
+/// startup) rather than on the user's next exchange: a rule that
+/// lost its admin flag or a group, or was disabled, must take
+/// effect on the tokens its user already holds, and a disabled
+/// rule's user never comes back for another exchange at all.
+/// Returns the number of users changed.
+pub async fn apply_workload_rules<'e, E>(
+  executor: E,
+  issuer_id: &str,
+  grants: &[WorkloadRuleGrant],
+) -> mogh_error::Result<u64>
+where
+  E: sqlx::Executor<'e, Database = Postgres>,
+{
+  if grants.is_empty() {
+    return Ok(0);
+  }
+  let rules = grants
+    .iter()
+    .map(|grant| grant.rule_id.clone())
+    .collect::<Vec<_>>();
+  // Arrays of arrays must be rectangular: the groups travel as json.
+  let groups = grants
+    .iter()
+    .map(|grant| serde_json::json!(dedupe(grant.groups.clone())))
+    .collect::<Vec<_>>();
+  let admins =
+    grants.iter().map(|grant| grant.admin).collect::<Vec<_>>();
+  Ok(
+    sqlx::query(
+      "UPDATE users u
+       SET groups = g.groups, admin = g.admin
+       FROM (
+         SELECT rule, admin, ARRAY(
+           SELECT jsonb_array_elements_text(groups)
+         ) AS groups
+         FROM UNNEST($2::text[], $3::jsonb[], $4::bool[])
+           AS t(rule, groups, admin)
+       ) g
+       WHERE u.workload_issuer = $1
+         AND u.workload_rule = g.rule
+         AND (u.groups, u.admin) IS DISTINCT FROM (g.groups, g.admin)",
+    )
+    .bind(issuer_id)
+    .bind(rules)
+    .bind(groups)
+    .bind(admins)
+    .execute(executor)
+    .await
+    .context("Failed to apply workload rules to their users")?
+    .rows_affected(),
+  )
+}
+
+/// Deletes the users of the issuer's rules which are not among
+/// `keep_rules` (none: every user of the issuer), when the rules
+/// (or the issuer) are removed. Api keys and logins cascade, though
+/// a workload user never has any. Audit records keep the actor's
+/// name. Returns the number of users deleted.
+pub async fn delete_workload_users(
+  tx: &mut Transaction<'_, Postgres>,
+  issuer_id: &str,
+  keep_rules: &[String],
+) -> mogh_error::Result<u64> {
+  Ok(
+    sqlx::query(
+      "DELETE FROM users
+       WHERE workload_issuer = $1 AND workload_rule <> ALL($2)",
+    )
+    .bind(issuer_id)
+    .bind(keep_rules)
+    .execute(&mut **tx)
+    .await
+    .context("Failed to delete workload users")?
+    .rows_affected(),
+  )
+}
+
+/// Deletes the workload users whose rule exists nowhere anymore:
+/// not on a stored trusted issuer (those are cleaned up by their
+/// own writes, this covers rows edited behind the api), and not
+/// among `static_rules`, the (issuer id, rule id) pairs of the
+/// Core config, which can only be compared at startup. Such a user
+/// can do nothing (no rule issues it tokens), it is only clutter.
+pub async fn prune_workload_users(
+  static_rules: &[(String, String)],
+) -> mogh_error::Result<u64> {
+  let (issuers, rules): (Vec<_>, Vec<_>) =
+    static_rules.iter().cloned().unzip();
+  Ok(
+    sqlx::query(
+      "DELETE FROM users u
+       WHERE u.workload_issuer IS NOT NULL
+         AND NOT EXISTS(
+           SELECT 1 FROM UNNEST($1::text[], $2::text[]) AS s(issuer, rule)
+           WHERE s.issuer = u.workload_issuer
+             AND s.rule = u.workload_rule
+         )
+         AND NOT EXISTS(
+           SELECT 1 FROM trusted_issuers t,
+             jsonb_array_elements(
+               CASE WHEN jsonb_typeof(t.config->'rules') = 'array'
+                 THEN t.config->'rules' ELSE '[]'::jsonb END
+             ) AS r
+           WHERE t.issuer_id = u.workload_issuer
+             AND r->>'id' = u.workload_rule
+         )",
+    )
+    .bind(issuers)
+    .bind(rules)
+    .execute(pool())
+    .await
+    .context("Failed to prune workload users")?
+    .rows_affected(),
+  )
 }
 
 #[derive(Default)]
@@ -552,4 +1136,78 @@ pub async fn batch_delete_users(
       .collect::<mogh_error::Result<Vec<_>>>()?;
   guard.commit().await?;
   Ok(users)
+}
+
+/// The reported groups the link owns after its sync, ie. may take
+/// away again: the ones it owned before (`previous`), the ones it
+/// adds right now (not among the user's `current` groups), and the
+/// ones another link owns too (`others`, so either link going
+/// leaves the group in place). What is left out is a reported
+/// group the user already held without any link: it was granted
+/// inside Cicada, and stays when the provider drops it.
+fn link_owned_groups(
+  current: &[String],
+  previous: &[String],
+  others: &[&String],
+  reported: Vec<String>,
+) -> Vec<String> {
+  reported
+    .into_iter()
+    .filter(|group| {
+      previous.contains(group)
+        || others.contains(&group)
+        || !current.contains(group)
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn groups(groups: &[&str]) -> Vec<String> {
+    groups.iter().map(|group| group.to_string()).collect()
+  }
+
+  #[test]
+  fn link_groups_follow_the_provider_but_spare_local_grants() {
+    // The user holds 'local' and 'ops' from inside Cicada, the link
+    // put 'devs' there earlier, another link maps 'shared'.
+    let current = groups(&["local", "ops", "devs", "shared"]);
+    let previous = groups(&["devs"]);
+    let shared = String::from("shared");
+    let others = vec![&shared];
+    // The provider now reports 'ops' (held locally), 'shared'
+    // (the other link's) and 'sec' (new), and no longer 'devs'.
+    let reported = groups(&["ops", "shared", "sec"]);
+
+    assert_eq!(
+      merge_link_groups(&current, &previous, &others, &reported),
+      ["local", "ops", "shared", "sec"]
+    );
+    // 'ops' is not the link's to take away later.
+    let owned =
+      link_owned_groups(&current, &previous, &others, reported);
+    assert_eq!(owned, ["shared", "sec"]);
+
+    // Next login the provider reports nothing: only what the link
+    // owns goes ('shared' stays, the other link still maps it).
+    let current = groups(&["local", "ops", "shared", "sec"]);
+    assert_eq!(
+      merge_link_groups(&current, &owned, &others, &[]),
+      ["local", "ops", "shared"]
+    );
+    assert!(
+      link_owned_groups(&current, &owned, &others, Vec::new())
+        .is_empty()
+    );
+  }
+
+  #[test]
+  fn dedupe_keeps_first_occurrences_in_order() {
+    assert_eq!(
+      dedupe(groups(&["b", "a", "b", "c", "a"])),
+      ["b", "a", "c"]
+    );
+  }
 }

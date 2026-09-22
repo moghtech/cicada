@@ -39,6 +39,7 @@ pub(crate) const TEST_IP: std::net::IpAddr =
 
 mod archive;
 mod auth;
+mod auth_audit;
 mod checkpoints;
 mod cidr;
 mod devices;
@@ -48,6 +49,7 @@ mod filesystem_providers;
 mod guards;
 mod key_providers;
 mod listing;
+mod login_providers;
 mod logs;
 mod nodes;
 mod policies;
@@ -55,10 +57,12 @@ mod recovery_keys;
 mod secret_providers;
 mod tokens;
 mod users;
+mod workload_identity;
 mod ws;
 
 use archive::*;
 use auth::*;
+use auth_audit::*;
 use checkpoints::*;
 use cidr::*;
 use devices::*;
@@ -68,6 +72,7 @@ use filesystem_providers::*;
 use guards::*;
 use key_providers::*;
 use listing::*;
+use login_providers::*;
 use logs::*;
 use nodes::*;
 use policies::*;
@@ -75,6 +80,7 @@ use recovery_keys::*;
 use secret_providers::*;
 use tokens::*;
 use users::*;
+use workload_identity::*;
 use ws::*;
 
 fn encrypted_data(tag: &str) -> EncryptedData {
@@ -350,6 +356,10 @@ async fn full_db_suite(pool: PgPool) {
   sorting_suite().await;
   crate::api::vault_kv_suite().await;
   crate::api::vault_auth_suite().await;
+  workload_identity_suite().await;
+  auth_audit_suite().await;
+  // Last: it leaves a second super admin behind.
+  login_providers_suite().await;
 }
 
 /// A user client for the permission / resolver suites: a freshly

@@ -134,6 +134,7 @@ impl Resolve<WriteArgs> for UpdateUser {
         Some(normalize_cidr_whitelist(cidr_whitelist)?);
     }
     let caller = client.as_user()?;
+    let target = query::user::get_user(&self.id.0).await?;
     if self.id == caller.id {
       // Users cannot disable themselves or change their own admin
       // / super admin flags: silently dropped, the rest applies.
@@ -172,13 +173,30 @@ impl Resolve<WriteArgs> for UpdateUser {
       // lockout by the back door. The last super admin can only
       // be demoted or disabled by another super admin, and never
       // by themselves (self edits strip the flags above).
-      let target = query::user::get_user(&self.id.0).await?;
       if target.super_admin {
         return Err(
           anyhow!("Only a super admin can update a super admin")
             .status_code(StatusCode::FORBIDDEN),
         );
       }
+    }
+    // What a workload user can do is defined by its rule alone,
+    // applied again on every token exchange: an edit here would
+    // silently last until the next one. The super admin flag is
+    // never a workload's. Disabling it, renaming it and its ip
+    // whitelist stay the admin's.
+    if target.workload.is_some()
+      && (self.groups.is_some()
+        || self.admin.is_some()
+        || self.super_admin.is_some())
+    {
+      return Err(
+        anyhow!(
+          "The groups and admin flag of a workload user are set by \
+          its trusted issuer rule"
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
     }
     let user = query::user::update_user(self).await?;
     query::user::user_entity(user).await

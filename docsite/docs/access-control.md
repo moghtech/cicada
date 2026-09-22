@@ -18,6 +18,8 @@ User sign-on supports **username/password** and **OAuth (GitHub, Google, and gen
 
 The first user to sign up becomes an enabled super admin. The bootstrap is serialized across Core instances, so two sign-ups racing on an empty installation cannot both claim it and the loser becomes a plain user. Admins can also create users directly (`CreateUser`, or the Users tab), optionally without a password, in which case the user can only log in through an external provider until they set one.
 
+Machines can act as users too, without a stored credential. With [workload identity](./setup/advanced.mdx#workload-identity), a CI job or Kubernetes service account exchanges its platform's token for a short-lived Cicada token and acts as the user of the rule it matched. That user gets its groups and admin flag from the rule alone, holds no login of its own, is never a super admin, and does not count as the first user.
+
 The UI keeps the login tokens of every account you sign in to on a browser, so the user menu can **switch accounts** without re-entering credentials, or log any of them out individually.
 
 API keys let scripts and integrations act as a user. Each is a `key` / `secret` pair carrying the full permissions of its creator, and can be disabled, expired (the UI offers 90 days by default, plus 180 days, 1 year, or never), restricted to source IPs, or deleted. A key can also be exchanged for a [short-lived API token](./ecosystem/api.md#short-lived-api-tokens) (1 hour by default, 24 hours at most, revocable), so the durable credential never travels beyond the exchange.

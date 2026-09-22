@@ -136,9 +136,9 @@ pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
 /// Everything that counts as referencing a key: filesystems /
 /// environments using it as their default key, nodes / secrets /
 /// checkpoints (including archived ones) pointing at it, or
-/// secret / filesystem / key providers holding an inline
+/// secret / filesystem / key / login providers holding an inline
 /// credential encrypted with it (key providers: as their
-/// bootstrap key).
+/// bootstrap key; login providers: their client secret).
 const ENCRYPTION_KEY_IN_USE: &str =
   "SELECT EXISTS(SELECT 1 FROM filesystems WHERE encryption_key = $1)
     OR EXISTS(SELECT 1 FROM environments WHERE encryption_key = $1)
@@ -147,7 +147,8 @@ const ENCRYPTION_KEY_IN_USE: &str =
     OR EXISTS(SELECT 1 FROM checkpoints WHERE encryption_key = $1)
     OR EXISTS(SELECT 1 FROM secret_providers WHERE encryption_key = $1)
     OR EXISTS(SELECT 1 FROM filesystem_providers WHERE encryption_key = $1)
-    OR EXISTS(SELECT 1 FROM key_providers WHERE encryption_key = $1)";
+    OR EXISTS(SELECT 1 FROM key_providers WHERE encryption_key = $1)
+    OR EXISTS(SELECT 1 FROM login_providers WHERE encryption_key = $1)";
 
 /// Whether anything references the key, see
 /// [ENCRYPTION_KEY_IN_USE]. Takes the executor: the delete asks

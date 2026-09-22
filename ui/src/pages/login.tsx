@@ -6,7 +6,9 @@ export default function Login(props: {
   totpIsPending?: boolean;
 }) {
   const userInvalidate = useUserInvalidate();
-  const user = useUser();
+  // The query result (an object) is always truthy, the
+  // signed in user is its `data`.
+  const user = useUser().data;
   return (
     <LoginPage
       {...props}

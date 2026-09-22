@@ -83,6 +83,9 @@ export type ReadResponses = {
   ListArchivedKeyProviders: Types.ListArchivedKeyProvidersResponse;
   GetKeyProvider: Types.GetKeyProviderResponse;
 
+  // ==== LOGIN PROVIDER ====
+  ListLoginProviders: Types.ListLoginProvidersResponse;
+
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys: Types.ListEncryptionKeysResponse;
   ListArchivedEncryptionKeys: Types.ListArchivedEncryptionKeysResponse;
@@ -215,6 +218,10 @@ export type WriteResponses = {
   BatchDeleteKeyProviders: Types.BatchDeleteKeyProvidersResponse;
   RestoreKeyProvider: Types.RestoreKeyProviderResponse;
   BatchRestoreKeyProviders: Types.BatchRestoreKeyProvidersResponse;
+
+  // ==== LOGIN PROVIDER ====
+  UpdateLoginProviderEncryptionKey: Types.UpdateLoginProviderEncryptionKeyResponse;
+  RotateLoginProviderEnvelopeKey: Types.RotateLoginProviderEnvelopeKeyResponse;
 
   // ==== ENCRYPTION KEY ====
   CreateEncryptionKey: Types.CreateEncryptionKeyResponse;

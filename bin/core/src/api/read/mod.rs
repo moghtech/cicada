@@ -36,6 +36,7 @@ pub mod filesystem_provider;
 pub mod group;
 pub mod key_provider;
 pub mod log;
+pub mod login_provider;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
@@ -163,6 +164,9 @@ pub(crate) enum ReadRequest {
   ListArchivedKeyProviders(ListArchivedKeyProviders),
   GetKeyProvider(GetKeyProvider),
 
+  // ==== LOGIN PROVIDER ====
+  ListLoginProviders(ListLoginProviders),
+
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys(ListEncryptionKeys),
   ListArchivedEncryptionKeys(ListArchivedEncryptionKeys),
@@ -243,6 +247,7 @@ impl ReadRequest {
       | ListKeyProviders(_)
       | ListArchivedKeyProviders(_)
       | GetKeyProvider(_)
+      | ListLoginProviders(_)
       | ListEncryptionKeys(_)
       | ListArchivedEncryptionKeys(_)
       | GetEncryptionKey(_)

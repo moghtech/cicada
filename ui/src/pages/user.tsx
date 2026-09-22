@@ -108,12 +108,35 @@ export default function UserPage() {
             title="Login"
             icon={<KeyRound size="1.3rem" />}
             description={
-              user.enabled
-                ? "The login methods and two factor enrollment of this user. Users manage these on their profile page."
-                : "This user is disabled: they cannot log in and have no API access."
+              user.workload
+                ? "This is the user of a workload identity rule. Workloads whose platform token matches the rule act as it through short lived tokens, it has no login of its own." +
+                  (user.enabled
+                    ? ""
+                    : " It is disabled: the rule's workloads have no API access.")
+                : user.enabled
+                  ? "The login methods and two factor enrollment of this user. Users manage these on their profile page."
+                  : "This user is disabled: they cannot log in and have no API access."
             }
           >
-            <Group gap="xs">
+            {user.workload && (
+              <Group gap="xs">
+                <Badge variant="light" color="blue" tt="none">
+                  Workload identity
+                </Badge>
+                <Badge variant="light" color="gray" tt="none">
+                  Issuer {user.workload.issuer_id}
+                </Badge>
+                <Badge variant="light" color="gray" tt="none">
+                  Rule {user.workload.rule_id}
+                </Badge>
+                {user.workload.last_subject && (
+                  <Text c="dimmed" fz="sm">
+                    Last used by {user.workload.last_subject}
+                  </Text>
+                )}
+              </Group>
+            )}
+            <Group gap="xs" display={user.workload ? "none" : undefined}>
               <Badge
                 variant="light"
                 color={user.password ? "green" : "gray"}
@@ -146,11 +169,13 @@ export default function UserPage() {
                 </Badge>
               )}
             </Group>
-            {user.external_logins.length === 0 && !user.password && (
-              <Text c="dimmed" fz="sm">
-                This user has no way to log in.
-              </Text>
-            )}
+            {user.external_logins.length === 0 &&
+              !user.password &&
+              !user.workload && (
+                <Text c="dimmed" fz="sm">
+                  This user has no way to log in.
+                </Text>
+              )}
           </Section>
 
           <GroupPoliciesSection
@@ -199,8 +224,11 @@ export default function UserPage() {
                           ? " You cannot change your own flags."
                           : callerSuperAdmin
                             ? ""
-                            : " Only a super admin can change this."),
-                      disabled: isSelf || !callerSuperAdmin,
+                            : " Only a super admin can change this.") +
+                        (user.workload
+                          ? " Set by the workload identity rule."
+                          : ""),
+                      disabled: isSelf || !callerSuperAdmin || !!user.workload,
                     },
                     super_admin: {
                       description:
@@ -209,8 +237,11 @@ export default function UserPage() {
                           ? " You cannot change your own flags."
                           : callerSuperAdmin
                             ? ""
-                            : " Only a super admin can change this."),
-                      disabled: isSelf || !callerSuperAdmin,
+                            : " Only a super admin can change this.") +
+                        (user.workload
+                          ? " A workload user is never a super admin."
+                          : ""),
+                      disabled: isSelf || !callerSuperAdmin || !!user.workload,
                     },
                   },
                 },
@@ -221,13 +252,17 @@ export default function UserPage() {
                     groups: (groups, set) => (
                       <ConfigItem
                         label="Groups"
-                        description="Add the user to a group to inherit its filesystem and secret access policies."
+                        description={
+                          user.workload
+                            ? "The groups of a workload user are set by its workload identity rule, on the trusted issuer."
+                            : "Add the user to a group to inherit its filesystem and secret access policies."
+                        }
                       >
                         <GroupMultiSelector
                           value={groups}
                           onChange={(groups) => set({ groups })}
                           w={{ base: "100%", sm: "400" }}
-                          disabled={locked}
+                          disabled={locked || !!user.workload}
                         />
                       </ConfigItem>
                     ),

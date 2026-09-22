@@ -37,6 +37,9 @@ pub struct UserListItem {
   /// Empty means all ips allowed.
   #[serde(default)]
   pub cidr_whitelist: Vec<String>,
+  /// Set on the user of a workload identity rule, null on every
+  /// other user. See [UserWorkload].
+  pub workload: Option<UserWorkload>,
   // ===============
   // = TIMESTAMPS =
   // ===============
@@ -95,6 +98,9 @@ pub struct UserEntity {
   /// Empty means all ips allowed.
   #[serde(default)]
   pub cidr_whitelist: Vec<String>,
+  /// Set on the user of a workload identity rule, null on every
+  /// other user. See [UserWorkload].
+  pub workload: Option<UserWorkload>,
   // ===============
   // = TIMESTAMPS =
   // ===============
@@ -104,6 +110,33 @@ pub struct UserEntity {
   /// Updated at as ISO8601 timestamp.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
+}
+
+/// Marks the user of a workload identity rule: machines (CI jobs,
+/// Kubernetes service accounts, ...) whose platform token matches
+/// the rule exchange it for a short lived Cicada token at
+/// `POST /auth/token`, and act as this user.
+///
+/// There is one such user per rule, created on the rule's first
+/// use and deleted with the rule. Its `groups` and `admin` flag
+/// are the rule's, applied on every exchange, and cannot be edited
+/// on the user. It holds no login credential of its own (no
+/// password, 2FA, api keys or linked logins), and is never a super
+/// admin. Disabling the user refuses the tokens it was issued, its
+/// `cidr_whitelist` restricts where its workloads may come from.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UserWorkload {
+  /// The auth id of the trusted issuer the rule belongs to: a
+  /// stored one's (see the auth api's `ListTrustedIssuers`), or the
+  /// `id` of one from the Core config (`trusted_issuers`).
+  pub issuer_id: String,
+  /// The id of the rule within the issuer.
+  pub rule_id: String,
+  /// The subject (`sub`) of the latest token exchanged for the
+  /// user: which repository / run / service account used it last.
+  pub last_subject: String,
 }
 
 /// Users on the database
@@ -153,6 +186,9 @@ pub struct UserRecord {
   /// Empty means all ips allowed.
   #[serde(default)]
   pub cidr_whitelist: Vec<String>,
+  /// Set on the user of a workload identity rule, null on every
+  /// other user. See [UserWorkload].
+  pub workload: Option<UserWorkload>,
   // ===============
   // = TIMESTAMPS =
   // ===============
@@ -230,6 +266,7 @@ mod tests {
       admin: true,
       super_admin: false,
       cidr_whitelist: vec![String::from("10.0.0.0/8")],
+      workload: None,
       created_at: Default::default(),
       updated_at: Default::default(),
     }

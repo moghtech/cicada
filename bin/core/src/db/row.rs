@@ -29,6 +29,7 @@ use cicada_client::entities::{
     LogActor, LogEnvironment, LogId, LogRecord, LogTarget,
     actor_id_prefix,
   },
+  login_provider::{LoginProviderId, LoginProviderRecord},
   node::{ArchivedNodeListItem, NodeId, NodeListItem, NodeRecord},
   onboarding_key::{OnboardingKeyId, OnboardingKeyRecord},
   policy::{PolicyId, PolicyRecord},
@@ -36,7 +37,10 @@ use cicada_client::entities::{
   secret::{SecretId, SecretListItem, SecretRecord},
   secret_mapping::{SecretMappingId, SecretMappingRecord},
   secret_provider::{SecretProviderId, SecretProviderRecord},
-  user::{UserId, UserListItem, UserRecord},
+  user::{UserId, UserListItem, UserRecord, UserWorkload},
+};
+use mogh_auth_client::config::{
+  ExternalLoginProviderConfig, TokenExchangeConfig,
 };
 use mogh_error::anyhow::{Context as _, anyhow};
 use sqlx::{Row as _, postgres::PgRow};
@@ -98,6 +102,21 @@ fn opt_encrypted_data(
   opt_envelope(r, "data")
 }
 
+/// The workload identity rule a user belongs to, if any (both
+/// columns are set or neither, by CHECK).
+fn user_workload(r: &PgRow) -> sqlx::Result<Option<UserWorkload>> {
+  let Some(issuer_id) =
+    r.try_get::<Option<String>, _>("workload_issuer")?
+  else {
+    return Ok(None);
+  };
+  Ok(Some(UserWorkload {
+    issuer_id,
+    rule_id: r.try_get("workload_rule")?,
+    last_subject: r.try_get("workload_subject")?,
+  }))
+}
+
 pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
   Ok(UserRecord {
     id: get_id::<UserId>(r, "id")?,
@@ -112,6 +131,7 @@ pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
     admin: r.try_get("admin")?,
     super_admin: r.try_get("super_admin")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,
+    workload: user_workload(r)?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -127,6 +147,7 @@ pub fn user_list_item(r: &PgRow) -> mogh_error::Result<UserListItem> {
     admin: r.try_get("admin")?,
     super_admin: r.try_get("super_admin")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,
+    workload: user_workload(r)?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })
@@ -138,11 +159,79 @@ pub fn external_login_record(
   Ok(ExternalLoginRecord {
     id: get_id::<ExternalLoginId>(r, "id")?,
     user: get_id::<UserId>(r, "user_id")?,
+    provider_id: r.try_get("provider_id")?,
     kind: r
       .try_get::<String, _>("kind")?
       .parse()
       .context("Invalid ExternalLoginKind in database")?,
     external_id: r.try_get("external_id")?,
+    groups: r.try_get("groups")?,
+    admin: r.try_get("admin")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+/// The stored configuration of a login provider: the auth
+/// server's kind tagged config json, its client secret blanked
+/// (the secret rests in the credential envelope).
+pub fn login_provider_config(
+  r: &PgRow,
+) -> mogh_error::Result<ExternalLoginProviderConfig> {
+  let config = r.try_get::<serde_json::Value, _>("config")?;
+  Ok(
+    serde_json::from_value(config)
+      .context("Invalid login provider config in database")?,
+  )
+}
+
+/// The stored token exchange settings of a login provider.
+pub fn login_provider_token_exchange(
+  r: &PgRow,
+) -> mogh_error::Result<TokenExchangeConfig> {
+  let config = r.try_get::<serde_json::Value, _>("token_exchange")?;
+  Ok(
+    serde_json::from_value(config)
+      .context("Invalid login provider token exchange in database")?,
+  )
+}
+
+pub fn login_provider_record(
+  r: &PgRow,
+) -> mogh_error::Result<LoginProviderRecord> {
+  login_provider_record_with(
+    r,
+    &login_provider_config(r)?,
+    &login_provider_token_exchange(r)?,
+  )
+}
+
+/// [login_provider_record] for a caller which parsed the row's
+/// `config` / `token_exchange` json already (the auth layer keeps
+/// them), so they are not parsed twice.
+pub fn login_provider_record_with(
+  r: &PgRow,
+  config: &ExternalLoginProviderConfig,
+  token_exchange: &TokenExchangeConfig,
+) -> mogh_error::Result<LoginProviderRecord> {
+  Ok(LoginProviderRecord {
+    id: get_id::<LoginProviderId>(r, "id")?,
+    provider_id: r.try_get("provider_id")?,
+    name: r.try_get("name")?,
+    kind: crate::auth::login_provider::login_kind(config.kind()),
+    enabled: config.enabled(),
+    registration_disabled: r.try_get("registration_disabled")?,
+    token_exchange: token_exchange.enabled,
+    // The secret envelope itself is never mapped onto the record:
+    // it is write-only over the API, and read via
+    // get_login_provider_credential when resolving.
+    secret_set: r
+      .try_get::<Option<String>, _>("credential_data")?
+      .is_some(),
+    encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "encryption_key",
+    )?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,
   })

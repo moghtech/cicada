@@ -278,6 +278,16 @@ pub fn attach_created_id(targets: &mut [AuditTarget], id: Uuid) {
   }
 }
 
+/// The authenticated client an audited request came from.
+pub struct AuditActor {
+  pub kind: ClientType,
+  pub id: Uuid,
+  /// The name at request time. `None` when the caller only knows
+  /// the id (the auth surface's hooks): looked up when the record
+  /// is written, the id standing in for a user gone since.
+  pub name: Option<String>,
+}
+
 /// Records one audit log per target (one target-less log for
 /// requests that address no particular resource), on a spawned
 /// task so the response is never delayed. `ip` is the client ip
@@ -290,7 +300,7 @@ pub fn record(
   targets: Vec<AuditTarget>,
   error: Option<&mogh_error::Error>,
 ) {
-  let (actor_type, actor_id, actor_name) = match client {
+  let (kind, actor_id, name) = match client {
     Client::User(user) => {
       (ClientType::User, user.id.to_u128(), user.username.clone())
     }
@@ -310,8 +320,7 @@ pub fn record(
       device.name.clone(),
     ),
   };
-  let method = method.to_string();
-  let actor_id = match actor_id {
+  let id = match actor_id {
     Ok(id) => Uuid::from_u128(id),
     // Authenticated clients always carry well formed ids.
     Err(e) => {
@@ -321,9 +330,43 @@ pub fn record(
       return;
     }
   };
+  record_actor(
+    operation,
+    method,
+    AuditActor {
+      kind,
+      id,
+      name: Some(name),
+    },
+    ip,
+    targets,
+    error,
+  )
+}
+
+/// [record] for a caller holding the actor rather than the request
+/// client (the auth surface, see `auth::audit`).
+pub fn record_actor(
+  operation: LogOperation,
+  method: impl std::fmt::Display,
+  actor: AuditActor,
+  ip: IpAddr,
+  targets: Vec<AuditTarget>,
+  error: Option<&mogh_error::Error>,
+) {
+  let AuditActor {
+    kind: actor_type,
+    id: actor_id,
+    name: actor_name,
+  } = actor;
+  let method = method.to_string();
   let error = error.map(|e| format!("{:#}", e.error));
 
   tokio::spawn(async move {
+    let actor_name = match actor_name {
+      Some(name) => name,
+      None => actor_name_of(actor_type, actor_id).await,
+    };
     // Deletes of archivable kinds archive on the first pass and
     // only remove permanently when already archived, so which one
     // happened is only known now: a target still present in
@@ -400,6 +443,25 @@ pub fn record(
       }
     }
   });
+}
+
+/// The actor's current name, for records whose caller only had
+/// the id. A user gone since (or a kind the auth surface never
+/// acts as) is named by its id, so the record still says who.
+async fn actor_name_of(kind: ClientType, id: Uuid) -> String {
+  let name = match kind {
+    ClientType::User => crate::db::query::user::get_user(
+      &cicada_client::entities::user::UserId::from_u128(id.as_u128())
+        .0,
+    )
+    .await
+    .ok()
+    .map(|user| user.username),
+    _ => None,
+  };
+  name.unwrap_or_else(|| {
+    cicada_client::entities::user::UserId::from_u128(id.as_u128()).0
+  })
 }
 
 /// Targets referenced by id alone get a name snapshot, so records

@@ -36,6 +36,82 @@ google_oauth.client_secret = "..."
 
 OIDC has a few extra knobs. `oidc.redirect_host` covers browsers reaching the provider on a different URL than `oidc.provider` (host only, no path). `oidc.use_full_email = true` keeps the `@domain` in usernames. `oidc.additional_audiences` is for providers stamping audiences beyond the client id (the `Invalid audiences` error). `oidc.auto_redirect = true` sends unauthenticated users straight to the provider. For GitHub and Google, `client_id` / `client_secret` can also be written `id` / `secret` (env `CICADA_GITHUB_OAUTH_ID`, `CICADA_GITHUB_OAUTH_SECRET`, and the Google equivalents).
 
+The redirect URIs to register at the provider for these are `{host}/auth/oidc/callback`, `{host}/auth/github/callback` and `{host}/auth/google/callback`.
+
+### OIDC group mapping
+
+An OIDC provider can hand Cicada the user's groups, which map onto the user's [groups](../access-control.md) and admin flag on every OIDC login.
+
+```toml
+oidc.groups_claim = "groups"          # dotted path for nested claims, eg. "realm_access.roles"
+oidc.additional_scopes = []           # extra scopes the claim needs, eg. ["roles"]
+oidc.allowed_groups = ["cicada"]      # only these (and admin_groups) may log in, sign up or link
+oidc.admin_groups = ["cicada-admins"] # these are Cicada admins
+```
+
+- With `groups_claim` set, the groups the provider reports are added to the user, and groups an earlier login added which the provider no longer reports are removed. Each login remembers which groups it put on the user, so a group the user already held (granted inside Cicada) is never taken away even when the provider reports and later drops it, and neither is one another of the user's login providers still reports. The `groups` scope is requested automatically when the provider advertises it. If the provider sends no group information at all, the user is left as they are.
+- `allowed_groups` rejects everyone outside the listed groups, including users the provider sends no groups for.
+- `admin_groups` makes the admin flag follow the provider. Members become admins (and sign up enabled, whatever `enable_new_users` says), and lose the flag again once they leave the group. The super admin flag is only ever managed inside Cicada, and a super admin is never demoted by a provider.
+- Setting `allowed_groups` or `admin_groups` without a `groups_claim` reads the `groups` claim, which turns group mapping on as well.
+- Unlinking the login, or deleting a stored provider, takes away what it mapped: the groups it put on the user, and the admin flag if the provider had the user in its admin groups (unless another of the user's logins does too, or the user is a super admin). Deleting a compromised provider therefore revokes what it handed out.
+
+The mapping happens at login time, so a change at the provider reaches Cicada on the user's next OIDC login. A user who also has a password keeps what the last OIDC login gave them until then.
+
+### Stored login providers
+
+Any number of further OIDC / GitHub / Google providers can be stored on the database, managed by **super admins** on the Access page's **Login Providers** tab or over the auth API (`/auth/manage/CreateExternalLoginProvider`, `Update...`, `Delete...`, `ListExternalLoginProviders`). Only super admins, since a login provider can sign users up and, through `admin_groups`, make them admins. Each gets a generated id and the redirect URI `{host}/auth/external/{id}/callback`, which the list response spells out. The providers configured above stay read only, and win over a stored provider with the same id.
+
+A stored provider's client secret is kept like every other provider credential, [envelope encrypted](../encryption.md) under an encryption key and never returned by the API. It starts under the default encryption key. `ListLoginProviders` shows which key each provider's secret rests under, `UpdateLoginProviderEncryptionKey` moves it to another, `RotateLoginProviderEnvelopeKey` re-encrypts it, and `RotateEncryptionKey` takes it along with everything else under a key. While that key is unavailable (a Memory key awaiting initialization after a restart, an unreachable KMS) the provider shows as disabled: it drops off the login page while the others keep working, so keep a login method that does not depend on it. It stays manageable in that state. It can be deleted, and entering its client secret again stores it under a key that works (its current key if that encrypts, else the default key), which is the way out of a lost key. Any other edit is refused with `409` until the secret can be read again, since saving the disabled view would disable the provider for good.
+
+Deleting a stored provider deletes every user's link to it. Users whose only login was that provider can then no longer log in.
+
+### Token exchange
+
+A login provider can let the tokens it issues be exchanged for a Cicada token without a browser, which is what a CLI or script acting for a user needs. The client gets an ID token from the provider (device flow, its own client id) and posts it to `POST /auth/token` as an [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) token exchange (`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, `subject_token`, `subject_token_type=urn:ietf:params:oauth:token-type:jwt`), or to the auth API's `ExchangeExternalForJwt`.
+
+```toml
+oidc_token_exchange.enabled = true
+oidc_token_exchange.audiences = ["cicada-cli"]   # other client ids at the provider whose tokens are accepted
+oidc_token_exchange.max_token_age_secs = 300     # 0 accepts tokens until they expire
+```
+
+It is off by default, per provider (stored providers carry the same settings, `google_oauth_token_exchange` covers Google, and GitHub issues no signed tokens to exchange). The user must have logged in with the provider once, the endpoint never signs anyone up, and users who need a second factor for external logins are refused. The user's source IP whitelist applies, and groups / admin groups are mapped like on a login. Whoever holds a valid token of a user can log in as them, so only enable it where it is needed and keep the audiences narrow.
+
+### Workload identity
+
+Machines should not hold long-lived API keys when their platform can vouch for them. A CI job (GitHub Actions, GitLab) or a Kubernetes service account gets a signed token from its platform, and exchanges it at the same `POST /auth/token` endpoint for a short-lived Cicada token. A **trusted issuer** names the platform and the audience, and its **rules** decide which tokens are accepted and what they may do.
+
+```toml
+# At the END of the config file: keys after a [[table]] header belong to it.
+[[trusted_issuers]]
+id = "github"
+name = "Github Actions"
+enabled = true
+issuer = "https://token.actions.githubusercontent.com"
+audiences = ["https://cicada.example.com"]   # specific to this Cicada, not the platform default
+max_token_age_secs = 300
+
+[[trusted_issuers.rules]]
+id = "deploy"                                 # identifies the rule's user, keep it stable
+name = "Deploy"
+enabled = true
+claims = [
+  { claim = "repository_id", pattern = "123456789" },
+  { claim = "ref", pattern = "refs/heads/main" },
+]
+groups = ["deployers"]
+token_ttl_secs = 900
+```
+
+- The first enabled rule whose claims **all** match decides. `*` matches any run of characters, nested claims use a dotted path (`kubernetes.io.namespace`), and one value of a list claim has to match. Prefer claims that cannot be renamed or reused (`repository_id` over `repository`) and keep wildcards narrow.
+- `keys` says where the verification keys come from: OpenID discovery at the issuer (the default), a `JwksUri`, or a `Static` key set for issuers Core cannot reach, like most Kubernetes clusters (`kubectl get --raw /openid/v1/jwks`).
+- Each rule acts as **its own user**, `workload-<rule name>`, created on the rule's first use. Its groups and admin flag are the rule's, applied again on every exchange, so [policies](../access-control.md) grant a workload access through its groups like anyone else, and the audit log names it. They cannot be edited on the user.
+- A workload user never holds a credential of its own (no password, 2FA, API keys or linked logins, and the auth management API refuses it), is never a super admin, and does not count as the first user of a fresh instance. **Disabling the user** stops the rule's workloads at once, including tokens already issued (further exchanges are refused with the reason), and its source IP whitelist restricts where they may come from.
+- An `admin = true` rule gets the admin API, which is what running the [Terraform provider](../ecosystem/terraform.md) from CI needs. It still cannot grant admin flags or manage login providers and trusted issuers, which take a super admin. Note that an admin can create users with passwords, so an admin rule can mint credentials that outlive it; grant it only where the workload would need the admin API anyway.
+- Workloads reach the [Vault API](../ecosystem/vault-api.md#authentication) too: `POST /vault/v1/auth/jwt/login` is Vault's JWT auth method over the same exchange, and the exchanged token is accepted as `X-Vault-Token`.
+- More issuers can be stored on the database by super admins, on the Access page's **Trusted Issuers** tab or over the auth API (`/auth/manage/CreateTrustedIssuer`, `Update...`, `Delete...`, `ListTrustedIssuers`), next to the read-only ones from the config. Changes to a rule reach the tokens its user already holds, not just the next exchange: removing a rule or an issuer deletes the users of its rules, a rule that loses its admin flag or a group takes it from its user, and **disabling a rule or an issuer** leaves its users with nothing, which is the way to stop a compromised workload. For stored issuers that happens with the write, for the config's on the next start.
+- Failed exchanges count against the [auth rate limit](#sessions) by client IP. Hosted CI runners share IPs between customers, so keep the limit generous if workloads come from them.
+
 Users can additionally enroll **passkeys** and **TOTP** two-factor from their profile once signed in.
 
 User registration behavior is controlled by three options.
@@ -52,6 +128,10 @@ jwt_ttl = "1-day"
 ```
 
 With an empty `jwt_secret`, all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
+
+Changes to how a user can log in (password, username, 2FA, linked logins, new API keys) and to how anyone can (login providers, trusted issuers) need a **recent login**: a session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good.
+
+A failed external login (registration disabled, not in an allowed group, denied at the provider) sends the browser back to the login page, which shows the reason, instead of leaving the user on a page of JSON.
 
 Login attempts are rate limited per client IP (`5` failed attempts per `15` seconds by default), tuned with `auth_rate_limit_max_attempts` / `auth_rate_limit_window_seconds`, or disabled with `auth_rate_limit_disabled = true` behind your own protection.
 

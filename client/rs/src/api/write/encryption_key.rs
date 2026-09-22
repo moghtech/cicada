@@ -300,6 +300,9 @@ pub struct RotateEncryptionKeyResponse {
   /// target key. Requires the target to be a Disk or Memory kind
   /// key when nonzero.
   pub key_providers: u32,
+  /// Number of login provider client secrets moved to the target
+  /// key.
+  pub login_providers: u32,
 }
 
 //

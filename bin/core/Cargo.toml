@@ -54,3 +54,8 @@ envy.workspace = true
 rand.workspace = true
 sha2.workspace = true
 secrecy.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+# The auth audit suite drives a router directly.
+tower.workspace = true

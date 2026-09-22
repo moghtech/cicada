@@ -1,0 +1,70 @@
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::entities::{
+  Iso8601Timestamp, encryption_key::EncryptionKeyId,
+  external_login::ExternalLoginKind,
+};
+
+/// An external login provider (OIDC / Github / Google) stored on
+/// the database, as Cicada sees it: its identity, status and the
+/// encryption key its client secret rests under.
+///
+/// The providers themselves — name, configuration, client secret —
+/// are managed by super admins over the auth api
+/// (`/auth/manage/{List, Create, Update, Delete}ExternalLoginProvider`),
+/// which owns the shape of their configuration; any number can
+/// exist next to the ones from the Core config (`oidc`,
+/// `github_oauth`, `google_oauth`), which are never stored and do
+/// not appear here.
+///
+/// The client secret is stored like every other provider
+/// credential: envelope encrypted under an encryption key (the
+/// instance default key when the provider is created), write-only
+/// over the api. Move it to another key with
+/// [UpdateLoginProviderEncryptionKey](crate::api::write::UpdateLoginProviderEncryptionKey).
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginProviderRecord {
+  /// The unique login provider id
+  pub id: LoginProviderId,
+  /// The id of the provider on the auth api: the one its login /
+  /// callback urls (`/auth/external/{provider_id}/login`) and the
+  /// `ExternalLoginProvider` management requests use, and the one
+  /// stored on the users' external logins.
+  pub provider_id: String,
+  /// The display name, eg. shown on the login button.
+  pub name: String,
+  /// The kind of login provider.
+  /// - **Oidc**
+  /// - **Github**
+  /// - **Google**
+  pub kind: ExternalLoginKind,
+  /// Whether users can log in with the provider.
+  pub enabled: bool,
+  /// Whether new user registration using the provider is disabled.
+  pub registration_disabled: bool,
+  /// Whether tokens issued by the provider can be exchanged for a
+  /// Cicada token at `POST /auth/token` (RFC 8693 Token Exchange).
+  pub token_exchange: bool,
+  /// Whether a client secret is stored (encrypted) on the
+  /// database. The secret itself is write-only and never returned.
+  pub secret_set: bool,
+  /// The encryption key the client secret is encrypted under.
+  /// Null when the provider has no client secret.
+  pub encryption_key: Option<EncryptionKeyId>,
+  /// Created at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub created_at: Iso8601Timestamp,
+  /// Updated at as ISO8601 timestamp.
+  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+  pub updated_at: Iso8601Timestamp,
+}
+
+#[typeshare(serialized_as = "string")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LoginProviderId(pub String);
+
+crate::resource_id!(LoginProviderId, "loginprov");

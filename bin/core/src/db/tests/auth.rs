@@ -16,6 +16,27 @@ pub(super) async fn bootstrap_race_suite() {
 
   assert!(query::user::no_users_exist().await.unwrap());
 
+  // A workload of a trusted issuer from the Core config can get
+  // here before anybody signed up. Its user is not the first user:
+  // it never takes the super admin flag, and must not take it away
+  // from whoever signs up first either.
+  let (workload, created) = query::user::get_or_create_workload_user(
+    query::user::WorkloadUser {
+      issuer_id: String::from("bootstrap-ci"),
+      rule_id: String::from("deploy"),
+      rule_name: String::from("Bootstrap Deploy"),
+      groups: vec![String::from("deployers")],
+      admin: true,
+      subject: String::from("repo:org/repo:ref:refs/heads/main"),
+    },
+  )
+  .await
+  .unwrap();
+  assert!(created);
+  assert!(workload.enabled && workload.admin);
+  assert!(!workload.super_admin);
+  assert!(query::user::no_users_exist().await.unwrap());
+
   // Both are told no users exist, exactly as the auth server
   // would after both of its pre-checks ran on the empty table.
   let sign_up = |username: &str| {

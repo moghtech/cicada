@@ -64,6 +64,8 @@ use crate::api::read;
     read::list_key_providers,
     read::list_archived_key_providers,
     read::get_key_provider,
+    // LOGIN PROVIDER
+    read::list_login_providers,
     // ENCRYPTION KEY
     read::list_encryption_keys,
     read::list_archived_encryption_keys,

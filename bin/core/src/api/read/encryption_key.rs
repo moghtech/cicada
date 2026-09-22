@@ -92,6 +92,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       secret_providers,
       filesystem_providers,
       key_providers,
+      login_providers,
     ) = tokio::try_join!(
       query::encryption_key::list_filesystems_by_encryption_key(
         &self.id
@@ -113,6 +114,9 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       query::key_provider::list_key_providers_by_encryption_key(
         &self.id
       ),
+      query::login_provider::list_login_providers_by_encryption_key(
+        &self.id
+      ),
     )?;
     Ok(GetEncryptionKeyUsageResponse {
       filesystems,
@@ -123,6 +127,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       secret_providers,
       filesystem_providers,
       key_providers,
+      login_providers,
     })
   }
 }

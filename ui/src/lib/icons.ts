@@ -37,6 +37,8 @@ import {
   HeartPulse,
   RefreshCw,
   LifeBuoy,
+  LogIn,
+  Fingerprint,
 } from "lucide-react";
 
 export const ICONS = {
@@ -57,6 +59,8 @@ export const ICONS = {
   Checkpoint: History,
   EncryptionKey: KeySquare,
   KeyProvider: ShieldCheck,
+  LoginProvider: LogIn,
+  TrustedIssuer: Fingerprint,
   Environment: SquareMenu,
   Secret: SquareAsterisk,
   SecretProvider: Vault,

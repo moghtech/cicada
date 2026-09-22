@@ -301,6 +301,10 @@ pub async fn target_name(
       ("filesystem_providers", "name")
     }
     LogTargetKind::KeyProvider => ("key_providers", "name"),
+    LogTargetKind::LoginProvider => ("login_providers", "name"),
+    LogTargetKind::TrustedIssuer => {
+      ("trusted_issuers", "config->>'name'")
+    }
     LogTargetKind::EncryptionKey => ("encryption_keys", "name"),
     LogTargetKind::Checkpoint => ("checkpoints", "name"),
     LogTargetKind::Policy => ("policies", "name"),

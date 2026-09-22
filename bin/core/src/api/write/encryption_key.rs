@@ -560,6 +560,10 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
       encryption_key.name, encryption_key.kind
     );
 
+    // Login providers whose client secret rests under the key
+    // were skipped while it awaited initialization.
+    crate::auth::login_provider::invalidate_cache();
+
     Ok(InitializeEncryptionKeyResponse {})
   }
 }
@@ -665,6 +669,9 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
         + repointed.filesystem_providers as u32,
       key_providers: moved.key_providers
         + repointed.key_providers as u32,
+      // Never re-pointed: a login provider only references a key
+      // while its client secret rests under it.
+      login_providers: moved.login_providers,
     })
   }
 }
