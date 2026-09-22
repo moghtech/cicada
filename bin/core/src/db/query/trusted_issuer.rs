@@ -1,4 +1,6 @@
-use cicada_client::entities::trusted_issuer::TrustedIssuerId;
+use cicada_client::entities::trusted_issuer::{
+  TrustedIssuerId, TrustedIssuerRecord,
+};
 use mogh_auth_client::config::TrustedIssuer;
 use mogh_error::{
   AddStatusCode, StatusCode,
@@ -59,6 +61,56 @@ pub async fn list_trusted_issuers()
     })
     .collect(),
   )
+}
+
+/// The stored issuers as Cicada's records of them, in creation
+/// order: the row id the audit log names an issuer by, next to the
+/// auth id. Rows that no longer map are left out, as in
+/// [list_trusted_issuers].
+pub async fn list_trusted_issuer_records()
+-> mogh_error::Result<Vec<TrustedIssuerRecord>> {
+  Ok(
+    sqlx::query(
+      "SELECT * FROM trusted_issuers ORDER BY created_at, id",
+    )
+    .fetch_all(pool())
+    .await
+    .context("Failed to query for TrustedIssuers")?
+    .iter()
+    .filter_map(|row| {
+      let issuer = trusted_issuer(row)
+        .inspect_err(|e| {
+          warn!("Skipping trusted issuer | {:#}", e.error)
+        })
+        .ok()?;
+      let id = get_id::<TrustedIssuerId>(row, "id").ok()?;
+      Some(TrustedIssuerRecord {
+        id,
+        issuer_id: issuer.id,
+        name: issuer.name,
+        enabled: issuer.enabled,
+      })
+    })
+    .collect(),
+  )
+}
+
+/// The row id of the stored issuer with the auth id, if it is one
+/// (issuers from the Core config are not stored).
+pub async fn find_trusted_issuer_id(
+  issuer_id: &str,
+) -> mogh_error::Result<Option<TrustedIssuerId>> {
+  let row = sqlx::query(
+    "SELECT id FROM trusted_issuers WHERE issuer_id = $1",
+  )
+  .bind(issuer_id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query for TrustedIssuer")?;
+  Ok(match row {
+    Some(row) => Some(get_id::<TrustedIssuerId>(&row, "id")?),
+    None => None,
+  })
 }
 
 /// Returns the id of the stored row (the audit log's name for it).

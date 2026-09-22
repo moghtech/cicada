@@ -2008,6 +2008,14 @@ export enum LogOperation {
 	Archive = "Archive",
 	/** A request removing a resource permanently. */
 	Delete = "Delete",
+	/**
+	 * A login: the actor was authenticated and got a session or
+	 * token — a password login (once its second factor is
+	 * complete), a login through a provider, or a token exchange, a
+	 * user's or a workload's. Targets the login provider or trusted
+	 * issuer it came through, if any.
+	 */
+	Login = "Login",
 }
 
 /**
@@ -2129,6 +2137,12 @@ export interface LogTarget {
  * `created_at` is the first read in the window, `updated_at` the
  * latest.
  * 
+ * Logins are recorded too, as `Login` operations: the user who
+ * logged in is the actor, and the login provider or trusted
+ * issuer they came through the target (by id for a stored one,
+ * by name for one from the Core config; a local login has no
+ * target). Every login is its own record.
+ * 
  * Records never store request payloads: secret values and file
  * contents stay out of the audit logs.
  */
@@ -2136,8 +2150,8 @@ export interface LogRecord {
 	/** The unique log id */
 	id: LogId;
 	/**
-	 * The operation class: Read, or the kind of write
-	 * (Create / Update / Archive / Delete).
+	 * The operation class: Read, the kind of write
+	 * (Create / Update / Archive / Delete), or Login.
 	 */
 	operation: LogOperation;
 	/** The request method, eg. `CreateSecret`. */
@@ -2197,6 +2211,38 @@ export type ListSecretProvidersResponse = SecretProviderRecord[];
 
 /** Response for [ListSecrets]. */
 export type ListSecretsResponse = SecretListItem[];
+
+/**
+ * The id of a token issuer trusted for workload identity, as
+ * stored on the database. The issuers are managed, and listed,
+ * over the auth api (`/auth/manage/ListTrustedIssuers`, whose
+ * items carry the auth server's own `id`); this one names the
+ * stored issuer in the audit log, and [TrustedIssuerRecord] joins
+ * the two.
+ */
+export type TrustedIssuerId = string;
+
+/**
+ * A trusted issuer stored on the database, as Cicada records it:
+ * the audit log names the issuer by `id`, the auth api by
+ * `issuer_id`. The configuration lives on the auth api.
+ */
+export interface TrustedIssuerRecord {
+	/** The unique trusted issuer id */
+	id: TrustedIssuerId;
+	/**
+	 * The id of the issuer on the auth api (`TrustedIssuer.id`),
+	 * the one stored on the users of its rules.
+	 */
+	issuer_id: string;
+	/** The display name. */
+	name: string;
+	/** Whether the issuer's workloads can exchange tokens. */
+	enabled: boolean;
+}
+
+/** Response for [ListTrustedIssuers]. */
+export type ListTrustedIssuersResponse = TrustedIssuerRecord[];
 
 /** Users list item queryable from the API */
 export interface UserListItem {
@@ -2301,16 +2347,6 @@ export type RotateSecretEnvelopeKeyResponse = SecretEntity;
 
 /** Response for [RotateSecretProviderEnvelopeKey]. */
 export type RotateSecretProviderEnvelopeKeyResponse = SecretProviderRecord;
-
-/**
- * The id of a token issuer trusted for workload identity, as
- * stored on the database. There is no Cicada entity behind it:
- * the issuers are managed, and listed, over the auth api
- * (`/auth/manage/ListTrustedIssuers`, whose items carry the auth
- * server's own `id`). This one names the stored issuer in the
- * audit log.
- */
-export type TrustedIssuerId = string;
 
 /** Response for [UpdateApiKey]. */
 export type UpdateApiKeyResponse = ApiKeyRecord;
@@ -4992,7 +5028,7 @@ export enum LogSortBy {
 export interface ListLogs {
 	/**
 	 * Only list logs for these operations (Read / Create /
-	 * Update / Archive / Delete). Empty: all operations.
+	 * Update / Archive / Delete / Login). Empty: all operations.
 	 */
 	operations?: LogOperation[];
 	/**
@@ -5021,6 +5057,15 @@ export interface ListLogs {
 	 * Empty: all target kinds.
 	 */
 	target_kinds?: LogTargetKind[];
+	/**
+	 * Only list logs whose target has one of these names, exactly.
+	 * For the resources recorded by name because they have no id:
+	 * the login providers and trusted issuers from the Core config
+	 * (a login through one targets it by name). Combine with
+	 * `target_kinds`, since names are only unique within a kind.
+	 * Empty: all names.
+	 */
+	target_names?: string[];
 	/**
 	 * Only list logs whose client ip lies within one of these CIDR
 	 * ranges (`10.0.0.0/8`, `2001:db8::/32`) or equals one of these
@@ -5377,6 +5422,20 @@ export interface ListSecrets {
 	 * (see [SecretSortBy]).
 	 */
 	sort_desc?: boolean;
+}
+
+/**
+ * List the token issuers trusted for workload identity stored on
+ * the database, in creation order: the id the audit log names
+ * each by, next to its auth id. Admin only.
+ * 
+ * The issuers' configuration is managed (and listed, by super
+ * admins) over the auth api: `issuer_id` joins a record with the
+ * auth api's `ListTrustedIssuers` item. Issuers from the Core
+ * config are not stored and do not appear here.
+ * Response: [ListTrustedIssuersResponse].
+ */
+export interface ListTrustedIssuers {
 }
 
 /**
@@ -7034,6 +7093,7 @@ export type ReadRequest =
 	| { type: "ListArchivedKeyProviders", params: ListArchivedKeyProviders }
 	| { type: "GetKeyProvider", params: GetKeyProvider }
 	| { type: "ListLoginProviders", params: ListLoginProviders }
+	| { type: "ListTrustedIssuers", params: ListTrustedIssuers }
 	| { type: "ListEncryptionKeys", params: ListEncryptionKeys }
 	| { type: "ListArchivedEncryptionKeys", params: ListArchivedEncryptionKeys }
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }

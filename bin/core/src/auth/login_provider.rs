@@ -28,6 +28,7 @@ use cicada_client::entities::{
   EncryptedData,
   encryption_key::EncryptionKeyId,
   external_login::ExternalLoginKind,
+  log::LogTargetKind,
   login_provider::{LoginProviderId, LoginProviderRecord},
   typeid::ResourceId as _,
 };
@@ -42,7 +43,7 @@ use mogh_error::{
 use zeroize::Zeroize as _;
 
 use crate::{
-  api::write::credential_encryption_key,
+  api::{audit::AuditTarget, write::credential_encryption_key},
   auth::load_cache::LoadCache,
   config::core_config,
   db::{
@@ -186,6 +187,39 @@ pub async fn get_provider(
         .cloned()
     })
     .await
+}
+
+/// The audit target of a login through the provider with the auth
+/// id: a stored provider by its row's id (the name is looked up as
+/// the record is written), one from the Core config by name, as it
+/// has no row. A failed lookup is logged and the name recorded: a
+/// login is never held up by its record.
+pub async fn audit_target(
+  provider_id: &str,
+  provider_name: &str,
+) -> Option<AuditTarget> {
+  let by_name =
+    || AuditTarget::name(LogTargetKind::LoginProvider, provider_name);
+  if static_providers()
+    .iter()
+    .any(|provider| provider.id == provider_id)
+  {
+    return by_name();
+  }
+  match query::find_stored_login_provider(provider_id).await {
+    Ok(Some(stored)) => {
+      AuditTarget::id(LogTargetKind::LoginProvider, &stored.record.id)
+    }
+    Ok(None) => by_name(),
+    Err(e) => {
+      warn!(
+        "Failed to look up login provider '{provider_id}' for the \
+        record of a login | {:#}",
+        e.error
+      );
+      by_name()
+    }
+  }
 }
 
 /// The auth server's provider for a stored row: the configuration

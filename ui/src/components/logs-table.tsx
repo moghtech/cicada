@@ -34,6 +34,7 @@ const OPERATION_COLORS: Record<Types.LogOperation, ColorIntention> = {
   Update: "Unknown",
   Archive: "Warning",
   Delete: "Critical",
+  Login: "Good",
 };
 
 const ACTOR_ICONS: Record<Types.ClientType, typeof ICONS.User> = {
@@ -117,12 +118,15 @@ function targetLink(target: Types.LogTarget): string | undefined {
       return id ? `/devices/${id}` : undefined;
     case Types.LogTargetKind.OnboardingKey:
       return id ? `/onboarding-keys/${id}` : undefined;
-    // Login providers and trusted issuers are managed on the
-    // access page's tabs.
+    // Stored login providers and trusted issuers have pages, which
+    // take the Cicada id the record carries. The ones from the Core
+    // config are recorded by name: their pages are keyed by an auth
+    // id the record does not have, so they link to the Login tab
+    // listing them.
     case Types.LogTargetKind.LoginProvider:
-      return "/access?tab=login-providers";
+      return id ? `/login-providers/${id}` : "/access?tab=login";
     case Types.LogTargetKind.TrustedIssuer:
-      return "/access?tab=trusted-issuers";
+      return id ? `/trusted-issuers/${id}` : "/access?tab=login";
     // Api keys only appear on their owner's profile, and recovery
     // keys have no page of their own (the target is named after
     // their device).
@@ -249,20 +253,29 @@ const MULTI_SELECT_STYLES = {
 };
 
 /**
- * Pin the listing to one resource. The lock is applied as the
- * request's actor / target filter and its selector is hidden; the
- * remaining filters narrow within the locked set.
+ * Pin the listing to one resource, or one operation. The lock is
+ * applied as the request's actor / target / operation filter and
+ * its selector is hidden; the remaining filters narrow within the
+ * locked set.
  * - `actor`: the requests this user / device / onboarding key made.
  * - `target`: the requests that read or changed this resource (a
  *   filesystem's include its nodes, an environment's the file
  *   reads interpolated with it).
+ * - `targetName` + `targetKind`: the same for a resource recorded
+ *   by name, since it has no id (a login provider or trusted issuer
+ *   from the Core config, whose logins are recorded against it).
  * - `involving`: both, for a resource that acts and is acted on (a
  *   device: its own requests, next to the admin's changes to it and
  *   the recovery key that recovered it). The selectors stay, to
  *   narrow within.
+ * - `operation`: one operation class, eg. the logins.
  */
 export type LogsLock =
-  { actor: string } | { target: string } | { involving: string };
+  | { actor: string }
+  | { target: string }
+  | { targetName: string; targetKind: Types.LogTargetKind }
+  | { involving: string }
+  | { operation: Types.LogOperation };
 
 export interface LogsTableProps {
   /** Persists the table sort; distinct per lock kind, since the
@@ -285,9 +298,18 @@ export function LogsTable({
 }: LogsTableProps) {
   const lockedActor = lock && "actor" in lock ? lock.actor : undefined;
   const lockedTarget = lock && "target" in lock ? lock.target : undefined;
+  const lockedName = lock && "targetName" in lock ? lock : undefined;
+  const lockedOperation =
+    lock && "operation" in lock ? lock.operation : undefined;
+  // Either target lock pins the target selectors.
+  const targetLocked = lockedTarget !== undefined || lockedName !== undefined;
   const involving = useMemo(
     () => (lock && "involving" in lock ? [lock.involving] : []),
     [lock],
+  );
+  const targetNames = useMemo(
+    () => (lockedName ? [lockedName.targetName] : []),
+    [lockedName],
   );
 
   const [operations, setOperations] = useFilterList("operations", urlFilters);
@@ -316,19 +338,33 @@ export function LogsTable({
   );
 
   const operationFilter = useMemo(
-    () => known<Types.LogOperation>(operations, OPERATIONS),
-    [operations],
+    () =>
+      lockedOperation
+        ? [lockedOperation]
+        : known<Types.LogOperation>(operations, OPERATIONS),
+    [lockedOperation, operations],
   );
   const kindFilter = useMemo(
-    () => known<Types.LogTargetKind>(kinds, TARGET_KINDS),
-    [kinds],
+    () =>
+      lockedName
+        ? [lockedName.targetKind]
+        : known<Types.LogTargetKind>(kinds, TARGET_KINDS),
+    [lockedName, kinds],
   );
 
   const { search, setSearch, page, setPage, params, tableSortProps } =
     useListPage({
       tableKey,
       sortKeys: Object.values(Types.LogSortBy),
-      deps: [operationFilter, actors, targets, involving, kindFilter, ips],
+      deps: [
+        operationFilter,
+        actors,
+        targets,
+        involving,
+        kindFilter,
+        targetNames,
+        ips,
+      ],
     });
   const { data, error } = useRead(
     "ListLogs",
@@ -338,6 +374,7 @@ export function LogsTable({
       targets,
       involving,
       target_kinds: kindFilter,
+      target_names: targetNames,
       ips,
       ...params,
     },
@@ -544,20 +581,22 @@ export function LogsTable({
   return (
     <>
       <Group>
-        <MultiSelect
-          data={Object.values(Types.LogOperation)
-            .toSorted()
-            .map((value) => ({
-              value,
-              label: fmtUpperCamelcase(value),
-            }))}
-          value={operations}
-          onChange={setOperations}
-          placeholder="All operations"
-          clearable
-          styles={MULTI_SELECT_STYLES}
-          maw={{ base: "100%", xs: 300 }}
-        />
+        {!lockedOperation && (
+          <MultiSelect
+            data={Object.values(Types.LogOperation)
+              .toSorted()
+              .map((value) => ({
+                value,
+                label: fmtUpperCamelcase(value),
+              }))}
+            value={operations}
+            onChange={setOperations}
+            placeholder="All operations"
+            clearable
+            styles={MULTI_SELECT_STYLES}
+            maw={{ base: "100%", xs: 300 }}
+          />
+        )}
         {!lockedActor && (
           <>
             <IdMultiSelector
@@ -576,7 +615,7 @@ export function LogsTable({
             />
           </>
         )}
-        {!lockedTarget && (
+        {!targetLocked && (
           <>
             <IdMultiSelector
               type="Filesystem"
@@ -594,21 +633,23 @@ export function LogsTable({
             />
           </>
         )}
-        <MultiSelect
-          data={Object.values(Types.LogTargetKind)
-            .toSorted()
-            .map((value) => ({
-              value,
-              label: fmtUpperCamelcase(value),
-            }))}
-          value={kinds}
-          onChange={setKinds}
-          placeholder="All target kinds"
-          searchable
-          clearable
-          styles={MULTI_SELECT_STYLES}
-          maw={{ base: "100%", xs: 300 }}
-        />
+        {!lockedName && (
+          <MultiSelect
+            data={Object.values(Types.LogTargetKind)
+              .toSorted()
+              .map((value) => ({
+                value,
+                label: fmtUpperCamelcase(value),
+              }))}
+            value={kinds}
+            onChange={setKinds}
+            placeholder="All target kinds"
+            searchable
+            clearable
+            styles={MULTI_SELECT_STYLES}
+            maw={{ base: "100%", xs: 300 }}
+          />
+        )}
         <Tooltip
           label="Filter by client ip: bare ips or CIDR ranges (10.0.0.0/8)"
           openDelay={500}
@@ -651,6 +692,7 @@ export default function LogsSection({ lock, ...props }: LogsSectionProps) {
   const isAdmin = useUser().data?.admin ?? false;
   if (!isAdmin) return null;
   const byActor = "actor" in lock;
+  const byOperation = "operation" in lock;
   return (
     <Section
       title="Logs"
@@ -658,12 +700,20 @@ export default function LogsSection({ lock, ...props }: LogsSectionProps) {
       description={
         byActor
           ? "Every request this client made, newest first. Filter by operation, filesystem, target kind, ip range or search within them."
-          : "Every request that read or changed this resource, newest first (a filesystem's include its files, an environment's the file reads interpolated with it). Filter by operation, actor, target kind, ip range or search within them."
+          : byOperation
+            ? `Every ${lock.operation.toLowerCase()} request, newest first. Filter by actor, target, ip range or search within them.`
+            : "Every request that read or changed this resource, newest first (a filesystem's include its files, an environment's the file reads interpolated with it). Filter by operation, actor, target kind, ip range or search within them."
       }
       {...props}
     >
       <LogsTable
-        tableKey={byActor ? "logs-actor-table-v1" : "logs-target-table-v1"}
+        tableKey={
+          byActor
+            ? "logs-actor-table-v1"
+            : byOperation
+              ? `logs-${lock.operation.toLowerCase()}-table-v1`
+              : "logs-target-table-v1"
+        }
         lock={lock}
         mah="max(250px, calc(100vh - 400px))"
       />

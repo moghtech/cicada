@@ -210,6 +210,7 @@ pub(super) async fn logs_suite() {
       targets: vec![secret],
       involving: Vec::new(),
       target_kinds: vec![LogTargetKind::Secret],
+      target_names: Vec::new(),
       ips: vec!["10.0.0.0/8".parse().unwrap()],
     },
     &[],

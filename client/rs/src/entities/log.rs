@@ -25,6 +25,12 @@ use crate::entities::{
 /// `created_at` is the first read in the window, `updated_at` the
 /// latest.
 ///
+/// Logins are recorded too, as `Login` operations: the user who
+/// logged in is the actor, and the login provider or trusted
+/// issuer they came through the target (by id for a stored one,
+/// by name for one from the Core config; a local login has no
+/// target). Every login is its own record.
+///
 /// Records never store request payloads: secret values and file
 /// contents stay out of the audit logs.
 #[typeshare]
@@ -33,8 +39,8 @@ use crate::entities::{
 pub struct LogRecord {
   /// The unique log id
   pub id: LogId,
-  /// The operation class: Read, or the kind of write
-  /// (Create / Update / Archive / Delete).
+  /// The operation class: Read, the kind of write
+  /// (Create / Update / Archive / Delete), or Login.
   pub operation: LogOperation,
   /// The request method, eg. `CreateSecret`.
   pub method: String,
@@ -106,6 +112,12 @@ pub enum LogOperation {
   Archive,
   /// A request removing a resource permanently.
   Delete,
+  /// A login: the actor was authenticated and got a session or
+  /// token — a password login (once its second factor is
+  /// complete), a login through a provider, or a token exchange, a
+  /// user's or a workload's. Targets the login provider or trusted
+  /// issuer it came through, if any.
+  Login,
 }
 
 /// The authenticated client which made an audited request. The

@@ -45,6 +45,7 @@ pub mod search;
 pub mod secret;
 pub mod secret_mapping;
 pub mod secret_provider;
+pub mod trusted_issuer;
 pub mod user;
 
 pub struct ReadArgs {
@@ -167,6 +168,9 @@ pub(crate) enum ReadRequest {
   // ==== LOGIN PROVIDER ====
   ListLoginProviders(ListLoginProviders),
 
+  // ==== TRUSTED ISSUER ====
+  ListTrustedIssuers(ListTrustedIssuers),
+
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys(ListEncryptionKeys),
   ListArchivedEncryptionKeys(ListArchivedEncryptionKeys),
@@ -248,6 +252,7 @@ impl ReadRequest {
       | ListArchivedKeyProviders(_)
       | GetKeyProvider(_)
       | ListLoginProviders(_)
+      | ListTrustedIssuers(_)
       | ListEncryptionKeys(_)
       | ListArchivedEncryptionKeys(_)
       | GetEncryptionKey(_)

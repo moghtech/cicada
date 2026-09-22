@@ -1029,9 +1029,10 @@ CREATE TABLE logs (
   -- Deletes of archivable resources record 'Archive' when the
   -- request archived the resource (the first stage of the
   -- two-stage delete) and 'Delete' when it removed one
-  -- permanently, decided at record time in api/audit.rs.
+  -- permanently, decided at record time in api/audit.rs. 'Login'
+  -- rows are the logins the auth server reports (auth/audit.rs).
   operation    TEXT NOT NULL CHECK (operation IN
-    ('Read', 'Create', 'Update', 'Archive', 'Delete')),
+    ('Read', 'Create', 'Update', 'Archive', 'Delete', 'Login')),
   -- The request method, eg. 'CreateSecret'.
   method       TEXT NOT NULL,
   actor_type   TEXT NOT NULL
@@ -1094,6 +1095,11 @@ CREATE INDEX logs_created_at ON logs(created_at DESC);
 CREATE INDEX logs_actor ON logs(actor_id, created_at DESC);
 CREATE INDEX logs_target ON logs(target_id, created_at DESC)
   WHERE target_id IS NOT NULL;
+-- Serves the target_names filter: the login providers and trusted
+-- issuers from the Core config have no row, so their logins are
+-- recorded, and listed, by name.
+CREATE INDEX logs_target_name ON logs(target_name, created_at DESC)
+  WHERE target_name IS NOT NULL;
 CREATE INDEX logs_target_filesystem
   ON logs(target_filesystem, created_at DESC)
   WHERE target_filesystem IS NOT NULL;

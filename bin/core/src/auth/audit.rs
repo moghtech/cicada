@@ -15,8 +15,9 @@
 //! unlike the `/write` dispatcher's per-request rows, and neither
 //! does a failure with nobody to attribute it to (a sign up or
 //! token exchange whose insert failed: the actor would have been
-//! the user it did not create). Logins themselves are not recorded
-//! either; the auth server logs them.
+//! the user it did not create). Logins are recorded through the
+//! auth server's `record_login` hook, once per granted session or
+//! token (`Login` operations); refused ones are not.
 
 use std::net::IpAddr;
 

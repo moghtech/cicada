@@ -961,6 +961,7 @@ pub(super) async fn resolver_guards_suite() {
       targets: Vec::new(),
       involving: Vec::new(),
       target_kinds: Vec::new(),
+      target_names: Vec::new(),
       ips: ips.iter().map(|ip| ip.to_string()).collect(),
       terms: Vec::new(),
       limit: Some(1),

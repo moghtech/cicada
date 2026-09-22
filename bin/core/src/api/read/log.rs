@@ -70,6 +70,11 @@ impl Resolve<ReadArgs> for ListLogs {
         targets: filter_ids(&self.targets),
         involving: filter_ids(&self.involving),
         target_kinds: self.target_kinds,
+        target_names: self
+          .target_names
+          .iter()
+          .map(|name| name.trim().to_string())
+          .collect(),
         ips: filter_ips(&self.ips)?,
       },
       &self.terms,

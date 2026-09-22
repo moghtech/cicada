@@ -110,7 +110,7 @@ Names that end up in a filesystem path or an env file are checked on write, so a
 - `GetEncryptionKeyUsage` is admin only, and returns everything encrypted under a key, including archived items still holding ciphertext.
 - `UpdateApiKey` / `BatchDeleteApiKeys` let a user manage **their own** API keys, while admins manage anyone's. A non-admin touching someone else's gets a `403`, and a batch delete silently drops keys the caller does not own, per the [batch rule](../checkpoints.md#batch-restore-and-delete) that only permission failures are skipped. `ListApiKeys` is scoped to the calling user, and creating or deleting your own from the profile page goes through `/auth/manage`.
 
-`Search`, `GetCounts`, `ListArchive`, `ListSecrets`, `GetSecretInfo`, `GetUsername`, and the instance-metadata reads (encryption keys, the secret, filesystem and key provider reads, and the secret mapping reads) are user-only, so device and onboarding-key clients get a `403`. `ListGroups`, `ListLogs` and `GetActivity` are admin-only.
+`Search`, `GetCounts`, `ListArchive`, `ListSecrets`, `GetSecretInfo`, `GetUsername`, and the instance-metadata reads (encryption keys, the secret, filesystem and key provider reads, and the secret mapping reads) are user-only, so device and onboarding-key clients get a `403`. `ListGroups`, `ListLogs`, `GetActivity`, `ListLoginProviders` and `ListTrustedIssuers` are admin-only.
 
 ## Plain endpoints
 

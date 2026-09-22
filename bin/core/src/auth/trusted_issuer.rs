@@ -22,12 +22,14 @@
 use std::time::Duration;
 
 use cicada_client::entities::{
-  trusted_issuer::TrustedIssuerId, user::UserRecord,
+  log::LogTargetKind, trusted_issuer::TrustedIssuerId,
+  user::UserRecord,
 };
 use mogh_auth_client::config::TrustedIssuer;
 use mogh_auth_server::provider::workload::WorkloadIdentity;
 
 use crate::{
+  api::audit::AuditTarget,
   auth::load_cache::LoadCache,
   config::core_config,
   db::query::{
@@ -55,6 +57,35 @@ pub async fn list_issuers() -> mogh_error::Result<Vec<TrustedIssuer>>
   CACHE
     .read_or_load(query::list_trusted_issuers, Vec::clone)
     .await
+}
+
+/// The audit target of a workload's login through the issuer with
+/// the auth id: a stored issuer by its row's id, one from the Core
+/// config by name, like
+/// [login_provider::audit_target](super::login_provider::audit_target).
+pub async fn audit_target(
+  issuer_id: &str,
+  issuer_name: &str,
+) -> Option<AuditTarget> {
+  let by_name =
+    || AuditTarget::name(LogTargetKind::TrustedIssuer, issuer_name);
+  if static_issuers().iter().any(|issuer| issuer.id == issuer_id) {
+    return by_name();
+  }
+  match query::find_trusted_issuer_id(issuer_id).await {
+    Ok(Some(id)) => {
+      AuditTarget::id(LogTargetKind::TrustedIssuer, &id)
+    }
+    Ok(None) => by_name(),
+    Err(e) => {
+      warn!(
+        "Failed to look up trusted issuer '{issuer_id}' for the \
+        record of a login | {:#}",
+        e.error
+      );
+      by_name()
+    }
+  }
 }
 
 pub async fn create_issuer(

@@ -1,17 +1,27 @@
 import { LoginProvidersTable, TrustedIssuersTable } from "mogh_ui";
+import { Types } from "cicada_client";
+import LogsSection from "@/components/logs-table";
 import SuperAdminOnly from "./super-admin-only";
 import { useRead } from "@/lib/hooks";
 
-/** The external login providers (OIDC / Github / Google) users can
- * log in with, managed over the auth api. The table is mogh_ui's:
- * the providers from the Core config are listed read only, the
- * stored ones can be edited. Their client secrets are encrypted
- * under an encryption key; which one shows on the key's page. */
+/** How users and workloads log in: the external login providers
+ * (OIDC / Github / Google) and the trusted issuers, managed over
+ * the auth api, and the audit trail of the logins themselves. The
+ * tables are mogh_ui's: the providers and issuers from the Core
+ * config are listed read only, the stored ones can be edited. A
+ * provider's client secret is encrypted under an encryption key;
+ * which one shows on the key's page. */
 export default function LoginPage() {
   return (
     <SuperAdminOnly what="login providers">
       <LoginProvidersTable link={(id) => `/login-providers/${id}`} withBorder />
       <IssuersTable />
+      <LogsSection
+        lock={{ operation: Types.LogOperation.Login }}
+        title="Logins"
+        description="Every login, newest first: who logged in, from which ip, and through which login provider or trusted issuer (a password login names none). Filter by user, target kind, ip range or search within them. A provider's or issuer's page lists the logins through it alone."
+        withBorder
+      />
     </SuperAdminOnly>
   );
 }

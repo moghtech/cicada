@@ -85,6 +85,7 @@ export type ReadResponses = {
 
   // ==== LOGIN PROVIDER ====
   ListLoginProviders: Types.ListLoginProvidersResponse;
+  ListTrustedIssuers: Types.ListTrustedIssuersResponse;
 
   // ==== ENCRYPTION KEY ====
   ListEncryptionKeys: Types.ListEncryptionKeysResponse;

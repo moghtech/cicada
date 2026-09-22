@@ -29,6 +29,8 @@ pub struct LogFilters {
   pub involving: Vec<Uuid>,
   /// Target kinds to include. Empty: all.
   pub target_kinds: Vec<LogTargetKind>,
+  /// Target names to include, exactly. Empty: all.
+  pub target_names: Vec<String>,
   /// Client ip networks to include: a record matches when its ip
   /// lies within any of them (bare ips are single host networks).
   /// Empty: all.
@@ -106,6 +108,10 @@ pub async fn list_logs(
     clauses.push_str(&format!(" AND target_type = ANY(${next})"));
     next += 1;
   }
+  if !filters.target_names.is_empty() {
+    clauses.push_str(&format!(" AND target_name = ANY(${next})"));
+    next += 1;
+  }
   if !filters.ips.is_empty() {
     clauses.push_str(&format!(" AND ip <<= ANY(${next})"));
     next += 1;
@@ -133,6 +139,9 @@ pub async fn list_logs(
   }
   if !target_kinds.is_empty() {
     query = query.bind(target_kinds);
+  }
+  if !filters.target_names.is_empty() {
+    query = query.bind(filters.target_names);
   }
   if !filters.ips.is_empty() {
     query = query.bind(filters.ips);

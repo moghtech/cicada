@@ -18,7 +18,7 @@ use mogh_auth_client::{
   passkey::Passkey,
 };
 use mogh_auth_server::{
-  AuthImpl, RequestAuthentication,
+  AuthImpl, Login, LoginKind, RequestAuthentication,
   api_key::{AuthApiKey, BoxAuthApiKey},
   middleware::get_jwt_user_id,
   provider::{
@@ -309,6 +309,37 @@ impl AuthImpl for CicadaAuthImpl {
   /// management api.
   fn reauthentication_window_secs(&self) -> u64 {
     core_config().reauthentication_window_seconds
+  }
+
+  /// Every login is a record of the audit trail (a `Login`
+  /// operation, the user its actor), targeting the login provider
+  /// or trusted issuer it came through. Recording never holds up
+  /// the login, see [audit::record].
+  fn record_login(
+    &self,
+    login: Login,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let target = match &login.kind {
+        LoginKind::Local => None,
+        LoginKind::Provider {
+          provider_id,
+          provider_name,
+        } => {
+          login_provider::audit_target(provider_id, provider_name)
+            .await
+        }
+        LoginKind::Workload {
+          issuer_id,
+          issuer_name,
+          ..
+        } => {
+          trusted_issuer::audit_target(issuer_id, issuer_name).await
+        }
+      };
+      record(LogOperation::Login, Some(&login.user_id), target, None);
+      Ok(())
+    })
   }
 
   fn get_user(
@@ -848,8 +879,8 @@ impl AuthImpl for CicadaAuthImpl {
     Box::pin(async move {
       let user =
         trusted_issuer::get_or_create_workload_user(identity).await;
-      // The exchanges themselves are logins (the auth server logs
-      // them); the user a rule's first one creates is a write.
+      // The exchange itself is the login ([Self::record_login]);
+      // the user a rule's first one creates is a write.
       if let Ok((user, true)) = &user {
         record(
           LogOperation::Create,

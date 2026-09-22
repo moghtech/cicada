@@ -18,8 +18,8 @@ cicada_client = "0.18.0"
 
 # MOGH
 mogh_error = { version = "1.0.5", default-features = false }
-mogh_auth_client = "4.1.0"
-mogh_auth_server = "4.2.0"
+mogh_auth_client = "4.2.0"
+mogh_auth_server = "4.2.1"
 mogh_secret_file = "1.1.0"
 mogh_config = "2.0.3"
 mogh_encryption = "2.1.0"

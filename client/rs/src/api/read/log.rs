@@ -35,7 +35,7 @@ pub fn list_logs() {}
 #[error(mogh_error::Error)]
 pub struct ListLogs {
   /// Only list logs for these operations (Read / Create /
-  /// Update / Archive / Delete). Empty: all operations.
+  /// Update / Archive / Delete / Login). Empty: all operations.
   #[serde(default)]
   pub operations: Vec<LogOperation>,
   /// Only list logs from these actors, as user / device /
@@ -60,6 +60,14 @@ pub struct ListLogs {
   /// Empty: all target kinds.
   #[serde(default)]
   pub target_kinds: Vec<LogTargetKind>,
+  /// Only list logs whose target has one of these names, exactly.
+  /// For the resources recorded by name because they have no id:
+  /// the login providers and trusted issuers from the Core config
+  /// (a login through one targets it by name). Combine with
+  /// `target_kinds`, since names are only unique within a kind.
+  /// Empty: all names.
+  #[serde(default)]
+  pub target_names: Vec<String>,
   /// Only list logs whose client ip lies within one of these CIDR
   /// ranges (`10.0.0.0/8`, `2001:db8::/32`) or equals one of these
   /// bare ips. IPv4-mapped IPv6 entries match as their IPv4 form,

@@ -69,7 +69,7 @@ pub(super) async fn login(
   // created, a user's groups synced) record to the audit trail.
   let exchanged = audit::scoped(
     ip,
-    "TokenExchange",
+    "VaultJwtLogin",
     None,
     exchange_token(
       &CicadaAuthImpl,
