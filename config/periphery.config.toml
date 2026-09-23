@@ -72,6 +72,17 @@ core_tls_insecure_skip_verify = false
 ## Default: 500
 # sync_debounce_ms = 500
 
+## After a mount's contents changed, wait this many milliseconds for
+## the other mounts a change hook selects to catch up, so an app with
+## several mounts is restarted once per change wave rather than once
+## per mount. The wait restarts with every further change and runs
+## out at five times this value at the latest. Two mounts syncing
+## against a slow Core can still straddle it. Individual hooks
+## override it with `debounce=`.
+## Env: CICADA_HOOK_DEBOUNCE_MS
+## Default: 1000
+# hook_debounce_ms = 1000
+
 ## The private key used with Cicada Core authentication.
 ## If using `file:/path/to/file` and the file doesn't exist yet,
 ## Periphery will generate and write new key to the path.
@@ -244,6 +255,89 @@ filesystems = []
 ##   is used to list environments inside a spec)
 ## Default: []
 environments = []
+
+## Change hooks: what to do once a mount's contents changed on disk,
+## so the application consuming it reloads or restarts. Apps embedding
+## `cicada_loader` learn of changes themselves; hooks are for everything
+## else. Each hook is a spec `mounts|action=target|param=value|...`.
+##
+## Before the first `|`, the mounts the hook applies to, separated by
+## `,`: a filesystem name, an environment mount as its environments
+## joined with `+` (`app+prod`, or just `app/prod`), an absolute
+## mountpoint, a path relative to `default_mount_root`, or `*` for
+## every mount. The hook runs once per change wave, however many of
+## its mounts changed.
+##
+## Exactly one action, with its own parameters:
+## - `docker=<container name>` or `docker=label:<key>=<value>` (every
+##   container carrying the label; `label:<key>` for any value):
+##   restarts the container(s) through the Docker API at `docker_host`,
+##   or sends them a signal with `signal=HUP`. `timeout=` is how long a
+##   restart waits before killing (docker's default, 10s, otherwise),
+##   `host=` overrides `docker_host`, `all=true` lets a label match
+##   stopped containers too (a restart starts them).
+## - `http=<url>`: a request, `POST` unless `method=` says otherwise.
+##   `header=Name: value` (repeatable), `bearer=` for an
+##   `Authorization: Bearer` header, `body=`, `content_type=`,
+##   `timeout=` (default `10s`), `insecure=true` to skip TLS
+##   verification, `ca=<pem file>` to trust extra roots, `unix=<socket>`
+##   to send over a unix socket. A `bearer=` or header value of
+##   `file:<path>` is read from the file each time the hook fires. The
+##   body may hold `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
+##   `{{mountpoints}}`, `{{environments}}` and `{{trigger}}`, replaced
+##   literally.
+## - `exec=<command line>`: a command, split like a shell would (quotes
+##   honored) but run without one, killed after `timeout=` (default
+##   `60s`). It inherits periphery's environment minus every `CICADA_*`
+##   variable, plus `CICADA_HOOK_MOUNTS`, `CICADA_HOOK_MOUNTPOINTS`,
+##   `CICADA_HOOK_ENVIRONMENTS` and `CICADA_HOOK_TRIGGER`.
+## - `kill=<signal>`: a signal (`HUP`, `USR1`, `TERM`, or a number) to a
+##   process periphery shares a PID namespace with, named by one of
+##   `pid=`, `pidfile=` (read when the hook fires) or `comm=` (every
+##   process with that command name whose parent is not named the
+##   same: a master, not its workers).
+##
+## Common parameters: `debounce=` overrides `hook_debounce_ms` for the
+## hook, `retries=` how often a failed run is retried (default 3, with
+## backoff).
+##
+## A hook fires when a sync pass wrote different bytes, and for FUSE
+## mounts (which write nothing) on the change events Core pushes. On a
+## mount's first sync after a start it fires only when the target
+## already held different, non-empty contents: with the default
+## `clear=true` the shutdown truncated every file, so a periphery
+## restart never restarts the apps; with `clear=false` a change made
+## while periphery was down does. Values may not contain `|`; in
+## CICADA_HOOKS they may not contain `;` either. The startup config log
+## redacts `bearer=` and `header=` values and url credentials.
+##
+## Example:
+##
+## ```
+## hooks = [
+##   "app+prod|docker=app",                              # restart the container 'app' when the app+prod env file changes
+##   "app+prod,app-config|docker=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
+##   "*|docker=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
+##   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
+##   "nginx|exec=systemctl reload nginx",                # on a bare host
+##   "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
+## ]
+## ```
+## Env: CICADA_HOOKS (specs separated by `;` or newlines)
+## Default: []
+hooks = []
+
+## Where the Docker API is for `docker=` hooks, in DOCKER_HOST syntax:
+## `unix:///var/run/docker.sock` (bind the socket into the periphery
+## container; anything that can talk to it can start a privileged
+## container, so this is root equivalent), `tcp://host:2375` or
+## `http://host:2375` (a socket proxy such as
+## tecnativa/docker-socket-proxy with `POST=1 ALLOW_RESTARTS=1`, which
+## permits exactly stop, restart and kill by name; `label:` targets
+## also need `CONTAINERS=1`). Individual hooks override it with `host=`.
+## Env: CICADA_DOCKER_HOST
+## Default: "unix:///var/run/docker.sock"
+# docker_host = "unix:///var/run/docker.sock"
 
 ## The reconcile interval for tmpfs and environment file mounts
 ## which do not specify their own `sync` parameter: the maximum

@@ -47,6 +47,14 @@ pub(crate) enum Kind {
   Other,
 }
 
+/// What [Dir::stat] found: the entry's kind and, for a regular
+/// file, its size in bytes (0 for anything else).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stat {
+  pub(crate) kind: Kind,
+  pub(crate) size: u64,
+}
+
 fn cstr(name: &OsStr) -> io::Result<CString> {
   CString::new(name.as_bytes()).map_err(|_| {
     io::Error::new(
@@ -215,6 +223,13 @@ impl Dir {
   /// The kind of the entry `name` (one component), symlinks not
   /// followed. `NotFound` when there is none.
   pub(crate) fn kind(&self, name: &OsStr) -> io::Result<Kind> {
+    self.stat(name).map(|stat| stat.kind)
+  }
+
+  /// [Dir::kind] plus the size of a regular file: the change hooks'
+  /// first-sync rule asks whether a file held contents before a
+  /// pass (see [crate::hooks::SyncChanges]).
+  pub(crate) fn stat(&self, name: &OsStr) -> io::Result<Stat> {
     let name = cstr(name)?;
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     check(unsafe {
@@ -225,11 +240,40 @@ impl Dir {
         libc::AT_SYMLINK_NOFOLLOW,
       )
     })?;
-    Ok(match stat.st_mode & libc::S_IFMT {
+    let kind = match stat.st_mode & libc::S_IFMT {
       libc::S_IFDIR => Kind::Dir,
       libc::S_IFREG => Kind::File,
       _ => Kind::Other,
-    })
+    };
+    let size = match kind {
+      Kind::File => stat.st_size.max(0) as u64,
+      Kind::Dir | Kind::Other => 0,
+    };
+    Ok(Stat { kind, size })
+  }
+
+  /// Whether the entry `name` is a non-empty regular file, or a
+  /// directory holding one anywhere below it (walked through
+  /// descriptors, symlinks never followed): what the change hooks'
+  /// first-sync rule asks before an entry is removed.
+  pub(crate) fn holds_contents(
+    &self,
+    name: &OsStr,
+  ) -> io::Result<bool> {
+    let stat = self.stat(name)?;
+    match stat.kind {
+      Kind::File => Ok(stat.size > 0),
+      Kind::Dir => {
+        let dir = self.open_dir(Path::new(name))?;
+        for entry in dir.entries()? {
+          if dir.holds_contents(&entry)? {
+            return Ok(true);
+          }
+        }
+        Ok(false)
+      }
+      Kind::Other => Ok(false),
+    }
   }
 
   /// The entry names of this directory (`.` and `..` excluded),
@@ -470,9 +514,31 @@ fn staging_name(name: &OsStr) -> OsString {
   tmp
 }
 
+/// What [write_preserving_inode] did to the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteOutcome {
+  /// It already held the data: not touched, mtime kept.
+  Unchanged,
+  /// Nothing was there (or nothing rewritable in place): created
+  /// by rename.
+  Created,
+  /// It held other bytes: rewritten in place. `previous_empty` is
+  /// what the shutdown clear (a truncate) leaves behind, which the
+  /// change hooks' first-sync rule tells apart from a real change
+  /// (see [crate::hooks::SyncChanges]).
+  Replaced { previous_empty: bool },
+}
+
+impl WriteOutcome {
+  /// Whether the file's contents changed.
+  pub(crate) fn changed(self) -> bool {
+    !matches!(self, WriteOutcome::Unchanged)
+  }
+}
+
 /// Writes `data` to the regular file `name` in `dir`, owned by
-/// `uid:gid` with mode `perm`, and returns whether the contents
-/// changed.
+/// `uid:gid` with mode `perm`, and returns what it did to the
+/// contents (see [WriteOutcome]).
 ///
 /// An existing file is rewritten in place (truncate + write), so
 /// its inode — and any bind mount of it into a container — is
@@ -492,14 +558,14 @@ pub(crate) fn write_preserving_inode(
   uid: u32,
   gid: u32,
   perm: u32,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<WriteOutcome> {
   match dir.open_file(Path::new(name), libc::O_RDWR, 0) {
     Ok(mut file) => {
-      let changed = rewrite(&mut file, name, data)?;
+      let outcome = rewrite(&mut file, name, data)?;
       set_owner_perm(&file, uid, gid, perm).with_context(|| {
         format!("Failed to set owner / mode of {name:?}")
       })?;
-      Ok(changed)
+      Ok(outcome)
     }
     Err(e) if is_symlink_error(&e) => Err(anyhow::anyhow!(
       "{name:?} is a symlink, refusing to write through it"
@@ -512,8 +578,8 @@ pub(crate) fn write_preserving_inode(
         && !is_root() =>
     {
       match rewrite_read_only(dir, name, data, uid, gid, perm)? {
-        Some(changed) => Ok(changed),
-        None => replace(dir, name, data, uid, gid, perm),
+        Some(outcome) => Ok(outcome),
+        None => replace_existing(dir, name, data, uid, gid, perm),
       }
     }
     // Not there, or not writable in place: replace by rename,
@@ -524,7 +590,7 @@ pub(crate) fn write_preserving_inode(
         io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
       ) =>
     {
-      replace(dir, name, data, uid, gid, perm)
+      replace_existing(dir, name, data, uid, gid, perm)
     }
     Err(e) => {
       Err(e).with_context(|| format!("Failed to open {name:?}"))
@@ -553,14 +619,15 @@ fn contents(
 }
 
 /// Rewrites the open file `name` in place when its contents differ
-/// from `data`, and returns whether they did.
+/// from `data`, and returns what it did.
 fn rewrite(
   file: &mut File,
   name: &OsStr,
   data: &[u8],
-) -> anyhow::Result<bool> {
-  if contents(file, name)? == data {
-    return Ok(false);
+) -> anyhow::Result<WriteOutcome> {
+  let current = contents(file, name)?;
+  if current == data {
+    return Ok(WriteOutcome::Unchanged);
   }
   // The read left the cursor at the end; truncation does not
   // move it back.
@@ -569,7 +636,9 @@ fn rewrite(
     .and_then(|()| file.seek(SeekFrom::Start(0)))
     .and_then(|_| file.write_all(data))
     .with_context(|| format!("Failed to write {name:?}"))?;
-  Ok(true)
+  Ok(WriteOutcome::Replaced {
+    previous_empty: current.is_empty(),
+  })
 }
 
 /// [rewrite] for a file periphery owns but has no write bit on
@@ -586,16 +655,17 @@ fn rewrite_read_only(
   uid: u32,
   gid: u32,
   perm: u32,
-) -> anyhow::Result<Option<bool>> {
+) -> anyhow::Result<Option<WriteOutcome>> {
   let rel = Path::new(name);
   let Ok(mut file) = dir.open_file(rel, libc::O_RDONLY, 0) else {
     return Ok(None);
   };
-  if contents(&mut file, name)? == data {
+  let current = contents(&mut file, name)?;
+  if current == data {
     set_owner_perm(&file, uid, gid, perm).with_context(|| {
       format!("Failed to set owner / mode of {name:?}")
     })?;
-    return Ok(Some(false));
+    return Ok(Some(WriteOutcome::Unchanged));
   }
   let Ok(hold) = WriteHold::hold(&file) else {
     return Ok(None);
@@ -610,7 +680,34 @@ fn rewrite_read_only(
     format!("Failed to set owner / mode of {name:?}")
   })?;
   hold.discard();
-  Ok(Some(true))
+  Ok(Some(WriteOutcome::Replaced {
+    previous_empty: current.is_empty(),
+  }))
+}
+
+/// [replace], reporting what it replaced: a regular file that was
+/// there (not readable, or not periphery's to rewrite in place)
+/// held contents or not; nothing at all is a creation.
+fn replace_existing(
+  dir: &Dir,
+  name: &OsStr,
+  data: &[u8],
+  uid: u32,
+  gid: u32,
+  perm: u32,
+) -> anyhow::Result<WriteOutcome> {
+  let previous = dir
+    .stat(name)
+    .ok()
+    .filter(|stat| stat.kind == Kind::File)
+    .map(|stat| stat.size);
+  replace(dir, name, data, uid, gid, perm)?;
+  Ok(match previous {
+    Some(size) => WriteOutcome::Replaced {
+      previous_empty: size == 0,
+    },
+    None => WriteOutcome::Created,
+  })
 }
 
 /// Creates `name` atomically: written to a private (0600) temp
@@ -625,7 +722,7 @@ fn replace(
   uid: u32,
   gid: u32,
   perm: u32,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<WriteOutcome> {
   let tmp = staging_name(name);
   // A file already at the temp name is a stale temp from a
   // crashed run: removed, and the create retried once.
@@ -653,7 +750,7 @@ fn replace(
   dir.rename(&tmp, dir, name).with_context(|| {
     format!("Failed to rename {tmp:?} to {name:?}")
   })?;
-  Ok(true)
+  Ok(WriteOutcome::Created)
 }
 
 /// Reads the regular file `name` in `dir` without following a
@@ -801,28 +898,82 @@ mod tests {
     let gid = unsafe { libc::getgid() };
     let name = OsStr::new("file");
 
-    assert!(
+    assert_eq!(
       write_preserving_inode(&dir, name, b"v1", uid, gid, 0o600)
-        .unwrap()
+        .unwrap(),
+      WriteOutcome::Created
     );
     let metadata = root.join("file").metadata().unwrap();
     assert_eq!(metadata.mode() & 0o777, 0o600);
     assert_eq!(std::fs::read(root.join("file")).unwrap(), b"v1");
     assert!(dir.entries().unwrap() == vec![OsString::from("file")]);
+    assert_eq!(
+      dir.stat(name).unwrap(),
+      Stat {
+        kind: Kind::File,
+        size: 2
+      }
+    );
 
     // Same contents: untouched. Changed: rewritten in place.
-    assert!(
-      !write_preserving_inode(&dir, name, b"v1", uid, gid, 0o600)
-        .unwrap()
+    assert_eq!(
+      write_preserving_inode(&dir, name, b"v1", uid, gid, 0o600)
+        .unwrap(),
+      WriteOutcome::Unchanged
     );
-    assert!(
+    assert_eq!(
       write_preserving_inode(&dir, name, b"v2", uid, gid, 0o640)
-        .unwrap()
+        .unwrap(),
+      WriteOutcome::Replaced {
+        previous_empty: false
+      }
     );
     let after = root.join("file").metadata().unwrap();
     assert_eq!(after.ino(), metadata.ino());
     assert_eq!(after.mode() & 0o777, 0o640);
     assert_eq!(std::fs::read(root.join("file")).unwrap(), b"v2");
+
+    // Refilling a file the shutdown clear truncated is told apart
+    // from replacing real contents (the change hooks' first-sync
+    // rule), and an empty file wanted empty is untouched.
+    truncate_file(&dir, name).unwrap();
+    assert_eq!(
+      dir.stat(name).unwrap(),
+      Stat {
+        kind: Kind::File,
+        size: 0
+      }
+    );
+    assert_eq!(
+      write_preserving_inode(&dir, name, b"v3", uid, gid, 0o640)
+        .unwrap(),
+      WriteOutcome::Replaced {
+        previous_empty: true
+      }
+    );
+    truncate_file(&dir, name).unwrap();
+    assert_eq!(
+      write_preserving_inode(&dir, name, b"", uid, gid, 0o640)
+        .unwrap(),
+      WriteOutcome::Unchanged
+    );
+    assert!(matches!(
+      dir.stat(OsStr::new("missing")),
+      Err(e) if e.kind() == io::ErrorKind::NotFound
+    ));
+
+    // What a removal takes with it: a directory holds contents
+    // when any file below it does.
+    std::fs::create_dir_all(root.join("tree/deep")).unwrap();
+    std::fs::write(root.join("tree/deep/empty"), "").unwrap();
+    assert!(!dir.holds_contents(OsStr::new("tree")).unwrap());
+    std::fs::write(root.join("tree/deep/full"), "x").unwrap();
+    assert!(dir.holds_contents(OsStr::new("tree")).unwrap());
+    assert!(!dir.holds_contents(name).unwrap());
+    assert!(matches!(
+      dir.holds_contents(OsStr::new("missing")),
+      Err(e) if e.kind() == io::ErrorKind::NotFound
+    ));
 
     // A stale staging file is replaced.
     std::fs::write(root.join(".other.cicada-sync"), "stale").unwrap();

@@ -30,3 +30,9 @@ serde_json.workspace = true
 sha2.workspace = true
 notify.workspace = true
 zeroize.workspace = true
+shell-words.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+# Paused-clock tests of the hook scheduler.
+tokio = { workspace = true, features = ["test-util"] }

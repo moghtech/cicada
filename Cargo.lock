@@ -671,6 +671,7 @@ name = "cicada_periphery"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "cicada_client",
  "colored",
  "dotenvy",
@@ -685,6 +686,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "shell-words",
  "tokio",
  "tracing",
  "zeroize",

@@ -13,6 +13,7 @@ use crate::{
     environment_mount_options, filesystem_mount_options,
     periphery_config,
   },
+  hooks::{MountRef, SyncChanges},
   options::{EnvironmentMountOptions, FilesystemMountOptions},
 };
 
@@ -97,31 +98,39 @@ impl Mount {
 
 /// How a sync loop names itself: `desc` prefixes its logs (eg.
 /// `[TMPFS] Filesystem app`), `kind` and `name` field the span of
-/// each pass.
+/// each pass, and `mount` is what the change hooks are told about
+/// when a pass changed the contents.
 pub struct SyncLabel<'a> {
   pub desc: &'a str,
   pub kind: &'static str,
   pub name: &'a str,
+  pub mount: &'a MountRef,
 }
 
 /// Drives one mount's sync loop until shutdown: sync, then sleep
 /// until a pushed change event (debounced into one sync) or the
 /// reconcile interval. Shared by tmpfs filesystem mounts and
-/// environment file mounts, see [SyncLabel]. `on_synced` runs
-/// after every successful sync, the first of which also reports
-/// ready.
+/// environment file mounts, see [SyncLabel]. `sync` reports what it
+/// changed on disk, which decides whether the change hooks are
+/// notified (see [SyncChanges::fires]); `on_synced` runs after
+/// every successful sync, the first of which also reports ready.
 ///
 /// Fails out only while the FIRST sync has not succeeded: until
 /// then the target may be missing or empty, so the caller's
 /// backoff loop handles the error instead of exposing the target
 /// for a full sync interval.
 pub fn run_sync_loop(
-  SyncLabel { desc, kind, name }: SyncLabel<'_>,
+  SyncLabel {
+    desc,
+    kind,
+    name,
+    mount,
+  }: SyncLabel<'_>,
   transport: crate::options::Transport,
   sync_interval: Duration,
   trigger: &crate::ws::MountTrigger,
   ready: &crate::ready::Token,
-  mut sync: impl FnMut() -> anyhow::Result<()>,
+  mut sync: impl FnMut() -> anyhow::Result<SyncChanges>,
   mut on_synced: impl FnMut(),
 ) -> anyhow::Result<()> {
   let mut synced = false;
@@ -147,20 +156,24 @@ pub fn run_sync_loop(
         mount = name,
         transport = ?transport,
         wake,
+        changed = tracing::field::Empty,
         otel.status_code = tracing::field::Empty,
         otel.status_description = tracing::field::Empty,
       );
       let result = span.in_scope(&mut sync);
-      if let Err(e) = &result {
-        // The exporter maps these onto the span status. The
-        // description last: it carries the error status too, and
-        // recording the code afterwards would blank it again.
-        span.record("otel.status_code", "ERROR");
-        span.record(
-          "otel.status_description",
-          format!("{e:#}").as_str(),
-        );
-      }
+      match &result {
+        Ok(changes) => span.record("changed", changes.changed()),
+        Err(e) => {
+          // The exporter maps these onto the span status. The
+          // description last: it carries the error status too, and
+          // recording the code afterwards would blank it again.
+          span.record("otel.status_code", "ERROR");
+          span.record(
+            "otel.status_description",
+            format!("{e:#}").as_str(),
+          )
+        }
+      };
       result
     };
 
@@ -168,26 +181,42 @@ pub fn run_sync_loop(
     // the target stale for the full reconcile interval; a
     // disconnection instead waits for the reconnect wake.
     let mut retry_soon = false;
-    if let Err(e) = result {
-      if !synced {
-        return Err(e);
+    match result {
+      Err(e) => {
+        if !synced {
+          return Err(e);
+        }
+        if crate::api::core_unreachable(&e) {
+          // Not a mount failure: the target keeps serving the last
+          // synced contents; the reconnect wakes the trigger.
+          debug!(
+            "{desc}: Core is unreachable, serving the last synced contents"
+          );
+          // No reconnect wake will come over http: poll again soon.
+          retry_soon = transport == crate::options::Transport::Http;
+        } else {
+          error!("{desc}: Failed to sync | {e:#}");
+          retry_soon = true;
+        }
       }
-      if crate::api::core_unreachable(&e) {
-        // Not a mount failure: the target keeps serving the last
-        // synced contents; the reconnect wakes the trigger.
-        debug!(
-          "{desc}: Core is unreachable, serving the last synced contents"
-        );
-        // No reconnect wake will come over http: poll again soon.
-        retry_soon = transport == crate::options::Transport::Http;
-      } else {
-        error!("{desc}: Failed to sync | {e:#}");
-        retry_soon = true;
+      Ok(changes) => {
+        let first = !synced;
+        synced = true;
+        ready.ready();
+        // Outside the pass's span on purpose: a hook run is
+        // coalesced over several mounts and has no single parent.
+        if changes.fires(first) && !crate::should_shutdown() {
+          debug!(
+            "{desc}: contents changed ({changes}), notifying the change hooks"
+          );
+          crate::hooks::changed(mount);
+        } else if changes.changed() > 0 && !crate::should_shutdown() {
+          debug!(
+            "{desc}: first sync changed a cleared or fresh target ({changes}), not notifying the change hooks"
+          );
+        }
+        on_synced();
       }
-    } else {
-      synced = true;
-      ready.ready();
-      on_synced();
     }
 
     let max_wait = if retry_soon {
@@ -575,6 +604,7 @@ pub async fn mounts() -> anyhow::Result<()> {
   // Mounts refused below are counted with the ones that give up
   // while running. The process must report them the same way.
   let mut given_up = 0;
+  let mut accepted = Vec::new();
   for (i, mount) in mounts.iter().enumerate() {
     if let Some((_, other)) =
       mounts.iter().enumerate().find(|(other_i, other)| {
@@ -615,8 +645,25 @@ pub async fn mounts() -> anyhow::Result<()> {
       given_up += 1;
       continue;
     }
+    accepted.push(*mount);
+  }
 
-    let mount = *mount;
+  // The change hooks learn which mounts exist (the refused ones
+  // never sync) before any mount thread can report a change. Their
+  // config is parsed off the runtime: it may read certificate files.
+  tokio::task::spawn_blocking(crate::config::hook_options).await?;
+  crate::hooks::init(
+    accepted.iter().filter_map(|mount| match mount {
+      Mount::Filesystem(options) => Some(*options),
+      Mount::Environment(_) => None,
+    }),
+    accepted.iter().filter_map(|mount| match mount {
+      Mount::Environment(options) => Some(*options),
+      Mount::Filesystem(_) => None,
+    }),
+  );
+
+  for mount in accepted {
     let ready = crate::ready::Token::new(mount.label());
     handles.push(tokio::task::spawn_blocking(move || {
       let label = mount.label();

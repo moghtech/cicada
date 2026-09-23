@@ -15,6 +15,7 @@ mod config;
 mod device;
 mod environment;
 mod filesystem;
+mod hooks;
 mod mount;
 mod options;
 mod ready;
@@ -126,6 +127,11 @@ async fn app() -> anyhow::Result<()> {
     Err(e) => Err(e),
   };
 
+  // The change hooks: waves still settling are dropped (the mounts
+  // just cleared themselves), runs in flight finish, within the
+  // shutdown budget.
+  hooks::shutdown().await;
+
   // On every exit path, strictly after the mounts are done (final
   // rw write-back included): close the websocket and stop the
   // supervisor.
@@ -165,12 +171,40 @@ async fn auto_shutdown_after(duration: Option<Duration>) {
   tokio::time::sleep(duration).await;
 }
 
+/// Marks the process non-dumpable (`PR_SET_DUMPABLE = 0`). The
+/// device's private key lives in this process's memory for its
+/// lifetime, and a non-dumpable process writes no core dump and
+/// cannot be ptraced, nor have its `/proc/<pid>/mem` (or environ,
+/// or fds) read, by another process of the same uid, such as a
+/// neighbour in a shared PID namespace. Root and `CAP_SYS_PTRACE`
+/// still can. `execve` of a non-setuid program resets the flag, so
+/// the children of `exec=` hooks and `fusermount3` are unaffected.
+fn set_non_dumpable() -> std::io::Result<()> {
+  if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+    return Err(std::io::Error::last_os_error());
+  }
+  Ok(())
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+  // First thing, before the key is read from its file or `.env`.
+  // The logger is not up yet: the outcome is logged below.
+  let non_dumpable = set_non_dumpable();
+
   dotenvy::dotenv().ok();
   let config = periphery_config();
 
   mogh_logger::init(&config.logging)?;
+
+  match non_dumpable {
+    Ok(()) => debug!(
+      "Marked the process non-dumpable: no core dumps, no ptrace by other unprivileged processes"
+    ),
+    Err(e) => warn!(
+      "Failed to mark the process non-dumpable (PR_SET_DUMPABLE) | {e}"
+    ),
+  }
 
   let mut sigterm = tokio::signal::unix::signal(
     tokio::signal::unix::SignalKind::terminate(),
@@ -247,6 +281,12 @@ fn shutdown_budget(config: &PeripheryConfig) -> Duration {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn the_process_is_marked_non_dumpable() {
+    set_non_dumpable().unwrap();
+    assert_eq!(unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }, 0);
+  }
 
   #[test]
   fn auto_shutdown_config_parses() {

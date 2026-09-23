@@ -242,6 +242,11 @@ pub fn wake_all() {
   for_each_trigger(wake);
 }
 
+/// Wakes the mount loops the event concerns, and tells the change
+/// hooks about the FUSE mounts it concerns (those have no sync
+/// pass to report a change from). A reconnect or ForceSync wakes
+/// the loops but is no evidence of a change, so it never reaches
+/// the hooks.
 fn route_event(event: &ChangeEvent) {
   match event {
     ChangeEvent::FilesystemChanged { id } => {
@@ -250,6 +255,7 @@ fn route_event(event: &ChangeEvent) {
           wake(inner);
         }
       });
+      crate::hooks::filesystem_changed(id);
     }
     ChangeEvent::EnvironmentsChanged { .. } => {
       for_each_trigger(|inner| {
@@ -257,8 +263,12 @@ fn route_event(event: &ChangeEvent) {
           wake(inner);
         }
       });
+      crate::hooks::environments_changed();
     }
-    ChangeEvent::AllChanged => wake_all(),
+    ChangeEvent::AllChanged => {
+      wake_all();
+      crate::hooks::all_changed();
+    }
   }
 }
 

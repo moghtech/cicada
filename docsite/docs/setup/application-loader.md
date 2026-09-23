@@ -81,6 +81,8 @@ Calling `load` again from either returns the new contents from the cache, so a `
 
 Applications that cannot reload at runtime set `CICADA_EXIT_ON_CHANGE=true`: after the callbacks ran, the loader logs the change and exits the process with code `75` (`EX_TEMPFAIL`, non-zero so `restart: on-failure` and `unless-stopped` both restart it), and the container comes back with the new configuration. A number instead of `true` picks the exit code.
 
+Applications that cannot embed the loader at all are reloaded or restarted from the outside: Periphery's [change hooks](../mounts.md#reload-and-restart-hooks) restart a container, call a reload endpoint, run a command or send a signal once a mount's contents changed.
+
 ## On the device page
 
 A connected application shows on its device page like a Periphery: connected, last seen, `cicada_loader` and its version, and under **mounts** every file it loaded (kind `Loader`, the cicada path as mountpoint, the filesystem and environments it uses) and every environment stack (kind `Loader`, `.env`, the environments). **Rotate key** and **Force sync** work on it, and disabling the device closes its connection and refuses its loads.

@@ -74,6 +74,10 @@ pub struct Env {
   pub cicada_ws_reconnect_max_backoff_secs: Option<u64>,
   /// Override `sync_debounce_ms`
   pub cicada_sync_debounce_ms: Option<u64>,
+  /// Override `hook_debounce_ms`
+  pub cicada_hook_debounce_ms: Option<u64>,
+  /// Override `docker_host`
+  pub cicada_docker_host: Option<String>,
 
   /// Override `private_key`
   pub cicada_private_key: Option<String>,
@@ -118,6 +122,19 @@ pub struct Env {
     deserialize_with = "deserialize_filesystem_specs"
   )]
   pub cicada_environments: Option<Vec<String>>,
+  /// Override `hooks`.
+  ///
+  /// Hook specs are separated by `;` (or newlines), like
+  /// `CICADA_FILESYSTEMS`. Eg:
+  /// `CICADA_HOOKS="app+prod|docker=app|signal=HUP; prometheus|http=http://prometheus:9090/-/reload"`.
+  /// A value holding a `;` (a header, an `exec=` argument) can
+  /// only be passed through the config file.
+  #[serde(
+    alias = "cicada_hook",
+    default,
+    deserialize_with = "deserialize_filesystem_specs"
+  )]
+  pub cicada_hooks: Option<Vec<String>>,
   /// Override `default_sync_interval`
   pub cicada_default_sync_interval: Option<String>,
   /// Override `default_mount_root`
@@ -228,6 +245,17 @@ pub struct PeripheryConfig {
   /// Default: `500`
   #[serde(default = "default_sync_debounce_ms")]
   pub sync_debounce_ms: u64,
+
+  /// After a mount's contents changed, wait this many milliseconds
+  /// for the other mounts a change hook selects to catch up, so an
+  /// application with several mounts is restarted once per change
+  /// wave rather than once per mount. The wait restarts with every
+  /// further change, and runs out at five times this value at the
+  /// latest. Individual hooks override it with `debounce=`.
+  ///
+  /// Default: `1000`
+  #[serde(default = "default_hook_debounce_ms")]
+  pub hook_debounce_ms: u64,
 
   /// Private key to use with Noise handshake to authenticate with Cicada Core.
   ///
@@ -429,6 +457,95 @@ pub struct PeripheryConfig {
   #[serde(default)]
   pub filesystems: Vec<String>,
 
+  /// Change hooks: what to do once a mount's contents changed on
+  /// disk, so the application consuming it reloads or restarts.
+  /// Applications embedding `cicada_loader` learn of changes
+  /// themselves; hooks are for everything else. Each hook is a
+  /// spec `mounts|action=target|param=value|...`.
+  ///
+  /// Before the first `|`, the mounts the hook applies to,
+  /// separated by `,`: a filesystem name, an environment mount as
+  /// its environments joined with `+` (`app+prod`, or just
+  /// `app/prod`), an absolute mountpoint, a path relative to
+  /// `default_mount_root`, or `*` for every mount. The hook runs
+  /// once per change wave, however many of its mounts changed.
+  ///
+  /// Exactly one action, with its own parameters:
+  /// - `docker=<container name>` or `docker=label:<key>=<value>`
+  ///   (every container carrying the label; `label:<key>` for any
+  ///   value): restarts the container(s) through the Docker API at
+  ///   `docker_host`, or sends them a signal with `signal=HUP`.
+  ///   `timeout=` is how long a restart waits before killing
+  ///   (docker's default, 10s, otherwise), `host=` overrides
+  ///   `docker_host`, `all=true` lets a label match stopped
+  ///   containers too (a restart starts them).
+  /// - `http=<url>`: a request, `POST` unless `method=` says
+  ///   otherwise. `header=Name: value` (repeatable), `bearer=` for
+  ///   an `Authorization: Bearer` header, `body=`, `content_type=`,
+  ///   `timeout=` (default `10s`), `insecure=true` to skip TLS
+  ///   verification, `ca=<pem file>` to trust extra roots, and
+  ///   `unix=<socket>` to send over a unix socket. A `bearer=` or
+  ///   header value of `file:<path>` is read from the file each
+  ///   time the hook fires. The body may hold `{{now}}` (RFC 3339,
+  ///   UTC), `{{mounts}}`, `{{mountpoints}}`, `{{environments}}`
+  ///   and `{{trigger}}`, replaced literally.
+  /// - `exec=<command line>`: a command, split like a shell would
+  ///   (quotes honored) but run without one, killed after
+  ///   `timeout=` (default `60s`). It inherits periphery's
+  ///   environment minus every `CICADA_*` variable, plus
+  ///   `CICADA_HOOK_MOUNTS`, `CICADA_HOOK_MOUNTPOINTS`,
+  ///   `CICADA_HOOK_ENVIRONMENTS` and `CICADA_HOOK_TRIGGER`.
+  /// - `kill=<signal>`: a signal (`HUP`, `USR1`, `TERM`, or a
+  ///   number) to a process periphery shares a PID namespace with,
+  ///   named by one of `pid=`, `pidfile=` (read when the hook
+  ///   fires) or `comm=` (every process with that command name
+  ///   whose parent is not named the same, so a master and not its
+  ///   workers).
+  ///
+  /// Common parameters: `debounce=` overrides `hook_debounce_ms`
+  /// for the hook, `retries=` how often a failed run is retried
+  /// (default 3, with backoff).
+  ///
+  /// A hook fires when a sync pass wrote different bytes, and for
+  /// FUSE mounts (which write nothing) on the change events Core
+  /// pushes. On a mount's first sync after a start it fires only
+  /// when the target already held different, non-empty contents:
+  /// with the default `clear=true` the shutdown truncated every
+  /// file, so a periphery restart never restarts the applications;
+  /// with `clear=false` a change made while periphery was down
+  /// does. Values may not contain `|`; in `CICADA_HOOKS` they may
+  /// not contain `;` either. The startup config log redacts
+  /// `bearer=` and `header=` values and url credentials.
+  ///
+  /// Example:
+  ///
+  /// ```toml
+  /// hooks = [
+  ///   "app+prod|docker=app",                              # restart the container 'app' when the app+prod env file changes
+  ///   "app+prod,app-config|docker=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
+  ///   "*|docker=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
+  ///   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
+  ///   "nginx|exec=systemctl reload nginx",                # on a bare host
+  ///   "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
+  /// ]
+  /// ```
+  #[serde(default)]
+  pub hooks: Vec<String>,
+
+  /// Where the Docker API is for `docker=` hooks, in `DOCKER_HOST`
+  /// syntax: `unix:///var/run/docker.sock` (bind the socket into
+  /// the periphery container; anything that can talk to it can
+  /// start a privileged container, so this is root equivalent),
+  /// `tcp://host:2375` or `http://host:2375` (a socket proxy such
+  /// as tecnativa/docker-socket-proxy with `POST=1
+  /// ALLOW_RESTARTS=1`, which permits exactly stop, restart and
+  /// kill by name; `label:` targets also need `CONTAINERS=1`).
+  /// Individual hooks override it with `host=`.
+  ///
+  /// Default: `unix:///var/run/docker.sock`
+  #[serde(default = "default_docker_host")]
+  pub docker_host: String,
+
   /// The reconcile interval for tmpfs and environment file mounts
   /// which do not specify their own `sync` parameter: the maximum
   /// staleness bound. Changes normally arrive as pushed change
@@ -566,6 +683,14 @@ fn default_sync_debounce_ms() -> u64 {
   500
 }
 
+fn default_hook_debounce_ms() -> u64 {
+  1000
+}
+
+fn default_docker_host() -> String {
+  String::from("unix:///var/run/docker.sock")
+}
+
 fn default_private_key() -> String {
   String::from("file:/etc/cicada/keys/cperiphery.key")
 }
@@ -590,6 +715,7 @@ impl Default for PeripheryConfig {
       ws_reconnect_max_backoff_secs:
         default_ws_reconnect_max_backoff_secs(),
       sync_debounce_ms: default_sync_debounce_ms(),
+      hook_debounce_ms: default_hook_debounce_ms(),
       private_key: default_private_key(),
       onboarding_key: Default::default(),
       recovery_key: Default::default(),
@@ -606,6 +732,8 @@ impl Default for PeripheryConfig {
       default_sync_interval: default_sync_interval(),
       filesystems: Default::default(),
       environments: Default::default(),
+      hooks: Default::default(),
+      docker_host: default_docker_host(),
       logging: Default::default(),
       pretty_startup_config: Default::default(),
       unsafe_unsanitized_startup_config: Default::default(),
@@ -626,6 +754,7 @@ impl PeripheryConfig {
       ws_reconnect_max_backoff_secs: self
         .ws_reconnect_max_backoff_secs,
       sync_debounce_ms: self.sync_debounce_ms,
+      hook_debounce_ms: self.hook_debounce_ms,
       private_key: if self.private_key.starts_with("file:") {
         self.private_key.clone()
       } else {
@@ -652,6 +781,12 @@ impl PeripheryConfig {
       default_sync_interval: self.default_sync_interval.clone(),
       filesystems: self.filesystems.clone(),
       environments: self.environments.clone(),
+      hooks: self
+        .hooks
+        .iter()
+        .map(|spec| sanitize_hook_spec(spec))
+        .collect(),
+      docker_host: self.docker_host.clone(),
       logging: self.logging.clone(),
       pretty_startup_config: self.pretty_startup_config,
       unsafe_unsanitized_startup_config: self
@@ -683,9 +818,99 @@ pub(crate) fn split_filesystem_specs(raw: &str) -> Vec<String> {
     .collect()
 }
 
+/// A hook spec with its credentials redacted, for logs: `bearer=`
+/// values (unless a `file:` path), `header=` values (the name is
+/// kept, a `file:` path too), and the credentials and query of the
+/// `http=` url. Everything else, the body included, is kept as is.
+pub fn sanitize_hook_spec(spec: &str) -> String {
+  // Every segment, the first included: a spec missing its mount
+  // list (`http=https://u:p@host|method=POST`) is refused by the
+  // parser, and the refusal logs the sanitized spec.
+  spec
+    .trim()
+    .split('|')
+    .map(|segment| sanitize_segment(segment.trim()))
+    .collect::<Vec<_>>()
+    .join("|")
+}
+
+/// One `|`-separated segment: the mount list, or a `key=value`.
+fn sanitize_segment(segment: &str) -> String {
+  let Some((key, value)) = segment.split_once('=') else {
+    return segment.to_string();
+  };
+  let (key, value) = (key.trim(), value.trim());
+  let sanitized = match key.to_ascii_lowercase().as_str() {
+    "bearer" => redact_unless_file(value),
+    "header" => match value.split_once(':') {
+      Some((name, value)) => {
+        format!(
+          "{}: {}",
+          name.trim(),
+          redact_unless_file(value.trim())
+        )
+      }
+      None => empty_or_redacted(value),
+    },
+    "http" => sanitize_url(value),
+    _ => value.to_string(),
+  };
+  format!("{key}={sanitized}")
+}
+
+fn redact_unless_file(value: &str) -> String {
+  if value.starts_with("file:") {
+    value.to_string()
+  } else {
+    empty_or_redacted(value)
+  }
+}
+
+/// The url without its `user:password@` and with its query
+/// redacted (webhook tokens tend to live there).
+pub fn sanitize_url(url: &str) -> String {
+  let (url, fragment) = match url.split_once('#') {
+    Some((url, fragment)) => (url, Some(fragment)),
+    None => (url, None),
+  };
+  let (url, query) = match url.split_once('?') {
+    Some((url, _)) => (url, true),
+    None => (url, false),
+  };
+  // With or without a scheme: whatever precedes the first `/` is
+  // the authority, and its `user:password@` goes.
+  let (prefix, rest) = match url.split_once("://") {
+    Some((scheme, rest)) => (format!("{scheme}://"), rest),
+    None => (String::new(), url),
+  };
+  let (authority, path) = match rest.split_once('/') {
+    Some((authority, path)) => (authority, Some(path)),
+    None => (rest, None),
+  };
+  let host = authority
+    .rsplit_once('@')
+    .map_or(authority, |(_, host)| host);
+  let mut out = match path {
+    Some(path) => format!("{prefix}{host}/{path}"),
+    None => format!("{prefix}{host}"),
+  };
+  if query {
+    out.push('?');
+    out.push_str(&empty_or_redacted("query"));
+  }
+  if let Some(fragment) = fragment {
+    out.push('#');
+    out.push_str(fragment);
+  }
+  out
+}
+
 #[cfg(test)]
 mod tests {
-  use super::split_filesystem_specs;
+  use super::{
+    empty_or_redacted, sanitize_hook_spec, sanitize_url,
+    split_filesystem_specs,
+  };
 
   #[test]
   fn env_var_parses_filesystem_specs() {
@@ -762,6 +987,128 @@ mod tests {
         "base,dev|mount=dev.env|uid=1000".to_string()
       ]
     );
+  }
+
+  #[test]
+  fn env_var_parses_hook_specs_and_knobs() {
+    let env: super::Env = envy::from_iter([
+      (
+        "CICADA_HOOKS".to_string(),
+        "app+prod|docker=app|signal=HUP; prometheus|http=http://prometheus:9090/-/reload\n*|exec=true"
+          .to_string(),
+      ),
+      ("CICADA_HOOK_DEBOUNCE_MS".to_string(), "250".to_string()),
+      (
+        "CICADA_DOCKER_HOST".to_string(),
+        "tcp://proxy:2375".to_string(),
+      ),
+    ])
+    .unwrap();
+    assert_eq!(
+      env.cicada_hooks.unwrap(),
+      vec![
+        "app+prod|docker=app|signal=HUP".to_string(),
+        "prometheus|http=http://prometheus:9090/-/reload".to_string(),
+        "*|exec=true".to_string(),
+      ]
+    );
+    assert_eq!(env.cicada_hook_debounce_ms, Some(250));
+    assert_eq!(
+      env.cicada_docker_host.as_deref(),
+      Some("tcp://proxy:2375")
+    );
+
+    // The singular alias alone.
+    let env: super::Env = envy::from_iter([(
+      "CICADA_HOOK".to_string(),
+      "app|docker=app".to_string(),
+    )])
+    .unwrap();
+    assert_eq!(
+      env.cicada_hooks.unwrap(),
+      vec!["app|docker=app".to_string()]
+    );
+    let env: super::Env =
+      envy::from_iter(Vec::<(String, String)>::new()).unwrap();
+    assert!(env.cicada_hooks.is_none());
+    assert_eq!(env.cicada_hook_debounce_ms, None);
+  }
+
+  #[test]
+  fn sanitize_hook_spec_redacts_credentials() {
+    let redacted = empty_or_redacted("x");
+    assert_eq!(
+      sanitize_hook_spec(
+        " app | http=https://user:pw@host:8443/hook?token=abc#frag | bearer=secret "
+      ),
+      format!(
+        "app|http=https://host:8443/hook?{redacted}#frag|bearer={redacted}"
+      )
+    );
+    // file: values are paths, not secrets; header names are kept.
+    assert_eq!(
+      sanitize_hook_spec(
+        "app|http=http://host/p|bearer=file:/run/token|header=X-Token: t|header=X-File: file:/etc/f|header=Broken"
+      ),
+      format!(
+        "app|http=http://host/p|bearer=file:/run/token|header=X-Token: {redacted}|header=X-File: file:/etc/f|header={redacted}"
+      )
+    );
+    // Nothing else is touched: the body, docker, exec and kill
+    // specs, parameters without a value, a spec without an action.
+    for spec in [
+      "app|docker=app|signal=HUP|timeout=5",
+      "*|exec=systemctl reload nginx",
+      "app|kill=HUP|comm=nginx|bogus",
+      "app|http=http://host/path|body={\"a\":\"{{now}}\"}|method=PATCH",
+      "app",
+      "http://host/x",
+    ] {
+      assert_eq!(sanitize_hook_spec(spec), spec);
+    }
+    // A spec missing its mount list still hides its credentials,
+    // with or without the `|` that would make it a parameter.
+    assert_eq!(
+      sanitize_hook_spec("http=https://u:p@host/hook?token=abc"),
+      format!("http=https://host/hook?{redacted}")
+    );
+    assert_eq!(
+      sanitize_hook_spec(
+        "http=https://u:p@host/hook?t=1|method=PATCH"
+      ),
+      format!("http=https://host/hook?{redacted}|method=PATCH")
+    );
+    assert_eq!(sanitize_url("https://h/p"), "https://h/p");
+    assert_eq!(sanitize_url("https://u@h"), "https://h");
+    assert_eq!(sanitize_url("user:pw@host/p"), "host/p");
+    assert_eq!(sanitize_url("plain"), "plain");
+    assert_eq!(
+      sanitize_url("https://a:b@h?x=1"),
+      format!("https://h?{redacted}")
+    );
+  }
+
+  #[test]
+  fn sanitized_config_redacts_hooks() {
+    let config = super::PeripheryConfig {
+      hooks: vec![
+        "app|http=http://host/hook?t=1|bearer=secret".to_string(),
+        "app|docker=app".to_string(),
+      ],
+      ..Default::default()
+    };
+    let redacted = empty_or_redacted("x");
+    assert_eq!(
+      config.sanitized().hooks,
+      vec![
+        format!(
+          "app|http=http://host/hook?{redacted}|bearer={redacted}"
+        ),
+        "app|docker=app".to_string()
+      ]
+    );
+    assert_eq!(config.hook_debounce_ms, 1000);
+    assert_eq!(config.docker_host, "unix:///var/run/docker.sock");
   }
 
   #[test]

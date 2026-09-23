@@ -1,18 +1,19 @@
-use std::{path::PathBuf, sync::OnceLock};
+use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
 use cicada_client::{
   api::read::ListFilesystems,
   entities::config::{
     logger::{LogConfig, LogLevel},
-    periphery::{Env, PeripheryConfig},
+    periphery::{Env, PeripheryConfig, sanitize_hook_spec},
   },
 };
 use colored::Colorize;
 use mogh_config::ConfigLoader;
 use mogh_secret_file::maybe_read_item_from_file;
 
-use crate::options::{
-  EnvironmentMountOptions, FilesystemMountOptions,
+use crate::{
+  hooks::{Hook, ParseContext},
+  options::{EnvironmentMountOptions, FilesystemMountOptions},
 };
 
 /// The configured filesystem specs, empty entries dropped: a blank
@@ -27,6 +28,11 @@ pub fn filesystem_specs() -> impl Iterator<Item = &'static str> {
 /// See [filesystem_specs].
 pub fn environment_specs() -> impl Iterator<Item = &'static str> {
   non_empty(&periphery_config().environments)
+}
+
+/// See [filesystem_specs].
+pub fn hook_specs() -> impl Iterator<Item = &'static str> {
+  non_empty(&periphery_config().hooks)
 }
 
 fn non_empty(
@@ -141,6 +147,39 @@ pub fn environment_mount_options()
     .as_slice()
 }
 
+/// Parses the configured change hooks. Pure config parsing (a
+/// `ca=` file is read, nothing is contacted); a spec that fails to
+/// parse is skipped with a warning, like a mount spec.
+pub fn hook_options() -> &'static [Hook] {
+  static HOOKS: OnceLock<Vec<Hook>> = OnceLock::new();
+  HOOKS
+    .get_or_init(|| {
+      let config = periphery_config();
+      let ctx = ParseContext {
+        default_mount_root: &config.default_mount_root,
+        docker_host: &config.docker_host,
+      };
+      hook_specs()
+        .flat_map(|spec| {
+          Hook::parse(spec, &ctx)
+            .inspect_err(|e| {
+              warn!(
+                "Failed to parse hook spec '{}' | {e:#}",
+                sanitize_hook_spec(spec)
+              )
+            })
+            .ok()
+        })
+        .collect()
+    })
+    .as_slice()
+}
+
+/// The configured `hook_debounce_ms`.
+pub fn hook_debounce() -> Duration {
+  Duration::from_millis(periphery_config().hook_debounce_ms)
+}
+
 pub fn periphery_config() -> &'static PeripheryConfig {
   static PERIPHERY_CONFIG: OnceLock<PeripheryConfig> =
     OnceLock::new();
@@ -208,6 +247,9 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       sync_debounce_ms: env
         .cicada_sync_debounce_ms
         .unwrap_or(config.sync_debounce_ms),
+      hook_debounce_ms: env
+        .cicada_hook_debounce_ms
+        .unwrap_or(config.hook_debounce_ms),
       private_key: maybe_read_item_from_file(
         env.cicada_private_key_file,
         env.cicada_private_key,
@@ -264,6 +306,10 @@ pub fn periphery_config() -> &'static PeripheryConfig {
       environments: env
         .cicada_environments
         .unwrap_or(config.environments),
+      hooks: env.cicada_hooks.unwrap_or(config.hooks),
+      docker_host: env
+        .cicada_docker_host
+        .unwrap_or(config.docker_host),
       logging: LogConfig {
         level: env
           .cicada_logging_level

@@ -20,6 +20,22 @@ services:
       # CICADA_RECOVERY_KEY: my-recovery-key
       ## Shutdown / clear secrets from tmpfs after configured time period
       # CICADA_AUTO_SHUTDOWN: 30s
+      ## Restart (or signal) the containers reading the mounts when
+      ## their contents change. Needs the Docker API: bind the socket
+      ## above (root equivalent), or point at the socket proxy below.
+      # CICADA_HOOKS: "my-filesystem|docker=my-app"
+      # CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
+
+  ## Optional: a proxy exposing only what the hooks need (stop, restart
+  ## and kill of a container by name) instead of the whole socket.
+  # docker-socket-proxy:
+  #   image: tecnativa/docker-socket-proxy
+  #   restart: unless-stopped
+  #   environment:
+  #     POST: 1
+  #     ALLOW_RESTARTS: 1
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock:ro
 
 volumes:
   keys:

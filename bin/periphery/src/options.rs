@@ -148,23 +148,32 @@ fn default_sync_interval() -> Duration {
 pub use cicada_client::entities::config::parse_duration;
 
 /// Splits a spec's parameters (everything after the first `|`) into
-/// a `key -> value` map. Entries without a `=` are dropped with a
-/// warning: `app|rw` silently meaning something other than
-/// `app|rw=true` would be a trap. A repeated key keeps its last
-/// value, also with a warning.
-fn parse_kv_map(rest: &str) -> HashMap<&str, &str> {
-  let mut kv_map = HashMap::new();
+/// `(key, value)` pairs, in order, repeats included (the hook specs
+/// take a repeatable `header=`). Entries without a `=` are dropped
+/// with a warning: `app|rw` silently meaning something other than
+/// `app|rw=true` would be a trap.
+pub(crate) fn parse_kv_pairs(rest: &str) -> Vec<(&str, &str)> {
+  let mut pairs = Vec::new();
   for kv_pair in rest.split('|') {
     let kv_pair = kv_pair.trim();
     let Some((key, value)) = kv_pair.split_once('=') else {
       if !kv_pair.is_empty() {
         warn!(
-          "Ignoring mount spec parameter '{kv_pair}' without a value | write '{kv_pair}=true'"
+          "Ignoring spec parameter '{kv_pair}' without a value | write '{kv_pair}=true'"
         );
       }
       continue;
     };
-    let (key, value) = (key.trim(), value.trim());
+    pairs.push((key.trim(), value.trim()));
+  }
+  pairs
+}
+
+/// [parse_kv_pairs] as a `key -> value` map. A repeated key keeps
+/// its last value, with a warning.
+fn parse_kv_map(rest: &str) -> HashMap<&str, &str> {
+  let mut kv_map = HashMap::new();
+  for (key, value) in parse_kv_pairs(rest) {
     // Last wins, but never silently: a spec repeating a key
     // (`rw=true|rw=false`) means one of the two is not doing what
     // its author thinks it is.
@@ -185,14 +194,23 @@ fn parse_bool(
   key: &str,
   default: bool,
 ) -> bool {
-  match kv_map.get(key) {
+  parse_bool_value(key, kv_map.get(key).copied(), default)
+}
+
+/// See [parse_bool].
+pub(crate) fn parse_bool_value(
+  key: &str,
+  value: Option<&str>,
+  default: bool,
+) -> bool {
+  match value {
     None => default,
     Some(value) => match value.to_ascii_lowercase().as_str() {
       "true" => true,
       "false" => false,
       _ => {
         warn!(
-          "Invalid mount spec parameter {key}={value} (expected true or false) | using {default}"
+          "Invalid spec parameter {key}={value} (expected true or false) | using {default}"
         );
         default
       }

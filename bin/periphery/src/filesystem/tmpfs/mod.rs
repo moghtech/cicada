@@ -56,18 +56,21 @@ pub fn mount(
   // With rw, local edits are watched so they push on the next
   // debounce instead of the next reconcile.
   let mut local_watch = watch::LocalWatch::new();
+  let mount_ref = crate::hooks::MountRef::filesystem(&options);
 
   crate::mount::run_sync_loop(
     crate::mount::SyncLabel {
       desc: &format!("[TMPFS] Filesystem {}", options.name),
       kind: "tmpfs",
       name: &options.name,
+      mount: &mount_ref,
     },
     options.transport,
     options.sync_interval,
     &trigger,
     ready,
     || {
+      let outcome = syncer.sync()?;
       // A local change that landed while the sync was running was
       // deliberately not pushed (the push planned from an earlier
       // scan). Sync again right away, rather than leaving the edit
@@ -75,14 +78,14 @@ pub fn mount(
       // the syncer raises itself. A sync that changed nothing
       // locally never re-triggers, keeping the watcher's
       // self-quench intact.
-      if syncer.sync()? {
+      if outcome.changed_meanwhile {
         debug!(
           "[TMPFS] Filesystem {}: local changes landed during the sync, syncing again",
           options.name
         );
         trigger.wake();
       }
-      Ok(())
+      Ok(outcome.changes)
     },
     || local_watch.ensure(&options, &trigger),
   )?;

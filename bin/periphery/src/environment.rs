@@ -33,6 +33,7 @@ use crate::{
   filesystem::tmpfs::sync::{
     Dir, Kind, set_owner_perm, write_preserving_inode,
   },
+  hooks::SyncChanges,
   options::{EnvironmentFormat, EnvironmentMountOptions},
 };
 
@@ -103,6 +104,7 @@ pub fn mount(
   let trigger = crate::ws::register_trigger(None, true);
 
   let mut cache = Cache::default();
+  let mount_ref = crate::hooks::MountRef::environment(options);
   crate::mount::run_sync_loop(
     crate::mount::SyncLabel {
       desc: &format!(
@@ -112,6 +114,7 @@ pub fn mount(
       ),
       kind: options.format.label(),
       name: &options.name,
+      mount: &mount_ref,
     },
     options.transport,
     options.sync_interval,
@@ -249,13 +252,14 @@ fn refuse_foreign_entries(mountpoint: &Path) -> anyhow::Result<()> {
 
 /// One fetch + write pass: fetches only when the fingerprint
 /// moved, and skips the write when the contents are already
-/// current, so an unchanged file keeps its mtime.
+/// current, so an unchanged file keeps its mtime. Returns what
+/// changed on disk, for the change hooks.
 fn sync(
   options: &EnvironmentMountOptions,
   uid: u32,
   gid: u32,
   cache: &mut Cache,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<SyncChanges> {
   // Read before any fetch, so a secret changing in between shows
   // up as a changed fingerprint next sync.
   let (fingerprint, volatile) = crate::secrets::fingerprint(
@@ -282,6 +286,7 @@ fn sync(
     cache.content.as_ref().context("No contents fetched")?;
 
   let mountpoint = &options.local_mountpoint;
+  let mut changes = SyncChanges::default();
   match content {
     Content::EnvFile(env_file) => {
       // In place when the file exists (truncate + rewrite), so the
@@ -292,7 +297,7 @@ fn sync(
       // current, so an unchanged file keeps its mtime. Never
       // through a symlink.
       let (dir, name) = Dir::of_target(mountpoint)?;
-      let written = write_preserving_inode(
+      let outcome = write_preserving_inode(
         &dir,
         name,
         env_file.as_bytes(),
@@ -301,7 +306,8 @@ fn sync(
         options.file_mode,
       )
       .with_context(|| format!("Failed to write {mountpoint:?}"))?;
-      if written {
+      changes.record(outcome, env_file.len());
+      if outcome.changed() {
         info!(
           "[ENV] Wrote environment file {} to {mountpoint:?} ({} bytes)",
           options.name,
@@ -310,22 +316,24 @@ fn sync(
       }
     }
     Content::Dir(files) => {
-      let (written, removed) =
+      changes =
         write_dir(mountpoint, files, uid, gid, options.file_mode)
           .with_context(|| {
             format!("Failed to write {mountpoint:?}")
           })?;
-      if written > 0 || removed > 0 {
+      if changes.changed() > 0 {
         info!(
-          "[ENV] Wrote secret directory {} to {mountpoint:?} ({written} of {} files changed, {removed} removed)",
+          "[ENV] Wrote secret directory {} to {mountpoint:?} ({} of {} files changed, {} removed)",
           options.name,
-          files.len()
+          changes.written,
+          files.len(),
+          changes.removed
         );
       }
     }
   }
 
-  Ok(())
+  Ok(changes)
 }
 
 /// Fetches the mount's contents from Core in the configured layout.
@@ -437,15 +445,15 @@ fn dir_mode(file_mode: u32) -> u32 {
 /// their mtime, and existing ones rewritten through their inode so
 /// bind mounts of individual files into containers stay valid.
 /// The directory itself is owned by `uid:gid` with the mode derived
-/// from `file_mode` (see [dir_mode]). Returns how many files were
-/// written and how many entries removed.
+/// from `file_mode` (see [dir_mode]). Returns what was written and
+/// removed (see [SyncChanges]).
 fn write_dir(
   mountpoint: &Path,
   files: &[SecretFile],
   uid: u32,
   gid: u32,
   file_mode: u32,
-) -> anyhow::Result<(usize, usize)> {
+) -> anyhow::Result<SyncChanges> {
   let dir = Dir::open(mountpoint).with_context(|| {
     format!("Failed to open directory {mountpoint:?}")
   })?;
@@ -461,19 +469,30 @@ fn write_dir(
 
   // Prune before writing: a stale directory (or symlink) under a
   // secret's name would otherwise fail its write.
-  let mut removed = 0;
+  let mut changes = SyncChanges::default();
   for name in dir.entries().with_context(|| {
     format!("Failed to read directory {mountpoint:?}")
   })? {
+    let stat = dir.stat(&name).ok();
     let keep = wanted.contains(name.as_os_str())
-      && matches!(dir.kind(&name), Ok(Kind::File));
+      && matches!(stat, Some(stat) if stat.kind == Kind::File);
+    // Whether the entry held contents before the pass: a file's
+    // size, or any file below a stale directory.
+    let held = match stat {
+      Some(stat) if stat.kind == Kind::File => stat.size > 0,
+      Some(stat) if stat.kind == Kind::Dir => {
+        dir.holds_contents(&name).unwrap_or(false)
+      }
+      _ => false,
+    };
     if keep {
+      changes.seen(u64::from(held));
       continue;
     }
     match dir.remove_all(&name) {
       Ok(()) => {
         debug!("[ENV] Removed {:?} from {mountpoint:?}", name);
-        removed += 1;
+        changes.remove_entry(held);
       }
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
       Err(e) => {
@@ -484,9 +503,8 @@ fn write_dir(
     }
   }
 
-  let mut written = 0;
   for file in files {
-    if write_preserving_inode(
+    let outcome = write_preserving_inode(
       &dir,
       &file.name,
       file.value.as_bytes(),
@@ -494,12 +512,10 @@ fn write_dir(
       gid,
       file_mode,
     )
-    .with_context(|| format!("Failed to write {:?}", file.name))?
-    {
-      written += 1;
-    }
+    .with_context(|| format!("Failed to write {:?}", file.name))?;
+    changes.record(outcome, file.value.len());
   }
-  Ok((written, removed))
+  Ok(changes)
 }
 
 #[cfg(test)]
@@ -598,7 +614,7 @@ mod tests {
     )
     .unwrap();
 
-    let (written, removed) = write_dir(
+    let changes = write_dir(
       &mount,
       &files(&[("DB_PASSWORD", "hunter2"), ("API_KEY", "k\n")]),
       uid,
@@ -606,7 +622,9 @@ mod tests {
       0o640,
     )
     .unwrap();
-    assert_eq!((written, removed), (2, 3));
+    assert_eq!((changes.written, changes.removed), (2, 3));
+    // The stale file of a removed secret held contents.
+    assert!(changes.held_contents);
     assert_eq!(
       std::fs::read_to_string(mount.join("DB_PASSWORD")).unwrap(),
       "hunter2"
@@ -636,7 +654,7 @@ mod tests {
     // In sync: nothing written, nothing removed, inode kept.
     let ino =
       std::fs::metadata(mount.join("DB_PASSWORD")).unwrap().ino();
-    let (written, removed) = write_dir(
+    let changes = write_dir(
       &mount,
       &files(&[("DB_PASSWORD", "hunter2"), ("API_KEY", "k\n")]),
       uid,
@@ -644,11 +662,12 @@ mod tests {
       0o640,
     )
     .unwrap();
-    assert_eq!((written, removed), (0, 0));
+    assert_eq!(changes.changed(), 0);
+    assert!(changes.held_contents);
 
     // A changed value is rewritten through the same inode, a
     // dropped secret is removed.
-    let (written, removed) = write_dir(
+    let changes = write_dir(
       &mount,
       &files(&[("DB_PASSWORD", "hunter3")]),
       uid,
@@ -656,7 +675,8 @@ mod tests {
       0o640,
     )
     .unwrap();
-    assert_eq!((written, removed), (1, 1));
+    assert_eq!((changes.written, changes.removed), (1, 1));
+    assert!(changes.fires(true));
     assert_eq!(
       std::fs::read_to_string(mount.join("DB_PASSWORD")).unwrap(),
       "hunter3"
@@ -667,9 +687,11 @@ mod tests {
     );
     assert!(!mount.join("API_KEY").exists());
 
-    // Local drift (a truncated file) is repaired.
+    // Local drift (a truncated file) is repaired. Refilling an
+    // empty file is what a periphery restart with clear=true does,
+    // so it is no change on a mount's first sync, but is later.
     std::fs::write(mount.join("DB_PASSWORD"), "").unwrap();
-    let (written, _) = write_dir(
+    let changes = write_dir(
       &mount,
       &files(&[("DB_PASSWORD", "hunter3")]),
       uid,
@@ -677,7 +699,10 @@ mod tests {
       0o640,
     )
     .unwrap();
-    assert_eq!(written, 1);
+    assert_eq!(changes.written, 1);
+    assert!(!changes.held_contents);
+    assert!(!changes.fires(true));
+    assert!(changes.fires(false));
     assert_eq!(
       std::fs::read_to_string(mount.join("DB_PASSWORD")).unwrap(),
       "hunter3"
@@ -712,10 +737,12 @@ mod tests {
       ino
     );
 
-    // No secrets at all empties the directory.
-    let (written, removed) =
-      write_dir(&mount, &[], uid, gid, 0o600).unwrap();
-    assert_eq!((written, removed), (0, 2));
+    // No secrets at all empties the directory. The files were
+    // already truncated, so on a first sync nothing fires.
+    let changes = write_dir(&mount, &[], uid, gid, 0o600).unwrap();
+    assert_eq!((changes.written, changes.removed), (0, 2));
+    assert!(!changes.held_contents);
+    assert!(!changes.fires(true));
     assert!(std::fs::read_dir(&mount).unwrap().next().is_none());
 
     std::fs::remove_dir_all(&root).unwrap();

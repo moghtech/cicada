@@ -28,10 +28,25 @@ mod push;
 
 pub use base::base_file_path;
 pub(crate) use fs::{
-  Dir, Kind, set_owner_perm, truncate_file, write_preserving_inode,
+  Dir, Kind, WriteOutcome, set_owner_perm, truncate_file,
+  write_preserving_inode,
 };
 
 use fetch::ContentCache;
+
+use crate::hooks::SyncChanges;
+
+/// What one [Syncer::sync] pass did.
+pub struct SyncOutcome {
+  /// The changes made to the mount's contents, for the change
+  /// hooks.
+  pub changes: SyncChanges,
+  /// Whether the mount changed under the sync — a local edit that
+  /// landed after the scan the push planned from — so the caller
+  /// can run another pass right away instead of leaving it
+  /// unpushed until the reconcile interval. Not a contents change.
+  pub changed_meanwhile: bool,
+}
 
 /// Prefix of the temporary names used while moving entries.
 const MOVE_TMP_PREFIX: &str = ".cicada-move-";
@@ -236,11 +251,8 @@ impl<'a> Syncer<'a> {
     }
   }
 
-  /// One sync pass. Returns whether the mount changed under it —
-  /// a local edit that landed after the scan the push planned
-  /// from — so the caller can run another pass right away instead
-  /// of leaving it unpushed until the reconcile interval.
-  pub fn sync(&mut self) -> anyhow::Result<bool> {
+  /// One sync pass, see [SyncOutcome].
+  pub fn sync(&mut self) -> anyhow::Result<SyncOutcome> {
     let remote = fetch::fetch(self.options, &mut self.cache)?;
 
     // The kind of target (directory or file) is only known from the
@@ -258,6 +270,7 @@ impl<'a> Syncer<'a> {
     }
 
     let mut changed_meanwhile = false;
+    let mut changes = SyncChanges::default();
 
     match remote {
       Remote::Tree(mut tree) => {
@@ -284,26 +297,26 @@ impl<'a> Syncer<'a> {
         }
 
         if let Some(base) = base {
-          apply::apply_moves(&root, base, &tree)?;
+          changes.moved(apply::apply_moves(&root, base, &tree)?);
         }
         let scanned = scan.as_ref().map(|scan| &scan.local);
-        apply::prune(
+        changes.merge(apply::prune(
           &root,
           Path::new(""),
           &tree.nodes,
           self.options.rw,
           scanned,
-        )?;
+        )?);
         let keep =
           scanned.map(|scanned| keep_local(base, scanned, &tree));
-        apply::apply(
+        changes.merge(apply::apply(
           &root,
           &tree.nodes,
           self.uid,
           self.gid,
           self.options.rw,
           keep.as_ref(),
-        )?;
+        )?);
 
         // Anything the mount user wrote between the scan and here
         // survived (prune and apply were limited to what the scan
@@ -346,8 +359,16 @@ impl<'a> Syncer<'a> {
           self.options.local_mountpoint.symlink_metadata(),
           Ok(metadata) if metadata.is_file()
         );
+        // A kept file (the app's own edit) is no change for the
+        // hooks either: the app made it.
         if !keep {
-          apply::apply_file(self.options, &node, self.uid, self.gid)?;
+          let outcome = apply::apply_file(
+            self.options,
+            &node,
+            self.uid,
+            self.gid,
+          )?;
+          changes.record(outcome, node.node.data.len());
         }
 
         if let Some(scan) = &scan {
@@ -374,7 +395,10 @@ impl<'a> Syncer<'a> {
       );
     }
 
-    Ok(changed_meanwhile)
+    Ok(SyncOutcome {
+      changes,
+      changed_meanwhile,
+    })
   }
 
   /// Pushes local changes to Cicada without pulling anything back.
