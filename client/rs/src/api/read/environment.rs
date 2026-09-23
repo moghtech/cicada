@@ -5,7 +5,8 @@ use typeshare::typeshare;
 use crate::{
   api::read::CicadaReadRequest,
   entities::environment::{
-    ArchivedEnvironmentListItem, EnvironmentRecord, EnvironmentSortBy,
+    ArchivedEnvironmentListItem, EnvironmentId, EnvironmentRecord,
+    EnvironmentSortBy,
   },
 };
 
@@ -37,10 +38,14 @@ pub fn list_environments() {}
 #[response(ListEnvironmentsResponse)]
 #[error(mogh_error::Error)]
 pub struct ListEnvironments {
-  /// Only list entries whose name contains every term as a
-  /// case insensitive substring. Empty: no name filter.
+  /// Only list entries whose path contains every term as a
+  /// case insensitive substring. Empty: no path filter.
   #[serde(default)]
   pub terms: Vec<String>,
+  /// Only list the children of this environment (id or path).
+  /// Omitted: every environment, at any depth.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub parent: Option<EnvironmentId>,
   /// Paginate, with `limit` items per page. Default: `30`.
   /// An explicit `0` disables pagination, returning all items.
   pub limit: Option<u32>,
@@ -76,10 +81,10 @@ pub type ListEnvironmentsResponse = Vec<EnvironmentRecord>;
 )]
 pub fn get_environment() {}
 
-/// Get a secret environment by id or name, including the calling
+/// Get a secret environment by id or path, including the calling
 /// client's read / write access to it.
 /// Response: [GetEnvironmentResponse].
-/// An active environment by id or name. FORBIDDEN (403) unless the
+/// An active environment by id or path. FORBIDDEN (403) unless the
 /// client may read secrets in it. Response: [GetEnvironmentResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -88,7 +93,7 @@ pub fn get_environment() {}
 #[response(GetEnvironmentResponse)]
 #[error(mogh_error::Error)]
 pub struct GetEnvironment {
-  /// Environment id or name
+  /// Environment id or path (`app/prod`)
   pub environment: String,
 }
 
@@ -121,8 +126,8 @@ pub fn list_archived_environments() {}
 #[response(ListArchivedEnvironmentsResponse)]
 #[error(mogh_error::Error)]
 pub struct ListArchivedEnvironments {
-  /// Only list entries whose name contains every term as a
-  /// case insensitive substring. Empty: no name filter.
+  /// Only list entries whose path contains every term as a
+  /// case insensitive substring. Empty: no path filter.
   #[serde(default)]
   pub terms: Vec<String>,
   /// Paginate, with `limit` items per page. Default: `30`.

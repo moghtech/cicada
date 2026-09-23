@@ -10,19 +10,37 @@ use crate::entities::{
 /// the environment-wide encryption key and the secret mappings its
 /// unresolved names fall back to.
 ///
-/// A read layers the requested environments (later ones win) into
-/// the secret map; within one environment, local secrets resolve
-/// first, then its mappings in position order (first match wins).
+/// Environments form a tree. A child inherits its ancestors: a
+/// read of `app/prod` layers `app` first, then `app/prod` (later
+/// wins), so the shared secrets live in the parent and the child
+/// overrides. Grants flow up, never down: a policy granting
+/// `app/prod` reads what it inherits, one granting `app` does not
+/// reach `app/prod`.
+///
+/// A read layers the requested environments (each expanded to its
+/// ancestor chain, root first; later ones win) into the secret
+/// map; within one environment, local secrets resolve first, then
+/// its mappings in position order (first match wins).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct EnvironmentRecord {
   /// The unique environment id
   pub id: EnvironmentId,
-  /// The name of the environment. Must be unique. Interpolation
-  /// requests and the Vault compatible API address environments by
-  /// name, so renaming changes those paths.
+  /// The leaf name of the environment, unique among its siblings
+  /// (the active environments sharing its parent). Not empty, not
+  /// `.` / `..`, no `/`.
   pub name: String,
+  /// The parent environment, if any. A child inherits the parent's
+  /// secrets (and the parent's own inheritance) beneath its own.
+  #[serde(default)]
+  pub parent: Option<EnvironmentId>,
+  /// The ancestor names joined by `/`, root first (`app/prod`; a
+  /// root's path is its name). Derived, read-only. Interpolation
+  /// requests, mounts and the Vault compatible API address
+  /// environments by path, so renaming or reparenting an
+  /// environment changes those paths, for its whole subtree.
+  pub path: String,
   /// An optional description for the environment
   pub description: String,
   /// The environment-wide encryption key: every secret in the
@@ -92,7 +110,8 @@ crate::resource_id!(EnvironmentId, "env");
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum EnvironmentSortBy {
-  /// Sort by name (case insensitive), A to Z. Default.
+  /// Sort by path (case insensitive), A to Z, so a listing reads
+  /// as a tree with each parent right above its children. Default.
   #[default]
   Name,
   /// Sort by creation time, most recent first.

@@ -3,38 +3,17 @@ use cicada_client::api::write::{
   CreateEnvironment, DeleteEnvironment, RestoreEnvironment,
   UpdateEnvironment,
 };
-use mogh_error::{
-  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
-};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, restore_all_in_tx},
+  api::write::{WriteArgs, names::validate_name, restore_all_in_tx},
   db::query,
 };
 
-/// Environment names address secrets as `<environment>/<name>`
-/// over the Vault compatible api, so `/` cannot appear in them.
-fn validate_environment_name(
-  name: &str,
-) -> Result<(), mogh_error::Error> {
-  if name.trim().is_empty() {
-    return Err(
-      anyhow!("Environment name cannot be empty")
-        .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  if name.contains('/') {
-    return Err(
-      anyhow!(
-        "Environment name cannot contain '/': the Vault compatible \
-        api addresses secrets as <environment>/<name>"
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok(())
-}
+// An environment's name is one segment of its path, which
+// addresses it over the Vault compatible api (`<path>/<secret>`),
+// in mount specs and as a directory on devices: the filesystem
+// name rule (not empty, not `.` / `..`, no `/` or NUL) applies.
 
 impl Resolve<WriteArgs> for CreateEnvironment {
   #[instrument(
@@ -43,6 +22,7 @@ impl Resolve<WriteArgs> for CreateEnvironment {
     fields(
       operator = %client,
       environment = self.name,
+      parent = super::span::id(&self.parent),
       description = self.description,
       encryption_key = super::span::id(&self.encryption_key),
     )
@@ -52,7 +32,7 @@ impl Resolve<WriteArgs> for CreateEnvironment {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    validate_environment_name(&self.name)?;
+    self.name = validate_name("environment", &self.name)?;
     // The in-use encryption key is environment-wide: resolve the
     // default at creation so every environment carries a concrete
     // key. An environment created before any key exists stays
@@ -91,17 +71,18 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
       operator = %client,
       environment = self.id.0,
       name = self.name,
+      parent = super::span::id(&self.parent),
       description = self.description,
       encryption_key = super::span::id(&self.encryption_key),
     )
   )]
   async fn resolve(
-    self,
+    mut self,
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     if let Some(name) = self.name.as_deref() {
-      validate_environment_name(name)?;
+      self.name = Some(validate_name("environment", name)?);
     }
     // The environment-wide key must be usable before it is
     // adopted: every secret rotates onto it below.

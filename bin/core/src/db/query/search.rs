@@ -94,7 +94,7 @@ pub async fn search(
       "SELECT {} FROM environments
          WHERE archived IS NULL
            AND ($3::uuid[] IS NULL OR id = ANY($3))
-           AND (name ILIKE $1 OR name % $2)
+           AND (path ILIKE $1 OR path % $2)
          {RANKING}",
       crate::db::query::environment::record_cols("environments")
     ))

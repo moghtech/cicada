@@ -1558,6 +1558,62 @@ pub(super) async fn audit_enrich_suite() {
     vec![AuditTarget::id(LogTargetKind::Node, &file.id).unwrap()],
     None,
   );
+  // An interpolated read names its environments by path, and the
+  // snapshot keeps the path (the id resolved where one exists).
+  let tree =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from("audit-tree"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  let tree_prod =
+    query::environment::create_environment(CreateEnvironment {
+      parent: Some(tree.id.clone()),
+      name: String::from("prod"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  audit::record(
+    LogOperation::Read,
+    "AuditEnrichTreeRead",
+    &client,
+    TEST_IP,
+    vec![
+      AuditTarget::node(NodeLocator::Path(FindNodeWithPath {
+        filesystem: fs.id.clone(),
+        path: "/audit-enrich-docs/audit-enrich-readme.md".into(),
+        interpolated: true,
+        environments: vec![
+          String::from("audit-tree/prod"),
+          String::from("audit-tree/nope"),
+        ],
+      }))
+      .unwrap(),
+    ],
+    None,
+  );
+  let logs = wait_logs("AuditEnrichTreeRead", 1).await;
+  let environments = &logs[0].target.as_ref().unwrap().environments;
+  assert_eq!(
+    environments
+      .iter()
+      .map(|environment| environment.name.as_str())
+      .collect::<Vec<_>>(),
+    ["audit-tree/prod", "audit-tree/nope"]
+  );
+  assert_eq!(environments[0].id.as_ref(), Some(&tree_prod.id));
+  assert!(environments[1].id.is_none());
+  for id in [tree_prod.id, tree.id] {
+    query::environment::delete_environment(id.clone())
+      .await
+      .unwrap();
+    query::environment::delete_environment(id).await.unwrap();
+  }
   let logs = wait_logs("AuditEnrichFileRead", 1).await;
   let target = logs[0].target.as_ref().unwrap();
   assert_eq!(target.kind, LogTargetKind::Node);

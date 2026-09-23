@@ -13,15 +13,19 @@ bao kv list secret/prod
 
 ## Path mapping
 
-KV paths map onto [environments and secrets](../secrets.md), where the first path segment is the **environment** and the rest is the **secret name** (which may itself contain `/`).
+KV paths map onto [environments and secrets](../secrets.md): the longest leading part of the path that is an active environment's **path** is the environment, and the rest is the **secret name** (which may itself contain `/`). With environments `app` and `app/prod`, `secret/data/app/prod/DB_PASSWORD` is `DB_PASSWORD` in `app/prod`, and `secret/data/app/db/password` is `db/password` in `app`.
 
 | Vault path | Cicada meaning |
 |---|---|
-| `secret/data/prod/DB_PASSWORD` | The secret `DB_PASSWORD` in environment `prod`, returned as `{"value": ...}` |
-| `secret/data/prod` | Read-only map of **every** secret in `prod`, as one name → value object |
-| `secret/metadata/prod/DB_PASSWORD` | The secret's metadata and version list |
-| `LIST secret/metadata/` | The environments the client can read, as folders |
-| `LIST secret/metadata/prod` | The secret names in `prod`, folded at `/` like Vault folders |
+| `secret/data/app/prod/DB_PASSWORD` | The secret `DB_PASSWORD` as `app/prod` sees it (its own, or inherited from `app`), returned as `{"value": ...}` |
+| `secret/data/app/prod` | Read-only map of **every** secret `app/prod` sees, inherited ones included, as one name → value object |
+| `secret/metadata/app/prod/DB_PASSWORD` | The secret's metadata and version list |
+| `LIST secret/metadata/` | The root environments the client can read, as folders |
+| `LIST secret/metadata/app` | `app`'s child environments the client can read (`prod/`), plus its own secret names folded at `/` like Vault folders |
+
+Reads see an environment's **effective** secrets: the nearest environment up the tree holding the name wins, like interpolation. Writes, deletes, undeletes and destroys are **local** to the addressed environment: writing `secret/data/app/prod/DB_PASSWORD` creates `app/prod`'s own override, and deleting a name the environment only inherits is a 404 (delete it where it lives). A secret named `prod` or `prod/..` in `app` and a child environment `app/prod` cannot coexist, since the path would always resolve to the child, so Cicada refuses whichever comes second.
+
+Resolution follows the client's grants: of the environments along a path, the longest one the client can read is the one addressed, so an environment a client is not granted never changes how the paths it can use resolve. Listing follows them too: a client granted only `app/prod` sees `app/` at the root and `prod/` under `app`, the way down to what it may read, and nothing else of `app`.
 
 The two read shapes match the **Path** and **Map** modes of Cicada's own secret providers, so a Cicada to Cicada roundtrip through this API needs no configuration.
 

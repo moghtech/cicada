@@ -124,7 +124,7 @@ export function GroupPoliciesSection({
                         <EnvironmentLink
                           key={environment}
                           id={environment}
-                          name={policy.environment_names[i]}
+                          path={policy.environment_names[i]}
                         />
                       ))}
                     </Group>

@@ -9,8 +9,12 @@ page, rotating its key, recovering with a recovery key, notified of
 changes.
 
 Through `mogh_config` (feature `cicada`), `cicada://` paths do the
-same with no code: `cicada://my-app/config.yaml?env=base+prod` loads a
-file, `cicada://.env?env=base+prod` the environments as an env file.
+same with no code: `cicada://my-app/config.yaml?env=app/prod` loads a
+file, `cicada://.env?env=app/prod` the environments as an env file.
+Environments are addressed by id or path (`app/prod`): they form a
+tree and a child inherits its parents, so one path replaces the old
+`base+prod` stack. `+` still layers several (`env=app/prod+app2/prod`),
+later wins on collisions.
 
 ## Example
 
@@ -24,12 +28,12 @@ struct Env {
 let env = envy::from_env::<Env>()?;
 
 // Load a file from cicada, interpolated with the given secret
-// environments (in order, later wins on collisions). Parses the
-// `CICADA_...` env vars for config on the first call, onboarding
-// the device when Core does not know it yet.
+// environments, each by id or path (in order, later wins on
+// collisions). Parses the `CICADA_...` env vars for config on the
+// first call, onboarding the device when Core does not know it yet.
 let contents = cicada_loader::load(
   &env.cicada_path,
-  vec!["base".into(), "prod".into()],
+  vec!["app/prod".into()],
 )?;
 let config = serde_yaml_ng::from_str::<AppConfig>(&contents)?;
 
@@ -37,8 +41,8 @@ let config = serde_yaml_ng::from_str::<AppConfig>(&contents)?;
 // (the same as passing an empty list).
 let contents = cicada_loader::load_from_env(&env.cicada_path)?;
 
-// A stack of environments, deserialized the way `envy` reads the
-// process environment (names match fields case-insensitively,
+// The environments themselves, deserialized the way `envy` reads
+// the process environment (names match fields case-insensitively,
 // values coerce, comma separated lists become `Vec`s).
 #[derive(serde::Deserialize)]
 struct Secrets {
@@ -46,11 +50,11 @@ struct Secrets {
   port: u16,
 }
 let secrets: Secrets =
-  cicada_loader::load_env_as(vec!["base".into(), "prod".into()])?;
+  cicada_loader::load_env_as(vec!["app/prod".into()])?;
 
-// The same stack in `.env` syntax, or as name / value pairs.
-let env_file = cicada_loader::load_env(vec!["prod".into()])?;
-let vars = cicada_loader::load_env_vars(vec!["prod".into()])?;
+// The same in `.env` syntax, or as name / value pairs.
+let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
+let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 
 // Optional: the background thread. It holds the websocket to Core
 // (change notifications, device commands) and rotates the key on
@@ -104,10 +108,12 @@ CICADA_DEVICE_NAME=My-App
 # comma separated). Empty inherits the onboarding key's. Default: none.
 CICADA_DEVICE_CIDR_WHITELIST=
 # Secret environments to use when `load` / `load_env*` are given none,
-# in order (later wins on collisions), comma separated. Default: none.
+# each by id or path, in order (later wins on collisions), comma
+# separated. A child inherits its parents, so `app/prod` alone
+# replaces the old `base,prod` stack. Default: none.
 # The device must be granted these environments by policy.
 # (Periphery reads the same variable name as env file *mount* specs.)
-CICADA_ENVIRONMENTS=base,prod
+CICADA_ENVIRONMENTS=app/prod
 # A single-use recovery key from the device page, for when Core
 # refuses the device key (expired, or replaced). Used on the first
 # load; remove it once used. Either the key, or a file holding it.
@@ -163,7 +169,7 @@ stays addressable by its id).
 
 ## Example binary
 
-`cargo run -p cicada_loader --example watch -- app/config.yaml .env --env app`
+`cargo run -p cicada_loader --example watch -- app/config.yaml .env --env app/prod`
 loads the given paths, starts the background and prints every change
 with the reloaded hashes; the `CICADA_...` variables come from the
 environment.

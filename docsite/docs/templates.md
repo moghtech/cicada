@@ -32,16 +32,16 @@ Set `Disabled` when a file should be delivered byte-for-byte as stored.
 
 ## Which secrets are available
 
-Interpolation resolves against the secret environments selected on the mount with `env=`, in order, with later environments winning on name collisions.
+Interpolation resolves against the secret environments selected on the mount with `env=`, in order, with later environments winning on name collisions. Each is first expanded to its ancestors (a child [inherits](./secrets.md#environments) its parents), so `env=app/prod` resolves `app/prod` over `app`.
 
 ```toml
-filesystems = ["app|env=base,prod"]
+filesystems = ["app|env=app/prod"]
 ```
 
 Two things must both be true for a secret to resolve.
 
-1. The environment is listed in the mount's `env=` parameter.
-2. The device is granted that environment by a [policy](./access-control.md).
+1. The environment is listed in the mount's `env=` parameter, or is an ancestor of one that is.
+2. The device is granted the listed environment by a [policy](./access-control.md) (a grant on `app/prod` covers what it inherits from `app`).
 
 ## Missing secrets
 

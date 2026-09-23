@@ -215,12 +215,19 @@ impl Resolve<ReadArgs> for GetEnvironmentSecrets {
 }
 
 /// The merged secret entries of `references` (environment ids or
-/// names, applied in order), sorted by name, after resolving the
+/// paths, applied in order), sorted by name, after resolving the
 /// environments and checking the client is granted every one.
 /// Shared by the env file export and the structured export, so
 /// both serve the same entries: mapping-resolved ones included
 /// unless `local_only`, local secrets outranking the mapping chain
 /// within an environment, later environments winning collisions.
+///
+/// Each requested environment is expanded to its ancestor chain
+/// (root first) beneath it, so a child's export carries what it
+/// inherits, annotated `via environment '<path>'`. `local_only`
+/// reads the requested environments alone: it feeds the import
+/// round trips, which must never copy a parent's value into the
+/// child.
 async fn merged_environment_entries(
   client: &Client,
   references: &[String],
@@ -232,21 +239,42 @@ async fn merged_environment_entries(
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  let environments =
+  let requested =
     resolve_permitted_environments(client, references).await?;
+  let environments = if local_only {
+    requested
+      .into_iter()
+      .map(|environment| (environment, false))
+      .collect()
+  } else {
+    expand_requested(requested).await?
+  };
   let chains = if local_only {
     HashMap::new()
   } else {
     query::secret_mapping::mappings_for_environments(
       &environments
         .iter()
-        .map(|environment| environment.id.clone())
+        .map(|(environment, _)| environment.id.clone())
         .collect::<Vec<_>>(),
     )
     .await?
   };
   let mut sources = Vec::with_capacity(environments.len());
-  for environment in &environments {
+  for (environment, inherited) in &environments {
+    // An inherited entry's comment says where it comes from,
+    // above the entry's own description.
+    let annotate = |description: String| -> String {
+      if !inherited {
+        return description;
+      }
+      let via = format!("via environment '{}'", environment.path);
+      if description.is_empty() {
+        via
+      } else {
+        format!("{via}\n{description}")
+      }
+    };
     // The mapping chain in ascending position order, one entry
     // list per mapping.
     let mut chain_entries = Vec::new();
@@ -276,10 +304,10 @@ async fn merged_environment_entries(
           entries.push(EnvFileEntry {
             name,
             value: into_plain(value),
-            description: format!(
+            description: annotate(format!(
               "via secret mapping '{}'",
               mapping.name
-            ),
+            )),
           });
         }
         chain_entries.push(entries);
@@ -300,7 +328,7 @@ async fn merged_environment_entries(
           anyhow!(
             "Encryption key not initialized for secret '{}' in environment '{}'",
             secret.name,
-            environment.name
+            environment.path
           )
           .status_code(StatusCode::CONFLICT),
         );
@@ -308,7 +336,7 @@ async fn merged_environment_entries(
       locals.push(EnvFileEntry {
         name: secret.name,
         value,
-        description: secret.description,
+        description: annotate(secret.description),
       });
     }
     sources.push((chain_entries, locals));
@@ -326,17 +354,44 @@ async fn merged_environment_entries(
   Ok(entries)
 }
 
+/// The requested environments expanded to their ancestor chains
+/// (see [query::environment::expand_with_ancestors]), each marked
+/// whether it was inherited (not itself requested).
+async fn expand_requested(
+  requested: Vec<EnvironmentRecord>,
+) -> mogh_error::Result<Vec<(EnvironmentRecord, bool)>> {
+  let requested_ids = requested
+    .iter()
+    .map(|environment| environment.id.clone())
+    .collect::<Vec<_>>();
+  Ok(
+    query::environment::expand_with_ancestors(&requested_ids)
+      .await?
+      .into_iter()
+      .map(|environment| {
+        let inherited = !requested_ids.contains(&environment.id);
+        (environment, inherited)
+      })
+      .collect(),
+  )
+}
+
 impl Resolve<ReadArgs> for GetEnvironmentsFingerprint {
   async fn resolve(
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Resolved like the content reads themselves: each environment
-    // must exist and be active, and the client must be granted
-    // every one.
-    let environments =
+    // must exist and be active, the client must be granted every
+    // one, and the ancestors they inherit are part of the material.
+    let requested =
       resolve_permitted_environments(client, &self.environments)
         .await?;
+    let environments = expand_requested(requested)
+      .await?
+      .into_iter()
+      .map(|(environment, _)| environment)
+      .collect::<Vec<_>>();
     environments_fingerprint(&environments).await
   }
 }

@@ -692,9 +692,31 @@ CREATE TABLE inode_counters (
 -- layers the requested environments (later ones win) into the
 -- secret map; within one environment, local secrets resolve first,
 -- then its mappings in position order (first match wins).
+--
+-- Environments form a tree: a child inherits its ancestors (a read
+-- of `app/prod` layers `app` first, then `app/prod`), and is
+-- addressed everywhere by its path. Grants flow up, never down: a
+-- policy granting `app/prod` reads what it inherits, one granting
+-- `app` does not reach `app/prod`.
 CREATE TABLE environments (
   id              UUID PRIMARY KEY,
+  -- The leaf name, unique among active siblings (through `path`).
+  -- Validated at the api boundary like filesystem names: not
+  -- empty, not `.` / `..`, no `/` or NUL.
   name            TEXT NOT NULL,
+  -- The parent environment, NULL for a root. RESTRICT: a parent
+  -- is purged only once its children are gone (the api refuses
+  -- the delete first). An active environment has only active
+  -- ancestors: archiving refuses active children, restoring
+  -- refuses an archived parent.
+  parent          UUID REFERENCES environments(id) ON DELETE RESTRICT,
+  -- The ancestor names joined by `/`, root first (`app/prod`, a
+  -- root's is its name). Materialized: rewritten for the whole
+  -- subtree (archived rows included, so a restore is consistent)
+  -- on rename, reparent and restore, in the same transaction.
+  -- Interpolation requests, mounts, the Vault compatible api and
+  -- the terraform provider address environments by path.
+  path            TEXT NOT NULL,
   description     TEXT NOT NULL DEFAULT '',
   -- The environment-wide encryption key: every secret in the
   -- environment encrypts under it. Resolved to the default key at
@@ -709,13 +731,19 @@ CREATE TABLE environments (
   -- skip it); its secrets stay put for restore.
   archived        TIMESTAMPTZ,
   created_at      TIMESTAMPTZ NOT NULL,
-  updated_at      TIMESTAMPTZ NOT NULL
+  updated_at      TIMESTAMPTZ NOT NULL,
+  CHECK (parent IS NULL OR parent <> id)
 );
 
-CREATE UNIQUE INDEX environments_name_active
-  ON environments(name) WHERE archived IS NULL;
-CREATE INDEX environments_name_trgm
-  ON environments USING GIN (name gin_trgm_ops);
+-- Paths only unique among active environments (sibling-scoped
+-- names, since the path carries the parent's), so an archived
+-- environment never blocks creating (or restoring) one at its path.
+CREATE UNIQUE INDEX environments_path_active
+  ON environments(path) WHERE archived IS NULL;
+CREATE INDEX environments_path_trgm
+  ON environments USING GIN (path gin_trgm_ops);
+CREATE INDEX environments_parent
+  ON environments(parent) WHERE parent IS NOT NULL;
 CREATE INDEX environments_encryption_key
   ON environments(encryption_key)
   WHERE encryption_key IS NOT NULL;

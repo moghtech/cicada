@@ -89,6 +89,11 @@ impl Resolve<WriteArgs> for CreateSecret {
     let environment =
       query::environment::get_environment(&self.environment.0)
         .await?;
+    query::secret::ensure_no_child_environment_collision(
+      &environment.id,
+      &[&self.name],
+    )
+    .await?;
     let encryption_key = environment_write_key(&environment).await?;
     encryption_keys()
       .get_or_insert(&encryption_key.0)
@@ -167,6 +172,20 @@ impl Resolve<WriteArgs> for UpdateSecret {
     }
     ensure_client_secret_permissions(client, &environments, true)
       .await?;
+    // A new name or environment must not collide with a child
+    // environment there (see ensure_no_child_environment_collision).
+    if self.name.is_some() || destination.is_some() {
+      let environment = destination
+        .as_ref()
+        .map(|environment| &environment.id)
+        .unwrap_or(&current.environment);
+      let name = self.name.as_deref().unwrap_or(&current.name);
+      query::secret::ensure_no_child_environment_collision(
+        environment,
+        &[name],
+      )
+      .await?;
+    }
     let mut secret = query::secret::update_secret(self).await?;
     // A moved secret adopts the destination's environment-wide key:
     // rotate the data envelope (checkpoints first) so the secret
@@ -358,6 +377,18 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
     {
       return Ok(response);
     }
+
+    // A created name must not collide with a child environment
+    // (see ensure_no_child_environment_collision), checked up
+    // front so the request fails before any write.
+    query::secret::ensure_no_child_environment_collision(
+      &environment.id,
+      &creates
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect::<Vec<_>>(),
+    )
+    .await?;
 
     // Creates (and value updates on secrets without data yet)
     // encrypt under the environment-wide key: resolve and load it

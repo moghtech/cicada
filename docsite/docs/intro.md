@@ -231,7 +231,7 @@ services:
       - keys:/config/keys
 ```
 
-Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate with, layered with `+` (`?env=base+prod`).
+Komodo Core fetches the file at startup and Cicada resolves the placeholders from the `komodo` environment. The first path component names the filesystem, the rest is the file inside it, and `?env=` picks the environments to interpolate with (`?env=app/prod`; a child environment inherits its parents, and `+` layers several).
 
 The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](./access-control.md), listed in the UI with the files it loaded, cut off by disabling it, recorded in the [audit log](./audit-logs.md), rotating its key on the interval or from the device page, recovering with a [recovery key](./setup/connect-devices.mdx#recovery-keys), and, with the background thread running (`CICADA_BACKGROUND`, `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` start it), told when the loaded configuration changes. Content loaded from Cicada is taken as is: the config library's `${VAR}` and `$(command)` interpolation does not run over it. See [Application Loader](./setup/application-loader.md).
 

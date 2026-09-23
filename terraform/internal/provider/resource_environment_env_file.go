@@ -55,6 +55,9 @@ func (r *environmentEnvFileResource) Schema(_ context.Context, _ resource.Schema
 			"Secrets in the environment but missing from the file are left alone unless `delete_unlisted` is " +
 			"set. Destroying the resource deletes the secrets named in the file (Cicada archives on the " +
 			"first delete).\n\n" +
+			"Only the environment's own secrets are in scope: the resource reads the environment " +
+			"`local_only`, so entries inherited from parent environments (or resolved through secret " +
+			"mappings) are never part of it, and `delete_unlisted` never touches them.\n\n" +
 			"The secret values end up in the Terraform state, like any secret-holding resource: protect the " +
 			"state accordingly. Don't manage the same secret name with both this resource and a " +
 			"`cicada_secret` resource — they will fight over the value.\n\n" +
@@ -79,7 +82,8 @@ func (r *environmentEnvFileResource) Schema(_ context.Context, _ resource.Schema
 			},
 			"delete_unlisted": schema.BoolAttribute{
 				MarkdownDescription: "Also delete secrets in the environment that are missing from the file, " +
-					"making the file authoritative for the whole environment. Leave `false` (the default) " +
+					"making the file authoritative for the environment's own secrets (inherited entries are " +
+					"out of scope). Leave `false` (the default) " +
 					"when other secrets in the environment are managed elsewhere, eg. by `cicada_secret` " +
 					"resources.",
 				Optional: true,
@@ -137,9 +141,9 @@ func (r *environmentEnvFileResource) apply(ctx context.Context, m *environmentEn
 // them, parsed into entries.
 func (r *environmentEnvFileResource) read(ctx context.Context, environment string) ([]envFileEntry, error) {
 	var remote client.EnvFile
-	// local_only: the resource manages the environment's local
-	// secrets; entries resolved through secret mappings are not part
-	// of its state.
+	// local_only: the resource manages the environment's own
+	// secrets; entries inherited from parent environments or
+	// resolved through secret mappings are not part of its state.
 	if err := r.client.Read(ctx, "GetEnvironmentEnvFile", map[string]any{"environments": []string{environment}, "local_only": true}, &remote); err != nil {
 		return nil, err
 	}

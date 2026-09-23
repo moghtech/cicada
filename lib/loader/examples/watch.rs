@@ -6,7 +6,7 @@
 //! CICADA_PRIVATE_KEY=file:.dev/keys/loader.key \
 //! CICADA_ONBOARDING_KEY=O_..._O CICADA_DEVICE_NAME=loader-dev \
 //! cargo run -p cicada_loader --example watch -- \
-//!   app/config.yaml .env --env app
+//!   app/config.yaml .env --env app/prod
 //! ```
 //!
 //! Every path (a file, or the reserved `.env` for the environments)
@@ -48,7 +48,7 @@ fn main() -> anyhow::Result<()> {
   }
   if paths.is_empty() {
     anyhow::bail!(
-      "usage: watch <cicada path>... [--env base+prod]  (eg. app/config.yaml .env --env app)"
+      "usage: watch <cicada path>... [--env app/prod+app2/prod]  (eg. app/config.yaml .env --env app/prod)"
     );
   }
 

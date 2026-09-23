@@ -99,8 +99,8 @@ pub struct Env {
   /// Override `filesystems`.
   ///
   /// Filesystem specs are separated by `;` (or newlines), since `,`
-  /// is used for lists inside a spec (`env=base,prod`). Eg:
-  /// `CICADA_FILESYSTEMS="app1|env=base,prod; app2|env=base,dev"`
+  /// is used for lists inside a spec (`env=app/prod,app2/prod`). Eg:
+  /// `CICADA_FILESYSTEMS="app1|env=app/prod; app2|env=app/dev"`
   #[serde(
     alias = "cicada_filesystem",
     default,
@@ -303,12 +303,14 @@ pub struct PeripheryConfig {
   /// directory holding one file per secret, using
   /// `environment_names|mount=/path/to/file|uid=$UID|sync=60` syntax.
   ///
-  /// Before the first `|`, one or more environments (by name or id)
-  /// separated by `,`. They are merged by Core in order, so when
-  /// several hold the same secret name, the later environment wins.
-  /// Entries resolved through the environments' secret mappings are
-  /// included, local secrets taking priority. The device must be
-  /// granted read on every listed environment by a policy.
+  /// Before the first `|`, one or more environments (by id or path,
+  /// eg. `app/prod`) separated by `,`. They are merged by Core in
+  /// order, so when several hold the same secret name, the later
+  /// environment wins. A child environment inherits its parents
+  /// (`app/prod` already covers `app`), and entries resolved
+  /// through the environments' secret mappings are included, local
+  /// secrets taking priority. The device must be granted read on
+  /// every listed environment by a policy.
   ///
   /// After the environments, the order of the parameters does not
   /// matter:
@@ -354,6 +356,7 @@ pub struct PeripheryConfig {
   ///
   /// ```toml
   /// environments = [
+  ///   "app/prod",                 # app/prod's secrets (app's included) to /run/cicada/app/prod/.env
   ///   "env1|mount=app1.env",      # writes env1 secrets to /run/cicada/app1.env
   ///   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
   ///   "env4|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
@@ -400,11 +403,13 @@ pub struct PeripheryConfig {
   ///   secrets back into the source).
   /// - `fuse`: serves the filesystem live over FUSE, every read hits Cicada Core.
   ///
-  /// Secret environments: `env=base,prod` (also `environments=`) selects the secret
-  /// environments used for interpolation. They are applied in order, so when the
-  /// same secret name exists in several, the later environment wins. The device
-  /// must be granted each environment by a policy. Without `env`, no secrets are
-  /// available to interpolate.
+  /// Secret environments: `env=app/prod` (also `environments=`) selects the secret
+  /// environments (by id or path) used for interpolation. A child environment
+  /// inherits its parents, so `app/prod` already covers `app`; several are applied
+  /// in order (`env=app/prod,app2/prod`), so when the same secret name exists in
+  /// several, the later environment wins. The device must be granted each listed
+  /// environment by a policy. Without `env`, no secrets are available to
+  /// interpolate.
   ///
   /// Example:
   ///
@@ -418,7 +423,7 @@ pub struct PeripheryConfig {
   ///   "app6|kind=fuse|mount=/custom/fuse",         # serves app6 over FUSE at /custom/fuse
   ///   "app7|kind=tmpfs|sync=30",                   # tmpfs at /run/cicada/app7, resynced every 30s
   ///   "app8|clear=false",                          # tmpfs at /run/cicada/app8, contents kept on shutdown
-  ///   "app9|env=base,prod",                        # tmpfs at /run/cicada/app9 with secrets from 'base', overlaid by 'prod'
+  ///   "app9|env=app/prod",                         # tmpfs at /run/cicada/app9 with secrets from 'app/prod' (and 'app', which it inherits)
   /// ]
   /// ```
   #[serde(default)]

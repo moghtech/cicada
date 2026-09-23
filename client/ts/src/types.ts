@@ -350,19 +350,40 @@ export type EnvironmentId = string;
  * the environment-wide encryption key and the secret mappings its
  * unresolved names fall back to.
  * 
- * A read layers the requested environments (later ones win) into
- * the secret map; within one environment, local secrets resolve
- * first, then its mappings in position order (first match wins).
+ * Environments form a tree. A child inherits its ancestors: a
+ * read of `app/prod` layers `app` first, then `app/prod` (later
+ * wins), so the shared secrets live in the parent and the child
+ * overrides. Grants flow up, never down: a policy granting
+ * `app/prod` reads what it inherits, one granting `app` does not
+ * reach `app/prod`.
+ * 
+ * A read layers the requested environments (each expanded to its
+ * ancestor chain, root first; later ones win) into the secret
+ * map; within one environment, local secrets resolve first, then
+ * its mappings in position order (first match wins).
  */
 export interface EnvironmentRecord {
 	/** The unique environment id */
 	id: EnvironmentId;
 	/**
-	 * The name of the environment. Must be unique. Interpolation
-	 * requests and the Vault compatible API address environments by
-	 * name, so renaming changes those paths.
+	 * The leaf name of the environment, unique among its siblings
+	 * (the active environments sharing its parent). Not empty, not
+	 * `.` / `..`, no `/`.
 	 */
 	name: string;
+	/**
+	 * The parent environment, if any. A child inherits the parent's
+	 * secrets (and the parent's own inheritance) beneath its own.
+	 */
+	parent?: EnvironmentId;
+	/**
+	 * The ancestor names joined by `/`, root first (`app/prod`; a
+	 * root's path is its name). Derived, read-only. Interpolation
+	 * requests, mounts and the Vault compatible API address
+	 * environments by path, so renaming or reparenting an
+	 * environment changes those paths, for its whole subtree.
+	 */
+	path: string;
 	/** An optional description for the environment */
 	description: string;
 	/**
@@ -3035,8 +3056,18 @@ export interface CreateEncryptionKey {
  * Response: [CreateEnvironmentResponse].
  */
 export interface CreateEnvironment {
-	/** The name of the environment */
+	/**
+	 * The leaf name of the environment, unique among the active
+	 * environments sharing its parent. Not empty, not `.` / `..`,
+	 * no `/`.
+	 */
 	name: string;
+	/**
+	 * The parent environment (id or path). The new environment
+	 * inherits it, and lives at `<parent path>/<name>`. Omitted: a
+	 * root environment.
+	 */
+	parent?: EnvironmentId;
 	/** An optional description for the environment */
 	description?: string;
 	/**
@@ -3654,6 +3685,11 @@ export interface DeleteEncryptionKey {
  * skip it); its secrets stay put. Deleting an already archived
  * environment removes it permanently.
  * 
+ * An environment with active children is not archived (409):
+ * archive the children first (or in the same batch). Likewise a
+ * permanent delete is refused while any child environment
+ * remains.
+ * 
  * WARNING. Permanent deletion also deletes all secrets in the
  * environment (archived ones included) and its secret mappings.
  */
@@ -4201,14 +4237,14 @@ export interface GetEncryptionKeyUsageResponse {
 }
 
 /**
- * Get a secret environment by id or name, including the calling
+ * Get a secret environment by id or path, including the calling
  * client's read / write access to it.
  * Response: [GetEnvironmentResponse].
- * An active environment by id or name. FORBIDDEN (403) unless the
+ * An active environment by id or path. FORBIDDEN (403) unless the
  * client may read secrets in it. Response: [GetEnvironmentResponse].
  */
 export interface GetEnvironment {
-	/** Environment id or name */
+	/** Environment id or path (`app/prod`) */
 	environment: string;
 }
 
@@ -4542,8 +4578,8 @@ export interface ListArchivedEncryptionKeys {
  */
 export interface ListArchivedEnvironments {
 	/**
-	 * Only list entries whose name contains every term as a
-	 * case insensitive substring. Empty: no name filter.
+	 * Only list entries whose path contains every term as a
+	 * case insensitive substring. Empty: no path filter.
 	 */
 	terms?: string[];
 	/**
@@ -4824,7 +4860,10 @@ export interface ListEncryptionKeys {
  * serialized variant names double as the UI table's column ids.
  */
 export enum EnvironmentSortBy {
-	/** Sort by name (case insensitive), A to Z. Default. */
+	/**
+	 * Sort by path (case insensitive), A to Z, so a listing reads
+	 * as a tree with each parent right above its children. Default.
+	 */
 	Name = "Name",
 	/** Sort by creation time, most recent first. */
 	CreatedAt = "CreatedAt",
@@ -4842,10 +4881,15 @@ export enum EnvironmentSortBy {
  */
 export interface ListEnvironments {
 	/**
-	 * Only list entries whose name contains every term as a
-	 * case insensitive substring. Empty: no name filter.
+	 * Only list entries whose path contains every term as a
+	 * case insensitive substring. Empty: no path filter.
 	 */
 	terms?: string[];
+	/**
+	 * Only list the children of this environment (id or path).
+	 * Omitted: every environment, at any depth.
+	 */
+	parent?: EnvironmentId;
 	/**
 	 * Paginate, with `limit` items per page. Default: `30`.
 	 * An explicit `0` disables pagination, returning all items.
@@ -5698,8 +5742,10 @@ export interface RestoreEncryptionKey {
  * Restore an archived environment. Admin only.
  * Response: [RestoreEnvironmentResponse].
  * 
- * If an active environment took the name in the meantime, the
- * restored environment is renamed with a ` (restored)` suffix.
+ * If an active sibling took the name in the meantime, the
+ * restored environment is renamed with a ` (restored)` suffix
+ * (its subtree's paths follow). Refused while the parent is
+ * archived (409): restore the parent first.
  */
 export interface RestoreEnvironment {
 	/** The environment ID */
@@ -6321,11 +6367,21 @@ export interface UpdateEnvironment {
 	/** The environment ID */
 	id: EnvironmentId;
 	/**
-	 * The name of the environment. Interpolation requests and the
-	 * Vault compatible API address environments by name, so
-	 * renaming changes those paths.
+	 * The leaf name of the environment. Interpolation requests,
+	 * mounts and the Vault compatible API address environments by
+	 * path, so renaming changes the paths of the environment and
+	 * its whole subtree.
 	 */
 	name?: string;
+	/**
+	 * Move the environment under another parent (id or path), or
+	 * to the root with an empty string. The subtree moves along,
+	 * and every path in it changes. Refused under the environment
+	 * itself or one of its descendants (400), under an archived
+	 * parent (409), or where the parent's active secrets already
+	 * use the name as a `/` folder (400).
+	 */
+	parent?: EnvironmentId;
 	/** A description for the environment */
 	description?: string;
 	/**

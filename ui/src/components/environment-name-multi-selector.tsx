@@ -7,16 +7,16 @@ export interface EnvironmentNameMultiSelectorProps extends Omit<
   "data"
 > {}
 
-/// Select multiple secret environments by NAME. Order is preserved,
-/// which matters for interpolation (later environments win) —
-/// interpolation requests and mounts address environments by name.
-/// Options are searched server side as the user types.
+/// Select multiple secret environments by PATH (`app/prod`). Order
+/// is preserved, which matters for interpolation (later environments
+/// win) — interpolation requests and mounts address environments by
+/// path. Options are searched server side as the user types.
 export default function EnvironmentNameMultiSelector(
   props: EnvironmentNameMultiSelectorProps,
 ) {
   const [search, setSearch] = useState("");
   const { data } = useRead("ListEnvironments", useSelectorSearch(search));
-  const environments = data?.map((e) => e.name) ?? [];
+  const environments = data?.map((e) => e.path ?? e.name) ?? [];
   return (
     <TagsInput
       placeholder="Select environments"

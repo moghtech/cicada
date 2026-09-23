@@ -1115,6 +1115,7 @@ pub(super) async fn metadata_read_suite() {
   // listings and FORBIDDEN on direct lookup, exactly like its
   // secrets. Admins see everything.
   let list_environments = || ListEnvironments {
+    parent: None,
     terms: Vec::new(),
     limit: Some(0),
     page: None,

@@ -8,7 +8,7 @@ filesystems = [
   "app1",                                      # tmpfs mount at /run/cicada/app1
   "app2|mount=/custom/app2|uid=1000|rw=true",  # custom mountpoint, owned by uid 1000, writable
   "app3|kind=fuse",                            # served live over FUSE
-  "app4|env=base,prod",                        # interpolate secrets from 'base', overlaid by 'prod'
+  "app4|env=app/prod",                         # interpolate secrets from 'app/prod' (and 'app', which it inherits)
   "netbird|path=conf/config.yaml",             # deliver a single file from the filesystem
 ]
 ```
@@ -16,7 +16,7 @@ filesystems = [
 When passing specs through the `CICADA_FILESYSTEMS` env var, separate them with `;` or newlines (a `,` separates list values *inside* a spec).
 
 ```bash
-CICADA_FILESYSTEMS="app1|env=base,prod; app2|mount=/custom/app2"
+CICADA_FILESYSTEMS="app1|env=app/prod; app2|mount=/custom/app2"
 ```
 
 ## Spec parameters
@@ -28,7 +28,7 @@ A spec starts with the filesystem **name or id**, followed by `|`-separated `key
 | `mount=` | `local=` | see below | Local mountpoint. Absolute, or relative to `$default_mount_root/$name`. |
 | `path=` | `folder=`, `file=`, `remote=` | whole filesystem | Deliver only this sub-path of the filesystem, either a folder or a single file. |
 | `kind=` | `type=` | `tmpfs` | Mount implementation, either `tmpfs` or `fuse`. |
-| `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, in order, with later ones winning. Separate with `,` or `+` (`env=base+prod` is handy where commas already delimit, e.g. inside a compose `environment:` string). See [Secrets](./secrets.md). |
+| `env=` | `envs=`, `environments=` | none | Secret environments to interpolate, by id or path, in order, with later ones winning. A child environment inherits its parents, so `env=app/prod` already covers `app`. Separate with `,` or `+` (`env=app/prod+app2/prod` is handy where commas already delimit, e.g. inside a compose `environment:` string). See [Secrets](./secrets.md). |
 | `rw=` | | `false` | Writable mount. On tmpfs, local changes sync back to Cicada. On FUSE, the kernel mount is read-write and writes go straight to Core. |
 | `interpolated=` | | `!rw` | Deliver interpolated contents vs the raw templates. See [Templates](./templates.md). |
 | `uid=` | | periphery user | Owner uid for delivered files. |
@@ -40,7 +40,7 @@ A spec starts with the filesystem **name or id**, followed by `|`-separated `key
 
 With no `mount=`, the filesystem lands at `$default_mount_root/$name`. When a `path=` is given, its last component is appended, so `netbird|path=conf/config.yaml` delivers to `$default_mount_root/netbird/config.yaml`. That needs the filesystem's name to be a single path component, so a name containing `/` (or one that is `.` / `..`) makes Periphery refuse the spec rather than mount somewhere unexpected. Core [refuses such names](./ecosystem/api.md#name-rules) on write, so this only surfaces on a filesystem named before that check existed. An empty `mount=` is refused for the same reason, as is a mountpoint that *is* `default_mount_root` or an ancestor, since Periphery owns and clears what it mounts and the root is shared.
 
-Mounts may not nest either. When one mount's effective mountpoint sits inside another's, or equals it, the second is refused with an error naming both. A refused mount is one Periphery has **given up** on. The rest come up and keep syncing, but the [ready marker](./setup/connect-devices.mdx) is withheld, so the healthcheck stays unhealthy and `auto_shutdown` never fires until the spec is fixed, since a configured file that will never appear is not a healthy device. The log line says which. The common trigger is an upgrade. [Environment file mounts](#environment-file-mounts) used to default to `$default_mount_root/<names>.env` and now default to `$default_mount_root/<names>/.env`, a directory that collides with a filesystem mount of the same name. The warning names the old default, so setting `mount=<names>.env` restores the previous layout.
+Mounts may not nest either. When one mount's effective mountpoint sits inside another's, or equals it, the second is refused with an error naming both. A refused mount is one Periphery has **given up** on. The rest come up and keep syncing, but the [ready marker](./setup/connect-devices.mdx) is withheld, so the healthcheck stays unhealthy and `auto_shutdown` never fires until the spec is fixed, since a configured file that will never appear is not a healthy device. The log line says which. The common trigger is an upgrade. [Environment file mounts](#environment-file-mounts) used to default to `$default_mount_root/<names>.env` and now default to `$default_mount_root/<names>/.env`, a directory that collides with a filesystem mount of the same name. The warning names the old default, so setting `mount=<names>.env` restores the previous layout. Environment file mounts of a tree nest by path (`env=app` at `$default_mount_root/app/.env`, `env=app/prod` at `$default_mount_root/app/prod/.env`) and never collide with each other, since each mountpoint is the file itself; a `kind=dir` mount or a filesystem mount named `app` does collide with `env=app/prod` and is refused.
 
 ## Tmpfs mounts
 
@@ -77,18 +77,19 @@ Periphery can also keep the secrets of one or more [environments](./secrets.md) 
 
 ```toml
 environments = [
+  "app/prod",                 # app/prod's secrets (app's included) at /run/cicada/app/prod/.env
   "env1|mount=app1.env",      # env1's secrets at /run/cicada/app1.env
   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 winning collisions
   "env4|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
 ]
 ```
 
-A spec starts with one or more environments (name or id, `,`- or `+`-separated) merged in order, later ones winning on collisions. Entries resolved through [secret mappings](./secrets.md#secret-providers) are included, local secrets taking priority, and secret descriptions become `#` comments above their entries. The device must be granted every listed environment by [policy](./access-control.md). An application that can load in-process gets the same content without a file through the [loader](./setup/application-loader.md).
+A spec starts with one or more environments (id or path, `,`- or `+`-separated) merged in order, later ones winning on collisions, each first expanded to the ancestors it inherits. Entries resolved through [secret mappings](./secrets.md#secret-providers) are included, local secrets taking priority, and secret descriptions become `#` comments above their entries. The device must be granted every listed environment by [policy](./access-control.md). An application that can load in-process gets the same content without a file through the [loader](./setup/application-loader.md).
 
 | Parameter | Aliases | Default | Meaning |
 |---|---|---|---|
 | `kind=` | `format=` | `env` | The layout, either `env` for one `.env` file or `dir` for a [secret directory](#secret-directory-mounts). |
-| `mount=` | `local=` | `$default_mount_root/<names joined with '-'>/.env` | The file to write (the directory, with `kind=dir`, defaulting to `$default_mount_root/<names joined with '-'>/`). Relative paths resolve under `$default_mount_root`. |
+| `mount=` | `local=` | `$default_mount_root/<path>/.env` | The file to write (the directory, with `kind=dir`, defaulting to `$default_mount_root/<path>/`). One environment nests by its path (`app/prod` lands at `$default_mount_root/app/prod/.env`); several join their paths with `-`, `/` becoming `-` (`app/prod,app2/prod` → `$default_mount_root/app-prod-app2-prod/.env`), so set `mount=` for those. Relative paths resolve under `$default_mount_root`. |
 | `uid=` / `gid=` | | periphery user / same as `uid` | Owner of the file(s). |
 | `mode=` | `perm=` | `0600` | Octal mode of the file(s), e.g. `0644`. |
 | `sync=` | `interval=` | `default_sync_interval` (`300s`) | Reconcile interval, same syntax and semantics as filesystem `sync=` (changes normally arrive pushed). |
@@ -104,7 +105,7 @@ The file is written atomically (temp file + rename) and updated in place, so bin
 ```toml
 environments = [
   "app|kind=dir",                              # /run/cicada/app/<SECRET_NAME>, one file per secret
-  "base,prod|kind=dir|mount=/run/secrets",     # merged, prod winning collisions, at docker's default path
+  "app/prod|kind=dir|mount=/run/secrets",      # app/prod (app's secrets included) at docker's default path
   "app|kind=dir|mount=app|uid=1000|mode=0444", # readable by anyone (docker-secrets style), owned by 1000
 ]
 ```

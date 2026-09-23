@@ -483,6 +483,11 @@ mod tests {
   #[test]
   fn environments_list_is_comma_split_and_trimmed() {
     assert_eq!(split_list("base, prod,"), ["base", "prod"]);
+    // Environment paths pass through untouched.
+    assert_eq!(
+      split_list("app/prod, app2/prod"),
+      ["app/prod", "app2/prod"]
+    );
     assert!(split_list("").is_empty());
     assert!(split_list(" , ").is_empty());
   }

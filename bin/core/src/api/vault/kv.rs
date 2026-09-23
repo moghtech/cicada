@@ -1,9 +1,14 @@
 //! The KV v2 secrets engine handlers. Paths map as
-//! `<environment>` or `<environment>/<name>` (the name may contain
-//! `/`); versions are the secret's checkpoint chain; delete /
-//! undelete / destroy map onto archive / restore / checkpoint
-//! deletion. Content reads and every write are audited like their
-//! native api counterparts.
+//! `<environment path>` or `<environment path>/<name>`: the
+//! longest prefix that is an active environment (`app/prod`) is
+//! the environment, the rest the secret name (which may itself
+//! contain `/`). Reads see the environment's effective secrets,
+//! its ancestors' included (the nearest wins); writes, deletes and
+//! destroys are local to the addressed environment, so an
+//! inherited name is not found by them. Versions are the secret's
+//! checkpoint chain; delete / undelete / destroy map onto archive
+//! / restore / checkpoint deletion. Content reads and every write
+//! are audited like their native api counterparts.
 
 use std::{
   collections::BTreeSet,
@@ -19,11 +24,8 @@ use axum::{
   response::{IntoResponse, Response},
 };
 use cicada_client::{
-  api::{
-    read::FindSecret,
-    write::{
-      CreateSecret, DeleteSecret, RestoreSecret, UpdateSecretData,
-    },
+  api::write::{
+    CreateSecret, DeleteSecret, RestoreSecret, UpdateSecretData,
   },
   entities::{
     Iso8601Timestamp,
@@ -46,15 +48,12 @@ use serde_json::{Value, json};
 use crate::{
   api::{
     audit::{self, AuditTarget},
-    read::ReadArgs,
     write::WriteArgs,
   },
   auth::middleware::Client,
   db::query,
   encryption::{decrypt_checkpoint, decrypt_secret},
-  permission::{
-    client_secret_access, ensure_client_secret_permission,
-  },
+  permission::{SecretAccess, client_secret_access},
   secret_providers::DEFAULT_VAULT_FIELD,
 };
 
@@ -124,23 +123,115 @@ pub struct KvQuery {
   list: Option<String>,
 }
 
-/// `<environment>` or `<environment>/<name>` from the path under
-/// `data/` etc. The name may itself contain `/`.
-fn parse_path(
-  path: &str,
-) -> Result<(String, Option<String>), VaultError> {
+/// The `/`-separated segments of the path under `data/` etc.,
+/// which must name at least an environment.
+fn path_segments(path: &str) -> Result<Vec<&str>, VaultError> {
   let path = path.trim_matches('/');
   if path.is_empty() {
     return Err(VaultError::bad_request(
       "missing path: expected <environment> or <environment>/<name>",
     ));
   }
-  Ok(match path.split_once('/') {
-    Some((environment, name)) => {
-      (environment.to_string(), Some(name.to_string()))
-    }
-    None => (path.to_string(), None),
-  })
+  Ok(path.split('/').collect())
+}
+
+/// The active environment at the longest prefix of the path under
+/// `data/` etc., and the rest as the secret name (which may itself
+/// contain `/`). The Vault surface never creates environments
+/// implicitly: a path under no active environment is a 404
+/// (create the environment over the native api first).
+async fn resolve_path(
+  client: &Client,
+  path: &str,
+) -> Result<
+  (EnvironmentRecord, Option<String>, SecretAccess),
+  VaultError,
+> {
+  let segments = path_segments(path)?;
+  let access = client_secret_access(client)
+    .await
+    .map_err(VaultError::from)?;
+  let candidates =
+    query::environment::find_path_prefixes(&segments).await?;
+  // The longest prefix the client can read wins: an environment
+  // the client is not granted never changes how a path it can use
+  // resolves (a secret named after an ungranted child cannot
+  // exist in the parent, so the fallback finds nothing there, the
+  // same as for a child that does not exist). With no readable
+  // prefix, the longest, refused by the permission check like
+  // before.
+  let (environment, consumed) = candidates
+    .iter()
+    .find(|(environment, _)| access.can_read(&environment.id))
+    .or_else(|| candidates.first())
+    .cloned()
+    .ok_or_else(VaultError::not_found)?;
+  let name = segments[consumed..].join("/");
+  Ok((environment, (!name.is_empty()).then_some(name), access))
+}
+
+/// The permission check of every handler, on the access
+/// [resolve_path] loaded: read or write on the addressed
+/// environment (a grant covers what the environment inherits).
+fn permit(
+  access: &SecretAccess,
+  environment: &EnvironmentId,
+  write: bool,
+) -> mogh_error::Result<()> {
+  let permitted = if write {
+    access.can_write(environment)
+  } else {
+    access.can_read(environment)
+  };
+  if permitted {
+    Ok(())
+  } else {
+    Err(
+      anyhow!("Permission denied").status_code(StatusCode::FORBIDDEN),
+    )
+  }
+}
+
+/// The paths of the environments a scoped client is granted,
+/// `None` for an unscoped one (admin / `all_environments`): what
+/// the LISTs descend towards through environments the client
+/// cannot read themselves.
+async fn granted_paths(
+  access: &SecretAccess,
+) -> mogh_error::Result<Option<Vec<String>>> {
+  match access.granted() {
+    None => Ok(None),
+    Some(ids) => Ok(Some(query::environment::paths_of(&ids).await?)),
+  }
+}
+
+/// The child names under `path` on the way to a granted
+/// environment: the folders a LIST of an environment shows for
+/// the granted descendants below it. Empty for an unscoped client,
+/// whose every child is readable anyway.
+fn folders_below(
+  granted: &Option<Vec<String>>,
+  path: &str,
+) -> BTreeSet<String> {
+  let prefix = format!("{path}/");
+  granted
+    .iter()
+    .flatten()
+    .filter_map(|granted| granted.strip_prefix(&prefix))
+    .filter_map(|rest| rest.split('/').next())
+    .map(str::to_string)
+    .collect()
+}
+
+/// The ancestor chain (root first, the environment last) a read
+/// of the environment resolves through.
+async fn chain(
+  environment: &EnvironmentRecord,
+) -> mogh_error::Result<Vec<EnvironmentId>> {
+  query::environment::expand_ids_with_ancestors(std::slice::from_ref(
+    &environment.id,
+  ))
+  .await
 }
 
 fn ts(t: &Iso8601Timestamp) -> String {
@@ -164,18 +255,6 @@ fn strict_value(
       )
     })
     .status_code(StatusCode::CONFLICT)
-}
-
-/// The active environment at the path's first segment. The Vault
-/// surface never creates environments implicitly: unknown names
-/// 404 (create the environment over the native api first).
-async fn resolve_environment(
-  environment: &str,
-) -> mogh_error::Result<EnvironmentRecord> {
-  query::environment::find_environment_by_name(environment)
-    .await?
-    .with_context(|| format!("No environment named '{environment}'"))
-    .status_code(StatusCode::NOT_FOUND)
 }
 
 /// The `metadata` object of data reads and the data of write
@@ -229,14 +308,24 @@ pub async fn data(
   Query(query): Query<KvQuery>,
   body: Bytes,
 ) -> Result<Response, VaultError> {
-  let (environment, name) = parse_path(&path)?;
+  let (environment, name, access) =
+    resolve_path(&client, &path).await?;
   match method {
     Method::GET => match name {
       Some(name) => {
-        read_secret(client, ip, environment, name, query.version)
-          .await
+        read_secret(
+          client,
+          &access,
+          ip,
+          &environment,
+          name,
+          query.version,
+        )
+        .await
       }
-      None => read_environment(client, ip, environment).await,
+      None => {
+        read_environment(client, &access, ip, &environment).await
+      }
     },
     // KV v2 PATCH is a merge; with single value secrets it
     // degenerates to a write.
@@ -247,7 +336,8 @@ pub async fn data(
            data/<environment>/<name>",
         ));
       };
-      write_secret(client, ip, environment, name, &body).await
+      write_secret(client, &access, ip, &environment, name, &body)
+        .await
     }
     Method::DELETE => {
       let Some(name) = name else {
@@ -257,8 +347,9 @@ pub async fn data(
       };
       archive_secret(
         client,
+        &access,
         ip,
-        environment,
+        &environment,
         name,
         true,
         "VaultKvDelete",
@@ -277,15 +368,16 @@ pub async fn data(
 /// cicada -> cicada roundtrip needs no configuration).
 async fn read_secret(
   client: Client,
+  access: &SecretAccess,
   ip: IpAddr,
-  environment: String,
+  environment: &EnvironmentRecord,
   name: String,
   version: Option<i64>,
 ) -> Result<Response, VaultError> {
   let res = match version {
-    None => read_current(&client, &environment, &name).await,
+    None => read_current(access, environment, &name).await,
     Some(version) => {
-      read_version(&client, &environment, &name, version).await
+      read_version(access, environment, &name, version).await
     }
   };
   audit::record(
@@ -293,7 +385,7 @@ async fn read_secret(
     "VaultKvRead",
     &client,
     ip,
-    name_targets(&environment, &name),
+    name_targets(&environment.path, &name),
     res.as_ref().err(),
   );
   let (value, version, created_time) = res.map_err(kv_err)?;
@@ -307,21 +399,23 @@ async fn read_secret(
   })))
 }
 
+/// The effective secret: the nearest active one along the
+/// environment's ancestor chain (the grant on the addressed
+/// environment covers what it inherits).
 async fn read_current(
-  client: &Client,
-  environment: &str,
+  access: &SecretAccess,
+  environment: &EnvironmentRecord,
   name: &str,
 ) -> mogh_error::Result<(String, i32, String)> {
-  let secret = FindSecret {
-    name: name.to_string(),
-    environment: environment.to_string(),
-  }
-  .resolve(&ReadArgs {
-    client: client.clone(),
-    token: None,
-    device_key: None,
-  })
-  .await?;
+  permit(access, &environment.id, false)?;
+  let secret = query::secret::find_active_secret_in_chain(
+    &chain(environment).await?,
+    name,
+  )
+  .await?
+  .context("Failed to find Secret with given parameters.")
+  .status_code(StatusCode::NOT_FOUND)?;
+  let secret = decrypt_secret(secret).await?;
   let (version, created_at) =
     query::checkpoint::current_version(&target(&secret.id)).await?;
   let value = strict_value(
@@ -333,20 +427,21 @@ async fn read_current(
 }
 
 async fn read_version(
-  client: &Client,
-  environment: &str,
+  access: &SecretAccess,
+  environment: &EnvironmentRecord,
   name: &str,
   version: i64,
 ) -> mogh_error::Result<(String, i32, String)> {
-  let environment = resolve_environment(environment).await?;
-  ensure_client_secret_permission(client, &environment.id, false)
-    .await?;
+  permit(access, &environment.id, false)?;
   // Old versions of an archived (soft deleted) secret stay
   // readable, like on Vault.
-  let secret = query::secret::find_secret_any(&environment.id, name)
-    .await?
-    .context("Failed to find Secret with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)?;
+  let secret = query::secret::find_secret_any_in_chain(
+    &chain(environment).await?,
+    name,
+  )
+  .await?
+  .context("Failed to find Secret with given parameters.")
+  .status_code(StatusCode::NOT_FOUND)?;
   let version = i32::try_from(version)
     .ok()
     .filter(|version| *version > 0)
@@ -360,25 +455,26 @@ async fn read_version(
   .context("No such version")
   .status_code(StatusCode::NOT_FOUND)?;
   let checkpoint = decrypt_checkpoint(checkpoint).await?;
-  let value = strict_value(checkpoint.data, name, &environment.name)?;
+  let value = strict_value(checkpoint.data, name, &environment.path)?;
   Ok((value, version, ts(&checkpoint.created_at)))
 }
 
-/// Map mode read: every secret in the environment as one
-/// name -> value map, matching cicada's own Map mode provider
-/// expectations. Read only.
+/// Map mode read: every effective secret of the environment
+/// (its ancestors' included) as one name -> value map, matching
+/// cicada's own Map mode provider expectations. Read only.
 async fn read_environment(
   client: Client,
+  access: &SecretAccess,
   ip: IpAddr,
-  environment: String,
+  environment: &EnvironmentRecord,
 ) -> Result<Response, VaultError> {
-  let res = read_environment_map(&client, &environment).await;
+  let res = read_environment_map(access, environment).await;
   audit::record(
     LogOperation::Read,
     "VaultKvRead",
     &client,
     ip,
-    AuditTarget::name(LogTargetKind::Environment, &environment)
+    AuditTarget::name(LogTargetKind::Environment, &environment.path)
       .into_iter()
       .collect(),
     res.as_ref().err(),
@@ -391,20 +487,19 @@ async fn read_environment(
 }
 
 async fn read_environment_map(
-  client: &Client,
-  environment: &str,
+  access: &SecretAccess,
+  environment: &EnvironmentRecord,
 ) -> mogh_error::Result<(
   serde_json::Map<String, Value>,
   Iso8601Timestamp,
 )> {
-  let environment = resolve_environment(environment).await?;
-  ensure_client_secret_permission(client, &environment.id, false)
-    .await?;
+  permit(access, &environment.id, false)?;
   let secrets =
-    query::secret::list_environment_secrets(&environment.id).await?;
+    query::secret::list_effective_secrets(&chain(environment).await?)
+      .await?;
   if secrets.is_empty() {
     return Err(
-      anyhow!("No secrets in environment {}", environment.name)
+      anyhow!("No secrets in environment {}", environment.path)
         .status_code(StatusCode::NOT_FOUND),
     );
   }
@@ -415,8 +510,11 @@ async fn read_environment_map(
   let mut map = serde_json::Map::with_capacity(secrets.len());
   for secret in secrets {
     let secret = decrypt_secret(secret).await?;
-    let value =
-      strict_value(secret.data, &secret.name, &environment.name)?;
+    let value = strict_value(
+      secret.data,
+      &secret.name,
+      &secret.environment_name,
+    )?;
     updated_at = updated_at.max(Some(secret.updated_at));
     map.insert(secret.name, Value::String(value));
   }
@@ -447,8 +545,9 @@ struct WriteOptions {
 /// map; non-string values are stored as compact JSON.
 async fn write_secret(
   client: Client,
+  access: &SecretAccess,
   ip: IpAddr,
-  environment: String,
+  environment: &EnvironmentRecord,
   name: String,
   body: &[u8],
 ) -> Result<Response, VaultError> {
@@ -477,18 +576,12 @@ async fn write_secret(
     value => value.to_string(),
   };
 
-  // Writes never create environments implicitly: the environment
-  // is config (it carries the encryption key), created over the
-  // native api first.
-  let environment_record =
-    resolve_environment(&environment).await.map_err(kv_err)?;
-  ensure_client_secret_permission(
-    &client,
-    &environment_record.id,
-    true,
-  )
-  .await
-  .map_err(VaultError::from)?;
+  // Writes land on the addressed environment itself, never on an
+  // ancestor holding the name: writing an inherited name creates
+  // the child's own override.
+  let environment_record = environment;
+  permit(access, &environment_record.id, true)
+    .map_err(VaultError::from)?;
 
   // A `cas` write holds the secret's lock from the version check
   // through the write, so no other `cas` writer of the same secret
@@ -551,7 +644,7 @@ async fn write_secret(
               .into_iter()
               .collect()
           }
-          None => name_targets(&environment, &name),
+          None => name_targets(&environment.path, &name),
         },
         res.as_ref().err(),
       );
@@ -589,7 +682,7 @@ async fn write_secret(
     }
   };
 
-  publish_environment_changed(environment_record.id);
+  publish_environment_changed(environment_record.id.clone());
 
   let (version, created_at) =
     query::checkpoint::current_version(&target(&secret_id)).await?;
@@ -622,14 +715,15 @@ fn publish_environment_changed(id: EnvironmentId) {
 /// stage delete).
 async fn archive_secret(
   client: Client,
+  access: &SecretAccess,
   ip: IpAddr,
-  environment: String,
+  environment: &EnvironmentRecord,
   name: String,
   active_only: bool,
   method: &'static str,
 ) -> Result<Response, VaultError> {
   let (environment_id, secret) =
-    find_any(&client, &environment, &name, active_only).await?;
+    find_any(access, environment, &name, active_only).await?;
   archive_found_secret(client, ip, environment_id, secret, method)
     .await
 }
@@ -674,28 +768,26 @@ async fn archive_found_secret(
   Ok(no_content())
 }
 
-/// The addressed secret: only the active row for data deletes
-/// (`active_only`), the archived one as well for metadata deletes.
-/// The write permission check runs before the secret lookup can
-/// disclose existence.
+/// The addressed secret, local to the addressed environment (an
+/// inherited name is not found: deletes never reach an ancestor):
+/// only the active row for data deletes (`active_only`), the
+/// archived one as well for metadata deletes. The write
+/// permission check runs before the secret lookup can disclose
+/// existence.
 async fn find_any(
-  client: &Client,
-  environment: &str,
+  access: &SecretAccess,
+  environment: &EnvironmentRecord,
   name: &str,
   active_only: bool,
 ) -> Result<(EnvironmentId, SecretRecord), VaultError> {
-  let environment =
-    resolve_environment(environment).await.map_err(kv_err)?;
-  ensure_client_secret_permission(client, &environment.id, true)
-    .await
-    .map_err(VaultError::from)?;
+  permit(access, &environment.id, true).map_err(VaultError::from)?;
   let secret = if active_only {
     query::secret::find_active_secret(&environment.id, name).await?
   } else {
     query::secret::find_secret_any(&environment.id, name).await?
   };
   secret
-    .map(|secret| (environment.id, secret))
+    .map(|secret| (environment.id.clone(), secret))
     .ok_or_else(VaultError::not_found)
 }
 
@@ -735,7 +827,8 @@ pub async fn delete_versions(
   Path(path): Path<String>,
   body: Bytes,
 ) -> Result<Response, VaultError> {
-  let (environment, name) = parse_path(&path)?;
+  let (environment, name, access) =
+    resolve_path(&client, &path).await?;
   let Some(name) = name else {
     return Err(VaultError::bad_request(
       "delete targets delete/<environment>/<name>",
@@ -751,7 +844,7 @@ pub async fn delete_versions(
     ));
   }
   let (environment_id, secret) =
-    find_any(&client, &environment, &name, true).await?;
+    find_any(&access, &environment, &name, true).await?;
   let (current, _) =
     query::checkpoint::current_version(&target(&secret.id)).await?;
   if !body
@@ -783,17 +876,14 @@ pub async fn undelete(
   RequestIp(ip): RequestIp,
   Path(path): Path<String>,
 ) -> Result<Response, VaultError> {
-  let (environment, name) = parse_path(&path)?;
+  let (environment, name, access) =
+    resolve_path(&client, &path).await?;
   let Some(name) = name else {
     return Err(VaultError::bad_request(
       "undelete targets undelete/<environment>/<name>",
     ));
   };
-  let environment =
-    resolve_environment(&environment).await.map_err(kv_err)?;
-  ensure_client_secret_permission(&client, &environment.id, true)
-    .await
-    .map_err(VaultError::from)?;
+  permit(&access, &environment.id, true).map_err(VaultError::from)?;
   let secret =
     query::secret::find_archived_secret(&environment.id, &name)
       .await?
@@ -852,7 +942,8 @@ pub async fn destroy(
       "unsupported operation",
     ));
   }
-  let (environment, name) = parse_path(&path)?;
+  let (environment, name, access) =
+    resolve_path(&client, &path).await?;
   let Some(name) = name else {
     return Err(VaultError::bad_request(
       "destroy targets destroy/<environment>/<name>",
@@ -867,11 +958,7 @@ pub async fn destroy(
       "no version number provided",
     ));
   }
-  let environment =
-    resolve_environment(&environment).await.map_err(kv_err)?;
-  ensure_client_secret_permission(&client, &environment.id, true)
-    .await
-    .map_err(VaultError::from)?;
+  permit(&access, &environment.id, true).map_err(VaultError::from)?;
   let secret = query::secret::find_secret_any(&environment.id, &name)
     .await?
     .ok_or_else(VaultError::not_found)?;
@@ -923,15 +1010,16 @@ pub async fn metadata(
   Path(path): Path<String>,
   Query(query): Query<KvQuery>,
 ) -> Result<Response, VaultError> {
-  let (environment, name) = parse_path(&path)?;
+  let (environment, name, access) =
+    resolve_path(&client, &path).await?;
   if is_list(&method, &query) {
-    return list_names(client, environment, name).await;
+    return list_names(&access, &environment, name).await;
   }
   match method {
     Method::GET => match name {
       // Folders (the environment level) hold no metadata.
       None => Err(VaultError::not_found()),
-      Some(name) => read_metadata(client, environment, name).await,
+      Some(name) => read_metadata(&access, &environment, name).await,
     },
     // Full removal: archives the active secret, permanently
     // removes an already archived one — cicada's two stage delete,
@@ -944,8 +1032,9 @@ pub async fn metadata(
       };
       archive_secret(
         client,
+        &access,
         ip,
-        environment,
+        &environment,
         name,
         false,
         "VaultKvDeleteMetadata",
@@ -959,19 +1048,20 @@ pub async fn metadata(
   }
 }
 
+/// The metadata of the effective secret (the nearest along the
+/// ancestor chain, like the reads).
 async fn read_metadata(
-  client: Client,
-  environment: String,
+  access: &SecretAccess,
+  environment: &EnvironmentRecord,
   name: String,
 ) -> Result<Response, VaultError> {
-  let environment =
-    resolve_environment(&environment).await.map_err(kv_err)?;
-  ensure_client_secret_permission(&client, &environment.id, false)
-    .await
-    .map_err(VaultError::from)?;
-  let secret = query::secret::find_secret_any(&environment.id, &name)
-    .await?
-    .ok_or_else(VaultError::not_found)?;
+  permit(access, &environment.id, false).map_err(VaultError::from)?;
+  let secret = query::secret::find_secret_any_in_chain(
+    &chain(environment).await?,
+    &name,
+  )
+  .await?
+  .ok_or_else(VaultError::not_found)?;
   let versions =
     query::checkpoint::list_versions(&target(&secret.id)).await?;
   let current =
@@ -1010,41 +1100,72 @@ async fn read_metadata(
   })))
 }
 
-/// LIST under an environment: the active secret names, folded at
-/// `/` the way Vault lists folders (`app/db` lists as `app/`, then
-/// `db` under `metadata/<environment>/app`).
+/// LIST under an environment: its child environments the client
+/// can read (as folders), plus its own active secret names, folded
+/// at `/` the way Vault lists folders (`app/db` lists as `app/`,
+/// then `db` under `metadata/<environment>/app`). The two never
+/// collide: a child environment and a secret name (or folder) may
+/// not share a name (see
+/// query::secret::ensure_no_child_environment_collision). Inherited
+/// names are not listed: the listing is what the environment
+/// itself holds, like the native secret listings.
+///
+/// An environment the client cannot read still lists the folders
+/// leading down to the environments it is granted beneath it
+/// (nothing of its own), so a grant on `app/prod` alone can be
+/// browsed from the root; with nothing granted below, 403.
 async fn list_names(
-  client: Client,
-  environment: String,
+  access: &SecretAccess,
+  environment: &EnvironmentRecord,
   prefix: Option<String>,
 ) -> Result<Response, VaultError> {
-  let environment =
-    resolve_environment(&environment).await.map_err(kv_err)?;
-  ensure_client_secret_permission(&client, &environment.id, false)
-    .await
-    .map_err(VaultError::from)?;
+  let granted = granted_paths(access).await?;
+  let below = folders_below(&granted, &environment.path);
+  let mut keys = BTreeSet::new();
+  if !access.can_read(&environment.id) {
+    if below.is_empty() || prefix.is_some() {
+      return Err(VaultError::from(
+        anyhow!("Permission denied")
+          .status_code(StatusCode::FORBIDDEN),
+      ));
+    }
+    keys.extend(below.into_iter().map(|name| format!("{name}/")));
+    return Ok(respond(json!({ "keys": keys })));
+  }
+  if prefix.is_none() {
+    keys.extend(
+      query::environment::list_child_environments(&environment.id)
+        .await?
+        .into_iter()
+        .filter(|(id, name)| {
+          access.can_read(id) || below.contains(name)
+        })
+        .map(|(_, name)| format!("{name}/")),
+    );
+  }
   let prefix = prefix
     .map(|prefix| format!("{prefix}/"))
     .unwrap_or_default();
-  let keys = query::secret::list_secret_names(&environment.id)
-    .await?
-    .into_iter()
-    .filter_map(|name| {
-      let rest = name.strip_prefix(&prefix)?;
-      Some(match rest.split_once('/') {
-        Some((folder, _)) => format!("{folder}/"),
-        None => rest.to_string(),
-      })
-    })
-    .collect::<BTreeSet<_>>();
+  keys.extend(
+    query::secret::list_secret_names(&environment.id)
+      .await?
+      .into_iter()
+      .filter_map(|name| {
+        let rest = name.strip_prefix(&prefix)?;
+        Some(match rest.split_once('/') {
+          Some((folder, _)) => format!("{folder}/"),
+          None => rest.to_string(),
+        })
+      }),
+  );
   if keys.is_empty() {
     return Err(VaultError::not_found());
   }
   Ok(respond(json!({ "keys": keys })))
 }
 
-/// LIST on the mount root: the environments (as folders) the
-/// client can read.
+/// LIST on the mount root: the root environments (as folders) the
+/// client can read, or has a granted environment beneath.
 pub async fn metadata_root(
   method: Method,
   Extension(client): Extension<Client>,
@@ -1059,10 +1180,18 @@ pub async fn metadata_root(
   let access = client_secret_access(&client)
     .await
     .map_err(VaultError::from)?;
-  let keys = query::environment::list_environment_names()
+  let granted = granted_paths(&access).await?;
+  // The root names of the granted paths.
+  let roots = granted
+    .iter()
+    .flatten()
+    .filter_map(|path| path.split('/').next())
+    .map(str::to_string)
+    .collect::<BTreeSet<_>>();
+  let keys = query::environment::list_root_environments()
     .await?
     .into_iter()
-    .filter(|(id, _)| access.can_read(id))
+    .filter(|(id, name)| access.can_read(id) || roots.contains(name))
     .map(|(_, name)| format!("{name}/"))
     .collect::<Vec<_>>();
   if keys.is_empty() {
@@ -1083,10 +1212,32 @@ mod test_suite {
   use axum::{body::to_bytes, http::HeaderMap};
 
   use crate::db::tests::TEST_IP;
-  use cicada_client::api::write::{CreateEnvironment, CreateUser};
+  use cicada_client::api::write::{
+    CreateEnvironment, CreatePolicy, CreateUser,
+  };
   use serde_json::Value;
 
   use super::*;
+
+  /// A non admin user in the given group, for the policy-scoped
+  /// checks.
+  async fn grouped_client(username: &str, group: &str) -> Client {
+    let user = query::user::create_user(CreateUser {
+      username: String::from(username),
+      password: None,
+      avatar: None,
+      enabled: true,
+      groups: Some(vec![String::from(group)]),
+      admin: Some(false),
+      super_admin: None,
+      cidr_whitelist: None,
+    })
+    .await
+    .unwrap();
+    Client::User(
+      query::user::get_user_entity(user.id.0).await.unwrap(),
+    )
+  }
 
   async fn client(username: &str, admin: bool) -> Client {
     let user = query::user::create_user(CreateUser {
@@ -1241,6 +1392,7 @@ mod test_suite {
     );
     let env =
       query::environment::create_environment(CreateEnvironment {
+        parent: None,
         name: String::from("kv-env"),
         description: String::new(),
         encryption_key: Some(key.id.clone()),
@@ -1325,7 +1477,7 @@ mod test_suite {
       StatusCode::NOT_FOUND,
     );
     assert!(
-      query::environment::find_environment_by_name("kv-nope")
+      crate::db::tests::find_environment_by_path("kv-nope")
         .await
         .unwrap()
         .is_none(),
@@ -1361,6 +1513,182 @@ mod test_suite {
     )
     .await;
     assert_eq!(body["data"]["keys"], json!(["db"]));
+
+    // The environment tree. A child environment lists as a folder
+    // beside the parent's own names (never at the mount root), a
+    // read through the child serves the parent's secret (nearest
+    // wins, versions included), a write through the child creates
+    // the child's own override, and a delete through the child
+    // never reaches the parent's secret.
+    let child =
+      query::environment::create_environment(CreateEnvironment {
+        parent: Some(env.id.clone()),
+        name: String::from("child"),
+        description: String::new(),
+        encryption_key: Some(key.id.clone()),
+      })
+      .await
+      .unwrap();
+    let list = |client: &Client, path: &str| {
+      metadata(
+        Method::from_bytes(b"LIST").unwrap(),
+        Extension(client.clone()),
+        RequestIp(TEST_IP),
+        Path(String::from(path)),
+        Query(KvQuery::default()),
+      )
+    };
+    ok(put(&admin, "kv-env/shared", write_body("parent")).await);
+    let body = body_json(list(&admin, "kv-env").await).await;
+    assert_eq!(
+      body["data"]["keys"],
+      json!(["app/", "child/", "shared"])
+    );
+    // The child holds nothing of its own yet: nothing to list.
+    assert_eq!(
+      err_status(list(&admin, "kv-env/child").await),
+      StatusCode::NOT_FOUND
+    );
+    let body =
+      body_json(get(&admin, "kv-env/child/shared", None).await).await;
+    assert_eq!(body["data"]["data"]["value"], "parent");
+    let body =
+      body_json(get(&admin, "kv-env/child/shared", Some(1)).await)
+        .await;
+    assert_eq!(body["data"]["data"]["value"], "parent");
+    let body = body_json(
+      metadata(
+        Method::GET,
+        Extension(admin.clone()),
+        RequestIp(TEST_IP),
+        Path(String::from("kv-env/child/shared")),
+        Query(KvQuery::default()),
+      )
+      .await,
+    )
+    .await;
+    assert_eq!(body["data"]["current_version"], 1);
+    // The map view of the child is its effective view.
+    let body =
+      body_json(get(&admin, "kv-env/child", None).await).await;
+    assert_eq!(body["data"]["data"]["shared"], "parent");
+    // Deleting the inherited name through the child: not there.
+    assert_eq!(
+      err_status(delete(&admin, "kv-env/child/shared").await),
+      StatusCode::NOT_FOUND
+    );
+    // The child's own override wins, and its delete uncovers the
+    // parent's value again.
+    ok(put(&admin, "kv-env/child/shared", write_body("child")).await);
+    let body =
+      body_json(get(&admin, "kv-env/child/shared", None).await).await;
+    assert_eq!(body["data"]["data"]["value"], "child");
+    let body = body_json(list(&admin, "kv-env/child").await).await;
+    assert_eq!(body["data"]["keys"], json!(["shared"]));
+    ok(delete(&admin, "kv-env/child/shared").await);
+    let body =
+      body_json(get(&admin, "kv-env/child/shared", None).await).await;
+    assert_eq!(body["data"]["data"]["value"], "parent");
+    // The outsider is refused on the child like on the parent.
+    assert_eq!(
+      err_status(get(&outsider, "kv-env/child/shared", None).await),
+      StatusCode::FORBIDDEN
+    );
+    // Scoped clients. Granted the child alone, the root LIST still
+    // shows the way down (`kv-env/`, then `child/` only), the
+    // parent's own names and other children stay hidden, and the
+    // child's inherited read works.
+    let policy = |name: &str, environment: &EnvironmentId| {
+      query::policy::create_policy(CreatePolicy {
+        name: String::from(name),
+        enabled: true,
+        groups: Some(vec![String::from(name)]),
+        filesystems: None,
+        all_filesystems: false,
+        environments: Some(vec![environment.clone()]),
+        all_environments: false,
+        filesystem_write: false,
+        secret_write: false,
+      })
+    };
+    let nested = grouped_client("kv-nested", "kv-nested").await;
+    let nested_policy = policy("kv-nested", &child.id).await.unwrap();
+    let body = body_json(
+      metadata_root(
+        Method::from_bytes(b"LIST").unwrap(),
+        Extension(nested.clone()),
+        Query(KvQuery::default()),
+      )
+      .await,
+    )
+    .await;
+    assert_eq!(body["data"]["keys"], json!(["kv-env/"]));
+    let body = body_json(list(&nested, "kv-env").await).await;
+    assert_eq!(body["data"]["keys"], json!(["child/"]));
+    assert_eq!(
+      err_status(list(&nested, "kv-env/app").await),
+      StatusCode::FORBIDDEN
+    );
+    let body =
+      body_json(get(&nested, "kv-env/child/shared", None).await)
+        .await;
+    assert_eq!(body["data"]["data"]["value"], "parent");
+    assert_eq!(
+      err_status(get(&nested, "kv-env/app/db", None).await),
+      StatusCode::FORBIDDEN
+    );
+    // Granted the parent alone, the child is invisible: its folder
+    // is not listed, and a path through it resolves to the parent,
+    // where such a name cannot exist (404, like an unknown folder).
+    let parent_only =
+      grouped_client("kv-parent-only", "kv-parent-only").await;
+    let parent_policy =
+      policy("kv-parent-only", &env.id).await.unwrap();
+    let body = body_json(list(&parent_only, "kv-env").await).await;
+    assert_eq!(body["data"]["keys"], json!(["app/", "shared"]));
+    assert_eq!(
+      err_status(
+        get(&parent_only, "kv-env/child/shared", None).await
+      ),
+      StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+      err_status(get(&parent_only, "kv-env/nope/shared", None).await),
+      StatusCode::NOT_FOUND
+    );
+    query::policy::delete_policy(nested_policy.id)
+      .await
+      .unwrap();
+    query::policy::delete_policy(parent_policy.id)
+      .await
+      .unwrap();
+    // A secret folder may not share a child environment's name:
+    // `child/x` in the parent could never be addressed, since the
+    // path `kv-env/child/x` resolves to the child.
+    let err = CreateSecret {
+      name: String::from("child/x"),
+      environment: env.id.clone(),
+      description: String::new(),
+      data: Some(String::from("x")),
+      checkpoint_name: None,
+      checkpoint_description: None,
+    }
+    .resolve(&WriteArgs {
+      client: admin.clone(),
+      ip: TEST_IP,
+      api_key: None,
+      token: None,
+      device_key: None,
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    // Two stage delete of the parent's shared secret (the child's
+    // override is archived: purge it too) so the rest of the suite
+    // sees the environment as before.
+    ok(delete_metadata(&admin, "kv-env/child/shared").await);
+    ok(delete_metadata(&admin, "kv-env/shared").await);
+    ok(delete_metadata(&admin, "kv-env/shared").await);
 
     // The write permission check runs before the secret lookup: an
     // ungranted client gets 403 for existing and missing names
@@ -1464,12 +1792,11 @@ mod test_suite {
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
     let res = ok(delete_metadata(&admin, "kv-env/app/db").await);
     assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    let env_id =
-      query::environment::find_environment_by_name("kv-env")
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
+    let env_id = crate::db::tests::find_environment_by_path("kv-env")
+      .await
+      .unwrap()
+      .unwrap()
+      .id;
     assert!(
       query::secret::find_secret_any(&env_id, "app/db")
         .await
@@ -1765,7 +2092,15 @@ mod test_suite {
       .await
       .unwrap();
 
-    // Purge the fixtures so nothing leaks out of the suite.
+    // Purge the fixtures so nothing leaks out of the suite (the
+    // child before its parent: a parent with children is not
+    // purged).
+    query::environment::delete_environment(child.id.clone())
+      .await
+      .unwrap();
+    query::environment::delete_environment(child.id)
+      .await
+      .unwrap();
     query::environment::delete_environment(env.id.clone())
       .await
       .unwrap();
@@ -1786,26 +2121,25 @@ mod test_suite {
 mod tests {
   use super::*;
 
-  fn parsed(path: &str) -> (String, Option<String>) {
-    parse_path(path).map_err(|e| e.status).unwrap()
+  fn segments(path: &str) -> Vec<&str> {
+    path_segments(path).map_err(|e| e.status).unwrap()
   }
 
   #[test]
-  fn paths_split_into_environment_and_name() {
-    assert_eq!(parsed("prod"), (String::from("prod"), None));
+  fn paths_split_into_segments() {
+    assert_eq!(segments("prod"), ["prod"]);
     // Surrounding slashes are trimmed.
-    assert_eq!(parsed("/prod/"), (String::from("prod"), None));
+    assert_eq!(segments("/prod/"), ["prod"]);
+    assert_eq!(segments("prod/db"), ["prod", "db"]);
+    // The environment prefix and the name (which may itself
+    // contain '/') are told apart against the database, see
+    // [resolve_path]; the split itself keeps every segment.
     assert_eq!(
-      parsed("prod/db"),
-      (String::from("prod"), Some(String::from("db"))),
+      segments("app/prod/db/password"),
+      ["app", "prod", "db", "password"]
     );
-    // The name may itself contain '/'.
-    assert_eq!(
-      parsed("prod/app/db/password"),
-      (String::from("prod"), Some(String::from("app/db/password"))),
-    );
-    assert!(parse_path("").is_err());
-    assert!(parse_path("///").is_err());
+    assert!(path_segments("").is_err());
+    assert!(path_segments("///").is_err());
   }
 
   #[test]

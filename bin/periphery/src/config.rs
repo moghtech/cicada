@@ -121,7 +121,8 @@ pub fn loaded_filesystem_mount_options()
 
 /// Parses the configured environment file mounts. Pure config
 /// parsing, no request to Core: the environment references are
-/// passed through to GetEnvironmentEnvFile as given (name or id).
+/// passed through to GetEnvironmentEnvFile as given (id or path,
+/// eg. `app/prod`).
 pub fn environment_mount_options()
 -> &'static [EnvironmentMountOptions] {
   static ENVIRONMENT_MOUNT_OPTIONS: OnceLock<

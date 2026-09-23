@@ -316,7 +316,7 @@ function Config({
             <InfoRow label="Environment">
               <EnvironmentLink
                 id={mapping.environment}
-                name={mapping.environment_name}
+                path={mapping.environment_name}
               />
             </InfoRow>
             <InfoRow label="Position">{String(mapping.position)}</InfoRow>

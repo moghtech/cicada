@@ -310,6 +310,22 @@ mod tests {
     }
   }
 
+  /// Environment paths are shown as given, `+` joined like the
+  /// `?env=` query they came from.
+  #[test]
+  fn display_keeps_environment_paths() {
+    let loaded = Loaded::Environments {
+      environments: vec!["app/prod".into(), "app2/prod".into()],
+    };
+    assert_eq!(loaded.to_string(), ".env?env=app/prod+app2/prod");
+    let loaded = Loaded::File {
+      filesystem: "app".into(),
+      path: PathBuf::from("config.yaml"),
+      environments: vec!["app/prod".into()],
+    };
+    assert_eq!(loaded.to_string(), "app/config.yaml?env=app/prod");
+  }
+
   /// One test drives the process wide hub, so publishes cannot
   /// interleave between tests.
   #[test]

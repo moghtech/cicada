@@ -51,6 +51,14 @@ const EnvironmentsPage = () => {
     },
   });
 
+  // Path order without a search reads as a tree, each parent right
+  // above its children, so the rows indent by depth. Any other
+  // order, or a search, lists flat full paths.
+  const tree =
+    params.terms.length === 0 &&
+    (params.sort_by === undefined ||
+      (params.sort_by === Types.EnvironmentSortBy.Name && !params.sort_desc));
+
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
   // rows or selection change.
@@ -67,9 +75,13 @@ const EnvironmentsPage = () => {
               <SortableHeader column={column} title="Name" />
             ),
             id: Types.EnvironmentSortBy.Name,
-            accessorKey: "name",
+            accessorKey: "path",
             cell: ({ row }) => (
-              <EnvironmentLink id={row.original.id} name={row.original.name} />
+              <EnvironmentLink
+                id={row.original.id}
+                path={row.original.path ?? row.original.name}
+                indent={tree}
+              />
             ),
           },
           {
@@ -132,7 +144,7 @@ const EnvironmentsPage = () => {
         ]}
       />
     ),
-    [data, selectOptions, tableSortProps],
+    [data, selectOptions, tableSortProps, tree],
   );
 
   return (

@@ -86,6 +86,7 @@ const RESOURCES: Record<ResourceSelectorType, Resource> = {
     get: "GetEnvironment",
     getParams: (environment) => ({ environment }),
     placeholder: "Select environment",
+    label: (item) => (item as Types.EnvironmentRecord).path ?? item.name,
   },
   FilesystemProvider: {
     list: "ListFilesystemProviders",

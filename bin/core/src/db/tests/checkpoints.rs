@@ -49,6 +49,7 @@ pub(super) async fn checkpoints_suite(
   assert_eq!(only_prod[0].id.0, prod.id.0);
 
   let environments = query::environment::list_all_environments(
+    None,
     &[],
     Page::ALL,
     Default::default(),

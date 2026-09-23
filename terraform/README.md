@@ -27,8 +27,15 @@ resource "cicada_filesystem" "app" {
   interpolation = "CurlyBrackets"
 }
 
+# Environments form a tree addressed by path: prod lives at "app/prod"
+# and inherits app's secrets beneath its own.
+resource "cicada_environment" "app" {
+  name = "app"
+}
+
 resource "cicada_environment" "prod" {
-  name = "prod"
+  name   = "prod"
+  parent = cicada_environment.app.id
 }
 
 resource "cicada_secret" "db_password" {
@@ -101,9 +108,9 @@ alone; with `jwt` auth they only work within the reauthentication window of a fr
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
 | `cicada_filesystem`      | Destroying deletes every node on it.                                                                                    |
 | `cicada_node`            | A file or folder. `parent` is an inode number (`1` = root, or `cicada_node.dir.inode`). Destroying a folder is recursive. Changing `filesystem` or `kind` replaces the node. |
-| `cicada_environment`     | A secret environment: the container secrets live in, holding the environment-wide `encryption_key`. Destroying archives it; destroying again deletes it with its secrets and mappings. |
-| `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment` (an `env_...` id) and encrypt under the environment's key. |
-| `cicada_environment_env_file` | Bulk manage an environment's local secrets from a `.env` file (`env_file = file("${path.module}/.env")`, keep it gitignored). `#` comments directly above an entry are the secret's description. Only changed secrets are written (and audit-logged). `delete_unlisted = true` makes the file authoritative for the whole environment; leave it `false` next to `cicada_secret` resources. Destroying deletes (archives) the secrets named in the file. When replacing existing `cicada_secret` resources with it, drop them from state (`removed` block with `destroy = false`, or `terraform state rm`) rather than letting Terraform destroy them in the same apply. Import by environment id. |
+| `cicada_environment`     | A secret environment: the container secrets live in, holding the environment-wide `encryption_key`. Environments form a tree: `parent` (an `env_...` id) nests one under another, `name` is the leaf name (unique among siblings) and the computed `path` (`app/prod`) is how interpolation, the Vault API and the data sources address it. A child inherits its parent's secrets: a data source reading `app/prod` sees `app`'s secrets beneath it. Renaming or reparenting moves the whole subtree in place. Destroying archives it; destroying again deletes it with its secrets and mappings. Both are refused (409) while children remain, so destroy the children first. |
+| `cicada_secret`          | `data` is sensitive. Secrets are unique by `name` + `environment` (an `env_...` id) and encrypt under the environment's key. `environment_name` reports the environment's path. |
+| `cicada_environment_env_file` | Bulk manage an environment's local secrets from a `.env` file (`env_file = file("${path.module}/.env")`, keep it gitignored). `#` comments directly above an entry are the secret's description. Only changed secrets are written (and audit-logged). `delete_unlisted = true` makes the file authoritative for the whole environment; leave it `false` next to `cicada_secret` resources. Destroying deletes (archives) the secrets named in the file. Only the environment's own secrets are in scope: it reads the environment `local_only`, so entries inherited from parent environments are never part of it. When replacing existing `cicada_secret` resources with it, drop them from state (`removed` block with `destroy = false`, or `terraform state rm`) rather than letting Terraform destroy them in the same apply. Import by environment id. |
 | `cicada_secret_provider` | The connection to an external secret manager (`Vault` / OpenBao or `Barbican`): endpoint + credential. The credential is supplied as `credential` (stored encrypted on the Cicada database, write-only) or `token_path` (file on the Core host), exactly one of the two. Creating verifies the credential against the remote store. Only `kind` forces a replacement. |
 | `cicada_secret_mapping`  | One resolution rule on a secret provider (`secret_provider`): which remote location (`mode` + `path`) serves the `environment`, at `position` in its fallback chain. Creating verifies against the remote store. Destroying deletes it permanently. |
 | `cicada_filesystem_provider` | A git host (`endpoint` + credential) filesystems sync their content from; filesystems name the repository with their own `filesystem_provider` + `repo` (+ `git_ref` / `subpath`). The credential is supplied as `credential` (stored encrypted, write-only) or `token_path` (file on the Core host), or omitted for public repositories. Only `kind` forces a replacement. Destroying archives it; sourced filesystems keep their last synced content until it is permanently deleted. |
@@ -132,11 +139,12 @@ refuse archived records ("not found (archived)").
 ## Data sources
 
 `cicada_filesystem` (id / name), `cicada_node` (id, or filesystem + path, optionally `interpolated`
-with `environments`), `cicada_secret` (id, or name + environment), `cicada_secret_provider`
+with `environments` by id or path), `cicada_secret` (id, or name + environment by id or path), `cicada_secret_provider`
 (id / name), `cicada_secret_mapping` (id / name), `cicada_filesystem_provider` (id / name),
 `cicada_policy` (id / name), `cicada_device` (id), `cicada_key_provider` (id / name),
 `cicada_encryption_key` (id / name),
-`cicada_onboarding_key` (id), `cicada_user` (id / username), `cicada_environment` (id / name),
+`cicada_onboarding_key` (id), `cicada_user` (id / username), `cicada_environment` (id / path / name — `name`
+only finds a root environment),
 `cicada_login_provider` (id / name), `cicada_trusted_issuer` (id / name) and `cicada_environments`.
 
 `cicada_node` with `interpolated = true` is a handy way to render a file with secrets filled in
@@ -147,7 +155,9 @@ data "cicada_node" "env" {
   filesystem   = cicada_filesystem.app.id
   path         = "/app.env"
   interpolated = true
-  environments = ["prod"]
+  # By id or path. A child environment brings its ancestors' secrets
+  # along beneath its own.
+  environments = ["app/prod"]
 }
 ```
 

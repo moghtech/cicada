@@ -538,6 +538,7 @@ pub(super) async fn resolver_guards_suite() {
   let file = node(&fs.id, 1, "guard.txt", NodeKind::File).await;
   let env_granted =
     query::environment::create_environment(CreateEnvironment {
+      parent: None,
       name: String::from("guard-env-granted"),
       description: String::new(),
       encryption_key: Some(key.id.clone()),
@@ -547,6 +548,7 @@ pub(super) async fn resolver_guards_suite() {
     .id;
   let env_other =
     query::environment::create_environment(CreateEnvironment {
+      parent: None,
       name: String::from("guard-env-other"),
       description: String::new(),
       encryption_key: Some(key.id.clone()),
@@ -1017,6 +1019,7 @@ pub(super) async fn resolver_guards_suite() {
   // already, the rest rely on the dispatcher).
   let err =
     query::environment::create_environment(CreateEnvironment {
+      parent: None,
       name: String::from("guard-env-granted"),
       description: String::new(),
       encryption_key: None,

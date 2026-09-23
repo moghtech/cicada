@@ -31,13 +31,13 @@ use crate::db::{
   },
 };
 
-/// Selects the mapping's environment name alongside `*` (as
+/// Selects the mapping's environment path alongside `*` (as
 /// `environment_name`), so records carry it without a second
 /// query. `table` names / aliases the secret_mappings table in the
 /// surrounding query.
 pub(crate) fn environment_name_col(table: &str) -> String {
   format!(
-    "(SELECT name FROM environments e \
+    "(SELECT path FROM environments e \
     WHERE e.id = {table}.environment_id) AS environment_name"
   )
 }

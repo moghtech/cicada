@@ -252,6 +252,7 @@ pub(super) async fn secret_move_rotation_suite() {
   // `/` cannot appear in environment names: they address secrets
   // as `<environment>/<name>` over the Vault compatible api.
   let err = CreateEnvironment {
+    parent: None,
     name: String::from("rot/a"),
     description: String::new(),
     encryption_key: None,
@@ -263,6 +264,7 @@ pub(super) async fn secret_move_rotation_suite() {
 
   let create_env = async |name: &str, key| {
     CreateEnvironment {
+      parent: None,
       name: String::from(name),
       description: String::new(),
       encryption_key: Some(key),
@@ -276,6 +278,7 @@ pub(super) async fn secret_move_rotation_suite() {
 
   // Renames reject `/` the same way.
   let err = UpdateEnvironment {
+    parent: None,
     id: env_a.id.clone(),
     name: Some(String::from("rot/a")),
     description: None,
@@ -360,6 +363,7 @@ pub(super) async fn secret_move_rotation_suite() {
     );
   }
   let rekeyed = UpdateEnvironment {
+    parent: None,
     id: env_c.id.clone(),
     name: None,
     description: None,
@@ -585,6 +589,46 @@ pub(super) async fn fingerprint_suite(
     .unwrap();
   let archived = fp(vec![a.clone()]).await;
   assert_ne!(archived, with_data);
+
+  // Through the resolver, a child's fingerprint covers what it
+  // inherits: a secret written in the parent moves it.
+  use cicada_client::api::read::GetEnvironmentsFingerprint;
+  use mogh_resolver::Resolve as _;
+  let admin = user_client("fp-admin", true, Vec::new()).await;
+  let child =
+    query::environment::create_environment(CreateEnvironment {
+      parent: Some(a_id.clone()),
+      name: String::from("child"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  let child_fp = |client: crate::auth::middleware::Client| async move {
+    GetEnvironmentsFingerprint {
+      environments: vec![String::from("fp-a/child")],
+    }
+    .resolve(&read_args(client))
+    .await
+    .unwrap()
+    .fingerprint
+  };
+  let before = child_fp(admin.clone()).await;
+  assert_eq!(before, child_fp(admin.clone()).await);
+  query::secret::create_secret(query::secret::CreateSecretQuery {
+    name: String::from("FP_INHERITED"),
+    environment: a_id.clone(),
+    description: String::new(),
+  })
+  .await
+  .unwrap();
+  assert_ne!(before, child_fp(admin.clone()).await);
+  query::environment::delete_environment(child.id.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(child.id)
+    .await
+    .unwrap();
 }
 
 /// The env file round trip: `UpdateEnvironmentEnvFile` diffs the
@@ -606,6 +650,7 @@ pub(super) async fn env_file_suite() {
   let key = seeded_memory_key("envfile-key", 71).await;
   let env =
     query::environment::create_environment(CreateEnvironment {
+      parent: None,
       name: String::from("envfile-env"),
       description: String::new(),
       encryption_key: Some(key.id.clone()),
@@ -728,6 +773,93 @@ pub(super) async fn env_file_suite() {
       "The database url".into()
     )]
   );
+
+  // The environment tree: a child's export carries what it
+  // inherits, annotated with where it comes from, unless
+  // `local_only` — which the import round trips use, so a
+  // parent's value never gets copied into the child. A local
+  // secret overrides the inherited one, unannotated.
+  let child =
+    query::environment::create_environment(CreateEnvironment {
+      parent: Some(env.id.clone()),
+      name: String::from("child"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap();
+  let update_child = |env_file: &str, delete_unlisted: bool| {
+    let env_file = String::from(env_file);
+    let id = child.id.clone();
+    let client = admin.clone();
+    async move {
+      UpdateEnvironmentEnvFile {
+        environment: id,
+        env_file,
+        delete_unlisted,
+      }
+      .resolve(&write_args(client))
+      .await
+    }
+  };
+  let export_child = |local_only: bool| {
+    let client = admin.clone();
+    async move {
+      GetEnvironmentEnvFile {
+        environments: vec![String::from("envfile-env/child")],
+        local_only,
+      }
+      .resolve(&read_args(client))
+      .await
+      .unwrap()
+      .env_file
+    }
+  };
+  update_child("CHILD_ONLY=c\n", false).await.unwrap();
+  assert_eq!(
+    entries(&export_child(false).await),
+    [
+      ("CHILD_ONLY".into(), "c".into(), String::new()),
+      (
+        "DB_URL".into(),
+        "postgres://db/app2".into(),
+        "via environment 'envfile-env'\nThe database url".into()
+      ),
+    ]
+  );
+  let local = export_child(true).await;
+  assert_eq!(
+    entries(&local),
+    [("CHILD_ONLY".into(), "c".into(), String::new())]
+  );
+  let res = update_child(&local, true).await.unwrap();
+  assert!(res.created.is_empty() && res.deleted.is_empty());
+  assert_eq!(res.unchanged, ["CHILD_ONLY"]);
+  update_child("CHILD_ONLY=c\nDB_URL=postgres://child\n", false)
+    .await
+    .unwrap();
+  assert_eq!(
+    entries(&export_child(false).await),
+    [
+      ("CHILD_ONLY".into(), "c".into(), String::new()),
+      ("DB_URL".into(), "postgres://child".into(), String::new()),
+    ]
+  );
+  // The parent's own export is untouched by its children.
+  assert_eq!(
+    entries(&export(admin.clone()).await.unwrap().env_file),
+    [(
+      "DB_URL".into(),
+      "postgres://db/app2".into(),
+      "The database url".into()
+    )]
+  );
+  query::environment::delete_environment(child.id.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(child.id.clone())
+    .await
+    .unwrap();
 
   // Refusals.
   let err = update(admin.clone(), "NOT AN ENV LINE\n", false)

@@ -72,6 +72,7 @@ pub(super) async fn pagination_suite() {
   assert_eq!(all.len(), 3);
 
   let envs = query::environment::list_all_environments(
+    None,
     &[String::from("page-env")],
     Page { limit: 1, page: 1 },
     Default::default(),
@@ -118,6 +119,7 @@ pub(super) async fn pagination_suite() {
 
   // The environment term filter matches the same way.
   let searched_envs = query::environment::list_all_environments(
+    None,
     &[String::from("ENV-B")],
     Page::ALL,
     Default::default(),
@@ -266,6 +268,7 @@ pub(super) async fn pagination_suite() {
   );
   assert!(
     query::environment::list_all_environments(
+      None,
       &[],
       page,
       Default::default(),
@@ -1033,12 +1036,17 @@ pub(super) async fn sorting_suite() {
     true,
     |sort, page| {
       Box::pin(async move {
-        query::environment::list_all_environments(&[], page, sort)
-          .await
-          .unwrap()
-          .into_iter()
-          .map(|r| r.id.0)
-          .collect()
+        query::environment::list_all_environments(
+          None,
+          &[],
+          page,
+          sort,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id.0)
+        .collect()
       })
     },
   )

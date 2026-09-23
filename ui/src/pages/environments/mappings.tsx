@@ -104,7 +104,7 @@ const SecretMappingsTable = ({
                 cell: ({ row }) => (
                   <EnvironmentLink
                     id={row.original.environment}
-                    name={row.original.environment_name}
+                    path={row.original.environment_name}
                   />
                 ),
               },

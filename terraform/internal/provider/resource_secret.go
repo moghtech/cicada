@@ -97,13 +97,14 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"environment": schema.StringAttribute{
 				MarkdownDescription: "The environment id (`env_...`) the secret belongs to. Reference a " +
-					"`cicada_environment` resource or data source (names are not accepted here). " +
+					"`cicada_environment` resource or data source (paths are not accepted here). " +
 					"Changing it moves the secret into the other environment in place.",
 				Required: true,
 			},
 			"environment_name": schema.StringAttribute{
-				MarkdownDescription: "The name of the environment the secret belongs to. Read-only; " +
-					"may be null until the next refresh after a create.",
+				MarkdownDescription: "The path of the environment the secret belongs to (`app/prod`: " +
+					"ancestor names joined by `/`). Read-only; may be null until the next refresh after " +
+					"a create, and follows a rename / reparent of the environment on refresh.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{useStateUnlessChanged{deps: []string{"environment"}}},
 			},

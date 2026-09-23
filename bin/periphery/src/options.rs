@@ -244,6 +244,70 @@ fn validate_filesystem_name(name: &str) -> anyhow::Result<&Path> {
   }
 }
 
+/// A configured environment item (an id like `env_01...`, or a
+/// path like `app/prod`) as a relative filesystem path, for the
+/// default mountpoint of an environment mount. The item is sent to
+/// Core verbatim; only when it decides where this device writes
+/// files is it checked here, segment by segment: `..` or an empty
+/// segment would otherwise place the file outside its directory
+/// under the mount root. Core enforces the same leaf name rule
+/// (not empty, not `.` / `..`, no `/` or NUL) on environment
+/// names, so a valid path always passes.
+fn environment_path(item: &str) -> anyhow::Result<PathBuf> {
+  let invalid = || {
+    anyhow!(
+      "Invalid environment {item:?} | it is mounted under <default_mount_root>/{item}, so every segment of the path must be a plain name (not empty, not '.' or '..', no NUL) | set an explicit mount= on this spec to place it elsewhere"
+    )
+  };
+  let mut path = PathBuf::new();
+  for segment in item.split('/') {
+    if segment.is_empty()
+      || segment == "."
+      || segment == ".."
+      || segment.contains('\0')
+    {
+      return Err(invalid());
+    }
+    path.push(segment);
+  }
+  Ok(path)
+}
+
+/// The default mountpoint of an environment mount (no `mount=`).
+/// One environment nests its path as directories: `app/prod` is
+/// written to `<root>/app/prod/.env` (or the directory
+/// `<root>/app/prod` for `kind=dir`), so a child's file sits in a
+/// sub directory next to its parent's `.env`, which no mount owns
+/// (an env file mount's mountpoint is the file). Several environments keep
+/// the `-` joined name of old (`base,prod` → `<root>/base-prod/.env`),
+/// each item's `/` replaced by `-` so the file stays one level
+/// below the root; such mounts are better placed by an explicit
+/// `mount=`. Every item is validated by [environment_path] first.
+fn default_mountpoint(
+  root: &Path,
+  environments: &[String],
+  format: EnvironmentFormat,
+) -> anyhow::Result<PathBuf> {
+  let paths = environments
+    .iter()
+    .map(|environment| environment_path(environment))
+    .collect::<anyhow::Result<Vec<_>>>()?;
+  let dir = match paths.as_slice() {
+    [path] => root.join(path),
+    _ => root.join(
+      environments
+        .iter()
+        .map(|environment| environment.replace('/', "-"))
+        .collect::<Vec<_>>()
+        .join("-"),
+    ),
+  };
+  Ok(match format {
+    EnvironmentFormat::EnvFile => dir.join(".env"),
+    EnvironmentFormat::Dir => dir,
+  })
+}
+
 /// The resolved mountpoint may not be the mount root itself, nor
 /// one of its parents. A mount owns everything at its mountpoint:
 /// a tmpfs filesystem mount prunes what is not in its source, a
@@ -663,9 +727,16 @@ pub struct EnvironmentMountOptions {
   /// Display name for logs: the environments as configured,
   /// joined with `,`.
   pub name: String,
-  /// The environments merged into the mount, each by name or id,
-  /// passed to Core in order: later environments win on secret
-  /// name collisions.
+  /// The environments merged into the mount, each by id or path
+  /// (`app/prod`: a child inherits its ancestors, so one path
+  /// replaces the old `base,prod` stack), passed to Core in order:
+  /// later environments win on secret name collisions.
+  ///
+  /// Without `mount=`, one environment is written under its path
+  /// (`<root>/app/prod/.env`); several keep the `-` joined name
+  /// with `/` replaced (`app/prod,app2/prod` →
+  /// `<root>/app-prod-app2-prod/.env`), so a multi-environment
+  /// mount of paths should set `mount=` explicitly.
   pub environments: Vec<String>,
   /// The layout the secrets are written in.
   pub format: EnvironmentFormat,
@@ -714,12 +785,7 @@ impl EnvironmentMountOptions {
     let local_mountpoint =
       match kv_map.get("mount").or(kv_map.get("local")) {
         Some(mount) => root.join(validate_relative_mount(mount)?),
-        None => match format {
-          EnvironmentFormat::EnvFile => {
-            root.join(format!("{}/.env", environments.join("-")))
-          }
-          EnvironmentFormat::Dir => root.join(environments.join("-")),
-        },
+        None => default_mountpoint(root, &environments, format)?,
       };
     validate_mountpoint(&local_mountpoint, root)?;
 
@@ -745,22 +811,27 @@ impl EnvironmentMountOptions {
   /// a mount refused at the default path can say so.
   pub fn uses_default_mountpoint(&self) -> bool {
     let root = &periphery_config().default_mount_root;
-    let names = self.environments.join("-");
-    let default = match self.format {
-      EnvironmentFormat::EnvFile => {
-        root.join(format!("{names}/.env"))
-      }
-      EnvironmentFormat::Dir => root.join(names),
-    };
-    self.local_mountpoint == default
+    default_mountpoint(root, &self.environments, self.format)
+      .is_ok_and(|default| self.local_mountpoint == default)
   }
 
   /// Where the environment file used to be written before the
   /// default moved into its own directory, for diagnostics only.
-  pub fn legacy_default_mountpoint(&self) -> PathBuf {
-    periphery_config()
-      .default_mount_root
-      .join(format!("{}.env", self.environments.join("-")))
+  /// `None` for an environment path (`app/prod`): that layout
+  /// predates paths, so no such file ever existed.
+  pub fn legacy_default_mountpoint(&self) -> Option<PathBuf> {
+    if self
+      .environments
+      .iter()
+      .any(|environment| environment.contains('/'))
+    {
+      return None;
+    }
+    Some(
+      periphery_config()
+        .default_mount_root
+        .join(format!("{}.env", self.environments.join("-"))),
+    )
   }
 
   /// The mount declaration sent to Core over the websocket.
@@ -1134,8 +1205,80 @@ mod tests {
       EnvironmentMountOptions::parse("base,prod").unwrap();
     assert_eq!(options.local_mountpoint, root.join("base-prod/.env"));
 
+    // One environment path nests as directories.
+    let options =
+      EnvironmentMountOptions::parse("app1/prod").unwrap();
+    assert_eq!(options.environments, vec!["app1/prod".to_string()]);
+    assert_eq!(options.name, "app1/prod");
+    assert_eq!(options.local_mountpoint, root.join("app1/prod/.env"));
+    assert!(options.uses_default_mountpoint());
+    assert_eq!(options.legacy_default_mountpoint(), None);
+    let options =
+      EnvironmentMountOptions::parse("app1/prod|kind=dir").unwrap();
+    assert_eq!(options.local_mountpoint, root.join("app1/prod"));
+    assert!(options.uses_default_mountpoint());
+    // Several keep the joined name, `/` replaced.
+    let options =
+      EnvironmentMountOptions::parse("app1/prod,app2/prod").unwrap();
+    assert_eq!(
+      options.local_mountpoint,
+      root.join("app1-prod-app2-prod/.env")
+    );
+    assert!(options.uses_default_mountpoint());
+    assert_eq!(options.legacy_default_mountpoint(), None);
+    // An id is a single segment.
+    let options =
+      EnvironmentMountOptions::parse("env_01abc").unwrap();
+    assert_eq!(options.local_mountpoint, root.join("env_01abc/.env"));
+    assert_eq!(
+      options.legacy_default_mountpoint(),
+      Some(root.join("env_01abc.env"))
+    );
+    // The legacy layout only ever held plain names.
+    let options =
+      EnvironmentMountOptions::parse("base,prod|mount=x.env")
+        .unwrap();
+    assert!(!options.uses_default_mountpoint());
+    assert_eq!(
+      options.legacy_default_mountpoint(),
+      Some(root.join("base-prod.env"))
+    );
+
     assert!(EnvironmentMountOptions::parse("").is_err());
     assert!(EnvironmentMountOptions::parse("|mount=x.env").is_err());
+  }
+
+  /// An environment item decides the default mountpoint under the
+  /// mount root, so a segment that would leave its directory (or
+  /// name nothing) is refused at parse time. With an explicit
+  /// `mount=` the item only reaches Core, which refuses it there.
+  #[test]
+  fn rejects_environment_items_that_escape_the_root() {
+    for item in ["../x", "a/../b", "a//b", "./a", "a/.", "a\0b"] {
+      let err = EnvironmentMountOptions::parse(item).unwrap_err();
+      assert!(
+        err.to_string().contains(&format!("{item:?}")),
+        "item {item:?}: {err}"
+      );
+      // Also when joined with a valid one.
+      let spec = format!("ok,{item}");
+      let err = EnvironmentMountOptions::parse(&spec).unwrap_err();
+      assert!(
+        err.to_string().contains(&format!("{item:?}")),
+        "spec {spec:?}: {err}"
+      );
+      let spec = format!("{item}|kind=dir");
+      assert!(
+        EnvironmentMountOptions::parse(&spec).is_err(),
+        "spec {spec:?}"
+      );
+    }
+    let options =
+      EnvironmentMountOptions::parse("../x|mount=/tmp/x.env")
+        .unwrap();
+    assert_eq!(options.environments, vec!["../x".to_string()]);
+    assert_eq!(options.local_mountpoint, PathBuf::from("/tmp/x.env"));
+    assert!(!options.uses_default_mountpoint());
   }
 
   #[test]

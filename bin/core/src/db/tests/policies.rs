@@ -424,6 +424,133 @@ pub(super) async fn permissions_suite() {
     err.error
   );
 
+  // The environment tree: a requested environment expands to its
+  // ancestor chain (root first), and grants flow up, never down —
+  // granted the child, the client reads what it inherits; granted
+  // the parent alone, the child stays FORBIDDEN.
+  let tree =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from("perm-tree"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  let tree_prod =
+    query::environment::create_environment(CreateEnvironment {
+      parent: Some(tree.id.clone()),
+      name: String::from("prod"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  let grant = |environments: Vec<EnvironmentId>| {
+    query::policy::update_policy(UpdatePolicy {
+      id: policy.id.clone(),
+      name: None,
+      enabled: None,
+      groups: None,
+      filesystems: None,
+      all_filesystems: None,
+      environments: Some(environments),
+      all_environments: None,
+      filesystem_write: None,
+      secret_write: None,
+    })
+  };
+  let resolved = |interpolation: Interpolation| match interpolation {
+    Interpolation::Enabled { environments } => {
+      environments.into_iter().map(|e| e.0).collect::<Vec<_>>()
+    }
+    other => panic!("expected enabled interpolation, got {other:?}"),
+  };
+  grant(vec![env_a.clone(), tree_prod.id.clone()])
+    .await
+    .unwrap();
+  assert_eq!(
+    resolved(
+      client_interpolation(
+        &user,
+        true,
+        vec![String::from("perm-tree/prod")]
+      )
+      .await
+      .unwrap()
+    ),
+    [tree.id.0.clone(), tree_prod.id.0.clone()]
+  );
+  let err = client_interpolation(
+    &user,
+    true,
+    vec![String::from("perm-tree")],
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  grant(vec![env_a.clone(), tree.id.clone()]).await.unwrap();
+  let err = client_interpolation(
+    &user,
+    true,
+    vec![String::from("perm-tree/prod")],
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert_eq!(
+    resolved(
+      client_interpolation(
+        &user,
+        true,
+        vec![String::from("perm-tree")]
+      )
+      .await
+      .unwrap()
+    ),
+    [tree.id.0.as_str()]
+  );
+  // An ancestor listed explicitly after its descendant is a
+  // no-op; listed before, it stays first (admins, unscoped).
+  assert_eq!(
+    resolved(
+      client_interpolation(
+        &admin,
+        true,
+        vec![
+          String::from("perm-tree/prod"),
+          String::from("perm-tree")
+        ]
+      )
+      .await
+      .unwrap()
+    ),
+    [tree.id.0.clone(), tree_prod.id.0.clone()]
+  );
+  assert_eq!(
+    resolved(
+      client_interpolation(
+        &admin,
+        true,
+        vec![
+          String::from("perm-tree"),
+          String::from("perm-env-a"),
+          String::from("perm-tree/prod")
+        ]
+      )
+      .await
+      .unwrap()
+    ),
+    [tree.id.0.clone(), env_a.0.clone(), tree_prod.id.0.clone()]
+  );
+  grant(vec![env_a.clone()]).await.unwrap();
+  for id in [tree_prod.id, tree.id] {
+    query::environment::delete_environment(id.clone())
+      .await
+      .unwrap();
+    query::environment::delete_environment(id).await.unwrap();
+  }
+
   // The policy-scoped listing returns only granted filesystems;
   // admins get them all.
   let mine = list_filesystems_for_client(

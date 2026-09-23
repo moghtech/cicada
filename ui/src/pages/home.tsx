@@ -295,7 +295,7 @@ function AttentionSection({ isAdmin }: { isAdmin: boolean }) {
           intent: "Warning",
           state: "Rotation incomplete",
           icon: ICONS.Environment,
-          name: env.name,
+          name: env.path ?? env.name,
           path: `/environments/${env.id}`,
           detail: `${unrotated.toLocaleString()} ${unrotated === 1 ? "secret is" : "secrets are"} still encrypted under the previous key. Save the environment's key again to finish.`,
         });

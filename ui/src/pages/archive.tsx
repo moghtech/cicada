@@ -13,7 +13,9 @@ import {
   type WriteAny,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { splitPath } from "@/lib/environment";
 import BatchDelete from "@/components/batch-delete";
+import EnvironmentPath from "@/components/environment-path";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Box, Button, Group, Menu, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
@@ -41,7 +43,8 @@ type ArchivedRow = {
   id: string;
   name: string;
   /** Where the item lives: the filesystem name for nodes, the
-   * environment for secrets, empty for filesystems. */
+   * environment path for secrets, the parent environment's path
+   * for environments (empty for roots), empty for filesystems. */
   location: string;
   /** The archived node itself, to link the location
    * to the parent folder. */
@@ -327,11 +330,14 @@ export default function ArchivePage() {
           }
           case "Environment": {
             const { environment, secrets } = entry.item;
+            const path = environment.path ?? environment.name;
             return {
               type: "Environment",
               id: environment.id,
-              name: environment.name,
-              location: "",
+              name: path,
+              // The parent it restores under (refused while the
+              // parent is archived itself).
+              location: splitPath(path).ancestors.join("/"),
               archived: environment.archived,
               secrets: Number(secrets),
             };
@@ -611,7 +617,11 @@ export default function ArchivePage() {
               return (
                 <Group gap="sm" wrap="nowrap">
                   <Icon size="1rem" />
-                  <Text>{row.original.name}</Text>
+                  {row.original.type === "Environment" ? (
+                    <EnvironmentPath path={row.original.name} />
+                  ) : (
+                    <Text>{row.original.name}</Text>
+                  )}
                 </Group>
               );
             },

@@ -27,6 +27,8 @@ type environmentResource struct{ baseResource }
 type environmentResourceModel struct {
 	Id               types.String `tfsdk:"id"`
 	Name             types.String `tfsdk:"name"`
+	Parent           types.String `tfsdk:"parent"`
+	Path             types.String `tfsdk:"path"`
 	Description      types.String `tfsdk:"description"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
 	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
@@ -37,6 +39,10 @@ type environmentResourceModel struct {
 func (m *environmentResourceModel) fromApi(e *client.Environment) {
 	m.Id = types.StringValue(e.Id)
 	m.Name = types.StringValue(e.Name)
+	// Null for a root. `parent` is optional and not computed, so a
+	// config without one matches the API's null and plans clean.
+	m.Parent = types.StringPointerValue(e.Parent)
+	m.Path = types.StringValue(e.Path)
 	m.Description = types.StringValue(e.Description)
 	m.EncryptionKey = stringPtrValue(e.EncryptionKey)
 	m.UnrotatedSecrets = types.Int64Value(e.UnrotatedSecrets)
@@ -54,10 +60,18 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"what filesystems are to files. The environment holds the environment-wide encryption key " +
 			"(every secret in it encrypts under that key) and the secret mappings its unresolved names " +
 			"fall back to.\n\n" +
-			"Interpolation requests and the Vault compatible API address environments by name, so " +
-			"renaming changes those paths.\n\n" +
+			"Environments form a tree. `parent` nests one under another, and a child inherits its " +
+			"ancestors' secrets beneath its own: a read of `app/prod` sees `app`'s secrets too, so the " +
+			"shared secrets live in the parent and the child holds only what differs. `name` is the leaf " +
+			"name, unique among siblings; the computed `path` (ancestor names joined by `/`, eg. " +
+			"`app/prod`) is how interpolation requests, the Vault compatible API and the data sources " +
+			"address the environment. Renaming or reparenting happens in place (no replacement) and " +
+			"changes the paths of the whole subtree.\n\n" +
 			"A destroy archives an active environment (restorable in the Cicada UI); destroying it again " +
-			"deletes it permanently along with its secrets and mappings.",
+			"deletes it permanently along with its secrets and mappings. Cicada refuses (409) to archive " +
+			"an environment that still has active children, and to delete one permanently while any " +
+			"child remains; the destroy fails and the resource stays in state, so destroy the children " +
+			"first (children referencing this resource's `id` are ordered first by Terraform anyway).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The environment id (`env_...`).",
@@ -65,8 +79,30 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the environment. Must be unique.",
-				Required:            true,
+				MarkdownDescription: "The leaf name of the environment: unique among the environments " +
+					"sharing its `parent`, not globally. With the parent's path it makes up `path`, so " +
+					"renaming changes the paths of the environment and its whole subtree, in place.",
+				Required: true,
+			},
+			"parent": schema.StringAttribute{
+				MarkdownDescription: "The parent environment id (`env_...`), typically " +
+					"`cicada_environment.<parent>.id`; omit it for a root environment. The child inherits " +
+					"the parent's secrets (and what the parent inherits) beneath its own and lives at " +
+					"`<parent path>/<name>`. Changing it reparents the environment in place, moving its " +
+					"whole subtree; removing it moves the environment back to the root. The API also " +
+					"accepts a path here, but the id is what Cicada reports back, so a path would diff on " +
+					"every plan.",
+				Optional: true,
+			},
+			"path": schema.StringAttribute{
+				MarkdownDescription: "The environment's path: its ancestors' names and its own joined by " +
+					"`/`, root first (`app/prod`); a root's path is its name. Read-only, derived from " +
+					"`name` and `parent`. Interpolation requests (`cicada_node` with `environments`), the " +
+					"`cicada_secret` / `cicada_environment` data sources and the Vault compatible API " +
+					"address environments by path. Renaming or moving an ancestor changes it too, which " +
+					"state picks up on the next refresh.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{useStateUnlessChanged{deps: []string{"name", "parent"}}},
 			},
 			"description": schema.StringAttribute{
 				MarkdownDescription: "An optional description.",
@@ -103,6 +139,7 @@ func (r *environmentResource) Create(ctx context.Context, req resource.CreateReq
 	}
 	body := map[string]any{
 		"name":           plan.Name.ValueString(),
+		"parent":         optString(plan.Parent),
 		"description":    plan.Description.ValueString(),
 		"encryption_key": optString(plan.EncryptionKey),
 	}
@@ -143,6 +180,12 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 	if !plan.Name.Equal(state.Name) {
 		body["name"] = plan.Name.ValueString()
 	}
+	// A parent change reparents the environment, subtree along. A
+	// parent dropped from the config (null) goes as "", which the
+	// API takes as "move to the root"; ValueString is "" for null.
+	if !plan.Parent.Equal(state.Parent) {
+		body["parent"] = plan.Parent.ValueString()
+	}
 	if !plan.Description.Equal(state.Description) {
 		body["description"] = plan.Description.ValueString()
 	}
@@ -166,6 +209,10 @@ func (r *environmentResource) Update(ctx context.Context, req resource.UpdateReq
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 }
 
+// Delete archives (then, on a second destroy, permanently deletes)
+// the environment. Core refuses (409) while children remain; the
+// error surfaces as is and, since Delete reports an error, the
+// framework keeps the resource in state.
 func (r *environmentResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
 	r.deleteByID(ctx, req, "DeleteEnvironment", "environment", &res.Diagnostics)
 }

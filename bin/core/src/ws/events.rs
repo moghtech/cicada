@@ -135,6 +135,15 @@ pub async fn change_events(
     // devices subscribed by (unresolved) name hold a wildcard
     // interest, so a coarse event reaches them.
     CreateEnvironment(_) => coarse_environments(),
+    // A rename or reparent re-addresses the whole subtree, whose
+    // mounts must resync (computed pre-resolve, so it is the
+    // subtree as it was); anything else concerns the environment
+    // alone.
+    UpdateEnvironment(r)
+      if r.name.is_some() || r.parent.is_some() =>
+    {
+      environment_subtree_events(&r.id).await
+    }
     UpdateEnvironment(r) => environment_events(vec![r.id.clone()]),
     DeleteEnvironment(r) => environment_events(vec![r.id.clone()]),
     RestoreEnvironment(r) => environment_events(vec![r.id.clone()]),
@@ -321,18 +330,47 @@ async fn filesystem_ref_event(
   }
 }
 
-/// Resolves an environment reference (id or name) to its event.
+/// Resolves an environment reference (id or path) to its event.
 /// Like [filesystem_ref_event]: an unknown reference produces
 /// nothing (the write fails on it too), a transient lookup error
 /// falls back to the coarse event.
 async fn environment_ref_event(
-  id_or_name: String,
+  id_or_path: String,
 ) -> Vec<ChangeEvent> {
-  match crate::db::query::environment::get_environment(&id_or_name)
+  match crate::db::query::environment::get_environment(&id_or_path)
     .await
   {
     Ok(environment) => environment_events(vec![environment.id]),
     Err(e) if e.status == StatusCode::NOT_FOUND => Vec::new(),
+    Err(e) => {
+      debug!("{:#}", e.error);
+      coarse_environments()
+    }
+  }
+}
+
+/// The events of an environment and every environment below it
+/// (a change of its name or parent moves them all). A lookup
+/// error falls back to the coarse event.
+async fn environment_subtree_events(
+  id: &EnvironmentId,
+) -> Vec<ChangeEvent> {
+  use cicada_client::entities::typeid::ResourceId as _;
+  let Ok(uuid) = crate::db::sql::id_uuid(id) else {
+    return Vec::new();
+  };
+  match crate::db::query::environment::descendant_ids(pool(), uuid)
+    .await
+  {
+    Ok(descendants) => environment_events(
+      std::iter::once(id.clone())
+        .chain(
+          descendants
+            .into_iter()
+            .map(|id| EnvironmentId::from_u128(id.as_u128())),
+        )
+        .collect(),
+    ),
     Err(e) => {
       debug!("{:#}", e.error);
       coarse_environments()

@@ -39,10 +39,22 @@ resource "cicada_node" "env" {
   data       = "DB_PASSWORD={{DB_PASSWORD}}\n"
 }
 
+# Environments form a tree, addressed by path (`tf-app/tf-prod`). A
+# child inherits its ancestors' secrets beneath its own: a read of
+# `tf-app/tf-prod` sees `tf-app`'s secrets too, so the shared ones
+# live in the parent and the child holds only what differs.
+resource "cicada_environment" "app" {
+  name        = "tf-app"
+  description = "managed by tofu"
+}
+
 # The environment holds the environment-wide encryption key: every
-# secret in it encrypts under that key.
+# secret in it encrypts under that key. `parent` takes the parent's
+# id; `name` is the leaf, unique among siblings. Renaming or
+# reparenting moves the whole subtree in place.
 resource "cicada_environment" "prod" {
   name           = "tf-prod"
+  parent         = cicada_environment.app.id
   description    = "managed by tofu"
   encryption_key = cicada_encryption_key.dev.id
 }
@@ -239,14 +251,21 @@ data "cicada_node" "env_interpolated" {
   filesystem   = cicada_filesystem.app.id
   path         = "/config/app.env"
   interpolated = true
-  environments = [cicada_environment.prod.name]
+  # By id or path. The child's read layers tf-app's secrets beneath
+  # its own.
+  environments = [cicada_environment.prod.path]
   depends_on   = [cicada_node.env, cicada_secret.db_password]
 }
 
 data "cicada_secret" "by_name" {
   name        = "DB_PASSWORD"
-  environment = cicada_environment.prod.id # id or name both work
+  environment = cicada_environment.prod.id # id or path both work
   depends_on  = [cicada_secret.db_password]
+}
+
+# By path; `name` alone only finds a root environment.
+data "cicada_environment" "by_path" {
+  path = cicada_environment.prod.path
 }
 
 data "cicada_policy" "by_name" {
@@ -279,7 +298,9 @@ output "interpolated_env" {
 }
 output "fs_lookup" { value = data.cicada_filesystem.by_name.id }
 output "env_inode" { value = cicada_node.env.inode }
-output "environments" { value = data.cicada_environments.all.environments[*].name }
+output "environment_path" { value = cicada_environment.prod.path }
+output "environment_parent" { value = data.cicada_environment.by_path.parent }
+output "environments" { value = data.cicada_environments.all.environments[*].path }
 output "policy_groups" { value = data.cicada_policy.by_name.groups }
 output "policy_filesystem_names" { value = data.cicada_policy.by_name.filesystem_names }
 output "user_admin" { value = data.cicada_user.by_name.admin }

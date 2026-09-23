@@ -510,6 +510,19 @@ fn sleep_unless_shutdown_or_connected(duration: Duration) -> bool {
   crate::should_shutdown()
 }
 
+/// Whether a mount at `mountpoint` sits inside (or exactly at) the
+/// mountpoint `other` of another mount, which would put its files
+/// under that mount's control: a tmpfs filesystem and a secret
+/// directory both prune everything in their directory. The check
+/// is component-wise, and the mountpoint of an env file mount is
+/// the file itself, so the default files of an environment and its
+/// child (`<root>/app/.env` and `<root>/app/prod/.env`) do not
+/// nest, while a directory mount at `<root>/app` (a filesystem
+/// named `app`, or `app|kind=dir`) does contain the child's file.
+fn nests(mountpoint: &Path, other: &Path) -> bool {
+  mountpoint.starts_with(other)
+}
+
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// A mount that stays up at least this long is considered healthy,
@@ -566,7 +579,7 @@ pub async fn mounts() -> anyhow::Result<()> {
     if let Some((_, other)) =
       mounts.iter().enumerate().find(|(other_i, other)| {
         *other_i != i
-          && mount.mountpoint().starts_with(other.mountpoint())
+          && nests(mount.mountpoint(), other.mountpoint())
           && (mount.mountpoint() != other.mountpoint()
             || *other_i < i)
       })
@@ -585,12 +598,13 @@ pub async fn mounts() -> anyhow::Result<()> {
         && options.format
           == crate::options::EnvironmentFormat::EnvFile
         && options.uses_default_mountpoint()
+        && let Some(legacy) = options.legacy_default_mountpoint()
       {
         error!(
           "The default path of {} is {:?}; it used to be {:?} | set an explicit mount= on this spec to place it elsewhere",
           mount.label(),
           mount.mountpoint(),
-          options.legacy_default_mountpoint(),
+          legacy,
         );
       }
       // Nothing will ever appear at this mountpoint, so it counts
@@ -845,6 +859,32 @@ mod tests {
     );
 
     std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  /// The default env file of an environment and of its child sit
+  /// in nested directories, but the mountpoints are the files, so
+  /// neither contains the other. A directory mount does contain
+  /// what is written below it.
+  #[test]
+  fn sibling_env_file_defaults_do_not_nest() {
+    let root = Path::new("/run/cicada");
+    let parent_file = root.join("app1/.env");
+    let child_file = root.join("app1/prod/.env");
+    assert!(!nests(&parent_file, &child_file));
+    assert!(!nests(&child_file, &parent_file));
+
+    // A filesystem named app1, or app1|kind=dir.
+    let parent_dir = root.join("app1");
+    assert!(nests(&child_file, &parent_dir));
+    assert!(nests(&parent_file, &parent_dir));
+    assert!(!nests(&parent_dir, &child_file));
+
+    // Duplicates nest too; the caller keeps the earlier one.
+    assert!(nests(&child_file, &child_file));
+    assert!(nests(&parent_dir, &parent_dir));
+
+    // Component-wise, not a string prefix.
+    assert!(!nests(&root.join("app10/.env"), &root.join("app1")));
   }
 
   #[test]

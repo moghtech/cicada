@@ -45,6 +45,7 @@ mod cidr;
 mod devices;
 mod encryption;
 mod encryption_keys;
+mod environments;
 mod filesystem_providers;
 mod guards;
 mod key_providers;
@@ -68,6 +69,7 @@ use cidr::*;
 use devices::*;
 use encryption::*;
 use encryption_keys::*;
+use environments::*;
 use filesystem_providers::*;
 use guards::*;
 use key_providers::*;
@@ -92,16 +94,30 @@ fn encrypted_data(tag: &str) -> EncryptedData {
   }
 }
 
+/// The active environment at the path, if any: `get_environment`
+/// with its 404 folded into `None`.
+pub(crate) async fn find_environment_by_path(
+  path: &str,
+) -> mogh_error::Result<
+  Option<cicada_client::entities::environment::EnvironmentRecord>,
+> {
+  match query::environment::get_environment(path).await {
+    Ok(environment) => Ok(Some(environment)),
+    Err(e) if e.status == mogh_error::StatusCode::NOT_FOUND => {
+      Ok(None)
+    }
+    Err(e) => Err(e),
+  }
+}
+
 /// The active environment with the name, created on first use —
 /// secrets and mappings reference environments by id.
 async fn environment(name: &str) -> EnvironmentId {
-  match query::environment::find_environment_by_name(name)
-    .await
-    .unwrap()
-  {
+  match find_environment_by_path(name).await.unwrap() {
     Some(environment) => environment.id,
     None => {
       query::environment::create_environment(CreateEnvironment {
+        parent: None,
         name: String::from(name),
         description: String::new(),
         encryption_key: None,
@@ -331,6 +347,7 @@ async fn full_db_suite(pool: PgPool) {
   encryption_key_usage_suite(&encryption_key).await;
   filesystem_key_rotation_suite(&encryption_key).await;
   environments_suite(&encryption_key).await;
+  environment_tree_suite().await;
   devices_suite().await;
   device_keys_suite().await;
   device_key_expiry_suite().await;

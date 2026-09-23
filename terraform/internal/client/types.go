@@ -250,8 +250,17 @@ type User struct {
 }
 
 type Environment struct {
-	Id            string  `json:"id"`
-	Name          string  `json:"name"`
+	Id string `json:"id"`
+	// The leaf name, unique among the environments sharing a parent.
+	Name string `json:"name"`
+	// The parent environment id, nil for a root. A child inherits
+	// its ancestors' secrets beneath its own.
+	Parent *string `json:"parent"`
+	// The ancestors' names and its own joined by `/`, root first
+	// (`app/prod`); a root's path is its name. Derived: renaming or
+	// reparenting rewrites the whole subtree's paths. Environments
+	// are addressed by id or path everywhere.
+	Path          string  `json:"path"`
 	Description   string  `json:"description"`
 	EncryptionKey *string `json:"encryption_key"`
 	// Secrets still encrypted under a key other than EncryptionKey:

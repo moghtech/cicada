@@ -538,6 +538,8 @@ pub fn environment_record(
   Ok(EnvironmentRecord {
     id: get_id::<EnvironmentId>(r, "id")?,
     name: r.try_get("name")?,
+    parent: get_opt_id::<EnvironmentId>(r, "parent")?,
+    path: r.try_get("path")?,
     description: r.try_get("description")?,
     encryption_key: get_opt_id::<EncryptionKeyId>(
       r,

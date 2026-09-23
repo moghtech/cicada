@@ -12,7 +12,7 @@ services:
       # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
     environment:
       CICADA_ADDRESS: https://cicada.example.com
-      CICADA_FILESYSTEMS: "my-filesystem|envs=base,prod|uid=1000"
+      CICADA_FILESYSTEMS: "my-filesystem|env=app/prod|uid=1000"
       CICADA_ONBOARDING_KEY: my-onboarding-key
       CICADA_DEVICE_NAME: my-device-name
       ## Single-use key from the device page, for when the device key

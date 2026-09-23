@@ -255,14 +255,19 @@ where
 
 /// Resolves the interpolation settings on a request into the
 /// [Interpolation] to decrypt nodes with: the requested
-/// environment names resolve to active environment ids (request
-/// order kept), and the client must be granted every requested
-/// environment by policy.
+/// environment paths resolve to active environment ids (request
+/// order kept), the client must be granted every requested
+/// environment by policy, and each is then expanded to its
+/// ancestor chain (root first, see
+/// [crate::db::query::environment::expand_ids_with_ancestors]) so
+/// a child inherits its parents beneath its own secrets.
 ///
-/// The check only applies when interpolating. For clients granted
-/// every environment (admins, `all_environments`), names with no
-/// active environment simply resolve to nothing; for other clients
-/// they are denied (no policy can grant them).
+/// The check only applies when interpolating, and to the
+/// *requested* environments: grants flow up (a client granted
+/// `app/prod` reads what it inherits from `app`), never down. For
+/// clients granted every environment (admins, `all_environments`),
+/// paths with no active environment simply resolve to nothing; for
+/// other clients they are denied (no policy can grant them).
 pub async fn client_interpolation(
   client: &Client,
   interpolated: bool,
@@ -276,21 +281,24 @@ pub async fn client_interpolation(
       environments: Vec::new(),
     });
   }
-  let by_name: HashMap<String, EnvironmentId> =
-    crate::db::query::environment::resolve_environment_names(
+  let by_path: HashMap<String, EnvironmentId> =
+    crate::db::query::environment::resolve_environment_paths(
       &environments,
     )
     .await?
     .into_iter()
-    .map(|environment| (environment.name, environment.id))
+    .map(|environment| (environment.path, environment.id))
     .collect();
+  let lookup = |path: &String| {
+    by_path.get(crate::db::query::environment::normalize_path(path))
+  };
 
   // Unscoped (admin / `all_environments`) clients skip the check.
   if let Some(allowed) = client_secret_access(client).await?.read {
     let denied = environments
       .iter()
-      .filter(|name| {
-        !by_name.get(*name).is_some_and(|id| allowed.contains(&id.0))
+      .filter(|path| {
+        !lookup(path).is_some_and(|id| allowed.contains(&id.0))
       })
       .cloned()
       .collect::<Vec<_>>();
@@ -305,11 +313,16 @@ pub async fn client_interpolation(
     }
   }
 
+  let requested = environments
+    .iter()
+    .filter_map(|path| lookup(path).cloned())
+    .collect::<Vec<_>>();
   Ok(Interpolation::Enabled {
-    environments: environments
-      .iter()
-      .filter_map(|name| by_name.get(name).cloned())
-      .collect(),
+    environments:
+      crate::db::query::environment::expand_ids_with_ancestors(
+        &requested,
+      )
+      .await?,
   })
 }
 

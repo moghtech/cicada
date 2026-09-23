@@ -8,7 +8,7 @@ use cicada_client::{
   },
 };
 use mogh_error::{
-  AddStatusCode, StatusCode,
+  AddStatusCode, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use sqlx::{Postgres, Transaction};
@@ -28,7 +28,7 @@ use crate::db::{
   },
 };
 
-/// Selects the secret's environment name alongside `*` (as
+/// Selects the secret's environment path alongside `*` (as
 /// `environment_name`), so records carry it without a second
 /// query. `table` names / aliases the secrets table in the
 /// surrounding query. Works in RETURNING clauses too. Required by
@@ -37,7 +37,7 @@ use crate::db::{
 /// has the same shape as a Get.
 pub(crate) fn environment_name_col(table: &str) -> String {
   format!(
-    "(SELECT name FROM environments e \
+    "(SELECT path FROM environments e \
     WHERE e.id = {table}.environment) AS environment_name"
   )
 }
@@ -58,7 +58,7 @@ impl SortWhitelist for SecretSortBy {
         natural_desc: false,
       },
       SecretSortBy::Environment => SortKeys {
-        keys: &["LOWER(e.name)", "e.name"],
+        keys: &["LOWER(e.path)", "e.path"],
         tiebreak: &["LOWER(secrets.name)", "secrets.name"],
         natural_desc: false,
       },
@@ -101,7 +101,7 @@ pub async fn list_secrets(
   };
   bind_terms(
     query_dyn(format!(
-      "SELECT {SECRET_LIST_COLS}, e.name AS environment_name
+      "SELECT {SECRET_LIST_COLS}, e.path AS environment_name
        FROM secrets
        JOIN environments e ON e.id = secrets.environment
        WHERE secrets.archived IS NULL
@@ -209,19 +209,22 @@ pub async fn get_secret(
 }
 
 /// Find an active secret by name and environment (the environment
-/// referenced by id or name, active only).
+/// referenced by id or path, active only). Local to the
+/// environment: an inherited secret is not found here.
 pub async fn find_secret(
   body: &FindSecret,
 ) -> mogh_error::Result<SecretRecord> {
   sqlx::query(
-    "SELECT s.*, e.name AS environment_name FROM secrets s
+    "SELECT s.*, e.path AS environment_name FROM secrets s
      JOIN environments e ON e.id = s.environment
-     WHERE s.name = $1 AND (e.id = $2 OR e.name = $3)
+     WHERE s.name = $1 AND (e.id = $2 OR e.path = $3)
        AND s.archived IS NULL AND e.archived IS NULL",
   )
   .bind(&body.name)
   .bind(maybe_id::<EnvironmentId>(&body.environment))
-  .bind(&body.environment)
+  .bind(crate::db::query::environment::normalize_path(
+    &body.environment,
+  ))
   .fetch_optional(pool())
   .await
   .context("Failed to query database")?
@@ -516,6 +519,15 @@ pub async fn restore_secret_on(
     &secret.name,
   )
   .await?;
+  // A child environment may have taken the name (as a folder)
+  // while the secret sat archived: the same rule as on create, as
+  // a conflict.
+  ensure_no_child_environment_collision(
+    &secret.environment,
+    &[&name],
+  )
+  .await
+  .map_err(|e| e.error.status_code(StatusCode::CONFLICT))?;
 
   let restored = query_dyn(format!(
     "UPDATE secrets SET archived = NULL, name = $2
@@ -534,8 +546,131 @@ pub async fn restore_secret_on(
 
 // The by-(environment, name) lookups below serve the Vault
 // compatible API (`api/vault`), which resolves the path's
-// environment segment to the environment row first and
-// distinguishes active from archived secrets.
+// environment prefix to the environment row first and
+// distinguishes active from archived secrets. The `_in_chain`
+// variants serve its reads through the environment's ancestor
+// chain (root first): the nearest environment holding the name
+// wins, like interpolation.
+
+/// A secret named `<name>` or `<name>/...` would be shadowed over
+/// the Vault compatible API (which resolves the longest
+/// environment path first, so `<environment>/<name>...` would
+/// address the child) by a child environment named `<name>`, so
+/// the two may not coexist: refuses (400) any of `names` whose
+/// first `/` segment (the whole name, without one) is an active
+/// child of the environment. The same rule from the environment's
+/// side lives in query::environment.
+pub async fn ensure_no_child_environment_collision(
+  environment: &EnvironmentId,
+  names: &[&str],
+) -> mogh_error::Result<()> {
+  let folders = names
+    .iter()
+    .filter_map(|name| name.split('/').next())
+    .filter(|folder| !folder.is_empty())
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+  if folders.is_empty() {
+    return Ok(());
+  }
+  let taken: Vec<String> = sqlx::query_scalar(
+    "SELECT name FROM environments
+     WHERE parent = $1 AND archived IS NULL AND name = ANY($2)",
+  )
+  .bind(id_uuid(environment)?)
+  .bind(folders)
+  .fetch_all(pool())
+  .await
+  .context(
+    "Failed to check secret names against child environments",
+  )?;
+  if let Some(folder) = taken.first() {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Secret names '{folder}' and '{folder}/...' collide with the \
+        child environment '{folder}', which would shadow them over \
+        the Vault compatible api. Rename the environment or the \
+        secret."
+      ))
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
+/// The active secret named `name` nearest the end of the ancestor
+/// `chain` (root first), if any: the value a read of the last
+/// environment serves.
+pub async fn find_active_secret_in_chain(
+  chain: &[EnvironmentId],
+  name: &str,
+) -> mogh_error::Result<Option<SecretRecord>> {
+  query_dyn(format!(
+    "SELECT {} FROM secrets
+     WHERE environment = ANY($1) AND name = $2 AND archived IS NULL
+     ORDER BY array_position($1, environment) DESC
+     LIMIT 1",
+    record_cols(),
+  ))
+  .bind(ids_uuid(chain)?)
+  .bind(name.to_string())
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for secret")?
+  .as_ref()
+  .map(secret_record)
+  .transpose()
+}
+
+/// [find_secret_any] through the ancestor chain: an active secret
+/// anywhere in the chain (the nearest) beats an archived one, and
+/// among archived ones the nearest, most recently archived wins.
+pub async fn find_secret_any_in_chain(
+  chain: &[EnvironmentId],
+  name: &str,
+) -> mogh_error::Result<Option<SecretRecord>> {
+  query_dyn(format!(
+    "SELECT {} FROM secrets
+     WHERE environment = ANY($1) AND name = $2
+     ORDER BY archived IS NOT NULL,
+       array_position($1, environment) DESC, archived DESC
+     LIMIT 1",
+    record_cols(),
+  ))
+  .bind(ids_uuid(chain)?)
+  .bind(name.to_string())
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for secret")?
+  .as_ref()
+  .map(secret_record)
+  .transpose()
+}
+
+/// The effective active secrets of the last environment in the
+/// ancestor `chain` (root first): per name, the nearest
+/// environment's. With data envelopes, for the Vault Map mode
+/// environment read.
+pub async fn list_effective_secrets(
+  chain: &[EnvironmentId],
+) -> mogh_error::Result<Vec<SecretRecord>> {
+  query_dyn(format!(
+    "SELECT * FROM (
+       SELECT DISTINCT ON (name) {} FROM secrets
+       WHERE environment = ANY($1) AND archived IS NULL
+       ORDER BY name, array_position($1, environment) DESC
+     ) effective
+     ORDER BY LOWER(name), name",
+    record_cols(),
+  ))
+  .bind(ids_uuid(chain)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query database for secrets")?
+  .iter()
+  .map(secret_record)
+  .collect()
+}
 
 /// The active secret at (environment, name), if any.
 pub async fn find_active_secret(

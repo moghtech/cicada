@@ -211,6 +211,7 @@ pub(super) async fn batch_restore_suite() {
   // Environments: admin only.
   let env =
     query::environment::create_environment(CreateEnvironment {
+      parent: None,
       name: String::from("batch-restore-env"),
       description: String::new(),
       encryption_key: None,
@@ -700,6 +701,7 @@ pub(super) async fn environments_suite(
 
   let env =
     query::environment::create_environment(CreateEnvironment {
+      parent: None,
       name: String::from("env-suite"),
       description: String::from("environment suite"),
       encryption_key: None,
@@ -708,6 +710,7 @@ pub(super) async fn environments_suite(
     .unwrap();
   let duplicate =
     query::environment::create_environment(CreateEnvironment {
+      parent: None,
       name: String::from("env-suite"),
       description: String::new(),
       encryption_key: None,
@@ -767,6 +770,7 @@ pub(super) async fn environments_suite(
   );
   // Adopting the key clears the count.
   query::environment::update_environment(&UpdateEnvironment {
+    parent: None,
     id: env.id.clone(),
     name: None,
     description: None,
@@ -790,7 +794,7 @@ pub(super) async fn environments_suite(
       .unwrap();
   assert!(archived.archived.is_some());
   assert!(
-    query::environment::find_environment_by_name("env-suite")
+    crate::db::tests::find_environment_by_path("env-suite")
       .await
       .unwrap()
       .is_none()
@@ -821,6 +825,7 @@ pub(super) async fn environments_suite(
   // renames.
   let usurper =
     query::environment::create_environment(CreateEnvironment {
+      parent: None,
       name: String::from("env-suite"),
       description: String::new(),
       encryption_key: None,
@@ -928,6 +933,7 @@ pub(super) async fn batch_restore_families_suite() {
   let key = seeded_memory_key("brf-key", 31).await;
   let env =
     query::environment::create_environment(CreateEnvironment {
+      parent: None,
       name: String::from("brf-env"),
       description: String::new(),
       encryption_key: Some(key.id.clone()),
@@ -1862,7 +1868,7 @@ pub(super) async fn batch_delete_suite() {
     .unwrap();
   assert_eq!(purged.len(), 2);
   assert!(
-    query::environment::find_environment_by_name("bd-env1")
+    crate::db::tests::find_environment_by_path("bd-env1")
       .await
       .unwrap()
       .is_none()

@@ -6,19 +6,31 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Button, Group } from "@mantine/core";
+import { splitPath } from "@/lib/environment";
+import { Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
-import { EntityHeader, EntityPage, PageGuard, Section } from "mogh_ui";
+import {
+  EntityHeader,
+  EntityPage,
+  PageBreadcrumbs,
+  PageGuard,
+  Section,
+} from "mogh_ui";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import ResourceSelector from "@/components/resource-selector";
-import ResourceLink from "@/components/resource-link";
+import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
+import EnvironmentPath from "@/components/environment-path";
 import InfoRow from "@/components/info-row";
 import LogsSection from "@/components/logs-table";
 import SecretsTable from "@/pages/environments/secrets";
 import SecretMappingsTable from "@/pages/environments/mappings";
 import { useState } from "react";
+
+/** The environment's path (a root's path is its name). */
+const pathOf = (environment: Types.EnvironmentRecord) =>
+  environment.path ?? environment.name;
 
 export default function EnvironmentPage() {
   const { environment: _environment } = useParams() as {
@@ -34,10 +46,20 @@ export default function EnvironmentPage() {
     environment: _environment,
   });
 
-  useSetTitle(environment ? environment.name + " | Environment" : undefined);
+  const path = environment ? pathOf(environment) : undefined;
+  useSetTitle(path ? path + " | Environment" : undefined);
+  const ancestors = path ? splitPath(path).ancestors : [];
 
   const invalidate = () =>
-    inv(["ListEnvironments"], ["GetEnvironment"], ["ListSecrets"]);
+    inv(
+      ["ListEnvironments"],
+      ["GetEnvironment"],
+      ["ListSecrets"],
+      // A rename or move changes the paths the derived
+      // `environment_name(s)` strings of these carry.
+      ["ListSecretMappings"],
+      ["ListPolicies"],
+    );
 
   const { mutateAsync: updateEnvironment, isPending: updatePending } = useWrite(
     "UpdateEnvironment",
@@ -75,12 +97,42 @@ export default function EnvironmentPage() {
     >
       {environment && (
         <EntityPage
-          title={environment.name}
+          title={pathOf(environment)}
           backTo="/environments?tab=environments"
+          breadcrumbs={
+            ancestors.length > 0 && (
+              <PageBreadcrumbs
+                items={[
+                  ...ancestors.map((name, i) => ({
+                    label: name,
+                    // Only the direct parent is linked: its id is on
+                    // the record, the ancestors above it are known
+                    // by name only.
+                    to:
+                      i === ancestors.length - 1 && environment.parent
+                        ? `/environments/${environment.parent}`
+                        : undefined,
+                  })),
+                  { label: environment.name },
+                ]}
+              />
+            )
+          }
         >
           <EntityHeader
+            // The leaf name: it is what a rename edits (Core refuses
+            // a `/` in a name). The full path is the status line.
             name={environment.name}
             state="Environment"
+            status={
+              environment.parent ? (
+                <EnvironmentPath
+                  path={pathOf(environment)}
+                  tt="none"
+                  c="var(--mantine-color-text)"
+                />
+              ) : undefined
+            }
             icon={ICONS.Environment}
             intent={unrotated > 0 ? "Critical" : "Good"}
             onRename={
@@ -93,8 +145,8 @@ export default function EnvironmentPage() {
               isAdmin && (
                 <ConfirmDelete
                   entityType="Environment"
-                  name={environment.name}
-                  note="The environment moves to the Archive, where it can be restored or permanently deleted. While archived it stops resolving; its secrets stay put."
+                  name={pathOf(environment)}
+                  note="The environment moves to the Archive, where it can be restored or permanently deleted. While archived it stops resolving; its secrets stay put. Deleting is refused while the environment has active child environments: archive or move them first."
                   onConfirm={async () =>
                     deleteEnvironment({ id: environment.id })
                   }
@@ -123,6 +175,8 @@ export default function EnvironmentPage() {
             <SecretMappingsTable environment={environment.id} />
           </Section>
 
+          <ChildrenSection environment={environment} />
+
           <Config
             environment={environment}
             editable={isAdmin}
@@ -139,8 +193,44 @@ export default function EnvironmentPage() {
   );
 }
 
-/** The environment-wide configuration: the encryption key every
- * secret in the environment encrypts under, and the description. */
+/** The environments nested directly under this one. */
+function ChildrenSection({
+  environment,
+}: {
+  environment: Types.EnvironmentRecord;
+}) {
+  const { data, isPending } = useRead("ListEnvironments", {
+    parent: environment.id,
+    limit: 0,
+  });
+  return (
+    <Section
+      title="Children"
+      icon={<ICONS.Environment size="1.3rem" />}
+      description={`Environments nested under this one, at ${pathOf(environment)}/<name>. A child inherits this environment's secrets and mappings beneath its own.`}
+      mt="md"
+      isPending={isPending}
+    >
+      {data?.length ? (
+        <Group gap="md">
+          {data.map((child) => (
+            <EnvironmentLink
+              key={child.id}
+              id={child.id}
+              path={pathOf(child)}
+            />
+          ))}
+        </Group>
+      ) : (
+        <Text c="dimmed">No child environments.</Text>
+      )}
+    </Section>
+  );
+}
+
+/** The environment-wide configuration: the parent the environment
+ * inherits from, and the encryption key every secret in the
+ * environment encrypts under. */
 function Config({
   environment,
   editable,
@@ -150,75 +240,114 @@ function Config({
   environment: Types.EnvironmentRecord;
   editable: boolean;
   onSave: (update: {
+    parent?: string;
     description?: string;
     encryption_key?: string;
   }) => Promise<unknown>;
   saving: boolean;
 }) {
+  const [newParent, setNewParent] = useState<string>();
   const [newKey, setNewKey] = useState<string>();
   const unrotated = Number(environment.unrotated_secrets ?? 0);
+  // The root is `""`, on the record (no parent) as in the update
+  // (move to the root).
+  const currentParent = environment.parent ?? "";
+  const parentChanged = newParent !== undefined && newParent !== currentParent;
   return (
     <Section
-      title="Encryption Key"
-      icon={<ICONS.EncryptionKey size="1.3rem" />}
-      description="Every local secret in the environment encrypts under this key. Changing it rotates all secrets onto the new key."
+      title="Configuration"
+      icon={<ICONS.Config size="1.3rem" />}
+      description="The parent environment this one inherits from (moving it moves its whole subtree, and changes every path in it), and the encryption key every local secret encrypts under (changing it rotates all secrets onto the new key)."
     >
-      <Group align="end" gap="md" wrap="wrap">
-        {editable ? (
-          <Group>
-            <ResourceSelector
-              type="EncryptionKey"
-              selected={newKey ?? environment.encryption_key}
-              onSelect={setNewKey}
-              targetProps={{
-                w: { base: "100%", xs: 260 },
-                loading: saving,
-              }}
-            />
-            <Button
-              leftSection={<ICONS.Save size="1rem" />}
-              disabled={!newKey || newKey === environment.encryption_key}
-              onClick={() =>
-                newKey &&
-                newKey !== environment.encryption_key &&
-                onSave({ encryption_key: newKey })
-              }
-            >
-              Save
-            </Button>
-          </Group>
-        ) : (
-          environment.encryption_key && (
-            <InfoRow label="Encryption Key">
-              <ResourceLink
-                type="EncryptionKey"
-                id={environment.encryption_key}
+      <Stack gap="md">
+        <InfoRow label="Parent" align="center">
+          {editable ? (
+            <Group>
+              <ResourceSelector
+                type="Environment"
+                selected={newParent ?? currentParent}
+                onSelect={setNewParent}
+                // Under itself (or a descendant, which Core refuses)
+                // is no place for it.
+                excludeId={environment.id}
+                clearable
+                placeholder="Root (no parent)"
+                targetProps={{
+                  w: { base: "100%", xs: 260 },
+                  loading: saving,
+                }}
               />
-            </InfoRow>
-          )
-        )}
-        {unrotated > 0 && (
-          <Group gap="xs">
-            <Badge color="yellow" variant="light">
-              {unrotated} unrotated secret{unrotated === 1 ? "" : "s"}
-            </Badge>
-            {editable && environment.encryption_key && (
               <Button
-                variant="light"
-                color="yellow"
-                loading={saving}
-                onClick={() =>
-                  onSave({
-                    encryption_key: environment.encryption_key!,
-                  })
-                }
+                leftSection={<ICONS.Save size="1rem" />}
+                disabled={!parentChanged}
+                onClick={() => parentChanged && onSave({ parent: newParent })}
               >
-                Finish rotation
+                Save
               </Button>
+            </Group>
+          ) : currentParent ? (
+            <EnvironmentLink id={currentParent} />
+          ) : (
+            <Text c="dimmed">Root (no parent)</Text>
+          )}
+        </InfoRow>
+        <InfoRow label="Encryption Key" align="center">
+          <Group align="center" gap="md" wrap="wrap">
+            {editable ? (
+              <Group>
+                <ResourceSelector
+                  type="EncryptionKey"
+                  selected={newKey ?? environment.encryption_key}
+                  onSelect={setNewKey}
+                  targetProps={{
+                    w: { base: "100%", xs: 260 },
+                    loading: saving,
+                  }}
+                />
+                <Button
+                  leftSection={<ICONS.Save size="1rem" />}
+                  disabled={!newKey || newKey === environment.encryption_key}
+                  onClick={() =>
+                    newKey &&
+                    newKey !== environment.encryption_key &&
+                    onSave({ encryption_key: newKey })
+                  }
+                >
+                  Save
+                </Button>
+              </Group>
+            ) : (
+              environment.encryption_key && (
+                <ResourceLink
+                  type="EncryptionKey"
+                  id={environment.encryption_key}
+                />
+              )
+            )}
+            {unrotated > 0 && (
+              <Group gap="xs">
+                <Badge color="yellow" variant="light">
+                  {unrotated} unrotated secret{unrotated === 1 ? "" : "s"}
+                </Badge>
+                {editable && environment.encryption_key && (
+                  <Button
+                    variant="light"
+                    color="yellow"
+                    loading={saving}
+                    onClick={() =>
+                      onSave({
+                        encryption_key: environment.encryption_key!,
+                      })
+                    }
+                  >
+                    Finish rotation
+                  </Button>
+                )}
+              </Group>
             )}
           </Group>
-        )}
-      </Group>
+        </InfoRow>
+      </Stack>
     </Section>
   );
 }

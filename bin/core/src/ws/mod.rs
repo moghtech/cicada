@@ -31,7 +31,8 @@ use tracing::Instrument as _;
 use crate::{
   auth::middleware::{Client, DeviceSession},
   db::query::{
-    environment::get_environment, filesystem::get_filesystem,
+    environment::{expand_ids_with_ancestors, get_environment},
+    filesystem::get_filesystem,
   },
   permission::client_access,
   ws::registry::{DeviceConnection, Interest},
@@ -777,6 +778,9 @@ pub(crate) async fn resolve_interest(
     permitted_environments: secret_access.read,
     ..Default::default()
   };
+  // The permitted environments the mounts declare, expanded to
+  // their ancestor chains below.
+  let mut mounted = Vec::new();
   for mount in mounts {
     if let Some(filesystem) = &mount.filesystem {
       match get_filesystem(filesystem.clone()).await {
@@ -801,7 +805,7 @@ pub(crate) async fn resolve_interest(
           if interest.permitted_environments.as_ref().is_none_or(
             |permitted| permitted.contains(&environment.id.0),
           ) {
-            interest.environments.insert(environment.id.0);
+            mounted.push(environment.id);
           }
         }
         // Does not exist (yet): match any permitted environment
@@ -816,6 +820,25 @@ pub(crate) async fn resolve_interest(
           e.error
         ),
       }
+    }
+  }
+  // The mounts read what their environments inherit too, so a
+  // change to any ancestor changes their contents: subscribe to
+  // the ancestor chains (one query for every mounted environment).
+  // The grant on a mounted environment covers its chain (grants
+  // flow up), like the read itself.
+  match expand_ids_with_ancestors(&mounted).await {
+    Ok(chain) => interest
+      .environments
+      .extend(chain.into_iter().map(|id| id.0)),
+    Err(e) => {
+      debug!(
+        "Failed to expand mounted environments to their ancestors for ws interest: {:#}",
+        e.error
+      );
+      interest
+        .environments
+        .extend(mounted.into_iter().map(|id| id.0));
     }
   }
   interest

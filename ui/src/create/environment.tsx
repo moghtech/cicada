@@ -1,6 +1,7 @@
 import ResourceSelector from "@/components/resource-selector";
-import { useInvalidate, useWrite } from "@/lib/hooks";
-import { Button, Popover, Stack, TextInput } from "@mantine/core";
+import { validateEnvironmentName } from "@/lib/environment";
+import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import { Button, Code, Popover, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -48,19 +49,40 @@ function CreateEnvironmentForm({ close }: { close: () => void }) {
     mode: "controlled",
     initialValues: {
       name: "",
+      parent: undefined as string | undefined,
       description: "",
       encryption_key: undefined as string | undefined,
     },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: validateEnvironmentName,
     },
   });
+  const { name, parent } = form.getValues();
+  // The parent's path, to preview where the environment lives.
+  const parentRecord = useRead(
+    "GetEnvironment",
+    { environment: parent ?? "" },
+    { enabled: !!parent },
+  ).data;
+  const parentPath = parent
+    ? (parentRecord?.path ?? parentRecord?.name ?? "…")
+    : undefined;
+  const location = `${parentPath ? parentPath + "/" : ""}${name.trim() || "<name>"}`;
   return (
     <Stack
       gap="md"
       onClick={(e) => e.stopPropagation()}
       renderRoot={(props) => (
-        <form {...props} onSubmit={form.onSubmit((form) => mutate(form))} />
+        <form
+          {...props}
+          onSubmit={form.onSubmit((values) =>
+            mutate({
+              ...values,
+              name: values.name.trim(),
+              parent: values.parent || undefined,
+            }),
+          )}
+        />
       )}
     >
       <TextInput
@@ -68,7 +90,23 @@ function CreateEnvironmentForm({ close }: { close: () => void }) {
         autoFocus
         label="Name"
         placeholder="Enter name"
+        description={
+          <>
+            The name is one path segment; the environment lives at{" "}
+            <Code>{location}</Code>.
+          </>
+        }
         key={form.key("name")}
+      />
+      <ResourceSelector
+        type="Environment"
+        label="Parent"
+        description="Optional. The new environment inherits the parent's secrets and mappings beneath its own."
+        selected={parent}
+        onSelect={(id) => form.setFieldValue("parent", id || undefined)}
+        withinPortal={false}
+        clearable
+        placeholder="Root (no parent)"
       />
       <TextInput
         {...form.getInputProps("description")}

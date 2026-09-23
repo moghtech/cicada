@@ -132,7 +132,7 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
         ),
       name: self.name.clone(),
       environment: environment.id.clone(),
-      environment_name: environment.name.clone(),
+      environment_name: environment.path.clone(),
       provider: provider.id.clone(),
       position: self.position.unwrap_or_default(),
       mode,

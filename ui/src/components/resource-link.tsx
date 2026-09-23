@@ -4,6 +4,7 @@ import { Group } from "@mantine/core";
 import { Types } from "cicada_client";
 import { hexColorByIntention } from "mogh_ui";
 import { Link } from "react-router-dom";
+import EnvironmentPath, { pathIndent } from "@/components/environment-path";
 
 export type ResourceType =
   | "EncryptionKey"
@@ -103,17 +104,22 @@ function link(type: ResourceType, id: string) {
  */
 export function EnvironmentLink({
   id,
-  name: provided,
+  path: provided,
+  indent,
 }: {
   id: string;
-  /** The already known name; fetched by id when absent. */
-  name?: string;
+  /** The already known path; fetched by id when absent. */
+  path?: string;
+  /** Indent the link by depth, for a path-ordered listing that
+   * reads as a tree (see EnvironmentPath). */
+  indent?: boolean;
 }) {
   const fetched = useRead(
     "GetEnvironment",
     { environment: id },
     { enabled: !provided },
   ).data;
+  const path = provided ?? fetched?.path ?? fetched?.name;
   const Icon = ICONS.Environment;
   return (
     <Group
@@ -123,17 +129,21 @@ export function EnvironmentLink({
       w="fit-content"
       className="hover-underline"
       onClick={(e) => e.stopPropagation()}
+      ml={indent && path ? pathIndent(path) : undefined}
     >
       <Icon size="1rem" color={hexColorByIntention("Good")} />
-      {provided ?? fetched?.name ?? "Unknown"}
+      {path ? <EnvironmentPath path={path} /> : "Unknown"}
     </Group>
   );
 }
 
-/** Users are named by `username`, everything else by `name`. */
+/** Users are named by `username`, environments by their `path`,
+ * everything else by `name`. */
 function label(resource: Resource | undefined) {
   if (!resource) return undefined;
-  return "username" in resource ? resource.username : resource.name;
+  if ("username" in resource) return resource.username;
+  if ("path" in resource && resource.path) return resource.path;
+  return resource.name;
 }
 
 export default function ResourceLink({
@@ -143,6 +153,7 @@ export default function ResourceLink({
 }: ResourceLinkProps) {
   const fetched = useRead(GET[type], { id }, { enabled: !provided }).data;
   const resource = provided ?? (fetched as Resource | undefined);
+  const text = label(resource);
   const encryptionKeys = useRead("ListEncryptionKeys", { limit: 0 }).data;
   const Icon = ICONS[type];
   const intention =
@@ -177,7 +188,11 @@ export default function ResourceLink({
       tt="none"
     >
       <Icon size="1rem" color={hexColorByIntention(intention)} />
-      {label(resource) ?? "Unknown"}
+      {type === "Environment" && text ? (
+        <EnvironmentPath path={text} />
+      ) : (
+        (text ?? "Unknown")
+      )}
     </Group>
   );
 }

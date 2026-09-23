@@ -85,7 +85,7 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required: true,
 			},
 			"environment_name": schema.StringAttribute{
-				MarkdownDescription: "The name of the environment the mapping serves. Read-only.",
+				MarkdownDescription: "The path of the environment the mapping serves (`app/prod`). Read-only.",
 				Computed:            true,
 				PlanModifiers:       []planmodifier.String{useStateUnlessChanged{deps: []string{"environment"}}},
 			},

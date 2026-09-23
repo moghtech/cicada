@@ -191,7 +191,7 @@ export function useOmniSearch(): {
         actions:
           data?.environments?.map((environment) => ({
             id: environment.id,
-            label: environment.name,
+            label: environment.path ?? environment.name,
             onClick: () => nav(`/environments/${environment.id}`),
             leftSection: <ICONS.Environment size="1.3rem" />,
           })) ?? [],

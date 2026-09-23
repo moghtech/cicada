@@ -1,8 +1,14 @@
 package provider
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
 
 func entry(name, value, description string) envFileEntry {
@@ -167,5 +173,52 @@ func TestEnvFileMissed(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestEnvFileReadIsLocalOnly checks that the resource reads the
+// environment `local_only`: entries inherited from parent
+// environments (or resolved through secret mappings) are not its to
+// manage, so a read including them would report them as drift and a
+// `delete_unlisted` apply would try to delete them. The fake Core
+// refuses a read that is not local_only. `read` is the one place
+// GetEnvironmentEnvFile is sent from, for Read and the apply
+// read-back alike.
+func TestEnvFileReadIsLocalOnly(t *testing.T) {
+	ctx := context.Background()
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/read/GetEnvironmentEnvFile" {
+			t.Errorf("unexpected request path %s", r.URL.Path)
+		}
+		body = nil
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if body["local_only"] != true {
+			t.Errorf("env file read is not local_only: %v", body)
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "inherited entries requested"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(client.EnvFile{EnvFile: "# own secret\nA=1\n"})
+	}))
+	defer srv.Close()
+
+	c, err := client.New(client.Config{Address: srv.URL, ApiKey: "key", ApiSecret: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &environmentEnvFileResource{baseResource{client: c}}
+	entries, err := r.read(ctx, "env_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	envs, _ := body["environments"].([]any)
+	if len(envs) != 1 || envs[0] != "env_1" {
+		t.Errorf("environments not sent as the one environment: %v", body)
+	}
+	if !equal(entries, []envFileEntry{entry("A", "1", "own secret")}) {
+		t.Errorf("entries = %+v", entries)
 	}
 }

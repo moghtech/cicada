@@ -32,7 +32,10 @@ const RESOURCES: Record<IdMultiSelectorType, Resource> = {
   Environment: {
     list: "ListEnvironments",
     placeholder: "Select environments",
-    label: (item) => (item as Types.EnvironmentRecord).name,
+    label: (item) => {
+      const environment = item as Types.EnvironmentRecord;
+      return environment.path ?? environment.name;
+    },
     inputWidth: 120,
   },
   Filesystem: {

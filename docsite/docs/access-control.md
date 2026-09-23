@@ -49,15 +49,17 @@ A **policy** grants its groups access to resources.
 | `filesystems` | Read access to these filesystems' contents |
 | `all_filesystems` | Read access to *every* filesystem, current and future, bypassing the `filesystems` list |
 | `filesystem_write` | Also create, edit, move, and delete files in them |
-| `environments` | Read secrets in these environments and interpolate them into files |
+| `environments` | Read secrets in these environments (what they inherit included) and interpolate them into files |
 | `all_environments` | Read secrets in *every* environment, current and future, bypassing the `environments` list |
 | `secret_write` | Also create, update, and delete secrets in them |
 
 The `all_*` toggles keep the list they bypass, so switching one off restores the previous selection, and `filesystem_write` / `secret_write` apply across an `all_*` grant as they do across a list.
 
-Policy records read back `filesystem_names` and `environment_names` next to the id lists, index aligned and resolved at read time so they follow renames. They are informational, since grants are written by id and the name lists are ignored on write.
+Environments form a [tree](./secrets.md#environments), and grants flow *up* it, never down: granting `app/prod` grants what it inherits from `app`, granting `app` grants nothing below it. `all_environments` covers every environment at any depth.
 
-Access to secrets is scoped by environment on both axes. A group granted `environments: ["base", "prod"]` without `secret_write` can read those secrets but never modify them, and no policy combination gives it so much as a listing of secrets, or of environments, outside its grants. `ListEnvironments`, `GetEnvironment`, `ListSecrets`, `GetSecretInfo`, `ListSecretMappings`, the archive listings, `GetCounts` and `Search` are narrowed to the granted environments for non-admins, exactly as filesystem listings are narrowed to granted filesystems.
+Policy records read back `filesystem_names` and `environment_names` (the environments' paths) next to the id lists, index aligned and resolved at read time so they follow renames. They are informational, since grants are written by id and the name lists are ignored on write.
+
+Access to secrets is scoped by environment on both axes. A group granted `environments: ["app/prod"]` without `secret_write` can read those secrets but never modify them, and no policy combination gives it so much as a listing of secrets, or of environments, outside its grants. `ListEnvironments`, `GetEnvironment`, `ListSecrets`, `GetSecretInfo`, `ListSecretMappings`, the archive listings, `GetCounts` and `Search` are narrowed to the granted environments for non-admins, exactly as filesystem listings are narrowed to granted filesystems.
 
 Policies are additive, so effective access is the union of all enabled policies covering a client's groups. There are no deny rules, and disabling a policy instantly revokes what it granted.
 
@@ -71,16 +73,16 @@ Instance metadata (encryption keys, key providers, secret providers, filesystem 
 policy "dev-team"
   groups:        ["developers"]
   filesystems:   [app]            filesystem_write: true
-  environments:  ["base", "dev"]  secret_write: true
+  environments:  ["app/dev"]      secret_write: true
 
 policy "prod-servers"
   groups:        ["prod-servers"]
   filesystems:   [app]            filesystem_write: false
-  environments:  ["base", "prod"] secret_write: false
+  environments:  ["app/prod"]     secret_write: false
 
 policy "prod-operators"
   groups:        ["operators"]
-  environments:  ["prod"]         secret_write: true
+  environments:  ["app/prod"]     secret_write: true
 ```
 
-Developers edit templates and manage dev secrets but can't touch `prod` values. Production devices, onboarded with a key carrying the `prod-servers` group, deliver fully-resolved config but can't modify anything. Operators rotate prod secrets without any filesystem access, and nobody outside `prod-servers`, `operators`, and admins can read a prod secret.
+Developers edit templates and manage dev secrets (reading what `app/dev` inherits from `app` along the way) but can't touch `app/prod` values. Production devices, onboarded with a key carrying the `prod-servers` group, deliver fully-resolved config but can't modify anything. Operators rotate prod secrets without any filesystem access, and nobody outside `prod-servers`, `operators`, and admins can read a prod secret. Nobody is granted `app` itself, so its shared values are only ever read through the stages.

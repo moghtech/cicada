@@ -18,29 +18,33 @@
 //! ```no_run
 //! # fn main() -> anyhow::Result<()> {
 //! // A file: filesystem name or id first, then the path inside it;
-//! // interpolated with the given secret environments (an empty
-//! // list means those in `CICADA_ENVIRONMENTS`).
+//! // interpolated with the given secret environments, each by id
+//! // or path (an empty list means those in `CICADA_ENVIRONMENTS`).
+//! // Environments form a tree and a child inherits its parents, so
+//! // one path like `app/prod` replaces the old `base` + `prod`
+//! // stack; several paths still layer in order, later wins.
 //! let contents = cicada_loader::load(
 //!   std::path::Path::new("my-app/config.yaml"),
-//!   vec!["base".into(), "prod".into()],
+//!   vec!["app/prod".into()],
 //! )?;
 //!
-//! // A stack of environments, as name / value pairs deserialized
-//! // the way `envy` reads the process environment.
+//! // The environments themselves, as name / value pairs
+//! // deserialized the way `envy` reads the process environment.
 //! #[derive(serde::Deserialize)]
 //! struct AppEnv {
 //!   db_password: String,
 //!   port: u16,
 //! }
 //! let env: AppEnv =
-//!   cicada_loader::load_env_as(vec!["base".into(), "prod".into()])?;
+//!   cicada_loader::load_env_as(vec!["app/prod".into()])?;
 //! # let _ = (contents, env.db_password, env.port);
 //! # Ok(()) }
 //! ```
 //!
 //! The reserved path `.env` loads the environments themselves in
-//! `.env` syntax (`cicada://.env?env=base+prod` in a `mogh_config`
-//! path list), see [load_env].
+//! `.env` syntax (`cicada://.env?env=app/prod` in a `mogh_config`
+//! path list; `+` layers several, `env=app/prod+app2/prod`), see
+//! [load_env].
 //!
 //! ## Background
 //!

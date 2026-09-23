@@ -6,9 +6,9 @@ The process authenticates as a Cicada **device**, with an X25519 key pair it gen
 
 ## Paths
 
-A cicada path names the filesystem first (name or id), then the file inside it: `my-app/config.yaml`. In a `mogh_config` path list it is `cicada://my-app/config.yaml?env=base+prod`, where `?env=` picks the environments to interpolate with, layered with `+` (later environments win on secret name collisions).
+A cicada path names the filesystem first (name or id), then the file inside it: `my-app/config.yaml`. In a `mogh_config` path list it is `cicada://my-app/config.yaml?env=app/prod`, where `?env=` picks the environments to interpolate with, by id or path. A child environment [inherits](../secrets.md#environments) its parents, so `app/prod` already covers `app`; `+` layers several environments (later ones win on secret name collisions).
 
-The path `.env` is reserved: it loads the given environments themselves, merged in order, in `.env` syntax as Core renders it (see [environment file mounts](../mounts.md#environment-file-mounts) for the same content on disk). mogh_config takes every cicada source verbatim: no `${VAR}` or `$(command)` interpolation runs over content that Core already interpolated, so a secret value can never run a command in the application. `cicada://.env?env=base+prod` in a path list is an environment stack as a configuration source: mogh_config reads env file syntax next to json / yaml / toml with `envy`'s rules (secret names lowercase to struct fields, values coerce into the field's type, comma separated lists become vectors), and dots in secret names nest, so `DATABASE.ADDRESS`, `DATABASE.USERNAME` and `DATABASE.PASSWORD` fill a `database` struct. Secret names may contain dots (Core only refuses what env syntax cannot carry), but tools reading the same environment as a real `.env` file, compose `env_file:` or systemd, do not accept them. A filesystem that happens to be called `.env` stays addressable by its id.
+The path `.env` is reserved: it loads the given environments themselves, merged in order, in `.env` syntax as Core renders it (see [environment file mounts](../mounts.md#environment-file-mounts) for the same content on disk). mogh_config takes every cicada source verbatim: no `${VAR}` or `$(command)` interpolation runs over content that Core already interpolated, so a secret value can never run a command in the application. `cicada://.env?env=app/prod` in a path list is an environment stack as a configuration source: mogh_config reads env file syntax next to json / yaml / toml with `envy`'s rules (secret names lowercase to struct fields, values coerce into the field's type, comma separated lists become vectors), and dots in secret names nest, so `DATABASE.ADDRESS`, `DATABASE.USERNAME` and `DATABASE.PASSWORD` fill a `database` struct. Secret names may contain dots (Core only refuses what env syntax cannot carry), but tools reading the same environment as a real `.env` file, compose `env_file:` or systemd, do not accept them. A filesystem that happens to be called `.env` stays addressable by its id.
 
 ## In Rust
 
@@ -17,7 +17,7 @@ The path `.env` is reserved: it loads the given environments themselves, merged 
 // means those in CICADA_ENVIRONMENTS).
 let contents = cicada_loader::load(
   std::path::Path::new("my-app/config.yaml"),
-  vec!["base".into(), "prod".into()],
+  vec!["app/prod".into()],
 )?;
 
 // An environment stack, deserialized the way `envy` reads the
@@ -30,11 +30,11 @@ struct Secrets {
   allowed_hosts: Vec<String>,
 }
 let secrets: Secrets =
-  cicada_loader::load_env_as(vec!["base".into(), "prod".into()])?;
+  cicada_loader::load_env_as(vec!["app/prod".into()])?;
 
 // Or in `.env` syntax / as name-value pairs.
-let env_file = cicada_loader::load_env(vec!["prod".into()])?;
-let vars = cicada_loader::load_env_vars(vec!["prod".into()])?;
+let env_file = cicada_loader::load_env(vec!["app/prod".into()])?;
+let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 ```
 
 Loads are blocking (under an async runtime they belong in a blocking task), safe to call from several threads, and return `anyhow` errors naming the failing step. The first load initializes the loader from the `CICADA_...` environment: key generation, onboarding or recovery, and a key rotation left half done by a previous run.
@@ -50,7 +50,7 @@ Everything is configured through environment variables.
 | `CICADA_ONBOARDING_KEY` / `_FILE` | none | The [onboarding key](./connect-devices.mdx#create-an-onboarding-key) to register with when Core does not know the device. |
 | `CICADA_DEVICE_NAME` | none | The device name to onboard as. |
 | `CICADA_DEVICE_CIDR_WHITELIST` | none | Source ip whitelist to onboard with, comma separated; empty inherits the onboarding key's. |
-| `CICADA_ENVIRONMENTS` | none | The environments used when a load is given none, comma separated. Periphery reads the same name as env file *mount* specs, so a container running both needs separate environments. |
+| `CICADA_ENVIRONMENTS` | none | The environments (by id or path) used when a load is given none, comma separated. Periphery reads the same name as env file *mount* specs, so a container running both needs separate environments. |
 | `CICADA_RECOVERY_KEY` / `_FILE` | none | A single-use [recovery key](./connect-devices.mdx#recovery-keys), used on the first load when Core refuses the device key. Remove it once used. |
 | `CICADA_KEY_ROTATION_INTERVAL` | off | Rotate the device key once it is this old (`30d`, at least `60s`). Implies `CICADA_BACKGROUND`. |
 | `CICADA_BACKGROUND` | unset | `true` runs the [background](#background) from the first load, `false` never does; unset runs it when `CICADA_EXIT_ON_CHANGE` or `CICADA_KEY_ROTATION_INTERVAL` needs it. |

@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "cicada_client"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "async_timing_util",
  "chrono",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "cicada_loader"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "anyhow",
  "cicada_client",

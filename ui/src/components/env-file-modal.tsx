@@ -34,7 +34,8 @@ function summary(res: Types.UpdateEnvironmentEnvFileResponse) {
  * Comment lines directly above an entry are the secret's
  * description. Only secrets whose value or description actually
  * changed are written (and audited); removed lines only delete
- * their secrets when the checkbox opts in. */
+ * their secrets when the checkbox opts in. A child environment can
+ * also show the resolved file it inherits, display only. */
 export default function EnvFileModal({
   environment,
   write,
@@ -49,9 +50,26 @@ export default function EnvFileModal({
   const { data, isPending } = useRead(
     "GetEnvironmentEnvFile",
     // The editor edits local secrets and imports the result back:
-    // mapping entries stay out.
+    // mapping and inherited entries stay out.
     { environments: [environment], local_only: true },
     { enabled: opened },
+  );
+
+  // Whether there is anything to inherit (the page holds the same
+  // record, so this is answered from the cache).
+  const record = useRead(
+    "GetEnvironment",
+    { environment },
+    { enabled: opened },
+  ).data;
+  const [showInherited, setShowInherited] = useState(false);
+  const inherited = useRead(
+    "GetEnvironmentEnvFile",
+    // The resolved file, as a device reads the environment: its
+    // own entries, the ones inherited from its ancestors (annotated
+    // `# via environment '<path>'`) and its external mappings.
+    { environments: [environment], local_only: false },
+    { enabled: opened && showInherited },
   );
 
   const [edited, setEdited] = useState<string | undefined>(undefined);
@@ -60,6 +78,7 @@ export default function EnvFileModal({
   const reset = () => {
     setEdited(undefined);
     setDeleteUnlisted(false);
+    setShowInherited(false);
   };
 
   const { mutate: updateEnvFile, isPending: saving } = useWrite(
@@ -141,6 +160,28 @@ export default function EnvFileModal({
                   Save
                 </Button>
               </Group>
+            )}
+            {record?.parent && (
+              <Stack gap="xs" mt="sm">
+                <Checkbox
+                  label="Show inherited"
+                  description="Display only: the resolved file as a device reads it, with the entries inherited from the ancestor environments (annotated # via environment '<path>') and from the external mappings. The editor above only touches this environment's own secrets."
+                  checked={showInherited}
+                  onChange={(e) => setShowInherited(e.currentTarget.checked)}
+                />
+                {showInherited &&
+                  (inherited.isPending ? (
+                    <Center py="md">
+                      <Loader size="sm" />
+                    </Center>
+                  ) : (
+                    <MonacoEditor
+                      language="key_value"
+                      value={inherited.data?.env_file ?? ""}
+                      readOnly
+                    />
+                  ))}
+              </Stack>
             )}
           </Stack>
         )}

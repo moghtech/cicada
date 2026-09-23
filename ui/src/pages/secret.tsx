@@ -106,7 +106,7 @@ export default function SecretPage() {
             <PageBreadcrumbs
               items={[
                 {
-                  label: environment?.name ?? secret.environment_name,
+                  label: environment?.path ?? secret.environment_name,
                   to: `/environments/${secret.environment}`,
                 },
                 {

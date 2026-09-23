@@ -11,7 +11,7 @@ use crate::{
   api::read::ReadArgs,
   db::{
     query,
-    sql::{Page, Sort, ids_uuid},
+    sql::{Page, Sort, id_uuid, ids_uuid},
   },
   permission::{SecretAccess, client_secret_access},
 };
@@ -27,9 +27,31 @@ impl Resolve<ReadArgs> for ListEnvironments {
     let access = client_secret_access(client).await?;
     let page = Page::api(self.limit, self.page);
     let sort = Sort::api(self.sort_by, self.sort_desc);
+    // The children of one environment: the parent is resolved
+    // (id or path) but not itself permission checked — its
+    // children are narrowed like every listing. An unknown parent
+    // is a 404 for unscoped clients only: a scoped client gets the
+    // same empty listing an existing parent it is granted nothing
+    // under yields, so paths outside its grants cannot be probed.
+    let parent = match &self.parent {
+      Some(parent) => {
+        match query::environment::get_environment(&parent.0).await {
+          Ok(parent) => Some(id_uuid(&parent.id)?),
+          Err(e)
+            if e.status == StatusCode::NOT_FOUND
+              && access.read.is_some() =>
+          {
+            return Ok(Vec::new());
+          }
+          Err(e) => return Err(e),
+        }
+      }
+      None => None,
+    };
     let mut environments = match access.granted() {
       None => {
         query::environment::list_all_environments(
+          parent,
           &self.terms,
           page,
           sort,
@@ -39,6 +61,7 @@ impl Resolve<ReadArgs> for ListEnvironments {
       Some(ids) => {
         query::environment::list_environments_by_ids(
           ids_uuid(&ids)?,
+          parent,
           &self.terms,
           page,
           sort,

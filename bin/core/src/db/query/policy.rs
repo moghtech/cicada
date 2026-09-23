@@ -79,11 +79,11 @@ pub(crate) async fn hydrate_policies(
   > = HashMap::new();
   for (policy_id, environment_id, name) in
     sqlx::query_as::<_, (Uuid, Uuid, String)>(
-      "SELECT pe.policy_id, pe.environment_id, e.name
+      "SELECT pe.policy_id, pe.environment_id, e.path
        FROM policy_environments pe
        JOIN environments e ON e.id = pe.environment_id
        WHERE pe.policy_id = ANY($1)
-       ORDER BY e.name",
+       ORDER BY e.path",
     )
     .bind(&ids)
     .fetch_all(&mut *conn)

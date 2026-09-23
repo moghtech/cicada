@@ -163,9 +163,11 @@ func (d *nodeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 				Optional:            true,
 			},
 			"environments": schema.ListAttribute{
-				MarkdownDescription: "Secret environments to interpolate, applied in order (later wins on name collisions).",
-				ElementType:         types.StringType,
-				Optional:            true,
+				MarkdownDescription: "Secret environments to interpolate, by id or path (`app/prod`), applied in " +
+					"order (later wins on name collisions). A child environment brings its ancestors' " +
+					"secrets along beneath its own.",
+				ElementType: types.StringType,
+				Optional:    true,
 			},
 			"parent":         computedInt64("Parent inode number."),
 			"name":           computedString("The node name."),
@@ -255,8 +257,8 @@ func (d *secretDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 		Attributes: map[string]schema.Attribute{
 			"id":               lookupString("The secret id (`secret_...`)."),
 			"name":             lookupString("The secret name. Required with `environment`."),
-			"environment":      lookupString("The secret's environment, by id or name. Required with `name`."),
-			"environment_name": computedString("The name of the secret's environment."),
+			"environment":      lookupString("The secret's environment, by id or path (`app/prod`). Required with `name`."),
+			"environment_name": computedString("The path of the secret's environment (`app/prod`)."),
 			"description":      computedString("The description."),
 			"data":             schema.StringAttribute{MarkdownDescription: "The secret value.", Computed: true, Sensitive: true},
 			"encryption_key":   computedString("Encryption key id."),
@@ -345,7 +347,7 @@ func (d *policyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 			"filesystem_names":  computedStringSet("The current names of the granted filesystems, resolved when read so they follow renames."),
 			"all_filesystems":   computedBool("Whether the policy grants every filesystem."),
 			"environments":      computedStringSet("Secret environment ids (`env_...`) the groups can interpolate (ignored while `all_environments` is set)."),
-			"environment_names": computedStringSet("The current names of the granted secret environments, resolved when read so they follow renames."),
+			"environment_names": computedStringSet("The current paths of the granted secret environments (`app/prod`), resolved when read so they follow renames and reparenting."),
 			"all_environments":  computedBool("Whether the policy grants every secret environment."),
 			"filesystem_write":  computedBool("Whether filesystem access is read-write."),
 			"secret_write":      computedBool("Whether secret access is read-write."),
@@ -813,7 +815,7 @@ func (d *secretMappingDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"id":               lookupString("The secret mapping id (`secmap_...`)."),
 			"name":             lookupString("The secret mapping name."),
 			"environment":      computedString("The environment (`env_...`) the mapping serves."),
-			"environment_name": computedString("The name of the environment the mapping serves."),
+			"environment_name": computedString("The path of the environment the mapping serves (`app/prod`)."),
 			"secret_provider":  computedString("The secret provider (`secprov_...`) the mapping resolves through."),
 			"position": schema.Int64Attribute{
 				MarkdownDescription: "The mapping's place in the environment's fallback chain.",
@@ -1130,6 +1132,8 @@ func newEnvironmentDataSource() datasource.DataSource { return &environmentDataS
 type environmentDataSourceModel struct {
 	Id               types.String `tfsdk:"id"`
 	Name             types.String `tfsdk:"name"`
+	Path             types.String `tfsdk:"path"`
+	Parent           types.String `tfsdk:"parent"`
 	Description      types.String `tfsdk:"description"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
 	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
@@ -1145,10 +1149,15 @@ func (d *environmentDataSource) Metadata(_ context.Context, req datasource.Metad
 
 func (d *environmentDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a secret environment by `id` or `name`.",
+		MarkdownDescription: "Look up a secret environment by `id`, `path` or `name`. Environments form a " +
+			"tree addressed by path (`app/prod`); a child inherits its ancestors' secrets, so a read of " +
+			"`app/prod` sees `app`'s secrets beneath its own. `name` alone only finds a root environment " +
+			"(a root's path is its name): look nested environments up by `path`.",
 		Attributes: map[string]schema.Attribute{
 			"id":                lookupString("The environment id (`env_...`)."),
-			"name":              lookupString("The environment name."),
+			"path":              lookupString("The environment path: its ancestors' names and its own joined by `/`, root first (`app/prod`). A root's path is its name."),
+			"name":              lookupString("The environment's leaf name, unique among siblings. As a lookup key it only finds a root environment (a nested `prod` is `app/prod`, use `path`)."),
+			"parent":            computedString("The parent environment id (`env_...`), or null for a root."),
 			"description":       computedString("The environment description."),
 			"encryption_key":    computedString("The environment-wide encryption key id, or null."),
 			"unrotated_secrets": computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
@@ -1161,7 +1170,7 @@ func (d *environmentDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 }
 
 func (d *environmentDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
-	return exactlyOneOf("id", "name")
+	return exactlyOneOf("id", "name", "path")
 }
 
 func (d *environmentDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
@@ -1170,23 +1179,36 @@ func (d *environmentDataSource) Read(ctx context.Context, req datasource.ReadReq
 	if res.Diagnostics.HasError() {
 		return
 	}
+	// GetEnvironment takes an id or a path. A name is a path too,
+	// but only a root's: nested environments 404 on it.
 	lookup := m.Id
+	if lookup.IsNull() {
+		lookup = m.Path
+	}
 	if lookup.IsNull() {
 		lookup = m.Name
 	}
 	var env client.Environment
 	if err := d.client.Read(ctx, "GetEnvironment", map[string]any{"environment": lookup.ValueString()}, &env); err != nil {
-		res.Diagnostics.AddError("Failed to read environment", err.Error())
+		detail := err.Error()
+		if client.IsNotFound(err) && m.Id.IsNull() && m.Path.IsNull() {
+			detail += "\n\n`name` only finds a root environment (a root's path is its name); look a nested environment up by `path`."
+		}
+		res.Diagnostics.AddError("Failed to read environment", detail)
 		return
 	}
 	// The configured lookup value keeps its spelling; only the
-	// attribute not used for the lookup is filled from the API.
+	// attributes not used for the lookup are filled from the API.
 	if m.Id.IsNull() {
 		m.Id = types.StringValue(env.Id)
 	}
 	if m.Name.IsNull() {
 		m.Name = types.StringValue(env.Name)
 	}
+	if m.Path.IsNull() {
+		m.Path = types.StringValue(env.Path)
+	}
+	m.Parent = types.StringPointerValue(env.Parent)
 	m.Description = types.StringValue(env.Description)
 	m.EncryptionKey = types.StringPointerValue(env.EncryptionKey)
 	m.UnrotatedSecrets = types.Int64Value(env.UnrotatedSecrets)
@@ -1207,6 +1229,8 @@ func newEnvironmentsDataSource() datasource.DataSource { return &environmentsDat
 type environmentModel struct {
 	Id               types.String `tfsdk:"id"`
 	Name             types.String `tfsdk:"name"`
+	Parent           types.String `tfsdk:"parent"`
+	Path             types.String `tfsdk:"path"`
 	Description      types.String `tfsdk:"description"`
 	EncryptionKey    types.String `tfsdk:"encryption_key"`
 	UnrotatedSecrets types.Int64  `tfsdk:"unrotated_secrets"`
@@ -1224,7 +1248,8 @@ func (d *environmentsDataSource) Metadata(_ context.Context, req datasource.Meta
 
 func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "List the secret environments.",
+		MarkdownDescription: "List the secret environments, sorted by path so the listing reads as a tree " +
+			"(each parent right above its children).",
 		Attributes: map[string]schema.Attribute{
 			"environments": schema.ListNestedAttribute{
 				MarkdownDescription: "The environments.",
@@ -1232,7 +1257,9 @@ func (d *environmentsDataSource) Schema(_ context.Context, _ datasource.SchemaRe
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id":                computedString("The environment id (`env_...`)."),
-						"name":              computedString("The environment name."),
+						"name":              computedString("The environment's leaf name, unique among siblings."),
+						"parent":            computedString("The parent environment id (`env_...`), or null for a root."),
+						"path":              computedString("The environment path: ancestor names and its own joined by `/`, root first (`app/prod`)."),
 						"description":       computedString("The environment description."),
 						"encryption_key":    computedString("The environment-wide encryption key id, or null."),
 						"unrotated_secrets": computedInt64("The number of secrets (archived included) still encrypted under a key other than `encryption_key`. Nonzero marks an unfinished / failed key rotation."),
@@ -1258,6 +1285,8 @@ func (d *environmentsDataSource) Read(ctx context.Context, _ datasource.ReadRequ
 		m.Environments = append(m.Environments, environmentModel{
 			Id:               types.StringValue(e.Id),
 			Name:             types.StringValue(e.Name),
+			Parent:           types.StringPointerValue(e.Parent),
+			Path:             types.StringValue(e.Path),
 			Description:      types.StringValue(e.Description),
 			EncryptionKey:    types.StringPointerValue(e.EncryptionKey),
 			UnrotatedSecrets: types.Int64Value(e.UnrotatedSecrets),

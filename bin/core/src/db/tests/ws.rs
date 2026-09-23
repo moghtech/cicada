@@ -259,6 +259,71 @@ pub(super) async fn ws_interest_suite() {
   assert_eq!(interest.permitted_environments, Some(HashSet::new()));
   assert!(interest.env_wildcard);
 
+  // The environment tree: a mount of a child subscribes to its
+  // ancestors too (their changes change its contents), while a
+  // mount of the parent alone does not reach the child.
+  set_all(Some(true), None).await.unwrap();
+  let child =
+    query::environment::create_environment(CreateEnvironment {
+      parent: Some(env_a.clone()),
+      name: String::from("child"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  query::policy::update_policy(UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    filesystems: None,
+    all_filesystems: None,
+    environments: Some(vec![env_a.clone(), child.id.clone()]),
+    all_environments: None,
+    filesystem_write: None,
+    secret_write: None,
+  })
+  .await
+  .unwrap();
+  let interest = resolve_interest(
+    &device,
+    &[mount(&fs_a.id.0, &["ws-interest-env-a/child"])],
+  )
+  .await;
+  assert_eq!(interest.environments, set(&[&env_a.0, &child.id.0]));
+  assert!(interest.matches(
+    &cicada_client::api::ws::ChangeEvent::EnvironmentsChanged {
+      ids: vec![env_a.clone()]
+    }
+  ));
+  let interest = resolve_interest(
+    &device,
+    &[mount(&fs_a.id.0, &["ws-interest-env-a"])],
+  )
+  .await;
+  assert_eq!(interest.environments, set(&[&env_a.0]));
+  query::policy::update_policy(UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    filesystems: None,
+    all_filesystems: None,
+    environments: Some(vec![env_a.clone()]),
+    all_environments: None,
+    filesystem_write: None,
+    secret_write: None,
+  })
+  .await
+  .unwrap();
+  query::environment::delete_environment(child.id.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(child.id)
+    .await
+    .unwrap();
+
   // Onboarding keys have no policies (list_policies_for_client is
   // FORBIDDEN for them): the resolution never fails, it yields
   // the empty interest.

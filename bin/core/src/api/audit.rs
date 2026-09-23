@@ -27,7 +27,7 @@ use crate::{
   auth::middleware::Client,
   config::core_config,
   db::query::{
-    environment::resolve_environment_names,
+    environment::resolve_environment_paths,
     log::{
       AuditEnvironment, CreateLogQuery, create_log, node_audit_info,
       prune_logs_before, secret_audit_info, target_archived,
@@ -679,12 +679,12 @@ pub(crate) async fn enrich(
       continue;
     }
     let by_name =
-      match resolve_environment_names(&target.environments).await {
+      match resolve_environment_paths(&target.environments).await {
         Ok(environments) => environments
           .into_iter()
           .filter_map(|environment| {
             let id = environment.id.to_u128().ok()?;
-            Some((environment.name, Uuid::from_u128(id)))
+            Some((environment.path, Uuid::from_u128(id)))
           })
           .collect::<HashMap<_, _>>(),
         // Still worth the record: the names alone say which

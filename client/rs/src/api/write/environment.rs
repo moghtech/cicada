@@ -34,8 +34,15 @@ pub fn create_environment() {}
 #[response(CreateEnvironmentResponse)]
 #[error(mogh_error::Error)]
 pub struct CreateEnvironment {
-  /// The name of the environment
+  /// The leaf name of the environment, unique among the active
+  /// environments sharing its parent. Not empty, not `.` / `..`,
+  /// no `/`.
   pub name: String,
+  /// The parent environment (id or path). The new environment
+  /// inherits it, and lives at `<parent path>/<name>`. Omitted: a
+  /// root environment.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub parent: Option<EnvironmentId>,
   /// An optional description for the environment
   #[serde(default)]
   pub description: String,
@@ -75,11 +82,20 @@ pub fn update_environment() {}
 pub struct UpdateEnvironment {
   /// The environment ID
   pub id: EnvironmentId,
-  /// The name of the environment. Interpolation requests and the
-  /// Vault compatible API address environments by name, so
-  /// renaming changes those paths.
+  /// The leaf name of the environment. Interpolation requests,
+  /// mounts and the Vault compatible API address environments by
+  /// path, so renaming changes the paths of the environment and
+  /// its whole subtree.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
+  /// Move the environment under another parent (id or path), or
+  /// to the root with an empty string. The subtree moves along,
+  /// and every path in it changes. Refused under the environment
+  /// itself or one of its descendants (400), under an archived
+  /// parent (409), or where the parent's active secrets already
+  /// use the name as a `/` folder (400).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub parent: Option<EnvironmentId>,
   /// A description for the environment
   #[serde(skip_serializing_if = "Option::is_none")]
   pub description: Option<String>,
@@ -121,6 +137,11 @@ pub fn delete_environment() {}
 /// archived it stops resolving (interpolation and the Vault API
 /// skip it); its secrets stay put. Deleting an already archived
 /// environment removes it permanently.
+///
+/// An environment with active children is not archived (409):
+/// archive the children first (or in the same batch). Likewise a
+/// permanent delete is refused while any child environment
+/// remains.
 ///
 /// WARNING. Permanent deletion also deletes all secrets in the
 /// environment (archived ones included) and its secret mappings.
@@ -190,8 +211,10 @@ pub fn restore_environment() {}
 /// Restore an archived environment. Admin only.
 /// Response: [RestoreEnvironmentResponse].
 ///
-/// If an active environment took the name in the meantime, the
-/// restored environment is renamed with a ` (restored)` suffix.
+/// If an active sibling took the name in the meantime, the
+/// restored environment is renamed with a ` (restored)` suffix
+/// (its subtree's paths follow). Refused while the parent is
+/// archived (409): restore the parent first.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

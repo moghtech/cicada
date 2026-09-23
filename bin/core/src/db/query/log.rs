@@ -303,7 +303,7 @@ pub async fn target_name(
     LogTargetKind::Filesystem => ("filesystems", "name"),
     LogTargetKind::Node => ("nodes", "name"),
     LogTargetKind::Secret => ("secrets", "name"),
-    LogTargetKind::Environment => ("environments", "name"),
+    LogTargetKind::Environment => ("environments", "path"),
     LogTargetKind::SecretProvider => ("secret_providers", "name"),
     LogTargetKind::SecretMapping => ("secret_mappings", "name"),
     LogTargetKind::FilesystemProvider => {
@@ -380,7 +380,7 @@ pub async fn secret_audit_info(
 ) -> mogh_error::Result<Option<(String, Uuid, String)>> {
   Ok(
     sqlx::query_as::<_, (String, Uuid, String)>(
-      "SELECT s.name, s.environment, e.name \
+      "SELECT s.name, s.environment, e.path \
        FROM secrets s JOIN environments e ON e.id = s.environment \
        WHERE s.id = $1",
     )

@@ -400,16 +400,16 @@ async fn activity_environments(
   top: i64,
 ) -> mogh_error::Result<Vec<ResourceActivity>> {
   // Environment records carry the id when addressed by id, else
-  // their name is matched against the active environments; the
+  // their path is matched against the active environments; the
   // interpolated file reads carry the environment ids on the
-  // node record (unresolved names are NULL elements, skipped).
+  // node record (unresolved paths are NULL elements, skipped).
   query_dyn(format!(
     "WITH hits AS (
       SELECT COALESCE(l.target_id, e.id) AS id,
         l.operation, l.error, l.count
       FROM logs l
       LEFT JOIN environments e ON l.target_id IS NULL
-        AND e.name = l.target_name AND e.archived IS NULL
+        AND e.path = l.target_name AND e.archived IS NULL
       WHERE l.created_at >= $1 AND l.target_type = 'Environment'
       UNION ALL
       SELECT env.id, l.operation, l.error, l.count
@@ -417,12 +417,12 @@ async fn activity_environments(
       WHERE l.created_at >= $1
         AND l.target_environments IS NOT NULL
     )
-    SELECT hits.id, e.name, (e.archived IS NOT NULL) AS archived,
+    SELECT hits.id, e.path AS name, (e.archived IS NOT NULL) AS archived,
       {RESOURCE_TOTALS}
     FROM hits LEFT JOIN environments e ON e.id = hits.id
     WHERE hits.id IS NOT NULL
-    GROUP BY hits.id, e.name, e.archived
-    ORDER BY SUM(hits.count) DESC, e.name, hits.id LIMIT $2"
+    GROUP BY hits.id, e.path, e.archived
+    ORDER BY SUM(hits.count) DESC, e.path, hits.id LIMIT $2"
   ))
   .bind(start)
   .bind(top)

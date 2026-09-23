@@ -4,22 +4,25 @@ A **Secret** is a named value stored encrypted in Cicada Core, such as a databas
 
 ## Environments
 
-Every secret belongs to an **environment**, a named container like `app1-dev` or `app1-prod`. It carries the [encryption key](./encryption.md) protecting every secret it holds, and the [secret mappings](#secret-providers) unresolved names fall back to. Names are unique *within* an environment, so the same name can exist in many with different values.
+Every secret belongs to an **environment**, a named container like `app` or `app/prod`. It carries the [encryption key](./encryption.md) protecting every secret it holds, and the [secret mappings](#secret-providers) unresolved names fall back to. Names are unique *within* an environment, so the same name can exist in many with different values.
 
-| Environment | `DATABASE_URI` | `STRIPE_KEY` |
-|---|---|---|
-| `app1-dev` | `postgres://dev:dev@postgres:5432` | `sk_test_..` |
-| `app1-prod` | `postgres://2faa63b1af89:7e328c2e2ecc@pg.production.io` | `sk_live_..` |
+Environments form a **tree**. An environment's `name` is one path segment (not empty, not `.` or `..`, no `/`), unique among its siblings, and its **path** is the ancestor names joined by `/`. A child **inherits** its ancestors: a read of `app/prod` layers `app` first, then `app/prod`, so a name the child does not hold resolves from the parent and one it does hold overrides it. Put what every stage of an app shares in `app`, what differs in `app/dev` and `app/prod`. Which axis goes on top is yours to pick (`app/prod` or `prod/app`, any depth), and a parent holding no secrets is simply a namespace.
 
-Environments are also the unit of access control. [Policies](./access-control.md) grant groups the right to interpolate an environment's secrets, and optionally to manage them (`secret_write`). Creating and configuring environments is admin-only, since an environment carries its encryption key.
+| Environment | `DATABASE_URI` | `STRIPE_KEY` | `SENTRY_DSN` |
+|---|---|---|---|
+| `app` | | | `https://..@sentry.example.com/1` |
+| `app/dev` | `postgres://dev:dev@postgres:5432` | `sk_test_..` | *inherited* |
+| `app/prod` | `postgres://2faa63b1af89:7e328c2e2ecc@pg.production.io` | `sk_live_..` | *inherited* |
 
-Mounts, interpolation requests, and the [Vault compatible API](./ecosystem/vault-api.md) address environments by name, so renaming one changes those paths.
+Environments are also the unit of access control. [Policies](./access-control.md) grant groups the right to interpolate an environment's secrets, and optionally to manage them (`secret_write`). Grants flow *up* the tree, never down: a group granted `app/prod` reads what it inherits from `app`, while a group granted `app` alone cannot read `app/prod`. Creating and configuring environments is admin-only, since an environment carries its encryption key.
+
+Mounts, interpolation requests, and the [Vault compatible API](./ecosystem/vault-api.md) address environments by path, so renaming or moving one (changing its parent) changes those paths for its whole subtree. Several environments can still be layered explicitly in one request (`app/prod+app2/prod`, later ones winning), each expanded to its ancestors first. An environment with active children is not archived until they are (or in the same batch), and a child is restored only under an active parent.
 
 ## Environment files
 
 Environments can be read and written as one `.env` file. It is the quickest way to see what an environment holds, to import and edit secrets in bulk, and to manage them as code.
 
-Suppose `app1-prod` holds three secrets. One of them (`SESSION_SECRET`) is served by an [external secret mapping](#secret-providers) rather than stored in Cicada. `GetEnvironmentEnvFile` renders them ordered by name, with each secret's description as `#` comments above its entry.
+Suppose `app/prod` holds three secrets. One of them (`SESSION_SECRET`) is served by an [external secret mapping](#secret-providers) rather than stored in Cicada. `GetEnvironmentEnvFile` renders them ordered by name, with each secret's description as `#` comments above its entry.
 
 ```bash
 # app.env
@@ -33,15 +36,20 @@ SESSION_SECRET=8f1d4c02a9
 STRIPE_KEY=sk_live_..
 ```
 
-Exports **include externally resolved secrets by default**, annotated `# via secret mapping '<name>'` so it is clear which values don't live in Cicada. Ask for several environments and they merge last-wins, like file interpolation. Flows that import the result back, like the UI editor and terraform, pass `local_only`, which leaves mapping entries out, so a round trip can't copy a remote value into Cicada.
+Exports **include externally resolved secrets by default**, annotated `# via secret mapping '<name>'` so it is clear which values don't live in Cicada, and **inherited secrets**, annotated `# via environment '<path>'` above the entry's own description. Ask for several environments and they merge last-wins, like file interpolation. Flows that import the result back, like the UI editor and terraform, pass `local_only`, which leaves mapping and inherited entries out, so a round trip can't copy a remote or a parent's value into the environment.
 
 Writing goes the other way through the same file, via the UI editor, `UpdateEnvironmentEnvFile`, or the **terraform `cicada_environment_env_file` resource**. Keep the file next to your terraform config (gitignored) and hand it over with `file()`.
 
 ```hcl
 # Set secrets using .env files and terraform
 
+resource "cicada_environment" "app" {
+  name = "app"
+}
+
 resource "cicada_environment" "prod" {
-  name = "app1-prod"
+  name   = "prod"
+  parent = cicada_environment.app.id # lives at app/prod
 }
 
 resource "cicada_environment_env_file" "prod" {
