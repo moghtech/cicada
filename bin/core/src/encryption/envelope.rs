@@ -10,7 +10,10 @@ use cicada_client::entities::EncryptedData;
 use mogh_encryption::{
   AssociatedData, EnvelopeEncryptedData, Zeroizing, aead,
 };
-use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{
+  AddStatusCodeError as _,
+  anyhow::{Context as _, anyhow},
+};
 
 use super::keys::{encryption_keys, is_not_initialized};
 
@@ -51,9 +54,12 @@ pub async fn decrypt_data<A: AssociatedData>(
       // key file) is a real error: silently empty data would look
       // like data loss.
       Err(e) if is_not_initialized(&e) => return Ok(None),
+      // Keeping the status: an archived key is a 409.
       Err(e) => {
         return Err(
-          e.error.context("Failed to load encryption key").into(),
+          e.error
+            .context("Failed to load encryption key")
+            .status_code(e.status),
         );
       }
     };

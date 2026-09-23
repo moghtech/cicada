@@ -124,7 +124,7 @@ pub(super) async fn workload_identity_suite() {
     identity.last_subject,
     "repo:org/app:ref:refs/heads/main"
   );
-  let auth_user = crate::auth::AuthUser(user.clone());
+  let auth_user = crate::auth::AuthUser::from(user.clone());
   assert!(auth_user.is_workload());
   assert!(!auth_user.is_admin());
 
@@ -361,18 +361,27 @@ pub(super) async fn workload_identity_suite() {
   // writes the row.
   for forbidden in [
     "password = 'hash'",
-    "totp_secret = 'secret'",
+    // A complete TOTP envelope, under a key that exists.
+    "totp_encryption_key = \
+      (SELECT id FROM encryption_keys ORDER BY created_at LIMIT 1), \
+      totp_key = 'k', totp_key_nonce = 'n', \
+      totp_data = 'd', totp_data_nonce = 'n'",
     "passkey = '{}'",
     "super_admin = TRUE",
     "workload_rule = NULL",
   ] {
-    sqlx::query(sqlx::AssertSqlSafe(format!(
+    let err = sqlx::query(sqlx::AssertSqlSafe(format!(
       "UPDATE users SET {forbidden} WHERE id = $1"
     )))
     .bind(crate::db::sql::id_uuid(&user.id).unwrap())
     .execute(crate::db::pool())
     .await
     .expect_err(forbidden);
+    assert_eq!(
+      err.as_database_error().and_then(|e| e.constraint()),
+      Some("users_workload"),
+      "{forbidden}"
+    );
   }
 
   // ==== removal ====

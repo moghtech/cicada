@@ -261,7 +261,10 @@ pub(super) async fn ws_interest_suite() {
 
   // The environment tree: a mount of a child subscribes to its
   // ancestors too (their changes change its contents), while a
-  // mount of the parent alone does not reach the child.
+  // mount of the parent alone does not reach the child. Grants
+  // flow up: the child's grant alone covers the ancestors'
+  // changes (a device granted only its leaf still wakes when a
+  // parent's secret changes).
   set_all(Some(true), None).await.unwrap();
   let child =
     query::environment::create_environment(CreateEnvironment {
@@ -272,6 +275,43 @@ pub(super) async fn ws_interest_suite() {
     })
     .await
     .unwrap();
+  query::policy::update_policy(UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    filesystems: None,
+    all_filesystems: None,
+    environments: Some(vec![child.id.clone()]),
+    all_environments: None,
+    filesystem_write: None,
+    secret_write: None,
+  })
+  .await
+  .unwrap();
+  let interest = resolve_interest(
+    &device,
+    &[mount(&fs_a.id.0, &["ws-interest-env-a/child"])],
+  )
+  .await;
+  assert_eq!(
+    interest.permitted_environments,
+    Some(set(&[&child.id.0]))
+  );
+  assert_eq!(interest.environments, set(&[&env_a.0, &child.id.0]));
+  assert!(interest.matches(
+    &cicada_client::api::ws::ChangeEvent::EnvironmentsChanged {
+      ids: vec![env_a.clone()]
+    }
+  ));
+  // ...never down: a mount of the parent under the child's grant
+  // subscribes to nothing.
+  let interest = resolve_interest(
+    &device,
+    &[mount(&fs_a.id.0, &["ws-interest-env-a"])],
+  )
+  .await;
+  assert!(interest.environments.is_empty());
   query::policy::update_policy(UpdatePolicy {
     id: policy.id.clone(),
     name: None,
@@ -374,4 +414,417 @@ pub(super) async fn ws_interest_suite() {
   purge_fs(&fs_b.id).await;
   purge_env(&env_a).await;
   purge_env(&env_b).await;
+
+  // What policy writes and filesystem restores send the devices
+  // whose interest they change.
+  ws_policy_change_suite().await;
+}
+
+/// Which connected devices a write's events reach when it changes
+/// what they are permitted rather than what they are served, over
+/// the write dispatch (events computed, write resolved, events
+/// published):
+/// - A policy write ([crate::ws::events::PolicyChange]) sends the
+///   catch-all event only to the devices whose mounts it grants or
+///   revokes a filesystem or environment for, never to a device
+///   outside the policy's groups (before or after the write), nor
+///   to one whose mounts are served the same (a grant of something
+///   it does not mount, a write toggle). Every resolution also
+///   replaces the connection's interest.
+/// - The restore of an archived filesystem reaches, as its own
+///   event, the devices mounting it (they keep the archived
+///   filesystem in their interest), while writes to it announce
+///   nothing while archived.
+async fn ws_policy_change_suite() {
+  use cicada_client::api::{
+    write::{
+      BatchDeletePolicies, CreateDevice, DeleteFilesystem,
+      DeletePolicy, RestoreFilesystem, UpdateFilesystem,
+    },
+    ws::{ChangeEvent, MountInfo, MountKind},
+  };
+
+  use crate::{
+    api::write::WriteRequest,
+    auth::middleware::Client,
+    ws::{
+      events,
+      registry::{self, DeviceConnection},
+      resolve_interest,
+    },
+  };
+
+  let admin =
+    user_client("ws-policy-change-admin", true, Vec::new()).await;
+  let dispatch = async |request: WriteRequest| {
+    crate::api::write::dispatch(
+      request,
+      admin.clone(),
+      TEST_IP,
+      None,
+      None,
+      None,
+    )
+    .await
+    .unwrap();
+  };
+  let device = |name: &str, group: &str| {
+    query::device::create_device(CreateDevice {
+      name: format!("ws-policy-change-{name}"),
+      public_keys: vec![format!("ws-policy-change-{name}-pk")],
+      enabled: true,
+      groups: vec![String::from(group)],
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+    })
+  };
+  let device_a = device("a", "ws-pc-group-a").await.unwrap();
+  let device_b = device("b", "ws-pc-group-b").await.unwrap();
+  let fs_a = filesystem("ws-pc-fs-a").await;
+  let fs_b = filesystem("ws-pc-fs-b").await;
+  let env_a = environment("ws-pc-env-a").await;
+  let env_other = environment("ws-pc-env-other").await;
+
+  let fuse = |filesystem: &str, environments: &[&str]| MountInfo {
+    filesystem: Some(String::from(filesystem)),
+    environments: environments
+      .iter()
+      .map(|e| e.to_string())
+      .collect(),
+    kind: MountKind::Fuse,
+    mountpoint: format!("/run/cicada/{filesystem}"),
+    rw: false,
+  };
+  let connect =
+    async |record: cicada_client::entities::device::DeviceRecord,
+           mounts: Vec<MountInfo>| {
+      let interest =
+        resolve_interest(&Client::Device(record.clone()), &mounts)
+          .await;
+      // No writer task drains the events: they stay pending.
+      let (outbound, _) = tokio::sync::mpsc::channel(8);
+      let conn = DeviceConnection::new(
+        record,
+        String::from("ws-policy-change-pk"),
+        None,
+        TEST_IP,
+        String::from("test"),
+        None,
+        mounts,
+        interest,
+        outbound,
+      );
+      registry::insert(conn.clone());
+      conn
+    };
+  // Device a mounts both filesystems (the first interpolated),
+  // device b the first one only.
+  let conn_a = connect(
+    device_a.clone(),
+    vec![
+      fuse("ws-pc-fs-a", &["ws-pc-env-a"]),
+      fuse("ws-pc-fs-b", &[]),
+    ],
+  )
+  .await;
+  let conn_b =
+    connect(device_b.clone(), vec![fuse("ws-pc-fs-a", &[])]).await;
+  let pending = |conn: &DeviceConnection| {
+    registry::lock(&conn.pending_events).drain()
+  };
+  let all = vec![ChangeEvent::AllChanged];
+  // Nothing so far: the devices have no policy.
+  assert!(pending(&conn_a).is_empty());
+  assert!(pending(&conn_b).is_empty());
+
+  // A policy granting device a's mounts: device a only.
+  dispatch(WriteRequest::CreatePolicy(CreatePolicy {
+    name: String::from("ws-pc-policy"),
+    enabled: true,
+    groups: Some(vec![String::from("ws-pc-group-a")]),
+    filesystems: Some(vec![fs_a.id.clone()]),
+    all_filesystems: false,
+    environments: Some(vec![env_a.clone()]),
+    all_environments: false,
+    filesystem_write: false,
+    secret_write: false,
+  }))
+  .await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+  // The write refreshed the stored interest.
+  assert_eq!(
+    registry::lock(&conn_a.interest).filesystems,
+    [fs_a.id.0.clone()].into()
+  );
+  let policy =
+    query::policy::get_policy(String::from("ws-pc-policy"))
+      .await
+      .unwrap();
+
+  let update = |change: fn(&mut UpdatePolicy)| {
+    let mut update = UpdatePolicy {
+      id: policy.id.clone(),
+      name: None,
+      enabled: None,
+      groups: None,
+      filesystems: None,
+      all_filesystems: None,
+      environments: None,
+      all_environments: None,
+      filesystem_write: None,
+      secret_write: None,
+    };
+    change(&mut update);
+    WriteRequest::UpdatePolicy(update)
+  };
+
+  // Granting an environment device a does not mount, and write
+  // access: its mounts are served the same, so nothing is sent
+  // (the stored interest still picks the new grant up).
+  let mut grant = UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    filesystems: None,
+    all_filesystems: None,
+    environments: Some(vec![env_a.clone(), env_other.clone()]),
+    all_environments: None,
+    filesystem_write: Some(true),
+    secret_write: Some(true),
+  };
+  dispatch(WriteRequest::UpdatePolicy(grant.clone())).await;
+  assert!(pending(&conn_a).is_empty());
+  assert!(pending(&conn_b).is_empty());
+  assert!(
+    registry::lock(&conn_a.interest)
+      .permitted_environments
+      .as_ref()
+      .unwrap()
+      .contains(&env_other.0)
+  );
+
+  // Granting the second filesystem device a mounts: device a.
+  grant.filesystems = Some(vec![fs_a.id.clone(), fs_b.id.clone()]);
+  dispatch(WriteRequest::UpdatePolicy(grant)).await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+
+  // Adding device b's group: device b now reads its mount, device
+  // a is served the same.
+  dispatch(update(|u| {
+    u.groups = Some(vec![
+      String::from("ws-pc-group-a"),
+      String::from("ws-pc-group-b"),
+    ])
+  }))
+  .await;
+  assert!(pending(&conn_a).is_empty());
+  assert_eq!(pending(&conn_b), all);
+
+  // A second policy for device b granting nothing it mounts, and
+  // its delete: nothing.
+  dispatch(WriteRequest::CreatePolicy(CreatePolicy {
+    name: String::from("ws-pc-unrelated"),
+    enabled: true,
+    groups: Some(vec![String::from("ws-pc-group-b")]),
+    filesystems: None,
+    all_filesystems: false,
+    environments: Some(vec![env_other.clone()]),
+    all_environments: false,
+    filesystem_write: false,
+    secret_write: false,
+  }))
+  .await;
+  let unrelated =
+    query::policy::get_policy(String::from("ws-pc-unrelated"))
+      .await
+      .unwrap();
+  dispatch(WriteRequest::DeletePolicy(DeletePolicy {
+    id: unrelated.id,
+  }))
+  .await;
+  assert!(pending(&conn_a).is_empty());
+  assert!(pending(&conn_b).is_empty());
+
+  // Disabling the policy revokes both devices' mounts.
+  dispatch(update(|u| u.enabled = Some(false))).await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(pending(&conn_b), all);
+  dispatch(update(|u| u.enabled = Some(true))).await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(pending(&conn_b), all);
+
+  // ==== devices declaring their mounts during a policy write ====
+
+  // The write interleaved by hand: the resolution before it, the
+  // write, and its publish, with a connect or a repeat Hello in
+  // between.
+  let with_filesystems = |filesystems| UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    filesystems: Some(filesystems),
+    all_filesystems: None,
+    environments: None,
+    all_environments: None,
+    filesystem_write: None,
+    secret_write: None,
+  };
+  // A repeat Hello, as the reader handles it.
+  let redeclare = async |conn: &DeviceConnection,
+                         mounts: Vec<MountInfo>| {
+    let interest =
+      resolve_interest(&Client::Device(conn.device.clone()), &mounts)
+        .await;
+    *registry::lock(&conn.mounts) = mounts;
+    *registry::lock(&conn.interest) = interest;
+  };
+  let device_c = device("c", "ws-pc-group-a").await.unwrap();
+
+  // Device c (in device a's group) connects after the resolution,
+  // before the write revoking its mount: its connect-time interest
+  // (and its reconnect sync) predate the revoke, so it gets the
+  // event with the devices resolved before the write.
+  let change = events::PolicyChange::before(
+    std::slice::from_ref(&policy.id),
+    &[],
+  )
+  .await;
+  let conn_c =
+    connect(device_c.clone(), vec![fuse("ws-pc-fs-a", &[])]).await;
+  query::policy::update_policy(with_filesystems(vec![
+    fs_b.id.clone(),
+  ]))
+  .await
+  .unwrap();
+  change.publish().await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(pending(&conn_b), all);
+  assert_eq!(pending(&conn_c), all);
+  assert!(registry::lock(&conn_c.interest).filesystems.is_empty());
+
+  // Device c reconnects after the write granting its mount back
+  // committed: its connect-time interest has the grant already.
+  let change = events::PolicyChange::before(
+    std::slice::from_ref(&policy.id),
+    &[],
+  )
+  .await;
+  query::policy::update_policy(with_filesystems(vec![
+    fs_a.id.clone(),
+    fs_b.id.clone(),
+  ]))
+  .await
+  .unwrap();
+  let conn_c =
+    connect(device_c.clone(), vec![fuse("ws-pc-fs-a", &[])]).await;
+  change.publish().await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(pending(&conn_b), all);
+  assert!(pending(&conn_c).is_empty());
+
+  // Device b declares fs_b instead of fs_a after the resolution,
+  // before the write revoking fs_b: served the same by the
+  // declaration resolved before the write, but not by the one it
+  // holds.
+  let change = events::PolicyChange::before(
+    std::slice::from_ref(&policy.id),
+    &[],
+  )
+  .await;
+  redeclare(&conn_b, vec![fuse("ws-pc-fs-b", &[])]).await;
+  query::policy::update_policy(with_filesystems(vec![
+    fs_a.id.clone(),
+  ]))
+  .await
+  .unwrap();
+  change.publish().await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(pending(&conn_b), all);
+  assert!(pending(&conn_c).is_empty());
+  assert!(registry::lock(&conn_b.interest).filesystems.is_empty());
+
+  // Back to the grants and declarations below.
+  redeclare(&conn_b, vec![fuse("ws-pc-fs-a", &[])]).await;
+  dispatch(WriteRequest::UpdatePolicy(with_filesystems(vec![
+    fs_a.id.clone(),
+    fs_b.id.clone(),
+  ])))
+  .await;
+  assert_eq!(pending(&conn_a), all);
+  assert!(pending(&conn_b).is_empty());
+  assert!(pending(&conn_c).is_empty());
+  registry::remove(&conn_c);
+  query::device::delete_device(device_c.id.0).await.unwrap();
+
+  // ==== an archived filesystem's restore ====
+
+  // Archived, fs_b stays in the interest of device a (which mounts
+  // it), as archived: it serves nothing.
+  query::filesystem::delete_filesystem(fs_b.id.clone())
+    .await
+    .unwrap();
+  let mounts = registry::lock(&conn_a.mounts).clone();
+  let interest =
+    resolve_interest(&Client::Device(device_a.clone()), &mounts)
+      .await;
+  assert_eq!(interest.filesystems, [fs_a.id.0.clone()].into());
+  assert_eq!(
+    interest.archived_filesystems,
+    [fs_b.id.0.clone()].into()
+  );
+  *registry::lock(&conn_a.interest) = interest;
+  // Writes to it announce nothing while it is archived (its purge
+  // included)...
+  for request in [
+    WriteRequest::UpdateFilesystem(UpdateFilesystem {
+      id: fs_b.id.clone(),
+      name: None,
+      checkpointing: None,
+      interpolation: None,
+      encryption_key: None,
+      provider: None,
+      repo: None,
+      git_ref: None,
+      subpath: None,
+      clear_source: None,
+    }),
+    WriteRequest::DeleteFilesystem(DeleteFilesystem {
+      id: fs_b.id.clone(),
+    }),
+  ] {
+    assert!(events::change_events(&request).await.is_empty());
+  }
+  // ...but its restore does, reaching device a alone.
+  dispatch(WriteRequest::RestoreFilesystem(RestoreFilesystem {
+    id: fs_b.id.clone(),
+  }))
+  .await;
+  assert_eq!(
+    pending(&conn_a),
+    vec![ChangeEvent::FilesystemChanged {
+      id: fs_b.id.clone()
+    }]
+  );
+  assert!(pending(&conn_b).is_empty());
+
+  // Deleting the policy revokes both devices' mounts again.
+  dispatch(WriteRequest::BatchDeletePolicies(BatchDeletePolicies {
+    ids: vec![policy.id.clone()],
+  }))
+  .await;
+  assert_eq!(pending(&conn_a), all);
+  assert_eq!(pending(&conn_b), all);
+
+  registry::remove(&conn_a);
+  registry::remove(&conn_b);
+  query::device::delete_device(device_a.id.0).await.unwrap();
+  query::device::delete_device(device_b.id.0).await.unwrap();
+  purge_fs(&fs_a.id).await;
+  purge_fs(&fs_b.id).await;
+  purge_env(&env_a).await;
+  purge_env(&env_other).await;
 }

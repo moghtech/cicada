@@ -36,8 +36,14 @@ fn bad_request(
 }
 
 /// Parse an env file into entries, in file order. Errors carry the
-/// offending line number and map to BAD_REQUEST.
+/// offending line number and map to BAD_REQUEST, including a name
+/// no secret may hold (see [representable_name]): the import
+/// creates secrets straight from these names, so the parse is
+/// where they are validated.
 pub fn parse(content: &str) -> mogh_error::Result<Vec<EnvFileEntry>> {
+  // A byte order mark (editors on Windows save one) is not part of
+  // the first name, as in mogh_config's parser of the same syntax.
+  let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
   let mut entries: Vec<EnvFileEntry> = Vec::new();
   let mut seen: HashSet<&str> = HashSet::new();
   let mut comments: Vec<&str> = Vec::new();
@@ -68,6 +74,18 @@ pub fn parse(content: &str) -> mogh_error::Result<Vec<EnvFileEntry>> {
     let name = name.trim();
     if name.is_empty() {
       return Err(bad_request(number, "missing name before `=`"));
+    }
+    // Eg. `export #A=1` or `export export A=1`: the prefix is
+    // stripped once, leaving a name the export could not write
+    // back.
+    if !representable_name(name) {
+      return Err(bad_request(
+        number,
+        format_args!(
+          "{name:?} cannot be a secret name (it starts with '#', \
+          'export ' or a byte order mark, or contains a line break)"
+        ),
+      ));
     }
     if !seen.insert(name) {
       return Err(bad_request(
@@ -154,22 +172,23 @@ fn parse_value(
   }
 }
 
-/// Serialize entries into an env file. An entry with a description
-/// gets its comment lines directly above it, separated from the
-/// previous entry by a blank line so the comments unambiguously
-/// attach to it. Errors on a name the syntax cannot represent.
 /// Whether a name can be written to an env file and parsed back:
-/// parse() trims names, splits on the first `=`, and treats `#`
-/// lines as comments, so an unrepresentable name would not round
-/// trip.
+/// parse() trims names, splits on the first `=`, treats `#` lines
+/// as comments, strips one `export ` prefix and a leading byte
+/// order mark, so an unrepresentable name would not round trip.
 pub fn representable_name(name: &str) -> bool {
   name.trim() == name
     && !name.is_empty()
     && !name.starts_with('#')
     && !name.starts_with("export ")
+    && !name.starts_with('\u{FEFF}')
     && !name.contains(['=', '\n', '\r'])
 }
 
+/// Serialize entries into an env file. An entry with a description
+/// gets its comment lines directly above it, separated from the
+/// previous entry by a blank line so the comments unambiguously
+/// attach to it. Errors on a name the syntax cannot represent.
 pub fn serialize(
   entries: impl IntoIterator<Item = EnvFileEntry>,
 ) -> mogh_error::Result<String> {
@@ -300,6 +319,19 @@ mod tests {
   }
 
   #[test]
+  fn strips_a_leading_byte_order_mark() {
+    assert_eq!(
+      parse("\u{FEFF}A=1\nB=2\n").unwrap(),
+      vec![entry("A", "1", ""), entry("B", "2", "")]
+    );
+    // Before a description line, the comment still attaches.
+    assert_eq!(
+      parse("\u{FEFF}# described\nA=1\n").unwrap(),
+      vec![entry("A", "1", "described")]
+    );
+  }
+
+  #[test]
   fn rejects_malformed_lines() {
     for (content, message) in [
       ("KEY", "line 1"),
@@ -309,6 +341,14 @@ mod tests {
       ("A='unterminated", "line 1"),
       ("A=\"closed\" extra", "line 1"),
       ("A=\"bad \\x escape\"", "line 1"),
+      // Names the export could not write back: one `export `
+      // prefix is stripped, a `#` after it is no comment, a byte
+      // order mark only strips at the start of the file, and a
+      // lone CR does not end a line.
+      ("export #A=1", "line 1"),
+      ("A=1\nexport export A=1", "line 2"),
+      ("A=1\n\u{FEFF}B=2", "line 2"),
+      ("A\rB=1", "line 1"),
     ] {
       let error = parse(content).unwrap_err();
       let error = format!("{:#}", error.error);
@@ -351,7 +391,9 @@ mod tests {
 
   #[test]
   fn rejects_unrepresentable_names() {
-    for name in ["", " PAD ", "#NAME", "A=B", "NEW\nLINE"] {
+    for name in
+      ["", " PAD ", "#NAME", "A=B", "NEW\nLINE", "\u{FEFF}NAME"]
+    {
       let err = serialize([entry(name, "v", "")])
         .expect_err(&format!("{name:?} should not serialize"));
       // The export surfaces it as a CONFLICT: the secret exists,

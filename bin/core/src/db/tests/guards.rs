@@ -17,9 +17,8 @@ pub(super) async fn resolver_guards_suite() {
         ListOnboardingKeys, Search,
       },
       write::{
-        BatchDeleteSecrets, CreateFilesystem, DeleteDevice,
-        DeleteUser, UpdateDevice, UpdateFilesystem, UpdateNode,
-        UpdateSecretData, UpdateUser,
+        BatchDeleteSecrets, DeleteDevice, DeleteUser, UpdateDevice,
+        UpdateFilesystem, UpdateNode, UpdateSecretData, UpdateUser,
       },
       ws::CoreWsFrame,
     },
@@ -521,18 +520,7 @@ pub(super) async fn resolver_guards_suite() {
   // ==== UpdateNode: write permission, managed tree, interpolation ====
 
   let key = seeded_memory_key("guard-key", 91).await;
-  let fs = query::filesystem::create_filesystem(CreateFilesystem {
-    name: String::from("guard-fs"),
-    checkpointing: None,
-    interpolation: None,
-    encryption_key: Some(key.id.clone()),
-    provider: None,
-    repo: None,
-    git_ref: None,
-    subpath: None,
-  })
-  .await
-  .unwrap();
+  let fs = keyed_filesystem("guard-fs", &key.id).await;
   let folder =
     node(&fs.id, 1, "guard-folder", NodeKind::Folder).await;
   let file = node(&fs.id, 1, "guard.txt", NodeKind::File).await;
@@ -728,11 +716,13 @@ pub(super) async fn resolver_guards_suite() {
   // ==== secret writes: secret_write, all-or-nothing batches ====
 
   let create_secret = |name: &str, environment: &EnvironmentId| {
-    query::secret::create_secret(query::secret::CreateSecretQuery {
-      name: String::from(name),
-      environment: environment.clone(),
-      description: String::new(),
-    })
+    query::secret::create_secret_without_data(
+      query::secret::CreateSecretQuery {
+        name: String::from(name),
+        environment: environment.clone(),
+        description: String::new(),
+      },
+    )
   };
   let s_granted =
     create_secret("GUARD_GRANTED", &env_granted).await.unwrap();
@@ -1030,18 +1020,10 @@ pub(super) async fn resolver_guards_suite() {
     conflict_on_unique_violation(err).status,
     StatusCode::CONFLICT
   );
-  let err = query::filesystem::create_filesystem(CreateFilesystem {
-    name: String::from("guard-fs"),
-    checkpointing: None,
-    interpolation: None,
-    encryption_key: None,
-    provider: None,
-    repo: None,
-    git_ref: None,
-    subpath: None,
-  })
-  .await
-  .unwrap_err();
+  let err =
+    query::filesystem::create_filesystem(filesystem_body("guard-fs"))
+      .await
+      .unwrap_err();
   assert_eq!(
     conflict_on_unique_violation(err).status,
     StatusCode::CONFLICT

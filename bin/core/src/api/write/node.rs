@@ -9,10 +9,12 @@ use cicada_client::{
     },
   },
   entities::{
+    CheckpointingMode,
     checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
     filesystem::FilesystemRecord,
-    node::{NodeKind, NodeRecord},
+    node::{NodeId, NodeKind, NodeRecord},
+    typeid::ResourceId as _,
   },
 };
 use mogh_error::anyhow::Context as _;
@@ -28,9 +30,11 @@ use crate::{
   api::write::{WriteArgs, names::validate_name, restore_all_in_tx},
   db::{
     query::{
-      self, checkpoint::CreateCheckpointQuery, node::CreateNodeQuery,
+      self,
+      checkpoint::CreateCheckpointQuery,
+      node::{CreateNodeData, CreateNodeQuery},
     },
-    sql::Page,
+    sql::{Page, new_id},
   },
   encryption::{
     Interpolation, decrypt_data, decrypt_node, decrypt_nodes_lossy,
@@ -115,27 +119,7 @@ impl Resolve<WriteArgs> for CreateNode {
       std::mem::take(&mut self.environments),
     )
     .await?;
-    // For files, resolve the filesystem / encryption key before
-    // inserting, so a missing key does not leave behind an empty node.
-    let file = if let NodeKind::File = self.kind {
-      let filesystem =
-        query::filesystem::get_filesystem(self.filesystem.0.clone())
-          .await?;
-      let encryption_key = filesystem_write_key(&filesystem).await?;
-      // Load the key before inserting, so an unusable key
-      // (uninitialized Memory key, unreachable KMS) cannot leave
-      // behind a file without data.
-      crate::encryption::encryption_keys()
-        .get_or_insert(&encryption_key.0)
-        .await
-        .map_err(|e| {
-          e.error.context("Encryption key is not usable")
-        })?;
-      Some((filesystem, encryption_key))
-    } else {
-      None
-    };
-    let node = query::node::create_node(CreateNodeQuery {
+    let body = CreateNodeQuery {
       filesystem: self.filesystem,
       parent: self.parent,
       name: self.name,
@@ -143,41 +127,73 @@ impl Resolve<WriteArgs> for CreateNode {
       kind: self.kind,
       checkpointing: self.checkpointing,
       interpolation: self.interpolation,
-    })
-    .await?;
-    let node = if let Some((filesystem, encryption_key)) = file {
-      let data = self.data.unwrap_or_default();
-      let size = data.len() as u64;
+    };
+    let node = match body.kind {
+      NodeKind::Folder => query::node::create_node(body).await?,
+      NodeKind::File => {
+        // Resolve and load the filesystem's encryption key before
+        // inserting, so a missing or unusable key (uninitialized
+        // Memory key, unreachable KMS) cannot leave behind a file
+        // without data.
+        let filesystem = query::filesystem::get_filesystem(
+          body.filesystem.0.clone(),
+        )
+        .await?;
+        let encryption_key =
+          filesystem_write_key(&filesystem).await?;
+        crate::encryption::encryption_keys()
+          .get_or_insert(&encryption_key.0)
+          .await
+          .map_err(|e| {
+            e.error.context("Encryption key is not usable")
+          })?;
 
-      let data =
-        encrypt_data(&encryption_key.0, data.as_bytes(), &node.id.0)
-          .await?;
+        // The contents go in with the row (see
+        // query::node::create_file_node): the id is generated up
+        // front, as the data's associated data.
+        let id = NodeId::from_u128(new_id().as_u128());
+        let data = self.data.unwrap_or_default();
+        let size = data.len() as u64;
+        let data =
+          encrypt_data(&encryption_key.0, data.as_bytes(), &id.0)
+            .await?;
 
-      let checkpoint = self
-        .checkpoint
-        .unwrap_or_else(|| filesystem.checkpointing.enabled())
-        // Doing like this only clones when necessary
-        .then(|| CreateCheckpointQuery {
-          target: CheckpointTarget::Node(node.id.clone()),
-          name: self
-            .checkpoint_name
-            .unwrap_or_else(|| String::from("Create file"))
-            .into(),
-          description: self.checkpoint_description,
-          encryption_key: encryption_key.clone(),
-          data: data.clone(),
-        });
+        // By default the new node's own checkpointing mode decides,
+        // `Inherit` taking the filesystem's, like UpdateNodeData.
+        let checkpoint = self
+          .checkpoint
+          .unwrap_or_else(|| {
+            body
+              .checkpointing
+              .unwrap_or(CheckpointingMode::Inherit)
+              .maybe_inherit(filesystem.checkpointing)
+              .enabled()
+          })
+          // Doing like this only clones when necessary
+          .then(|| CreateCheckpointQuery {
+            target: CheckpointTarget::Node(id.clone()),
+            name: self
+              .checkpoint_name
+              .unwrap_or_else(|| String::from("Create file"))
+              .into(),
+            description: self.checkpoint_description,
+            encryption_key: encryption_key.clone(),
+            data: data.clone(),
+          });
 
-      query::node::update_node_data_checkpointed(
-        node.id,
-        encryption_key,
-        data,
-        size,
-        checkpoint,
-      )
-      .await?
-    } else {
-      node
+        query::node::create_file_node(
+          body,
+          CreateNodeData {
+            id,
+            encryption_key,
+            data,
+            size,
+            checkpoint,
+            synced_oid: None,
+          },
+        )
+        .await?
+      }
     };
     decrypt_node(node, &interpolation).await
   }
@@ -391,32 +407,12 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
 
     let node_id = node.id.clone();
 
-    let mut data = decrypt_node(node, &Default::default())
+    let data = decrypt_node(node, &Default::default())
       .await?
       .data
       .unwrap_or_default()
       .into_bytes();
-
-    // The offset is client controlled: guard the arithmetic and
-    // the zero-fill allocation a huge offset would force.
-    let offset = usize::try_from(self.offset)
-      .ok()
-      .filter(|offset| *offset <= MAX_FILE_BYTES)
-      .with_context(|| {
-        format!("Write offset exceeds the {MAX_FILE_BYTES} byte file size limit")
-      })
-      .status_code(StatusCode::BAD_REQUEST)?;
-    let end = offset
-      .checked_add(self.data.len())
-      .filter(|end| *end <= MAX_FILE_BYTES)
-      .with_context(|| {
-        format!("Write extends past the {MAX_FILE_BYTES} byte file size limit")
-      })
-      .status_code(StatusCode::BAD_REQUEST)?;
-    if data.len() < end {
-      data.resize(end, 0);
-    }
-    data[offset..end].copy_from_slice(&self.data);
+    let data = splice_file_bytes(data, self.offset, &self.data)?;
 
     let size = data.len() as u64;
     let data =
@@ -449,6 +445,55 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
 
     decrypt_node(node, &interpolation).await
   }
+}
+
+/// The file contents with `bytes` written at `offset` (a gap past
+/// the end zero-filled), for [UpdateNodeDataBytes].
+///
+/// The offset is client controlled: the arithmetic and the
+/// zero-fill allocation a huge offset would force are bounded by
+/// [MAX_FILE_BYTES] (400). File contents are text, and every read
+/// decrypts them as UTF-8, so a write leaving them invalid (binary
+/// data, or a chunk ending inside a multi-byte character) is
+/// refused (400) before anything is stored: committed, it would
+/// make every later read and byte write of the file fail.
+fn splice_file_bytes(
+  mut data: Vec<u8>,
+  offset: u64,
+  bytes: &[u8],
+) -> mogh_error::Result<Vec<u8>> {
+  let offset = usize::try_from(offset)
+    .ok()
+    .filter(|offset| *offset <= MAX_FILE_BYTES)
+    .with_context(|| {
+      format!(
+        "Write offset exceeds the {MAX_FILE_BYTES} byte file size limit"
+      )
+    })
+    .status_code(StatusCode::BAD_REQUEST)?;
+  let end = offset
+    .checked_add(bytes.len())
+    .filter(|end| *end <= MAX_FILE_BYTES)
+    .with_context(|| {
+      format!(
+        "Write extends past the {MAX_FILE_BYTES} byte file size limit"
+      )
+    })
+    .status_code(StatusCode::BAD_REQUEST)?;
+  if data.len() < end {
+    data.resize(end, 0);
+  }
+  data[offset..end].copy_from_slice(bytes);
+  if let Err(e) = std::str::from_utf8(&data) {
+    return Err(
+      mogh_error::anyhow::anyhow!(
+        "Write leaves the file contents invalid UTF-8 (at byte {}): file contents must be text",
+        e.valid_up_to()
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(data)
 }
 
 //
@@ -913,15 +958,17 @@ async fn copy_node_tree(
 
 /// Copy a single node row under `parent` with `name`. File data is
 /// decrypted and re-encrypted for the new node: envelopes bind to
-/// node ids, so ciphertext cannot be shared between rows. Copied
-/// files checkpoint like fresh writes when checkpointing applies.
+/// node ids, so ciphertext cannot be shared between rows. The copy
+/// is created with its data in one transaction (see
+/// query::node::create_file_node), and checkpoints like a fresh
+/// write when checkpointing applies.
 async fn copy_node(
   source: NodeRecord,
   parent: u64,
   name: String,
   filesystem: &FilesystemRecord,
 ) -> mogh_error::Result<NodeRecord> {
-  let node = query::node::create_node(CreateNodeQuery {
+  let body = CreateNodeQuery {
     filesystem: source.filesystem.clone(),
     parent,
     name,
@@ -929,39 +976,105 @@ async fn copy_node(
     kind: source.kind,
     checkpointing: Some(source.checkpointing),
     interpolation: Some(source.interpolation),
-  })
-  .await?;
+  };
   let (Some(data), Some(encryption_key)) =
     (source.data, source.encryption_key)
   else {
-    return Ok(node);
+    return query::node::create_node(body).await;
   };
   let bytes = decrypt_data(&encryption_key.0, data, &source.id.0)
     .await?
     .context("Cannot copy file: encryption key unavailable")?;
   let size = bytes.len() as u64;
-  let data =
-    encrypt_data(&encryption_key.0, &bytes, &node.id.0).await?;
+  let id = NodeId::from_u128(new_id().as_u128());
+  let data = encrypt_data(&encryption_key.0, &bytes, &id.0).await?;
 
-  let checkpoint = node
+  let checkpoint = source
     .checkpointing
     .maybe_inherit(filesystem.checkpointing)
     .enabled()
     // Doing like this only clones when necessary
     .then(|| CreateCheckpointQuery {
-      target: CheckpointTarget::Node(node.id.clone()),
+      target: CheckpointTarget::Node(id.clone()),
       name: Some(String::from("Copy file")),
       description: None,
       encryption_key: encryption_key.clone(),
       data: data.clone(),
     });
 
-  query::node::update_node_data_checkpointed(
-    node.id,
-    encryption_key,
-    data,
-    size,
-    checkpoint,
+  query::node::create_file_node(
+    body,
+    CreateNodeData {
+      id,
+      encryption_key,
+      data,
+      size,
+      checkpoint,
+      synced_oid: None,
+    },
   )
   .await
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// Byte writes land at their offset (zero-filling a gap), stay
+  /// within the size limit, and never leave the contents invalid
+  /// UTF-8, which would make every later read of the file fail.
+  #[test]
+  fn splice_file_bytes_keeps_contents_text() {
+    let splice = |data: &str, offset: u64, bytes: &[u8]| {
+      splice_file_bytes(data.as_bytes().to_vec(), offset, bytes)
+    };
+    assert_eq!(splice("hello", 0, b"J").unwrap(), b"Jello");
+    assert_eq!(
+      splice("hello", 5, b" world").unwrap(),
+      b"hello world"
+    );
+    assert_eq!(splice("", 2, b"x").unwrap(), b"\0\0x");
+    // A multi-byte character written whole, over ASCII.
+    assert_eq!(
+      splice("cafe", 3, "é".as_bytes()).unwrap(),
+      "café".as_bytes()
+    );
+
+    // A chunk ending inside a character (the first byte of `é`),
+    // one starting inside a character (its continuation byte), one
+    // overwriting half of a character, or binary data: 400, nothing
+    // to store.
+    for (data, offset, bytes) in [
+      ("caf", 3, &b"\xC3"[..]),
+      ("cafe", 4, &b"\xA9"[..]),
+      ("café", 4, &b"x"[..]),
+      ("", 0, &b"\x00\x01\xFF\xFE"[..]),
+    ] {
+      let err = splice(data, offset, bytes).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bytes:?}");
+      assert!(
+        format!("{:#}", err.error).contains("invalid UTF-8"),
+        "{bytes:?}"
+      );
+    }
+    // Overwriting a character's first byte with a complete one
+    // leaves its continuation byte dangling: refused as well.
+    let err = splice("é", 0, b"e").unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+    // The size limit, on the offset and on the end.
+    let over = MAX_FILE_BYTES as u64 + 1;
+    assert_eq!(
+      splice("", over, b"").unwrap_err().status,
+      StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+      splice("", MAX_FILE_BYTES as u64, b"x").unwrap_err().status,
+      StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+      splice("", u64::MAX, b"x").unwrap_err().status,
+      StatusCode::BAD_REQUEST
+    );
+  }
 }

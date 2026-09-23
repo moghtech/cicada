@@ -140,8 +140,8 @@ pub(crate) fn http_client(
 }
 
 /// How much of a remote error body is echoed into an error
-/// string. A failed key load is cached for
-/// [crate::encryption::keys] FAILURE_TTL, a failed git sync is
+/// string. A failed key load is cached for the key cache's
+/// `FAILURE_TTL` (`crate::encryption::keys`), a failed git sync is
 /// stored in `filesystems.last_error`, and the Test* requests
 /// return them. An endpoint answering with megabytes must not
 /// be stored.

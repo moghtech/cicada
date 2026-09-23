@@ -237,15 +237,8 @@ pub(super) async fn secret_move_rotation_suite() {
   use mogh_error::StatusCode;
   use mogh_resolver::Resolve as _;
 
-  use crate::api::WriteArgs;
-
-  let args = WriteArgs {
-    client: user_client("rot-admin", true, Vec::new()).await,
-    api_key: None,
-    token: None,
-    device_key: None,
-    ip: TEST_IP,
-  };
+  let args =
+    write_args(user_client("rot-admin", true, Vec::new()).await);
   let k1 = seeded_memory_key("rot-k1", 31).await;
   let k2 = seeded_memory_key("rot-k2", 32).await;
 
@@ -397,14 +390,8 @@ pub(super) async fn secret_move_rotation_suite() {
   let create_fs = async |name: &str,
                          key: &cicada_client::entities::encryption_key::EncryptionKeyId| {
     CreateFilesystem {
-      name: String::from(name),
-      checkpointing: None,
-      interpolation: None,
       encryption_key: Some(key.clone()),
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
+      ..filesystem_body(name)
     }
     .resolve(&args)
     .await
@@ -551,14 +538,15 @@ pub(super) async fn fingerprint_suite(
   );
 
   // Creating a secret moves it.
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("FP_SECRET"),
       environment: a_id.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   let with_secret = fp(vec![a.clone()]).await;
   assert_ne!(with_secret, base);
 
@@ -574,11 +562,13 @@ pub(super) async fn fingerprint_suite(
   assert_ne!(with_data, with_secret);
 
   // A secret in another environment does not move it.
-  query::secret::create_secret(query::secret::CreateSecretQuery {
-    name: String::from("FP_OTHER"),
-    environment: b_id.clone(),
-    description: String::new(),
-  })
+  query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("FP_OTHER"),
+      environment: b_id.clone(),
+      description: String::new(),
+    },
+  )
   .await
   .unwrap();
   assert_eq!(with_data, fp(vec![a.clone()]).await);
@@ -613,16 +603,65 @@ pub(super) async fn fingerprint_suite(
     .unwrap()
     .fingerprint
   };
-  let before = child_fp(admin.clone()).await;
-  assert_eq!(before, child_fp(admin.clone()).await);
-  query::secret::create_secret(query::secret::CreateSecretQuery {
-    name: String::from("FP_INHERITED"),
-    environment: a_id.clone(),
-    description: String::new(),
+  // Grants flow up: a client granted the child alone fingerprints
+  // what it inherits too, the same material an admin gets.
+  let policy = query::policy::create_policy(CreatePolicy {
+    all_filesystems: false,
+    all_environments: false,
+    name: String::from("fp-scoped"),
+    enabled: true,
+    groups: Some(vec![String::from("fp-scoped")]),
+    filesystems: None,
+    environments: Some(vec![child.id.clone()]),
+    filesystem_write: false,
+    secret_write: false,
   })
   .await
   .unwrap();
+  let scoped =
+    user_client("fp-scoped", false, vec![String::from("fp-scoped")])
+      .await;
+  let before = child_fp(admin.clone()).await;
+  assert_eq!(before, child_fp(admin.clone()).await);
+  assert_eq!(before, child_fp(scoped.clone()).await);
+  query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("FP_INHERITED"),
+      environment: a_id.clone(),
+      description: String::new(),
+    },
+  )
+  .await
+  .unwrap();
   assert_ne!(before, child_fp(admin.clone()).await);
+  assert_eq!(
+    child_fp(admin.clone()).await,
+    child_fp(scoped.clone()).await
+  );
+  // ...never down: granted the parent alone, the child is
+  // FORBIDDEN.
+  query::policy::update_policy(UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    filesystems: None,
+    all_filesystems: None,
+    environments: Some(vec![a_id.clone()]),
+    all_environments: None,
+    filesystem_write: None,
+    secret_write: None,
+  })
+  .await
+  .unwrap();
+  let err = GetEnvironmentsFingerprint {
+    environments: vec![String::from("fp-a/child")],
+  }
+  .resolve(&read_args(scoped))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
+  query::policy::delete_policy(policy.id).await.unwrap();
   query::environment::delete_environment(child.id.clone())
     .await
     .unwrap();
@@ -738,11 +777,36 @@ pub(super) async fn env_file_suite() {
     export_secrets(admin.clone()).await.unwrap(),
     entries(&file)
   );
-  // Feeding the export back is a no-op.
+  // Feeding the export back is a no-op...
   let res = update(admin.clone(), &file, true).await.unwrap();
   assert!(res.created.is_empty() && res.updated.is_empty());
   assert!(res.deleted.is_empty());
   assert_eq!(res.unchanged.len(), 2);
+  // ...saved with a byte order mark too (as editors on Windows
+  // do), which is not part of the first name: nothing is created
+  // under a name carrying it, nor the real one deleted.
+  let res = update(admin.clone(), &format!("\u{FEFF}{file}"), true)
+    .await
+    .unwrap();
+  assert!(res.created.is_empty() && res.updated.is_empty());
+  assert!(res.deleted.is_empty());
+  assert_eq!(res.unchanged.len(), 2);
+  // A name no secret may hold (one `export ` prefix is stripped,
+  // the rest is the name) is refused up front, nothing written.
+  // So is a created name holding the interpolation separator `:`,
+  // which env syntax carries but no template could reference.
+  for bad in [
+    "export #A=1\n",
+    "B=2\nexport export C=1\n",
+    "B=2\ndb:url=x\n",
+  ] {
+    let err = update(admin.clone(), bad, false).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST, "{bad:?}");
+  }
+  assert_eq!(
+    export_secrets(admin.clone()).await.unwrap(),
+    entries(&file)
+  );
 
   // A changed value updates, an unlisted secret deletes only with
   // delete_unlisted, and the export reflects both.
@@ -816,17 +880,101 @@ pub(super) async fn env_file_suite() {
     }
   };
   update_child("CHILD_ONLY=c\n", false).await.unwrap();
+  let inherited = [
+    ("CHILD_ONLY".into(), "c".into(), String::new()),
+    (
+      "DB_URL".into(),
+      "postgres://db/app2".into(),
+      "via environment 'envfile-env'\nThe database url".into(),
+    ),
+  ];
+  assert_eq!(entries(&export_child(false).await), inherited);
+
+  // Grants flow up the tree: a client granted the child alone
+  // (the usual device grant) reads what it inherits, in both
+  // exports, while the parent itself stays FORBIDDEN...
+  let policy = query::policy::create_policy(CreatePolicy {
+    all_filesystems: false,
+    all_environments: false,
+    name: String::from("envfile-scoped"),
+    enabled: true,
+    groups: Some(vec![String::from("envfile-scoped")]),
+    filesystems: None,
+    environments: Some(vec![child.id.clone()]),
+    filesystem_write: false,
+    secret_write: false,
+  })
+  .await
+  .unwrap();
+  let scoped = user_client(
+    "envfile-scoped",
+    false,
+    vec![String::from("envfile-scoped")],
+  )
+  .await;
+  let scoped_export = |environment: &str| {
+    let environments = vec![String::from(environment)];
+    let client = scoped.clone();
+    async move {
+      GetEnvironmentEnvFile {
+        environments,
+        local_only: false,
+      }
+      .resolve(&read_args(client))
+      .await
+    }
+  };
   assert_eq!(
-    entries(&export_child(false).await),
-    [
-      ("CHILD_ONLY".into(), "c".into(), String::new()),
-      (
-        "DB_URL".into(),
-        "postgres://db/app2".into(),
-        "via environment 'envfile-env'\nThe database url".into()
-      ),
-    ]
+    entries(
+      &scoped_export("envfile-env/child").await.unwrap().env_file
+    ),
+    inherited
   );
+  let structured = GetEnvironmentSecrets {
+    environments: vec![String::from("envfile-env/child")],
+    local_only: false,
+  }
+  .resolve(&read_args(scoped.clone()))
+  .await
+  .unwrap()
+  .into_iter()
+  .map(|e| (e.name, e.value, e.description))
+  .collect::<Vec<_>>();
+  assert_eq!(structured, inherited);
+  let err = scoped_export("envfile-env").await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // ...and an environment that does not exist is the same
+  // FORBIDDEN to it (only unscoped clients get the 404), so it
+  // cannot probe paths outside its grants.
+  let err = scoped_export("envfile-env/nope").await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = GetEnvironmentEnvFile {
+    environments: vec![String::from("envfile-env/nope")],
+    local_only: false,
+  }
+  .resolve(&read_args(admin.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  // Never down: granted the parent alone, the child is FORBIDDEN.
+  query::policy::update_policy(UpdatePolicy {
+    id: policy.id.clone(),
+    name: None,
+    enabled: None,
+    groups: None,
+    filesystems: None,
+    all_filesystems: None,
+    environments: Some(vec![env.id.clone()]),
+    all_environments: None,
+    filesystem_write: None,
+    secret_write: None,
+  })
+  .await
+  .unwrap();
+  let err = scoped_export("envfile-env/child").await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  scoped_export("envfile-env").await.unwrap();
+  query::policy::delete_policy(policy.id).await.unwrap();
   let local = export_child(true).await;
   assert_eq!(
     entries(&local),
@@ -885,14 +1033,15 @@ pub(super) async fn env_file_suite() {
   // outside the env file path) makes the whole export a CONFLICT:
   // the secret exists, it just cannot round trip, and silently
   // dropping it would corrupt a later import.
-  let odd =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let odd = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("ODD=NAME"),
       environment: env.id.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   let err = export(admin.clone()).await.unwrap_err();
   assert_eq!(err.status, StatusCode::CONFLICT);
   query::secret::delete_secret(odd.id.0.clone())
@@ -900,6 +1049,34 @@ pub(super) async fn env_file_suite() {
     .unwrap();
   query::secret::delete_secret(odd.id.0).await.unwrap();
   export(admin.clone()).await.unwrap();
+
+  // A secret named before the `:` rule (renamed beneath the api
+  // here) keeps exporting and round tripping unchanged: only
+  // created names are held to the rule.
+  update(admin.clone(), "LEGACY=l\n", false).await.unwrap();
+  let legacy = query::secret::find_active_secret(&env.id, "LEGACY")
+    .await
+    .unwrap()
+    .unwrap();
+  query::secret::update_secret(
+    cicada_client::api::write::UpdateSecret {
+      id: legacy.id.clone(),
+      name: Some(String::from("legacy:name")),
+      environment: None,
+      description: None,
+    },
+  )
+  .await
+  .unwrap();
+  let file = export(admin.clone()).await.unwrap().env_file;
+  assert!(file.contains("legacy:name=l"), "{file}");
+  let res = update(admin.clone(), &file, false).await.unwrap();
+  assert!(res.created.is_empty() && res.updated.is_empty());
+  assert!(res.unchanged.contains(&String::from("legacy:name")));
+  query::secret::delete_secret(legacy.id.0.clone())
+    .await
+    .unwrap();
+  query::secret::delete_secret(legacy.id.0).await.unwrap();
 
   // The environment's key awaiting initialization (its material
   // gone from the process map, as after a restart): the current
@@ -984,6 +1161,75 @@ pub(super) async fn env_file_suite() {
   assert_eq!(renamed.name, "RENAMED");
   let file = export(admin.clone()).await.unwrap().env_file;
   assert!(entries(&file).iter().any(|(name, ..)| name == "RENAMED"));
+
+  // A secret is created with its value: the row, its data and the
+  // "Create secret" checkpoint commit together, so the strict
+  // export never meets it without a value (a 409). Held on its
+  // checkpoint insert (the table locked), the create is not
+  // visible at all; the export goes on without it.
+  let hold_checkpoints = async || {
+    let mut tx = crate::db::pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE checkpoints IN EXCLUSIVE MODE")
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+    tx
+  };
+  let exported = async || {
+    entries(&export(admin.clone()).await.unwrap().env_file)
+      .into_iter()
+      .map(|(name, value, _)| (name, value))
+      .collect::<Vec<_>>()
+  };
+  let held = hold_checkpoints().await;
+  let creating = tokio::spawn(create("ATOMIC"));
+  tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+  assert!(!creating.is_finished(), "the create waits on the lock");
+  assert!(
+    query::secret::find_secret("ATOMIC", &env.id).await.is_err(),
+    "an uncommitted create is invisible"
+  );
+  assert!(!exported().await.iter().any(|(name, _)| name == "ATOMIC"));
+  held.rollback().await.unwrap();
+  let created = creating.await.unwrap().unwrap();
+  assert_eq!(created.data.as_deref(), Some("value"));
+  assert_eq!(
+    query::checkpoint::current_version(&CheckpointTarget::Secret(
+      created.id.clone()
+    ))
+    .await
+    .unwrap()
+    .0,
+    1,
+    "the create's checkpoint committed with it"
+  );
+  assert!(
+    exported()
+      .await
+      .contains(&(String::from("ATOMIC"), String::from("value")))
+  );
+  // The env file import creates the same way.
+  let held = hold_checkpoints().await;
+  let importing = tokio::spawn(update(
+    admin.clone(),
+    "ATOMIC_IMPORT=imported\n",
+    false,
+  ));
+  tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+  assert!(!importing.is_finished(), "the import waits on the lock");
+  assert!(
+    !exported()
+      .await
+      .iter()
+      .any(|(name, _)| name == "ATOMIC_IMPORT")
+  );
+  held.rollback().await.unwrap();
+  let imported = importing.await.unwrap().unwrap();
+  assert_eq!(imported.created, [String::from("ATOMIC_IMPORT")]);
+  assert!(exported().await.contains(&(
+    String::from("ATOMIC_IMPORT"),
+    String::from("imported")
+  )));
 
   purge_env(&env.id).await;
   purge_key(&key.id).await;

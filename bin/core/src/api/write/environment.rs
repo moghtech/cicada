@@ -3,17 +3,22 @@ use cicada_client::api::write::{
   CreateEnvironment, DeleteEnvironment, RestoreEnvironment,
   UpdateEnvironment,
 };
+use cicada_client::entities::environment::EnvironmentId;
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, names::validate_name, restore_all_in_tx},
-  db::query,
+  api::write::{
+    WriteArgs, names::validate_environment_name, restore_all_in_tx,
+  },
+  db::{query, sql::id_uuid},
 };
 
 // An environment's name is one segment of its path, which
 // addresses it over the Vault compatible api (`<path>/<secret>`),
 // in mount specs and as a directory on devices: the filesystem
-// name rule (not empty, not `.` / `..`, no `/` or NUL) applies.
+// name rule (not empty, not `.` / `..`, no `/` or NUL) applies,
+// and the separators of the environment list grammars are refused
+// (see validate_environment_name).
 
 impl Resolve<WriteArgs> for CreateEnvironment {
   #[instrument(
@@ -32,7 +37,7 @@ impl Resolve<WriteArgs> for CreateEnvironment {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    self.name = validate_name("environment", &self.name)?;
+    self.name = validate_environment_name(&self.name)?;
     // The in-use encryption key is environment-wide: resolve the
     // default at creation so every environment carries a concrete
     // key. An environment created before any key exists stays
@@ -82,7 +87,7 @@ impl Resolve<WriteArgs> for UpdateEnvironment {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     if let Some(name) = self.name.as_deref() {
-      self.name = Some(validate_name("environment", name)?);
+      self.name = Some(validate_environment_name(name)?);
     }
     // The environment-wide key must be usable before it is
     // adopted: every secret rotates onto it below.
@@ -193,9 +198,23 @@ impl Resolve<WriteArgs> for BatchRestoreEnvironments {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    restore_all_in_tx(self.ids, |tx, id| {
+    // Parents first, so a batch holding a child and its archived
+    // parent restores in any request order.
+    let ordered =
+      query::environment::parents_first(self.ids.clone()).await?;
+    let mut restored = restore_all_in_tx(ordered, |tx, id| {
       Box::pin(query::environment::restore_environment_on(tx, id))
     })
-    .await
+    .await?;
+    // Served in request order, like the other batch restores.
+    let position = |id: &EnvironmentId| {
+      let uuid = id_uuid(id).ok();
+      self
+        .ids
+        .iter()
+        .position(|requested| id_uuid(requested).ok() == uuid)
+    };
+    restored.sort_by_key(|environment| position(&environment.id));
+    Ok(restored)
   }
 }

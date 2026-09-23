@@ -7,7 +7,7 @@ use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
-use strum::{Display, EnumDiscriminants};
+use strum::{Display, EnumDiscriminants, EnumIter};
 use tracing::Instrument as _;
 use typeshare::typeshare;
 use ulid::Ulid;
@@ -69,6 +69,10 @@ pub struct WriteArgs {
 /// An `expires` request field (unix milliseconds, 0 for never) as
 /// the stored expiry. A value outside chrono's range would wrap
 /// negative and land as "never expires": refused (400) instead.
+///
+/// The one rule for every credential carrying an `expires`: api
+/// keys (the auth api's `CreateApiKey`), onboarding keys and
+/// recovery keys.
 pub(crate) fn expires_at_from_millis(
   millis: u64,
 ) -> mogh_error::Result<Option<Iso8601Timestamp>> {
@@ -209,7 +213,13 @@ pub(crate) async fn credential_encryption_key(
 #[derive(
   Debug, Clone, Serialize, Deserialize, Resolve, EnumDiscriminants,
 )]
-#[strum_discriminants(name(WriteRequestMethod), derive(Display))]
+// EnumIter: the db tests' admin gate suite walks every method
+// (its exhaustive match classifies each one, so a new request is
+// classified there before the tests compile).
+#[strum_discriminants(
+  name(WriteRequestMethod),
+  derive(Display, EnumIter)
+)]
 #[args(WriteArgs)]
 #[response(Response)]
 #[error(mogh_error::Error)]
@@ -1027,6 +1037,22 @@ mod tests {
   use cicada_client::entities::typeid::encode;
 
   use super::*;
+
+  /// 0 is "never expires", a sane millisecond timestamp converts,
+  /// and a value chrono cannot represent is refused with 400
+  /// rather than quietly becoming a never-expiring credential.
+  #[test]
+  fn expires_at_refuses_unrepresentable_timestamps() {
+    assert_eq!(expires_at_from_millis(0).unwrap(), None);
+    assert_eq!(
+      expires_at_from_millis(1_700_000_000_000).unwrap(),
+      Iso8601Timestamp::from_timestamp(1_700_000_000, 0)
+    );
+    for invalid in [u64::MAX, u64::MAX / 1_000, 1 << 60] {
+      let err = expires_at_from_millis(invalid).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+  }
 
   #[tokio::test]
   async fn lift_created_id_reads_flat_and_nested_ids() {

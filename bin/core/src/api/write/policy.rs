@@ -3,7 +3,9 @@ use cicada_client::api::write::{
 };
 use mogh_resolver::Resolve;
 
-use crate::{api::write::WriteArgs, db::query};
+use crate::{
+  api::write::WriteArgs, db::query, ws::events::PolicyChange,
+};
 
 //
 
@@ -29,7 +31,16 @@ impl Resolve<WriteArgs> for CreatePolicy {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::policy::create_policy(self).await
+    // Policy writes target their change events themselves, see
+    // PolicyChange.
+    let change = PolicyChange::before(
+      &[],
+      self.groups.as_deref().unwrap_or_default(),
+    )
+    .await;
+    let policy = query::policy::create_policy(self).await?;
+    change.publish().await;
+    Ok(policy)
   }
 }
 
@@ -58,7 +69,14 @@ impl Resolve<WriteArgs> for UpdatePolicy {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::policy::update_policy(self).await
+    let change = PolicyChange::before(
+      std::slice::from_ref(&self.id),
+      self.groups.as_deref().unwrap_or_default(),
+    )
+    .await;
+    let policy = query::policy::update_policy(self).await?;
+    change.publish().await;
+    Ok(policy)
   }
 }
 
@@ -78,7 +96,11 @@ impl Resolve<WriteArgs> for DeletePolicy {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::policy::delete_policy(self.id).await
+    let change =
+      PolicyChange::before(std::slice::from_ref(&self.id), &[]).await;
+    let policy = query::policy::delete_policy(self.id).await?;
+    change.publish().await;
+    Ok(policy)
   }
 }
 
@@ -98,6 +120,10 @@ impl Resolve<WriteArgs> for BatchDeletePolicies {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    query::policy::batch_delete_policies(self.ids).await
+    let change = PolicyChange::before(&self.ids, &[]).await;
+    let policies =
+      query::policy::batch_delete_policies(self.ids).await?;
+    change.publish().await;
+    Ok(policies)
   }
 }

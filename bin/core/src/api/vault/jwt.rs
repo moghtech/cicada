@@ -47,13 +47,11 @@ struct LoginBody {
   role: Option<String>,
 }
 
-pub(super) async fn login(
-  RequestIp(ip): RequestIp,
-  // Bytes, not Json: Vault clients do not send a json content
-  // type header.
-  body: axum::body::Bytes,
-) -> Result<Response, VaultError> {
-  let LoginBody { jwt, role } = serde_json::from_slice(&body)
+/// The login's `jwt` and `role` (trimmed, a blank one as none).
+fn parse_login(
+  body: &[u8],
+) -> Result<(String, Option<String>), VaultError> {
+  let LoginBody { jwt, role } = serde_json::from_slice(body)
     .map_err(|_| {
       VaultError::bad_request("unable to parse request body")
     })?;
@@ -63,6 +61,16 @@ pub(super) async fn login(
   let role = role
     .map(|role| role.trim().to_string())
     .filter(|role| !role.is_empty());
+  Ok((jwt, role))
+}
+
+pub(super) async fn login(
+  RequestIp(ip): RequestIp,
+  // Bytes, not Json: Vault clients do not send a json content
+  // type header.
+  body: axum::body::Bytes,
+) -> Result<Response, VaultError> {
+  let (jwt, role) = parse_login(&body)?;
 
   // The auth server's exchange, run as the request of its surface
   // it stands for, so the hooks it reaches (the rule's user
@@ -114,7 +122,8 @@ pub(super) async fn login(
 /// The exchange's OAuth error in Vault's terms.
 fn vault_error(e: mogh_error::Error) -> VaultError {
   // Vault's wording: the role the caller named is not one the
-  // token qualifies for.
+  // token qualifies for. The exchange's failure rate limiter keeps
+  // the refusal underneath its note, so its type is still found.
   if let Some(RoleNotFound { role }) = e.error.downcast_ref() {
     return VaultError::bad_request(format!(
       "role \"{role}\" could not be found"
@@ -149,5 +158,445 @@ fn vault_error(e: mogh_error::Error) -> VaultError {
       StatusCode::INTERNAL_SERVER_ERROR,
       "token exchange failed",
     ),
+  }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+  use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+  };
+
+  use axum::body::Bytes;
+  use data_encoding::BASE64URL_NOPAD;
+  use mogh_auth_client::config::{
+    TrustedIssuer, TrustedIssuerKeys, WorkloadClaim, WorkloadRule,
+  };
+  use mogh_error::anyhow::anyhow;
+  use rustls::{
+    SignatureScheme, crypto::aws_lc_rs::sign::any_eddsa_type,
+    pki_types::PrivatePkcs8KeyDer, sign::SigningKey,
+  };
+  use serde_json::Value;
+
+  use super::*;
+  use crate::{
+    api::vault::{VaultSession, client_for_request},
+    auth::trusted_issuer as ti,
+  };
+
+  fn error(status: StatusCode, message: &str) -> mogh_error::Error {
+    mogh_error::Error {
+      status,
+      headers: None,
+      error: anyhow!(message.to_string()),
+    }
+  }
+
+  fn vault(e: mogh_error::Error) -> (StatusCode, Vec<String>) {
+    let e = vault_error(e);
+    (e.status, e.errors)
+  }
+
+  /// The exchange's refusals in Vault's words and statuses: the
+  /// rate limiter's 429 and an unreachable issuer's 503 pass
+  /// through (the client backs off / retries instead of dropping a
+  /// valid token), the token's rejection is a 400, and an internal
+  /// failure never reaches the caller.
+  #[test]
+  fn exchange_errors_map_to_vault_errors() {
+    assert_eq!(
+      vault(mogh_error::Error {
+        status: StatusCode::BAD_REQUEST,
+        headers: None,
+        error: mogh_error::anyhow::Error::new(RoleNotFound {
+          role: String::from("ci"),
+        })
+        .context("No login provider or workload rule 'ci'"),
+      }),
+      (
+        StatusCode::BAD_REQUEST,
+        vec![String::from(r#"role "ci" could not be found"#)]
+      )
+    );
+    assert_eq!(
+      vault(error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many attempts"
+      )),
+      (
+        StatusCode::TOO_MANY_REQUESTS,
+        vec![String::from("too many failed authentication attempts")]
+      )
+    );
+    assert_eq!(
+      vault(error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Trusted issuer 'CI' is not available"
+      )),
+      (
+        StatusCode::SERVICE_UNAVAILABLE,
+        vec![String::from(
+          "error validating token: Trusted issuer 'CI' is not available"
+        )]
+      )
+    );
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+      assert_eq!(
+        vault(error(status, "User is disabled")),
+        (
+          StatusCode::BAD_REQUEST,
+          vec![String::from(
+            "error validating token: User is disabled"
+          )]
+        ),
+        "{status}"
+      );
+    }
+    assert_eq!(
+      vault(error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "connection to db at 10.0.0.5 refused"
+      )),
+      (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        vec![String::from("token exchange failed")]
+      )
+    );
+  }
+
+  /// A refusal the exchange's failure rate limiter counted keeps
+  /// its type underneath the limiter's note: the named role's
+  /// refusal is still Vault's `role could not be found`, and any
+  /// other rejection reads once, with the attempts remaining.
+  #[tokio::test]
+  async fn rate_limited_exchange_errors_keep_their_type() {
+    use mogh_rate_limit::{RateLimiter, WithFailureRateLimit as _};
+    let limiter =
+      RateLimiter::new(false, 5, std::time::Duration::from_secs(60));
+    let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+    let refused = |error: mogh_error::anyhow::Error| async move {
+      Result::<(), _>::Err(mogh_error::Error {
+        status: StatusCode::BAD_REQUEST,
+        headers: None,
+        error,
+      })
+    };
+    let e = refused(
+      mogh_error::anyhow::Error::new(RoleNotFound {
+        role: String::from("ci"),
+      })
+      .context("No login provider or workload rule 'ci'"),
+    )
+    .with_failure_rate_limit_using_ip(&limiter, &ip)
+    .await
+    .unwrap_err();
+    assert_eq!(
+      vault(e),
+      (
+        StatusCode::BAD_REQUEST,
+        vec![String::from(r#"role "ci" could not be found"#)]
+      )
+    );
+    let e = refused(anyhow!("Token is expired"))
+      .with_failure_rate_limit_using_ip(&limiter, &ip)
+      .await
+      .unwrap_err();
+    assert_eq!(
+      crate::api::error_text(&e.error),
+      "Token is expired | You have 3 attempts remaining"
+    );
+    let (status, errors) = vault(e);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+      errors[0].starts_with("error validating token: "),
+      "{errors:?}"
+    );
+  }
+
+  #[test]
+  fn login_bodies_parse() {
+    let parse = |body: &str| {
+      parse_login(body.as_bytes()).map_err(|e| (e.status, e.errors))
+    };
+    let bad = |message: &str| {
+      Err((StatusCode::BAD_REQUEST, vec![String::from(message)]))
+    };
+    assert_eq!(
+      parse("not json"),
+      bad("unable to parse request body")
+    );
+    assert_eq!(
+      parse(r#"{"role": "r"}"#),
+      bad("unable to parse request body")
+    );
+    assert_eq!(parse(r#"{"jwt": ""}"#), bad("missing jwt"));
+    assert_eq!(
+      parse(r#"{"jwt": "x"}"#),
+      Ok((String::from("x"), None))
+    );
+    // A blank role is no role; a given one is trimmed.
+    assert_eq!(
+      parse(r#"{"jwt": "x", "role": "  "}"#),
+      Ok((String::from("x"), None))
+    );
+    assert_eq!(
+      parse(r#"{"jwt": "x", "role": " r "}"#),
+      Ok((String::from("x"), Some(String::from("r"))))
+    );
+  }
+
+  const ISSUER: &str = "https://vault-suite.example.com";
+  const AUDIENCE: &str = "https://cicada.example.com";
+  const KID: &str = "vault-suite";
+
+  /// An Ed25519 key signing test tokens (EdDSA, which trusted
+  /// issuers accept like the other asymmetric algorithms), from a
+  /// fixed seed.
+  struct TokenSigner {
+    key: Arc<dyn SigningKey>,
+    public: Vec<u8>,
+  }
+
+  impl TokenSigner {
+    fn new(seed: u8) -> TokenSigner {
+      // PKCS#8 v1 of an Ed25519 private key: the fixed header,
+      // then the 32 byte seed.
+      let mut der = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b,
+        0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+      ];
+      der.extend_from_slice(&[seed; 32]);
+      let key =
+        any_eddsa_type(&PrivatePkcs8KeyDer::from(der)).unwrap();
+      // The raw public key ends the SubjectPublicKeyInfo.
+      let spki = key.public_key().unwrap();
+      let public = spki.as_ref()[spki.as_ref().len() - 32..].to_vec();
+      TokenSigner { key, public }
+    }
+
+    /// The key set publishing the key, as json.
+    fn jwks(&self) -> String {
+      serde_json::json!({ "keys": [{
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "use": "sig",
+        "alg": "EdDSA",
+        "kid": KID,
+        "x": BASE64URL_NOPAD.encode(&self.public),
+      }]})
+      .to_string()
+    }
+
+    /// A token of [ISSUER] for [AUDIENCE], fresh, with the given
+    /// `repository_id` claim (what the rules match).
+    fn token(&self, issuer: &str, repository_id: &str) -> String {
+      let now = chrono::Utc::now().timestamp();
+      let encode = |value: Value| {
+        BASE64URL_NOPAD.encode(value.to_string().as_bytes())
+      };
+      let input = format!(
+        "{}.{}",
+        encode(json!({ "alg": "EdDSA", "typ": "JWT", "kid": KID })),
+        encode(json!({
+          "iss": issuer,
+          "sub": "repo:org/app:ref:refs/heads/main",
+          "aud": AUDIENCE,
+          "iat": now,
+          "exp": now + 300,
+          "repository_id": repository_id,
+        })),
+      );
+      let signature = self
+        .key
+        .choose_scheme(&[SignatureScheme::ED25519])
+        .unwrap()
+        .sign(input.as_bytes())
+        .unwrap();
+      format!("{input}.{}", BASE64URL_NOPAD.encode(&signature))
+    }
+  }
+
+  fn rule(
+    id: &str,
+    name: &str,
+    repository_id: &str,
+    admin: bool,
+  ) -> WorkloadRule {
+    WorkloadRule {
+      id: String::from(id),
+      name: String::from(name),
+      enabled: true,
+      claims: vec![WorkloadClaim {
+        claim: String::from("repository_id"),
+        pattern: String::from(repository_id),
+      }],
+      groups: vec![String::from("vault-suite")],
+      admin,
+      token_ttl_secs: 600,
+    }
+  }
+
+  /// `auth/jwt/login` end to end against a stored trusted issuer
+  /// with a static key set: a token matching a rule logs in as the
+  /// rule's user (Vault's auth envelope, `policies` naming `admin`
+  /// for an admin rule, not renewable), and its `client_token` is
+  /// accepted as `X-Vault-Token`. A named role must be one the
+  /// issuer has; a token the issuer did not sign, or of an issuer
+  /// nothing trusts, is a 400; failures are rate limited per ip.
+  /// Called from the Vault auth suite (db-backed).
+  pub(in crate::api::vault) async fn jwt_login_suite() {
+    const JWT_IP: IpAddr =
+      IpAddr::V4(Ipv4Addr::new(198, 51, 100, 21));
+    let signer = TokenSigner::new(7);
+    let issuer = TrustedIssuer {
+      id: String::from("vaultSuiteIssuer"),
+      name: String::from("Vault Suite CI"),
+      enabled: true,
+      issuer: String::from(ISSUER),
+      keys: TrustedIssuerKeys::Static(signer.jwks()),
+      audiences: vec![String::from(AUDIENCE)],
+      max_token_age_secs: 300,
+      rules: vec![
+        rule("vaultSuiteDeploy", "Vault Deploy", "1234", false),
+        rule("vaultSuiteAdmin0", "Vault Admin", "9999", true),
+      ],
+    };
+    ti::create_issuer(issuer.clone()).await.unwrap();
+
+    let login_body = |jwt: &str, role: Option<&str>| {
+      Bytes::from(json!({ "jwt": jwt, "role": role }).to_string())
+    };
+    let login_as =
+      |ip: IpAddr, body: Bytes| login(RequestIp(ip), body);
+    let auth = |response: Response| async move {
+      let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+      serde_json::from_slice::<Value>(&body).unwrap()["auth"].clone()
+    };
+    let refused = |result: Result<Response, VaultError>| match result
+    {
+      Ok(response) => {
+        panic!("expected a refusal, got {}", response.status())
+      }
+      Err(e) => (e.status, e.errors),
+    };
+
+    // The rules are matched from the token, or the named one alone.
+    for role in [None, Some("Vault Deploy"), Some("vaultSuiteDeploy")]
+    {
+      let Ok(response) = login_as(
+        JWT_IP,
+        login_body(&signer.token(ISSUER, "1234"), role),
+      )
+      .await
+      else {
+        panic!("jwt login as {role:?}");
+      };
+      let auth = auth(response).await;
+      assert_eq!(auth["policies"], json!(["default"]));
+      assert_eq!(auth["renewable"], false);
+      assert_eq!(auth["metadata"]["role"], "Vault Deploy");
+      assert_eq!(
+        auth["metadata"]["username"],
+        "workload-vault-deploy"
+      );
+      let lease = auth["lease_duration"].as_i64().unwrap();
+      assert!((1..=600).contains(&lease), "{lease}");
+      let mut headers = axum::http::HeaderMap::new();
+      headers.insert(
+        "x-vault-token",
+        auth["client_token"].as_str().unwrap().parse().unwrap(),
+      );
+      let (client, session) =
+        client_for_request(&headers, JWT_IP).await.unwrap();
+      assert_eq!(
+        client.as_user().unwrap().username,
+        "workload-vault-deploy"
+      );
+      assert!(matches!(session, VaultSession::Jwt { .. }));
+    }
+    let Ok(response) = login_as(
+      JWT_IP,
+      login_body(&signer.token(ISSUER, "9999"), None),
+    )
+    .await
+    else {
+      panic!("jwt login as the admin rule");
+    };
+    assert_eq!(
+      auth(response).await["policies"],
+      json!(["default", "admin"])
+    );
+
+    // A role the issuer does not have: Vault's wording.
+    assert_eq!(
+      refused(
+        login_as(
+          JWT_IP,
+          login_body(&signer.token(ISSUER, "1234"), Some("nope"))
+        )
+        .await
+      ),
+      (
+        StatusCode::BAD_REQUEST,
+        vec![String::from(r#"role "nope" could not be found"#)]
+      )
+    );
+    // Signed by another key, or of an untrusted issuer.
+    for jwt in [
+      TokenSigner::new(8).token(ISSUER, "1234"),
+      signer.token("https://elsewhere.example.com", "1234"),
+    ] {
+      let (status, errors) =
+        refused(login_as(JWT_IP, login_body(&jwt, None)).await);
+      assert_eq!(status, StatusCode::BAD_REQUEST);
+      assert!(
+        errors[0].starts_with("error validating token: "),
+        "{errors:?}"
+      );
+    }
+    assert_eq!(
+      refused(login_as(JWT_IP, login_body("", None)).await),
+      (StatusCode::BAD_REQUEST, vec![String::from("missing jwt")])
+    );
+    // Past the attempts, the rate limiter's 429 (backing off), even
+    // for a valid token.
+    let config = crate::config::core_config();
+    if !config.auth_rate_limit_disabled {
+      const JWT_GUESSER: IpAddr =
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 22));
+      let forged = TokenSigner::new(8).token(ISSUER, "1234");
+      for attempt in 0..config.auth_rate_limit_max_attempts {
+        assert_eq!(
+          refused(
+            login_as(JWT_GUESSER, login_body(&forged, None)).await
+          )
+          .0,
+          StatusCode::BAD_REQUEST,
+          "attempt {attempt}"
+        );
+      }
+      assert_eq!(
+        refused(
+          login_as(
+            JWT_GUESSER,
+            login_body(&signer.token(ISSUER, "1234"), None)
+          )
+          .await
+        ),
+        (
+          StatusCode::TOO_MANY_REQUESTS,
+          vec![String::from(
+            "too many failed authentication attempts"
+          )]
+        )
+      );
+    }
+
+    // The issuer takes its rules' users with it.
+    ti::delete_issuer(issuer.id).await.unwrap();
   }
 }

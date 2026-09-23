@@ -13,11 +13,11 @@ use cicada_client::{
     environment::EnvironmentRecord,
     log::{LogOperation, LogTargetKind},
     secret::{SecretEntity, SecretId},
+    typeid::ResourceId as _,
   },
 };
 use mogh_error::{
-  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
-  anyhow::{Context as _, anyhow},
+  AddStatusCode as _, StatusCode, anyhow::Context as _,
 };
 use mogh_resolver::Resolve;
 
@@ -30,13 +30,18 @@ use crate::{
     },
   },
   auth::middleware::Client,
-  db::query::{
-    self, checkpoint::CreateCheckpointQuery,
-    secret::CreateSecretQuery,
+  db::{
+    query::{
+      self,
+      checkpoint::CreateCheckpointQuery,
+      secret::{CreateSecretData, CreateSecretQuery},
+    },
+    sql::new_id,
   },
   encryption::{
     decrypt_secret, decrypt_secrets_lossy, encrypt_data,
     encryption_keys, rotate_envelope_key, rotate_secret_onto_key,
+    strict_secret_value,
   },
   env_file,
   permission::{
@@ -85,13 +90,19 @@ impl Resolve<WriteArgs> for CreateSecret {
     // the environment-wide encryption key. Resolve and load the
     // key before inserting, so a missing or unusable key
     // (uninitialized Memory key, unreachable KMS) cannot leave
-    // behind a secret without data.
+    // behind a secret without data. The name is checked against
+    // the environment's children first, so a collision is refused
+    // as such whatever the key's state (the insert checks again
+    // under the environment's lock, see
+    // query::secret::create_secret).
     let environment =
       query::environment::get_environment(&self.environment.0)
         .await?;
     query::secret::ensure_no_child_environment_collision(
+      crate::db::pool(),
       &environment.id,
       &[&self.name],
+      StatusCode::BAD_REQUEST,
     )
     .await?;
     let encryption_key = environment_write_key(&environment).await?;
@@ -100,33 +111,30 @@ impl Resolve<WriteArgs> for CreateSecret {
       .await
       .map_err(|e| e.error.context("Encryption key is not usable"))?;
 
-    let secret = query::secret::create_secret(CreateSecretQuery {
-      name: self.name,
-      environment: self.environment,
-      description: self.description,
-    })
-    .await?;
-
+    // The value goes in with the row (see
+    // query::secret::create_secret): the id is generated up front,
+    // as the data's associated data.
+    let id = SecretId::from_u128(new_id().as_u128());
     let data = encrypt_data(
       &encryption_key.0,
       self.data.unwrap_or_default().as_bytes(),
-      &secret.id.0,
+      &id.0,
     )
     .await?;
-
-    let secret = query::secret::update_secret_data_checkpointed(
-      secret.id.clone(),
-      encryption_key.clone(),
-      data.clone(),
-      CreateCheckpointQuery {
-        target: CheckpointTarget::Secret(secret.id),
-        name: self
-          .checkpoint_name
-          .unwrap_or_else(|| String::from("Create secret"))
-          .into(),
-        description: self.checkpoint_description,
+    let secret = query::secret::create_secret(
+      CreateSecretQuery {
+        name: self.name,
+        environment: self.environment,
+        description: self.description,
+      },
+      CreateSecretData {
+        id,
         encryption_key,
         data,
+        checkpoint_name: self
+          .checkpoint_name
+          .unwrap_or_else(|| String::from("Create secret")),
+        checkpoint_description: self.checkpoint_description,
       },
     )
     .await?;
@@ -157,35 +165,28 @@ impl Resolve<WriteArgs> for UpdateSecret {
       self.name = Some(validate_secret_name(name)?);
     }
     // Needs access to the current environment, and the new one
-    // when moving the secret between environments.
+    // when moving the secret between environments — checked before
+    // the destination is looked up, so a client cannot tell a
+    // missing destination from one it is not granted.
     let current = query::secret::get_secret(&self.id.0).await?;
+    let moving = self
+      .environment
+      .as_ref()
+      .filter(|environment| **environment != current.environment);
     let mut environments = vec![current.environment.clone()];
-    let mut destination = None;
-    if let Some(environment) = &self.environment
-      && *environment != current.environment
-    {
-      // The destination must exist and be active.
-      destination = Some(
-        query::environment::get_environment(&environment.0).await?,
-      );
-      environments.push(environment.clone());
-    }
+    environments.extend(moving.cloned());
     ensure_client_secret_permissions(client, &environments, true)
       .await?;
+    // The destination must exist and be active.
+    let destination = match moving {
+      Some(environment) => Some(
+        query::environment::get_environment(&environment.0).await?,
+      ),
+      None => None,
+    };
     // A new name or environment must not collide with a child
-    // environment there (see ensure_no_child_environment_collision).
-    if self.name.is_some() || destination.is_some() {
-      let environment = destination
-        .as_ref()
-        .map(|environment| &environment.id)
-        .unwrap_or(&current.environment);
-      let name = self.name.as_deref().unwrap_or(&current.name);
-      query::secret::ensure_no_child_environment_collision(
-        environment,
-        &[name],
-      )
-      .await?;
-    }
+    // environment there: checked by the update itself (see
+    // query::secret::update_secret).
     let mut secret = query::secret::update_secret(self).await?;
     // A moved secret adopts the destination's environment-wide key:
     // rotate the data envelope (checkpoints first) so the secret
@@ -312,17 +313,12 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
     for secret in
       query::secret::list_environment_secrets(&environment.id).await?
     {
-      let secret = decrypt_secret(secret).await?;
-      if secret.data.is_none() {
-        return Err(
-          anyhow!(
-            "Encryption key not initialized for secret '{}' in environment '{}'",
-            secret.name,
-            environment.name
-          )
-          .status_code(StatusCode::CONFLICT),
-        );
-      }
+      let mut secret = decrypt_secret(secret).await?;
+      secret.data = Some(strict_secret_value(
+        secret.data.take(),
+        &secret.name,
+        &environment.path,
+      )?);
       current.push(secret);
     }
 
@@ -378,15 +374,27 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
       return Ok(response);
     }
 
+    // A created name is held to the whole secret name rule: the
+    // parse only checked what env syntax needs, and a `:` name
+    // parses fine but could never be interpolated. Names already
+    // in the environment are left alone, so a secret named before
+    // the rule keeps round tripping (renaming it is the way out).
+    for entry in &creates {
+      validate_secret_name(&entry.name)?;
+    }
+
     // A created name must not collide with a child environment
     // (see ensure_no_child_environment_collision), checked up
-    // front so the request fails before any write.
+    // front so the request fails before any write (each create
+    // checks again under the environment's lock).
     query::secret::ensure_no_child_environment_collision(
+      crate::db::pool(),
       &environment.id,
       &creates
         .iter()
         .map(|entry| entry.name.as_str())
         .collect::<Vec<_>>(),
+      StatusCode::BAD_REQUEST,
     )
     .await?;
 
@@ -419,31 +427,27 @@ impl Resolve<WriteArgs> for UpdateEnvironmentEnvFile {
         let key = environment_key
           .clone()
           .context("Environment encryption key not resolved")?;
-        let secret =
-          query::secret::create_secret(CreateSecretQuery {
+        // Created with its value, like CreateSecret.
+        let id = SecretId::from_u128(new_id().as_u128());
+        let data =
+          encrypt_data(&key.0, entry.value.as_bytes(), &id.0).await?;
+        let secret = query::secret::create_secret(
+          CreateSecretQuery {
             name: entry.name.clone(),
             environment: self.environment.clone(),
             description: entry.description.clone(),
-          })
-          .await?;
-        create_targets
-          .extend(AuditTarget::id(LogTargetKind::Secret, &secret.id));
-        let data =
-          encrypt_data(&key.0, entry.value.as_bytes(), &secret.id.0)
-            .await?;
-        query::secret::update_secret_data_checkpointed(
-          secret.id.clone(),
-          key.clone(),
-          data.clone(),
-          CreateCheckpointQuery {
-            target: CheckpointTarget::Secret(secret.id),
-            name: Some(String::from("Create secret")),
-            description: None,
+          },
+          CreateSecretData {
+            id,
             encryption_key: key,
             data,
+            checkpoint_name: String::from("Create secret"),
+            checkpoint_description: None,
           },
         )
         .await?;
+        create_targets
+          .extend(AuditTarget::id(LogTargetKind::Secret, &secret.id));
         response.created.push(entry.name.clone());
       }
 

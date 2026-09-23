@@ -10,7 +10,7 @@ use cicada_client::{
   },
 };
 use mogh_error::{
-  AddStatusCode, StatusCode,
+  AddStatusCode, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use sqlx::{Postgres, Transaction};
@@ -226,17 +226,40 @@ pub enum UpdateCredential {
   /// Leave the credential columns untouched.
   Keep,
   /// Store the encrypted inline credential under the bootstrap
-  /// key, clearing the credential file path columns.
-  Inline(EncryptionKeyId, EncryptedData),
+  /// key, clearing the credential file path columns. The last
+  /// field is the wrapped credential DEK of the stored envelope
+  /// the new credential keeps parts of: set, the credential lands
+  /// only while the row still holds that envelope (else 409), so
+  /// an update committed since it was read is never silently
+  /// reverted (see [update_key_provider_credential_if]).
+  Inline(EncryptionKeyId, EncryptedData, Option<String>),
   /// Switch back to credential files, clearing any stored inline
   /// credential (the update body carries the new paths).
   Clear,
 }
 
+/// The optional columns an update clears: the request fields sent
+/// as an empty string (an absent field leaves its column
+/// unchanged). A cleared field must be None on the update body.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ClearFields {
+  pub credential_id: bool,
+  pub token_path: bool,
+  pub certificate_path: bool,
+  pub certificate_key_path: bool,
+}
+
+/// Apply an update in one transaction. `check` vets the updated
+/// row before the commit, under the row lock the update holds, so
+/// it also sees what concurrent updates committed since the
+/// caller's own read (two updates each clearing one credential
+/// file pass against their own read, not together); an error
+/// rolls the update back.
 pub async fn update_key_provider(
   body: UpdateKeyProvider,
   credential: UpdateCredential,
-  clear_credential_id: bool,
+  clears: ClearFields,
+  check: impl FnOnce(&KeyProviderRecord) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<KeyProviderRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
@@ -253,8 +276,15 @@ pub async fn update_key_provider(
     certificate_path,
     certificate_key_path,
   });
-  if clear_credential_id {
-    update.set("credential_id", Option::<String>::None);
+  for (column, clear) in [
+    ("credential_id", clears.credential_id),
+    ("token_path", clears.token_path),
+    ("certificate_path", clears.certificate_path),
+    ("certificate_key_path", clears.certificate_key_path),
+  ] {
+    if clear {
+      update.set(column, Option::<String>::None);
+    }
   }
   let mut provider = update
     .fetch_updated(id, &mut *tx)
@@ -266,10 +296,15 @@ pub async fn update_key_provider(
     .status_code(StatusCode::NOT_FOUND)??;
   match credential {
     UpdateCredential::Keep => {}
-    UpdateCredential::Inline(bootstrap, credential) => {
-      provider =
-        set_credential_columns(&mut *tx, id, &bootstrap, credential)
-          .await?;
+    UpdateCredential::Inline(bootstrap, credential, expected) => {
+      provider = set_credential_columns(
+        &mut *tx,
+        id,
+        &bootstrap,
+        credential,
+        expected.as_deref(),
+      )
+      .await?;
     }
     UpdateCredential::Clear => {
       provider = sqlx::query(
@@ -285,6 +320,7 @@ pub async fn update_key_provider(
       .map(|row| key_provider_record(&row))??;
     }
   }
+  check(&provider)?;
   tx.commit()
     .await
     .context("Failed to commit key provider update")?;
@@ -346,22 +382,27 @@ pub async fn update_key_provider_credential_if(
   )
 }
 
+/// Store the inline credential, compare-and-swap on the stored
+/// envelope's wrapped DEK when `expected` is given (409 when the
+/// row holds another one).
 async fn set_credential_columns<'e, E>(
   executor: E,
   id: Uuid,
   bootstrap: &EncryptionKeyId,
   credential: EncryptedData,
+  expected: Option<&str>,
 ) -> mogh_error::Result<KeyProviderRecord>
 where
   E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-  sqlx::query(
+  let Some(row) = sqlx::query(
     "UPDATE key_providers SET encryption_key = $2, \
     credential_key = $3, credential_key_nonce = $4, \
     credential_data = $5, credential_data_nonce = $6, \
     token_path = NULL, certificate_path = NULL, \
     certificate_key_path = NULL \
-    WHERE id = $1 RETURNING *",
+    WHERE id = $1 AND ($7::TEXT IS NULL OR credential_key = $7) \
+    RETURNING *",
   )
   .bind(id)
   .bind(id_uuid(bootstrap)?)
@@ -369,13 +410,20 @@ where
   .bind(credential.key_nonce)
   .bind(credential.data)
   .bind(credential.data_nonce)
+  .bind(expected)
   .fetch_optional(executor)
   .await
   .context("Failed to store key provider credential")?
-  .as_ref()
-  .map(key_provider_record)
-  .context("No key provider found with given ID")
-  .status_code(StatusCode::NOT_FOUND)?
+  else {
+    return Err(if expected.is_some() {
+      anyhow!("Key provider credential changed concurrently, retry")
+        .status_code(StatusCode::CONFLICT)
+    } else {
+      anyhow!("No key provider found with given ID")
+        .status_code(StatusCode::NOT_FOUND)
+    });
+  };
+  key_provider_record(&row)
 }
 
 /// Archive-before-delete: an already archived key provider is
@@ -435,9 +483,11 @@ pub async fn restore_key_provider(
 }
 
 /// [restore_key_provider] on a caller-owned transaction: the
-/// row is locked (`FOR UPDATE`), checked to be archived, renamed
-/// if an active row took its name, and un-archived — nothing
-/// commits here. The batch restore runs every id on one
+/// row is locked (`FOR UPDATE`), checked to be archived and its
+/// credential's bootstrap key to be active (409 otherwise, see
+/// [ensure_key_active](super::encryption_key::ensure_key_active)),
+/// renamed if an active row took its name, and un-archived —
+/// nothing commits here. The batch restore runs every id on one
 /// transaction so a failure rolls back the whole batch.
 pub async fn restore_key_provider_on(
   tx: &mut Transaction<'_, Postgres>,
@@ -463,6 +513,13 @@ pub async fn restore_key_provider_on(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  // The bootstrap key its credential is encrypted under may have
+  // been archived after it (409 until restored).
+  super::encryption_key::ensure_key_active(
+    tx,
+    provider.encryption_key.as_ref(),
+  )
+  .await?;
 
   let name = free_restored_name(
     tx,

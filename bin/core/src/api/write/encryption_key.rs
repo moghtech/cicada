@@ -19,7 +19,8 @@ use crate::{
   api::write::{WriteArgs, restore_all_in_tx, trimmed},
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
-    convert_encryption_key, encryption_keys, into_plain,
+    convert_encryption_key, decode_master_key, encryption_keys,
+    into_plain,
     key_provider::{
       active_key_provider, ensure_bootstrap_kind,
       resolve_provider_credential,
@@ -61,7 +62,7 @@ fn adopt_existing_key(
   provided: Option<&Key>,
 ) -> mogh_error::Result<(Key, Zeroizing<String>)> {
   let encoded = Zeroizing::new(existing.trim().to_string());
-  let existing = Key::from_base64url(encoded.as_bytes())
+  let existing = decode_master_key(&encoded)
     .with_context(|| {
       format!("{what} does not hold a base64url encoded key")
     })
@@ -208,7 +209,8 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     let provided_key = trimmed(self.key.take());
     let cipher = self.cipher.unwrap_or_default();
     let mut key = match &provided_key {
-      Some(key) => Key::from_base64url(key.as_bytes())
+      Some(key) => decode_master_key(key)
+        .context("Invalid 'key'")
         .status_code(StatusCode::BAD_REQUEST)?,
       None => Key::generate(),
     };
@@ -363,7 +365,8 @@ async fn verify_key_file(
       .context("Failed to read key file at path")
       .status_code(StatusCode::BAD_REQUEST)?,
   );
-  let key = Key::from_base64url(contents.trim().as_bytes())
+  let key = decode_master_key(&contents)
+    .context("Key file at path does not hold a key")
     .status_code(StatusCode::BAD_REQUEST)?;
   crate::encryption::verify_master_key(
     &encryption_key.verification,
@@ -536,7 +539,8 @@ impl Resolve<WriteArgs> for InitializeEncryptionKey {
     }
 
     // Get the decoded master key
-    let key = Key::from_base64url(self.key.as_bytes())
+    let key = decode_master_key(&self.key)
+      .context("Invalid 'key'")
       .status_code(StatusCode::BAD_REQUEST)?;
 
     // Test verification decrypt
@@ -670,22 +674,26 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       key_providers: moved.key_providers
         + repointed.key_providers as u32,
       // Never re-pointed: a login provider only references a key
-      // while its client secret rests under it.
+      // while its client secret rests under it, a user while its
+      // TOTP secret does.
       login_providers: moved.login_providers,
+      users: moved.users,
     })
   }
 }
 
 //
 
-/// An active encryption key can only be archived while nothing
-/// references it (an archived key guards no data, so it can be
-/// skipped on startup). The check and the archive share one
-/// transaction with the key row locked, so a write pinning the key
-/// cannot slip between them — see
+/// An active encryption key can only be archived while no active
+/// item references it (an archived key is skipped on startup, so
+/// it must guard no data in use). Archived items keep referencing
+/// it, and cannot be restored until the key is. The check and the
+/// archive share one transaction with the key row locked, so a
+/// write pinning the key cannot slip between them — see
 /// [query::encryption_key::batch_delete_encryption_keys_checked].
 /// Purging an archived key needs no check, the database restricts
-/// the delete while referenced.
+/// the delete while anything (archived items included) references
+/// it.
 impl Resolve<WriteArgs> for DeleteEncryptionKey {
   #[instrument(
     "DeleteEncryptionKey",
@@ -795,9 +803,10 @@ async fn ensure_key_provider_active(
 }
 
 /// The best-effort initialization of a restored key, once the
-/// restore committed. Nothing references a restored key yet, so
-/// no use would trigger the lazy load; initialize it right away
-/// instead (Memory kinds can't be). Failure does not block the
+/// restore committed. Only archived items reference a restored
+/// key (they restore after it), so no use would trigger the lazy
+/// load; initialize it right away instead (Memory kinds can't
+/// be). Failure does not block the
 /// restore: the key retries on first use, or can be manually
 /// initialized with the backed up key.
 async fn initialize_restored_key(restored: &EncryptionKeyRecord) {

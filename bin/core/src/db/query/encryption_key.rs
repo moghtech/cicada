@@ -133,24 +133,49 @@ pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
   )
 }
 
-/// Everything that counts as referencing a key: filesystems /
-/// environments using it as their default key, nodes / secrets /
-/// checkpoints (including archived ones) pointing at it, or
-/// secret / filesystem / key / login providers holding an inline
-/// credential encrypted with it (key providers: as their
-/// bootstrap key; login providers: their client secret).
-const ENCRYPTION_KEY_IN_USE: &str =
-  "SELECT EXISTS(SELECT 1 FROM filesystems WHERE encryption_key = $1)
-    OR EXISTS(SELECT 1 FROM environments WHERE encryption_key = $1)
-    OR EXISTS(SELECT 1 FROM nodes WHERE encryption_key = $1)
-    OR EXISTS(SELECT 1 FROM secrets WHERE encryption_key = $1)
-    OR EXISTS(SELECT 1 FROM checkpoints WHERE encryption_key = $1)
-    OR EXISTS(SELECT 1 FROM secret_providers WHERE encryption_key = $1)
-    OR EXISTS(SELECT 1 FROM filesystem_providers WHERE encryption_key = $1)
-    OR EXISTS(SELECT 1 FROM key_providers WHERE encryption_key = $1)
-    OR EXISTS(SELECT 1 FROM login_providers WHERE encryption_key = $1)";
+/// Everything that keeps a key from being archived: the *active*
+/// items referencing it, one clause per table. Filesystems /
+/// environments using it as their default key, nodes / secrets
+/// holding data under it, checkpoints of an active node or secret
+/// encrypted with it, and secret / filesystem / key / login
+/// providers holding an inline credential encrypted with it (key
+/// providers: as their bootstrap key; login providers, which are
+/// never archived: their client secret), and users whose TOTP
+/// secret is sealed under it (users are never archived either).
+///
+/// Archived items do not count: they keep referencing the key
+/// through its archive (an archived key is not loaded, so their
+/// contents only read back once it is restored), their own
+/// restore is refused while the key is archived (see
+/// [ensure_keys_active]), and the key's purge stays restricted by
+/// their foreign keys until they are purged.
+const ENCRYPTION_KEY_IN_USE: &str = "SELECT
+  EXISTS(SELECT 1 FROM filesystems
+    WHERE encryption_key = $1 AND archived IS NULL)
+  OR EXISTS(SELECT 1 FROM environments
+    WHERE encryption_key = $1 AND archived IS NULL)
+  OR EXISTS(SELECT 1 FROM nodes
+    WHERE encryption_key = $1 AND archived IS NULL)
+  OR EXISTS(SELECT 1 FROM secrets
+    WHERE encryption_key = $1 AND archived IS NULL)
+  OR EXISTS(SELECT 1 FROM checkpoints c
+    WHERE c.encryption_key = $1
+      AND (EXISTS(SELECT 1 FROM nodes n
+             WHERE n.id = c.node_id AND n.archived IS NULL)
+        OR EXISTS(SELECT 1 FROM secrets s
+             WHERE s.id = c.secret_id AND s.archived IS NULL)))
+  OR EXISTS(SELECT 1 FROM secret_providers
+    WHERE encryption_key = $1 AND archived IS NULL)
+  OR EXISTS(SELECT 1 FROM filesystem_providers
+    WHERE encryption_key = $1 AND archived IS NULL)
+  OR EXISTS(SELECT 1 FROM key_providers
+    WHERE encryption_key = $1 AND archived IS NULL)
+  OR EXISTS(SELECT 1 FROM login_providers
+    WHERE encryption_key = $1)
+  OR EXISTS(SELECT 1 FROM users
+    WHERE totp_encryption_key = $1)";
 
-/// Whether anything references the key, see
+/// Whether any active item references the key, see
 /// [ENCRYPTION_KEY_IN_USE]. Takes the executor: the delete asks
 /// inside its own transaction (with the key row locked, see
 /// [batch_delete_encryption_keys_checked]), everything else on the
@@ -168,6 +193,100 @@ where
     .await
     .context("Failed to query encryption key usage")
     .map_err(Into::into)
+}
+
+/// The restore side of [ENCRYPTION_KEY_IN_USE]: items coming back
+/// from the archive must not reference an archived key, or they
+/// would be active items under a key that is not loaded (their
+/// data unreadable, the key archived with active references).
+/// Every restore passes the keys its rows (and, for nodes and
+/// secrets, their checkpoints) reference, before it writes
+/// anything; any archived one is a 409 naming it.
+///
+/// The key rows are locked `FOR KEY SHARE` until the restore
+/// commits. That conflicts with the `FOR UPDATE` the key's archive
+/// takes ([batch_delete_encryption_keys_checked]), so a concurrent
+/// archive either commits first (seen here as archived) or waits
+/// and then sees the restored items as active references.
+pub async fn ensure_keys_active(
+  tx: &mut Transaction<'_, Postgres>,
+  keys: &[uuid::Uuid],
+) -> mogh_error::Result<()> {
+  if keys.is_empty() {
+    return Ok(());
+  }
+  // Ordered, so concurrent restores over the same keys lock in
+  // the same order.
+  let archived = sqlx::query_as::<_, (String, bool)>(
+    "SELECT name, archived IS NOT NULL FROM encryption_keys
+     WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
+  )
+  .bind(keys)
+  .fetch_all(&mut **tx)
+  .await
+  .context("Failed to lock encryption keys for restore")?
+  .into_iter()
+  .filter_map(|(name, archived)| archived.then_some(name))
+  .collect::<Vec<_>>();
+  match archived.as_slice() {
+    [] => Ok(()),
+    names => Err(
+      anyhow!(
+        "Encryption key{} {} {} archived. Restore the encryption key first.",
+        if names.len() == 1 { "" } else { "s" },
+        names
+          .iter()
+          .map(|name| format!("'{name}'"))
+          .collect::<Vec<_>>()
+          .join(", "),
+        if names.len() == 1 { "is" } else { "are" },
+      )
+      .status_code(StatusCode::CONFLICT),
+    ),
+  }
+}
+
+/// [ensure_keys_active] for a restored row's own key (its
+/// `encryption_key` column, when set).
+pub async fn ensure_key_active(
+  tx: &mut Transaction<'_, Postgres>,
+  key: Option<&EncryptionKeyId>,
+) -> mogh_error::Result<()> {
+  let key = key.map(id_uuid).transpose()?;
+  ensure_keys_active(tx, key.as_slice()).await
+}
+
+/// [ensure_keys_active] for a restore of rows of `table` (by id)
+/// holding their key in an `encryption_key` column. With
+/// `checkpoint_column` (`node_id` / `secret_id`), their
+/// checkpoints' keys count too: they come back into use with them.
+pub async fn ensure_restored_keys_active(
+  tx: &mut Transaction<'_, Postgres>,
+  table: &str,
+  ids: &[uuid::Uuid],
+  checkpoint_column: Option<&str>,
+) -> mogh_error::Result<()> {
+  let checkpoints = checkpoint_column
+    .map(|column| {
+      format!(
+        " UNION SELECT encryption_key FROM checkpoints \
+        WHERE {column} = ANY($1)"
+      )
+    })
+    .unwrap_or_default();
+  let keys = sqlx::query_scalar::<_, uuid::Uuid>(
+    sqlx::AssertSqlSafe(format!(
+      "SELECT encryption_key FROM {table} \
+      WHERE id = ANY($1) AND encryption_key IS NOT NULL{checkpoints}"
+    )),
+  )
+  .bind(ids)
+  .fetch_all(&mut **tx)
+  .await
+  .with_context(|| {
+    format!("Failed to query the encryption keys of restored {table}")
+  })?;
+  ensure_keys_active(tx, &keys).await
 }
 
 /// The default key for newly encrypted data when none is picked
@@ -656,22 +775,26 @@ pub async fn repoint_encryption_key(
 /// BatchDeleteEncryptionKeys: archived ids are fully deleted (purged),
 /// active ids are archived (dropping the default flag, so a
 /// restored key comes back non-default). It includes the in-use check
-/// ([ENCRYPTION_KEY_IN_USE]) in the same transaction and the key
-/// rows locked `FOR UPDATE`.
+/// ([ENCRYPTION_KEY_IN_USE]: active items only) in the same
+/// transaction and the key rows locked `FOR UPDATE`.
 ///
 /// The lock is what makes the check hold. A write that pins a key
 /// (a node, secret, checkpoint or provider credential row
 /// referencing it) takes a `FOR KEY SHARE` lock on the key's row
-/// through its foreign key, and that conflicts with `FOR UPDATE`:
-/// such a write either commits before the lock is granted,
-/// or waits for the archive to commit. Check
+/// through its foreign key, and so does a restore bringing items
+/// that reference it back ([ensure_keys_active]); both conflict
+/// with `FOR UPDATE`: such a write either commits before the lock
+/// is granted, or waits for the archive to commit. Check
 /// and archive as separate statements would let a first write
 /// land on a key that is being archived, leaving active rows on a
 /// key that startup skips (data reading as uninitialized).
 ///
-/// An active key that is still referenced is a 400, an unknown id
-/// is a 404. Purging an archived key needs no check, as the database
-/// restricts the delete while anything references it.
+/// An active key that active items still reference is a 400, an
+/// unknown id is a 404. Archived items do not hold the archive
+/// back, they keep referencing the archived key. Purging an
+/// archived key needs no check: the database restricts the delete
+/// while anything, archived items included, references it (a 400
+/// through the central constraint mapping) until they are purged.
 pub async fn batch_delete_encryption_keys_checked(
   ids: Vec<EncryptionKeyId>,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
@@ -709,7 +832,7 @@ pub async fn batch_delete_encryption_keys_checked(
     {
       return Err(
         anyhow!(
-          "Encryption key '{}' is still in use. Move everything off of it before archiving.",
+          "Encryption key '{}' is still in use by active items. Move them off of it (or delete them) before archiving.",
           key.name
         )
         .status_code(StatusCode::BAD_REQUEST),

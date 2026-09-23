@@ -11,7 +11,9 @@ use mogh_auth_client::config::{
 use mogh_config::ConfigLoader;
 use mogh_error::anyhow::Context as _;
 use mogh_pki::RotatableKeyPair;
-use mogh_secret_file::maybe_read_item_from_file;
+use mogh_secret_file::{
+  maybe_read_item_from_file, maybe_read_list_from_file,
+};
 
 /// Should call in startup to ensure Core errors without valid private key.
 pub fn core_keys() -> &'static RotatableKeyPair {
@@ -72,218 +74,302 @@ pub fn core_config() -> &'static CoreConfig {
       .expect("Failed at parsing config from paths")
     };
 
-    // recreating CoreConfig here makes sure apply all env overrides applied.
-    CoreConfig {
-      title: env.cicada_title.unwrap_or(config.title),
-      host: env.cicada_host.unwrap_or(config.host),
-      port: env.cicada_port.unwrap_or(config.port),
-      bind_ip: env.cicada_bind_ip.unwrap_or(config.bind_ip),
-      jwt_secret: maybe_read_item_from_file(
-        env.cicada_jwt_secret_file,
-        env.cicada_jwt_secret,
-      )
-      .unwrap_or(config.jwt_secret),
-      jwt_ttl: env.cicada_jwt_ttl.unwrap_or(config.jwt_ttl),
-      private_key: maybe_read_item_from_file(
-        env.cicada_private_key_file,
-        env.cicada_private_key,
-      )
-      .unwrap_or(config.private_key),
-      database: DatabaseConfig {
-        uri: maybe_read_item_from_file(
-          env.cicada_database_uri_file,
-          env.cicada_database_uri,
-        )
-        .unwrap_or(config.database.uri),
-        username: maybe_read_item_from_file(
-          env.cicada_database_username_file,
-          env.cicada_database_username,
-        )
-        .unwrap_or(config.database.username),
-        password: maybe_read_item_from_file(
-          env.cicada_database_password_file,
-          env.cicada_database_password,
-        )
-        .unwrap_or(config.database.password),
-        db_name: env
-          .cicada_database_db_name
-          .unwrap_or(config.database.db_name),
-      },
-      local_auth: env.cicada_local_auth.unwrap_or(config.local_auth),
-      disable_user_registration: env
-        .cicada_disable_user_registration
-        .unwrap_or(config.disable_user_registration),
-      enable_new_users: env
-        .cicada_enable_new_users
-        .unwrap_or(config.enable_new_users),
-      lock_login_credentials_for: env
-        .cicada_lock_login_credentials_for
-        .unwrap_or(config.lock_login_credentials_for),
-      oidc: OidcConfig {
-        enabled: env
-          .cicada_oidc_enabled
-          .unwrap_or(config.oidc.enabled),
-        provider: env
-          .cicada_oidc_provider
-          .unwrap_or(config.oidc.provider),
-        redirect_host: env
-          .cicada_oidc_redirect_host
-          .unwrap_or(config.oidc.redirect_host),
-        client_id: env
-          .cicada_oidc_client_id
-          .unwrap_or(config.oidc.client_id),
-        client_secret: env
-          .cicada_oidc_client_secret
-          .unwrap_or(config.oidc.client_secret),
-        use_full_email: env
-          .cicada_oidc_use_full_email
-          .unwrap_or(config.oidc.use_full_email),
-        additional_audiences: env
-          .cicada_oidc_additional_audiences
-          .unwrap_or(config.oidc.additional_audiences),
-        auto_redirect: env
-          .cicada_oidc_auto_redirect
-          .unwrap_or(config.oidc.auto_redirect),
-        additional_scopes: env
-          .cicada_oidc_additional_scopes
-          .unwrap_or(config.oidc.additional_scopes),
-        groups_claim: env
-          .cicada_oidc_groups_claim
-          .unwrap_or(config.oidc.groups_claim),
-        allowed_groups: env
-          .cicada_oidc_allowed_groups
-          .unwrap_or(config.oidc.allowed_groups),
-        admin_groups: env
-          .cicada_oidc_admin_groups
-          .unwrap_or(config.oidc.admin_groups),
-      },
-      github_oauth: NamedOauthConfig {
-        enabled: env
-          .cicada_github_oauth_enabled
-          .unwrap_or(config.github_oauth.enabled),
-        client_id: env
-          .cicada_github_oauth_client_id
-          .unwrap_or(config.github_oauth.client_id),
-        client_secret: env
-          .cicada_github_oauth_client_secret
-          .unwrap_or(config.github_oauth.client_secret),
-      },
-      google_oauth: NamedOauthConfig {
-        enabled: env
-          .cicada_google_oauth_enabled
-          .unwrap_or(config.google_oauth.enabled),
-        client_id: env
-          .cicada_google_oauth_client_id
-          .unwrap_or(config.google_oauth.client_id),
-        client_secret: env
-          .cicada_google_oauth_client_secret
-          .unwrap_or(config.google_oauth.client_secret),
-      },
-      oidc_token_exchange: TokenExchangeConfig {
-        enabled: env
-          .cicada_oidc_token_exchange_enabled
-          .unwrap_or(config.oidc_token_exchange.enabled),
-        audiences: env
-          .cicada_oidc_token_exchange_audiences
-          .unwrap_or(config.oidc_token_exchange.audiences),
-        max_token_age_secs: env
-          .cicada_oidc_token_exchange_max_token_age_secs
-          .unwrap_or(config.oidc_token_exchange.max_token_age_secs),
-      },
-      google_oauth_token_exchange: TokenExchangeConfig {
-        enabled: env
-          .cicada_google_oauth_token_exchange_enabled
-          .unwrap_or(config.google_oauth_token_exchange.enabled),
-        audiences: env
-          .cicada_google_oauth_token_exchange_audiences
-          .unwrap_or(config.google_oauth_token_exchange.audiences),
-        max_token_age_secs: env
-          .cicada_google_oauth_token_exchange_max_token_age_secs
-          .unwrap_or(
-            config.google_oauth_token_exchange.max_token_age_secs,
-          ),
-      },
-      // Config file only: the rules don't fit environment variables.
-      trusted_issuers: config.trusted_issuers,
-      reauthentication_window_seconds: env
-        .cicada_reauthentication_window_seconds
-        .unwrap_or(config.reauthentication_window_seconds),
-      auth_rate_limit_disabled: env
-        .cicada_auth_rate_limit_disabled
-        .unwrap_or(config.auth_rate_limit_disabled),
-      auth_rate_limit_max_attempts: env
-        .cicada_auth_rate_limit_max_attempts
-        .unwrap_or(config.auth_rate_limit_max_attempts),
-      auth_rate_limit_window_seconds: env
-        .cicada_auth_rate_limit_window_seconds
-        .unwrap_or(config.auth_rate_limit_window_seconds),
-      trusted_proxies: env
-        .cicada_trusted_proxies
-        .unwrap_or(config.trusted_proxies),
-      cors_allowed_origins: env
-        .cicada_cors_allowed_origins
-        .unwrap_or(config.cors_allowed_origins),
-      cors_allow_credentials: env
-        .cicada_cors_allow_credentials
-        .unwrap_or(config.cors_allow_credentials),
-      session_allow_cross_site: env
-        .cicada_session_allow_cross_site
-        .unwrap_or(config.session_allow_cross_site),
-      audit_read_dedupe_disabled: env
-        .cicada_audit_read_dedupe_disabled
-        .unwrap_or(config.audit_read_dedupe_disabled),
-      audit_log_retention_days: env
-        .cicada_audit_log_retention_days
-        .unwrap_or(config.audit_log_retention_days),
-      logging: LogConfig {
-        level: env
-          .cicada_logging_level
-          .unwrap_or(config.logging.level),
-        stdio: env
-          .cicada_logging_stdio
-          .unwrap_or(config.logging.stdio),
-        pretty: env
-          .cicada_logging_pretty
-          .unwrap_or(config.logging.pretty),
-        location: env
-          .cicada_logging_location
-          .unwrap_or(config.logging.location),
-        ansi: env.cicada_logging_ansi.unwrap_or(config.logging.ansi),
-        timestamps: env
-          .cicada_logging_timestamps
-          .unwrap_or(config.logging.timestamps),
-        otlp_endpoint: env
-          .cicada_logging_otlp_endpoint
-          .unwrap_or(config.logging.otlp_endpoint),
-        opentelemetry_service_name: env
-          .cicada_logging_opentelemetry_service_name
-          .unwrap_or(config.logging.opentelemetry_service_name),
-        opentelemetry_scope_name: env
-          .cicada_logging_opentelemetry_scope_name
-          .unwrap_or(config.logging.opentelemetry_scope_name),
-      },
-      pretty_startup_config: env
-        .cicada_pretty_startup_config
-        .unwrap_or(config.pretty_startup_config),
-      unsafe_unsanitized_startup_config: env
-        .cicada_unsafe_unsanitized_startup_config
-        .unwrap_or(config.unsafe_unsanitized_startup_config),
-      ssl_enabled: env
-        .cicada_ssl_enabled
-        .unwrap_or(config.ssl_enabled),
-      ssl_key_file: env
-        .cicada_ssl_key_file
-        .unwrap_or(config.ssl_key_file),
-      ssl_cert_file: env
-        .cicada_ssl_cert_file
-        .unwrap_or(config.ssl_cert_file),
-      repo_cache_path: env
-        .cicada_repo_cache_path
-        .unwrap_or(config.repo_cache_path),
-      ui_path: env.cicada_ui_path.unwrap_or(config.ui_path),
-      ui_index_force_no_cache: env
-        .cicada_ui_index_force_no_cache
-        .unwrap_or(config.ui_index_force_no_cache),
-    }
+    apply_env_overrides(env, config)
   })
+}
+
+/// The config with the environment's overrides applied: each set
+/// variable replaces its field, and a `_FILE` variant (a path to a
+/// file holding the value, eg. a docker / kubernetes secret) takes
+/// precedence over the plain variable.
+fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
+  CoreConfig {
+    title: env.cicada_title.unwrap_or(config.title),
+    host: env.cicada_host.unwrap_or(config.host),
+    port: env.cicada_port.unwrap_or(config.port),
+    bind_ip: env.cicada_bind_ip.unwrap_or(config.bind_ip),
+    jwt_secret: maybe_read_item_from_file(
+      env.cicada_jwt_secret_file,
+      env.cicada_jwt_secret,
+    )
+    .unwrap_or(config.jwt_secret),
+    jwt_ttl: env.cicada_jwt_ttl.unwrap_or(config.jwt_ttl),
+    private_key: maybe_read_item_from_file(
+      env.cicada_private_key_file,
+      env.cicada_private_key,
+    )
+    .unwrap_or(config.private_key),
+    database: DatabaseConfig {
+      uri: maybe_read_item_from_file(
+        env.cicada_database_uri_file,
+        env.cicada_database_uri,
+      )
+      .unwrap_or(config.database.uri),
+      username: maybe_read_item_from_file(
+        env.cicada_database_username_file,
+        env.cicada_database_username,
+      )
+      .unwrap_or(config.database.username),
+      password: maybe_read_item_from_file(
+        env.cicada_database_password_file,
+        env.cicada_database_password,
+      )
+      .unwrap_or(config.database.password),
+      db_name: env
+        .cicada_database_db_name
+        .unwrap_or(config.database.db_name),
+    },
+    local_auth: env.cicada_local_auth.unwrap_or(config.local_auth),
+    disable_user_registration: env
+      .cicada_disable_user_registration
+      .unwrap_or(config.disable_user_registration),
+    enable_new_users: env
+      .cicada_enable_new_users
+      .unwrap_or(config.enable_new_users),
+    lock_login_credentials_for: env
+      .cicada_lock_login_credentials_for
+      .unwrap_or(config.lock_login_credentials_for),
+    oidc: OidcConfig {
+      enabled: env.cicada_oidc_enabled.unwrap_or(config.oidc.enabled),
+      provider: env
+        .cicada_oidc_provider
+        .unwrap_or(config.oidc.provider),
+      redirect_host: env
+        .cicada_oidc_redirect_host
+        .unwrap_or(config.oidc.redirect_host),
+      client_id: maybe_read_item_from_file(
+        env.cicada_oidc_client_id_file,
+        env.cicada_oidc_client_id,
+      )
+      .unwrap_or(config.oidc.client_id),
+      client_secret: maybe_read_item_from_file(
+        env.cicada_oidc_client_secret_file,
+        env.cicada_oidc_client_secret,
+      )
+      .unwrap_or(config.oidc.client_secret),
+      use_full_email: env
+        .cicada_oidc_use_full_email
+        .unwrap_or(config.oidc.use_full_email),
+      additional_audiences: maybe_read_list_from_file(
+        env.cicada_oidc_additional_audiences_file,
+        env.cicada_oidc_additional_audiences,
+      )
+      .unwrap_or(config.oidc.additional_audiences),
+      auto_redirect: env
+        .cicada_oidc_auto_redirect
+        .unwrap_or(config.oidc.auto_redirect),
+      additional_scopes: env
+        .cicada_oidc_additional_scopes
+        .unwrap_or(config.oidc.additional_scopes),
+      groups_claim: env
+        .cicada_oidc_groups_claim
+        .unwrap_or(config.oidc.groups_claim),
+      allowed_groups: env
+        .cicada_oidc_allowed_groups
+        .unwrap_or(config.oidc.allowed_groups),
+      admin_groups: env
+        .cicada_oidc_admin_groups
+        .unwrap_or(config.oidc.admin_groups),
+    },
+    github_oauth: NamedOauthConfig {
+      enabled: env
+        .cicada_github_oauth_enabled
+        .unwrap_or(config.github_oauth.enabled),
+      client_id: maybe_read_item_from_file(
+        env.cicada_github_oauth_client_id_file,
+        env.cicada_github_oauth_client_id,
+      )
+      .unwrap_or(config.github_oauth.client_id),
+      client_secret: maybe_read_item_from_file(
+        env.cicada_github_oauth_client_secret_file,
+        env.cicada_github_oauth_client_secret,
+      )
+      .unwrap_or(config.github_oauth.client_secret),
+    },
+    google_oauth: NamedOauthConfig {
+      enabled: env
+        .cicada_google_oauth_enabled
+        .unwrap_or(config.google_oauth.enabled),
+      client_id: maybe_read_item_from_file(
+        env.cicada_google_oauth_client_id_file,
+        env.cicada_google_oauth_client_id,
+      )
+      .unwrap_or(config.google_oauth.client_id),
+      client_secret: maybe_read_item_from_file(
+        env.cicada_google_oauth_client_secret_file,
+        env.cicada_google_oauth_client_secret,
+      )
+      .unwrap_or(config.google_oauth.client_secret),
+    },
+    oidc_token_exchange: TokenExchangeConfig {
+      enabled: env
+        .cicada_oidc_token_exchange_enabled
+        .unwrap_or(config.oidc_token_exchange.enabled),
+      audiences: env
+        .cicada_oidc_token_exchange_audiences
+        .unwrap_or(config.oidc_token_exchange.audiences),
+      max_token_age_secs: env
+        .cicada_oidc_token_exchange_max_token_age_secs
+        .unwrap_or(config.oidc_token_exchange.max_token_age_secs),
+    },
+    google_oauth_token_exchange: TokenExchangeConfig {
+      enabled: env
+        .cicada_google_oauth_token_exchange_enabled
+        .unwrap_or(config.google_oauth_token_exchange.enabled),
+      audiences: env
+        .cicada_google_oauth_token_exchange_audiences
+        .unwrap_or(config.google_oauth_token_exchange.audiences),
+      max_token_age_secs: env
+        .cicada_google_oauth_token_exchange_max_token_age_secs
+        .unwrap_or(
+          config.google_oauth_token_exchange.max_token_age_secs,
+        ),
+    },
+    // Config file only: the rules don't fit environment variables.
+    trusted_issuers: config.trusted_issuers,
+    reauthentication_window_seconds: env
+      .cicada_reauthentication_window_seconds
+      .unwrap_or(config.reauthentication_window_seconds),
+    auth_rate_limit_disabled: env
+      .cicada_auth_rate_limit_disabled
+      .unwrap_or(config.auth_rate_limit_disabled),
+    auth_rate_limit_max_attempts: env
+      .cicada_auth_rate_limit_max_attempts
+      .unwrap_or(config.auth_rate_limit_max_attempts),
+    auth_rate_limit_window_seconds: env
+      .cicada_auth_rate_limit_window_seconds
+      .unwrap_or(config.auth_rate_limit_window_seconds),
+    trusted_proxies: env
+      .cicada_trusted_proxies
+      .unwrap_or(config.trusted_proxies),
+    cors_allowed_origins: env
+      .cicada_cors_allowed_origins
+      .unwrap_or(config.cors_allowed_origins),
+    cors_allow_credentials: env
+      .cicada_cors_allow_credentials
+      .unwrap_or(config.cors_allow_credentials),
+    session_allow_cross_site: env
+      .cicada_session_allow_cross_site
+      .unwrap_or(config.session_allow_cross_site),
+    audit_read_dedupe_disabled: env
+      .cicada_audit_read_dedupe_disabled
+      .unwrap_or(config.audit_read_dedupe_disabled),
+    audit_log_retention_days: env
+      .cicada_audit_log_retention_days
+      .unwrap_or(config.audit_log_retention_days),
+    logging: LogConfig {
+      level: env.cicada_logging_level.unwrap_or(config.logging.level),
+      stdio: env.cicada_logging_stdio.unwrap_or(config.logging.stdio),
+      pretty: env
+        .cicada_logging_pretty
+        .unwrap_or(config.logging.pretty),
+      location: env
+        .cicada_logging_location
+        .unwrap_or(config.logging.location),
+      ansi: env.cicada_logging_ansi.unwrap_or(config.logging.ansi),
+      timestamps: env
+        .cicada_logging_timestamps
+        .unwrap_or(config.logging.timestamps),
+      otlp_endpoint: env
+        .cicada_logging_otlp_endpoint
+        .unwrap_or(config.logging.otlp_endpoint),
+      opentelemetry_service_name: env
+        .cicada_logging_opentelemetry_service_name
+        .unwrap_or(config.logging.opentelemetry_service_name),
+      opentelemetry_scope_name: env
+        .cicada_logging_opentelemetry_scope_name
+        .unwrap_or(config.logging.opentelemetry_scope_name),
+    },
+    pretty_startup_config: env
+      .cicada_pretty_startup_config
+      .unwrap_or(config.pretty_startup_config),
+    unsafe_unsanitized_startup_config: env
+      .cicada_unsafe_unsanitized_startup_config
+      .unwrap_or(config.unsafe_unsanitized_startup_config),
+    ssl_enabled: env.cicada_ssl_enabled.unwrap_or(config.ssl_enabled),
+    ssl_key_file: env
+      .cicada_ssl_key_file
+      .unwrap_or(config.ssl_key_file),
+    ssl_cert_file: env
+      .cicada_ssl_cert_file
+      .unwrap_or(config.ssl_cert_file),
+    repo_cache_path: env
+      .cicada_repo_cache_path
+      .unwrap_or(config.repo_cache_path),
+    ui_path: env.cicada_ui_path.unwrap_or(config.ui_path),
+    ui_index_force_no_cache: env
+      .cicada_ui_index_force_no_cache
+      .unwrap_or(config.ui_index_force_no_cache),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// The `_FILE` variants of the login provider credentials are
+  /// read (trimmed; a list comma separated) and take precedence
+  /// over the plain variables, the aliases included.
+  #[test]
+  fn file_overrides_apply_to_the_login_providers() {
+    let dir = std::env::temp_dir().join(format!(
+      "cicada-core-config-test-{}",
+      std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = |name: &str, contents: &str| {
+      let path = dir.join(name);
+      std::fs::write(&path, contents).unwrap();
+      path.display().to_string()
+    };
+    let vars = [
+      ("CICADA_OIDC_CLIENT_ID_FILE", file("oidc_id", "oidc-id\n")),
+      ("CICADA_OIDC_CLIENT_SECRET", String::from("plain-secret")),
+      (
+        "CICADA_OIDC_CLIENT_SECRET_FILE",
+        file("oidc_secret", "oidc-secret\n"),
+      ),
+      (
+        "CICADA_OIDC_ADDITIONAL_AUDIENCES_FILE",
+        file("oidc_audiences", "aud-a, aud-b,\n"),
+      ),
+      ("CICADA_GITHUB_OAUTH_ID_FILE", file("github_id", "gh-id")),
+      (
+        "CICADA_GITHUB_OAUTH_CLIENT_SECRET_FILE",
+        file("github_secret", "gh-secret"),
+      ),
+      (
+        "CICADA_GOOGLE_OAUTH_CLIENT_ID_FILE",
+        file("google_id", "google-id"),
+      ),
+      (
+        "CICADA_GOOGLE_OAUTH_SECRET_FILE",
+        file("google_secret", "google-secret"),
+      ),
+    ];
+    let env: Env = envy::from_iter(
+      vars
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value)),
+    )
+    .unwrap();
+    let config = apply_env_overrides(env, CoreConfig::default());
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(config.oidc.client_id, "oidc-id");
+    assert_eq!(config.oidc.client_secret, "oidc-secret");
+    assert_eq!(config.oidc.additional_audiences, ["aud-a", "aud-b"]);
+    assert_eq!(config.github_oauth.client_id, "gh-id");
+    assert_eq!(config.github_oauth.client_secret, "gh-secret");
+    assert_eq!(config.google_oauth.client_id, "google-id");
+    assert_eq!(config.google_oauth.client_secret, "google-secret");
+
+    // The plain variables apply without a file.
+    let env: Env = envy::from_iter([(
+      String::from("CICADA_OIDC_CLIENT_SECRET"),
+      String::from("plain-secret"),
+    )])
+    .unwrap();
+    let config = apply_env_overrides(env, CoreConfig::default());
+    assert_eq!(config.oidc.client_secret, "plain-secret");
+  }
 }

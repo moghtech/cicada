@@ -644,6 +644,98 @@ pub(super) async fn filesystem_providers_suite() {
   fp::delete_filesystem_provider(cas.id.0.clone())
     .await
     .unwrap();
+
+  // An update syncs the sourced filesystems inline only when it
+  // changes how the repositories are reached (compared against the
+  // stored record), not on a rename or on the current values sent
+  // again. A provider without sources still stamps `last_sync`
+  // when it syncs, which is what this watches.
+  let resync = CreateFilesystemProvider {
+    name: String::from("fp-resync"),
+    kind: Some(FilesystemProviderKind::Git),
+    endpoint: String::from("https://resync.example.com"),
+    poll_interval_secs: None,
+    credential: None,
+    encryption_key: None,
+    token_path: Some(String::from("/var/lib/cicada/resync-token")),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert!(resync.last_sync.is_none());
+  let update = |name: Option<&str>,
+                endpoint: Option<&str>,
+                token_path: Option<&str>,
+                clear_credential: Option<bool>| {
+    UpdateFilesystemProvider {
+      id: resync.id.clone(),
+      name: name.map(String::from),
+      endpoint: endpoint.map(String::from),
+      poll_interval_secs: None,
+      credential: None,
+      encryption_key: None,
+      token_path: token_path.map(String::from),
+      clear_credential,
+    }
+  };
+  let last_sync = async || {
+    fp::get_filesystem_provider(&resync.id.0)
+      .await
+      .unwrap()
+      .last_sync
+  };
+  // A rename resending the current endpoint (normalized the same
+  // way, trailing `/` and all) and token file syncs nothing.
+  let renamed = update(
+    Some("fp-resync-renamed"),
+    Some("https://resync.example.com/"),
+    Some("/var/lib/cicada/resync-token"),
+    None,
+  )
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(renamed.name, "fp-resync-renamed");
+  assert!(last_sync().await.is_none(), "a rename does not sync");
+  // A new endpoint does.
+  update(None, Some("https://resync-2.example.com"), None, None)
+    .resolve(&args)
+    .await
+    .unwrap();
+  let after_endpoint = last_sync().await;
+  assert!(after_endpoint.is_some(), "a new endpoint syncs");
+  // So does a new token file...
+  update(None, None, Some("/var/lib/cicada/resync-token-2"), None)
+    .resolve(&args)
+    .await
+    .unwrap();
+  let after_token = last_sync().await;
+  assert!(after_token > after_endpoint, "a new token file syncs");
+  // ...but not the same one again.
+  update(None, None, Some("/var/lib/cicada/resync-token-2"), None)
+    .resolve(&args)
+    .await
+    .unwrap();
+  assert_eq!(last_sync().await, after_token);
+  // Dropping the credential syncs once; with none left, clearing
+  // again changes nothing.
+  update(None, None, None, Some(true))
+    .resolve(&args)
+    .await
+    .unwrap();
+  let after_clear = last_sync().await;
+  assert!(after_clear > after_token, "dropping the token file syncs");
+  update(None, None, None, Some(true))
+    .resolve(&args)
+    .await
+    .unwrap();
+  assert_eq!(last_sync().await, after_clear);
+  fp::delete_filesystem_provider(resync.id.0.clone())
+    .await
+    .unwrap();
+  fp::delete_filesystem_provider(resync.id.0.clone())
+    .await
+    .unwrap();
   fp::delete_filesystem_provider(cas.id.0.clone())
     .await
     .unwrap();
@@ -678,20 +770,14 @@ pub(super) async fn managed_archive_purge_suite() {
   };
   use mogh_resolver::Resolve as _;
 
-  use crate::api::write::WriteArgs;
   use crate::db::query::filesystem::SourceChange;
   use crate::db::query::filesystem_provider as fp;
   use crate::db::query::filesystem_source as fs_source;
   use crate::db::sql::new_id;
 
-  let args = WriteArgs {
-    client: user_client("managed-archive-admin", true, Vec::new())
-      .await,
-    api_key: None,
-    token: None,
-    device_key: None,
-    ip: TEST_IP,
-  };
+  let args = write_args(
+    user_client("managed-archive-admin", true, Vec::new()).await,
+  );
 
   let fs = filesystem("managed-archive-fs").await;
 

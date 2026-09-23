@@ -32,6 +32,30 @@ pub(crate) use vault::{vault_auth_suite, vault_kv_suite};
 #[cfg(test)]
 pub(crate) use write::WriteArgs;
 
+/// An error with its causes, as `{:#}` renders them, for a message
+/// a caller or the audit log reads. A failure the auth rate limiter
+/// counted ([mogh_rate_limit::FailedAttempt]) ends at the limiter's
+/// note, which already repeats the causes below it:
+/// `Invalid api key | You have 4 attempts remaining`, not that
+/// followed by `: Invalid api key` again.
+pub(crate) fn error_text(
+  error: &mogh_error::anyhow::Error,
+) -> String {
+  let failed_attempt = error
+    .downcast_ref::<mogh_rate_limit::FailedAttempt>()
+    .map(ToString::to_string);
+  let mut parts = Vec::new();
+  for cause in error.chain() {
+    let text = cause.to_string();
+    let last = failed_attempt.as_deref() == Some(text.as_str());
+    parts.push(text);
+    if last {
+      break;
+    }
+  }
+  parts.join(": ")
+}
+
 #[derive(serde::Deserialize)]
 struct Variant {
   variant: String,

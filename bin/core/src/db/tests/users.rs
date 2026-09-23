@@ -108,7 +108,7 @@ pub(super) async fn users_suite() {
       .fetch_one(crate::db::pool())
       .await
       .unwrap();
-  query::user::sign_up_user(
+  let duplicate = query::user::sign_up_user(
     |_| CreateUser {
       username: String::from("mallory"),
       password: None,
@@ -128,6 +128,10 @@ pub(super) async fn users_suite() {
   )
   .await
   .expect_err("duplicate external id should fail");
+  assert_eq!(
+    crate::db::sql::conflict_on_unique_violation(duplicate).status,
+    mogh_error::StatusCode::CONFLICT
+  );
   let count_after: i64 =
     sqlx::query_scalar("SELECT COUNT(*) FROM users")
       .fetch_one(crate::db::pool())
@@ -145,6 +149,446 @@ pub(super) async fn users_suite() {
       .await
       .unwrap();
   assert_eq!(logins, 0);
+
+  // ==== TOTP ====
+
+  // The secret is envelope encrypted under a key which loads at
+  // startup without an operator, never a Memory key. Enrollment
+  // stores the recovery codes' hashes with it (the auth server
+  // shows the codes once), a recovery login finds its code among
+  // them and consumes it, so each works once; re-enrolling
+  // replaces them, unenrolling clears them.
+  {
+    use cicada_client::api::{
+      read::GetEncryptionKeyUsage,
+      write::{DeleteEncryptionKey, RotateEncryptionKey},
+    };
+    use data_encoding::BASE32_NOPAD;
+    use mogh_auth_server::{AuthImpl as _, user::AuthUserImpl as _};
+    use mogh_error::StatusCode;
+    use mogh_resolver::Resolve as _;
+
+    use crate::auth::{AuthUser, CicadaAuthImpl};
+    use crate::encryption::encryption_keys;
+
+    // 160 bits, as the auth server generates them (TOTP wants
+    // at least 128).
+    const SECRET: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+
+    let id = user.id.0.clone();
+    let stored = || async {
+      AuthUser::load(query::user::get_user(&id).await.unwrap()).await
+    };
+    let enroll = |secret: &str, hashes: Vec<String>| {
+      CicadaAuthImpl.update_user_stored_totp(
+        id.clone(),
+        String::from(secret),
+        hashes,
+      )
+    };
+    let seed = |key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+                byte: u8| {
+      encryption_keys().insert(
+        key.id.0.clone(),
+        mogh_encryption::Key::from_bytes(&mut [byte; 32]),
+        Default::default(),
+      )
+    };
+    let totp_key = || async {
+      query::user::get_user(&id)
+        .await
+        .unwrap()
+        .totp_encryption_key
+        .map(|key| key.0)
+    };
+
+    // No key may hold the secret: enrollment is refused (400), and
+    // nothing is stored.
+    let refused = |err: mogh_error::Error| {
+      assert_eq!(err.status, StatusCode::BAD_REQUEST);
+      assert!(
+        format!("{:#}", err.error).contains(
+          "TOTP needs a Database, Disk or External encryption key"
+        ),
+        "{:#}",
+        err.error
+      );
+    };
+    refused(enroll(SECRET, Vec::new()).await.unwrap_err());
+    // Neither may a Memory key, even an initialized default one:
+    // after a restart its admin would have to pass TOTP to log in
+    // and initialize it.
+    let memory = seeded_memory_key("totp-memory", 81).await;
+    query::encryption_key::update_encryption_key(set_default_key(
+      &memory.id, true,
+    ))
+    .await
+    .unwrap();
+    refused(enroll(SECRET, Vec::new()).await.unwrap_err());
+    assert!(
+      !query::user::get_user_entity(id.clone()).await.unwrap().totp
+    );
+    assert!(stored().await.totp_secret().is_none());
+
+    // With the Memory key still the default, a Disk key is picked
+    // (its material seeded, as if loaded from its file).
+    let disk = disk_key("totp-disk").await;
+    seed(&disk, 82);
+    let codes =
+      ["recovery-code-a", "recovery-code-b", "recovery-code-c"];
+    let hashes = codes
+      .iter()
+      .map(|code| bcrypt::hash(code, 4).unwrap())
+      .collect::<Vec<_>>();
+    enroll(SECRET, hashes.clone()).await.unwrap();
+    assert_eq!(totp_key().await, Some(disk.id.0.clone()));
+    // The row holds the envelope, never the secret.
+    let row: String = sqlx::query_scalar(
+      "SELECT row_to_json(users)::text FROM users WHERE id = $1",
+    )
+    .bind(crate::db::sql::parse_id::<UserId>(&id).unwrap())
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap();
+    assert!(!row.contains(SECRET), "{row}");
+    // The envelope is bound to its user (the associated data).
+    let envelope = query::user::get_user(&id)
+      .await
+      .unwrap()
+      .totp_secret
+      .unwrap();
+    assert!(
+      crate::encryption::decrypt_string(
+        &disk.id.0,
+        envelope,
+        &String::from("user_01h455vb4pex5vsknk084sn02q"),
+      )
+      .await
+      .is_err()
+    );
+    let enrolled = stored().await;
+    assert_eq!(enrolled.totp_secret(), Some(SECRET));
+    assert_eq!(enrolled.hashed_totp_recovery_codes(), hashes);
+    // The auth server gets the secret decrypted only in the request
+    // checking a code: anywhere else (a manage request, outside any
+    // request) it stays sealed, even with its key loaded, and still
+    // says the user is enrolled.
+    let sealed_outside =
+      |user: mogh_auth_server::user::BoxAuthUser| {
+        let reported = user.totp_secret().unwrap().to_string();
+        assert_ne!(reported, SECRET);
+        assert!(BASE32_NOPAD.decode(reported.as_bytes()).is_err());
+        assert_eq!(user.hashed_totp_recovery_codes(), hashes);
+      };
+    sealed_outside(
+      CicadaAuthImpl.get_user(id.clone()).await.unwrap(),
+    );
+    sealed_outside(
+      crate::auth::audit::scoped(
+        TEST_IP,
+        "UnenrollTotp",
+        None,
+        CicadaAuthImpl.get_user(id.clone()),
+      )
+      .await
+      .unwrap(),
+    );
+    let checking = crate::auth::audit::scoped(
+      TEST_IP,
+      "CompleteTotpLogin",
+      None,
+      CicadaAuthImpl.get_user(id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(checking.totp_secret(), Some(SECRET));
+    assert!(
+      query::user::get_user_entity(id.clone()).await.unwrap().totp
+    );
+    // The key is in use while the secret rests under it.
+    assert!(
+      query::encryption_key::encryption_key_in_use(
+        crate::db::pool(),
+        &disk.id
+      )
+      .await
+      .unwrap()
+    );
+
+    // A login's code check, through the auth server's own router:
+    // the first factor (which Cicada's config keeps off in the
+    // tests) is played by a route leaving the session as the
+    // password login does.
+    let totp_login = |code: String| {
+      use axum::{
+        Router, body::Body, extract::ConnectInfo, routing::post,
+      };
+      use tower::ServiceExt as _;
+      let user_id = id.clone();
+      async move {
+        let app = Router::new()
+          .route(
+            "/first-factor",
+            post(move |session: mogh_server::session::Session| async move {
+              // The pinned auth server's session key for a pending
+              // TOTP login (`insert_totp_login_user_id`).
+              session.insert("totp-login", user_id).await.unwrap();
+            }),
+          )
+          .nest(
+            "/auth",
+            mogh_auth_server::api::router::<CicadaAuthImpl>()
+              .layer(axum::middleware::from_fn(crate::auth::audit::layer)),
+          )
+          .layer(mogh_server::session::memory_session_layer(
+            crate::config::core_config(),
+          ));
+        let request =
+          |path: &str, cookie: Option<&str>, body: String| {
+            let mut request = axum::http::Request::post(path)
+              .header("content-type", "application/json");
+            if let Some(cookie) = cookie {
+              request = request.header("cookie", cookie);
+            }
+            let mut request = request.body(Body::from(body)).unwrap();
+            request.extensions_mut().insert(ConnectInfo(
+              std::net::SocketAddr::new(TEST_IP, 12345),
+            ));
+            request
+          };
+        let response = app
+          .clone()
+          .oneshot(request("/first-factor", None, String::new()))
+          .await
+          .unwrap();
+        assert!(response.status().is_success());
+        let cookie = response
+          .headers()
+          .get("set-cookie")
+          .unwrap()
+          .to_str()
+          .unwrap()
+          .split(';')
+          .next()
+          .unwrap()
+          .to_string();
+        let response = app
+          .oneshot(request(
+            "/auth/login/CompleteTotpLogin",
+            Some(&cookie),
+            serde_json::json!({ "code": code }).to_string(),
+          ))
+          .await
+          .unwrap();
+        let status = response.status();
+        let body =
+          axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+      }
+    };
+    let current_code = || {
+      CicadaAuthImpl
+        .make_totp(
+          BASE32_NOPAD.decode(SECRET.as_bytes()).unwrap(),
+          None,
+        )
+        .unwrap()
+        .generate_current()
+        .to_string()
+    };
+    let (status, body) = totp_login(current_code()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let jwt = serde_json::from_str::<serde_json::Value>(&body)
+      .unwrap()["jwt"]
+      .as_str()
+      .unwrap()
+      .to_string();
+    assert_eq!(
+      CicadaAuthImpl.jwt_provider().decode_sub(&jwt).unwrap(),
+      id
+    );
+    // Recorded as the user's login. The row goes again: the logs
+    // suite counts the rows from an empty table.
+    let logins = wait_logs("CompleteTotpLogin", 1).await;
+    assert_eq!(
+      logins[0].operation,
+      cicada_client::entities::log::LogOperation::Login
+    );
+    assert_eq!(logins[0].actor.id, id);
+    sqlx::query(
+      "DELETE FROM logs WHERE method = 'CompleteTotpLogin'",
+    )
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+
+    // The key can't be loaded (the Disk key file is missing): the
+    // code check is refused with the reason, the user stays
+    // enrolled (the second factor is still asked for), and
+    // everything else goes on as before.
+    encryption_keys().remove(&disk.id.0);
+    let sealed = stored().await;
+    let reported = sealed.totp_secret().unwrap();
+    assert_ne!(reported, SECRET);
+    // Never decodes into a TOTP key.
+    assert!(BASE32_NOPAD.decode(reported.as_bytes()).is_err());
+    assert_eq!(sealed.hashed_totp_recovery_codes(), hashes);
+    let (status, body) = totp_login(current_code()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("Log in with a recovery code"), "{body}");
+    // Loading the user for anything else works.
+    assert!(CicadaAuthImpl.get_user(id.clone()).await.is_ok());
+    assert_eq!(totp_key().await, Some(disk.id.0.clone()));
+    seed(&disk, 82);
+
+    // What the auth server's recovery login does: find the code
+    // among the hashes, then consume it.
+    let used = enrolled
+      .hashed_totp_recovery_codes()
+      .iter()
+      .find(|hash| bcrypt::verify(codes[1], hash).unwrap())
+      .unwrap()
+      .clone();
+    CicadaAuthImpl
+      .remove_totp_recovery_code(id.clone(), used.clone())
+      .await
+      .unwrap();
+    assert_eq!(
+      stored().await.hashed_totp_recovery_codes(),
+      [hashes[0].clone(), hashes[2].clone()]
+    );
+    // The same code again (a replay, or the loser of a race): 401.
+    let err = CicadaAuthImpl
+      .remove_totp_recovery_code(id.clone(), used)
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    // Two concurrent uses of one code: exactly one passes.
+    let (first, second) = tokio::join!(
+      CicadaAuthImpl
+        .remove_totp_recovery_code(id.clone(), hashes[0].clone()),
+      CicadaAuthImpl
+        .remove_totp_recovery_code(id.clone(), hashes[0].clone()),
+    );
+    assert!(first.is_ok() != second.is_ok(), "one of the two passes");
+    assert_eq!(
+      stored().await.hashed_totp_recovery_codes(),
+      [hashes[2].clone()]
+    );
+
+    // The credentials never leave through a sanitized record, the
+    // entity only says TOTP is on.
+    let mut sanitized = query::user::get_user(&id).await.unwrap();
+    sanitized.sanitize();
+    assert_eq!(sanitized.totp_recovery_codes, ["redacted"]);
+    assert_eq!(sanitized.totp_secret.unwrap().data, "redacted");
+
+    // The key's usage lists the user, and moving the key's contents
+    // moves the secret, never onto a Memory key.
+    let admin = crate::auth::middleware::Client::User(
+      query::user::get_user_entity(id.clone()).await.unwrap(),
+    );
+    let usage = GetEncryptionKeyUsage {
+      id: disk.id.clone(),
+    }
+    .resolve(&read_args(admin.clone()))
+    .await
+    .unwrap();
+    assert_eq!(
+      usage
+        .users
+        .iter()
+        .map(|user| &user.id.0)
+        .collect::<Vec<_>>(),
+      [&id]
+    );
+    // Nor can the key be archived while it holds one: users are
+    // never archived, so an enrolled user always counts.
+    let err = DeleteEncryptionKey {
+      id: disk.id.clone(),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", err.error).contains("still in use"),
+      "{:#}",
+      err.error
+    );
+    let rotate = |to: &cicada_client::entities::encryption_key::EncryptionKeyRecord| {
+      RotateEncryptionKey {
+        from: disk.id.clone(),
+        to: to.id.clone(),
+      }
+    };
+    let err = rotate(&memory)
+      .resolve(&write_args(admin.clone()))
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", err.error).contains("TOTP secrets need a"),
+      "{:#}",
+      err.error
+    );
+    assert_eq!(totp_key().await, Some(disk.id.0.clone()));
+    let moved_to = disk_key("totp-disk-2").await;
+    seed(&moved_to, 83);
+    let moved = rotate(&moved_to)
+      .resolve(&write_args(admin.clone()))
+      .await
+      .unwrap();
+    assert_eq!(moved.users, 1);
+    assert_eq!(totp_key().await, Some(moved_to.id.0.clone()));
+    assert_eq!(stored().await.totp_secret(), Some(SECRET));
+    assert!(
+      !query::encryption_key::encryption_key_in_use(
+        crate::db::pool(),
+        &disk.id
+      )
+      .await
+      .unwrap()
+    );
+
+    // Re-enrolling replaces the secret and the codes: the old codes
+    // stop working.
+    let replaced = vec![bcrypt::hash("recovery-code-d", 4).unwrap()];
+    enroll("KRSXG5CTMVRXEZLU", replaced.clone()).await.unwrap();
+    let reenrolled = stored().await;
+    assert_eq!(reenrolled.totp_secret(), Some("KRSXG5CTMVRXEZLU"));
+    assert_eq!(reenrolled.hashed_totp_recovery_codes(), replaced);
+    let err = CicadaAuthImpl
+      .remove_totp_recovery_code(id.clone(), hashes[2].clone())
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+
+    // Unenrolling clears them with the secret, and frees the key.
+    CicadaAuthImpl
+      .remove_user_stored_totp(id.clone())
+      .await
+      .unwrap();
+    let unenrolled = stored().await;
+    assert_eq!(unenrolled.totp_secret(), None);
+    assert!(unenrolled.hashed_totp_recovery_codes().is_empty());
+    assert_eq!(totp_key().await, None);
+    let err = CicadaAuthImpl
+      .remove_totp_recovery_code(id.clone(), replaced[0].clone())
+      .await
+      .unwrap_err();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+    assert!(
+      !query::user::get_user_entity(id.clone()).await.unwrap().totp
+    );
+
+    // Later suites start without these keys.
+    for key in [&memory, &disk, &moved_to] {
+      purge_key(&key.id).await;
+    }
+  }
 }
 
 pub(super) async fn groups_suite() {

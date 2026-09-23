@@ -24,7 +24,8 @@ use cicada_client::entities::{
   filesystem_provider::{
     FilesystemProviderId, FilesystemProviderRecord,
   },
-  node::NodeKind,
+  node::{NodeId, NodeKind},
+  typeid::ResourceId as _,
 };
 use dashmap::DashMap;
 use mogh_error::AddStatusCodeError;
@@ -37,8 +38,13 @@ use crate::{
     git::{Git, GitRef},
   },
   config::core_config,
-  db::query::{
-    self, filesystem_source::Source, node::CreateNodeQuery,
+  db::{
+    query::{
+      self,
+      filesystem_source::Source,
+      node::{CreateNodeData, CreateNodeQuery},
+    },
+    sql::new_id,
   },
   encryption::{decrypt_string, encrypt_data, encryption_keys},
 };
@@ -73,7 +79,7 @@ const POLL_TICK: Duration = Duration::from_secs(30);
 
 /// One sync at a time per provider: Refresh, the poll loop, and
 /// source-mutating writes serialize instead of racing. Entries are
-/// never evicted — one Arc<Mutex> per provider ever synced is
+/// never evicted — one `Arc<Mutex>` per provider ever synced is
 /// negligible, and eviction would race lock acquisition.
 pub fn sync_lock(provider_id: &str) -> Arc<tokio::sync::Mutex<()>> {
   static LOCKS: OnceLock<
@@ -653,29 +659,31 @@ async fn sync_source(
       .next()
       .unwrap_or(&file.path)
       .to_string();
-    let node = query::node::create_node(CreateNodeQuery {
-      filesystem: filesystem_id.clone(),
-      parent,
-      name,
-      kind: NodeKind::File,
-      perm: reconcile::desired_perm(&file),
-      checkpointing: None,
-      interpolation: None,
-    })
-    .await?;
-    let data = encrypt_data(
-      &encryption_key.0,
-      contents.as_bytes(),
-      &node.id.0,
-    )
-    .await?;
-    query::node::update_node_from_sync(
-      node.id,
-      encryption_key.clone(),
-      data,
-      contents.len() as u64,
-      &file.oid,
-      reconcile::desired_perm(&file),
+    // Encrypted before the row exists (the id is its associated
+    // data) and inserted with it, so no reader ever sees the file
+    // without its contents.
+    let id = NodeId::from_u128(new_id().as_u128());
+    let data =
+      encrypt_data(&encryption_key.0, contents.as_bytes(), &id.0)
+        .await?;
+    query::node::create_file_node(
+      CreateNodeQuery {
+        filesystem: filesystem_id.clone(),
+        parent,
+        name,
+        kind: NodeKind::File,
+        perm: reconcile::desired_perm(&file),
+        checkpointing: None,
+        interpolation: None,
+      },
+      CreateNodeData {
+        id,
+        encryption_key: encryption_key.clone(),
+        data,
+        size: contents.len() as u64,
+        checkpoint: None,
+        synced_oid: Some(file.oid.clone()),
+      },
     )
     .await?;
   }

@@ -67,9 +67,11 @@ CREATE TABLE encryption_keys (
   -- index below); when none does, default selection falls back to
   -- the most recently created active key. Archiving clears it.
   is_default              BOOLEAN NOT NULL DEFAULT FALSE,
-  -- Archive-before-delete. A key can only be archived while
-  -- nothing references it, so an archived key guards no data and
-  -- is not loaded until restored.
+  -- Archive-before-delete. A key can only be archived while no
+  -- active item references it, and is not loaded until restored.
+  -- Archived items keep referencing it (the RESTRICT foreign keys
+  -- hold its purge until they are purged) and cannot be restored
+  -- before it is.
   archived                TIMESTAMPTZ,
   created_at              TIMESTAMPTZ NOT NULL,
   updated_at              TIMESTAMPTZ NOT NULL
@@ -175,8 +177,19 @@ CREATE TABLE users (
   -- Password hash. Empty string means password login is not set up.
   password           TEXT NOT NULL DEFAULT '',
   passkey            JSONB,
-  -- Empty string means TOTP is not set up.
-  totp_secret        TEXT NOT NULL DEFAULT '',
+  -- The TOTP secret, envelope encrypted under an encryption key
+  -- (never a Memory kind one, see the Core's TOTP enrollment) with
+  -- the user id as associated data. All NULL: TOTP is not set up.
+  totp_encryption_key UUID
+    REFERENCES encryption_keys(id) ON DELETE RESTRICT,
+  totp_key           TEXT,
+  totp_key_nonce     TEXT,
+  totp_data          TEXT,
+  totp_data_nonce    TEXT,
+  -- The bcrypt hashes of the TOTP recovery codes not used yet: set
+  -- by every enrollment (which shows the codes once), one removed
+  -- per recovery login, emptied on unenrollment.
+  totp_recovery_codes TEXT[] NOT NULL DEFAULT '{}',
   external_skip_2fa  BOOLEAN NOT NULL DEFAULT TRUE,
   groups             TEXT[] NOT NULL DEFAULT '{}',
   admin              BOOLEAN NOT NULL DEFAULT FALSE,
@@ -206,7 +219,22 @@ CREATE TABLE users (
       AND NOT super_admin
       AND password = ''
       AND passkey IS NULL
-      AND totp_secret = ''
+      AND totp_encryption_key IS NULL
+    )
+  ),
+  CONSTRAINT users_totp_envelope CHECK (
+    (
+      totp_encryption_key IS NULL
+      AND totp_key IS NULL
+      AND totp_key_nonce IS NULL
+      AND totp_data IS NULL
+      AND totp_data_nonce IS NULL
+    ) OR (
+      totp_encryption_key IS NOT NULL
+      AND totp_key IS NOT NULL
+      AND totp_key_nonce IS NOT NULL
+      AND totp_data IS NOT NULL
+      AND totp_data_nonce IS NOT NULL
     )
   )
 );
@@ -217,6 +245,9 @@ CREATE INDEX users_username_trgm
 CREATE UNIQUE INDEX users_workload_rule
   ON users (workload_issuer, workload_rule)
   WHERE workload_issuer IS NOT NULL;
+CREATE INDEX users_totp_encryption_key
+  ON users (totp_encryption_key)
+  WHERE totp_encryption_key IS NOT NULL;
 
 -- A user's link to their identity at an external login provider.
 -- External ids are only unique per provider, so the link is keyed
@@ -847,7 +878,9 @@ CREATE INDEX checkpoints_encryption_key
 -- Versions are unique within a target's chain, and stable:
 -- deleting a checkpoint must never renumber the ones after it
 -- (Vault clients cache version numbers), so the trigger below only
--- ever counts up from the current MAX.
+-- ever counts up from the current MAX. The deletes (native and
+-- Vault destroy) refuse a target's newest checkpoint, so the MAX
+-- never rewinds either; only purging the target drops it.
 CREATE UNIQUE INDEX checkpoints_secret_version
   ON checkpoints(secret_id, version) WHERE secret_id IS NOT NULL;
 CREATE UNIQUE INDEX checkpoints_node_version
@@ -1085,14 +1118,20 @@ CREATE TABLE logs (
   -- targeted row therefore always means the request addressed the
   -- filesystem itself.
   target_filesystem  UUID,
-  -- Interpolated file reads carry the environments interpolated
-  -- into the contents, in request order: the ids (an element is
-  -- NULL when no active environment had the name at record time)
-  -- and, in parallel, the names as the request gave them (a
-  -- snapshot, like target_name). NULL on every other row: a plain
-  -- read or a write interpolates nothing. The ListLogs target
-  -- filter matches the ids, so filtering by an environment
-  -- surfaces the file reads that revealed its secrets.
+  -- The environments a record concerns: a secret target's
+  -- environment; an interpolated file read's environments,
+  -- expanded to the ancestors they inherit (root first) in the
+  -- order the read applied them; an inheriting environment
+  -- export's or Vault map read's ancestors (the environment
+  -- itself is the target). The ids (an element is NULL when no
+  -- active environment matched the reference at record time)
+  -- and, in parallel, their paths then, or the reference as the
+  -- request gave it where nothing matched (a snapshot, like
+  -- target_name). NULL on a row concerning no environment (a
+  -- plain file read, a write to anything but a secret). The
+  -- ListLogs target filter matches the ids, so filtering by an
+  -- environment surfaces its secrets' requests and the reads that
+  -- revealed its secrets.
   target_environments       UUID[],
   target_environment_names  TEXT[],
   -- The error message when the request failed.

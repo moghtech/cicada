@@ -16,7 +16,8 @@ use mogh_resolver::Resolve;
 
 use crate::{
   api::write::{
-    WriteArgs, names::validate_name, restore_all_in_tx, trimmed,
+    WriteArgs, names::validate_filesystem_name, restore_all_in_tx,
+    trimmed,
   },
   auth::middleware::Client,
   clients::git::GitRef,
@@ -122,7 +123,7 @@ impl Resolve<WriteArgs> for CreateFilesystem {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    self.name = validate_name("filesystem", &self.name)?;
+    self.name = validate_filesystem_name(&self.name)?;
     // The in-use encryption key is filesystem-wide: resolve the
     // default at creation so every filesystem carries a concrete
     // key. A filesystem created before any key exists stays
@@ -231,7 +232,7 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     )
     .await?;
     if let Some(name) = &self.name {
-      self.name = Some(validate_name("filesystem", name)?);
+      self.name = Some(validate_filesystem_name(name)?);
     }
 
     // The filesystem-wide key must be usable before it is

@@ -1,7 +1,8 @@
 //! Key rotations: moving the envelope-holding rows (nodes,
-//! secrets, checkpoints, provider credentials) onto another master
-//! key — container-wide (a filesystem's or environment's key) or
-//! key-wide (everything under one key).
+//! secrets, checkpoints, provider credentials, users' TOTP
+//! secrets) onto another master key — container-wide (a
+//! filesystem's or environment's key) or key-wide (everything
+//! under one key).
 //!
 //! Every rotation reads a row's envelope, rewraps it in Rust and
 //! writes it back outside any transaction, so each write is a
@@ -21,8 +22,12 @@ use cicada_client::entities::{
   node::NodeRecord,
   secret::SecretRecord,
   secret_provider::SecretProviderRecord,
+  user::UserRecord,
 };
-use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 
 use crate::db::query;
 
@@ -30,8 +35,9 @@ use super::{envelope::rotate_encryption_key, keys::encryption_keys};
 
 /// A row holding an envelope under a master key, as the rotations
 /// see it: implemented by the node / secret / checkpoint records
-/// (their data envelope) and the four provider records (their
-/// inline credential; login providers: their client secret).
+/// (their data envelope), the four provider records (their
+/// inline credential; login providers: their client secret) and
+/// the user records (their TOTP secret).
 trait RotationRow {
   const NOUN: &'static str;
   fn name(&self) -> &str;
@@ -305,6 +311,38 @@ impl RotationRow for LoginProviderRecord {
   }
 }
 
+impl RotationRow for UserRecord {
+  const NOUN: &'static str = "user TOTP secret";
+  fn name(&self) -> &str {
+    &self.username
+  }
+  fn associated_data(&self) -> &String {
+    &self.id.0
+  }
+  fn encryption_key(&self) -> Option<&EncryptionKeyId> {
+    self.totp_encryption_key.as_ref()
+  }
+  async fn take_envelope(
+    &mut self,
+  ) -> mogh_error::Result<Option<EncryptedData>> {
+    Ok(self.totp_secret.take())
+  }
+  async fn write_if(
+    &self,
+    key: &EncryptionKeyId,
+    data: EncryptedData,
+    expected_key: &str,
+  ) -> mogh_error::Result<bool> {
+    query::user::update_user_totp_if(
+      &self.id,
+      key,
+      data,
+      expected_key,
+    )
+    .await
+  }
+}
+
 /// The outcome of moving one row.
 enum Moved {
   /// The rewrapped envelope landed.
@@ -500,6 +538,7 @@ pub struct KeyContentsMoved {
   pub key_providers: u32,
   pub filesystem_providers: u32,
   pub login_providers: u32,
+  pub users: u32,
 }
 
 /// Shared failure posture for the key-wide rotation sets, like
@@ -577,10 +616,15 @@ impl RotationTally {
 }
 
 /// Move every row holding data under `from` onto `to`: nodes,
-/// secrets, checkpoints, and the four provider credential kinds.
-/// `dependent_key_providers` is the (already validated) list of
-/// key providers bootstrapped by `from`. Both keys must already be
-/// loaded and usable. See [RotationTally] for the failure posture.
+/// secrets, checkpoints, the four provider credential kinds and
+/// the users' TOTP secrets. `dependent_key_providers` is the
+/// (already validated) list of key providers bootstrapped by
+/// `from`. Both keys must already be loaded and usable. See
+/// [RotationTally] for the failure posture.
+///
+/// TOTP secrets never rest under a Memory key (see
+/// [holds_totp_secrets](query::user::holds_totp_secrets)): with any
+/// under `from`, such a `to` is refused (400) before a row moves.
 ///
 /// Unlike the filesystem / environment wide rotations this moves
 /// checkpoints by their own key, not per owning entity: a
@@ -593,6 +637,28 @@ pub async fn rotate_key_contents(
 ) -> mogh_error::Result<KeyContentsMoved> {
   let mut moved = KeyContentsMoved::default();
   let mut tally = RotationTally::default();
+
+  let totp_users =
+    query::user::list_user_records_by_totp_encryption_key(from)
+      .await?;
+  if !totp_users.is_empty() {
+    let to_key =
+      query::encryption_key::get_encryption_key(&to.0).await?;
+    if !query::user::holds_totp_secrets(to_key.kind) {
+      return Err(
+        anyhow!(
+          "Key '{}' holds the TOTP secrets of {} user(s), which \
+          can't move onto the {} key '{}': TOTP secrets need a \
+          Database, Disk or External key",
+          from.0,
+          totp_users.len(),
+          to_key.kind,
+          to_key.name
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+  }
 
   rotate_set(
     query::encryption_key::list_node_records_by_encryption_key(from)
@@ -666,6 +732,8 @@ pub async fn rotate_key_contents(
     &mut moved.login_providers,
   )
   .await;
+  rotate_set(totp_users, from, to, &mut tally, &mut moved.users)
+    .await;
 
   tally.finish(moved)
 }

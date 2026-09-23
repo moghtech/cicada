@@ -20,7 +20,9 @@ use crate::{
   db::{
     query::{
       self,
-      key_provider::{CreateKeyProviderQuery, UpdateCredential},
+      key_provider::{
+        ClearFields, CreateKeyProviderQuery, UpdateCredential,
+      },
     },
     sql::{id_uuid, new_id},
   },
@@ -166,6 +168,119 @@ fn validate_file_paths(
     );
   }
   Ok(())
+}
+
+/// Whether an update field was sent as an empty (or whitespace
+/// only) string: the "clear it" of the fields documented so. An
+/// absent field leaves the stored value unchanged instead.
+fn blank(field: &Option<String>) -> bool {
+  field
+    .as_deref()
+    .is_some_and(|field| field.trim().is_empty())
+}
+
+/// An optional field's value after an update: cleared, replaced
+/// by the (trimmed) update, or else the stored value.
+fn merged<'a>(
+  clear: bool,
+  update: Option<&'a str>,
+  stored: Option<&'a str>,
+) -> Option<&'a str> {
+  if clear { None } else { update.or(stored) }
+}
+
+/// A provider left on credential files by an update still needs a
+/// credential to authenticate with: OvhKms a token or a certificate
+/// file, Barbican / Vault a token file. Create enforces the same
+/// through its required fields; an update can only get here by
+/// clearing paths.
+fn validate_file_credential(
+  kind: KeyProviderKind,
+  token_path: Option<&str>,
+  certificate_path: Option<&str>,
+) -> mogh_error::Result<()> {
+  let required = match kind {
+    KeyProviderKind::OvhKms => {
+      if token_path.is_some() || certificate_path.is_some() {
+        return Ok(());
+      }
+      "'token_path' or 'certificate_path'"
+    }
+    KeyProviderKind::Barbican | KeyProviderKind::Vault => {
+      if token_path.is_some() {
+        return Ok(());
+      }
+      "'token_path'"
+    }
+  };
+  Err(
+    anyhow!(
+      "The update leaves the key provider without a credential: it \
+      needs {required}, or an inline 'credential'"
+    )
+    .status_code(StatusCode::BAD_REQUEST),
+  )
+}
+
+/// The checks of a provider left on credential files, on the
+/// merged values: a consistent path set ([validate_file_paths])
+/// holding a credential to authenticate with
+/// ([validate_file_credential]).
+fn validate_files_left(
+  kind: KeyProviderKind,
+  token_path: Option<&str>,
+  certificate_path: Option<&str>,
+  certificate_key_path: Option<&str>,
+) -> mogh_error::Result<()> {
+  validate_file_paths(kind, certificate_path, certificate_key_path)?;
+  validate_file_credential(kind, token_path, certificate_path)
+}
+
+/// [validate_files_left] on an updated row still on credential
+/// files, run inside the update's transaction: two concurrent
+/// updates each clearing one credential file pass against their
+/// own read, not together.
+pub(crate) fn validate_updated_provider(
+  provider: &KeyProviderRecord,
+) -> mogh_error::Result<()> {
+  if provider.credential_set {
+    return Ok(());
+  }
+  validate_files_left(
+    provider.kind,
+    provider.token_path.as_deref(),
+    provider.certificate_path.as_deref(),
+    provider.certificate_key_path.as_deref(),
+  )
+}
+
+/// The stored inline credential of a provider holding one,
+/// decrypted, with the wrapped credential DEK of the envelope it
+/// came from. An update keeping stored parts stores its result
+/// compare-and-swap on that DEK ([UpdateCredential::Inline]), so
+/// a credential update committed since this read is never
+/// silently reverted.
+async fn stored_credential(
+  provider: &KeyProviderRecord,
+) -> mogh_error::Result<(KeyCredential, String)> {
+  // Read before the decrypt (which reads the envelope again): a
+  // change in between fails the swap instead of landing stale
+  // parts.
+  let Some(expected) =
+    query::key_provider::get_key_provider_credential(&provider.id)
+      .await?
+      .map(|data| data.key)
+  else {
+    // Switched to credential files since the provider was read.
+    return Err(
+      anyhow!("Key provider credential changed concurrently, retry")
+        .status_code(StatusCode::CONFLICT),
+    );
+  };
+  let credential = resolve_provider_credential(provider)
+    .await?
+    .context("Key provider has no inline credential")?;
+  Ok((credential, expected))
 }
 
 /// Load and vet the bootstrap key an inline credential is
@@ -429,16 +544,23 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     {
       ensure_endpoint_no_userinfo(endpoint)?;
     }
-    // An empty string clears the optional credential id (an absent
+    // An empty string clears the optional credential id, a
+    // credential file path, or an inline credential part (an absent
     // field leaves it unchanged).
-    let clear_credential_id = self
-      .credential_id
-      .as_deref()
-      .is_some_and(|id| id.trim().is_empty());
+    let clears = ClearFields {
+      credential_id: blank(&self.credential_id),
+      token_path: blank(&self.token_path),
+      certificate_path: blank(&self.certificate_path),
+      certificate_key_path: blank(&self.certificate_key_path),
+    };
+    let clear_token = blank(&self.credential);
+    let clear_certificate = blank(&self.certificate);
     self.credential_id = trimmed(self.credential_id);
     self.token_path = trimmed(self.token_path);
     self.certificate_path = trimmed(self.certificate_path);
     self.certificate_key_path = trimmed(self.certificate_key_path);
+    // Only a path being set switches the credential source to
+    // files: clearing one alone does not.
     let file_field = self.token_path.is_some()
       || self.certificate_path.is_some()
       || self.certificate_key_path.is_some();
@@ -453,48 +575,119 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
         .as_deref()
         .or(provider.auth_endpoint.as_deref()),
       provider.kms_id.as_deref(),
-      if clear_credential_id {
-        None
-      } else {
-        self
-          .credential_id
-          .as_deref()
-          .or(provider.credential_id.as_deref())
-      },
+      merged(
+        clears.credential_id,
+        self.credential_id.as_deref(),
+        provider.credential_id.as_deref(),
+      ),
     )?;
-    validate_file_paths(
-      provider.kind,
-      self
-        .certificate_path
-        .as_deref()
-        .or(provider.certificate_path.as_deref()),
-      self
-        .certificate_key_path
-        .as_deref()
-        .or(provider.certificate_key_path.as_deref()),
-    )?;
+    let token_path = merged(
+      clears.token_path,
+      self.token_path.as_deref(),
+      provider.token_path.as_deref(),
+    );
+    let certificate_path = merged(
+      clears.certificate_path,
+      self.certificate_path.as_deref(),
+      provider.certificate_path.as_deref(),
+    );
+    let certificate_key_path = merged(
+      clears.certificate_key_path,
+      self.certificate_key_path.as_deref(),
+      provider.certificate_key_path.as_deref(),
+    );
 
     let inline = inline_credential(
       self.credential.take(),
       self.certificate.take(),
       self.certificate_key.take(),
     )?;
-    let bootstrap_id = self.encryption_key.take();
-    let credential = if let Some(mut inline) = inline {
+    let ovh = matches!(provider.kind, KeyProviderKind::OvhKms);
+    // The stored envelope the new inline credential keeps parts
+    // of, which guards its store.
+    let mut expected = None;
+    // The inline credential to store, when the update changes it.
+    let inline = if let Some(mut inline) = inline {
       validate_inline_credential(provider.kind, &inline, file_field)?;
-      // OvhKms stores token and certificate as one blob: a
-      // partial update merges with the stored parts, so supplying
-      // a fresh token does not wipe the stored certificate.
-      if matches!(provider.kind, KeyProviderKind::OvhKms)
+      // OvhKms stores token and certificate as one blob: a partial
+      // update merges with the stored parts, so supplying a fresh
+      // token does not wipe the stored certificate. A part the
+      // request clears (empty string) is not merged back.
+      let keep_token = inline.token.is_none() && !clear_token;
+      let keep_certificate =
+        inline.certificate.is_none() && !clear_certificate;
+      if ovh
         && provider.credential_set
-        && (inline.token.is_none() || inline.certificate.is_none())
-        && let Some(stored) =
-          resolve_provider_credential(&provider).await?
+        && (keep_token || keep_certificate)
       {
-        inline.token = inline.token.or(stored.token);
-        inline.certificate =
-          inline.certificate.or(stored.certificate);
+        let (stored, stored_key) =
+          stored_credential(&provider).await?;
+        if keep_token {
+          inline.token = stored.token;
+        }
+        if keep_certificate {
+          inline.certificate = stored.certificate;
+        }
+        expected = Some(stored_key);
       }
+      Some(inline)
+    } else if !file_field
+      && provider.credential_set
+      && (clear_token || (ovh && clear_certificate))
+    {
+      // Clearing a part of the stored inline credential keeps the
+      // other one (OvhKms: token and certificate), re-encrypted.
+      // Nothing left to authenticate with is refused.
+      let mut remaining = if ovh {
+        let (stored, stored_key) =
+          stored_credential(&provider).await?;
+        expected = Some(stored_key);
+        stored
+      } else {
+        KeyCredential {
+          token: None,
+          certificate: None,
+        }
+      };
+      if clear_token {
+        remaining.token = None;
+      }
+      if clear_certificate {
+        remaining.certificate = None;
+      }
+      if remaining.token.is_none() && remaining.certificate.is_none()
+      {
+        return Err(
+          anyhow!(
+            "Clearing the inline credential leaves the key provider \
+            without one: store another 'credential'{}, or switch to \
+            credential files with the path fields",
+            if ovh { " / 'certificate'" } else { "" }
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      Some(remaining)
+    } else {
+      None
+    };
+    // A provider left on credential files (no inline credential
+    // after the update) must still have a usable, consistent set
+    // there: clearing the last credential file, or the certificate
+    // path under a remaining key path, fails here. Switching to an
+    // inline credential clears every path, so they do not matter.
+    // Checked again on the updated row ([validate_updated_provider]).
+    if inline.is_none() && (file_field || !provider.credential_set) {
+      validate_files_left(
+        provider.kind,
+        token_path,
+        certificate_path,
+        certificate_key_path,
+      )?;
+    }
+
+    let bootstrap_id = self.encryption_key.take();
+    let credential = if let Some(inline) = inline {
       let bootstrap_id = bootstrap_id
         .or_else(|| provider.encryption_key.clone())
         .context(
@@ -506,7 +699,7 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       let encrypted =
         encrypt_credential(&bootstrap.id, &inline, &provider.id.0)
           .await?;
-      UpdateCredential::Inline(bootstrap.id, encrypted)
+      UpdateCredential::Inline(bootstrap.id, encrypted, expected)
     } else if file_field && provider.credential_set {
       // Providing credential file paths switches the provider off
       // (and clears) its stored inline credential — otherwise the
@@ -528,7 +721,8 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     query::key_provider::update_key_provider(
       self,
       credential,
-      clear_credential_id,
+      clears,
+      validate_updated_provider,
     )
     .await
   }

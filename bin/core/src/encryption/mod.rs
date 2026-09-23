@@ -15,7 +15,7 @@ pub use entities::decrypt_secret_value;
 pub use entities::{
   Interpolation, decrypt_checkpoint, decrypt_checkpoints_lossy,
   decrypt_node, decrypt_nodes_lossy, decrypt_secret,
-  decrypt_secrets_lossy,
+  decrypt_secrets_lossy, strict_secret_value,
 };
 pub use envelope::{
   decrypt_data, decrypt_string, encrypt_data, into_plain,
@@ -24,8 +24,8 @@ pub use envelope::{
 #[cfg(test)]
 pub use keys::is_not_initialized;
 pub use keys::{
-  cipher_of, convert_encryption_key, encryption_keys,
-  initialize_encryption_keys, verify_master_key,
+  cipher_of, convert_encryption_key, decode_master_key,
+  encryption_keys, initialize_encryption_keys, verify_master_key,
 };
 pub use rotation::{
   rotate_environment_encryption_key,

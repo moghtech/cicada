@@ -236,10 +236,6 @@ pub(super) async fn encryption_keys_suite()
 pub(super) async fn default_encryption_key_suite(
   latest: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
 ) {
-  use cicada_client::{
-    api::write::UpdateEncryptionKey,
-    entities::encryption_key::{EncryptionKeyId, EncryptionKeyKind},
-  };
   use query::encryption_key as ek;
 
   fn key_query(
@@ -247,30 +243,8 @@ pub(super) async fn default_encryption_key_suite(
     default: bool,
   ) -> ek::CreateEncryptionKeyQuery {
     ek::CreateEncryptionKeyQuery {
-      name: name.to_string(),
-      kind: EncryptionKeyKind::Disk,
-      key: None,
-      path: Some(format!("/var/lib/cicada/{name}.key")),
-      provider: None,
-      key_id: None,
-      verification: String::from("verification"),
-      verification_encrypted: String::from("verification-encrypted"),
-      verification_nonce: String::from("verification-nonce"),
-      cipher: Default::default(),
       default,
-    }
-  }
-  fn set_default(
-    id: &EncryptionKeyId,
-    default: bool,
-  ) -> UpdateEncryptionKey {
-    UpdateEncryptionKey {
-      cipher: None,
-      id: id.clone(),
-      name: None,
-      path: None,
-      provider: None,
-      default: Some(default),
+      ..disk_key_query(name)
     }
   }
 
@@ -295,7 +269,7 @@ pub(super) async fn default_encryption_key_suite(
   );
 
   // Making another key the default takes the flag off the holder.
-  let b = ek::update_encryption_key(set_default(&b.id, true))
+  let b = ek::update_encryption_key(set_default_key(&b.id, true))
     .await
     .unwrap();
   assert!(b.default);
@@ -333,7 +307,7 @@ pub(super) async fn default_encryption_key_suite(
   );
 
   // Unsetting the flag falls back to the most recently created.
-  let b = ek::update_encryption_key(set_default(&b.id, true))
+  let b = ek::update_encryption_key(set_default_key(&b.id, true))
     .await
     .unwrap();
   assert!(b.default);
@@ -341,7 +315,7 @@ pub(super) async fn default_encryption_key_suite(
     ek::default_encryption_key().await.unwrap().id.0,
     b.id.0
   );
-  let b = ek::update_encryption_key(set_default(&b.id, false))
+  let b = ek::update_encryption_key(set_default_key(&b.id, false))
     .await
     .unwrap();
   assert!(!b.default);
@@ -390,28 +364,16 @@ pub(super) async fn encryption_key_usage_suite(
 
   // A filesystem defaulting to the key, a secret holding data
   // under it, and a checkpoint encrypted with it.
-  let fs = query::filesystem::create_filesystem(
-    cicada_client::api::write::CreateFilesystem {
-      name: String::from("usage-fs"),
-      checkpointing: None,
-      interpolation: None,
-      encryption_key: Some(encryption_key.id.clone()),
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
+  let fs = keyed_filesystem("usage-fs", &encryption_key.id).await;
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("usage-secret"),
+      environment: environment("base").await,
+      description: String::new(),
     },
   )
   .await
   .unwrap();
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
-      name: String::from("usage-secret"),
-      environment: environment("base").await,
-      description: String::new(),
-    })
-    .await
-    .unwrap();
   query::secret::update_secret_data(
     secret.id.clone(),
     encryption_key.id.clone(),
@@ -759,14 +721,62 @@ pub(super) async fn key_initialization_suite() {
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // The material as handed out is padded base64url; the unpadded
+  // form other tools produce is accepted as well.
+  assert!(material.ends_with('='));
   InitializeEncryptionKey {
     id: created.id.clone(),
-    key: material.clone(),
+    key: material.trim_end_matches('=').to_string(),
   }
   .resolve(&admin)
   .await
   .unwrap();
   assert!(encryption_keys().contains(&created.id.0));
+  // A key supplied at creation likewise, while material of the
+  // wrong length is refused naming what is expected.
+  let supplied = CreateEncryptionKey {
+    cipher: None,
+    name: String::from("init-supplied"),
+    kind: EncryptionKeyKind::Database,
+    key: Some(
+      BASE64URL
+        .encode(&[9u8; 32])
+        .trim_end_matches('=')
+        .to_string(),
+    ),
+    path: None,
+    provider: None,
+    key_id: None,
+    default: false,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(
+    supplied.key.as_deref(),
+    Some(BASE64URL.encode(&[9u8; 32]).as_str())
+  );
+  let err = CreateEncryptionKey {
+    cipher: None,
+    name: String::from("init-short"),
+    kind: EncryptionKeyKind::Database,
+    key: Some(BASE64URL.encode(&[9u8; 16])),
+    path: None,
+    provider: None,
+    key_id: None,
+    default: false,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", err.error).contains("Expected a 32 byte key"),
+    "{:#}",
+    err.error
+  );
+  encryption_keys().remove(&supplied.id.0);
+  purge_key(&supplied.id).await;
 
   // A Disk key is loaded from its file, never initialized by hand;
   // an archived key refuses too.
@@ -800,9 +810,11 @@ pub(super) async fn key_initialization_suite() {
 
 /// DeleteEncryptionKey / BatchDeleteEncryptionKeys: the in-use
 /// check and the archive share one transaction with the key rows
-/// locked, so a key something references is refused (400) — the
-/// batch as a whole, leaving every key in it untouched — an
-/// unknown id is 404, and a free key archives.
+/// locked, so a key something active references is refused (400)
+/// — the batch as a whole, leaving every key in it untouched — an
+/// unknown id is 404, and a free key archives. Archived items do
+/// not count, but pin the archived key until restored or purged
+/// ([archived_references]).
 ///
 /// UpdateEncryptionKey `path` verifies the new key file the way
 /// create verifies an existing one: it must parse and hold this
@@ -831,14 +843,15 @@ pub(super) async fn encryption_key_delete_suite() {
 
   let used = disk_key("delete-used").await;
   let free = disk_key("delete-free").await;
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("delete-key-secret"),
       environment: environment("base").await,
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   query::secret::update_secret_data(
     secret.id.clone(),
     used.id.clone(),
@@ -1001,4 +1014,421 @@ pub(super) async fn encryption_key_delete_suite() {
   for file in [key_file, other_file, copy] {
     let _ = tokio::fs::remove_file(file).await;
   }
+
+  archived_references(&admin).await;
+}
+
+/// Only active items keep a key from archiving: items archived
+/// under it (a `tofu destroy` of everything encrypted with it)
+/// keep referencing it without holding its archive back — but a
+/// checkpoint of an active file still does. Restoring any of those
+/// items while the key sits archived is a 409 on every restore
+/// path (filesystems, nodes with their subtree and checkpoints,
+/// environments, secrets, the three provider families, and the
+/// batches, which roll back whole), with nothing written. Purging
+/// the key is refused (400) while the archived items still pin it;
+/// once the key is restored, they restore too.
+async fn archived_references(admin: &crate::api::write::WriteArgs) {
+  use axum::http::StatusCode;
+  use cicada_client::{
+    api::{
+      read::GetSecret,
+      write::{
+        BatchRestoreSecrets, CreateEnvironment, DeleteEncryptionKey,
+        RestoreEncryptionKey, RestoreNode,
+      },
+    },
+    entities::{
+      filesystem_provider::FilesystemProviderKind,
+      key_provider::KeyProviderKind,
+      secret_provider::SecretProviderKind,
+    },
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::db::query::{
+    encryption_key as ek, filesystem_provider as fp,
+    key_provider as kp, secret_provider as sp,
+  };
+  use crate::db::sql::{id_uuid, new_id};
+
+  let key = seeded_memory_key("ar-key", 73).await;
+  let key_uuid = Some(id_uuid(&key.id).unwrap());
+  let other = disk_key("ar-other-key").await;
+
+  // Everything that can hold the key: a filesystem defaulting to
+  // it, a file holding data under it, a folder whose child does,
+  // a file on another key with a checkpoint under it, an
+  // environment and a secret (with a checkpoint) on it, and the
+  // credentials of a secret, filesystem and key provider.
+  let fs = keyed_filesystem("ar-fs", &key.id).await;
+  let other_fs = keyed_filesystem("ar-other-fs", &other.id).await;
+  let file = node(&fs.id, 1, "ar.txt", NodeKind::File).await;
+  let dir = node(&fs.id, 1, "ar-dir", NodeKind::Folder).await;
+  let child =
+    node(&fs.id, dir.inode, "ar-child.txt", NodeKind::File).await;
+  let stray =
+    node(&other_fs.id, 1, "ar-stray.txt", NodeKind::File).await;
+  for (file, key) in
+    [(&file, &key.id), (&child, &key.id), (&stray, &other.id)]
+  {
+    query::node::update_node_data_on(
+      crate::db::pool(),
+      file.id.clone(),
+      key.clone(),
+      encrypted_data("ar-node"),
+      0,
+    )
+    .await
+    .unwrap();
+  }
+  query::checkpoint::create_checkpoint_on(
+    crate::db::pool(),
+    query::checkpoint::CreateCheckpointQuery {
+      target: CheckpointTarget::Node(stray.id.clone()),
+      name: None,
+      description: None,
+      encryption_key: key.id.clone(),
+      data: encrypted_data("ar-stray-checkpoint"),
+    },
+  )
+  .await
+  .unwrap();
+  let env =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: String::from("ar-env"),
+      description: String::new(),
+      encryption_key: Some(key.id.clone()),
+    })
+    .await
+    .unwrap();
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("ar-secret"),
+      environment: env.id.clone(),
+      description: String::new(),
+    },
+  )
+  .await
+  .unwrap();
+  query::secret::update_secret_data(
+    secret.id.clone(),
+    key.id.clone(),
+    encrypted_data("ar-secret"),
+  )
+  .await
+  .unwrap();
+  query::checkpoint::create_checkpoint_on(
+    crate::db::pool(),
+    query::checkpoint::CreateCheckpointQuery {
+      target: CheckpointTarget::Secret(secret.id.clone()),
+      name: None,
+      description: None,
+      encryption_key: key.id.clone(),
+      data: encrypted_data("ar-secret-checkpoint"),
+    },
+  )
+  .await
+  .unwrap();
+  let secret_provider =
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id: new_id(),
+      name: String::from("ar-sp"),
+      kind: SecretProviderKind::Vault,
+      endpoint: String::from("https://vault.example.com:8200"),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: None,
+      encryption_key: key_uuid,
+      credential: Some(encrypted_data("ar-sp")),
+      cache_ttl_secs: 120,
+    })
+    .await
+    .unwrap();
+  let filesystem_provider = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      id: new_id(),
+      name: String::from("ar-fp"),
+      kind: FilesystemProviderKind::Git,
+      endpoint: String::from("https://git.example.com"),
+      poll_interval_secs: 60,
+      token_path: None,
+      encryption_key: key_uuid,
+      credential: Some(encrypted_data("ar-fp")),
+    },
+  )
+  .await
+  .unwrap();
+  let key_provider =
+    kp::create_key_provider(kp::CreateKeyProviderQuery {
+      id: new_id(),
+      name: String::from("ar-kp"),
+      kind: KeyProviderKind::Vault,
+      endpoint: String::from("https://vault.example.com:8200"),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: key_uuid,
+      credential: Some(encrypted_data("ar-kp")),
+    })
+    .await
+    .unwrap();
+
+  let delete_key = async || {
+    DeleteEncryptionKey { id: key.id.clone() }
+      .resolve(admin)
+      .await
+  };
+  let key_archived = async || {
+    ek::get_encryption_key(&key.id.0)
+      .await
+      .unwrap()
+      .archived
+      .is_some()
+  };
+
+  // Archive every item (the order a destroy would), except the
+  // file on the other key: its checkpoint under the key still
+  // holds the archive back.
+  query::node::delete_node(file.id.clone(), None)
+    .await
+    .unwrap();
+  query::node::delete_node(dir.id.clone(), None)
+    .await
+    .unwrap();
+  query::filesystem::delete_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  query::environment::delete_environment(env.id.clone())
+    .await
+    .unwrap();
+  sp::delete_secret_provider(secret_provider.id.0.clone())
+    .await
+    .unwrap();
+  fp::delete_filesystem_provider(filesystem_provider.id.0.clone())
+    .await
+    .unwrap();
+  kp::delete_key_provider(key_provider.id.0.clone())
+    .await
+    .unwrap();
+  assert!(
+    ek::encryption_key_in_use(crate::db::pool(), &key.id)
+      .await
+      .unwrap()
+  );
+  let err = delete_key().await.unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(format!("{:#}", err.error).contains("still in use"));
+  assert!(!key_archived().await);
+
+  // Archiving that file too frees the key: it archives, though
+  // every archived item still references it.
+  query::node::delete_node(stray.id.clone(), None)
+    .await
+    .unwrap();
+  assert!(
+    !ek::encryption_key_in_use(crate::db::pool(), &key.id)
+      .await
+      .unwrap()
+  );
+  let archived = delete_key().await.unwrap();
+  assert!(archived.archived.is_some());
+
+  // No item comes back under the archived key: 409, and nothing
+  // restored.
+  let refused = |err: mogh_error::Error, what: &str| {
+    assert_eq!(err.status, StatusCode::CONFLICT, "{what}");
+    assert!(
+      format!("{:#}", err.error).contains(
+        "Encryption key 'ar-key' is archived. Restore the encryption key first."
+      ),
+      "{what}: {:#}",
+      err.error
+    );
+  };
+  // Reading an archived item's contents meanwhile is a 409 too
+  // (the key is not loaded while archived), not a 500.
+  refused(
+    GetSecret {
+      id: secret.id.clone(),
+    }
+    .resolve(&super::read_args(admin.client.clone()))
+    .await
+    .unwrap_err(),
+    "secret read",
+  );
+  refused(
+    query::filesystem::restore_filesystem(fs.id.clone())
+      .await
+      .unwrap_err(),
+    "filesystem",
+  );
+  // The node's own key, a descendant's, and a checkpoint's: the
+  // folder holds no key itself, the stray file is on the other
+  // (active) key.
+  for (node, what) in [
+    (&file, "file"),
+    (&dir, "folder with a child on the key"),
+    (&stray, "file with a checkpoint on the key"),
+  ] {
+    refused(
+      RestoreNode {
+        id: node.id.clone(),
+        interpolated: false,
+        environments: Vec::new(),
+      }
+      .resolve(admin)
+      .await
+      .unwrap_err(),
+      what,
+    );
+  }
+  refused(
+    query::environment::restore_environment(env.id.clone())
+      .await
+      .unwrap_err(),
+    "environment",
+  );
+  refused(
+    query::secret::restore_secret(secret.id.clone())
+      .await
+      .unwrap_err(),
+    "secret",
+  );
+  refused(
+    sp::restore_secret_provider(secret_provider.id.clone())
+      .await
+      .unwrap_err(),
+    "secret provider",
+  );
+  refused(
+    fp::restore_filesystem_provider(filesystem_provider.id.clone())
+      .await
+      .unwrap_err(),
+    "filesystem provider",
+  );
+  refused(
+    kp::restore_key_provider(key_provider.id.clone())
+      .await
+      .unwrap_err(),
+    "key provider",
+  );
+  // A batch rolls back whole: the free secret next to the refused
+  // one stays archived too.
+  let free = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("ar-free-secret"),
+      environment: environment("base").await,
+      description: String::new(),
+    },
+  )
+  .await
+  .unwrap();
+  query::secret::delete_secret(free.id.0.clone())
+    .await
+    .unwrap();
+  refused(
+    BatchRestoreSecrets {
+      ids: vec![free.id.clone(), secret.id.clone()],
+    }
+    .resolve(admin)
+    .await
+    .unwrap_err(),
+    "secret batch",
+  );
+  for id in [&free.id, &secret.id] {
+    assert!(
+      query::secret::get_secret(&id.0)
+        .await
+        .unwrap()
+        .archived
+        .is_some()
+    );
+  }
+  for id in [&file.id, &dir.id, &child.id, &stray.id] {
+    assert!(
+      query::node::get_node(&id.0)
+        .await
+        .unwrap()
+        .archived
+        .is_some()
+    );
+  }
+
+  // Purging the key is refused while archived items pin it: the
+  // foreign key restriction, a 400 through the central mapping.
+  let err = delete_key().await.unwrap_err();
+  let err = crate::db::sql::conflict_on_unique_violation(err);
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", err.error).contains("still referenced"),
+    "{:#}",
+    err.error
+  );
+  assert!(key_archived().await);
+
+  // Restore the key first, then everything restores.
+  RestoreEncryptionKey { id: key.id.clone() }
+    .resolve(admin)
+    .await
+    .unwrap();
+  query::filesystem::restore_filesystem(fs.id.clone())
+    .await
+    .unwrap();
+  for node in [&file, &dir, &stray] {
+    query::node::restore_node(node.id.clone()).await.unwrap();
+  }
+  assert!(
+    query::node::get_node(&child.id.0)
+      .await
+      .unwrap()
+      .archived
+      .is_none()
+  );
+  query::environment::restore_environment(env.id.clone())
+    .await
+    .unwrap();
+  BatchRestoreSecrets {
+    ids: vec![free.id.clone(), secret.id.clone()],
+  }
+  .resolve(admin)
+  .await
+  .unwrap();
+  sp::restore_secret_provider(secret_provider.id.clone())
+    .await
+    .unwrap();
+  fp::restore_filesystem_provider(filesystem_provider.id.clone())
+    .await
+    .unwrap();
+  kp::restore_key_provider(key_provider.id.clone())
+    .await
+    .unwrap();
+
+  // Cleanup: everything purged, then the keys.
+  for _ in 0..2 {
+    sp::delete_secret_provider(secret_provider.id.0.clone())
+      .await
+      .unwrap();
+    fp::delete_filesystem_provider(filesystem_provider.id.0.clone())
+      .await
+      .unwrap();
+    kp::delete_key_provider(key_provider.id.0.clone())
+      .await
+      .unwrap();
+    query::secret::delete_secret(free.id.0.clone())
+      .await
+      .unwrap();
+  }
+  purge_env(&env.id).await;
+  purge_fs(&fs.id).await;
+  purge_fs(&other_fs.id).await;
+  purge_key(&key.id).await;
+  purge_key(&other.id).await;
 }

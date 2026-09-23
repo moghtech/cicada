@@ -10,7 +10,10 @@ use cicada_client::{
     typeid::ResourceId as _,
   },
 };
-use mogh_error::{AddStatusCode, StatusCode, anyhow::Context as _};
+use mogh_error::{
+  AddStatusCode, AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 
 use crate::db::sql::{id_uuid, ids_uuid, parse_id};
 use crate::db::{
@@ -239,11 +242,83 @@ pub async fn update_checkpoint_data_if(
   )
 }
 
+/// Refuses (400) deleting a target's **newest** checkpoint, naming
+/// the first such id among `ids` (unknown ids pass, the delete
+/// skips them).
+///
+/// The newest checkpoint records the target's current value, and
+/// its version is the current version the Vault compatible api
+/// serves: versions are the MAX over the surviving chain
+/// ([current_version]), so deleting it would rewind them and the
+/// next write would reuse its number (`?version=N` answering with
+/// a different value than a client cached, a `cas` naming the
+/// rewound version passing). Vault destroy refuses the current
+/// version for the same reason. Purging the target removes its
+/// whole chain instead.
+///
+/// No lock is needed: the newest checkpoint is never deleted this
+/// way, so a checkpoint with a newer one keeps it, and a
+/// concurrent write only adds newer ones.
+async fn ensure_not_newest(
+  ids: &[uuid::Uuid],
+) -> mogh_error::Result<()> {
+  let newest = sqlx::query_as::<_, (uuid::Uuid, String, i32, bool)>(
+    "SELECT c.id, c.name, c.version, c.secret_id IS NOT NULL
+     FROM checkpoints c
+     WHERE c.id = ANY($1)
+       AND NOT EXISTS(
+         SELECT 1 FROM checkpoints n
+         WHERE (n.secret_id = c.secret_id OR n.node_id = c.node_id)
+           AND n.version > c.version
+       )
+     ORDER BY c.id
+     LIMIT 1",
+  )
+  .bind(ids)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for checkpoints")?;
+  let Some((id, name, version, secret)) = newest else {
+    return Ok(());
+  };
+  let label = if name.is_empty() {
+    CheckpointId::from_u128(id.as_u128()).0
+  } else {
+    format!("'{name}'")
+  };
+  let target = if secret { "secret" } else { "file" };
+  Err(
+    anyhow!(
+      "Refusing to delete checkpoint {label} (version {version}): it \
+      is the newest checkpoint of its {target}, recording the current \
+      value, and deleting it would rewind the version numbers. Delete \
+      the {target} itself to remove its checkpoints."
+    )
+    .status_code(StatusCode::BAD_REQUEST),
+  )
+}
+
+/// The newest-checkpoint guard of [ensure_not_newest], repeated on
+/// the delete statement itself.
+const DELETE_NOT_NEWEST: &str = "DELETE FROM checkpoints c
+  WHERE c.id = ANY($1)
+    AND EXISTS(
+      SELECT 1 FROM checkpoints n
+      WHERE (n.secret_id = c.secret_id OR n.node_id = c.node_id)
+        AND n.version > c.version
+    )
+  RETURNING *";
+
+/// Deletes a checkpoint for good (checkpoints are not archived).
+/// A target's newest checkpoint is refused (400, see
+/// [ensure_not_newest]), an unknown id is a 404.
 pub async fn delete_checkpoint(
   id: String,
 ) -> mogh_error::Result<CheckpointRecord> {
-  sqlx::query("DELETE FROM checkpoints WHERE id = $1 RETURNING *")
-    .bind(parse_id::<CheckpointId>(&id)?)
+  let id = parse_id::<CheckpointId>(&id)?;
+  ensure_not_newest(&[id]).await?;
+  sqlx::query(DELETE_NOT_NEWEST)
+    .bind(vec![id])
     .fetch_optional(pool())
     .await
     .context("Failed to delete checkpoint")?
@@ -253,20 +328,22 @@ pub async fn delete_checkpoint(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// [delete_checkpoint] for several ids: refused as a whole (400,
+/// nothing deleted) when any of them is its target's newest
+/// checkpoint; unknown ids are skipped.
 pub async fn batch_delete_checkpoints(
   ids: Vec<CheckpointId>,
 ) -> mogh_error::Result<Vec<CheckpointRecord>> {
   let ids = ids_uuid(&ids)?;
-  sqlx::query(
-    "DELETE FROM checkpoints WHERE id = ANY($1) RETURNING *",
-  )
-  .bind(ids)
-  .fetch_all(pool())
-  .await
-  .context("Failed to delete checkpoints")?
-  .iter()
-  .map(checkpoint_record)
-  .collect()
+  ensure_not_newest(&ids).await?;
+  sqlx::query(DELETE_NOT_NEWEST)
+    .bind(ids)
+    .fetch_all(pool())
+    .await
+    .context("Failed to delete checkpoints")?
+    .iter()
+    .map(checkpoint_record)
+    .collect()
 }
 
 // A target's checkpoint chain carries monotonic version numbers
@@ -355,15 +432,26 @@ pub async fn checkpoint_at_version(
 /// Permanently removes the given versions of the target's chain
 /// (Vault destroy). Returns the deleted checkpoint ids for the
 /// audit trail.
+///
+/// The target's newest checkpoint is never removed, like
+/// [DELETE_NOT_NEWEST]: the caller refuses the current version
+/// up front (a clear 400), and the statement repeats the guard,
+/// so a destroy racing the write of a new version cannot remove
+/// that version and rewind the chain. A version skipped this way
+/// is left out of the returned ids.
 pub async fn destroy_versions(
   target: &CheckpointTarget,
   versions: &[i32],
 ) -> mogh_error::Result<Vec<CheckpointId>> {
   let (target_column, id) = target_bind(target)?;
   let sql = format!(
-    "DELETE FROM checkpoints
-     WHERE {target_column} = $1 AND version = ANY($2)
-     RETURNING id"
+    "DELETE FROM checkpoints c
+     WHERE c.{target_column} = $1 AND c.version = ANY($2)
+       AND EXISTS(
+         SELECT 1 FROM checkpoints n
+         WHERE n.{target_column} = $1 AND n.version > c.version
+       )
+     RETURNING c.id"
   );
   Ok(
     sqlx::query_scalar::<_, uuid::Uuid>(sqlx::AssertSqlSafe(sql))

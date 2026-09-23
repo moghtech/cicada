@@ -410,9 +410,11 @@ pub async fn restore_filesystem(
 }
 
 /// [restore_filesystem] on a caller-owned transaction: the
-/// row is locked (`FOR UPDATE`), checked to be archived, renamed
-/// if an active row took its name, and un-archived — nothing
-/// commits here. The batch restore runs every id on one
+/// row is locked (`FOR UPDATE`), checked to be archived and to be
+/// on an active encryption key (409 otherwise, see
+/// [ensure_key_active](super::encryption_key::ensure_key_active)),
+/// renamed if an active row took its name, and un-archived —
+/// nothing commits here. The batch restore runs every id on one
 /// transaction so a failure rolls back the whole batch.
 pub async fn restore_filesystem_on(
   tx: &mut Transaction<'_, Postgres>,
@@ -437,6 +439,12 @@ pub async fn restore_filesystem_on(
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  // Its key may have been archived after it (409 until restored).
+  super::encryption_key::ensure_key_active(
+    tx,
+    filesystem.encryption_key.as_ref(),
+  )
+  .await?;
 
   let name = free_restored_name(
     tx,

@@ -1,4 +1,5 @@
-//! What a filesystem, a node or a secret may be called.
+//! What a filesystem, a node, an environment or a secret may be
+//! called.
 //! Enforced at the api boundary (400) rather than the database,
 //! so the reason reaches the client.
 
@@ -6,9 +7,11 @@ use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
 
-/// Validates a filesystem / node name, returning it trimmed.
+/// Validates a node name, returning it trimmed: the single path
+/// component rule filesystems ([validate_filesystem_name]) and
+/// environments ([validate_environment_name]) build on.
 ///
-/// Both end up as a single path component on a device — a
+/// All end up as a single path component on a device — a
 /// filesystem mounts at `<default_mount_root>/<name>`, its nodes
 /// are the files and folders below — so a name that carries a `/`,
 /// a NUL, or means "this directory" / "the parent directory"
@@ -38,13 +41,102 @@ pub(crate) fn validate_name(
   Ok(name.to_string())
 }
 
+/// The characters an environment name may not contain, on top of
+/// [validate_name]'s: the separators of the grammars that address
+/// environments by path. `+` and `,` split environment lists
+/// (Periphery's `env=` and environment mount specs, the loader's
+/// `CICADA_ENVIRONMENTS`, mogh_config's `cicada://…?env=`, hook
+/// selectors joining an environment mount's environments with
+/// `+`), `&`, `=` and `?` structure the `cicada://` query, `|`
+/// separates spec parameters, and `;` or a line break the specs of
+/// Periphery's `CICADA_ENVIRONMENTS` / `CICADA_HOOKS` (a CR goes
+/// with the LF). None of these grammars has an escape, so a name
+/// holding one would address something else.
+const ENVIRONMENT_NAME_RESERVED: &[char] =
+  &['+', ',', '&', '|', ';', '?', '=', '\n', '\r'];
+
+/// The characters a filesystem name may not contain, on top of
+/// [validate_name]'s: `,` separates hook selectors and list values,
+/// `|` spec parameters, `;` or a line break the specs of
+/// `CICADA_FILESYSTEMS` / `CICADA_HOOKS` (a CR goes with the LF),
+/// and `?` starts the query of a `cicada://` path. A `=` or a bare
+/// `*` stays legal: mount specs take either as a name, and a hook
+/// selects such a filesystem by its mountpoint instead.
+const FILESYSTEM_NAME_RESERVED: &[char] =
+  &[',', '|', ';', '?', '\n', '\r'];
+
+/// Validates an environment name, returning it trimmed: the
+/// [validate_name] rule (a name is one segment of the environment's
+/// path), and none of the [ENVIRONMENT_NAME_RESERVED] separators.
+pub(crate) fn validate_environment_name(
+  name: &str,
+) -> mogh_error::Result<String> {
+  let name = validate_name("environment", name)?;
+  refuse_reserved(
+    "environment",
+    &name,
+    ENVIRONMENT_NAME_RESERVED,
+    "they separate specs, their parameters and the environment \
+    lists of mount specs, CICADA_ENVIRONMENTS and cicada:// paths",
+  )?;
+  Ok(name)
+}
+
+/// Validates a filesystem name, returning it trimmed: the
+/// [validate_name] rule (the name is the mount directory), and none
+/// of the [FILESYSTEM_NAME_RESERVED] separators.
+pub(crate) fn validate_filesystem_name(
+  name: &str,
+) -> mogh_error::Result<String> {
+  let name = validate_name("filesystem", name)?;
+  refuse_reserved(
+    "filesystem",
+    &name,
+    FILESYSTEM_NAME_RESERVED,
+    "they separate mount specs, their parameters and hook \
+    selectors, and start the query of a cicada:// path",
+  )?;
+  Ok(name)
+}
+
+/// A 400 naming every reserved character when `name` holds any of
+/// them, each escaped (`'\n'`) so the message stays on one line.
+fn refuse_reserved(
+  kind: &str,
+  name: &str,
+  reserved: &[char],
+  why: &str,
+) -> mogh_error::Result<()> {
+  if !name.contains(reserved) {
+    return Ok(());
+  }
+  let listed = reserved
+    .iter()
+    .map(|c| format!("{c:?}"))
+    .collect::<Vec<_>>()
+    .join(" ");
+  Err(
+    anyhow!(
+      "Invalid {kind} name: {name:?}. A name must not contain any \
+      of {listed}: {why}."
+    )
+    .status_code(StatusCode::BAD_REQUEST),
+  )
+}
+
 /// Validates a secret name, returning it trimmed.
 ///
 /// Secrets are served as env file entries (`NAME=value`, `#`
 /// comments carrying the description), so a name env syntax cannot
 /// represent is refused up front: one such secret, created through
 /// any other path, makes GetEnvironmentEnvFile a 409 for the whole
-/// environment.
+/// environment. A `:` is refused too: every interpolation mode
+/// splits a reference at its first `:` into the name and the
+/// missing value behaviour (`[[NAME:-default]]`), so such a secret
+/// could never be referenced. That one stays out of
+/// [crate::env_file::representable_name]: an env file serves a
+/// `:` name fine, and a secret named before the rule keeps
+/// exporting (renaming it is the way out).
 pub(crate) fn validate_secret_name(
   name: &str,
 ) -> mogh_error::Result<String> {
@@ -53,11 +145,110 @@ pub(crate) fn validate_secret_name(
     return Err(
       anyhow!(
         "Invalid secret name: {name:?}. A name must not be empty, \
-        contain '=' or line breaks, or start with '#' or \
-        'export ' — it has to survive env file syntax."
+        contain '=' or line breaks, or start with '#', 'export ' \
+        or a byte order mark — it has to survive env file syntax."
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  if name.contains(':') {
+    return Err(
+      anyhow!(
+        "Invalid secret name: {name:?}. A name must not contain \
+        ':', which separates the name from the missing value \
+        behaviour in interpolation references \
+        ([[NAME:-default]]), so such a secret could never be \
+        interpolated."
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
   Ok(name.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn status(res: mogh_error::Result<String>) -> StatusCode {
+    res.unwrap_err().status
+  }
+
+  #[test]
+  fn environment_names_refuse_list_separators() {
+    assert_eq!(validate_environment_name(" prod ").unwrap(), "prod");
+    assert_eq!(
+      validate_environment_name("my-app.v2_x@eu").unwrap(),
+      "my-app.v2_x@eu"
+    );
+    for name in [
+      "c++", "a+b", "a,b", "a&b", "a|b", "a;b", "a?b", "a=b", "a\nb",
+      "a\rb",
+    ] {
+      let err = validate_environment_name(name).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+      let message = format!("{:#}", err.error);
+      assert!(message.contains("'+' ',' '&'"), "{message}");
+      // The line breaks are listed escaped, on one line.
+      assert!(message.contains(r"'\n' '\r'"), "{message}");
+      assert!(!message.contains('\n'), "{message}");
+    }
+    // The single path segment rule still applies.
+    for name in ["", " ", ".", "..", "a/b", "a\0b"] {
+      assert_eq!(
+        status(validate_environment_name(name)),
+        StatusCode::BAD_REQUEST,
+        "{name:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn filesystem_names_refuse_spec_separators() {
+    assert_eq!(validate_filesystem_name(" app ").unwrap(), "app");
+    // `+` and `&` split nothing a filesystem name appears in. A `=`
+    // or a bare `*` stays legal too: mount specs take either as a
+    // name, though a hook selects such a filesystem by mountpoint
+    // (its selector list refuses a `=`, and `*` is every mount).
+    for name in ["c++", "a&b", "a=b", "*", "my-app.v2"] {
+      assert_eq!(validate_filesystem_name(name).unwrap(), name);
+    }
+    for name in ["a,b", "a|b", "a;b", "a?b", "a\nb", "a\rb"] {
+      let err = validate_filesystem_name(name).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST, "{name:?}");
+      let message = format!("{:#}", err.error);
+      assert!(
+        message.contains(r"',' '|' ';' '?' '\n' '\r'"),
+        "{message}"
+      );
+    }
+    assert_eq!(
+      status(validate_filesystem_name("a/b")),
+      StatusCode::BAD_REQUEST
+    );
+  }
+
+  #[test]
+  fn node_names_keep_the_path_component_rule_only() {
+    for name in ["a+b", "a,b", "a|b", "a;b", "a?b", "a&b", "a=b"] {
+      assert_eq!(validate_name("node", name).unwrap(), name);
+    }
+  }
+
+  #[test]
+  fn secret_names_refuse_the_interpolation_separator() {
+    assert_eq!(validate_secret_name(" DB_URL ").unwrap(), "DB_URL");
+    // `/` (Vault folders), dots, and the closing delimiters of the
+    // other modes stay legal.
+    for name in ["app/db", "DATABASE.URL", "a]b", "a}b"] {
+      assert_eq!(validate_secret_name(name).unwrap(), name);
+    }
+    let err = validate_secret_name("db:url").unwrap_err();
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(format!("{:#}", err.error).contains("':'"));
+    assert_eq!(
+      status(validate_secret_name("A=B")),
+      StatusCode::BAD_REQUEST
+    );
+  }
 }

@@ -25,8 +25,8 @@ use crate::{
 
 /// The api key behind a key-authenticated request, inserted as a
 /// request extension by the auth path so the write api can mint
-/// short lived tokens from it ([CreateApiToken]
-/// (cicada_client::api::write::CreateApiToken)).
+/// short lived tokens from it
+/// ([CreateApiToken](cicada_client::api::write::CreateApiToken)).
 #[derive(Clone)]
 pub struct ApiKeySession {
   pub id: ApiKeyId,

@@ -6,10 +6,15 @@
 //! cicada's Vault secret provider) can read and write them with
 //! `VAULT_ADDR` pointed at `<core>/vault`.
 //!
-//! Path mapping: the first path segment is the environment, the
-//! rest is the secret name (which may itself contain `/`).
-//! `secret/data/<environment>` (no name) is the read only Map mode
-//! view: every secret in the environment as one name -> value map.
+//! Path mapping: the longest leading part of the path that is an
+//! active environment's path (`app/prod`) is the environment,
+//! preferring the longest one the client can read; the rest is the
+//! secret name (which may itself contain `/`). Reads see the
+//! environment's effective secrets (ancestors included, the
+//! nearest wins); writes, deletes, undeletes and destroys are local
+//! to the addressed environment. `secret/data/<environment path>`
+//! (no name) is the read only Map mode view: every effective secret
+//! of the environment as one name -> value map. See [kv].
 //! Versions are the secret's checkpoint chain (see
 //! `checkpoints.version` in the schema), delete / undelete map
 //! onto archive / restore, and destroy deletes checkpoints.
@@ -208,7 +213,7 @@ impl From<mogh_error::Error> for VaultError {
     let e = crate::db::sql::conflict_on_unique_violation(e);
     VaultError {
       status: e.status,
-      errors: vec![format!("{:#}", e.error)],
+      errors: vec![crate::api::error_text(&e.error)],
     }
   }
 }
@@ -841,7 +846,9 @@ mod test_suite {
   /// whitelists against the request ip, so revocation and
   /// whitelist changes apply on the next request, not after the
   /// cache ttl. A token with the wrong secret never hits the cache
-  /// (different string, different hash).
+  /// (different string, different hash). Then the AppRole login,
+  /// the token middleware's answers, session jwts as tokens, and
+  /// the JWT auth method end to end.
   pub(crate) async fn vault_auth_suite() {
     const OUTSIDE: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
 
@@ -1012,6 +1019,204 @@ mod test_suite {
       );
     }
 
+    // ==== AppRole login ====
+
+    // `role_id` = an api key, `secret_id` = its secret: mints a
+    // renewable short lived token, which then authenticates as the
+    // key's user. Wrong credentials are a 400 in Vault's words, and
+    // failure-rate-limited per ip: past the attempts, 429 (backing
+    // off), not another 400. From ips of their own, so the failures
+    // counted per ip stay apart from the other checks'.
+    const APPROLE_IP: IpAddr =
+      IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+    const PROBE_IP: IpAddr =
+      IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
+    let approle_secret = "vault-approle-secret";
+    let approle_key = query::api_key::create_api_key(
+      query::api_key::CreateApiKeyQuery {
+        user: user.id.clone(),
+        name: String::from("vault-approle-key"),
+        key: String::from("K_vaultapprole_K"),
+        secret: bcrypt::hash(approle_secret, 4).unwrap(),
+        enabled: true,
+        expires_at: None,
+        cidr_whitelist: Vec::new(),
+      },
+    )
+    .await
+    .unwrap();
+    let approle = |ip: IpAddr, secret_id: &str| {
+      approle_login(
+        RequestIp(ip),
+        axum::body::Bytes::from(
+          json!({"role_id": approle_key.key, "secret_id": secret_id})
+            .to_string(),
+        ),
+      )
+    };
+    let Ok(response) = approle(APPROLE_IP, approle_secret).await
+    else {
+      panic!("approle login with the right secret");
+    };
+    let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+      .await
+      .unwrap();
+    let body: serde_json::Value =
+      serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["auth"]["renewable"], true);
+    assert_eq!(body["auth"]["metadata"]["username"], user.username);
+    assert!(body["auth"]["lease_duration"].as_i64().unwrap() > 0);
+    let client_token = body["auth"]["client_token"].as_str().unwrap();
+    assert!(client_token.starts_with(TOKEN_PREFIX), "{client_token}");
+    let mut minted = HeaderMap::new();
+    minted.insert(
+      "x-vault-token",
+      HeaderValue::from_str(client_token).unwrap(),
+    );
+    let (client, session) =
+      client_for_request(&minted, APPROLE_IP).await.unwrap();
+    assert!(matches!(client, Client::User(u) if u.id.0 == user.id.0));
+    assert!(matches!(session, VaultSession::ApiToken(_)));
+    let vault_error =
+      |result: Result<Response, VaultError>| match result {
+        Ok(response) => {
+          panic!("expected an error, got {}", response.status())
+        }
+        Err(e) => (e.status, e.errors),
+      };
+    assert_eq!(
+      vault_error(approle(APPROLE_IP, "nope").await),
+      (
+        StatusCode::BAD_REQUEST,
+        vec![String::from("invalid role or secret ID")]
+      )
+    );
+    assert_eq!(
+      vault_error(
+        approle_login(
+          RequestIp(APPROLE_IP),
+          axum::body::Bytes::from("not json"),
+        )
+        .await
+      ),
+      (
+        StatusCode::BAD_REQUEST,
+        vec![String::from("unable to parse request body")]
+      )
+    );
+    if !config.auth_rate_limit_disabled {
+      const APPROLE_GUESSER: IpAddr =
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8));
+      for attempt in 0..config.auth_rate_limit_max_attempts {
+        assert_eq!(
+          vault_error(approle(APPROLE_GUESSER, "nope").await).0,
+          StatusCode::BAD_REQUEST,
+          "attempt {attempt}"
+        );
+      }
+      assert_eq!(
+        vault_error(approle(APPROLE_GUESSER, approle_secret).await),
+        (
+          StatusCode::TOO_MANY_REQUESTS,
+          vec![String::from(
+            "too many failed authentication attempts"
+          )]
+        )
+      );
+    }
+
+    // ==== the token middleware ====
+
+    // [authenticate] in front of a route: a valid token reaches it
+    // with the client, every refusal is Vault's `403 permission
+    // denied` (the reason stays in Core's log), except the rate
+    // limiter's, passed through as 429.
+    {
+      use tower::ServiceExt as _;
+      let app = Router::new()
+        .route(
+          "/probe",
+          get(|Extension(client): Extension<Client>| async move {
+            client.as_user().unwrap().username.clone()
+          }),
+        )
+        .layer(axum::middleware::from_fn(authenticate));
+      let probe = |ip: IpAddr, token: Option<&str>| {
+        let mut request = axum::http::Request::get("/probe");
+        if let Some(token) = token {
+          request = request.header("x-vault-token", token);
+        }
+        let mut request =
+          request.body(axum::body::Body::empty()).unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+          std::net::SocketAddr::new(ip, 12345),
+        ));
+        app.clone().oneshot(request)
+      };
+      let read = |response: Response| async move {
+        let status = response.status();
+        let body =
+          axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+      };
+      let static_token =
+        format!("{}:{approle_secret}", approle_key.key);
+      let (status, body) =
+        read(probe(PROBE_IP, Some(&static_token)).await.unwrap())
+          .await;
+      assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "vault-auth-user")
+      );
+      let (status, body) =
+        read(probe(PROBE_IP, Some(client_token)).await.unwrap())
+          .await;
+      assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "vault-auth-user")
+      );
+      let denied = (
+        StatusCode::FORBIDDEN,
+        String::from(r#"{"errors":["permission denied"]}"#),
+      );
+      // Missing, wrong, and a disabled key's.
+      for token in [
+        None,
+        Some(format!("{}:nope", approle_key.key)),
+        Some(token.clone()),
+      ] {
+        assert_eq!(
+          read(probe(PROBE_IP, token.as_deref()).await.unwrap())
+            .await,
+          denied,
+          "{token:?}"
+        );
+      }
+      if !config.auth_rate_limit_disabled {
+        // The static credential guesser above, still in its
+        // window.
+        let (status, body) = read(
+          probe(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+            Some(&static_token),
+          )
+          .await
+          .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+          body.contains("too many failed authentication attempts"),
+          "{body}"
+        );
+      }
+    }
+    query::api_key::delete_api_key_with_key(approle_key.key.clone())
+      .await
+      .unwrap();
+
     // ==== session jwts ====
 
     // A Cicada session jwt is a token too: the user's whitelist
@@ -1134,5 +1339,9 @@ mod test_suite {
     assert!(revoke_self(Extension(session)).await.is_err());
     // Leave no rule-less workload user for the later suites.
     query::user::delete_user(workload.id).await.unwrap();
+
+    // ==== the JWT auth method ====
+
+    super::jwt::tests::jwt_login_suite().await;
   }
 }

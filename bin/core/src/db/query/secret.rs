@@ -1,22 +1,23 @@
 use cicada_client::{
-  api::{read::FindSecret, write::UpdateSecret},
+  api::write::UpdateSecret,
   entities::{
     EncryptedData,
+    checkpoint::CheckpointTarget,
     encryption_key::EncryptionKeyId,
     environment::EnvironmentId,
     secret::{SecretId, SecretListItem, SecretRecord, SecretSortBy},
+    typeid::ResourceId as _,
   },
 };
 use mogh_error::{
-  AddStatusCode, AddStatusCodeError as _, StatusCode,
+  AddStatusCode, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::sql::{
-  archive_or_purge, free_restored_name, id_uuid, ids_uuid, maybe_id,
-  parse_id,
+  archive_or_purge, free_restored_name, id_uuid, ids_uuid, parse_id,
 };
 use crate::db::{
   pool,
@@ -208,23 +209,23 @@ pub async fn get_secret(
   .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// Find an active secret by name and environment (the environment
-/// referenced by id or path, active only). Local to the
-/// environment: an inherited secret is not found here.
+/// Find an active secret by name in an active environment, the
+/// environment already resolved (the FindSecret resolver resolves
+/// its reference once, and checks permission on that same row).
+/// Local to the environment: an inherited secret is not found
+/// here.
 pub async fn find_secret(
-  body: &FindSecret,
+  name: &str,
+  environment: &EnvironmentId,
 ) -> mogh_error::Result<SecretRecord> {
   sqlx::query(
     "SELECT s.*, e.path AS environment_name FROM secrets s
      JOIN environments e ON e.id = s.environment
-     WHERE s.name = $1 AND (e.id = $2 OR e.path = $3)
+     WHERE s.name = $1 AND s.environment = $2
        AND s.archived IS NULL AND e.archived IS NULL",
   )
-  .bind(&body.name)
-  .bind(maybe_id::<EnvironmentId>(&body.environment))
-  .bind(crate::db::query::environment::normalize_path(
-    &body.environment,
-  ))
+  .bind(name)
+  .bind(id_uuid(environment)?)
   .fetch_optional(pool())
   .await
   .context("Failed to query database")?
@@ -240,26 +241,183 @@ pub struct CreateSecretQuery {
   pub description: String,
 }
 
+/// A new secret's value, inserted along with its row by
+/// [create_secret].
+pub struct CreateSecretData {
+  /// The new secret's id, generated up front
+  /// ([new_id](crate::db::sql::new_id)): the data is encrypted with
+  /// it as associated data before the row exists.
+  pub id: SecretId,
+  /// The key the data envelope is wrapped under (the environment's).
+  pub encryption_key: EncryptionKeyId,
+  /// The encrypted value.
+  pub data: EncryptedData,
+  /// The name of the checkpoint recording the value.
+  pub checkpoint_name: String,
+  /// The description of that checkpoint.
+  pub checkpoint_description: Option<String>,
+}
+
+/// Locks the environment `FOR SHARE` on the transaction, for a
+/// secret write checking its names against the environment's
+/// children (see [ensure_no_child_environment_collision]): a
+/// concurrent child create, rename or restore under it holds it
+/// `FOR NO KEY UPDATE` (see query::environment), so one of the two
+/// writes waits for the other to commit and its check sees the
+/// other's result. With `active`, the environment must be active
+/// (404 otherwise), which the lock also holds against a concurrent
+/// archive.
+async fn lock_environment(
+  tx: &mut Transaction<'_, Postgres>,
+  environment: &EnvironmentId,
+  active: bool,
+) -> mogh_error::Result<()> {
+  sqlx::query_scalar::<_, Uuid>(
+    "SELECT id FROM environments
+     WHERE id = $1 AND (NOT $2 OR archived IS NULL) FOR SHARE",
+  )
+  .bind(id_uuid(environment)?)
+  .bind(active)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to query database for environment")?
+  .context("Failed to find environment with given parameters.")
+  .status_code(StatusCode::NOT_FOUND)?;
+  Ok(())
+}
+
+/// Creates the secret in an active environment, with its value:
+/// the row (holding the data envelope) and the checkpoint recording
+/// the value are inserted in one transaction, so no reader ever
+/// sees the secret without its value (a strict read, eg. the env
+/// file export or the Vault API, would refuse it with a 409). Its
+/// name is checked against the environment's child environments
+/// (400, see [ensure_no_child_environment_collision]) on the same
+/// transaction, under the environment's share lock, so a
+/// concurrent child environment create cannot take the name
+/// meanwhile.
 pub async fn create_secret(
   body: CreateSecretQuery,
+  data: CreateSecretData,
 ) -> mogh_error::Result<SecretRecord> {
-  let mut insert = InsertBuilder::new("secrets");
+  insert_secret(body, Some(data)).await
+}
+
+/// A secret row without a value, which no api creates any more
+/// ([create_secret] inserts the value with the row): the fixture
+/// for tests about everything but the value.
+#[cfg(test)]
+pub async fn create_secret_without_data(
+  body: CreateSecretQuery,
+) -> mogh_error::Result<SecretRecord> {
+  insert_secret(body, None).await
+}
+
+/// [create_secret], the value optional (for the tests'
+/// `create_secret_without_data`).
+async fn insert_secret(
+  body: CreateSecretQuery,
+  data: Option<CreateSecretData>,
+) -> mogh_error::Result<SecretRecord> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin secret create transaction")?;
+  lock_environment(&mut tx, &body.environment, true).await?;
+  ensure_no_child_environment_collision(
+    &mut *tx,
+    &body.environment,
+    &[&body.name],
+    StatusCode::BAD_REQUEST,
+  )
+  .await?;
+  let mut insert = match &data {
+    Some(data) => {
+      InsertBuilder::with_id("secrets", id_uuid(&data.id)?)
+    }
+    None => InsertBuilder::new("secrets"),
+  };
   set_fields!(insert, body: {
     name,
     environment => id_uuid(&body.environment)?,
     description,
   });
+  if let Some(data) = &data {
+    insert
+      .set("encryption_key", id_uuid(&data.encryption_key)?)
+      .set("data_key", data.data.key.clone())
+      .set("data_key_nonce", data.data.key_nonce.clone())
+      .set("data_data", data.data.data.clone())
+      .set("data_data_nonce", data.data.data_nonce.clone());
+  }
   insert.returning(record_cols());
-  insert
-    .fetch_created(pool())
+  let created = insert
+    .fetch_created(&mut *tx)
     .await
     .context("Failed to create Secret on database")
-    .map(|row| secret_record(&row))?
+    .map(|row| secret_record(&row))??;
+  if let Some(data) = data {
+    super::checkpoint::create_checkpoint_on(
+      &mut *tx,
+      super::checkpoint::CreateCheckpointQuery {
+        target: CheckpointTarget::Secret(data.id),
+        name: Some(data.checkpoint_name),
+        description: data.checkpoint_description,
+        encryption_key: data.encryption_key,
+        data: data.data,
+      },
+    )
+    .await?;
+  }
+  tx.commit()
+    .await
+    .context("Failed to commit secret create transaction")?;
+  Ok(created)
 }
 
+/// Updates the secret's name, environment and / or description. A
+/// new name or environment is checked against the child
+/// environments where the secret lands (400, see
+/// [ensure_no_child_environment_collision]) on the update's
+/// transaction, under that environment's share lock, like
+/// [create_secret]; a secret moving to another environment needs
+/// it active (404 otherwise), which the lock holds against a
+/// concurrent archive.
 pub async fn update_secret(
   body: UpdateSecret,
 ) -> mogh_error::Result<SecretRecord> {
+  let id = id_uuid(&body.id)?;
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin secret update transaction")?;
+  if body.name.is_some() || body.environment.is_some() {
+    let (environment, name) = sqlx::query_as::<_, (Uuid, String)>(
+      "SELECT environment, name FROM secrets WHERE id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to query database for secret")?
+    .context("Failed to find secret with given parameters.")
+    .status_code(StatusCode::NOT_FOUND)?;
+    let moving = body
+      .environment
+      .as_ref()
+      .is_some_and(|to| id_uuid(to).ok() != Some(environment));
+    let environment = body.environment.clone().unwrap_or_else(|| {
+      EnvironmentId::from_u128(environment.as_u128())
+    });
+    let name = body.name.as_deref().unwrap_or(&name);
+    lock_environment(&mut tx, &environment, moving).await?;
+    ensure_no_child_environment_collision(
+      &mut *tx,
+      &environment,
+      &[name],
+      StatusCode::BAD_REQUEST,
+    )
+    .await?;
+  }
   let mut update = UpdateBuilder::new("secrets");
   set_opt_fields!(update, body: {
     name => body.name.clone(),
@@ -268,11 +426,14 @@ pub async fn update_secret(
     description => body.description.clone(),
   });
   update
-    .fetch_updated(id_uuid(&body.id)?, pool())
+    .fetch_updated(id, &mut *tx)
     .await
     .context("Failed to update secret")?
     .context("Failed to find secret with given parameters.")
     .status_code(StatusCode::NOT_FOUND)?;
+  tx.commit()
+    .await
+    .context("Failed to commit secret update transaction")?;
   get_secret(&body.id.0).await
 }
 
@@ -482,9 +643,12 @@ pub async fn restore_secret(
 }
 
 /// [restore_secret] on a caller-owned transaction: the
-/// row is locked (`FOR UPDATE`), checked to be archived, renamed
-/// if an active row took its name, and un-archived — nothing
-/// commits here. The batch restore runs every id on one
+/// row is locked (`FOR UPDATE`), checked to be archived and to
+/// reference only active encryption keys, its checkpoints
+/// included (409 otherwise, see
+/// [ensure_restored_keys_active](super::encryption_key::ensure_restored_keys_active)),
+/// renamed if an active row took its name, and un-archived —
+/// nothing commits here. The batch restore runs every id on one
 /// transaction so a failure rolls back the whole batch.
 pub async fn restore_secret_on(
   tx: &mut Transaction<'_, Postgres>,
@@ -509,6 +673,15 @@ pub async fn restore_secret_on(
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  // The keys of its data and checkpoints may have been archived
+  // after it (409 until restored).
+  super::encryption_key::ensure_restored_keys_active(
+    tx,
+    "secrets",
+    &[id],
+    Some("secret_id"),
+  )
+  .await?;
 
   let environment = id_uuid(&secret.environment)?;
   let name = free_restored_name(
@@ -522,12 +695,14 @@ pub async fn restore_secret_on(
   // A child environment may have taken the name (as a folder)
   // while the secret sat archived: the same rule as on create, as
   // a conflict.
+  lock_environment(tx, &secret.environment, false).await?;
   ensure_no_child_environment_collision(
+    &mut **tx,
     &secret.environment,
     &[&name],
+    StatusCode::CONFLICT,
   )
-  .await
-  .map_err(|e| e.error.status_code(StatusCode::CONFLICT))?;
+  .await?;
 
   let restored = query_dyn(format!(
     "UPDATE secrets SET archived = NULL, name = $2
@@ -556,14 +731,22 @@ pub async fn restore_secret_on(
 /// the Vault compatible API (which resolves the longest
 /// environment path first, so `<environment>/<name>...` would
 /// address the child) by a child environment named `<name>`, so
-/// the two may not coexist: refuses (400) any of `names` whose
-/// first `/` segment (the whole name, without one) is an active
-/// child of the environment. The same rule from the environment's
-/// side lives in query::environment.
-pub async fn ensure_no_child_environment_collision(
+/// the two may not coexist: refuses (with `status`: 400 on a write,
+/// 409 on a restore) any of `names` whose first `/` segment (the
+/// whole name, without one) is an active child of the environment.
+/// Race free on a transaction holding the environment's share lock
+/// (see [lock_environment]); on the pool it is an early check only.
+/// The same rule from the environment's side lives in
+/// query::environment.
+pub async fn ensure_no_child_environment_collision<'e, E>(
+  executor: E,
   environment: &EnvironmentId,
   names: &[&str],
-) -> mogh_error::Result<()> {
+  status: StatusCode,
+) -> mogh_error::Result<()>
+where
+  E: sqlx::Executor<'e, Database = Postgres>,
+{
   let folders = names
     .iter()
     .filter_map(|name| name.split('/').next())
@@ -579,7 +762,7 @@ pub async fn ensure_no_child_environment_collision(
   )
   .bind(id_uuid(environment)?)
   .bind(folders)
-  .fetch_all(pool())
+  .fetch_all(executor)
   .await
   .context(
     "Failed to check secret names against child environments",
@@ -592,7 +775,7 @@ pub async fn ensure_no_child_environment_collision(
         the Vault compatible api. Rename the environment or the \
         secret."
       ))
-      .status_code(StatusCode::BAD_REQUEST),
+      .status_code(status),
     );
   }
   Ok(())
@@ -622,16 +805,24 @@ pub async fn find_active_secret_in_chain(
   .transpose()
 }
 
-/// [find_secret_any] through the ancestor chain: an active secret
-/// anywhere in the chain (the nearest) beats an archived one, and
-/// among archived ones the nearest, most recently archived wins.
+/// [find_secret_any] through the ancestor chain: the nearest
+/// active secret anywhere in the chain, else the most recently
+/// archived one of the chain's last environment (the addressed
+/// one) itself. Only active secrets are inherited: an ancestor's
+/// archived (soft deleted) secret is reachable only through the
+/// environment holding it, so a client granted a child alone never
+/// sees a parent's deleted versions or metadata.
 pub async fn find_secret_any_in_chain(
   chain: &[EnvironmentId],
   name: &str,
 ) -> mogh_error::Result<Option<SecretRecord>> {
+  let Some(addressed) = chain.last() else {
+    return Ok(None);
+  };
   query_dyn(format!(
     "SELECT {} FROM secrets
      WHERE environment = ANY($1) AND name = $2
+       AND (archived IS NULL OR environment = $3)
      ORDER BY archived IS NOT NULL,
        array_position($1, environment) DESC, archived DESC
      LIMIT 1",
@@ -639,6 +830,7 @@ pub async fn find_secret_any_in_chain(
   ))
   .bind(ids_uuid(chain)?)
   .bind(name.to_string())
+  .bind(id_uuid(addressed)?)
   .fetch_optional(pool())
   .await
   .context("Failed to query database for secret")?

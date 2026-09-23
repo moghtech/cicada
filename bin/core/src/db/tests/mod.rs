@@ -37,11 +37,13 @@ use crate::db::{
 pub(crate) const TEST_IP: std::net::IpAddr =
   std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3));
 
+mod admin_gates;
 mod archive;
 mod auth;
 mod auth_audit;
 mod checkpoints;
 mod cidr;
+mod content_reads;
 mod devices;
 mod encryption;
 mod encryption_keys;
@@ -49,23 +51,27 @@ mod environments;
 mod filesystem_providers;
 mod guards;
 mod key_providers;
+mod key_rotation;
 mod listing;
 mod login_providers;
 mod logs;
 mod nodes;
 mod policies;
 mod recovery_keys;
+mod secret_mappings;
 mod secret_providers;
 mod tokens;
 mod users;
 mod workload_identity;
 mod ws;
 
+use admin_gates::*;
 use archive::*;
 use auth::*;
 use auth_audit::*;
 use checkpoints::*;
 use cidr::*;
+use content_reads::*;
 use devices::*;
 use encryption::*;
 use encryption_keys::*;
@@ -73,12 +79,14 @@ use environments::*;
 use filesystem_providers::*;
 use guards::*;
 use key_providers::*;
+use key_rotation::*;
 use listing::*;
 use login_providers::*;
 use logs::*;
 use nodes::*;
 use policies::*;
 use recovery_keys::*;
+use secret_mappings::*;
 use secret_providers::*;
 use tokens::*;
 use users::*;
@@ -137,20 +145,41 @@ fn id_uuid_of(
   crate::db::sql::id_uuid(id).unwrap()
 }
 
+/// The create body of a plain (local, unkeyed, default settings)
+/// filesystem.
+fn filesystem_body(
+  name: &str,
+) -> cicada_client::api::write::CreateFilesystem {
+  cicada_client::api::write::CreateFilesystem {
+    name: String::from(name),
+    checkpointing: None,
+    interpolation: None,
+    encryption_key: None,
+    provider: None,
+    repo: None,
+    git_ref: None,
+    subpath: None,
+  }
+}
+
 /// A plain (local, unkeyed, default settings) filesystem, created.
 async fn filesystem(
   name: &str,
 ) -> cicada_client::entities::filesystem::FilesystemRecord {
+  query::filesystem::create_filesystem(filesystem_body(name))
+    .await
+    .unwrap()
+}
+
+/// A [filesystem] under the given encryption key.
+async fn keyed_filesystem(
+  name: &str,
+  key: &cicada_client::entities::encryption_key::EncryptionKeyId,
+) -> cicada_client::entities::filesystem::FilesystemRecord {
   query::filesystem::create_filesystem(
     cicada_client::api::write::CreateFilesystem {
-      name: String::from(name),
-      checkpointing: None,
-      interpolation: None,
-      encryption_key: None,
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
+      encryption_key: Some(key.clone()),
+      ..filesystem_body(name)
     },
   )
   .await
@@ -199,6 +228,22 @@ fn disk_key_query(
   }
 }
 
+/// The update making an encryption key the instance default (or
+/// taking the flag off it), everything else unchanged.
+fn set_default_key(
+  id: &cicada_client::entities::encryption_key::EncryptionKeyId,
+  default: bool,
+) -> cicada_client::api::write::UpdateEncryptionKey {
+  cicada_client::api::write::UpdateEncryptionKey {
+    cipher: None,
+    id: id.clone(),
+    name: None,
+    path: None,
+    provider: None,
+    default: Some(default),
+  }
+}
+
 /// A Disk kind encryption key row, see [disk_key_query].
 async fn disk_key(
   name: &str,
@@ -220,6 +265,30 @@ fn write_args(
     token: None,
     device_key: None,
   }
+}
+
+/// The audit log rows whose method matches `method` (a substring
+/// search), once at least `count` landed: recording runs on a
+/// spawned task.
+async fn wait_logs(
+  method: &str,
+  count: usize,
+) -> Vec<cicada_client::entities::log::LogRecord> {
+  for _ in 0..250 {
+    let logs = query::log::list_logs(
+      query::log::LogFilters::default(),
+      &[String::from(method)],
+      Page::ALL,
+      Default::default(),
+    )
+    .await
+    .unwrap();
+    if logs.len() >= count {
+      return logs;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  panic!("timed out waiting for {count} audit log(s) for {method}");
 }
 
 /// Read resolver args for a plain session.
@@ -303,6 +372,11 @@ async fn purge_key(
 ///   nothing, so they only need the audit suites out of the way.
 /// - `sorting_suite` runs late: it exercises whole-table listings
 ///   and relies on the rows every earlier suite left.
+/// - The resolver gate / content read / rotation / mapping suites
+///   (`admin_gate_suite` through `secret_mapping_update_suite`)
+///   run right after it: they purge their fixtures but leave their
+///   users and devices behind, and `read_audit_suite` counts audit
+///   rows by its own actor only.
 /// - `vault_kv_suite` last, from the vault module (it purges its
 ///   own fixtures).
 ///
@@ -371,6 +445,12 @@ async fn full_db_suite(pool: PgPool) {
   fingerprint_suite(&encryption_key).await;
   env_file_suite().await;
   sorting_suite().await;
+  admin_gate_suite().await;
+  filesystem_update_gate_suite().await;
+  content_read_guard_suite().await;
+  read_audit_suite().await;
+  key_wide_rotation_suite().await;
+  secret_mapping_update_suite().await;
   crate::api::vault_kv_suite().await;
   crate::api::vault_auth_suite().await;
   workload_identity_suite().await;

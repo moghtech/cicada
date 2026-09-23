@@ -255,9 +255,61 @@ where
   )
 }
 
+/// A new file's contents, inserted along with its row by
+/// [create_file_node].
+pub struct CreateNodeData {
+  /// The new node's id, generated up front
+  /// ([new_id](crate::db::sql::new_id)): the data is encrypted with
+  /// it as associated data before the row exists.
+  pub id: NodeId,
+  /// The key the data envelope is wrapped under.
+  pub encryption_key: EncryptionKeyId,
+  /// The encrypted contents.
+  pub data: EncryptedData,
+  /// The plaintext byte length of `data`.
+  pub size: u64,
+  /// The checkpoint recording the contents, when checkpointing
+  /// applies to the new file (targeting `id`).
+  pub checkpoint: Option<super::checkpoint::CreateCheckpointQuery>,
+  /// The git blob the contents came from, for files created by a
+  /// source sync (`None` for api creates).
+  pub synced_oid: Option<String>,
+}
+
+/// Creates a node without contents: a folder. Files go through
+/// [create_file_node] (the api and the git sync reconciler alike),
+/// so they never exist without data.
 pub async fn create_node(
   body: CreateNodeQuery,
 ) -> mogh_error::Result<NodeRecord> {
+  insert_node(body, None).await
+}
+
+/// Creates a file with its contents: the row (holding the data
+/// envelope and its size) and the checkpoint recording the
+/// contents are inserted in one transaction, so no reader ever
+/// sees the file without its data (a strict read, eg. an env file
+/// render or a device mount, would refuse it).
+pub async fn create_file_node(
+  body: CreateNodeQuery,
+  data: CreateNodeData,
+) -> mogh_error::Result<NodeRecord> {
+  insert_node(body, Some(data)).await
+}
+
+/// [create_node] / [create_file_node], the contents optional.
+async fn insert_node(
+  body: CreateNodeQuery,
+  data: Option<CreateNodeData>,
+) -> mogh_error::Result<NodeRecord> {
+  if data.is_some() && !matches!(body.kind, NodeKind::File) {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Node is a folder: only files hold data"
+      ))
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
   let filesystem = id_uuid(&body.filesystem)?;
   // The destination gets the same validation as a reparent, in the
   // insert's own transaction: a node created on an archived
@@ -274,7 +326,10 @@ pub async fn create_node(
   )
   .await?;
   let inode = allocate_inode(filesystem, &mut *tx).await?;
-  let mut insert = InsertBuilder::new("nodes");
+  let mut insert = match &data {
+    Some(data) => InsertBuilder::with_id("nodes", id_uuid(&data.id)?),
+    None => InsertBuilder::new("nodes"),
+  };
   set_fields!(insert, body: {
     filesystem => filesystem,
     inode => inode,
@@ -295,11 +350,27 @@ pub async fn create_node(
       .as_ref()
       .to_string(),
   });
+  if let Some(data) = &data {
+    insert
+      .set("encryption_key", id_uuid(&data.encryption_key)?)
+      .set("data_key", data.data.key.clone())
+      .set("data_key_nonce", data.data.key_nonce.clone())
+      .set("data_data", data.data.data.clone())
+      .set("data_data_nonce", data.data.data_nonce.clone())
+      .set("size", data.size as i64);
+    if let Some(synced_oid) = &data.synced_oid {
+      insert.set("synced_oid", synced_oid.clone());
+    }
+  }
   let created = insert
     .fetch_created(&mut *tx)
     .await
     .context("Failed to create Node on database")
     .map(|row| node_record(&row))??;
+  if let Some(checkpoint) = data.and_then(|data| data.checkpoint) {
+    super::checkpoint::create_checkpoint_on(&mut *tx, checkpoint)
+      .await?;
+  }
   tx.commit()
     .await
     .context("Failed to commit node create transaction")?;
@@ -1158,7 +1229,11 @@ pub async fn restore_node(
 }
 
 /// [restore_node] on a caller-owned transaction — nothing commits
-/// here. The batch restore runs every id on one transaction so a
+/// here. Refused (409) before anything is written while the node,
+/// an archived descendant or one of their checkpoints is on an
+/// archived encryption key (see
+/// [ensure_restored_keys_active](super::encryption_key::ensure_restored_keys_active)).
+/// The batch restore runs every id on one transaction so a
 /// failure rolls back the whole batch; an id inside an earlier
 /// id's subtree sees that restore (same transaction), which the
 /// batch handler tracks to skip it.
@@ -1202,6 +1277,33 @@ pub async fn restore_node_on(
       parent = 1;
     }
   }
+
+  // Everything this restore brings back (the node and its
+  // archived descendants, the walk below) must be on active
+  // encryption keys, checkpoints included: checked before
+  // anything is written (409 otherwise).
+  let subtree = sqlx::query_scalar::<_, Uuid>(
+    "WITH RECURSIVE subtree AS (
+       SELECT id, inode FROM nodes WHERE id = $1
+       UNION
+       SELECT n.id, n.inode FROM nodes n
+       JOIN subtree s ON n.filesystem = $2 AND n.parent = s.inode
+       WHERE n.archived IS NOT NULL
+     )
+     SELECT id FROM subtree",
+  )
+  .bind(id_uuid(&node.id)?)
+  .bind(filesystem)
+  .fetch_all(&mut **tx)
+  .await
+  .context("Failed to query the archived subtree to restore")?;
+  super::encryption_key::ensure_restored_keys_active(
+    tx,
+    "nodes",
+    &subtree,
+    Some("node_id"),
+  )
+  .await?;
 
   let root =
     restore_one(tx, filesystem, parent, &node.id, &node.name).await?;

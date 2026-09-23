@@ -21,35 +21,53 @@ use crate::{
     query,
     sql::{Page, Sort, ids_uuid},
   },
-  encryption::{decrypt_secret, into_plain},
+  encryption::{decrypt_secret, into_plain, strict_secret_value},
   env_file::EnvFileEntry,
   permission::{
     client_secret_access, ensure_client_secret_permission,
-    ensure_client_secret_permissions, granted_environments,
+    granted_environments, readable_environment,
   },
 };
 
-/// Resolve each environment reference (id or name; it must exist
+/// Resolve each environment reference (id or path; it must exist
 /// and be active) in order, and check the client is granted secret
-/// read on every one.
+/// read on every one. The references refused are named as the
+/// request gave them, and to a scoped client a missing environment
+/// is refused just like an ungranted one (403, see
+/// [readable_environment]) unless it is an id the client is
+/// granted; those, and unscoped clients, get the 404.
 async fn resolve_permitted_environments(
   client: &Client,
   references: &[String],
 ) -> mogh_error::Result<Vec<EnvironmentRecord>> {
+  let access = client_secret_access(client).await?;
+  let resolved =
+    query::environment::resolve_environment_refs(references).await?;
   let mut environments = Vec::with_capacity(references.len());
-  for reference in references {
-    environments
-      .push(query::environment::get_environment(reference).await?);
+  let mut denied = Vec::new();
+  for (reference, environment) in references.iter().zip(resolved) {
+    match environment {
+      Some(environment) if access.can_read(&environment.id) => {
+        environments.push(environment)
+      }
+      None if !access.hides_missing(reference) => {
+        return Err(
+          anyhow!("Failed to find environment '{reference}'")
+            .status_code(StatusCode::NOT_FOUND),
+        );
+      }
+      _ => denied.push(reference.as_str()),
+    }
   }
-  ensure_client_secret_permissions(
-    client,
-    &environments
-      .iter()
-      .map(|environment| environment.id.clone())
-      .collect::<Vec<_>>(),
-    false,
-  )
-  .await?;
+  if !denied.is_empty() {
+    return Err(
+      anyhow!(
+        "Permission denied for secret read in environments: {}",
+        denied.join(", ")
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    );
+  }
   Ok(environments)
 }
 
@@ -160,12 +178,13 @@ impl Resolve<ReadArgs> for FindSecret {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     // Resolve the environment first so the permission check runs
-    // before the secret lookup can disclose existence.
+    // before the secret lookup can disclose existence, and look the
+    // secret up in the very environment the check passed on.
+    let access = client_secret_access(client).await?;
     let environment =
-      query::environment::get_environment(&self.environment).await?;
-    ensure_client_secret_permission(client, &environment.id, false)
-      .await?;
-    let secret = query::secret::find_secret(&self).await?;
+      readable_environment(&access, &self.environment).await?;
+    let secret =
+      query::secret::find_secret(&self.name, &environment.id).await?;
     decrypt_secret(secret).await
   }
 }
@@ -192,8 +211,10 @@ impl Resolve<ReadArgs> for GetEnvironmentSecrets {
     self,
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
-    // The env file export's merge, handed over unrendered. Names
-    // env syntax cannot carry are already dropped by the merge;
+    // The env file export's merge, handed over unrendered. Mapping
+    // entries env syntax cannot carry are dropped by the merge, and
+    // local secret names are held to it on every write path
+    // (validate_secret_name, and the env file import's parse);
     // what a consumer can do with a name (eg. use it as a file
     // name) is its own concern.
     Ok(
@@ -323,16 +344,11 @@ async fn merged_environment_entries(
       // its value (its encryption key awaiting initialization)
       // would corrupt a later import round trip, and write
       // empty values into mounted env files.
-      let Some(value) = secret.data else {
-        return Err(
-          anyhow!(
-            "Encryption key not initialized for secret '{}' in environment '{}'",
-            secret.name,
-            environment.path
-          )
-          .status_code(StatusCode::CONFLICT),
-        );
-      };
+      let value = strict_secret_value(
+        secret.data,
+        &secret.name,
+        &environment.path,
+      )?;
       locals.push(EnvFileEntry {
         name: secret.name,
         value,

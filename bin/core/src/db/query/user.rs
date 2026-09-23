@@ -1,6 +1,8 @@
 use cicada_client::{
   api::write::{CreateUser, UpdateUser},
   entities::{
+    EncryptedData,
+    encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
     external_login::{ExternalLoginKind, ExternalLoginRecord},
     user::{
       UserEntity, UserId, UserListItem, UserRecord, UserSortBy,
@@ -20,7 +22,10 @@ use crate::db::sql::{
 };
 use crate::db::{
   pool,
-  row::{external_login_record, user_list_item, user_record},
+  row::{
+    encryption_key_record, external_login_record, user_list_item,
+    user_record,
+  },
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
     UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
@@ -155,7 +160,7 @@ fn entity(
     password: !user.password.is_empty(),
     external_logins,
     passkey: user.passkey.is_some(),
-    totp: !user.totp_secret.is_empty(),
+    totp: user.totp_encryption_key.is_some(),
     groups: user.groups,
     external_skip_2fa: user.external_skip_2fa,
     admin: user.admin,
@@ -918,7 +923,6 @@ pub struct UpdateUserFields {
   pub name: Option<String>,
   pub enabled: Option<bool>,
   pub password: Option<String>,
-  pub totp_secret: Option<String>,
   pub external_skip_2fa: Option<bool>,
 }
 
@@ -931,7 +935,6 @@ pub async fn update_user_fields(
     username => body.name,
     enabled,
     password,
-    totp_secret,
     external_skip_2fa,
   });
   update
@@ -943,6 +946,182 @@ pub async fn update_user_fields(
     .map(user_record)
     .context("Failed to find user with given parameters.")
     .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Whether a key of `kind` may hold TOTP secrets: only the kinds
+/// which load at startup without an operator. A Memory key waits
+/// for an admin to initialize it after every restart, and TOTP
+/// logins under it would lock out that very admin.
+pub fn holds_totp_secrets(
+  kind: cicada_client::entities::encryption_key::EncryptionKeyKind,
+) -> bool {
+  use cicada_client::entities::encryption_key::EncryptionKeyKind;
+  match kind {
+    EncryptionKeyKind::Database
+    | EncryptionKeyKind::Disk
+    | EncryptionKeyKind::External => true,
+    EncryptionKeyKind::Memory => false,
+  }
+}
+
+/// The encryption key a new TOTP enrollment is sealed under: the
+/// instance default key when it may hold TOTP secrets
+/// ([holds_totp_secrets]), else the most recently created active
+/// key which may. None when no active key may.
+pub async fn totp_encryption_key()
+-> mogh_error::Result<Option<EncryptionKeyRecord>> {
+  sqlx::query(
+    "SELECT * FROM encryption_keys \
+    WHERE archived IS NULL \
+      AND kind IN ('Database', 'Disk', 'External') \
+    ORDER BY is_default DESC, created_at DESC LIMIT 1",
+  )
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query the TOTP encryption key")?
+  .as_ref()
+  .map(encryption_key_record)
+  .transpose()
+}
+
+/// Stores a TOTP enrollment (`Some`: the sealed secret and the key
+/// it rests under) or clears it (`None`), with the recovery codes'
+/// bcrypt hashes in the same statement: an enrollment replaces
+/// both, an unenrollment clears both.
+pub async fn update_user_totp(
+  id: &str,
+  totp: Option<(&EncryptionKeyId, EncryptedData)>,
+  recovery_codes: Vec<String>,
+) -> mogh_error::Result<UserRecord> {
+  let (encryption_key, secret) = match totp {
+    Some((encryption_key, secret)) => {
+      (Some(id_uuid(encryption_key)?), Some(secret))
+    }
+    None => (None, None),
+  };
+  let (key, key_nonce, data, data_nonce) = match secret {
+    Some(secret) => (
+      Some(secret.key),
+      Some(secret.key_nonce),
+      Some(secret.data),
+      Some(secret.data_nonce),
+    ),
+    None => (None, None, None, None),
+  };
+  sqlx::query(
+    "UPDATE users SET totp_encryption_key = $2, \
+    totp_key = $3, totp_key_nonce = $4, \
+    totp_data = $5, totp_data_nonce = $6, \
+    totp_recovery_codes = $7 \
+    WHERE id = $1 RETURNING *",
+  )
+  .bind(parse_id::<UserId>(id)?)
+  .bind(encryption_key)
+  .bind(key)
+  .bind(key_nonce)
+  .bind(data)
+  .bind(data_nonce)
+  .bind(recovery_codes)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to update user TOTP")?
+  .as_ref()
+  .map(user_record)
+  .context("No user found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?
+}
+
+/// Writes a rotated TOTP envelope back under `encryption_key`,
+/// guarded on the wrapped DEK `expected_key` it was read with: an
+/// enrollment (or unenrollment) since the read keeps its own
+/// envelope. False when the guard failed.
+pub async fn update_user_totp_if(
+  id: &UserId,
+  encryption_key: &EncryptionKeyId,
+  secret: EncryptedData,
+  expected_key: &str,
+) -> mogh_error::Result<bool> {
+  Ok(
+    sqlx::query(
+      "UPDATE users SET totp_encryption_key = $2, \
+      totp_key = $3, totp_key_nonce = $4, \
+      totp_data = $5, totp_data_nonce = $6 \
+      WHERE id = $1 AND totp_key = $7",
+    )
+    .bind(id_uuid(id)?)
+    .bind(id_uuid(encryption_key)?)
+    .bind(secret.key)
+    .bind(secret.key_nonce)
+    .bind(secret.data)
+    .bind(secret.data_nonce)
+    .bind(expected_key)
+    .execute(pool())
+    .await
+    .context("Failed to rotate user TOTP secret")?
+    .rows_affected()
+      > 0,
+  )
+}
+
+/// Users whose TOTP secret is encrypted with the key.
+pub async fn list_users_by_totp_encryption_key(
+  id: &EncryptionKeyId,
+) -> mogh_error::Result<Vec<UserListItem>> {
+  sqlx::query(
+    "SELECT * FROM users \
+    WHERE totp_encryption_key = $1 ORDER BY username ASC",
+  )
+  .bind(id_uuid(id)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query users by TOTP encryption key")?
+  .iter()
+  .map(user_list_item)
+  .collect()
+}
+
+/// Full user records whose TOTP secret is encrypted with the key,
+/// for key-wide rotation.
+pub async fn list_user_records_by_totp_encryption_key(
+  id: &EncryptionKeyId,
+) -> mogh_error::Result<Vec<UserRecord>> {
+  sqlx::query("SELECT * FROM users WHERE totp_encryption_key = $1")
+    .bind(id_uuid(id)?)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query user records by TOTP encryption key")?
+    .iter()
+    .map(user_record)
+    .collect()
+}
+
+/// Consumes one of the user's TOTP recovery codes, named by its
+/// stored bcrypt hash: every code logs in once. The removal is
+/// conditional on the hash still being there, so of two concurrent
+/// recovery logins with the same code only one passes, the other
+/// gets the 401 of an invalid code.
+pub async fn remove_totp_recovery_code(
+  id: &str,
+  hashed_code: &str,
+) -> mogh_error::Result<()> {
+  let removed = sqlx::query(
+    "UPDATE users
+     SET totp_recovery_codes = array_remove(totp_recovery_codes, $2)
+     WHERE id = $1 AND $2 = ANY(totp_recovery_codes)",
+  )
+  .bind(parse_id::<UserId>(id)?)
+  .bind(hashed_code)
+  .execute(pool())
+  .await
+  .context("Failed to remove TOTP recovery code")?
+  .rows_affected();
+  if removed == 0 {
+    return Err(
+      anyhow!("Invalid recovery code")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
+  }
+  Ok(())
 }
 
 pub async fn update_user_passkey(

@@ -8,9 +8,7 @@ pub(super) async fn auth_audit_suite() {
   use axum::{
     Router, body::Body, extract::ConnectInfo, routing::post,
   };
-  use cicada_client::entities::log::{
-    LogOperation, LogRecord, LogTargetKind,
-  };
+  use cicada_client::entities::log::{LogOperation, LogTargetKind};
   use cicada_client::entities::typeid::ResourceId as _;
   use mogh_auth_client::config::{TrustedIssuer, TrustedIssuerKeys};
   use mogh_auth_server::{
@@ -19,24 +17,6 @@ pub(super) async fn auth_audit_suite() {
   use tower::ServiceExt as _;
 
   use crate::{auth::CicadaAuthImpl, db::query::log::LogFilters};
-
-  async fn wait_logs(method: &str, count: usize) -> Vec<LogRecord> {
-    for _ in 0..250 {
-      let logs = query::log::list_logs(
-        LogFilters::default(),
-        &[String::from(method)],
-        Page::ALL,
-        Default::default(),
-      )
-      .await
-      .unwrap();
-      if logs.len() >= count {
-        return logs;
-      }
-      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("timed out waiting for {count} audit log(s) for {method}");
-  }
 
   let alice = query::user::create_user(CreateUser {
     username: String::from("auth-audit-alice"),
@@ -87,7 +67,7 @@ pub(super) async fn auth_audit_suite() {
   // The logins the auth server reports, as the user of each.
   let login = |kind: LoginKind| {
     Login::of(
-      &crate::auth::AuthUser(alice.clone()),
+      &crate::auth::AuthUser::from(alice.clone()),
       TEST_IP,
       kind,
       None,
@@ -487,16 +467,26 @@ pub(super) async fn auth_audit_suite() {
     )
     .await
     .unwrap();
-  tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-  assert_eq!(wait_logs("CreateApiKey", 1).await.len(), before);
 
-  // A hook's own failure is recorded too, without a target id.
+  // A hook's own failure is recorded too, without a target id. Its
+  // record doubles as the marker for the unaudited call above
+  // (rather than a timer): once it is in, a record of that call
+  // (spawned first) would be too, so exactly one row is new and
+  // none names the unaudited key.
   let response = app
     .oneshot(request("/manage/CreateApiKey", Some(&jwt)))
     .await
     .unwrap();
   assert_ne!(response.status(), 200, "the key name is taken");
-  let logs = wait_logs("CreateApiKey", 2).await;
+  let logs = wait_logs("CreateApiKey", before + 1).await;
+  assert_eq!(logs.len(), before + 1);
+  assert!(logs.iter().all(|log| {
+    log
+      .target
+      .as_ref()
+      .and_then(|target| target.name.as_deref())
+      != Some("unaudited-key")
+  }));
   let failed = logs.iter().find(|log| log.error.is_some()).unwrap();
   assert!(failed.target.as_ref().unwrap().id.is_none());
   assert_eq!(

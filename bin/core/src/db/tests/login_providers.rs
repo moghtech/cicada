@@ -13,12 +13,8 @@ use super::*;
 /// touching what was granted inside Cicada, and an unlink or the
 /// provider's deletion takes what the link mapped away again.
 pub(super) async fn login_providers_suite() {
-  use cicada_client::{
-    api::write::{
-      RotateLoginProviderEnvelopeKey, UpdateEncryptionKey,
-      UpdateLoginProviderEncryptionKey,
-    },
-    entities::encryption_key::EncryptionKeyId,
+  use cicada_client::api::write::{
+    RotateLoginProviderEnvelopeKey, UpdateLoginProviderEncryptionKey,
   };
   use mogh_auth_client::config::{
     ExternalLoginProvider, ExternalLoginProviderConfig,
@@ -35,16 +31,6 @@ pub(super) async fn login_providers_suite() {
     },
   };
 
-  fn set_default(id: &EncryptionKeyId) -> UpdateEncryptionKey {
-    UpdateEncryptionKey {
-      cipher: None,
-      id: id.clone(),
-      name: None,
-      path: None,
-      provider: None,
-      default: Some(true),
-    }
-  }
   fn oidc(id: &str, secret: &str) -> ExternalLoginProvider {
     ExternalLoginProvider {
       id: String::from(id),
@@ -83,9 +69,11 @@ pub(super) async fn login_providers_suite() {
       .unwrap();
   let k1 = seeded_memory_key("login-prov-k1", 71).await;
   let k2 = seeded_memory_key("login-prov-k2", 72).await;
-  query::encryption_key::update_encryption_key(set_default(&k1.id))
-    .await
-    .unwrap();
+  query::encryption_key::update_encryption_key(set_default_key(
+    &k1.id, true,
+  ))
+  .await
+  .unwrap();
 
   // ==== storage ====
 
@@ -548,7 +536,7 @@ pub(super) async fn login_providers_suite() {
   let synced = user(&carol).await;
   assert!(synced.admin && synced.super_admin);
   // Managing login providers is for acting super admins only.
-  assert!(crate::auth::AuthUser(synced).is_admin());
+  assert!(crate::auth::AuthUser::from(synced).is_admin());
   for (enabled, admin, super_admin) in [
     (false, true, true),
     (true, false, true),
@@ -558,7 +546,7 @@ pub(super) async fn login_providers_suite() {
     user.enabled = enabled;
     user.admin = admin;
     user.super_admin = super_admin;
-    assert!(!crate::auth::AuthUser(user).is_admin());
+    assert!(!crate::auth::AuthUser::from(user).is_admin());
   }
 
   // A second link mapping an overlapping group: the group stays
@@ -735,8 +723,9 @@ pub(super) async fn login_providers_suite() {
   })
   .await
   .unwrap();
-  query::encryption_key::update_encryption_key(set_default(
+  query::encryption_key::update_encryption_key(set_default_key(
     &previous_default.id,
+    true,
   ))
   .await
   .unwrap();

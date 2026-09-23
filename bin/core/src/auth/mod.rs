@@ -8,8 +8,8 @@ use async_timing_util::{Timelength, get_timelength_in_ms};
 use cicada_client::{
   api::write::CreateUser,
   entities::{
-    Iso8601Timestamp,
     log::{LogOperation, LogTargetKind},
+    typeid::ResourceId as _,
     user::{UserId, UserRecord},
   },
 };
@@ -28,27 +28,33 @@ use mogh_auth_server::{
   rand::random_string,
   user::{AuthUserImpl, BoxAuthUser},
 };
+use mogh_encryption::Zeroizing;
 use mogh_error::{
-  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
+  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
 };
 use mogh_pki::RotatableKeyPair;
 use mogh_rate_limit::RateLimiter;
 
 use crate::{
-  api::audit::AuditTarget,
+  api::{audit::AuditTarget, write::expires_at_from_millis},
   auth::audit::{record, recorded, user_target},
   auth::middleware::{
     Authenticated, deleted_user_unauthorized, find_verify_api_key,
     get_client_from_auth,
   },
   config::{core_config, core_keys},
-  db::query::{
-    api_key::{
-      CreateApiKeyQuery, create_api_key, delete_api_key_with_key,
-      find_api_key,
+  db::{
+    query::{
+      api_key::{
+        CreateApiKeyQuery, create_api_key, delete_api_key_with_key,
+        find_api_key,
+      },
+      user::*,
     },
-    user::*,
+    sql::parse_id,
   },
+  encryption::{decrypt_string, encrypt_data},
 };
 
 pub mod api_key;
@@ -99,27 +105,126 @@ static LOCAL_LOGIN_RATE_LIMITER: LazyLock<Arc<RateLimiter>> =
     )
   });
 
-pub struct AuthUser(pub(crate) UserRecord);
+/// A user as the auth server sees it: the row, and its TOTP secret
+/// decrypted only where a login checks a code against it
+/// ([AuthUser::load], for [TOTP_LOGIN_REQUEST]).
+pub struct AuthUser {
+  record: UserRecord,
+  totp: Totp,
+}
+
+/// The TOTP secret of an [AuthUser].
+enum Totp {
+  /// Not enrolled.
+  None,
+  /// Enrolled, the secret decrypted (wiped on drop).
+  Secret(Zeroizing<String>),
+  /// Enrolled, the secret left encrypted: the user was built from
+  /// its row alone ([AuthUser::from]) for anything but a code check,
+  /// or the secret's encryption key can't be loaded right now
+  /// ([AuthUser::load]).
+  Sealed,
+}
+
+/// What [AuthUser::totp_secret] reports for a [Totp::Sealed]
+/// secret. The user is enrolled, so the second factor stays
+/// required, but no code ever matches: the `!` is outside the
+/// base32 alphabet the auth server decodes the secret with, and
+/// the rest is random per process, so nothing can derive codes
+/// from it either way.
+static SEALED_TOTP_SECRET: LazyLock<String> =
+  LazyLock::new(|| format!("!sealed-{}", random_string(32)));
+
+/// The auth request checking a TOTP code, the one which needs the
+/// secret itself.
+const TOTP_LOGIN_REQUEST: &str = "CompleteTotpLogin";
+
+impl AuthUser {
+  /// The user, with its TOTP secret decrypted. A secret which
+  /// can't be decrypted (its encryption key is not loaded, or
+  /// unavailable) is logged and leaves the user [Totp::Sealed]:
+  /// its TOTP codes are refused, everything else about it works as
+  /// before (recovery codes included, which are hashes).
+  pub(crate) async fn load(record: UserRecord) -> Self {
+    let totp = match decrypt_totp_secret(&record).await {
+      Ok(Some(secret)) => Totp::Secret(secret),
+      Ok(None) => Totp::None,
+      Err(e) => {
+        warn!(
+          "User {} ({}) | Cannot decrypt the TOTP secret | {:#}",
+          record.username, record.id.0, e.error
+        );
+        Totp::Sealed
+      }
+    };
+    Self { record, totp }
+  }
+
+  /// Whether the user is enrolled in TOTP, but its secret is not
+  /// at hand (see [Totp::Sealed]).
+  fn totp_sealed(&self) -> bool {
+    matches!(self.totp, Totp::Sealed)
+  }
+}
+
+impl From<UserRecord> for AuthUser {
+  /// The user as its row has it, an enrolled TOTP secret left
+  /// [sealed](Totp::Sealed): for every lookup but the code check
+  /// (the first factor, the manage api, the other logins), which
+  /// only need to know whether TOTP is on. The code is checked on
+  /// a user from [AuthUser::load] (`get_user` in a
+  /// [TOTP_LOGIN_REQUEST]).
+  fn from(record: UserRecord) -> Self {
+    let totp = if record.totp_secret.is_some() {
+      Totp::Sealed
+    } else {
+      Totp::None
+    };
+    Self { record, totp }
+  }
+}
+
+/// The user's TOTP secret, decrypted. `None` when the user is not
+/// enrolled, an error when the secret can't be decrypted.
+async fn decrypt_totp_secret(
+  record: &UserRecord,
+) -> mogh_error::Result<Option<Zeroizing<String>>> {
+  let (Some(encryption_key), Some(secret)) =
+    (&record.totp_encryption_key, &record.totp_secret)
+  else {
+    return Ok(None);
+  };
+  let secret =
+    decrypt_string(&encryption_key.0, secret.clone(), &record.id.0)
+      .await?
+      .with_context(|| {
+        format!(
+          "Encryption key '{}' awaits initialization",
+          encryption_key.0
+        )
+      })?;
+  Ok(Some(secret))
+}
 
 impl AuthUserImpl for AuthUser {
   fn id(&self) -> &str {
-    &self.0.id.0
+    &self.record.id.0
   }
 
   fn username(&self) -> &str {
-    &self.0.username
+    &self.record.username
   }
 
   fn hashed_password(&self) -> Option<&str> {
-    if self.0.password.is_empty() {
+    if self.record.password.is_empty() {
       None
     } else {
-      Some(&self.0.password)
+      Some(&self.record.password)
     }
   }
 
   fn passkey(&self) -> Option<Passkey> {
-    let passkey = self.0.passkey.as_ref()?;
+    let passkey = self.record.passkey.as_ref()?;
     serde_json::from_str(&serde_json::to_string(passkey).ok()?)
       .inspect_err(|e| {
         warn!(
@@ -131,16 +236,26 @@ impl AuthUserImpl for AuthUser {
       .ok()
   }
 
+  /// `None` only when the user is not enrolled: a sealed secret
+  /// reports [SEALED_TOTP_SECRET], so the second factor is still
+  /// asked for, and refused.
   fn totp_secret(&self) -> Option<&str> {
-    if self.0.totp_secret.is_empty() {
-      None
-    } else {
-      Some(&self.0.totp_secret)
+    match &self.totp {
+      Totp::None => None,
+      Totp::Secret(secret) => Some(secret),
+      Totp::Sealed => Some(&SEALED_TOTP_SECRET),
     }
   }
 
+  /// Stored with the secret by [CicadaAuthImpl]'s
+  /// `update_user_stored_totp`, consumed one at a time by its
+  /// `remove_totp_recovery_code`.
+  fn hashed_totp_recovery_codes(&self) -> &[String] {
+    &self.record.totp_recovery_codes
+  }
+
   fn external_skip_2fa(&self) -> bool {
-    self.0.external_skip_2fa
+    self.record.external_skip_2fa
   }
 
   /// Who may manage the stored external login providers over the
@@ -149,7 +264,9 @@ impl AuthUserImpl for AuthUser {
   /// them admins, and granting the admin flag is the super admin's
   /// privilege everywhere else (see `api::write::user`).
   fn is_admin(&self) -> bool {
-    self.0.enabled && self.0.admin && self.0.super_admin
+    self.record.enabled
+      && self.record.admin
+      && self.record.super_admin
   }
 
   /// The user of a workload identity rule. The auth server then
@@ -158,13 +275,13 @@ impl AuthUserImpl for AuthUser {
   /// credential that outlives its rule. Cicada's own api has no
   /// request creating a credential for the caller.
   fn is_workload(&self) -> bool {
-    self.0.workload.is_some()
+    self.record.workload.is_some()
   }
 
   /// Enforced by the auth server on every login flow, and by
   /// [middleware::get_client_from_auth] on every api request.
   fn cidr_whitelist(&self) -> &[String] {
-    &self.0.cidr_whitelist
+    &self.record.cidr_whitelist
   }
 }
 
@@ -186,27 +303,6 @@ pub fn normalize_cidr_whitelist(
   Ok(cidr_whitelist)
 }
 
-/// The `expires` field the credential creating requests carry
-/// (unix milliseconds, 0 = never expires) as a timestamp.
-///
-/// A value outside chrono's range is refused with 400.
-pub(crate) fn expires_at(
-  expires: u64,
-) -> mogh_error::Result<Option<Iso8601Timestamp>> {
-  if expires == 0 {
-    return Ok(None);
-  }
-  let invalid = || {
-    anyhow!("Invalid 'expires': {expires} is not a valid timestamp")
-      .status_code(StatusCode::BAD_REQUEST)
-  };
-  let seconds =
-    i64::try_from(expires / 1_000).map_err(|_| invalid())?;
-  Iso8601Timestamp::from_timestamp(seconds, 0)
-    .map(Some)
-    .ok_or_else(invalid)
-}
-
 /// The [CreateUser] body of a registration through the auth
 /// surface, shared by the local and the external sign up flows.
 /// The very first user of an instance is created enabled
@@ -214,10 +310,9 @@ pub(crate) fn expires_at(
 /// and carries no flags.
 ///
 /// Whether this really is the first user is decided inside the
-/// insert's transaction (see
-/// [sign_up_user](crate::db::query::user::sign_up_user)) rather
-/// than by the auth server's earlier check, so two concurrent
-/// first sign ups cannot both take the flags.
+/// insert's transaction (see [sign_up_user]) rather than by the
+/// auth server's earlier check, so two concurrent first sign ups
+/// cannot both take the flags.
 fn sign_up_user_body(
   username: String,
   password: Option<String>,
@@ -247,6 +342,35 @@ fn record_sign_up(created: &mogh_error::Result<String>) {
       None,
     );
   }
+}
+
+/// Stores a TOTP enrollment: the secret envelope encrypted under
+/// the key [totp_encryption_key] picks (one which loads at startup
+/// without an operator, never a Memory key), with the user id as
+/// associated data, and the recovery codes' hashes. Without such a
+/// key the enrollment is refused (400).
+async fn store_totp(
+  user_id: &str,
+  secret: &str,
+  hashed_recovery_codes: Vec<String>,
+) -> mogh_error::Result<UserRecord> {
+  let encryption_key = totp_encryption_key()
+    .await?
+    .context("TOTP needs a Database, Disk or External encryption key")
+    .status_code(StatusCode::BAD_REQUEST)?;
+  // The id as the row reads back, which decrypting passes as the
+  // associated data.
+  let user_id =
+    UserId::from_u128(parse_id::<UserId>(user_id)?.as_u128());
+  let sealed =
+    encrypt_data(&encryption_key.id.0, secret.as_bytes(), &user_id.0)
+      .await?;
+  update_user_totp(
+    &user_id.0,
+    Some((&encryption_key.id, sealed)),
+    hashed_recovery_codes,
+  )
+  .await
 }
 
 /// The `external_logins` row for a user authenticated by an
@@ -303,10 +427,12 @@ impl AuthImpl for CicadaAuthImpl {
     Some(&LOGIN_PAGE)
   }
 
-  /// Every credential accepted by
-  /// [Self::get_user_id_from_request_authentication] is a jwt of
-  /// [Self::jwt_provider], so the window applies to all of the
-  /// management api.
+  /// Measured from a session jwt's `iat` (its login), on the
+  /// requests which change how someone can log in. An api key has
+  /// no login to measure: the auth server passes it the provider /
+  /// issuer requests and the ones needing no login, and refuses it
+  /// the account requests whatever the window (`0` included), so
+  /// `0` only drops the session age check.
   fn reauthentication_window_secs(&self) -> u64 {
     core_config().reauthentication_window_seconds
   }
@@ -342,6 +468,17 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
+  /// The user, its TOTP secret decrypted ([AuthUser::load]) only
+  /// in the request checking a code ([TOTP_LOGIN_REQUEST]), the
+  /// one place the auth server reads the secret itself. Every other
+  /// request (the manage api, the other logins) only asks whether
+  /// TOTP is on and gets the secret [sealed](Totp::Sealed)
+  /// ([AuthUser::from]), so the plaintext never sits in memory
+  /// for them, and an unavailable key costs them nothing. A request
+  /// the audit layer did not name gets it sealed too, which fails
+  /// closed. When the secret can't be decrypted for a code check
+  /// (the cause is logged), the check is refused (503) with a
+  /// message pointing at the recovery codes.
   fn get_user(
     &self,
     user_id: String,
@@ -353,7 +490,25 @@ impl AuthImpl for CicadaAuthImpl {
       let user = get_user(&user_id)
         .await
         .map_err(deleted_user_unauthorized)?;
-      Ok(Box::new(AuthUser(user)) as BoxAuthUser)
+      let checking_code = audit::current_method().as_deref()
+        == Some(TOTP_LOGIN_REQUEST);
+      let user = if checking_code {
+        AuthUser::load(user).await
+      } else {
+        AuthUser::from(user)
+      };
+      if checking_code && user.totp_sealed() {
+        return Err(
+          anyhow!(
+            "TOTP codes can't be checked right now: the encryption key \
+            holding this account's TOTP secret is unavailable. Log in \
+            with a recovery code instead, or ask an administrator to \
+            make the key available"
+          )
+          .status_code(StatusCode::SERVICE_UNAVAILABLE),
+        );
+      }
+      Ok(Box::new(user) as BoxAuthUser)
     })
   }
 
@@ -411,13 +566,16 @@ impl AuthImpl for CicadaAuthImpl {
   /// [Self::handle_request_authentication], where device keys and
   /// onboarding keys are credentials as well).
   ///
-  /// Managing a profile — password, 2FA enrollment, minting and
-  /// deleting api keys — is for interactive sessions: a leaked api
-  /// key must not be able to unenroll 2FA or mint replacement
-  /// credentials, and the auth server refuses a credential without
-  /// a login those requests. An api key is accepted here for what
-  /// it can do: the login provider and trusted issuer management
-  /// (super admins, for Terraform and scripts). Device keys are
+  /// Managing a profile — password, 2FA enrollment, minting api
+  /// keys, linked logins — is for interactive sessions: a leaked
+  /// api key must not be able to unenroll 2FA or mint replacement
+  /// credentials. An api key is accepted here, and the auth server
+  /// lets it do what needs no login: chiefly the login provider
+  /// and trusted issuer management (super admins, for Terraform and
+  /// scripts), plus the caller's id, the provider / issuer
+  /// listings and deleting an api key. It refuses the key every
+  /// account request (403), whatever
+  /// `reauthentication_window_seconds` says. Device keys are
   /// refused (403). A disabled user's still valid credential is
   /// refused as well (401); the auth server's manage middleware
   /// loads the user without checking `enabled` itself.
@@ -529,7 +687,7 @@ impl AuthImpl for CicadaAuthImpl {
     Box::pin(async move {
       let user = find_user_with_username(username)
         .await?
-        .map(|user| Box::new(AuthUser(user)) as BoxAuthUser);
+        .map(|user| Box::new(AuthUser::from(user)) as BoxAuthUser);
       Ok(user)
     })
   }
@@ -689,7 +847,7 @@ impl AuthImpl for CicadaAuthImpl {
       let user =
         find_user_with_external_login(provider_id, external_id)
           .await?
-          .map(|user| Box::new(AuthUser(user)) as BoxAuthUser);
+          .map(|user| Box::new(AuthUser::from(user)) as BoxAuthUser);
       Ok(user)
     })
   }
@@ -731,8 +889,7 @@ impl AuthImpl for CicadaAuthImpl {
   }
 
   /// Maps the provider's groups / admin groups onto the user on
-  /// every external login, see
-  /// [sync_external_user](crate::db::query::user::sync_external_user).
+  /// every external login, see [sync_external_user].
   fn sync_external_user(
     &self,
     user_id: String,
@@ -953,27 +1110,26 @@ impl AuthImpl for CicadaAuthImpl {
   // = TOTP 2FA =
   // ============
 
+  /// The secret is stored encrypted, see [store_totp]. It lands
+  /// with the recovery codes' hashes in one statement: a
+  /// (re-)enrollment replaces the previous codes, which stop working
+  /// with the previous secret.
   fn update_user_stored_totp(
     &self,
     user_id: String,
     totp_secret: String,
-    _hashed_recovery_codes: Vec<String>,
+    hashed_recovery_codes: Vec<String>,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    let totp_secret = Zeroizing::new(totp_secret);
     Box::pin(async move {
       let target = user_target(&user_id);
       recorded(
         LogOperation::Update,
         Some(&user_id),
         |_| target,
-        update_user_fields(
-          user_id.clone(),
-          UpdateUserFields {
-            totp_secret: Some(totp_secret),
-            ..Default::default()
-          },
-        )
-        .await
-        .map(|_| ()),
+        store_totp(&user_id, &totp_secret, hashed_recovery_codes)
+          .await
+          .map(|_| ()),
       )
     })
   }
@@ -988,15 +1144,29 @@ impl AuthImpl for CicadaAuthImpl {
         LogOperation::Update,
         Some(&user_id),
         |_| target,
-        update_user_fields(
-          user_id.clone(),
-          UpdateUserFields {
-            totp_secret: Some(String::new()),
-            ..Default::default()
-          },
-        )
-        .await
-        .map(|_| ()),
+        update_user_totp(&user_id, None, Vec::new())
+          .await
+          .map(|_| ()),
+      )
+    })
+  }
+
+  /// A recovery login consumes the code it used (see
+  /// [remove_totp_recovery_code]):
+  /// of two racing logins with the same code, the second is refused
+  /// (401).
+  fn remove_totp_recovery_code(
+    &self,
+    user_id: String,
+    hashed_code: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      let target = user_target(&user_id);
+      recorded(
+        LogOperation::Update,
+        Some(&user_id),
+        |_| target,
+        remove_totp_recovery_code(&user_id, &hashed_code).await,
       )
     })
   }
@@ -1063,8 +1233,8 @@ impl AuthImpl for CicadaAuthImpl {
     // 0 means "never expires"; anything else must land inside
     // chrono's range, or the key would silently become a
     // never-expiring one instead of the bounded key that was
-    // asked for.
-    let expires = expires_at(body.expires);
+    // asked for. The same rule as the onboarding / recovery keys.
+    let expires = expires_at_from_millis(body.expires);
     Box::pin(async move {
       let expires = expires?;
       let name = body.name.clone();
@@ -1188,26 +1358,6 @@ mod tests {
         err.status,
         axum::http::StatusCode::BAD_REQUEST,
         "{invalid:?}"
-      );
-    }
-  }
-
-  /// 0 is "never expires", a sane millisecond timestamp converts,
-  /// and a value chrono cannot represent is refused with 400
-  /// rather than quietly becoming a never-expiring credential.
-  #[test]
-  fn expires_at_refuses_unrepresentable_timestamps() {
-    assert_eq!(expires_at(0).unwrap(), None);
-    assert_eq!(
-      expires_at(1_700_000_000_000).unwrap(),
-      Iso8601Timestamp::from_timestamp(1_700_000_000, 0)
-    );
-    for invalid in [u64::MAX, u64::MAX / 1_000, 1 << 60] {
-      let err = expires_at(invalid).unwrap_err();
-      assert_eq!(
-        err.status,
-        axum::http::StatusCode::BAD_REQUEST,
-        "{invalid}"
       );
     }
   }

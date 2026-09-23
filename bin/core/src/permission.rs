@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use axum::http::StatusCode;
 use cicada_client::entities::{
   checkpoint::CheckpointTarget,
-  environment::EnvironmentId,
+  environment::{EnvironmentId, EnvironmentRecord},
   filesystem::{FilesystemId, FilesystemRecord, FilesystemSortBy},
   filesystem_provider::FilesystemProviderId,
   policy::PolicyRecord,
@@ -255,19 +255,21 @@ where
 
 /// Resolves the interpolation settings on a request into the
 /// [Interpolation] to decrypt nodes with: the requested
-/// environment paths resolve to active environment ids (request
-/// order kept), the client must be granted every requested
-/// environment by policy, and each is then expanded to its
-/// ancestor chain (root first, see
-/// [crate::db::query::environment::expand_ids_with_ancestors]) so
-/// a child inherits its parents beneath its own secrets.
+/// environments (by id or path, see
+/// [crate::db::query::environment::resolve_environment_refs])
+/// resolve to active environment ids (request order kept), the
+/// client must be granted every requested environment by policy,
+/// and each is then expanded to its ancestor chain (root first,
+/// see [crate::db::query::environment::expand_ids_with_ancestors])
+/// so a child inherits its parents beneath its own secrets.
 ///
 /// The check only applies when interpolating, and to the
 /// *requested* environments: grants flow up (a client granted
 /// `app/prod` reads what it inherits from `app`), never down. For
 /// clients granted every environment (admins, `all_environments`),
-/// paths with no active environment simply resolve to nothing; for
-/// other clients they are denied (no policy can grant them).
+/// references with no active environment simply resolve to
+/// nothing; for other clients they are denied (no policy can grant
+/// them).
 pub async fn client_interpolation(
   client: &Client,
   interpolated: bool,
@@ -281,26 +283,24 @@ pub async fn client_interpolation(
       environments: Vec::new(),
     });
   }
-  let by_path: HashMap<String, EnvironmentId> =
-    crate::db::query::environment::resolve_environment_paths(
+  let resolved =
+    crate::db::query::environment::resolve_environment_refs(
       &environments,
     )
     .await?
     .into_iter()
-    .map(|environment| (environment.path, environment.id))
-    .collect();
-  let lookup = |path: &String| {
-    by_path.get(crate::db::query::environment::normalize_path(path))
-  };
+    .map(|environment| environment.map(|environment| environment.id))
+    .collect::<Vec<_>>();
 
   // Unscoped (admin / `all_environments`) clients skip the check.
   if let Some(allowed) = client_secret_access(client).await?.read {
     let denied = environments
       .iter()
-      .filter(|path| {
-        !lookup(path).is_some_and(|id| allowed.contains(&id.0))
+      .zip(&resolved)
+      .filter(|(_, id)| {
+        !id.as_ref().is_some_and(|id| allowed.contains(&id.0))
       })
-      .cloned()
+      .map(|(reference, _)| reference.clone())
       .collect::<Vec<_>>();
     if !denied.is_empty() {
       return Err(
@@ -313,10 +313,7 @@ pub async fn client_interpolation(
     }
   }
 
-  let requested = environments
-    .iter()
-    .filter_map(|path| lookup(path).cloned())
-    .collect::<Vec<_>>();
+  let requested = resolved.into_iter().flatten().collect::<Vec<_>>();
   Ok(Interpolation::Enabled {
     environments:
       crate::db::query::environment::expand_ids_with_ancestors(
@@ -354,6 +351,54 @@ impl SecretAccess {
       .read
       .as_ref()
       .map(|read| read.iter().cloned().map(EnvironmentId).collect())
+  }
+  /// Whether a reference (id or path) resolving to no active
+  /// environment is refused FORBIDDEN rather than NOT_FOUND (see
+  /// [readable_environment]): to a client scoped to specific
+  /// environments, unless it is the id of one the client is
+  /// granted (archived since: a purge drops the grant), which
+  /// tells it nothing it does not already know.
+  pub fn hides_missing(&self, reference: &str) -> bool {
+    self.read.is_some()
+      && !crate::db::sql::maybe_id::<EnvironmentId>(reference)
+        .is_some_and(|id| {
+          self.can_read(&EnvironmentId::from_u128(id.as_u128()))
+        })
+  }
+}
+
+/// An active environment by id or path (see
+/// [crate::db::query::environment::get_environment]) the client
+/// may read secrets in, else FORBIDDEN. To a client scoped to
+/// specific environments, an environment that does not exist is
+/// the same FORBIDDEN as one it is not granted, so it cannot probe
+/// which paths exist outside its grants (as ListEnvironments'
+/// `parent` does not let it). An id it is granted stays a 404 once
+/// archived (see [SecretAccess::hides_missing]), and unscoped
+/// clients (admins, `all_environments`) see everything anyway and
+/// get the 404.
+pub async fn readable_environment(
+  access: &SecretAccess,
+  reference: &str,
+) -> mogh_error::Result<EnvironmentRecord> {
+  let denied = || {
+    mogh_error::anyhow::anyhow!("Permission denied")
+      .status_code(StatusCode::FORBIDDEN)
+  };
+  match crate::db::query::environment::get_environment(reference)
+    .await
+  {
+    Ok(environment) if access.can_read(&environment.id) => {
+      Ok(environment)
+    }
+    Ok(_) => Err(denied()),
+    Err(e)
+      if e.status == StatusCode::NOT_FOUND
+        && access.hides_missing(reference) =>
+    {
+      Err(denied())
+    }
+    Err(e) => Err(e),
   }
 }
 

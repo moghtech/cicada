@@ -12,7 +12,10 @@ use cicada_client::entities::{
 };
 use futures_util::{StreamExt as _, stream::FuturesOrdered};
 use mogh_encryption::Zeroizing;
-use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{
+  AddStatusCode as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 
 use crate::db::query;
 
@@ -227,6 +230,28 @@ pub async fn decrypt_secret(
 ) -> mogh_error::Result<SecretEntity> {
   let data = decrypt_secret_value(&mut secret).await?.map(into_plain);
   Ok(secret.into_entity(data))
+}
+
+/// The value of a decrypted secret (or of one of its checkpoints),
+/// strictly: no data, ie. an encryption key awaiting
+/// initialization, is a 409 naming the secret, never a blank. For
+/// the reads a blank would corrupt: the env file export (empty
+/// values in mounted env files, a broken import round trip), the
+/// env file import's diff (a hidden old value diffing as ""), and
+/// the Vault API reads (a 200 with "" propagates downstream, eg.
+/// into External Secrets Operator, as an empty value).
+pub fn strict_secret_value(
+  data: Option<String>,
+  name: &str,
+  environment: &str,
+) -> mogh_error::Result<String> {
+  data
+    .with_context(|| {
+      format!(
+        "Encryption key not initialized for secret '{name}' in environment '{environment}'"
+      )
+    })
+    .status_code(StatusCode::CONFLICT)
 }
 
 /// See [decrypt_lossy].

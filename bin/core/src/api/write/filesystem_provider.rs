@@ -232,9 +232,17 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       ensure_endpoint_no_userinfo(endpoint)?;
     }
     // Anything that changes how the repositories are reached
-    // warrants an immediate sync of the sourced filesystems.
-    let resync = self.endpoint.is_some()
-      || !matches!(credential, UpdateCredential::Keep);
+    // warrants an immediate sync of the sourced filesystems, and
+    // nothing else does: a rename (or an update resending the
+    // current endpoint) must not sync every sourced filesystem
+    // inline. Compared against the stored record; the inline
+    // credential is write-only, so a new one counts as a change.
+    let resync = resync_needed(
+      &provider,
+      self.endpoint.as_deref(),
+      self.token_path.as_deref(),
+      &credential,
+    );
     let updated =
       query::filesystem_provider::update_filesystem_provider(
         UpdateFilesystemProviderQuery {
@@ -260,6 +268,34 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
     }
     Ok(updated)
   }
+}
+
+/// Whether an update changes how the provider's repositories are
+/// reached (see UpdateFilesystemProvider): a different endpoint,
+/// a new inline credential, a different token file, or dropping
+/// the credential that is set. `endpoint` / `token_path` are the
+/// update's normalized values (None = unchanged).
+fn resync_needed(
+  provider: &FilesystemProviderRecord,
+  endpoint: Option<&str>,
+  token_path: Option<&str>,
+  credential: &UpdateCredential,
+) -> bool {
+  let credential_changed = match credential {
+    UpdateCredential::Keep => false,
+    UpdateCredential::Inline(..) => true,
+    // Switching to a token file: from an inline credential, or
+    // from another file.
+    UpdateCredential::File => {
+      provider.credential_set
+        || provider.token_path.as_deref() != token_path
+    }
+    UpdateCredential::Clear => {
+      provider.credential_set || provider.token_path.is_some()
+    }
+  };
+  credential_changed
+    || endpoint.is_some_and(|endpoint| endpoint != provider.endpoint)
 }
 
 //

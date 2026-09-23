@@ -15,7 +15,10 @@ use cicada_client::entities::{
 };
 use dashmap::DashMap;
 use mogh_encryption::{BASE64URL, Cipher, Key, Zeroizing, aead};
-use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 use tokio::sync::Mutex;
 
 use crate::db::{query, sql::Page};
@@ -74,6 +77,38 @@ pub fn is_not_initialized(e: &mogh_error::Error) -> bool {
 /// of re-running the KMS unwrap (a KMS outage would otherwise
 /// cost one round trip per row).
 const FAILURE_TTL: Duration = Duration::from_secs(5);
+
+/// Decodes base64url encoded master key material as people supply
+/// it: in a request field (a created or initialized key), a Disk
+/// key file, or a remote store holding the key. Both the padded
+/// (44 characters, what Cicada hands out) and the unpadded (43)
+/// form of a 32 byte key are accepted, and surrounding whitespace
+/// is ignored. Anything else is refused with a message naming what
+/// is expected, never echoing the input.
+pub fn decode_master_key(
+  encoded: &str,
+) -> mogh_error::anyhow::Result<Key> {
+  const EXPECTED: &str =
+    "Expected a 32 byte key, base64url encoded (padded or unpadded)";
+  let encoded = encoded.trim();
+  // Normalize to the padded form the decoder expects. Sized up
+  // front: a reallocation would leave a copy of the material
+  // behind in the freed buffer.
+  let mut padded =
+    Zeroizing::new(String::with_capacity(encoded.len() + 3));
+  padded.push_str(encoded);
+  while !padded.len().is_multiple_of(4) {
+    padded.push('=');
+  }
+  let decoded = Zeroizing::new(
+    BASE64URL
+      .decode(padded.as_bytes())
+      .map_err(|e| anyhow!("{EXPECTED}: {e}"))?,
+  );
+  Key::from_slice(&decoded).with_context(|| {
+    format!("{EXPECTED}, got {} bytes", decoded.len())
+  })
+}
 
 /// The api's cipher choice as the encryption crate's.
 pub fn cipher_of(cipher: EncryptionKeyCipher) -> Cipher {
@@ -196,10 +231,18 @@ impl EncryptionKeys {
         .await
         .map_err(|e| e.error)?;
 
-    // Nothing should reference an archived key, but never load
-    // one defensively; restore it to bring it back into use.
+    // Only archived items may reference an archived key (their
+    // restore waits for the key's), so never load one; restore it
+    // to bring it back into use. Reading such an item's contents
+    // meanwhile is a 409 the admin can resolve, not a failure.
     if encryption_key.archived.is_some() {
-      return Err(anyhow!("Encryption key is archived").into());
+      return Err(
+        anyhow!(
+          "Encryption key '{}' is archived. Restore the encryption key first.",
+          encryption_key.name
+        )
+        .status_code(StatusCode::CONFLICT),
+      );
     }
 
     self.set_cipher(id, encryption_key.cipher);
@@ -290,14 +333,15 @@ async fn load_material(
           .await
           .context("Failed to read Disk encryption key file")?,
       );
-      Key::from_base64url(contents.trim().as_bytes())?
+      decode_master_key(&contents)
+        .context("Disk encryption key file does not hold a key")?
     }
     EncryptionKeyKind::Database => {
       let key = encryption_key
         .key
         .as_deref()
         .context("Database encryption key missing stored key")?;
-      Key::from_base64url(key.as_bytes())?
+      decode_master_key(key)?
     }
     EncryptionKeyKind::External => {
       let provider = key_provider_for(encryption_key).await?;
@@ -334,7 +378,8 @@ async fn load_material(
             .fetch_secret(secret_ref)
             .await
             .context("Failed to fetch Barbican encryption key")?;
-          Key::from_base64url(contents.trim().as_bytes())?
+          decode_master_key(&contents)
+            .context("The Barbican secret does not hold a key")?
         }
         KeyProviderKind::Vault => {
           let location = encryption_key.key.as_deref().context(
@@ -351,7 +396,9 @@ async fn load_material(
             .context(
               "Vault holds no key secret at the stored KV location",
             )?;
-          Key::from_base64url(contents.trim().as_bytes())?
+          decode_master_key(&contents).context(
+            "The Vault secret at the stored KV location does not hold a key",
+          )?
         }
       }
     }
@@ -482,5 +529,54 @@ mod tests {
     // Uninitialize still clears it.
     assert!(keys.remove("hot"));
     assert!(!keys.contains("hot"));
+  }
+
+  /// Keys decode from both base64url forms: the padded one Cicada
+  /// hands out and the unpadded one other tools produce (it once
+  /// failed with a bare "invalid length at 40").
+  #[test]
+  fn master_keys_decode_padded_or_unpadded() {
+    let material = [42u8; Key::LEN];
+    let padded = BASE64URL.encode(&material);
+    let unpadded = padded.trim_end_matches('=').to_string();
+    assert_eq!(padded.len(), 44);
+    assert_eq!(unpadded.len(), 43);
+    let expected = Key::from_slice(&material).unwrap();
+    for encoded in [
+      padded.clone(),
+      unpadded.clone(),
+      format!("  {padded}\n"),
+      format!("{unpadded}\n"),
+    ] {
+      assert!(
+        decode_master_key(&encoded).unwrap() == expected,
+        "{encoded:?}"
+      );
+    }
+
+    // Anything but 32 bytes, or not base64url at all, is refused
+    // with the expected shape spelled out and the input left out.
+    let short = BASE64URL.encode(&[42u8; 16]);
+    let long = BASE64URL.encode(&[42u8; 33]);
+    let std_alphabet = format!("+/{}", &unpadded[2..]);
+    for (encoded, detail) in [
+      (short.as_str(), "got 16 bytes"),
+      (short.trim_end_matches('='), "got 16 bytes"),
+      (long.as_str(), "got 33 bytes"),
+      (&unpadded[..41], "invalid"),
+      (std_alphabet.as_str(), "invalid symbol"),
+      ("", "got 0 bytes"),
+    ] {
+      let message =
+        format!("{:#}", decode_master_key(encoded).err().unwrap());
+      assert!(
+        message.starts_with("Expected a 32 byte key")
+          && message.contains(detail),
+        "{encoded:?}: {message}"
+      );
+      if !encoded.is_empty() {
+        assert!(!message.contains(encoded), "{message}");
+      }
+    }
   }
 }

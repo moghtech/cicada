@@ -14,24 +14,12 @@ pub(super) async fn batch_restore_suite() {
   };
   use mogh_resolver::Resolve as _;
 
-  use crate::api::write::WriteArgs;
-
-  let admin_args = WriteArgs {
-    client: user_client("batch-restore-admin", true, Vec::new())
-      .await,
-    api_key: None,
-    token: None,
-    device_key: None,
-    ip: TEST_IP,
-  };
-  let user_args = WriteArgs {
-    client: user_client("batch-restore-user", false, Vec::new())
-      .await,
-    api_key: None,
-    token: None,
-    device_key: None,
-    ip: TEST_IP,
-  };
+  let admin_args = write_args(
+    user_client("batch-restore-admin", true, Vec::new()).await,
+  );
+  let user_args = write_args(
+    user_client("batch-restore-user", false, Vec::new()).await,
+  );
 
   let fs = filesystem("batch-restore-fs").await;
   let create = |parent: u64, name: &str, kind: NodeKind| {
@@ -62,17 +50,8 @@ pub(super) async fn batch_restore_suite() {
   {
     use cicada_client::api::read::{ArchiveItem, ListArchive};
 
-    use crate::api::ReadArgs;
-
     let read = |client: crate::auth::middleware::Client| async {
-      ListArchive {}
-        .resolve(&ReadArgs {
-          client,
-          token: None,
-          device_key: None,
-        })
-        .await
-        .unwrap()
+      ListArchive {}.resolve(&read_args(client)).await.unwrap()
     };
     let items = read(admin_args.client.clone()).await;
     // The archived folder is a subtree root; the file inside it
@@ -251,6 +230,8 @@ pub(super) async fn batch_restore_suite() {
 }
 
 pub(super) async fn archive_suite() {
+  use mogh_error::StatusCode;
+
   let create_node = |filesystem, parent, name: &str, kind| {
     query::node::create_node(query::node::CreateNodeQuery {
       filesystem,
@@ -301,7 +282,7 @@ pub(super) async fn archive_suite() {
     children.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
     vec!["root.txt"],
   );
-  query::node::find_node_with_path(
+  let err = query::node::find_node_with_path(
     cicada_client::api::read::FindNodeWithPath {
       filesystem: fs.id.clone(),
       path: std::path::PathBuf::from("/docs/notes.txt"),
@@ -311,6 +292,7 @@ pub(super) async fn archive_suite() {
   )
   .await
   .expect_err("archived nodes should not resolve by path");
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
   let roots = query::node::list_archived_nodes(
     Some(vec![fs.id.clone()]),
     &[],
@@ -418,22 +400,24 @@ pub(super) async fn archive_suite() {
   assert!(affected.iter().all(|n| n.archived.is_some()));
   let affected = query::node::batch_delete_nodes(ids).await.unwrap();
   assert_eq!(affected.len(), 2);
-  query::node::get_node(&sub.id.0)
+  let err = query::node::get_node(&sub.id.0)
     .await
     .expect_err("purged node should be gone");
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
 
   // ==== SECRETS ====
 
   let archive_env = environment("archive-env").await;
   let unrelated_env = environment("unrelated-env").await;
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("api-key"),
       environment: archive_env.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   let archived_secret =
     query::secret::delete_secret(secret.id.0.clone())
       .await
@@ -450,12 +434,10 @@ pub(super) async fn archive_suite() {
     .unwrap()
     .is_empty()
   );
-  query::secret::find_secret(&cicada_client::api::read::FindSecret {
-    name: String::from("api-key"),
-    environment: String::from("archive-env"),
-  })
-  .await
-  .expect_err("archived secrets should not be findable");
+  let err = query::secret::find_secret("api-key", &archive_env)
+    .await
+    .expect_err("archived secrets should not be findable");
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
   assert_eq!(
     query::secret::list_archived_secrets(None, &[], Page::ALL)
       .await
@@ -475,11 +457,13 @@ pub(super) async fn archive_suite() {
   );
 
   // The (name, environment) is free again, so restore renames
-  query::secret::create_secret(query::secret::CreateSecretQuery {
-    name: String::from("api-key"),
-    environment: archive_env.clone(),
-    description: String::new(),
-  })
+  query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("api-key"),
+      environment: archive_env.clone(),
+      description: String::new(),
+    },
+  )
   .await
   .unwrap();
   let restored_secret =
@@ -488,9 +472,11 @@ pub(super) async fn archive_suite() {
       .unwrap();
   assert_eq!(restored_secret.name, "api-key (restored)");
   assert!(restored_secret.archived.is_none());
-  query::secret::restore_secret(secret.id.clone())
+  let err = query::secret::restore_secret(secret.id.clone())
     .await
     .expect_err("restoring an active secret should fail");
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(format!("{:#}", err.error).contains("not archived"));
 
   // ==== ENCRYPTION KEYS ====
 
@@ -557,9 +543,12 @@ pub(super) async fn archive_suite() {
       .unwrap();
   assert_eq!(restored_key.name, "archive-key (restored)");
   assert!(restored_key.archived.is_none());
-  query::encryption_key::restore_encryption_key(key.id.clone())
-    .await
-    .expect_err("restoring an active encryption key should fail");
+  let err =
+    query::encryption_key::restore_encryption_key(key.id.clone())
+      .await
+      .expect_err("restoring an active encryption key should fail");
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(format!("{:#}", err.error).contains("not archived"));
 
   // A second delete of an archived key purges it for real
   query::encryption_key::delete_encryption_key(key.id.0.clone())
@@ -568,9 +557,10 @@ pub(super) async fn archive_suite() {
   query::encryption_key::delete_encryption_key(key.id.0.clone())
     .await
     .unwrap();
-  query::encryption_key::get_encryption_key(&key.id.0)
+  let err = query::encryption_key::get_encryption_key(&key.id.0)
     .await
     .expect_err("purged encryption key should be gone");
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
 
   // ==== FILESYSTEMS ====
 
@@ -597,9 +587,11 @@ pub(super) async fn archive_suite() {
     .iter()
     .any(|f| f.id.0 == fs.id.0)
   );
-  query::filesystem::get_filesystem(String::from("archival"))
-    .await
-    .expect_err("archived filesystems should not resolve by name");
+  let err =
+    query::filesystem::get_filesystem(String::from("archival"))
+      .await
+      .expect_err("archived filesystems should not resolve by name");
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
   let archived_entry = query::filesystem::list_archived_filesystems(
     None,
     &[],
@@ -735,14 +727,15 @@ pub(super) async fn environments_suite(
 
   // A secret holding data under a key the environment does not
   // carry counts as unrotated.
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("env-suite-secret"),
       environment: env.id.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   query::secret::update_secret_data(
     secret.id.clone(),
     encryption_key.id.clone(),
@@ -942,7 +935,7 @@ pub(super) async fn batch_restore_families_suite() {
     .unwrap();
   let mut secrets = Vec::new();
   for (name, value) in [("brf-a", "alpha"), ("brf-b", "beta")] {
-    let secret = query::secret::create_secret(
+    let secret = query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
         name: String::from(name),
         environment: env.id.clone(),
@@ -1076,7 +1069,7 @@ pub(super) async fn batch_restore_families_suite() {
   // the batch transaction and takes the next candidate.
   let mut twins = Vec::new();
   for _ in 0..2 {
-    let twin = query::secret::create_secret(
+    let twin = query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
         name: String::from("brf-twin"),
         environment: env.id.clone(),
@@ -1590,19 +1583,24 @@ pub(super) async fn batch_permission_filter_suite() {
 /// The BatchDelete resolvers with no other coverage: admin only,
 /// a happy path each, and the two stage archive / purge for the
 /// archivable families (an in-use encryption key refuses the
-/// archive, an admin never deletes itself).
+/// archive, an admin never deletes itself). Key providers through
+/// DeleteKeyProvider as well: an active key on the provider
+/// refuses the archive, an archived one the purge.
 pub(super) async fn batch_delete_suite() {
   use axum::http::StatusCode;
   use cicada_client::{
     api::write::{
       BatchDeleteCheckpoints, BatchDeleteDevices,
       BatchDeleteEncryptionKeys, BatchDeleteEnvironments,
-      BatchDeleteFilesystemProviders, BatchDeleteOnboardingKeys,
-      BatchDeletePolicies, BatchDeleteSecretProviders,
-      BatchDeleteUsers, CreateDevice,
+      BatchDeleteFilesystemProviders, BatchDeleteKeyProviders,
+      BatchDeleteOnboardingKeys, BatchDeletePolicies,
+      BatchDeleteSecretProviders, BatchDeleteUsers, CreateDevice,
+      DeleteKeyProvider,
     },
     entities::{
+      encryption_key::EncryptionKeyKind,
       filesystem_provider::FilesystemProviderKind,
+      key_provider::{KeyProviderId, KeyProviderKind},
       secret_provider::SecretProviderKind,
     },
   };
@@ -1611,9 +1609,10 @@ pub(super) async fn batch_delete_suite() {
   use crate::db::{
     query::{
       checkpoint as cp, encryption_key as ek,
-      filesystem_provider as fp, secret_provider as sp,
+      filesystem_provider as fp, key_provider as kp,
+      secret_provider as sp,
     },
-    sql::new_id,
+    sql::{id_uuid, new_id},
   };
 
   let admin_client = user_client("bd-admin", true, Vec::new()).await;
@@ -1753,7 +1752,7 @@ pub(super) async fn batch_delete_suite() {
   // Real ciphertext: the delete response decrypts lossily, so a
   // row it cannot decrypt would silently drop out of it.
   let mut checkpoints = Vec::new();
-  for tag in ["bd-cp1", "bd-cp2"] {
+  for tag in ["bd-cp1", "bd-cp2", "bd-cp3"] {
     let data = crate::encryption::encrypt_data(
       &key.id.0,
       tag.as_bytes(),
@@ -1784,8 +1783,19 @@ pub(super) async fn batch_delete_suite() {
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  let deleted = BatchDeleteCheckpoints {
+  // The file's newest checkpoint (bd-cp3, its current value) is
+  // refused, and with it the whole batch.
+  let err = BatchDeleteCheckpoints {
     ids: checkpoints.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(format!("{:#}", err.error).contains("'bd-cp3'"));
+  cp::get_checkpoint(&checkpoints[0].0).await.unwrap();
+  let deleted = BatchDeleteCheckpoints {
+    ids: checkpoints[..2].to_vec(),
   }
   .resolve(&admin)
   .await
@@ -1983,6 +1993,135 @@ pub(super) async fn batch_delete_suite() {
     StatusCode::NOT_FOUND
   );
 
+  // ==== KEY PROVIDERS ==== (two stage; keys on them refuse)
+  let key_provider = async |name: &str| {
+    kp::create_key_provider(kp::CreateKeyProviderQuery {
+      id: new_id(),
+      name: String::from(name),
+      kind: KeyProviderKind::Vault,
+      endpoint: String::from("https://vault.example.com:8200"),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: Some(String::from("/run/secrets/vault-token")),
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: None,
+      credential: None,
+    })
+    .await
+    .unwrap()
+    .id
+  };
+  // An External key on the provider (the KMS is not contacted at
+  // the query layer).
+  let remote_key = async |name: &str, provider: &KeyProviderId| {
+    let mut query = disk_key_query(name);
+    query.kind = EncryptionKeyKind::External;
+    query.path = None;
+    query.key = Some(format!("secret/cicada/{name}"));
+    query.provider = Some(id_uuid(provider).unwrap());
+    ek::create_encryption_key(query).await.unwrap().id
+  };
+  let provider_archived = async |id: &KeyProviderId| {
+    kp::get_key_provider(&id.0)
+      .await
+      .unwrap()
+      .archived
+      .is_some()
+  };
+  let delete_provider = async |id: &KeyProviderId, args| {
+    DeleteKeyProvider { id: id.clone() }.resolve(args).await
+  };
+
+  // DeleteKeyProvider: an active key refuses the archive...
+  let pinned = key_provider("bd-kp-pinned").await;
+  let pinned_key = remote_key("bd-kp-pinned-key", &pinned).await;
+  let err = delete_provider(&pinned, &user).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  let err = delete_provider(&pinned, &admin).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(!format!("{:#}", err.error).contains("(archived)"));
+  assert!(!provider_archived(&pinned).await);
+  // ...an archived one lets it archive, but refuses the purge...
+  ek::delete_encryption_key(pinned_key.0.clone())
+    .await
+    .unwrap();
+  let archived = delete_provider(&pinned, &admin).await.unwrap();
+  assert!(archived.archived.is_some());
+  let err = delete_provider(&pinned, &admin).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(format!("{:#}", err.error).contains("(archived)"));
+  assert!(provider_archived(&pinned).await);
+  // ...until the key is purged too.
+  ek::delete_encryption_key(pinned_key.0.clone())
+    .await
+    .unwrap();
+  delete_provider(&pinned, &admin).await.unwrap();
+  assert_eq!(
+    kp::get_key_provider(&pinned.0).await.unwrap_err().status,
+    StatusCode::NOT_FOUND
+  );
+
+  // BatchDeleteKeyProviders: admin only, two stage.
+  let mut key_providers = Vec::new();
+  for name in ["bd-kp1", "bd-kp2"] {
+    key_providers.push(key_provider(name).await);
+  }
+  let err = BatchDeleteKeyProviders {
+    ids: key_providers.clone(),
+  }
+  .resolve(&user)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  // One provider still holding an active key refuses the whole
+  // batch, checked over every id before anything is deleted.
+  let busy = key_provider("bd-kp-busy").await;
+  let busy_key = remote_key("bd-kp-busy-key", &busy).await;
+  let err = BatchDeleteKeyProviders {
+    ids: vec![key_providers[0].clone(), busy.clone()],
+  }
+  .resolve(&admin)
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::BAD_REQUEST);
+  assert!(!provider_archived(&key_providers[0]).await);
+  assert!(!provider_archived(&busy).await);
+  let archived = BatchDeleteKeyProviders {
+    ids: key_providers.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(archived.len(), 2);
+  assert!(archived.iter().all(|p| p.archived.is_some()));
+  let purged = BatchDeleteKeyProviders {
+    ids: key_providers.clone(),
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(purged.len(), 2);
+  assert_eq!(
+    kp::get_key_provider(&key_providers[0].0)
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::NOT_FOUND
+  );
+  // Cleanup: the busy provider goes once its key does.
+  ek::delete_encryption_key(busy_key.0.clone()).await.unwrap();
+  ek::delete_encryption_key(busy_key.0.clone()).await.unwrap();
+  for _ in 0..2 {
+    BatchDeleteKeyProviders {
+      ids: vec![busy.clone()],
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+  }
+
   // ==== ENCRYPTION KEYS ==== (two stage; in use refuses)
   let spare = disk_key("bd-spare").await;
   let err = BatchDeleteEncryptionKeys {
@@ -1992,22 +2131,9 @@ pub(super) async fn batch_delete_suite() {
   .await
   .unwrap_err();
   assert_eq!(err.status, StatusCode::FORBIDDEN);
-  // `key` holds the (now deleted) checkpoints' key; make it in use
-  // through a filesystem instead.
-  query::filesystem::create_filesystem(
-    cicada_client::api::write::CreateFilesystem {
-      name: String::from("bd-keyed-fs"),
-      checkpointing: None,
-      interpolation: None,
-      encryption_key: Some(key.id.clone()),
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
-    },
-  )
-  .await
-  .unwrap();
+  // `key` is in use through the remaining checkpoint of the active
+  // file (bd-cp3), and through a filesystem.
+  keyed_filesystem("bd-keyed-fs", &key.id).await;
   let err = BatchDeleteEncryptionKeys {
     ids: vec![spare.id.clone(), key.id.clone()],
   }
@@ -2125,7 +2251,7 @@ pub(super) async fn archive_visibility_suite() {
   let mut secrets = Vec::new();
   for (name, env) in [("av-s-g", &env_g), ("av-s-d", &env_d)] {
     secrets.push(
-      query::secret::create_secret(
+      query::secret::create_secret_without_data(
         query::secret::CreateSecretQuery {
           name: String::from(name),
           environment: env.clone(),

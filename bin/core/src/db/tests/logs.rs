@@ -1356,55 +1356,25 @@ pub(super) async fn logs_suite() {
 /// for the rows to land.
 pub(super) async fn audit_enrich_suite() {
   use cicada_client::{
-    api::{
-      read::{FindNode, FindNodeWithPath},
-      write::CreateFilesystem,
+    api::read::{
+      FindNode, FindNodeWithPath, GetEnvironmentEnvFile,
+      GetEnvironmentSecrets,
     },
     entities::{
       filesystem::FilesystemId,
-      log::{LogOperation, LogRecord, LogTargetKind},
+      log::{LogOperation, LogTargetKind},
       typeid::decode_any,
     },
   };
 
   use crate::{
-    api::audit::{self, AuditTarget, NodeLocator},
+    api::{
+      audit::{self, AuditTarget, NodeLocator},
+      read::ReadRequest,
+    },
     db::query::{log::LogFilters, node::CreateNodeQuery},
     db::sql::new_id,
   };
-
-  /// The logs whose method matches the term, once at least
-  /// `count` landed (the record task is spawned).
-  async fn wait_logs(method: &str, count: usize) -> Vec<LogRecord> {
-    for _ in 0..250 {
-      let logs = query::log::list_logs(
-        crate::db::query::log::LogFilters::default(),
-        &[String::from(method)],
-        Page::ALL,
-        Default::default(),
-      )
-      .await
-      .unwrap();
-      if logs.len() >= count {
-        return logs;
-      }
-      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("timed out waiting for {count} audit log(s) for {method}");
-  }
-
-  fn create_filesystem_body(name: &str) -> CreateFilesystem {
-    CreateFilesystem {
-      name: String::from(name),
-      checkpointing: None,
-      interpolation: None,
-      encryption_key: None,
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
-    }
-  }
 
   let client = user_client("audit-enrich-user", true, vec![]).await;
 
@@ -1412,11 +1382,7 @@ pub(super) async fn audit_enrich_suite() {
   // first delete of an archivable resource leaves the row
   // archived, so the record refines to Archive; the second
   // removes it for real and the record stays Delete.
-  let fs = query::filesystem::create_filesystem(
-    create_filesystem_body("audit-enrich-archive-fs"),
-  )
-  .await
-  .unwrap();
+  let fs = filesystem("audit-enrich-archive-fs").await;
   let fs_uuid = uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
   let fs_target = || {
     vec![AuditTarget::id(LogTargetKind::Filesystem, &fs.id).unwrap()]
@@ -1473,11 +1439,7 @@ pub(super) async fn audit_enrich_suite() {
   assert_eq!(logs[0].operation, LogOperation::Delete);
 
   // Fixtures for the node paths: a folder and a file inside it.
-  let fs = query::filesystem::create_filesystem(
-    create_filesystem_body("audit-enrich-node-fs"),
-  )
-  .await
-  .unwrap();
+  let fs = filesystem("audit-enrich-node-fs").await;
   let fs_uuid = uuid::Uuid::from_u128(decode_any(&fs.id.0).unwrap());
   let folder = query::node::create_node(CreateNodeQuery {
     filesystem: fs.id.clone(),
@@ -1597,6 +1559,10 @@ pub(super) async fn audit_enrich_suite() {
     ],
     None,
   );
+  // The read inherited `audit-tree` through `audit-tree/prod`, so
+  // the record carries it too, root first ahead of its child, the
+  // way the interpolation layered them; the unresolved reference
+  // stays in its place, name-only.
   let logs = wait_logs("AuditEnrichTreeRead", 1).await;
   let environments = &logs[0].target.as_ref().unwrap().environments;
   assert_eq!(
@@ -1604,10 +1570,162 @@ pub(super) async fn audit_enrich_suite() {
       .iter()
       .map(|environment| environment.name.as_str())
       .collect::<Vec<_>>(),
-    ["audit-tree/prod", "audit-tree/nope"]
+    ["audit-tree", "audit-tree/prod", "audit-tree/nope"]
   );
-  assert_eq!(environments[0].id.as_ref(), Some(&tree_prod.id));
-  assert!(environments[1].id.is_none());
+  assert_eq!(environments[0].id.as_ref(), Some(&tree.id));
+  assert_eq!(environments[1].id.as_ref(), Some(&tree_prod.id));
+  assert!(environments[2].id.is_none());
+  // Expanded like the read: an ancestor listed after its
+  // descendant is already recorded (a no-op), and one listed
+  // first keeps its place.
+  for (method, references) in [
+    (
+      "AuditEnrichTreeChildFirst",
+      ["audit-tree/prod", "audit-tree"],
+    ),
+    (
+      "AuditEnrichTreeParentFirst",
+      ["audit-tree", "audit-tree/prod"],
+    ),
+  ] {
+    audit::record(
+      LogOperation::Read,
+      method,
+      &client,
+      TEST_IP,
+      vec![
+        AuditTarget::id(LogTargetKind::Node, &file.id)
+          .unwrap()
+          .interpolating(true, &references.map(String::from)),
+      ],
+      None,
+    );
+    let logs = wait_logs(method, 1).await;
+    assert_eq!(
+      logs[0]
+        .target
+        .as_ref()
+        .unwrap()
+        .environments
+        .iter()
+        .map(|environment| environment.id.clone())
+        .collect::<Vec<_>>(),
+      [Some(tree.id.clone()), Some(tree_prod.id.clone())],
+      "{method}"
+    );
+  }
+
+  // An environment export serves what the environment inherits
+  // (unless `local_only`): the record targets the environment —
+  // a path reference resolved to its id, so the environment's own
+  // trail finds it — and carries the ancestors it read through,
+  // so the parent's trail finds it too. A root has none.
+  let export_targets =
+    |environments: &[&str], local_only: bool, secrets: bool| {
+      let environments =
+        environments.iter().map(|e| e.to_string()).collect();
+      let request = if secrets {
+        ReadRequest::GetEnvironmentSecrets(GetEnvironmentSecrets {
+          environments,
+          local_only,
+        })
+      } else {
+        ReadRequest::GetEnvironmentEnvFile(GetEnvironmentEnvFile {
+          environments,
+          local_only,
+        })
+      };
+      request.audit_targets().unwrap()
+    };
+  for (method, targets) in [
+    (
+      "AuditEnrichExportByPath",
+      export_targets(&["/audit-tree/prod/"], false, false),
+    ),
+    (
+      "AuditEnrichExportById",
+      export_targets(&[tree_prod.id.0.as_str()], false, false),
+    ),
+    (
+      "AuditEnrichSecretsExport",
+      export_targets(&["audit-tree/prod"], false, true),
+    ),
+    (
+      "AuditEnrichLocalExport",
+      export_targets(&["audit-tree/prod"], true, false),
+    ),
+    (
+      "AuditEnrichRootExport",
+      export_targets(&["audit-tree"], false, false),
+    ),
+  ] {
+    audit::record(
+      LogOperation::Read,
+      method,
+      &client,
+      TEST_IP,
+      targets,
+      None,
+    );
+  }
+  for method in [
+    "AuditEnrichExportByPath",
+    "AuditEnrichExportById",
+    "AuditEnrichSecretsExport",
+  ] {
+    let logs = wait_logs(method, 1).await;
+    let target = logs[0].target.as_ref().unwrap();
+    assert_eq!(target.kind, LogTargetKind::Environment, "{method}");
+    assert_eq!(target.id.as_ref(), Some(&tree_prod.id.0), "{method}");
+    assert_eq!(target.name.as_deref(), Some("audit-tree/prod"));
+    assert_eq!(target.environments.len(), 1, "{method}");
+    assert_eq!(target.environments[0].id.as_ref(), Some(&tree.id));
+    assert_eq!(target.environments[0].name, "audit-tree");
+  }
+  // `local_only` reads the environment alone: nothing inherited,
+  // nothing more recorded (the reference kept as given).
+  let logs = wait_logs("AuditEnrichLocalExport", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.name.as_deref(), Some("audit-tree/prod"));
+  assert!(target.id.is_none());
+  assert!(target.environments.is_empty());
+  let logs = wait_logs("AuditEnrichRootExport", 1).await;
+  let target = logs[0].target.as_ref().unwrap();
+  assert_eq!(target.id.as_ref(), Some(&tree.id.0));
+  assert!(target.environments.is_empty());
+  // Filtering by the parent surfaces the child's inheriting reads
+  // (exports and the interpolated file reads) besides its own,
+  // never the `local_only` one.
+  let tree_uuid =
+    uuid::Uuid::from_u128(decode_any(&tree.id.0).unwrap());
+  let on_tree = query::log::list_logs(
+    LogFilters {
+      targets: vec![tree_uuid],
+      ..Default::default()
+    },
+    &[String::from("AuditEnrich")],
+    Page::ALL,
+    Default::default(),
+  )
+  .await
+  .unwrap();
+  let mut methods = on_tree
+    .iter()
+    .map(|log| log.method.as_str())
+    .collect::<Vec<_>>();
+  methods.sort();
+  assert_eq!(
+    methods,
+    [
+      "AuditEnrichExportById",
+      "AuditEnrichExportByPath",
+      "AuditEnrichRootExport",
+      "AuditEnrichSecretsExport",
+      "AuditEnrichTreeChildFirst",
+      "AuditEnrichTreeParentFirst",
+      "AuditEnrichTreeRead",
+    ]
+  );
   for id in [tree_prod.id, tree.id] {
     query::environment::delete_environment(id.clone())
       .await
@@ -2064,7 +2182,7 @@ pub(super) async fn audit_enrich_suite() {
 
     let env = super::environment("audit-enrich-env").await;
     let env_u128 = decode_any(&env.0).unwrap();
-    let secret = query::secret::create_secret(
+    let secret = query::secret::create_secret_without_data(
       query::secret::CreateSecretQuery {
         name: String::from("audit-enrich-secret"),
         environment: env.clone(),

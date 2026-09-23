@@ -123,7 +123,7 @@ pub(super) async fn secret_providers_suite() {
 
   // Mapping names are scoped to their environment: a duplicate in
   // the same environment fails, the same name elsewhere is fine.
-  sm::create_secret_mapping(mapping_query(
+  let duplicate = sm::create_secret_mapping(mapping_query(
     new_id(),
     "vault-prod",
     &sp_prod,
@@ -133,6 +133,10 @@ pub(super) async fn secret_providers_suite() {
   ))
   .await
   .expect_err("duplicate (environment, name) should fail");
+  assert_eq!(
+    crate::db::sql::conflict_on_unique_violation(duplicate).status,
+    axum::http::StatusCode::CONFLICT
+  );
   let namesake = sm::create_secret_mapping(mapping_query(
     new_id(),
     "vault-prod",

@@ -53,12 +53,19 @@ pub(crate) fn record_cols(table: &str) -> String {
   format!("{table}.*, {}", unrotated_secrets_col(table))
 }
 
+/// The path as its segments (case folded), the sort key of the
+/// path order: compared segment by segment, a parent sorts right
+/// above its subtree, and a sibling whose name merely continues
+/// the parent's (`tree-other` after `tree`) never lands inside it,
+/// whatever the collation makes of `-` or `.` against `/`.
+const PATH_SEGMENTS: &str = "string_to_array(LOWER(path), '/')";
+
 impl SortWhitelist for EnvironmentSortBy {
   fn sort_keys(self) -> SortKeys {
     match self {
       // By path, so a parent sorts right above its children.
       EnvironmentSortBy::Name => SortKeys {
-        keys: &["LOWER(path)", "path"],
+        keys: &[PATH_SEGMENTS, "path"],
         tiebreak: &[],
         natural_desc: false,
       },
@@ -147,9 +154,10 @@ pub async fn list_environments_by_ids(
 }
 
 /// Archived environments, optionally only the given ids
-/// (permission narrowing for non admin clients). Each comes with
-/// the count of all the secrets in it (archived or not; all of
-/// them come back on restore and are deleted on a permanent
+/// (permission narrowing for non admin clients), most recently
+/// archived first, then in path order (see [PATH_SEGMENTS]). Each
+/// comes with the count of all the secrets in it (archived or not;
+/// all of them come back on restore and are deleted on a permanent
 /// delete).
 pub async fn list_archived_environments(
   ids: Option<Vec<Uuid>>,
@@ -168,7 +176,8 @@ pub async fn list_archived_environments(
      WHERE e.archived IS NOT NULL
        AND ($1::uuid[] IS NULL OR e.id = ANY($1))
        {terms_sql}
-     ORDER BY e.archived DESC, LOWER(e.path), e.path, e.id
+     ORDER BY e.archived DESC, string_to_array(LOWER(e.path), '/'),
+       e.path, e.id
      LIMIT NULLIF($2, 0) OFFSET $3"
     ))
     .bind(ids)
@@ -208,24 +217,50 @@ pub(crate) fn normalize_path(path: &str) -> &str {
   path.trim().trim_matches('/')
 }
 
-/// An active environment by id or path.
-pub async fn get_environment(
-  id_or_path: &str,
-) -> mogh_error::Result<EnvironmentRecord> {
+/// The environment a client reference addresses, by id (see
+/// [maybe_id]) or by the path (see [normalize_path]) of an active
+/// environment, `None` when nothing matches. Nothing stops a name,
+/// and so a path, from spelling another environment's id, so the
+/// id wins: a reference resolves to one environment, the same one
+/// wherever it is resolved (see also [resolve_environment_refs]).
+///
+/// The id arm matches an active environment only, or one in any
+/// state with `any_state_by_id`.
+async fn fetch_by_reference<'e, E>(
+  executor: E,
+  reference: &str,
+  any_state_by_id: bool,
+) -> mogh_error::Result<Option<EnvironmentRecord>>
+where
+  E: sqlx::Executor<'e, Database = Postgres>,
+{
   query_dyn(format!(
     "SELECT {} FROM environments
-     WHERE (id = $1 OR path = $2) AND archived IS NULL",
+     WHERE (id = $1 AND ($3 OR archived IS NULL))
+        OR (path = $2 AND archived IS NULL)
+     ORDER BY (id = $1) IS TRUE DESC
+     LIMIT 1",
     record_cols("environments"),
   ))
-  .bind(maybe_id::<EnvironmentId>(id_or_path))
-  .bind(normalize_path(id_or_path))
-  .fetch_optional(pool())
+  .bind(maybe_id::<EnvironmentId>(reference))
+  .bind(normalize_path(reference))
+  .bind(any_state_by_id)
+  .fetch_optional(executor)
   .await
   .context("Failed to query database for environment")?
   .as_ref()
   .map(environment_record)
-  .context("Failed to find environment with given parameters.")
-  .status_code(StatusCode::NOT_FOUND)?
+  .transpose()
+}
+
+/// An active environment by id or path (see [fetch_by_reference]).
+pub async fn get_environment(
+  id_or_path: &str,
+) -> mogh_error::Result<EnvironmentRecord> {
+  fetch_by_reference(pool(), id_or_path, false)
+    .await?
+    .context("Failed to find environment with given parameters.")
+    .status_code(StatusCode::NOT_FOUND)
 }
 
 /// The record by id, archived or not: the read-back of the write
@@ -249,37 +284,61 @@ pub async fn fetch_any(
   .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// The environments with the given paths, active only — the
-/// resolution step for the path-addressed edges (interpolation
-/// requests, mounts). Paths with no active environment are simply
-/// absent from the result.
-pub async fn resolve_environment_paths(
-  paths: &[String],
-) -> mogh_error::Result<Vec<EnvironmentRecord>> {
-  if paths.is_empty() {
+/// [get_environment] over many references at once, in one query:
+/// each reference (id or path) resolved to its active environment,
+/// in request order, `None` where nothing matches. The resolution
+/// step of the requests naming several environments
+/// (interpolation, the audit trail of interpolated reads); an id
+/// wins over a path spelling it, as in [fetch_by_reference].
+pub async fn resolve_environment_refs(
+  references: &[String],
+) -> mogh_error::Result<Vec<Option<EnvironmentRecord>>> {
+  if references.is_empty() {
     return Ok(Vec::new());
   }
-  let paths = paths
+  let ids = references
     .iter()
-    .map(|path| normalize_path(path).to_string())
+    .filter_map(|reference| maybe_id::<EnvironmentId>(reference))
     .collect::<Vec<_>>();
-  query_dyn(format!(
+  let paths = references
+    .iter()
+    .map(|reference| normalize_path(reference).to_string())
+    .collect::<Vec<_>>();
+  let environments = query_dyn(format!(
     "SELECT {} FROM environments
-     WHERE path = ANY($1) AND archived IS NULL",
+     WHERE (id = ANY($1) OR path = ANY($2)) AND archived IS NULL",
     record_cols("environments"),
   ))
+  .bind(ids)
   .bind(paths)
   .fetch_all(pool())
   .await
-  .context("Failed to resolve environment paths")?
+  .context("Failed to resolve environment references")?
   .iter()
   .map(environment_record)
-  .collect()
+  .collect::<mogh_error::Result<Vec<_>>>()?;
+  let mut by_id = std::collections::HashMap::new();
+  let mut by_path = std::collections::HashMap::new();
+  for environment in &environments {
+    by_id.insert(id_uuid(&environment.id)?, environment);
+    by_path.insert(environment.path.as_str(), environment);
+  }
+  Ok(
+    references
+      .iter()
+      .map(|reference| {
+        maybe_id::<EnvironmentId>(reference)
+          .and_then(|id| by_id.get(&id))
+          .or_else(|| by_path.get(normalize_path(reference)))
+          .map(|environment| (*environment).clone())
+      })
+      .collect(),
+  )
 }
 
 /// The candidate environment paths of a Vault KV path, longest
 /// first: `a/b/c` -> `["a/b/c", "a/b", "a"]`.
-pub fn path_prefix_candidates(segments: &[&str]) -> Vec<String> {
+fn path_prefix_candidates(segments: &[&str]) -> Vec<String> {
   (1..=segments.len())
     .rev()
     .map(|end| segments[..end].join("/"))
@@ -380,15 +439,34 @@ pub async fn list_child_environments(
 
 // ==== TREE ====
 
+// The recursive walks of the tree below guard against a parent
+// cycle. None is ever committed (a reparent under the environment's
+// own subtree is refused, and concurrent crossing reparents
+// deadlock rather than both committing), but a corrupt row must
+// not recurse forever: `UNION` stops the id-only walks at the
+// first repeated row, and the chains, which carry a depth, stop
+// on the `CYCLE` clause (their `is_cycle` row, a repeat, is
+// filtered out).
+
 /// The recursive ancestor chains of the given ids: each row is
-/// (requested id, environment) with the requested environment's
-/// ancestors first (root down), in request order.
+/// (requested id, environment, depth) with depth 0 the requested
+/// environment and its ancestors counting up, `WHERE NOT
+/// c.is_cycle` left to the selects.
 const ANCESTOR_CHAINS: &str = "WITH RECURSIVE chain AS (
     SELECT e.id AS requested, e.id, e.parent, 0 AS depth
     FROM environments e WHERE e.id = ANY($1)
     UNION ALL
     SELECT c.requested, p.id, p.parent, c.depth + 1
     FROM environments p JOIN chain c ON p.id = c.parent
+  ) CYCLE id SET is_cycle USING visited";
+
+/// The subtree rooted at `$1` (the root included; any state, any
+/// depth), selected by parent chain, never by path prefix: an
+/// archived root can share its path with an active one.
+const SUBTREE: &str = "WITH RECURSIVE subtree AS (
+    SELECT id FROM environments WHERE id = $1
+    UNION
+    SELECT e.id FROM environments e JOIN subtree s ON e.parent = s.id
   )";
 
 /// Keeps the first occurrence of each id, in order: the
@@ -421,6 +499,7 @@ pub async fn expand_with_ancestors(
   let rows = query_dyn(format!(
     "{ANCESTOR_CHAINS}
      SELECT {} FROM chain c JOIN environments e ON e.id = c.id
+     WHERE NOT c.is_cycle
      ORDER BY array_position($1, c.requested), c.depth DESC",
     record_cols("e"),
   ))
@@ -445,7 +524,7 @@ pub async fn expand_ids_with_ancestors(
   let rows =
     sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
       "{ANCESTOR_CHAINS}
-       SELECT c.id FROM chain c
+       SELECT c.id FROM chain c WHERE NOT c.is_cycle
        ORDER BY array_position($1, c.requested), c.depth DESC"
     )))
     .bind(ids)
@@ -467,14 +546,9 @@ pub async fn descendant_ids<'e, E>(
 where
   E: sqlx::Executor<'e, Database = Postgres>,
 {
-  sqlx::query_scalar::<_, Uuid>(
-    "WITH RECURSIVE subtree AS (
-       SELECT id FROM environments WHERE parent = $1
-       UNION ALL
-       SELECT e.id FROM environments e JOIN subtree s ON e.parent = s.id
-     )
-     SELECT id FROM subtree",
-  )
+  sqlx::query_scalar::<_, Uuid>(sqlx::AssertSqlSafe(format!(
+    "{SUBTREE} SELECT id FROM subtree WHERE id <> $1"
+  )))
   .bind(id)
   .fetch_all(executor)
   .await
@@ -482,33 +556,71 @@ where
   .map_err(Into::into)
 }
 
+/// The lock a write placing a child under an environment (create,
+/// rename, reparent, restore) takes on it: a concurrent archive
+/// (`FOR UPDATE`) waits for the write instead of leaving an active
+/// child under an archived parent, and so does a concurrent secret
+/// write in it (which holds the environment `FOR SHARE` while it
+/// checks its names against the children, see
+/// query::secret::ensure_no_child_environment_collision), so the
+/// two collision checks cannot both pass. Unlike `FOR UPDATE`, it
+/// leaves the key share lock of a secret insert's foreign key
+/// check alone.
+const PARENT_LOCK: &str = "FOR NO KEY UPDATE";
+
 /// The destination of a reparent (or the parent of a new
-/// environment) must be an active environment, locked FOR SHARE
-/// so a concurrent archive waits for the write instead of leaving
-/// an active child under an archived parent. Missing is a bad
-/// request (like any dangling reference), archived a conflict. A
-/// path only ever names an active environment (an archived one can
-/// share its path with an active one); an id names any.
+/// environment) must be an active environment, locked with
+/// [PARENT_LOCK]. Missing is a bad request (like any dangling
+/// reference), archived a conflict. A path only ever names an
+/// active environment (an archived one can share its path with an
+/// active one); an id names any.
+///
+/// Its ancestors are locked `FOR KEY SHARE` first, and the parent
+/// then read under its own lock: a concurrent rename or reparent
+/// of any of them (which holds the moved environment `FOR UPDATE`
+/// while it rewrites its subtree's paths) either finishes first,
+/// so the path read here is the rewritten one, or waits for this
+/// write, so its rewrite sees the child this write places. Never
+/// a child keeping a stale path.
 async fn lock_active_parent(
   tx: &mut Transaction<'_, Postgres>,
   parent: &EnvironmentId,
 ) -> mogh_error::Result<EnvironmentRecord> {
+  let not_found = || {
+    mogh_error::Error::from(anyhow!(
+      "Parent environment '{}' not found",
+      parent.0
+    ))
+    .status_code(StatusCode::BAD_REQUEST)
+  };
+  let resolved = fetch_by_reference(&mut **tx, &parent.0, true)
+    .await?
+    .ok_or_else(not_found)?;
+  let resolved = id_uuid(&resolved.id)?;
+  sqlx::query(sqlx::AssertSqlSafe(format!(
+    "{ANCESTOR_CHAINS}
+     SELECT 1 FROM environments e
+     WHERE e.id IN (
+       SELECT c.id FROM chain c WHERE c.depth > 0 AND NOT c.is_cycle
+     )
+     FOR KEY SHARE"
+  )))
+  .bind(vec![resolved])
+  .execute(&mut **tx)
+  .await
+  .context("Failed to lock parent environment ancestors")?;
   let parent = query_dyn(format!(
-    "SELECT {} FROM environments
-     WHERE id = $1 OR (path = $2 AND archived IS NULL) FOR SHARE",
+    "SELECT {} FROM environments WHERE id = $1 {PARENT_LOCK}",
     record_cols("environments"),
   ))
-  .bind(maybe_id::<EnvironmentId>(&parent.0))
-  .bind(normalize_path(&parent.0))
+  .bind(resolved)
   .fetch_optional(&mut **tx)
   .await
   .context("Failed to query database for parent environment")?
   .as_ref()
   .map(environment_record)
-  .with_context(|| {
-    format!("Parent environment '{}' not found", parent.0)
-  })
-  .status_code(StatusCode::BAD_REQUEST)??;
+  .transpose()?
+  .ok_or_else(not_found)?;
   if parent.archived.is_some() {
     return Err(
       mogh_error::Error::from(anyhow!(
@@ -531,7 +643,7 @@ async fn ensure_no_reparent_cycle(
   let cycle: bool = sqlx::query_scalar(
     "WITH RECURSIVE ancestors AS (
        SELECT id, parent FROM environments WHERE id = $1
-       UNION ALL
+       UNION
        SELECT e.id, e.parent FROM environments e
        JOIN ancestors a ON e.id = a.parent
      )
@@ -553,28 +665,28 @@ async fn ensure_no_reparent_cycle(
   Ok(())
 }
 
-/// Rewrites the paths of an environment and its whole subtree
+/// Rewrites the paths of an environment and its whole [SUBTREE]
 /// (archived descendants included, so a later restore is
 /// consistent) after its own path moved from `old_path` to
-/// `new_path`: every path in the subtree swaps that prefix. The
-/// subtree is selected by parent chain, never by path prefix: an
-/// archived root can share its path with an active one.
+/// `new_path`: every path in the subtree swaps that prefix.
+///
+/// The prefix condition is rechecked on the latest version of a
+/// row the update had to wait for, so a descendant a concurrent
+/// reparent moved out of the subtree meanwhile (no longer under
+/// `old_path`) keeps the path its move gave it.
 async fn rewrite_subtree_paths(
   tx: &mut Transaction<'_, Postgres>,
   root: Uuid,
   old_path: &str,
   new_path: &str,
 ) -> mogh_error::Result<()> {
-  sqlx::query(
-    "WITH RECURSIVE subtree AS (
-       SELECT id FROM environments WHERE id = $1
-       UNION ALL
-       SELECT e.id FROM environments e JOIN subtree s ON e.parent = s.id
-     )
+  query_dyn(format!(
+    "{SUBTREE}
      UPDATE environments e
      SET path = $3 || substr(e.path, length($2) + 1)
-     FROM subtree s WHERE e.id = s.id",
-  )
+     FROM subtree s WHERE e.id = s.id
+       AND (e.id = $1 OR starts_with(e.path, $2 || '/'))"
+  ))
   .bind(root)
   .bind(old_path)
   .bind(new_path)
@@ -612,7 +724,10 @@ async fn has_children(
 /// active secrets named `leaf` or `leaf/...` over the Vault
 /// compatible API (which resolves the longest environment path
 /// first, so `parent/leaf` and `parent/leaf/...` would address the
-/// child), so the two may not coexist. See also query::secret::
+/// child), so the two may not coexist: refused with `status` (400
+/// on a write, 409 on a restore). The parent must be locked with
+/// [PARENT_LOCK] on `tx`, so a concurrent secret write cannot slip
+/// such a name in meanwhile. See also query::secret::
 /// ensure_no_child_environment_collision, the same rule from the
 /// secret's side.
 async fn ensure_no_secret_folder_collision(
@@ -620,6 +735,7 @@ async fn ensure_no_secret_folder_collision(
   parent_id: Uuid,
   parent_path: &str,
   leaf: &str,
+  status: StatusCode,
 ) -> mogh_error::Result<()> {
   let collides: bool = sqlx::query_scalar(
     "SELECT EXISTS(
@@ -640,7 +756,7 @@ async fn ensure_no_secret_folder_collision(
         would shadow over the Vault compatible api. Rename those \
         secrets first."
       ))
-      .status_code(StatusCode::BAD_REQUEST),
+      .status_code(status),
     );
   }
   Ok(())
@@ -654,15 +770,23 @@ fn join_path(parent_path: Option<&str>, name: &str) -> String {
   }
 }
 
-/// The parent's path, read off the record's own (which ends in
-/// `/<name>`), `None` for a root.
-fn parent_path_of(environment: &EnvironmentRecord) -> Option<String> {
-  environment.parent.as_ref()?;
-  environment
-    .path
-    .strip_suffix(&environment.name)
-    .and_then(|prefix| prefix.strip_suffix('/'))
-    .map(str::to_string)
+/// The path of the environment's current parent, read by id on the
+/// transaction, locked with [PARENT_LOCK] when `lock` (a rename,
+/// whose new name is checked against the parent's secrets).
+async fn parent_path(
+  tx: &mut Transaction<'_, Postgres>,
+  parent: Uuid,
+  lock: bool,
+) -> mogh_error::Result<String> {
+  let lock = if lock { PARENT_LOCK } else { "" };
+  sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
+    "SELECT path FROM environments WHERE id = $1 {lock}"
+  )))
+  .bind(parent)
+  .fetch_one(&mut **tx)
+  .await
+  .context("Failed to query database for parent environment")
+  .map_err(Into::into)
 }
 
 // ==== WRITES ====
@@ -683,6 +807,7 @@ pub async fn create_environment(
         parent_uuid,
         &parent.path,
         &body.name,
+        StatusCode::BAD_REQUEST,
       )
       .await?;
       Some((parent_uuid, parent.path))
@@ -723,6 +848,38 @@ pub async fn update_environment(
     .begin()
     .await
     .context("Failed to begin environment update transaction")?;
+  // Parent before child: the parent a move or a rename checks the
+  // name against is locked ([PARENT_LOCK]) before this row, the
+  // order a concurrent rename or reparent of that parent takes the
+  // two in (its own row, then this one in its path rewrite), so
+  // the writes queue on the parent instead of deadlocking. A move
+  // locks its destination; a rename in place its current parent,
+  // read unlocked here and checked unchanged under the row lock.
+  let new_parent = match &body.parent {
+    Some(parent) if !parent.0.is_empty() => {
+      Some(lock_active_parent(&mut tx, parent).await?)
+    }
+    _ => None,
+  };
+  let rename_parent = match (&body.parent, &body.name) {
+    (None, Some(_)) => {
+      let parent = sqlx::query_scalar::<_, Option<Uuid>>(
+        "SELECT parent FROM environments WHERE id = $1",
+      )
+      .bind(id)
+      .fetch_optional(&mut *tx)
+      .await
+      .context("Failed to query database for environment")?
+      .flatten();
+      match parent {
+        Some(parent) => {
+          Some((parent, parent_path(&mut tx, parent, true).await?))
+        }
+        None => None,
+      }
+    }
+    _ => None,
+  };
   // Locked for the path rewrite below; any state, like fetch_any:
   // an archived environment stays editable.
   let current = query_dyn(format!(
@@ -738,39 +895,57 @@ pub async fn update_environment(
   .context("Failed to find environment with given parameters.")
   .status_code(StatusCode::NOT_FOUND)??;
 
-  // The parent after the update, and its path: untouched, cleared
-  // to the root (empty string), or moved under another one.
-  let (parent_changed, parent_id, parent_path) = match &body.parent {
-    Some(parent) if parent.0.is_empty() => {
-      (current.parent.is_some(), None, None)
-    }
-    Some(parent) => {
-      let parent = lock_active_parent(&mut tx, parent).await?;
+  let name =
+    body.name.clone().unwrap_or_else(|| current.name.clone());
+  let current_parent =
+    current.parent.as_ref().map(id_uuid).transpose()?;
+  // The parent after the update (id and path): moved under
+  // another one, cleared to the root (empty string), or
+  // untouched.
+  let (parent_changed, parent) = match (new_parent, &body.parent) {
+    (Some(parent), _) => {
       let parent_uuid = id_uuid(&parent.id)?;
-      let changed = current.parent.as_ref() != Some(&parent.id);
+      let changed = current_parent != Some(parent_uuid);
       if changed {
         ensure_no_reparent_cycle(&mut tx, id, parent_uuid).await?;
       }
-      (changed, Some(parent_uuid), Some(parent.path))
+      (changed, Some((parent_uuid, parent.path)))
     }
-    None => (
-      false,
-      current.parent.as_ref().map(id_uuid).transpose()?,
-      parent_path_of(&current),
-    ),
+    (None, Some(_)) => (current_parent.is_some(), None),
+    (None, None) => {
+      if body.name.is_some()
+        && current_parent
+          != rename_parent.as_ref().map(|(parent, _)| *parent)
+      {
+        return Err(
+          mogh_error::Error::from(anyhow!(
+            "Environment '{}' moved concurrently, try again",
+            current.path
+          ))
+          .status_code(StatusCode::CONFLICT),
+        );
+      }
+      match (rename_parent, current_parent) {
+        (Some(parent), _) => (false, Some(parent)),
+        (None, Some(parent)) => (
+          false,
+          Some((parent, parent_path(&mut tx, parent, false).await?)),
+        ),
+        (None, None) => (false, None),
+      }
+    }
   };
-  let name =
-    body.name.clone().unwrap_or_else(|| current.name.clone());
-  let path = join_path(parent_path.as_deref(), &name);
+  let path =
+    join_path(parent.as_ref().map(|(_, path)| path.as_str()), &name);
   if path != current.path
-    && let Some((parent_id, parent_path)) =
-      parent_id.zip(parent_path.as_deref())
+    && let Some((parent_id, parent_path)) = &parent
   {
     ensure_no_secret_folder_collision(
       &mut tx,
-      parent_id,
+      *parent_id,
       parent_path,
       &name,
+      StatusCode::BAD_REQUEST,
     )
     .await?;
   }
@@ -783,7 +958,7 @@ pub async fn update_environment(
       body.encryption_key.as_ref().map(id_uuid).transpose()?,
   });
   if parent_changed {
-    update.set("parent", parent_id);
+    update.set("parent", parent.map(|(id, _)| id));
   }
   update
     .fetch_updated(id, &mut *tx)
@@ -886,6 +1061,43 @@ pub async fn batch_delete_environments(
   Ok(affected)
 }
 
+/// The ids of a batch restore reordered parents first: by depth in
+/// the tree, request order kept among equal depths. A child only
+/// restores under an active parent (see [restore_environment_on]),
+/// so a batch holding both must bring the parent back first,
+/// whichever order the request lists them in. Ids with no
+/// environment sort first, failing the batch as they would
+/// anyway.
+pub async fn parents_first(
+  ids: Vec<EnvironmentId>,
+) -> mogh_error::Result<Vec<EnvironmentId>> {
+  let depths: std::collections::HashMap<Uuid, i32> =
+    sqlx::query_as::<_, (Uuid, i32)>(sqlx::AssertSqlSafe(format!(
+      "{ANCESTOR_CHAINS}
+       SELECT requested, MAX(depth) FROM chain WHERE NOT is_cycle
+       GROUP BY requested"
+    )))
+    .bind(ids_uuid(&ids)?)
+    .fetch_all(pool())
+    .await
+    .context("Failed to query database for environment depths")?
+    .into_iter()
+    .collect();
+  let mut ordered = ids
+    .into_iter()
+    .map(|id| {
+      let depth = id_uuid(&id)
+        .ok()
+        .and_then(|uuid| depths.get(&uuid).copied())
+        .unwrap_or_default();
+      (depth, id)
+    })
+    .collect::<Vec<_>>();
+  // Stable: equal depths keep their request order.
+  ordered.sort_by_key(|(depth, _)| *depth);
+  Ok(ordered.into_iter().map(|(_, id)| id).collect())
+}
+
 /// Restore an archived environment, renaming it with a
 /// ` (restored)` suffix if an active sibling took its name in
 /// the meantime.
@@ -904,10 +1116,11 @@ pub async fn restore_environment(
 }
 
 /// [restore_environment] on a caller-owned transaction: the
-/// row is locked (`FOR UPDATE`), checked to be archived (and its
-/// parent, if any, to be active), renamed if an active sibling
-/// took its name, and un-archived, its subtree's paths following
-/// — nothing commits here. The batch restore runs every id on one
+/// row is locked (`FOR UPDATE`), checked to be archived (its
+/// parent, if any, and its encryption key to be active, see
+/// [ensure_key_active](super::encryption_key::ensure_key_active)),
+/// renamed if an active sibling took its name, and un-archived,
+/// its subtree's paths following — nothing commits here. The batch restore runs every id on one
 /// transaction so a failure rolls back the whole batch.
 pub async fn restore_environment_on(
   tx: &mut Transaction<'_, Postgres>,
@@ -932,6 +1145,12 @@ pub async fn restore_environment_on(
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  // Its key may have been archived after it (409 until restored).
+  super::encryption_key::ensure_key_active(
+    tx,
+    environment.encryption_key.as_ref(),
+  )
+  .await?;
   // An active environment has only active ancestors: the parent
   // comes back first.
   let parent = match &environment.parent {
@@ -965,9 +1184,9 @@ pub async fn restore_environment_on(
       parent_uuid,
       &parent.path,
       &name,
+      StatusCode::CONFLICT,
     )
-    .await
-    .map_err(|e| e.error.status_code(StatusCode::CONFLICT))?;
+    .await?;
   }
   let path = join_path(
     parent.as_ref().map(|parent| parent.path.as_str()),

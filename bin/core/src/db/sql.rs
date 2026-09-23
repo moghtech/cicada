@@ -17,10 +17,22 @@ use uuid::Uuid;
 /// - a unique violation (SQLSTATE 23505) to 409 CONFLICT: the
 ///   name-availability pre-checks race with concurrent writes and
 ///   the (partial) unique indexes enforce this.
+/// - a restrict violation (SQLSTATE 23001) to 400 BAD REQUEST: a
+///   purge of a row an ON DELETE RESTRICT reference still pins (an
+///   encryption key still in use, a key provider a key uses, an
+///   environment with children). The handlers check first; this is
+///   the purge that lost a race with a concurrent write adding the
+///   reference.
 /// - a foreign key violation (SQLSTATE 23503) to 400 BAD REQUEST:
 ///   a request naming the well formed id of a row that does not
 ///   exist (an unknown filesystem in a policy's list) is the
 ///   caller's mistake.
+/// - a deadlock (40P01) or serialization failure (40001) to 409
+///   CONFLICT: two concurrent writes locked the same rows in
+///   opposite orders (eg. crossing environment reparents, each
+///   moving under the other's subtree) and Postgres aborted one.
+///   Its transaction rolled back, and a retry sees the winner's
+///   result.
 ///
 /// Applied centrally by the write dispatcher and the Vault error
 /// conversion (the /auth surface maps its own). Everything else
@@ -53,12 +65,27 @@ pub fn conflict_on_unique_violation(
             db.constraint().unwrap_or("unique constraint")
           ),
         )),
+        Some("23001") => Some((
+          StatusCode::BAD_REQUEST,
+          format!(
+            "The resource is still referenced ({}); delete what \
+            references it first",
+            db.constraint().unwrap_or("foreign key constraint")
+          ),
+        )),
         Some("23503") => Some((
           StatusCode::BAD_REQUEST,
           format!(
             "The request references a resource that does not \
             exist (foreign key constraint: {})",
             db.constraint().unwrap_or("foreign key constraint")
+          ),
+        )),
+        Some("40P01" | "40001") => Some((
+          StatusCode::CONFLICT,
+          String::from(
+            "A concurrent change to the same resources won and \
+            this write was rolled back; retry the request",
           ),
         )),
         _ => None,
@@ -634,7 +661,7 @@ pub fn terms_match(name: &str, terms: &[String]) -> bool {
   terms.iter().all(|term| name.contains(&term.to_lowercase()))
 }
 
-/// [sqlx::query] for SQL assembled with `format!`. sqlx 0.9
+/// [sqlx::query()] for SQL assembled with `format!`. sqlx 0.9
 /// requires explicitly asserting that dynamic SQL is injection
 /// safe: everything cicada interpolates into query strings is a
 /// compile-time constant (table names, column lists), never

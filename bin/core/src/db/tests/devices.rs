@@ -15,7 +15,6 @@ pub(super) async fn devices_suite() {
   use cicada_client::entities::device::DeviceId;
   use mogh_resolver::Resolve as _;
 
-  use crate::api::WriteArgs;
   use crate::api::write::WriteRequest;
   use crate::ws::registry::{self, DeviceConnection, Interest};
 
@@ -80,13 +79,7 @@ pub(super) async fn devices_suite() {
       device,
       command: DeviceCommand::ForceSync {},
     }
-    .resolve(&WriteArgs {
-      client,
-      api_key: None,
-      token: None,
-      device_key: None,
-      ip: TEST_IP,
-    })
+    .resolve(&write_args(client))
     .await
   };
 
@@ -312,14 +305,15 @@ pub(super) async fn devices_suite() {
 
   // Deletes narrow while the row still exists (events are
   // computed pre-resolve).
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("device-events-delete-secret"),
       environment: env.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   assert_eq!(
     crate::ws::events::change_events(&WriteRequest::DeleteSecret(
       cicada_client::api::write::DeleteSecret {
@@ -405,6 +399,9 @@ pub(super) async fn devices_suite() {
     .await
     .is_empty()
   );
+  // Only an archived filesystem restores, so an active one's
+  // restore announces nothing (the archived case is in
+  // ws_policy_change_suite).
   for request in [
     WriteRequest::RestoreFilesystem(
       cicada_client::api::write::RestoreFilesystem {
@@ -419,7 +416,7 @@ pub(super) async fn devices_suite() {
   ] {
     assert_eq!(
       crate::ws::events::change_events(&request).await,
-      vec![ChangeEvent::AllChanged],
+      Vec::new(),
     );
   }
   // An env file write resolves its environment reference like a
@@ -447,7 +444,8 @@ pub(super) async fn devices_suite() {
     .is_empty()
   );
 
-  // Policy changes invalidate everything a device may see.
+  // Policy writes target their events in the resolvers instead
+  // (ws_policy_change_suite).
   assert_eq!(
     crate::ws::events::change_events(&WriteRequest::CreatePolicy(
       CreatePolicy {
@@ -463,7 +461,7 @@ pub(super) async fn devices_suite() {
       }
     ))
     .await,
-    vec![ChangeEvent::AllChanged]
+    Vec::new()
   );
 
   // A request with nothing device-served attached emits nothing.

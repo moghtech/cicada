@@ -4,7 +4,7 @@ use mogh_resolver::Resolve;
 use crate::{
   api::read::ReadArgs,
   db::{
-    query,
+    pool, query,
     sql::{Page, Sort},
   },
   encryption::convert_encryption_key,
@@ -84,6 +84,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
     // Ensure 404 on a bad id rather than empty usage.
     query::encryption_key::get_encryption_key(&self.id.0).await?;
     let (
+      in_use,
       filesystems,
       environments,
       nodes,
@@ -93,7 +94,9 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       filesystem_providers,
       key_providers,
       login_providers,
+      users,
     ) = tokio::try_join!(
+      query::encryption_key::encryption_key_in_use(pool(), &self.id),
       query::encryption_key::list_filesystems_by_encryption_key(
         &self.id
       ),
@@ -117,6 +120,7 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       query::login_provider::list_login_providers_by_encryption_key(
         &self.id
       ),
+      query::user::list_users_by_totp_encryption_key(&self.id),
     )?;
     // The configuration is the super admins' (ListLoginProviders is
     // theirs); an admin sees where the secret rests, nothing else.
@@ -141,6 +145,8 @@ impl Resolve<ReadArgs> for GetEncryptionKeyUsage {
       filesystem_providers,
       key_providers,
       login_providers,
+      users,
+      in_use,
     })
   }
 }

@@ -95,7 +95,7 @@ pub async fn search(
          WHERE archived IS NULL
            AND ($3::uuid[] IS NULL OR id = ANY($3))
            AND (path ILIKE $1 OR path % $2)
-         {RANKING}",
+         {PATH_RANKING}",
       crate::db::query::environment::record_cols("environments")
     ))
     .bind(pattern.clone())
@@ -292,6 +292,14 @@ pub async fn search(
 /// most trigram-similar, name as a deterministic tiebreak.
 const RANKING: &str = "ORDER BY name ILIKE $1 DESC,
    similarity(name, $2) DESC, name
+ LIMIT 5";
+
+/// [RANKING] over environments, which match (and so rank) on the
+/// full path: the exact path first, then paths containing the
+/// keyword (shorter, so nearer the root, above deeper ones), path
+/// as the tiebreak (unique among active environments).
+const PATH_RANKING: &str = "ORDER BY path ILIKE $1 DESC,
+   similarity(path, $2) DESC, path
  LIMIT 5";
 
 /// [RANKING] over the users table, whose name column is `username`.

@@ -1158,22 +1158,24 @@ pub(super) async fn metadata_read_suite() {
   .await
   .unwrap();
 
-  let secret_granted =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret_granted = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("meta-secret-granted"),
       environment: env_granted.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
-  let secret_other =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+    },
+  )
+  .await
+  .unwrap();
+  let secret_other = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("meta-secret-other"),
       environment: env_other.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   let list_secrets = |environments: Vec<EnvironmentId>| ListSecrets {
     environments,
     terms: Vec::new(),
@@ -1552,14 +1554,16 @@ pub(super) async fn api_key_auth_suite() {
   assert!(matches!(client, Client::User(entity) if !entity.enabled));
   assert!(session.is_some());
 
-  // ==== /auth/manage: login sessions only ====
+  // ==== /auth/manage: login sessions, keys for providers ====
 
   // The profile surface (password, 2FA enrollment, minting api
   // keys) authenticates through
-  // `get_user_id_from_request_authentication`: a jwt and nothing
-  // else, so a leaked api key cannot mint replacement credentials
-  // or unenroll 2FA, and a disabled or deleted user's still valid
-  // jwt is a credential failure.
+  // `get_user_id_from_request_authentication`: a session for the
+  // account requests, so a leaked api key cannot mint replacement
+  // credentials or unenroll 2FA (whatever the reauthentication
+  // window), an api key for the provider / issuer management, and
+  // a disabled or deleted user's still valid jwt is a credential
+  // failure.
   {
     use mogh_auth_server::AuthImpl as _;
 
@@ -1600,6 +1604,99 @@ pub(super) async fn api_key_auth_suite() {
       user.id.0,
       "api key"
     );
+    // Inside a request of the auth router (named by the audit
+    // layer, as `scoped` names it here) an api key gets past the
+    // credential check whatever the request: which requests a key
+    // may make is the auth server's call (below).
+    let in_request = |method: &'static str, credentials| {
+      crate::auth::audit::scoped(
+        TEST_IP,
+        method,
+        None,
+        manage(credentials),
+      )
+    };
+    for method in ["CreateApiKey", "CreateTrustedIssuer"] {
+      assert_eq!(
+        in_request(method, auth(&valid.key, secret)).await.unwrap(),
+        user.id.0,
+        "{method}"
+      );
+    }
+    // Through the auth server's own router: an api key is refused
+    // the account requests (minting keys, the password, 2FA) with
+    // 403, whatever `reauthentication_window_seconds` is, and
+    // keeps the requests needing no login.
+    {
+      use axum::{body::Body, extract::ConnectInfo};
+      use tower::ServiceExt as _;
+      let app = axum::Router::new()
+        .nest(
+          "/auth",
+          mogh_auth_server::api::router::<CicadaAuthImpl>().layer(
+            axum::middleware::from_fn(crate::auth::audit::layer),
+          ),
+        )
+        .layer(mogh_server::session::memory_session_layer(
+          crate::config::core_config(),
+        ));
+      let keyed = |path: &str, body: serde_json::Value| {
+        let mut request = axum::http::Request::post(path)
+          .header("content-type", "application/json")
+          .header("x-api-key", &valid.key)
+          .header("x-api-secret", secret)
+          .body(Body::from(body.to_string()))
+          .unwrap();
+        request.extensions_mut().insert(ConnectInfo(
+          std::net::SocketAddr::new(TEST_IP, 12345),
+        ));
+        request
+      };
+      for (method, body) in [
+        ("CreateApiKey", serde_json::json!({ "name": "leaked" })),
+        (
+          "UpdatePassword",
+          serde_json::json!({ "password": "replaced-password" }),
+        ),
+        ("UnenrollTotp", serde_json::json!({})),
+      ] {
+        let response = app
+          .clone()
+          .oneshot(keyed(&format!("/auth/manage/{method}"), body))
+          .await
+          .unwrap();
+        assert_eq!(
+          response.status(),
+          StatusCode::FORBIDDEN,
+          "{method}"
+        );
+      }
+      let response = app
+        .oneshot(keyed(
+          "/auth/manage/GetUserId",
+          serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+      assert_eq!(response.status(), StatusCode::OK, "GetUserId");
+    }
+    // A session is left to the auth server.
+    assert_eq!(
+      in_request(
+        "CreateApiKey",
+        RequestAuthentication::Jwt(jwt.clone())
+      )
+      .await
+      .unwrap(),
+      user.id.0,
+      "session"
+    );
+    // The key is verified first: a wrong secret stays a 401.
+    let err = in_request("CreateApiKey", auth(&valid.key, "wrong"))
+      .await
+      .err()
+      .unwrap();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED, "wrong secret");
     let err = manage(auth(&valid.key, "wrong")).await.err().unwrap();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED, "wrong secret");
     // Device keys never reach the management api.

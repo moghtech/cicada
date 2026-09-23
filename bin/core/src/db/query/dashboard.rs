@@ -400,9 +400,12 @@ async fn activity_environments(
   top: i64,
 ) -> mogh_error::Result<Vec<ResourceActivity>> {
   // Environment records carry the id when addressed by id, else
-  // their path is matched against the active environments; the
-  // interpolated file reads carry the environment ids on the
-  // node record (unresolved paths are NULL elements, skipped).
+  // their path is matched against the active environments; every
+  // other environment a record concerns is in its
+  // target_environments (a secret's environment, an interpolated
+  // read's environments and their ancestors, an inheriting
+  // export's ancestors; unresolved paths are NULL elements,
+  // skipped).
   query_dyn(format!(
     "WITH hits AS (
       SELECT COALESCE(l.target_id, e.id) AS id,

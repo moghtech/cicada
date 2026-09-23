@@ -15,7 +15,7 @@ use cicada_client::{
   api::read::{FindNode, FindNodeWithPath},
   entities::{
     ClientType,
-    environment::EnvironmentId,
+    environment::{EnvironmentId, EnvironmentRecord},
     log::{LogOperation, LogTargetKind},
     node::NodeKind,
     typeid::ResourceId,
@@ -27,7 +27,9 @@ use crate::{
   auth::middleware::Client,
   config::core_config,
   db::query::{
-    environment::resolve_environment_paths,
+    environment::{
+      expand_with_ancestors, normalize_path, resolve_environment_refs,
+    },
     log::{
       AuditEnvironment, CreateLogQuery, create_log, node_audit_info,
       prune_logs_before, secret_audit_info, target_archived,
@@ -109,9 +111,10 @@ pub struct AuditTarget {
   /// filesystem target filter surfaces them. Filled by enrichment
   /// for id referenced nodes.
   filesystem: Option<Uuid>,
-  /// The environments an interpolated file read applied, by name
-  /// as the request gave them (in order). Resolved to ids by
-  /// enrichment; see [AuditTarget::interpolating].
+  /// The environments an interpolated file read applied, by
+  /// reference (id or path) as the request gave them (in order).
+  /// Resolved to ids and paths by enrichment; see
+  /// [AuditTarget::interpolating].
   environments: Vec<String>,
   /// The environment a secret target belongs to, by id, when the
   /// request names it (see [AuditTarget::in_environment]);
@@ -121,6 +124,10 @@ pub struct AuditTarget {
   /// [environments](Self::environments) / [environment](Self::environment)
   /// resolved, set by enrichment.
   resolved_environments: Vec<AuditEnvironment>,
+  /// The read served what the environments it references inherit
+  /// (see [AuditTarget::inheriting]): enrichment records their
+  /// ancestors too.
+  inherits: bool,
 }
 
 impl AuditTarget {
@@ -140,6 +147,7 @@ impl AuditTarget {
       environments: Vec::new(),
       environment: None,
       resolved_environments: Vec::new(),
+      inherits: false,
     })
   }
 
@@ -175,6 +183,7 @@ impl AuditTarget {
       environments: Vec::new(),
       environment: None,
       resolved_environments: Vec::new(),
+      inherits: false,
     })
   }
 
@@ -194,6 +203,7 @@ impl AuditTarget {
       environments: Vec::new(),
       environment: None,
       resolved_environments: Vec::new(),
+      inherits: false,
     })
   }
 
@@ -220,6 +230,7 @@ impl AuditTarget {
         environments: Vec::new(),
         environment: None,
         resolved_environments: Vec::new(),
+        inherits: false,
       }
       .interpolating(interpolated, &environments),
     )
@@ -228,8 +239,10 @@ impl AuditTarget {
   /// Records the environments a file read interpolates into the
   /// contents (the node reads' `interpolated` + `environments`
   /// parameters), so the trail shows whose secrets a read
-  /// revealed. Without `interpolated` the server ignores the
-  /// list, and so does the record.
+  /// revealed: the requested ones and, since interpolation expands
+  /// each to its ancestor chain, the ancestors they inherit (see
+  /// [AuditTarget::inheriting]). Without `interpolated` the server
+  /// ignores the list, and so does the record.
   pub fn interpolating(
     mut self,
     interpolated: bool,
@@ -237,7 +250,23 @@ impl AuditTarget {
   ) -> AuditTarget {
     if interpolated {
       self.environments = environments.to_vec();
+      self.inherits = true;
     }
+    self
+  }
+
+  /// Marks a read serving what the environments it references
+  /// inherit from their ancestors: an environment export without
+  /// `local_only` or a Vault map read (on an Environment target,
+  /// referenced by id or path), and an interpolated file read (see
+  /// [AuditTarget::interpolating]). Enrichment then records the
+  /// ancestors among the record's environments, root first ahead
+  /// of the environment inheriting them, so filtering by a parent
+  /// surfaces its descendants' reads of what it holds. An
+  /// Environment target keeps itself as the target (resolving a
+  /// path reference to its id) and records only its ancestors.
+  pub fn inheriting(mut self, inherits: bool) -> AuditTarget {
+    self.inherits = inherits;
     self
   }
 
@@ -422,7 +451,7 @@ pub fn record_actor(
     name: actor_name,
   } = actor;
   let method = method.to_string();
-  let error = error.map(|e| format!("{:#}", e.error));
+  let error = error.map(|e| crate::api::error_text(&e.error));
 
   tokio::spawn(async move {
     let actor_name = match actor_name {
@@ -536,9 +565,14 @@ async fn actor_name_of(kind: ClientType, id: Uuid) -> String {
 /// creates — which the ListLogs target filter matches. So filtering
 /// by a filesystem surfaces the operations on its nodes without
 /// extra rows. The environments which an interpolated read applied
-/// resolve from the request's names to ids (the same active-only
-/// lookup the read itself used), keeping the names as snapshots. A
-/// name which no active environment has stays name-only.
+/// resolve from the request's references (ids or paths) to ids
+/// (the same active-only lookup the read itself used), their
+/// paths kept as name snapshots, and expand to the ancestors the
+/// read inherited through, like the read itself (see
+/// [AuditTarget::inheriting]; an inheriting environment export
+/// records its environment's ancestors the same way). A reference
+/// which no active environment has stays name-only, named as the
+/// request gave it.
 ///
 /// Returns None when the request read a folder. Folder reads carry
 /// no file contents and are not recorded at all.
@@ -678,33 +712,81 @@ pub(crate) async fn enrich(
     if target.environments.is_empty() {
       continue;
     }
-    let by_name =
-      match resolve_environment_paths(&target.environments).await {
-        Ok(environments) => environments
-          .into_iter()
-          .filter_map(|environment| {
-            let id = environment.id.to_u128().ok()?;
-            Some((environment.path, Uuid::from_u128(id)))
-          })
-          .collect::<HashMap<_, _>>(),
-        // Still worth the record: the names alone say which
-        // environments the read applied.
-        Err(e) => {
-          error!(
-            "Failed to enrich audit log target environments: {:#}",
-            e.error
-          );
-          HashMap::new()
-        }
-      };
-    target.resolved_environments =
-      std::mem::take(&mut target.environments)
-        .into_iter()
-        .map(|name| AuditEnvironment {
-          id: by_name.get(&name).copied(),
-          name,
-        })
-        .collect();
+    // Resolved the way the request itself resolved them (by id or
+    // path), and named by the path each resolved to (so one
+    // referenced by id still reads by path once purged), else as
+    // the request gave it, normalized like the lookup (surrounding
+    // `/` dropped).
+    let references = std::mem::take(&mut target.environments);
+    let resolved = match resolve_environment_refs(&references).await {
+      Ok(resolved) => resolved,
+      // Still worth the record: the names alone say which
+      // environments the read applied.
+      Err(e) => {
+        error!(
+          "Failed to enrich audit log target environments: {:#}",
+          e.error
+        );
+        vec![None; references.len()]
+      }
+    };
+    target.resolved_environments = if target.inherits {
+      with_ancestors(&references, resolved).await
+    } else {
+      as_given(&references, resolved)
+    };
+  }
+  // An environment export (or Vault map read) serving what the
+  // environment inherits records the ancestors it read through
+  // beside the environment itself, which stays the target: by id,
+  // a path reference resolved to it (so the environment's own
+  // trail, filtered by id, finds the read). One no active
+  // environment has keeps the reference alone (the request failed
+  // on it anyway).
+  for target in &mut targets {
+    if target.kind != LogTargetKind::Environment || !target.inherits {
+      continue;
+    }
+    let reference = match (target.id, &target.name) {
+      (Some(id), _) => EnvironmentId::from_u128(id.as_u128()).0,
+      (None, Some(path)) => path.clone(),
+      (None, None) => continue,
+    };
+    let environment = match resolve_environment_refs(
+      std::slice::from_ref(&reference),
+    )
+    .await
+    {
+      Ok(mut resolved) => resolved.pop().flatten(),
+      Err(e) => {
+        error!(
+          "Failed to resolve audit log target environment: {:#}",
+          e.error
+        );
+        None
+      }
+    };
+    let Some(environment) = environment else {
+      continue;
+    };
+    if target.id.is_none() {
+      target.id = environment.id.to_u128().ok().map(Uuid::from_u128);
+      target.name = Some(environment.path.clone());
+    }
+    match expand_with_ancestors(std::slice::from_ref(&environment.id))
+      .await
+    {
+      Ok(chain) => target.resolved_environments.extend(
+        chain
+          .iter()
+          .filter(|ancestor| ancestor.id != environment.id)
+          .map(audit_environment),
+      ),
+      Err(e) => error!(
+        "Failed to enrich audit log target ancestors: {:#}",
+        e.error
+      ),
+    }
   }
   // An environment the request named by id (a secret create, or a
   // FindSecret by id) gets its name snapshot. One that does not
@@ -731,4 +813,97 @@ pub(crate) async fn enrich(
     }
   }
   Some(targets)
+}
+
+/// A resolved environment as recorded: its id and its path as the
+/// name snapshot.
+fn audit_environment(
+  environment: &EnvironmentRecord,
+) -> AuditEnvironment {
+  AuditEnvironment {
+    id: environment.id.to_u128().ok().map(Uuid::from_u128),
+    name: environment.path.clone(),
+  }
+}
+
+/// The references as the request gave them, one entry each: the
+/// resolved ones by id and path, the others name-only, normalized
+/// like the lookup (surrounding `/` dropped).
+fn as_given(
+  references: &[String],
+  resolved: Vec<Option<EnvironmentRecord>>,
+) -> Vec<AuditEnvironment> {
+  references
+    .iter()
+    .zip(resolved)
+    .map(|(reference, environment)| match environment {
+      Some(environment) => audit_environment(&environment),
+      None => unresolved_environment(reference),
+    })
+    .collect()
+}
+
+/// A reference no active environment has: name-only, as the
+/// request gave it, normalized like the lookup (surrounding `/`
+/// dropped).
+fn unresolved_environment(reference: &str) -> AuditEnvironment {
+  AuditEnvironment {
+    id: None,
+    name: normalize_path(reference).to_string(),
+  }
+}
+
+/// The environments an interpolated read applied, expanded the
+/// way the read expanded them (see
+/// [expand_with_ancestors]): walking the request in order, each
+/// resolved environment's ancestors not yet recorded (root first),
+/// then the environment itself unless already recorded. A
+/// reference no active environment has stays name-only in its
+/// place. `app/prod, nope` records `app, app/prod, nope`. Falls
+/// back to the references alone when the expansion fails.
+async fn with_ancestors(
+  references: &[String],
+  resolved: Vec<Option<EnvironmentRecord>>,
+) -> Vec<AuditEnvironment> {
+  let requested = resolved
+    .iter()
+    .flatten()
+    .map(|environment| environment.id.clone())
+    .collect::<Vec<_>>();
+  let expanded = match expand_with_ancestors(&requested).await {
+    Ok(expanded) => expanded,
+    Err(e) => {
+      error!(
+        "Failed to enrich audit log target ancestors: {:#}",
+        e.error
+      );
+      return as_given(references, resolved);
+    }
+  };
+  let position = expanded
+    .iter()
+    .enumerate()
+    .map(|(at, environment)| (environment.id.0.as_str(), at))
+    .collect::<HashMap<_, _>>();
+  // The expansion lists each requested environment's new
+  // ancestors right before it, so the slice up to it is exactly
+  // what it adds (empty once recorded already).
+  let mut next = 0;
+  let mut recorded = Vec::with_capacity(expanded.len());
+  for (reference, environment) in references.iter().zip(&resolved) {
+    match environment {
+      Some(environment) => {
+        if let Some(&at) = position.get(environment.id.0.as_str())
+          && at >= next
+        {
+          recorded.extend(
+            expanded[next..=at].iter().map(audit_environment),
+          );
+          next = at + 1;
+        }
+      }
+      None => recorded.push(unresolved_environment(reference)),
+    }
+  }
+  recorded
 }

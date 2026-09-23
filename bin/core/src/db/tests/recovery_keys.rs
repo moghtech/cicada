@@ -24,7 +24,7 @@ pub(super) async fn device_key_expiry_suite() {
   use mogh_auth_server::RequestAuthentication;
   use mogh_resolver::Resolve as _;
 
-  use crate::api::{ReadArgs, WriteArgs};
+  use crate::api::ReadArgs;
   use crate::auth::middleware::{
     Client, DeviceSession, get_client_from_auth,
   };
@@ -220,13 +220,6 @@ pub(super) async fn device_key_expiry_suite() {
 
   // ==== onboarding keys hand theirs down ====
 
-  let write_args = |client: Client| WriteArgs {
-    client,
-    ip: TEST_IP,
-    api_key: None,
-    token: None,
-    device_key: None,
-  };
   let create_key = |max_age: u64| CreateOnboardingKey {
     name: String::from("expiry-onboarding"),
     private_key: None,
@@ -316,27 +309,13 @@ pub(super) async fn recovery_keys_suite() {
   use mogh_auth_server::RequestAuthentication;
   use mogh_resolver::Resolve as _;
 
-  use crate::api::{
-    ReadArgs, WriteArgs, read::ReadRequest, write::WriteRequest,
-  };
+  use crate::api::{read::ReadRequest, write::WriteRequest};
   use crate::auth::middleware::{Client, get_client_from_auth};
   use crate::db::sql::conflict_on_unique_violation;
   use crate::ws::registry::{self, DeviceConnection, Interest};
 
   let admin = user_client("recovery-admin", true, Vec::new()).await;
   let user = user_client("recovery-user", false, Vec::new()).await;
-  let write_args = |client: Client| WriteArgs {
-    client,
-    ip: TEST_IP,
-    api_key: None,
-    token: None,
-    device_key: None,
-  };
-  let read_args = |client: Client| ReadArgs {
-    client,
-    token: None,
-    device_key: None,
-  };
   let create_device = |name: &str, keys: &[&str]| {
     query::device::create_device(CreateDevice {
       name: String::from(name),

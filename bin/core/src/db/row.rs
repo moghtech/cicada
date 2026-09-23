@@ -80,8 +80,9 @@ fn get_opt_ts(
 }
 
 /// Read a four-column encrypted envelope by its column prefix
-/// (`data` for entity data, `credential` for inline credentials),
-/// if set (all-or-none enforced by CHECK constraints).
+/// (`data` for entity data, `credential` for inline credentials,
+/// `totp` for a user's TOTP secret), if set (all-or-none enforced
+/// by CHECK constraints).
 pub fn opt_envelope(
   r: &PgRow,
   prefix: &str,
@@ -129,7 +130,12 @@ pub fn user_record(r: &PgRow) -> mogh_error::Result<UserRecord> {
     enabled: r.try_get("enabled")?,
     password: r.try_get("password")?,
     passkey: r.try_get::<Option<serde_json::Value>, _>("passkey")?,
-    totp_secret: r.try_get("totp_secret")?,
+    totp_encryption_key: get_opt_id::<EncryptionKeyId>(
+      r,
+      "totp_encryption_key",
+    )?,
+    totp_secret: opt_envelope(r, "totp")?,
+    totp_recovery_codes: r.try_get("totp_recovery_codes")?,
     external_skip_2fa: r.try_get("external_skip_2fa")?,
     groups: r.try_get("groups")?,
     admin: r.try_get("admin")?,

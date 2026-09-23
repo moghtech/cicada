@@ -35,17 +35,22 @@ pub(super) async fn nodes_suite()
   assert_eq!(file.parent, folder.inode);
 
   // Duplicate name under the same parent is rejected
-  query::node::create_node(query::node::CreateNodeQuery {
-    filesystem: fs.id.clone(),
-    parent: folder.inode,
-    name: String::from("file.txt"),
-    kind: NodeKind::File,
-    perm: None,
-    checkpointing: None,
-    interpolation: None,
-  })
-  .await
-  .expect_err("duplicate (filesystem, parent, name) should fail");
+  let duplicate =
+    query::node::create_node(query::node::CreateNodeQuery {
+      filesystem: fs.id.clone(),
+      parent: folder.inode,
+      name: String::from("file.txt"),
+      kind: NodeKind::File,
+      perm: None,
+      checkpointing: None,
+      interpolation: None,
+    })
+    .await
+    .expect_err("duplicate (filesystem, parent, name) should fail");
+  assert_eq!(
+    crate::db::sql::conflict_on_unique_violation(duplicate).status,
+    mogh_error::StatusCode::CONFLICT
+  );
 
   // Path walk
   let by_path = query::node::find_node_with_path(
@@ -353,7 +358,9 @@ pub(super) async fn node_writes_suite() {
     UpdateFilesystem, UpdateNode, UpdateNodeData,
     UpdateNodeDataBytes,
   };
-  use cicada_client::entities::filesystem::FilesystemId;
+  use cicada_client::entities::{
+    CheckpointingMode, filesystem::FilesystemId,
+  };
   use mogh_resolver::Resolve as _;
 
   use crate::{
@@ -366,20 +373,7 @@ pub(super) async fn node_writes_suite() {
   let user =
     write_args(user_client("copy-user", false, Vec::new()).await);
   let key = seeded_memory_key("copy-key", 61).await;
-  let fs = query::filesystem::create_filesystem(
-    cicada_client::api::write::CreateFilesystem {
-      name: String::from("copy-fs"),
-      checkpointing: None,
-      interpolation: None,
-      encryption_key: Some(key.id.clone()),
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
-    },
-  )
-  .await
-  .unwrap();
+  let fs = keyed_filesystem("copy-fs", &key.id).await;
   let docs = node(&fs.id, 1, "docs", NodeKind::Folder).await;
   let a = node(&fs.id, docs.inode, "a.txt", NodeKind::File).await;
   let sub = node(&fs.id, docs.inode, "sub", NodeKind::Folder).await;
@@ -531,19 +525,8 @@ pub(super) async fn node_writes_suite() {
   // normalized away).
   let bad_names = ["", "   ", ".", "..", "a/b", "x\0y"];
   for name in bad_names {
-    let err = CreateFilesystem {
-      name: String::from(name),
-      checkpointing: None,
-      interpolation: None,
-      encryption_key: None,
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
-    }
-    .resolve(&admin)
-    .await
-    .unwrap_err();
+    let err =
+      filesystem_body(name).resolve(&admin).await.unwrap_err();
     assert_eq!(
       err.status,
       StatusCode::BAD_REQUEST,
@@ -623,6 +606,65 @@ pub(super) async fn node_writes_suite() {
   .await
   .unwrap();
   assert_eq!(trimmed.name, "spaced.txt");
+
+  // ==== CreateNode's default checkpoint ====
+
+  // Without `checkpoint`, the new file's own checkpointing mode
+  // decides whether its contents are recorded, `Inherit` taking
+  // the filesystem's, like UpdateNodeData on an existing file.
+  let quiet_fs =
+    query::filesystem::create_filesystem(CreateFilesystem {
+      checkpointing: Some(CheckpointingMode::Disabled),
+      encryption_key: Some(key.id.clone()),
+      ..filesystem_body("ckpt-quiet-fs")
+    })
+    .await
+    .unwrap();
+  for (filesystem, name, checkpointing, recorded) in [
+    (&fs.id, "ckpt-inherit.txt", None, true),
+    (
+      &fs.id,
+      "ckpt-disabled.txt",
+      Some(CheckpointingMode::Disabled),
+      false,
+    ),
+    (&quiet_fs.id, "ckpt-inherit.txt", None, false),
+    (
+      &quiet_fs.id,
+      "ckpt-inherit-explicit.txt",
+      Some(CheckpointingMode::Inherit),
+      false,
+    ),
+    (
+      &quiet_fs.id,
+      "ckpt-enabled.txt",
+      Some(CheckpointingMode::Enabled),
+      true,
+    ),
+  ] {
+    let file = CreateNode {
+      filesystem: filesystem.clone(),
+      parent: 1,
+      name: String::from(name),
+      kind: NodeKind::File,
+      checkpointing,
+      data: Some(String::from("contents")),
+      ..Default::default()
+    }
+    .resolve(&admin)
+    .await
+    .unwrap();
+    let (version, _) = query::checkpoint::current_version(
+      &CheckpointTarget::Node(file.id.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+      version,
+      i32::from(recorded),
+      "{name} ({checkpointing:?})"
+    );
+  }
 
   // ==== only files hold data ====
 
@@ -805,6 +847,110 @@ pub(super) async fn node_writes_suite() {
     .await
     .unwrap();
 
+  // ==== a created file is never visible without its data ====
+
+  // CreateNode and CopyNode insert the row with its data (and
+  // checkpoint) in one transaction. Holding the key's row lock
+  // stalls the write at the data's foreign key check (its
+  // `FOR KEY SHARE` waits on the `FOR UPDATE`); a reader looking
+  // meanwhile must find no row at all. A create committing the row
+  // first and writing the data second shows the row without data.
+  async fn write_while_key_locked<T>(
+    key: &cicada_client::entities::encryption_key::EncryptionKeyId,
+    fs: &FilesystemId,
+    name: &str,
+    write: impl std::future::Future<Output = T>,
+  ) -> (T, Option<bool>) {
+    let mut blocker = crate::db::pool().begin().await.unwrap();
+    sqlx::query(
+      "SELECT 1 FROM encryption_keys WHERE id = $1 FOR UPDATE",
+    )
+    .bind(crate::db::sql::id_uuid(key).unwrap())
+    .execute(&mut *blocker)
+    .await
+    .unwrap();
+    let fs = crate::db::sql::id_uuid(fs).unwrap();
+    let name = name.to_string();
+    let observe = async move {
+      let mut waiting = false;
+      for _ in 0..250 {
+        waiting = sqlx::query_scalar::<_, bool>(
+          "SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+           WHERE datname = current_database()
+             AND wait_event_type = 'Lock')",
+        )
+        .fetch_one(crate::db::pool())
+        .await
+        .unwrap();
+        if waiting {
+          break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20))
+          .await;
+      }
+      assert!(waiting, "the write never waited on the key's lock");
+      // Some(false): the row without its data.
+      let seen = sqlx::query_scalar::<_, bool>(
+        "SELECT data_data IS NOT NULL FROM nodes
+         WHERE filesystem = $1 AND name = $2 AND archived IS NULL",
+      )
+      .bind(fs)
+      .bind(name)
+      .fetch_optional(crate::db::pool())
+      .await
+      .unwrap();
+      blocker.rollback().await.unwrap();
+      seen
+    };
+    tokio::join!(write, observe)
+  }
+  let (created, seen) = write_while_key_locked(
+    &key.id,
+    &fs.id,
+    "atomic.txt",
+    CreateNode {
+      filesystem: fs.id.clone(),
+      parent: 1,
+      name: String::from("atomic.txt"),
+      kind: NodeKind::File,
+      data: Some(String::from("all at once")),
+      ..Default::default()
+    }
+    .resolve(&admin),
+  )
+  .await;
+  assert_eq!(seen, None, "the file was visible before its data");
+  let created = created.unwrap();
+  assert_eq!(created.data.as_deref(), Some("all at once"));
+  assert_eq!(
+    query::node::get_node(&created.id.0).await.unwrap().size,
+    "all at once".len() as u64
+  );
+  assert_eq!(
+    query::checkpoint::current_version(&CheckpointTarget::Node(
+      created.id.clone()
+    ))
+    .await
+    .unwrap()
+    .0,
+    1
+  );
+  let (copied, seen) = write_while_key_locked(
+    &key.id,
+    &fs.id,
+    "atomic-copy.txt",
+    CopyNode {
+      id: created.id.clone(),
+      name: String::from("atomic-copy.txt"),
+      parent: None,
+    }
+    .resolve(&admin),
+  )
+  .await;
+  assert_eq!(seen, None, "the copy was visible before its data");
+  assert_eq!(copied.unwrap().data.as_deref(), Some("all at once"));
+
+  purge_fs(&quiet_fs.id).await;
   purge_fs(&fs.id).await;
   purge_key(&key.id).await;
 }
@@ -836,14 +982,9 @@ pub(super) async fn node_size_suite() {
   let key = seeded_memory_key("size-key", 62).await;
   let fs = query::filesystem::create_filesystem(
     cicada_client::api::write::CreateFilesystem {
-      name: String::from("size-fs"),
-      checkpointing: None,
       interpolation: Some(InterpolationMode::Brackets),
       encryption_key: Some(key.id.clone()),
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
+      ..filesystem_body("size-fs")
     },
   )
   .await
@@ -1031,14 +1172,15 @@ pub(super) async fn node_size_suite() {
   // FindNodeMetadata: the stored size, no contents; with
   // interpolation, the size of the interpolated contents.
   let env = environment("size-env").await;
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("size-secret"),
       environment: env.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   let value = encrypt_data(&key.id.0, b"0123456789", &secret.id.0)
     .await
     .unwrap();

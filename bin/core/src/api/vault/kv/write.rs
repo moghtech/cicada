@@ -1,0 +1,255 @@
+//! KV writes (`POST / PUT / PATCH data/`): create / update of the
+//! addressed environment's own secret, check-and-set included.
+
+use std::{
+  net::IpAddr,
+  sync::{Arc, LazyLock},
+};
+
+use axum::response::Response;
+use cicada_client::{
+  api::write::{CreateSecret, UpdateSecretData},
+  entities::{
+    environment::{EnvironmentId, EnvironmentRecord},
+    log::{LogOperation, LogTargetKind},
+  },
+};
+use dashmap::DashMap;
+use mogh_resolver::Resolve as _;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{
+  api::audit::{self, AuditTarget},
+  auth::middleware::Client,
+  db::query,
+  permission::SecretAccess,
+  secret_providers::DEFAULT_VAULT_FIELD,
+};
+
+use super::{
+  super::{VaultError, respond},
+  chain, permit, publish_environment_changed, target, ts,
+  version_metadata, write_args,
+};
+
+/// The per secret locks serializing the writes, see [write_guard].
+static WRITE_LOCKS: LazyLock<
+  DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+> = LazyLock::new(Default::default);
+
+/// Hold the (environment, name) lock for the whole of a write,
+/// from the lookup of the current secret through the create /
+/// update. KV v2 writes are upserts: two unlocked first writes of
+/// a name would both find nothing and both create, the loser
+/// failing on the unique index with a 409 where Vault takes both
+/// (last write wins). And `cas` is a compare-and-set, so the
+/// version check and the write that follows it must not interleave
+/// with another writer of the same secret: two `cas=0` creates
+/// would otherwise both pass the check.
+///
+/// Done in process, HA blocker: a Vault client talks to one
+/// Core, and the alternative (a database advisory lock) would buy
+/// cross-instance ordering that the rest of this surface does not
+/// promise either. With two Core instances each serializes its own
+/// writers, and a lost race still fails on the unique index (409)
+/// for a create, or with the next version for an update.
+async fn write_guard(
+  environment: &EnvironmentId,
+  name: &str,
+) -> WriteGuard {
+  let key = format!("{}/{name}", environment.0);
+  let lock = WRITE_LOCKS.entry(key.clone()).or_default().clone();
+  WriteGuard {
+    key,
+    guard: Some(lock.lock_owned().await),
+  }
+}
+
+/// The [write_guard] lock, released on drop — along with its table
+/// entry when nothing else holds the lock. The keys come from user
+/// supplied names: the table must not grow with every secret ever
+/// written.
+struct WriteGuard {
+  key: String,
+  guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for WriteGuard {
+  fn drop(&mut self) {
+    // The guard owns an Arc of the lock: drop it first, so one
+    // reference left means the table holds the only one (a waiter
+    // holds its own clone, and takes it under the same shard lock
+    // this removal takes).
+    drop(self.guard.take());
+    WRITE_LOCKS
+      .remove_if(&self.key, |_, lock| Arc::strong_count(lock) == 1);
+  }
+}
+
+#[derive(Deserialize)]
+struct WriteBody {
+  data: Option<serde_json::Map<String, Value>>,
+  options: Option<WriteOptions>,
+}
+
+#[derive(Deserialize)]
+struct WriteOptions {
+  cas: Option<i64>,
+}
+
+/// A KV write maps onto create / update of the (environment, name)
+/// secret. Cicada secrets hold a single value, so the payload must
+/// be a map of exactly one entry, canonically `{"value": ...}`;
+/// non-string values are stored as compact JSON.
+pub(super) async fn write_secret(
+  client: Client,
+  access: &SecretAccess,
+  ip: IpAddr,
+  environment: &EnvironmentRecord,
+  name: String,
+  body: &[u8],
+) -> Result<Response, VaultError> {
+  let body: WriteBody =
+    serde_json::from_slice(body).map_err(|_| {
+      VaultError::bad_request("unable to parse request body")
+    })?;
+  let Some(data) = body.data else {
+    return Err(VaultError::bad_request("no data provided"));
+  };
+  // Exactly one entry: taking `value` out of a larger map would
+  // drop the other fields while answering 200.
+  let mut entries = data.into_iter();
+  let (Some((_, value)), None) = (entries.next(), entries.next())
+  else {
+    return Err(VaultError::bad_request(format!(
+      "cicada secrets hold a single value: send \
+       {{\"data\": {{\"{DEFAULT_VAULT_FIELD}\": ...}}}} or a \
+       single entry map",
+    )));
+  };
+  let value = match value {
+    Value::String(value) => value,
+    value => value.to_string(),
+  };
+
+  // Writes land on the addressed environment itself, never on an
+  // ancestor holding the name: writing an inherited name creates
+  // the child's own override.
+  permit(access, &environment.id, true).map_err(VaultError::from)?;
+
+  // Every write holds the secret's lock from the lookup through
+  // the write, so no other writer of the same secret can slip
+  // between them (see [write_guard]).
+  let _write_guard = write_guard(&environment.id, &name).await;
+
+  let current =
+    query::secret::find_active_secret(&environment.id, &name).await?;
+
+  if let Some(cas) = body.options.and_then(|options| options.cas) {
+    // The version the path reads and reports: the environment's
+    // own secret's, else the one it sees up the tree (an inherited
+    // active one, or its own soft deleted one; an ancestor's soft
+    // deleted one is not inherited), 0 only when there is none —
+    // so `cas=0` (create only) is refused on a path that reads as
+    // existing.
+    let current_version = match &current {
+      Some(secret) => {
+        query::checkpoint::current_version(&target(&secret.id))
+          .await?
+          .0
+      }
+      None => match query::secret::find_secret_any_in_chain(
+        &chain(environment).await?,
+        &name,
+      )
+      .await?
+      {
+        Some(secret) => {
+          query::checkpoint::current_version(&target(&secret.id))
+            .await?
+            .0
+        }
+        None => 0,
+      },
+    };
+    if cas != current_version as i64 {
+      return Err(VaultError::bad_request(
+        "check-and-set parameter did not match the current version",
+      ));
+    }
+  }
+
+  let secret_id = match current {
+    // No secret of its own (an inherited name creates the
+    // environment's override, a soft deleted one a new secret):
+    // its versions start at 1.
+    None => {
+      let res = CreateSecret {
+        name: name.clone(),
+        environment: environment.id.clone(),
+        description: String::new(),
+        data: Some(value),
+        checkpoint_name: None,
+        checkpoint_description: None,
+      }
+      .resolve(&write_args(&client, ip))
+      .await;
+      // Target the created id when the create succeeded, like the
+      // native dispatch lifting created ids, so the log links to
+      // the secret; a failed create only has the name, in the
+      // addressed environment like the native CreateSecret.
+      audit::record(
+        LogOperation::Create,
+        "VaultKvWrite",
+        &client,
+        ip,
+        match res.as_ref().ok() {
+          Some(secret) => {
+            AuditTarget::id(LogTargetKind::Secret, &secret.id)
+          }
+          None => AuditTarget::name(LogTargetKind::Secret, &name)
+            .map(|target| target.in_environment(&environment.id)),
+        }
+        .into_iter()
+        .collect(),
+        res.as_ref().err(),
+      );
+      res?.id
+    }
+    Some(secret) => {
+      let secret_id = secret.id.clone();
+      let res = UpdateSecretData {
+        id: secret.id,
+        data: value,
+        checkpoint_name: None,
+        checkpoint_description: None,
+      }
+      .resolve(&write_args(&client, ip))
+      .await;
+      // The target id is known before the call: record it whether
+      // or not the update succeeded.
+      audit::record(
+        LogOperation::Update,
+        "VaultKvWrite",
+        &client,
+        ip,
+        AuditTarget::id(LogTargetKind::Secret, &secret_id)
+          .into_iter()
+          .collect(),
+        res.as_ref().err(),
+      );
+      res?.id
+    }
+  };
+
+  publish_environment_changed(environment.id.clone());
+
+  let (version, created_at) =
+    query::checkpoint::current_version(&target(&secret_id)).await?;
+  Ok(respond(version_metadata(
+    version,
+    created_at.as_ref().map(ts).unwrap_or_default(),
+    String::new(),
+  )))
+}

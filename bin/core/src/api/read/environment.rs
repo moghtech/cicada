@@ -2,9 +2,7 @@ use cicada_client::api::read::{
   GetEnvironment, ListArchivedEnvironments, ListEnvironments,
 };
 use cicada_client::entities::environment::ArchivedEnvironmentListItem;
-use mogh_error::{
-  AddStatusCodeError as _, StatusCode, anyhow::anyhow,
-};
+use mogh_error::StatusCode;
 use mogh_resolver::Resolve;
 
 use crate::{
@@ -13,7 +11,9 @@ use crate::{
     query,
     sql::{Page, Sort, id_uuid, ids_uuid},
   },
-  permission::{SecretAccess, client_secret_access},
+  permission::{
+    SecretAccess, client_secret_access, readable_environment,
+  },
 };
 
 impl Resolve<ReadArgs> for ListEnvironments {
@@ -83,17 +83,13 @@ impl Resolve<ReadArgs> for GetEnvironment {
     ReadArgs { client, .. }: &ReadArgs,
   ) -> Result<Self::Response, Self::Error> {
     let access = client_secret_access(client).await?;
-    let mut environment =
-      query::environment::get_environment(&self.environment).await?;
     // An environment the client is not granted is FORBIDDEN, like
     // its secrets are: the record (name, description, key) is
-    // only served to clients that may read in it.
-    if !access.can_read(&environment.id) {
-      return Err(
-        anyhow!("Permission denied")
-          .status_code(StatusCode::FORBIDDEN),
-      );
-    }
+    // only served to clients that may read in it. To a scoped
+    // client, one that does not exist is the same FORBIDDEN (bar
+    // an id it is granted, see SecretAccess::hides_missing).
+    let mut environment =
+      readable_environment(&access, &self.environment).await?;
     environment.read = true;
     environment.write = access.can_write(&environment.id);
     Ok(environment)

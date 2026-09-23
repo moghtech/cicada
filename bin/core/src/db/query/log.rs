@@ -170,10 +170,14 @@ pub struct CreateLogQuery {
   /// matches it, so filtering by a filesystem surfaces the
   /// operations on its nodes.
   pub target_filesystem: Option<Uuid>,
-  /// The environments an interpolated file read applied, in
-  /// request order. Empty for everything else (stored as NULL, so
-  /// the read dedupe treats all uninterpolated reads alike). The
-  /// `targets` filter matches the ids.
+  /// The environments the record concerns: a secret target's
+  /// environment; an interpolated file read's environments,
+  /// expanded to the ancestors they inherit (root first) in the
+  /// order the read applied them; an inheriting environment
+  /// export's or Vault map read's ancestors. Empty for everything
+  /// else (stored as NULL, so the read dedupe treats all
+  /// uninterpolated reads alike). The `targets` filter matches the
+  /// ids.
   pub target_environments: Vec<AuditEnvironment>,
   pub error: Option<String>,
   /// Skips the read dedupe window (the `audit_read_dedupe_disabled`
@@ -182,10 +186,11 @@ pub struct CreateLogQuery {
   pub read_dedupe_disabled: bool,
 }
 
-/// An environment interpolated into a file read, as recorded on
-/// the node target: the name the request gave, and the id it
-/// resolved to at record time (None when no active environment
-/// had the name).
+/// An environment a record concerns (see
+/// [CreateLogQuery::target_environments]): the id it resolved to
+/// at record time and its path then, or (None when no active
+/// environment matched a request's reference) the reference as the
+/// request gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditEnvironment {
   pub id: Option<Uuid>,

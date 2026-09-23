@@ -5,32 +5,40 @@ pub(super) async fn checkpoints_suite(
 ) {
   let base_env = environment("base").await;
   let prod_env = environment("prod").await;
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("db-password"),
       environment: base_env.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
 
   // Same name in another environment is fine...
-  let prod =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let prod = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("db-password"),
       environment: prod_env.clone(),
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   // ...but not twice in the same environment
-  query::secret::create_secret(query::secret::CreateSecretQuery {
-    name: String::from("db-password"),
-    environment: prod_env.clone(),
-    description: String::new(),
-  })
+  let err = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("db-password"),
+      environment: prod_env.clone(),
+      description: String::new(),
+    },
+  )
   .await
   .expect_err("duplicate (name, environment) should fail");
+  assert_eq!(
+    crate::db::sql::conflict_on_unique_violation(err).status,
+    mogh_error::StatusCode::CONFLICT
+  );
 
   let matching = query::secret::list_secrets_matching(
     &[String::from("db-password")],
@@ -134,29 +142,69 @@ pub(super) async fn checkpoints_suite(
   .unwrap();
   assert_eq!(listed.len(), 1);
 
+  // The target's newest checkpoint records its current value (the
+  // current Vault version): deleting it would rewind the version
+  // numbers, so it is refused (400), alone or within a batch.
+  let err =
+    query::checkpoint::delete_checkpoint(checkpoint.id.0.clone())
+      .await
+      .expect_err("the newest checkpoint is refused");
+  assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", err.error).contains("'v1' (version 1)"),
+    "{:#}",
+    err.error
+  );
+
   // delete_checkpoint takes the TypeID string and binds the
   // decoded uuid (regression: it once bound the string itself
   // against the uuid column and always errored).
-  let doomed = query::checkpoint::create_checkpoint_on(
+  let doomed = checkpoint;
+  let checkpoint = query::checkpoint::create_checkpoint_on(
     crate::db::pool(),
     query::checkpoint::CreateCheckpointQuery {
       target: CheckpointTarget::Secret(secret.id.clone()),
-      name: Some(String::from("doomed")),
+      name: Some(String::from("v2")),
       description: None,
       encryption_key: encryption_key.id.clone(),
-      data: encrypted_data("doomed"),
+      data: encrypted_data("v2"),
     },
   )
   .await
   .unwrap();
+  // A batch naming the newest refuses as a whole: v1 stays too.
+  let err = query::checkpoint::batch_delete_checkpoints(vec![
+    doomed.id.clone(),
+    checkpoint.id.clone(),
+  ])
+  .await
+  .expect_err("a batch naming the newest checkpoint is refused");
+  assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
+  assert!(format!("{:#}", err.error).contains("'v2' (version 2)"));
+  query::checkpoint::get_checkpoint(&doomed.id.0)
+    .await
+    .unwrap();
+  // v1 has a newer checkpoint now: deletable.
   let deleted =
     query::checkpoint::delete_checkpoint(doomed.id.0.clone())
       .await
       .unwrap();
   assert_eq!(deleted.id.0, doomed.id.0);
-  query::checkpoint::get_checkpoint(&doomed.id.0)
+  let err = query::checkpoint::get_checkpoint(&doomed.id.0)
     .await
     .expect_err("deleted checkpoint should be gone");
+  assert_eq!(err.status, mogh_error::StatusCode::NOT_FOUND);
+  // The current version stays 2, and the next one is 3: nothing
+  // rewound.
+  assert_eq!(
+    query::checkpoint::current_version(&CheckpointTarget::Secret(
+      secret.id.clone()
+    ))
+    .await
+    .unwrap()
+    .0,
+    2
+  );
   // An unknown (but well formed) id is NOT_FOUND, not a bind error.
   let bogus =
     cicada_client::entities::checkpoint::CheckpointId::from_u128(
@@ -173,7 +221,7 @@ pub(super) async fn checkpoints_suite(
     query::checkpoint::get_checkpoint_list_item(&checkpoint.id.0)
       .await
       .unwrap();
-  assert_eq!(info.name, "v1");
+  assert_eq!(info.name, "v2");
   assert!(matches!(
     info.target,
     CheckpointTarget::Secret(ref id) if id.0 == secret.id.0
@@ -192,9 +240,10 @@ pub(super) async fn checkpoints_suite(
     .await
     .unwrap();
   assert_eq!(by_id.name, "base");
-  query::environment::get_environment("not-an-environment")
+  let err = query::environment::get_environment("not-an-environment")
     .await
     .expect_err("unknown environment should 404");
+  assert_eq!(err.status, mogh_error::StatusCode::NOT_FOUND);
 
   // Archiving the secret (first delete) keeps its checkpoints
   let archived_secret =
@@ -233,14 +282,15 @@ pub(super) async fn checkpoints_suite(
 pub(super) async fn checkpoint_versions_suite(
   encryption_key: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
 ) {
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("versioned"),
       environment: environment("base").await,
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
   let secret_uuid = crate::db::sql::id_uuid(&secret.id).unwrap();
 
   for tag in ["one", "two", "three"] {
@@ -295,6 +345,21 @@ pub(super) async fn checkpoint_versions_suite(
   .await
   .unwrap();
   assert_eq!(versions(secret_uuid).await, vec![1, 3, 4]);
+
+  // Vault destroy never removes the newest version, even without
+  // the handler's up-front refusal (a destroy racing the write of
+  // that version): the statement skips it and deletes the rest.
+  let target = CheckpointTarget::Secret(secret.id.clone());
+  let destroyed =
+    query::checkpoint::destroy_versions(&target, &[1, 4])
+      .await
+      .unwrap();
+  assert_eq!(destroyed.len(), 1);
+  assert_eq!(versions(secret_uuid).await, vec![3, 4]);
+  assert_eq!(
+    query::checkpoint::current_version(&target).await.unwrap().0,
+    4
+  );
 
   // Purge so later suites see an unchanged db (cascades the
   // checkpoints). Archive first: two stage delete.

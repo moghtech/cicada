@@ -39,16 +39,22 @@ const LAST_SEEN_FLUSH_INTERVAL: std::time::Duration =
 
 /// The filesystems / environments a connection's [ChangeEvent]s
 /// are filtered by, resolved from the declared mounts intersected
-/// with the device's policies. Refreshed alongside the periodic
-/// device recheck so policy changes take effect mid-session.
+/// with the device's policies. Refreshed by every policy write for
+/// the devices it concerns ([super::events::PolicyChange]), and
+/// alongside the periodic device recheck.
 ///
 /// The derived `Default` is the blank value resolution starts
 /// from: with `permitted_environments: None` (every environment)
 /// it is NOT "no access". Failure paths use [Interest::none].
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Interest {
   /// Declared + permitted filesystem ids.
   pub filesystems: HashSet<String>,
+  /// Declared + permitted filesystem ids that are archived. They
+  /// serve nothing, and no write to one emits an event but its
+  /// restore ([super::events::change_events]), which must reach
+  /// the devices mounting it.
+  pub archived_filesystems: HashSet<String>,
   /// Declared + permitted environment ids.
   pub environments: HashSet<String>,
   /// Some declared environment reference did not resolve (eg. an
@@ -72,12 +78,24 @@ impl Interest {
     }
   }
 
+  /// Whether the two interests cover the same served contents:
+  /// the same filesystems and environments. The rest only steers
+  /// which future events match (the wildcard, the permitted set,
+  /// archived filesystems serving nothing), so a policy write
+  /// changing only that changes nothing the device's mounts serve
+  /// ([super::events::PolicyChange]).
+  pub fn serves_same(&self, other: &Interest) -> bool {
+    self.filesystems == other.filesystems
+      && self.environments == other.environments
+  }
+
   /// Whether an event should be delivered to a connection holding
   /// this interest.
   pub fn matches(&self, event: &ChangeEvent) -> bool {
     match event {
       ChangeEvent::FilesystemChanged { id } => {
         self.filesystems.contains(&id.0)
+          || self.archived_filesystems.contains(&id.0)
       }
       ChangeEvent::EnvironmentsChanged { ids } => {
         if ids.is_empty() {
@@ -97,6 +115,13 @@ impl Interest {
       ChangeEvent::AllChanged => true,
     }
   }
+}
+
+/// Queues an event for the connection's writer, which sends it
+/// after the debounce ([super::EVENT_DEBOUNCE]).
+pub fn queue_event(conn: &DeviceConnection, event: &ChangeEvent) {
+  lock(&conn.pending_events).push(event);
+  conn.event_notify.notify_one();
 }
 
 /// Deduplicated events awaiting delivery, drained by the writer
@@ -482,6 +507,7 @@ mod tests {
       permitted_environments: permitted_environments.map(
         |permitted| permitted.iter().map(|s| s.to_string()).collect(),
       ),
+      ..Default::default()
     }
   }
 
@@ -541,6 +567,48 @@ mod tests {
     assert!(!none.matches(&env_event(&["env1"])));
     assert!(!none.matches(&env_event(&[])));
     assert!(none.matches(&ChangeEvent::AllChanged));
+
+    // An archived mounted filesystem: its events (its restore is
+    // the only write to one that emits) match too.
+    let archived = Interest {
+      archived_filesystems: ["fs2".to_string()].into(),
+      ..interest(&["fs1"], &[], false, Some(&[]))
+    };
+    assert!(archived.matches(&fs_event("fs1")));
+    assert!(archived.matches(&fs_event("fs2")));
+    assert!(!archived.matches(&fs_event("fs3")));
+  }
+
+  /// A policy write sends the catch-all event only when what the
+  /// mounts serve changed: the subscribed filesystems or
+  /// environments, never the matching-only fields.
+  #[test]
+  fn interest_serves_same() {
+    let base = interest(&["fs1"], &["env1"], false, Some(&["env1"]));
+    assert!(base.serves_same(&base));
+    // The permitted set, the wildcard and archived filesystems
+    // only steer matching: the same contents are served.
+    let matching_only = Interest {
+      archived_filesystems: ["fs2".to_string()].into(),
+      ..interest(&["fs1"], &["env1"], true, Some(&["env1", "env2"]))
+    };
+    assert!(base.serves_same(&matching_only));
+    assert!(base.serves_same(&interest(
+      &["fs1"],
+      &["env1"],
+      false,
+      None
+    )));
+    // A filesystem or environment granted or revoked is a change.
+    for changed in [
+      interest(&[], &["env1"], false, Some(&["env1"])),
+      interest(&["fs1", "fs2"], &["env1"], false, Some(&["env1"])),
+      interest(&["fs1"], &[], false, Some(&[])),
+      interest(&["fs1"], &["env1", "env0"], false, Some(&["env1"])),
+    ] {
+      assert!(!base.serves_same(&changed));
+      assert!(!changed.serves_same(&base));
+    }
   }
 
   #[test]

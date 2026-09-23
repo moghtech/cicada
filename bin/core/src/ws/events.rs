@@ -1,6 +1,8 @@
 //! The in-process change-event bus: writes (and Core's own
 //! reconciliation) publish [ChangeEvent]s, fanned out to connected
-//! devices whose declared interest matches. Events carry no
+//! devices whose declared interest matches. Policy writes, which
+//! change the interest itself, queue theirs for the devices they
+//! change instead ([PolicyChange]). Events carry no
 //! content — a device reacts by running its (change-gated) sync
 //! over its socket — and delivery is best-effort: devices bound
 //! staleness with a periodic reconcile, so a dropped or coalesced
@@ -9,19 +11,26 @@
 //! If multi-core ever happens, [publish] is the seam where a
 //! cross-instance channel (eg. Postgres LISTEN/NOTIFY) slots in.
 
+use std::{collections::HashSet, sync::Arc};
+
 use axum::http::StatusCode;
 use cicada_client::{
-  api::ws::ChangeEvent,
+  api::ws::{ChangeEvent, MountInfo},
   entities::{
     environment::EnvironmentId, filesystem::FilesystemId,
-    typeid::ResourceId as _,
+    policy::PolicyId, typeid::ResourceId as _,
   },
 };
+use futures_util::{StreamExt as _, stream};
 use mogh_error::anyhow::Context as _;
 
 use crate::api::write::WriteRequest;
+use crate::auth::middleware::Client;
 use crate::db::{pool, sql::ids_uuid};
-use crate::ws::registry;
+use crate::ws::{
+  registry::{self, DeviceConnection, Interest},
+  resolve_interest_checked,
+};
 
 /// Fans one event out to every matching connection.
 pub fn publish(event: ChangeEvent) {
@@ -40,6 +49,236 @@ pub fn publish(event: ChangeEvent) {
 pub fn publish_many(events: Vec<ChangeEvent>) {
   for event in events {
     publish(event);
+  }
+}
+
+/// How many connections a policy write resolves the interest of
+/// at once.
+const POLICY_RESOLVE_CONCURRENCY: usize = 8;
+
+/// What a policy write changes for the connected devices. The
+/// catch-all [ChangeEvent::AllChanged] goes only to the devices
+/// whose mounts the write grants or revokes something for: sent to
+/// every device, it would resync every mount and fire every FUSE
+/// mount's change hooks on each policy save.
+///
+/// Taken [before](PolicyChange::before) the write, it resolves the
+/// interest of every connected device sharing a group with the
+/// policies (a policy grants nothing to any other device).
+/// [Published](PolicyChange::publish) once the write succeeded, it
+/// resolves them again and compares what their mounts are served
+/// ([Interest::serves_same]). A device that connected, or declared
+/// other mounts, after the first resolution is compared with the
+/// interest it stores instead, which was resolved when it connected
+/// (or declared them) and, like the sync it ran then, can predate
+/// the write. A resolution failing either time
+/// cannot tell, so that device gets the event anyway. The new
+/// interest also replaces the connection's, so the write narrows
+/// or widens the device's events right away instead of at its next
+/// periodic recheck.
+pub struct PolicyChange {
+  /// The groups whose devices the write can affect, `None` for
+  /// every device.
+  affected: Option<HashSet<String>>,
+  /// The connections the write can affect, each with the mounts
+  /// its interest was resolved from and that interest (`None` when
+  /// the resolution failed).
+  before:
+    Vec<(Arc<DeviceConnection>, Vec<MountInfo>, Option<Interest>)>,
+}
+
+impl PolicyChange {
+  /// Resolves, before the write, the interest of the connections
+  /// it can affect: the devices sharing a group with `groups` (the
+  /// groups the write sets) or with the current groups of
+  /// `policies` (the policies it updates or deletes).
+  pub async fn before(
+    policies: &[PolicyId],
+    groups: &[String],
+  ) -> PolicyChange {
+    // Nothing to resolve, nor to look the groups up for: a device
+    // connecting during the write is compared at the publish,
+    // whatever its groups.
+    if registry::is_empty() {
+      return PolicyChange {
+        affected: None,
+        before: Vec::new(),
+      };
+    }
+    let affected = affected_groups(policies, groups).await;
+    let conns = registry::connections()
+      .into_iter()
+      .filter(|conn| {
+        !conn.is_cancelled() && can_affect(affected.as_ref(), conn)
+      })
+      .collect::<Vec<_>>();
+    let before = stream::iter(conns)
+      .map(|conn| async move {
+        let mounts = registry::lock(&conn.mounts).clone();
+        let (interest, exact) = resolve_interest_checked(
+          &Client::Device(conn.device.clone()),
+          &mounts,
+        )
+        .await;
+        (conn, mounts, exact.then_some(interest))
+      })
+      .buffer_unordered(POLICY_RESOLVE_CONCURRENCY)
+      .collect()
+      .await;
+    PolicyChange { affected, before }
+  }
+
+  /// After the write succeeded: resolves again the interest of the
+  /// connections it can affect (those resolved before it, and
+  /// those that connected meanwhile), stores it, and queues
+  /// [ChangeEvent::AllChanged] for the connections whose mounts are
+  /// served something else now.
+  pub async fn publish(self) {
+    let PolicyChange { affected, before } = self;
+    // The connections registered since (a device connecting or
+    // reconnecting during the write), which [PolicyChange::before]
+    // did not resolve.
+    let joined = {
+      let resolved = before
+        .iter()
+        .map(|(conn, ..)| Arc::as_ptr(conn))
+        .collect::<HashSet<_>>();
+      registry::connections()
+        .into_iter()
+        .filter(|conn| {
+          !conn.is_cancelled()
+            && can_affect(affected.as_ref(), conn)
+            && !resolved.contains(&Arc::as_ptr(conn))
+        })
+        .map(|conn| (conn, None))
+        .collect::<Vec<_>>()
+    };
+    let conns = before
+      .into_iter()
+      .map(|(conn, mounts, interest)| {
+        (conn, Some((mounts, interest)))
+      })
+      .chain(joined);
+    stream::iter(conns)
+      .for_each_concurrent(
+        POLICY_RESOLVE_CONCURRENCY,
+        |(conn, before)| refresh_interest(conn, before),
+      )
+      .await;
+  }
+}
+
+/// Whether a policy write affecting the devices of the `affected`
+/// groups (`None`: every device) can change what the connection's
+/// device is permitted.
+fn can_affect(
+  affected: Option<&HashSet<String>>,
+  conn: &DeviceConnection,
+) -> bool {
+  affected.is_none_or(|affected| {
+    conn.device.groups.iter().any(|g| affected.contains(g))
+  })
+}
+
+/// Resolves a connection's interest after a policy write, stores
+/// it, and queues [ChangeEvent::AllChanged] when its mounts are
+/// served something else than before the write, or when that
+/// cannot be told.
+///
+/// `before` holds the mounts [PolicyChange::before] resolved the
+/// interest from, and that interest. Without it (the connection
+/// registered since), or when the connection declared other mounts
+/// since (a repeat Hello), the baseline is the interest the
+/// connection stores: resolved from its current declaration when
+/// it was made, possibly before the write.
+async fn refresh_interest(
+  conn: Arc<DeviceConnection>,
+  before: Option<(Vec<MountInfo>, Option<Interest>)>,
+) {
+  if conn.is_cancelled() {
+    return;
+  }
+  let (mounts, before) = {
+    let current = registry::lock(&conn.mounts);
+    match before {
+      Some((mounts, before)) if *current == mounts => {
+        (mounts, Some(before))
+      }
+      _ => (current.clone(), None),
+    }
+  };
+  let (after, exact) = resolve_interest_checked(
+    &Client::Device(conn.device.clone()),
+    &mounts,
+  )
+  .await;
+  // The mounts stay locked across the comparison and the store, as
+  // a repeat Hello replaces the mounts before the interest.
+  let changed = {
+    let current = registry::lock(&conn.mounts);
+    let declared = *current == mounts;
+    let mut stored = registry::lock(&conn.interest);
+    let changed = match (&before, exact) {
+      (Some(Some(before)), true) => Some(!before.serves_same(&after)),
+      // Unless yet another declaration replaced the one the stored
+      // interest was resolved from meanwhile.
+      (None, true) if declared => Some(!stored.serves_same(&after)),
+      _ => None,
+    };
+    // Only an exact resolution, and only while the declaration it
+    // was resolved from still stands: a repeat Hello meanwhile
+    // stores its own.
+    if exact && declared {
+      *stored = after;
+    }
+    changed
+  };
+  let changed = changed.unwrap_or_else(|| {
+    warn!(
+      "DEVICE WS | {} ({}) | could not resolve whether a policy write changed what the device's mounts are served, sending it the catch-all event",
+      conn.device.name, conn.device.id.0
+    );
+    true
+  });
+  if changed {
+    registry::queue_event(&conn, &ChangeEvent::AllChanged);
+  }
+}
+
+/// The groups whose devices a policy write can change the access
+/// of: `groups` plus the current groups of `policies`. `None` when
+/// those could not be read: every device counts then.
+async fn affected_groups(
+  policies: &[PolicyId],
+  groups: &[String],
+) -> Option<HashSet<String>> {
+  let mut affected = groups.iter().cloned().collect::<HashSet<_>>();
+  // Undecodable ids fail the write itself.
+  let ids = policies
+    .iter()
+    .filter_map(|id| id.to_u128().ok())
+    .map(uuid::Uuid::from_u128)
+    .collect::<Vec<_>>();
+  if ids.is_empty() {
+    return Some(affected);
+  }
+  let current = sqlx::query_scalar::<_, Vec<String>>(
+    "SELECT groups FROM policies WHERE id = ANY($1)",
+  )
+  .bind(ids.as_slice())
+  .fetch_all(pool())
+  .await;
+  match current {
+    Ok(current) => {
+      affected.extend(current.into_iter().flatten());
+      Some(affected)
+    }
+    Err(e) => {
+      warn!(
+        "Failed to look up the groups of the policies a write changes, resolving every connected device | {e:#}"
+      );
+      None
+    }
   }
 }
 
@@ -69,14 +308,14 @@ pub fn publish_many(events: Vec<ChangeEvent>) {
 ///   an initialization up without an event.
 /// - CreateFilesystem: a new filesystem is empty, and devices
 ///   resolve their mounts at startup; its first node writes emit.
-///
-/// Deliberately coarse:
-/// - RestoreFilesystem / BatchRestoreFilesystems: a device's
-///   interest resolves its declared mounts against active
-///   filesystems, so a mount on an archived filesystem has dropped
-///   out of its subscription by the time of the restore, and a
-///   per-filesystem event would match nobody. A rare admin
-///   operation, so the full sync it triggers is cheap.
+/// - Policy writes: whether one changes what a device's mounts
+///   serve takes resolving the device's interest again after the
+///   write, so the policy resolvers publish their own events
+///   ([PolicyChange]).
+/// - Writes to an archived filesystem (its nodes included): it
+///   serves nothing. Its restore alone announces it, reaching the
+///   devices that mount it (their interest keeps the archived
+///   filesystems they declare, see [registry::Interest]).
 ///
 /// Exhaustive over [WriteRequest] on purpose: a new variant must
 /// pick its events (or explicitly none) here.
@@ -86,18 +325,29 @@ pub async fn change_events(
   use WriteRequest::*;
   match request {
     // ==== FILESYSTEM ====
-    UpdateFilesystem(r) => filesystem_event(&r.id),
-    DeleteFilesystem(r) => filesystem_event(&r.id),
-    RefreshFilesystem(r) => filesystem_event(&r.id),
-    BatchDeleteFilesystems(r) => {
-      r.ids.iter().flat_map(filesystem_event).collect()
+    // An archived filesystem serves nothing: an update of one, or
+    // its purge (the second delete), announces nothing.
+    UpdateFilesystem(r) => {
+      filesystem_events_in_state(std::slice::from_ref(&r.id), false)
+        .await
     }
-    // Coarse: no connection subscribes to an archived filesystem
-    // (see the doc comment).
-    // An empty batch restores nothing, so it invalidates nothing.
-    BatchRestoreFilesystems(r) if r.ids.is_empty() => Vec::new(),
-    RestoreFilesystem(_) | BatchRestoreFilesystems(_) => {
-      vec![ChangeEvent::AllChanged]
+    DeleteFilesystem(r) => {
+      filesystem_events_in_state(std::slice::from_ref(&r.id), false)
+        .await
+    }
+    BatchDeleteFilesystems(r) => {
+      filesystem_events_in_state(&r.ids, false).await
+    }
+    // A refresh refuses an archived filesystem: nothing to narrow.
+    RefreshFilesystem(r) => filesystem_event(&r.id),
+    // Only an archived filesystem restores: its devices subscribe
+    // to it while archived.
+    RestoreFilesystem(r) => {
+      filesystem_events_in_state(std::slice::from_ref(&r.id), true)
+        .await
+    }
+    BatchRestoreFilesystems(r) => {
+      filesystem_events_in_state(&r.ids, true).await
     }
 
     // ==== NODE ====
@@ -197,16 +447,13 @@ pub async fn change_events(
     | BatchRestoreSecretProviders(_)
     | RestoreSecretProvider(_) => coarse_environments(),
 
-    // ==== POLICY ====
-    // Permission changes can alter what a device sees anywhere.
+    // Explicitly no event — see the doc comment for why each
+    // class is skipped.
     CreatePolicy(_)
     | UpdatePolicy(_)
     | DeletePolicy(_)
-    | BatchDeletePolicies(_) => vec![ChangeEvent::AllChanged],
-
-    // Explicitly no event — see the doc comment for why each
-    // class is skipped.
-    CreateUser(_)
+    | BatchDeletePolicies(_)
+    | CreateUser(_)
     | UpdateUser(_)
     | DeleteUser(_)
     | BatchDeleteUsers(_)
@@ -292,6 +539,48 @@ fn filesystem_event(id: &FilesystemId) -> Vec<ChangeEvent> {
     .collect()
 }
 
+/// The events of the filesystems among `ids` that are archived
+/// (`archived`) or active (`!archived`) before the write, in
+/// request order. See [filesystem_event] on canonicalization. A
+/// failing lookup announces every id: a spurious event only costs
+/// a gated sync.
+async fn filesystem_events_in_state(
+  ids: &[FilesystemId],
+  archived: bool,
+) -> Vec<ChangeEvent> {
+  let ids = ids
+    .iter()
+    .filter_map(|id| id.to_u128().ok())
+    .map(uuid::Uuid::from_u128)
+    .collect::<Vec<_>>();
+  if ids.is_empty() {
+    return Vec::new();
+  }
+  let found = sqlx::query_scalar::<_, uuid::Uuid>(
+    "SELECT id FROM filesystems
+     WHERE id = ANY($1) AND (archived IS NOT NULL) = $2",
+  )
+  .bind(ids.as_slice())
+  .bind(archived)
+  .fetch_all(pool())
+  .await
+  .context("Failed to look up filesystems for change events");
+  let found = match found {
+    Ok(found) => found.into_iter().collect::<HashSet<_>>(),
+    Err(e) => {
+      narrowing_failed(&e);
+      ids.iter().copied().collect()
+    }
+  };
+  ids
+    .into_iter()
+    .filter(|id| found.contains(id))
+    .map(|id| ChangeEvent::FilesystemChanged {
+      id: FilesystemId::from_u128(id.as_u128()),
+    })
+    .collect()
+}
+
 /// See [filesystem_event] on canonicalization. All-undecodable
 /// ids produce nothing — an empty id list would read as a coarse
 /// "every environment" event.
@@ -312,6 +601,16 @@ fn coarse_environments() -> Vec<ChangeEvent> {
   vec![ChangeEvent::EnvironmentsChanged { ids: Vec::new() }]
 }
 
+/// Logs a lookup failing to narrow a write's events down. The write
+/// is announced more broadly instead (correctness over precision),
+/// which costs every device reached a resync, and the catch-all
+/// [ChangeEvent::AllChanged] fires every FUSE mount's change hooks.
+fn narrowing_failed(error: &mogh_error::anyhow::Error) {
+  warn!(
+    "Failed to narrow down the change events of a write, announcing it more broadly | {error:#}"
+  );
+}
+
 /// Resolves a filesystem reference (id or name) to its event.
 /// An unknown reference produces nothing — the write itself will
 /// fail on it too — while a transient lookup error falls back to
@@ -324,7 +623,7 @@ async fn filesystem_ref_event(
     Ok(filesystem) => filesystem_event(&filesystem.id),
     Err(e) if e.status == StatusCode::NOT_FOUND => Vec::new(),
     Err(e) => {
-      debug!("{:#}", e.error);
+      narrowing_failed(&e.error);
       vec![ChangeEvent::AllChanged]
     }
   }
@@ -343,7 +642,7 @@ async fn environment_ref_event(
     Ok(environment) => environment_events(vec![environment.id]),
     Err(e) if e.status == StatusCode::NOT_FOUND => Vec::new(),
     Err(e) => {
-      debug!("{:#}", e.error);
+      narrowing_failed(&e.error);
       coarse_environments()
     }
   }
@@ -372,13 +671,14 @@ async fn environment_subtree_events(
         .collect(),
     ),
     Err(e) => {
-      debug!("{:#}", e.error);
+      narrowing_failed(&e.error);
       coarse_environments()
     }
   }
 }
 
-/// The distinct filesystems owning the nodes.
+/// The distinct active filesystems owning the nodes (the nodes of
+/// an archived filesystem serve nothing).
 async fn node_events(
   ids: &[cicada_client::entities::node::NodeId],
 ) -> Vec<ChangeEvent> {
@@ -387,7 +687,9 @@ async fn node_events(
     Err(_) => return Vec::new(),
   };
   let filesystems = sqlx::query_scalar::<_, uuid::Uuid>(
-    "SELECT DISTINCT filesystem FROM nodes WHERE id = ANY($1)",
+    "SELECT DISTINCT n.filesystem FROM nodes n
+     JOIN filesystems f ON f.id = n.filesystem
+     WHERE n.id = ANY($1) AND f.archived IS NULL",
   )
   .bind(ids)
   .fetch_all(pool())
@@ -404,7 +706,7 @@ async fn node_events(
     // succeed, and a spurious full sync is cheaper than a device
     // missing the change until its next reconcile.
     Err(e) => {
-      debug!("{e:#}");
+      narrowing_failed(&e);
       vec![ChangeEvent::AllChanged]
     }
   }
@@ -440,7 +742,7 @@ async fn secret_events(
     }
     Ok(_) => Vec::new(),
     Err(e) => {
-      debug!("{e:#}");
+      narrowing_failed(&e);
       coarse_environments()
     }
   }

@@ -200,7 +200,9 @@ impl ReadRequest {
   /// address a folder are dropped at record time for the same
   /// reason (only file reads return contents). Writes are all
   /// audited, see [WriteRequest::audit_targets](super::write).
-  fn audit_targets(&self) -> Option<Vec<AuditTarget>> {
+  ///
+  /// pub(crate) for `crate::db::tests`' audit_enrich_suite.
+  pub(crate) fn audit_targets(&self) -> Option<Vec<AuditTarget>> {
     use LogTargetKind::*;
     use ReadRequest::*;
     let target = match self {
@@ -267,14 +269,21 @@ impl ReadRequest {
       // values or file / checkpoint contents.
       GetSecret(r) => AuditTarget::id(Secret, &r.id),
       // The environment exports carry every decrypted secret
-      // value of every listed environment: one record per
-      // environment, by id when the reference is one, by name
-      // otherwise.
+      // value of every listed environment, and (unless
+      // `local_only`) of the ancestors each inherits: one record
+      // per environment, by id when the reference is one, by name
+      // otherwise, recording the ancestors it read through.
       GetEnvironmentEnvFile(r) => {
-        return Some(environment_targets(&r.environments));
+        return Some(environment_targets(
+          &r.environments,
+          !r.local_only,
+        ));
       }
       GetEnvironmentSecrets(r) => {
-        return Some(environment_targets(&r.environments));
+        return Some(environment_targets(
+          &r.environments,
+          !r.local_only,
+        ));
       }
       // By name within an environment (referenced by id or name):
       // the secret target carries the environment, so the
@@ -302,8 +311,13 @@ impl ReadRequest {
 
 /// Audit targets for an environment export: one per listed
 /// environment, by id when the reference is one, by name
-/// otherwise.
-fn environment_targets(environments: &[String]) -> Vec<AuditTarget> {
+/// otherwise. `inherits` (an export without `local_only`, which
+/// serves the ancestors' secrets too) records each environment's
+/// ancestors on its record, see [AuditTarget::inheriting].
+fn environment_targets(
+  environments: &[String],
+  inherits: bool,
+) -> Vec<AuditTarget> {
   use cicada_client::entities::environment::EnvironmentId;
   environments
     .iter()
@@ -316,6 +330,7 @@ fn environment_targets(environments: &[String]) -> Vec<AuditTarget> {
         AuditTarget::name(LogTargetKind::Environment, environment)
       })
     })
+    .map(|target| target.inheriting(inherits))
     .collect()
 }
 
@@ -473,5 +488,174 @@ impl Resolve<ReadArgs> for GetUsername {
       username,
       avatar: None,
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::PathBuf;
+
+  use cicada_client::entities::{
+    checkpoint::{CheckpointId, CheckpointTarget},
+    environment::EnvironmentId,
+    filesystem::FilesystemId,
+    node::NodeId,
+    secret::SecretId,
+    typeid::ResourceId as _,
+  };
+
+  use super::*;
+
+  /// The number of audit targets, or None when the read is not
+  /// audited at all.
+  fn audited(request: ReadRequest) -> Option<usize> {
+    request.audit_targets().map(|targets| targets.len())
+  }
+
+  fn find_node() -> FindNode {
+    FindNode {
+      filesystem: FilesystemId::from_u128(1),
+      inode: Some(2),
+      parent: None,
+      name: None,
+      interpolated: false,
+      environments: Vec::new(),
+    }
+  }
+
+  /// Every read that returns decrypted secret values, file contents
+  /// or checkpoint contents is audited, one target per addressed
+  /// resource. (The target kinds and ids, as recorded, are pinned
+  /// end to end by the db tests' `read_audit_suite`.)
+  #[test]
+  fn content_reads_are_audited() {
+    let environments = vec![
+      EnvironmentId::from_u128(1).0,
+      String::from("by-name/child"),
+    ];
+    for (request, targets) in [
+      (
+        ReadRequest::GetSecret(GetSecret {
+          id: SecretId::from_u128(1),
+        }),
+        1,
+      ),
+      (
+        ReadRequest::FindSecret(FindSecret {
+          name: String::from("API_KEY"),
+          environment: String::from("prod"),
+        }),
+        1,
+      ),
+      // One record per listed environment, by id or by name.
+      (
+        ReadRequest::GetEnvironmentEnvFile(GetEnvironmentEnvFile {
+          environments: environments.clone(),
+          local_only: false,
+        }),
+        2,
+      ),
+      (
+        ReadRequest::GetEnvironmentSecrets(GetEnvironmentSecrets {
+          environments: environments.clone(),
+          local_only: true,
+        }),
+        2,
+      ),
+      (
+        ReadRequest::GetNode(GetNode {
+          id: NodeId::from_u128(1),
+          interpolated: true,
+          environments: environments.clone(),
+        }),
+        1,
+      ),
+      (ReadRequest::FindNode(find_node()), 1),
+      (
+        ReadRequest::FindNodeWithPath(FindNodeWithPath {
+          filesystem: FilesystemId::from_u128(1),
+          path: PathBuf::from("/app/.env"),
+          interpolated: false,
+          environments: Vec::new(),
+        }),
+        1,
+      ),
+      (
+        ReadRequest::GetCheckpoint(GetCheckpoint {
+          id: CheckpointId::from_u128(1),
+        }),
+        1,
+      ),
+    ] {
+      let method = ReadRequestMethod::from(&request);
+      assert_eq!(audited(request), Some(targets), "{method}");
+    }
+
+    // A malformed id still records the (failing) read, target-less.
+    assert_eq!(
+      audited(ReadRequest::GetSecret(GetSecret {
+        id: SecretId(String::from("not-an-id")),
+      })),
+      Some(0)
+    );
+  }
+
+  /// Metadata reads (names, ids, config, sizes) fire on every page
+  /// view and are not audited, including the info reads that sit
+  /// next to the content reads.
+  #[test]
+  fn metadata_reads_are_not_audited() {
+    for request in [
+      ReadRequest::ListSecrets(ListSecrets {
+        environments: Vec::new(),
+        terms: Vec::new(),
+        limit: None,
+        page: None,
+        sort_by: Default::default(),
+        sort_desc: None,
+      }),
+      ReadRequest::GetSecretInfo(GetSecretInfo {
+        id: SecretId::from_u128(1),
+      }),
+      ReadRequest::FindNodeMetadata(FindNodeMetadata {
+        filesystem: FilesystemId::from_u128(1),
+        inode: Some(2),
+        parent: None,
+        name: None,
+        interpolated: true,
+        environments: vec![String::from("prod")],
+      }),
+      ReadRequest::ListNodes(ListNodes {
+        filesystem: FilesystemId::from_u128(1),
+        parent: 1,
+        terms: Vec::new(),
+        limit: None,
+        page: None,
+        sort_by: Default::default(),
+        sort_desc: None,
+      }),
+      ReadRequest::GetCheckpointInfo(GetCheckpointInfo {
+        id: CheckpointId::from_u128(1),
+      }),
+      ReadRequest::ListCheckpoints(ListCheckpoints {
+        target: CheckpointTarget::Secret(SecretId::from_u128(1)),
+        terms: Vec::new(),
+        limit: None,
+        page: None,
+        sort_by: Default::default(),
+        sort_desc: None,
+      }),
+      ReadRequest::GetEnvironmentsFingerprint(
+        GetEnvironmentsFingerprint {
+          environments: vec![String::from("prod")],
+        },
+      ),
+      ReadRequest::GetEnvironment(GetEnvironment {
+        environment: String::from("prod"),
+      }),
+    ] {
+      let method = ReadRequestMethod::from(&request);
+      assert_eq!(audited(request), None, "{method}");
+    }
   }
 }

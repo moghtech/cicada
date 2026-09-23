@@ -77,7 +77,7 @@ pub(super) async fn policies_suite(
 /// filesystem listing.
 pub(super) async fn permissions_suite() {
   use cicada_client::{
-    api::write::{CreateFilesystem, UpdateFilesystem},
+    api::write::UpdateFilesystem,
     entities::{
       device::DeviceRecord,
       filesystem_provider::{
@@ -126,22 +126,8 @@ pub(super) async fn permissions_suite() {
     key_max_age_secs: 0,
   });
 
-  let create_fs = async |name: &str| {
-    query::filesystem::create_filesystem(CreateFilesystem {
-      name: String::from(name),
-      checkpointing: None,
-      interpolation: None,
-      encryption_key: None,
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
-    })
-    .await
-    .unwrap()
-  };
-  let fs_a = create_fs("perm-fs-a").await;
-  let fs_b = create_fs("perm-fs-b").await;
+  let fs_a = filesystem("perm-fs-a").await;
+  let fs_b = filesystem("perm-fs-b").await;
   let env_a = environment("perm-env-a").await;
   let env_b = environment("perm-env-b").await;
 
@@ -543,8 +529,461 @@ pub(super) async fn permissions_suite() {
     ),
     [tree.id.0.clone(), env_a.0.clone(), tree_prod.id.0.clone()]
   );
+
+  // Interpolation takes environments by id as well as by path,
+  // like every other environment reference (mount specs, the
+  // loader's `?env=`, the terraform node data source): expanded
+  // and checked the same way.
+  grant(vec![env_a.clone(), tree_prod.id.clone()])
+    .await
+    .unwrap();
+  assert_eq!(
+    resolved(
+      client_interpolation(&user, true, vec![tree_prod.id.0.clone()])
+        .await
+        .unwrap()
+    ),
+    [tree.id.0.clone(), tree_prod.id.0.clone()]
+  );
+  let err =
+    client_interpolation(&user, true, vec![tree.id.0.clone()])
+      .await
+      .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN);
+  assert!(format!("{:#}", err.error).contains(&tree.id.0));
+  assert_eq!(
+    resolved(
+      client_interpolation(
+        &admin,
+        true,
+        vec![env_a.0.clone(), tree_prod.id.0.clone()]
+      )
+      .await
+      .unwrap()
+    ),
+    [env_a.0.clone(), tree.id.0.clone(), tree_prod.id.0.clone()]
+  );
+
+  // The audit trail of an interpolated read resolves its
+  // environments the way the read did: by id or by path, slashes
+  // around a path tolerated, and expanded to the ancestors the
+  // read inherited through (root first; the parent listed after
+  // its child is already recorded). Each records the path it
+  // resolved to (an id too), one resolving to nothing the
+  // reference as given, slashes dropped.
+  {
+    use cicada_client::entities::log::{LogOperation, LogTargetKind};
+
+    use crate::api::audit::{self, AuditTarget};
+    let method = "PermTreeInterpolatedRead";
+    audit::record(
+      LogOperation::Read,
+      method,
+      &admin,
+      TEST_IP,
+      vec![
+        AuditTarget::id(
+          LogTargetKind::Node,
+          &cicada_client::entities::node::NodeId::from_u128(
+            crate::db::sql::new_id().as_u128(),
+          ),
+        )
+        .unwrap()
+        .interpolating(
+          true,
+          &[
+            String::from("/perm-tree/prod/"),
+            tree.id.0.clone(),
+            String::from("perm-tree/nope"),
+          ],
+        ),
+      ],
+      None,
+    );
+    let logs = wait_logs(method, 1).await;
+    let recorded = logs
+      .first()
+      .and_then(|log| log.target.as_ref())
+      .expect("the read is recorded")
+      .environments
+      .iter()
+      .map(|environment| {
+        (
+          environment.name.clone(),
+          environment.id.as_ref().map(|id| id.0.clone()),
+        )
+      })
+      .collect::<Vec<_>>();
+    assert_eq!(
+      recorded,
+      [
+        (String::from("perm-tree"), Some(tree.id.0.clone())),
+        (
+          String::from("perm-tree/prod"),
+          Some(tree_prod.id.0.clone())
+        ),
+        (String::from("perm-tree/nope"), None),
+      ]
+    );
+  }
+
+  // The native reads over the tree, granted `perm-tree/prod` (and
+  // perm-env-a) only.
+  use cicada_client::api::{
+    read::{FindSecret, GetEnvironment, ListEnvironments},
+    write::UpdateSecret,
+  };
+  use mogh_resolver::Resolve as _;
+  let tree_dev =
+    query::environment::create_environment(CreateEnvironment {
+      parent: Some(tree.id.clone()),
+      name: String::from("dev"),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  // ListEnvironments{parent}: the granted children only; an unknown
+  // parent is the same empty listing to a scoped client as a
+  // parent it is granted nothing under, and a 404 to an admin.
+  let list_under = |client: &Client, parent: &str| {
+    let body = ListEnvironments {
+      terms: Vec::new(),
+      parent: Some(EnvironmentId(String::from(parent))),
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    };
+    let client = client.clone();
+    async move {
+      body.resolve(&read_args(client)).await.map(|environments| {
+        environments
+          .into_iter()
+          .map(|environment| {
+            (environment.path, environment.read, environment.write)
+          })
+          .collect::<Vec<_>>()
+      })
+    }
+  };
+  let prod_listed =
+    vec![(String::from("perm-tree/prod"), true, true)];
+  assert_eq!(
+    list_under(&user, "perm-tree").await.unwrap(),
+    prod_listed
+  );
+  assert_eq!(
+    list_under(&user, &tree.id.0).await.unwrap(),
+    prod_listed
+  );
+  assert_eq!(
+    list_under(&admin, "perm-tree").await.unwrap(),
+    [
+      (String::from("perm-tree/dev"), true, true),
+      (String::from("perm-tree/prod"), true, true),
+    ]
+  );
+  assert!(
+    list_under(&user, "perm-tree/nope")
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  assert!(list_under(&user, &env_b.0).await.unwrap().is_empty());
+  assert_eq!(
+    list_under(&admin, "perm-tree/nope")
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::NOT_FOUND
+  );
+  // GetEnvironment / FindSecret: to a scoped client, a missing
+  // environment is the same 403 as an ungranted one, so its paths
+  // cannot be probed; admins get the 404.
+  let get_environment = |client: &Client, environment: &str| {
+    let body = GetEnvironment {
+      environment: String::from(environment),
+    };
+    let client = client.clone();
+    async move { body.resolve(&read_args(client)).await }
+  };
+  let find_secret = |client: &Client, environment: &str| {
+    let body = FindSecret {
+      name: String::from("PERM_TREE_SECRET"),
+      environment: String::from(environment),
+    };
+    let client = client.clone();
+    async move { body.resolve(&read_args(client)).await }
+  };
+  let tree_secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("PERM_TREE_SECRET"),
+      environment: tree_prod.id.clone(),
+      description: String::new(),
+    },
+  )
+  .await
+  .unwrap();
+  get_environment(&user, "perm-tree/prod").await.unwrap();
+  assert_eq!(
+    find_secret(&user, "perm-tree/prod").await.unwrap().id.0,
+    tree_secret.id.0
+  );
+  for missing_or_ungranted in ["perm-tree", "perm-tree/nope"] {
+    assert_eq!(
+      get_environment(&user, missing_or_ungranted)
+        .await
+        .unwrap_err()
+        .status,
+      StatusCode::FORBIDDEN,
+      "{missing_or_ungranted}"
+    );
+    assert_eq!(
+      find_secret(&user, missing_or_ungranted)
+        .await
+        .unwrap_err()
+        .status,
+      StatusCode::FORBIDDEN,
+      "{missing_or_ungranted}"
+    );
+  }
+  assert_eq!(
+    get_environment(&admin, "perm-tree/nope")
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::NOT_FOUND
+  );
+  assert_eq!(
+    find_secret(&admin, "perm-tree/nope")
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::NOT_FOUND
+  );
+  // A root named like another environment's id (nothing forbids
+  // it) never shadows that id: the reference resolves to the one
+  // environment, and FindSecret reads from the very environment
+  // its permission check passed on. Granted the impostor alone,
+  // the id stays FORBIDDEN rather than leaking the real
+  // environment's secret.
+  let impostor =
+    query::environment::create_environment(CreateEnvironment {
+      parent: None,
+      name: tree_prod.id.0.clone(),
+      description: String::new(),
+      encryption_key: None,
+    })
+    .await
+    .unwrap();
+  grant(vec![env_a.clone(), impostor.id.clone()])
+    .await
+    .unwrap();
+  assert_eq!(
+    find_secret(&user, &tree_prod.id.0)
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::FORBIDDEN
+  );
+  assert_eq!(
+    find_secret(&admin, &tree_prod.id.0).await.unwrap().id.0,
+    tree_secret.id.0
+  );
+  // Nor does the id reach a secret only the impostor holds:
+  // granted the real environment, the read looks in it alone (a
+  // 404 to the scoped client and to an admin alike), whichever
+  // row a lookup matching id or path would have met first.
+  query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("PERM_IMPOSTOR"),
+      environment: impostor.id.clone(),
+      description: String::new(),
+    },
+  )
+  .await
+  .unwrap();
+  grant(vec![env_a.clone(), tree_prod.id.clone()])
+    .await
+    .unwrap();
+  for client in [&user, &admin] {
+    let err = FindSecret {
+      name: String::from("PERM_IMPOSTOR"),
+      environment: tree_prod.id.0.clone(),
+    }
+    .resolve(&read_args(client.clone()))
+    .await
+    .unwrap_err();
+    assert_eq!(err.status, StatusCode::NOT_FOUND, "{client}");
+  }
+  purge_env(&impostor.id).await;
+
+  // UpdateSecret moves need write on both ends: a scoped writer
+  // can neither pull a secret out of an environment it is not
+  // granted, nor push one into it, and a parent's grant reaches
+  // nothing below it.
+  let other_secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("PERM_OTHER_SECRET"),
+      environment: tree_dev.id.clone(),
+      description: String::new(),
+    },
+  )
+  .await
+  .unwrap();
+  let move_secret =
+    |id: &cicada_client::entities::secret::SecretId,
+     to: &EnvironmentId| {
+      let body = UpdateSecret {
+        id: id.clone(),
+        name: None,
+        environment: Some(to.clone()),
+        description: None,
+      };
+      let client = user.clone();
+      async move { body.resolve(&write_args(client)).await }
+    };
+  let environment_of =
+    |id: &cicada_client::entities::secret::SecretId| {
+      let id = id.0.clone();
+      async move {
+        query::secret::get_secret(&id).await.unwrap().environment.0
+      }
+    };
+  grant(vec![env_a.clone(), tree_prod.id.clone()])
+    .await
+    .unwrap();
+  for (label, id, to, from) in [
+    (
+      "into granted",
+      &other_secret.id,
+      &tree_prod.id,
+      &tree_dev.id,
+    ),
+    (
+      "out of granted",
+      &tree_secret.id,
+      &tree_dev.id,
+      &tree_prod.id,
+    ),
+  ] {
+    let err = move_secret(id, to).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::FORBIDDEN, "{label}");
+    assert_eq!(environment_of(id).await, from.0, "{label}");
+  }
+  // A destination that does not exist is the same 403 to it (the
+  // grant is checked before the lookup); an admin gets the 404.
+  let nowhere =
+    EnvironmentId::from_u128(crate::db::sql::new_id().as_u128());
+  let err = move_secret(&tree_secret.id, &nowhere).await.unwrap_err();
+  assert_eq!(
+    err.status,
+    StatusCode::FORBIDDEN,
+    "missing destination"
+  );
+  let err = UpdateSecret {
+    id: tree_secret.id.clone(),
+    name: None,
+    environment: Some(nowhere),
+    description: None,
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  grant(vec![env_a.clone(), tree.id.clone()]).await.unwrap();
+  let err =
+    move_secret(&other_secret.id, &tree.id).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "parent grant");
+  assert_eq!(environment_of(&other_secret.id).await, tree_dev.id.0);
+  // Granted both ends, the move lands.
+  grant(vec![
+    env_a.clone(),
+    tree_prod.id.clone(),
+    tree_dev.id.clone(),
+  ])
+  .await
+  .unwrap();
+  let moved =
+    move_secret(&tree_secret.id, &tree_dev.id).await.unwrap();
+  assert_eq!(moved.environment.0, tree_dev.id.0);
+
+  // A granted environment archived since stays a 404 by its id,
+  // which the client already holds (the Terraform provider's
+  // gone-resource signal): only references outside the grants
+  // fold into FORBIDDEN, a path among them, as a path names no
+  // grant.
+  query::environment::delete_environment(tree_prod.id.clone())
+    .await
+    .unwrap();
+  let env_file = |environments: &[&str]| {
+    let body = cicada_client::api::read::GetEnvironmentEnvFile {
+      environments: environments
+        .iter()
+        .map(|environment| environment.to_string())
+        .collect(),
+      local_only: false,
+    };
+    let client = user.clone();
+    async move {
+      body
+        .resolve(&read_args(client))
+        .await
+        .map(|_| ())
+        .unwrap_err()
+    }
+  };
+  let unknown =
+    EnvironmentId::from_u128(crate::db::sql::new_id().as_u128());
+  assert_eq!(
+    get_environment(&user, &tree_prod.id.0)
+      .await
+      .unwrap_err()
+      .status,
+    StatusCode::NOT_FOUND
+  );
+  for granted_first in [
+    vec![tree_prod.id.0.as_str()],
+    vec![tree_dev.id.0.as_str(), tree_prod.id.0.as_str()],
+  ] {
+    assert_eq!(
+      env_file(granted_first.as_slice()).await.status,
+      StatusCode::NOT_FOUND,
+      "{granted_first:?}"
+    );
+  }
+  for hidden in ["perm-tree/prod", &tree.id.0, &unknown.0] {
+    assert_eq!(
+      get_environment(&user, hidden).await.unwrap_err().status,
+      StatusCode::FORBIDDEN,
+      "{hidden}"
+    );
+    assert_eq!(
+      env_file(&[hidden]).await.status,
+      StatusCode::FORBIDDEN,
+      "{hidden}"
+    );
+  }
+  // Nor does a secret move into it, even past the resolver's
+  // check (which a concurrent archive can follow): the update
+  // requires the destination active under its own lock.
+  let err = query::secret::update_secret(UpdateSecret {
+    id: tree_secret.id.clone(),
+    name: None,
+    environment: Some(tree_prod.id.clone()),
+    description: None,
+  })
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::NOT_FOUND);
+  assert_eq!(environment_of(&tree_secret.id).await, tree_dev.id.0);
+  query::environment::restore_environment(tree_prod.id.clone())
+    .await
+    .unwrap();
+
   grant(vec![env_a.clone()]).await.unwrap();
-  for id in [tree_prod.id, tree.id] {
+  for id in [tree_dev.id, tree_prod.id, tree.id] {
     query::environment::delete_environment(id.clone())
       .await
       .unwrap();

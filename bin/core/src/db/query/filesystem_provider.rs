@@ -459,7 +459,9 @@ pub async fn restore_filesystem_provider(
 }
 
 /// [restore_filesystem_provider] on a caller-owned transaction:
-/// the row is locked (`FOR UPDATE`), checked to be archived,
+/// the row is locked (`FOR UPDATE`), checked to be archived and
+/// its credential's encryption key to be active (409 otherwise,
+/// see [ensure_restored_keys_active](super::encryption_key::ensure_restored_keys_active)),
 /// renamed if an active row took its name, and un-archived —
 /// nothing commits here. The batch restore runs every id on one
 /// transaction so a failure rolls back the whole batch.
@@ -486,6 +488,15 @@ pub async fn restore_filesystem_provider_on(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  // The key its credential is encrypted under may have been
+  // archived after it (409 until restored).
+  super::encryption_key::ensure_restored_keys_active(
+    tx,
+    "filesystem_providers",
+    &[uuid],
+    None,
+  )
+  .await?;
   let free = free_restored_name(
     tx,
     "filesystem_providers",

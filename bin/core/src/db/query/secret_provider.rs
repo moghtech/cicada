@@ -397,9 +397,11 @@ pub async fn restore_secret_provider(
 }
 
 /// [restore_secret_provider] on a caller-owned transaction: the
-/// row is locked (`FOR UPDATE`), checked to be archived, renamed
-/// if an active row took its name, and un-archived — nothing
-/// commits here. The batch restore runs every id on one
+/// row is locked (`FOR UPDATE`), checked to be archived and its
+/// credential's encryption key to be active (409 otherwise, see
+/// [ensure_key_active](super::encryption_key::ensure_key_active)),
+/// renamed if an active row took its name, and un-archived —
+/// nothing commits here. The batch restore runs every id on one
 /// transaction so a failure rolls back the whole batch.
 pub async fn restore_secret_provider_on(
   tx: &mut Transaction<'_, Postgres>,
@@ -425,6 +427,13 @@ pub async fn restore_secret_provider_on(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
+  // The key its credential is encrypted under may have been
+  // archived after it (409 until restored).
+  super::encryption_key::ensure_key_active(
+    tx,
+    provider.encryption_key.as_ref(),
+  )
+  .await?;
 
   let name = free_restored_name(
     tx,

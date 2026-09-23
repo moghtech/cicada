@@ -14,7 +14,7 @@ pub(super) async fn pagination_suite() {
     ("50%_off", &page_env_b),
   ] {
     created.push(
-      query::secret::create_secret(
+      query::secret::create_secret_without_data(
         query::secret::CreateSecretQuery {
           name: String::from(name),
           environment: environment.clone(),
@@ -294,26 +294,12 @@ pub(super) async fn pagination_suite() {
 /// filesystem narrowing applied before the per category limit.
 pub(super) async fn search_suite() {
   use cicada_client::api::write::{
-    CreateDevice, CreateFilesystem, CreatePolicy, CreateUser,
+    CreateDevice, CreatePolicy, CreateUser,
   };
   use cicada_client::entities::node::NodeKind;
 
-  let create_fs = async |name: &str| {
-    query::filesystem::create_filesystem(CreateFilesystem {
-      name: String::from(name),
-      checkpointing: None,
-      interpolation: None,
-      encryption_key: None,
-      provider: None,
-      repo: None,
-      git_ref: None,
-      subpath: None,
-    })
-    .await
-    .unwrap()
-  };
-  let fs_a = create_fs("srch-fs-alpha").await;
-  let fs_b = create_fs("srch-fs-beta").await;
+  let fs_a = filesystem("srch-fs-alpha").await;
+  let fs_b = filesystem("srch-fs-beta").await;
   let create_node = async |fs: &str, name: String| {
     query::node::create_node(query::node::CreateNodeQuery {
       filesystem: cicada_client::entities::filesystem::FilesystemId(
@@ -337,14 +323,15 @@ pub(super) async fn search_suite() {
     create_node(&fs_b.id.0, format!("srch-node-other-{i}")).await;
   }
 
-  let secret =
-    query::secret::create_secret(query::secret::CreateSecretQuery {
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
       name: String::from("alpha-config"),
       environment: environment("srch-env").await,
       description: String::new(),
-    })
-    .await
-    .unwrap();
+    },
+  )
+  .await
+  .unwrap();
 
   // Substring match, case insensitive.
   let res =
@@ -369,6 +356,60 @@ pub(super) async fn search_suite() {
     res.secrets.iter().map(|s| &s.name).collect::<Vec<_>>(),
     vec!["alpha-config"],
   );
+
+  // Environments match and rank on the full path: with one `prod`
+  // per app, `srchapp1/prod` finds that one first (not five
+  // similar roots or arbitrary `prod` leaves), and the app alone
+  // ranks its root above the deeper path containing it.
+  let mut apps = Vec::new();
+  for i in 1..=6 {
+    let root =
+      query::environment::create_environment(CreateEnvironment {
+        parent: None,
+        name: format!("srchapp{i}"),
+        description: String::new(),
+        encryption_key: None,
+      })
+      .await
+      .unwrap();
+    let prod =
+      query::environment::create_environment(CreateEnvironment {
+        parent: Some(root.id.clone()),
+        name: String::from("prod"),
+        description: String::new(),
+        encryption_key: None,
+      })
+      .await
+      .unwrap();
+    apps.push((root.id, prod.id));
+  }
+  let top_environments = |keyword: &str| {
+    let keyword = String::from(keyword);
+    async move {
+      query::search::search(keyword, None, None, true)
+        .await
+        .unwrap()
+        .environments
+        .into_iter()
+        .map(|environment| environment.path)
+        .collect::<Vec<_>>()
+    }
+  };
+  assert_eq!(
+    top_environments("srchapp1/prod")
+      .await
+      .first()
+      .map(String::as_str),
+    Some("srchapp1/prod")
+  );
+  assert_eq!(
+    top_environments("srchapp1").await[..2],
+    ["srchapp1", "srchapp1/prod"]
+  );
+  for (root, prod) in apps {
+    purge_env(&prod).await;
+    purge_env(&root).await;
+  }
 
   // Filesystem narrowing applies before the limit: the permitted
   // node surfaces even with more matches on other filesystems.
@@ -514,14 +555,16 @@ pub(super) async fn search_suite() {
   // and a node on an archived filesystem stop matching (the
   // parent's archive entry is what brings the tree back).
   let hidden_env = environment("srch-hidden-env").await;
-  query::secret::create_secret(query::secret::CreateSecretQuery {
-    name: String::from("srch-hidden-secret"),
-    environment: hidden_env.clone(),
-    description: String::new(),
-  })
+  query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("srch-hidden-secret"),
+      environment: hidden_env.clone(),
+      description: String::new(),
+    },
+  )
   .await
   .unwrap();
-  let hidden_fs = create_fs("srch-hidden-fs").await;
+  let hidden_fs = filesystem("srch-hidden-fs").await;
   create_node(&hidden_fs.id.0, String::from("srch-hidden-node"))
     .await;
   let hidden = async || {
@@ -759,11 +802,13 @@ pub(super) async fn sorting_suite() {
     ("sort-secret-b", &envs[0]),
     ("sort-secret-a", &envs[1]),
   ] {
-    query::secret::create_secret(query::secret::CreateSecretQuery {
-      name: String::from(name),
-      environment: env.clone(),
-      description: String::new(),
-    })
+    query::secret::create_secret_without_data(
+      query::secret::CreateSecretQuery {
+        name: String::from(name),
+        environment: env.clone(),
+        description: String::new(),
+      },
+    )
     .await
     .unwrap();
   }

@@ -120,6 +120,14 @@ pub fn set_actor(user_id: &str) {
   });
 }
 
+/// The name of the auth api request in progress (`CreateApiKey`),
+/// as [layer] derived it: from the path, or from the body's `type`
+/// on the untyped roots (the root's own name when the body could
+/// not be read). `None` outside a request.
+pub fn current_method() -> Option<String> {
+  CONTEXT.try_with(|context| context.method.clone()).ok()
+}
+
 /// The request name, from the path, or for the untyped roots from
 /// the body's `type` (read and put back).
 async fn method_of_request(req: Request) -> (Request, String) {

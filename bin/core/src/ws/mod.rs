@@ -18,21 +18,37 @@ use axum::{
   },
   http::StatusCode,
 };
-use cicada_client::api::ws::{
-  CoreWsFrame, DeviceWsFrame, MountInfo, WS_CLOSE_PROTOCOL_MISMATCH,
-  WS_PROTOCOL, WsHello, WsRequest, WsResponse, WsWelcome,
+use cicada_client::{
+  api::ws::{
+    CoreWsFrame, DeviceWsFrame, MAX_DECLARED_MOUNTS,
+    MAX_MESSAGE_BYTES, MAX_MOUNT_ENVIRONMENTS, MountInfo,
+    WS_CLOSE_PROTOCOL_MISMATCH, WS_PROTOCOL, WsHello, WsRequest,
+    WsResponse, WsWelcome, normalize_mounts,
+  },
+  entities::{
+    device::DeviceRecord, filesystem::FilesystemId,
+    typeid::ResourceId as _,
+  },
 };
 use futures_util::{SinkExt as _, StreamExt as _, stream::SplitSink};
-use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
+use mogh_error::{
+  AddStatusCodeError as _,
+  anyhow::{Context as _, anyhow},
+};
 use serde_json::Value;
 use tokio::sync::{Semaphore, mpsc};
 use tracing::Instrument as _;
 
 use crate::{
   auth::middleware::{Client, DeviceSession},
-  db::query::{
-    environment::{expand_ids_with_ancestors, get_environment},
-    filesystem::get_filesystem,
+  db::{
+    query::{
+      environment::{
+        expand_ids_with_ancestors, resolve_environment_refs,
+      },
+      filesystem::get_filesystem,
+    },
+    sql::maybe_id,
   },
   permission::client_access,
   ws::registry::{DeviceConnection, Interest},
@@ -45,7 +61,7 @@ pub mod registry;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// Core pings on this interval; the peer's pong (auto-replied)
 /// keeps the connection observably alive both ways.
-const PING_INTERVAL: Duration = Duration::from_secs(20);
+const PING_INTERVAL: Duration = cicada_client::api::ws::PING_INTERVAL;
 /// No inbound frame for this long closes the connection.
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(50);
 /// Pending events settle this long before a frame is sent, so a
@@ -196,7 +212,8 @@ async fn connection(
   }
 
   let client = Client::Device(device.clone());
-  let interest = resolve_interest(&client, &hello.mounts).await;
+  let mounts = declared_mounts(&device, hello.mounts);
+  let interest = resolve_interest(&client, &mounts).await;
   let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER);
   let conn = DeviceConnection::new(
     device.clone(),
@@ -205,7 +222,7 @@ async fn connection(
     ip,
     hello.version,
     hello.agent,
-    hello.mounts,
+    mounts,
     interest,
     outbound,
   );
@@ -256,6 +273,28 @@ async fn connection(
     (chrono::Utc::now() - conn.connected_at).num_seconds()
   );
   Ok(())
+}
+
+/// A Hello's mount declaration, capped ([normalize_mounts]) before
+/// anything resolves or stores it: the declaration is re-resolved
+/// on every repeat Hello and periodically, and one from a runaway
+/// (or hostile) client must not cost Core a query per entry each
+/// time.
+fn declared_mounts(
+  device: &DeviceRecord,
+  mounts: Vec<MountInfo>,
+) -> Vec<MountInfo> {
+  let declared = mounts.len();
+  let (mounts, truncated) = normalize_mounts(mounts);
+  if truncated {
+    warn!(
+      "DEVICE WS | {} ({}) | declared {declared} mounts, keeping the first {} | at most {MAX_DECLARED_MOUNTS} mounts of at most {MAX_MOUNT_ENVIRONMENTS} environments each are subscribed to change events",
+      device.name,
+      device.id.0,
+      mounts.len()
+    );
+  }
+  mounts
 }
 
 /// The first application frame must be Hello. Control frames
@@ -355,9 +394,9 @@ async fn reader(
                 }
                 last_hello = Some(now);
                 let client = Client::Device(device.clone());
-                let interest =
-                  resolve_interest(&client, &hello.mounts).await;
-                *registry::lock(&conn.mounts) = hello.mounts;
+                let mounts = declared_mounts(device, hello.mounts);
+                let interest = resolve_interest(&client, &mounts).await;
+                *registry::lock(&conn.mounts) = mounts;
                 *registry::lock(&conn.interest) = interest;
               }
               Err(e) => {
@@ -610,14 +649,56 @@ async fn response_frame(
         };
       }
     };
+  response_from_bytes(id, parts.status, &bytes, MAX_MESSAGE_BYTES)
+}
+
+/// The [WsResponse] for a buffered response body. A body over
+/// `limit` makes a frame over it whatever its shape (see
+/// [encode_frame]): answered [too_large_response] right away,
+/// rather than parsed only to be discarded.
+fn response_from_bytes(
+  id: u64,
+  status: StatusCode,
+  bytes: &[u8],
+  limit: usize,
+) -> WsResponse {
+  if bytes.len() > limit {
+    warn!(
+      "DEVICE WS | the response to request {id} is {} bytes, over the {limit} byte websocket message limit | answered 413 instead",
+      bytes.len()
+    );
+    return too_large_response(id, bytes.len(), limit);
+  }
   let body =
-    serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
-      Value::String(String::from_utf8_lossy(&bytes).into_owned())
+    serde_json::from_slice::<Value>(bytes).unwrap_or_else(|_| {
+      Value::String(String::from_utf8_lossy(bytes).into_owned())
     });
   WsResponse {
     id,
-    status: parts.status.as_u16(),
+    status: status.as_u16(),
     body,
+  }
+}
+
+/// Stands in for a response too large for the device's inbound
+/// websocket limit: the device would drop the whole connection on
+/// it (failing everything else in flight), and ask for the same
+/// content again once reconnected. The request fails alone instead,
+/// and the error says how to get the content.
+fn too_large_response(
+  id: u64,
+  size: usize,
+  limit: usize,
+) -> WsResponse {
+  WsResponse {
+    id,
+    status: StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+    body: serde_json::json!({
+      "error": format!(
+        "The response is {size} bytes, over the {limit} byte websocket message limit | read it over the http transport instead"
+      ),
+      "trace": [],
+    }),
   }
 }
 
@@ -723,15 +804,54 @@ async fn send_frame(
   sink: &mut SplitSink<WebSocket, Message>,
   frame: &CoreWsFrame,
 ) -> Result<(), ()> {
+  match encode_frame(frame, MAX_MESSAGE_BYTES) {
+    Some(text) => {
+      send_message(sink, Message::Text(text.into())).await
+    }
+    None => Ok(()),
+  }
+}
+
+/// The frame as the text message to send, never over `limit` (the
+/// device's inbound [MAX_MESSAGE_BYTES]): a message over it makes
+/// the device drop the connection, and everything in flight on it.
+/// A response over it is replaced by a [too_large_response]; any
+/// other frame (never that large in practice) is dropped with a
+/// warning, like one that fails to serialize.
+fn encode_frame(frame: &CoreWsFrame, limit: usize) -> Option<String> {
   let text = match serde_json::to_string(frame) {
     Ok(text) => text,
     // Unreachable: protocol frames always serialize.
     Err(e) => {
       error!("Failed to serialize ws frame: {e:?}");
-      return Ok(());
+      return None;
     }
   };
-  send_message(sink, Message::Text(text.into())).await
+  if text.len() <= limit {
+    return Some(text);
+  }
+  match frame {
+    CoreWsFrame::Response(response) => {
+      warn!(
+        "DEVICE WS | the response to request {} is {} bytes, over the {limit} byte websocket message limit | answered 413 instead",
+        response.id,
+        text.len()
+      );
+      let replacement = CoreWsFrame::Response(too_large_response(
+        response.id,
+        text.len(),
+        limit,
+      ));
+      serde_json::to_string(&replacement).ok()
+    }
+    _ => {
+      warn!(
+        "DEVICE WS | dropping a {} byte frame, over the {limit} byte websocket message limit",
+        text.len()
+      );
+      None
+    }
+  }
 }
 
 /// Sends with a timeout: a peer that stops reading (its receive
@@ -762,6 +882,17 @@ pub(crate) async fn resolve_interest(
   client: &Client,
   mounts: &[MountInfo],
 ) -> Interest {
+  resolve_interest_checked(client, mounts).await.0
+}
+
+/// [resolve_interest], and whether every lookup behind it
+/// succeeded. A failure narrows the interest, which then cannot
+/// tell whether a policy write changed anything
+/// ([events::PolicyChange]).
+pub(crate) async fn resolve_interest_checked(
+  client: &Client,
+  mounts: &[MountInfo],
+) -> (Interest, bool) {
   let (filesystem_access, secret_access) =
     match client_access(client).await {
       Ok(access) => access,
@@ -770,56 +901,102 @@ pub(crate) async fn resolve_interest(
           "Failed to resolve device policies for ws interest: {:#}",
           e.error
         );
-        return Interest::none();
+        return (Interest::none(), false);
       }
     };
+  let mut exact = true;
 
   let mut interest = Interest {
     permitted_environments: secret_access.read,
     ..Default::default()
   };
+  // Every distinct reference resolves once, however many mounts
+  // share it.
+  let mut filesystems = Vec::new();
+  let mut environments = Vec::new();
+  {
+    let mut seen_filesystems = std::collections::HashSet::new();
+    let mut seen_environments = std::collections::HashSet::new();
+    for mount in mounts {
+      if let Some(filesystem) = &mount.filesystem
+        && seen_filesystems.insert(filesystem.as_str())
+      {
+        filesystems.push(filesystem.as_str());
+      }
+      for environment in &mount.environments {
+        if seen_environments.insert(environment.as_str()) {
+          environments.push(environment.clone());
+        }
+      }
+    }
+  }
+  for filesystem in filesystems {
+    match get_filesystem(filesystem.to_string()).await {
+      // Not permitted: no subscription, the read path denies the
+      // content anyway.
+      Ok(filesystem) => {
+        if filesystem_access.can_read(&filesystem.id) {
+          interest.filesystems.insert(filesystem.id.0);
+        }
+      }
+      // Not an active filesystem: an archived one the reference
+      // names still subscribes (when permitted), so its restore
+      // reaches the device. Unknown: no subscription. Deliberately
+      // no filesystem analog of env_wildcard: a filesystem created
+      // later starts empty, its first node writes emit events, and
+      // the periodic interest refresh picks the id up — whereas
+      // environments matter by name immediately (their secrets
+      // interpolate into other mounts).
+      Err(e) if e.status == StatusCode::NOT_FOUND => {
+        match archived_filesystem_ids(filesystem).await {
+          Ok(ids) => interest.archived_filesystems.extend(
+            ids
+              .into_iter()
+              .filter(|id| filesystem_access.can_read(id))
+              .map(|id| id.0),
+          ),
+          Err(e) => {
+            exact = false;
+            debug!(
+              "Failed to look up archived filesystems for ws interest: {:#}",
+              e.error
+            );
+          }
+        }
+      }
+      Err(e) => {
+        exact = false;
+        debug!(
+          "Failed to resolve a mounted filesystem for ws interest: {:#}",
+          e.error
+        );
+      }
+    }
+  }
   // The permitted environments the mounts declare, expanded to
   // their ancestor chains below.
   let mut mounted = Vec::new();
-  for mount in mounts {
-    if let Some(filesystem) = &mount.filesystem {
-      match get_filesystem(filesystem.clone()).await {
-        Ok(filesystem)
-          if filesystem_access.can_read(&filesystem.id) =>
-        {
-          interest.filesystems.insert(filesystem.id.0);
+  match resolve_environment_refs(&environments).await {
+    Ok(resolved) => {
+      // One does not exist (yet): match any permitted environment
+      // rather than missing its later creation.
+      interest.env_wildcard = resolved.iter().any(Option::is_none);
+      for environment in resolved.into_iter().flatten() {
+        if interest.permitted_environments.as_ref().is_none_or(
+          |permitted| permitted.contains(&environment.id.0),
+        ) {
+          mounted.push(environment.id);
         }
-        // Unknown or not permitted: no subscription. The read
-        // path denies the content anyway. Deliberately no
-        // filesystem analog of env_wildcard: a filesystem created
-        // later starts empty, its first node writes emit events,
-        // and the periodic interest refresh picks the id up —
-        // whereas environments matter by name immediately (their
-        // secrets interpolate into other mounts).
-        _ => {}
       }
     }
-    for environment in &mount.environments {
-      match get_environment(environment).await {
-        Ok(environment) => {
-          if interest.permitted_environments.as_ref().is_none_or(
-            |permitted| permitted.contains(&environment.id.0),
-          ) {
-            mounted.push(environment.id);
-          }
-        }
-        // Does not exist (yet): match any permitted environment
-        // rather than missing its later creation. A transient
-        // failure must not widen the subscription; the periodic
-        // refresh retries.
-        Err(e) if e.status == StatusCode::NOT_FOUND => {
-          interest.env_wildcard = true
-        }
-        Err(e) => debug!(
-          "Failed to resolve environment '{environment}' for ws interest: {:#}",
-          e.error
-        ),
-      }
+    // A transient failure must not widen the subscription; the
+    // periodic refresh retries.
+    Err(e) => {
+      exact = false;
+      debug!(
+        "Failed to resolve the mounted environments for ws interest: {:#}",
+        e.error
+      );
     }
   }
   // The mounts read what their environments inherit too, so a
@@ -832,6 +1009,7 @@ pub(crate) async fn resolve_interest(
       .environments
       .extend(chain.into_iter().map(|id| id.0)),
     Err(e) => {
+      exact = false;
       debug!(
         "Failed to expand mounted environments to their ancestors for ws interest: {:#}",
         e.error
@@ -841,7 +1019,29 @@ pub(crate) async fn resolve_interest(
         .extend(mounted.into_iter().map(|id| id.0));
     }
   }
-  interest
+  (interest, exact)
+}
+
+/// The archived filesystems a mount's filesystem reference (id or
+/// name) names: several can share a name once archived.
+async fn archived_filesystem_ids(
+  id_or_name: &str,
+) -> mogh_error::Result<Vec<FilesystemId>> {
+  let ids = sqlx::query_scalar::<_, uuid::Uuid>(
+    "SELECT id FROM filesystems
+     WHERE (id = $1 OR name = $2) AND archived IS NOT NULL",
+  )
+  .bind(maybe_id::<FilesystemId>(id_or_name))
+  .bind(id_or_name)
+  .fetch_all(crate::db::pool())
+  .await
+  .context("Failed to query archived filesystems")?;
+  Ok(
+    ids
+      .into_iter()
+      .map(|id| FilesystemId::from_u128(id.as_u128()))
+      .collect(),
+  )
 }
 
 #[cfg(test)]
@@ -875,6 +1075,117 @@ mod tests {
       text(&hello_frame()),
     ]);
     assert!(read_hello(&mut frames).await.is_ok());
+  }
+
+  /// Frames the device would drop the connection on never leave:
+  /// an oversized response becomes a 413 for the same request, an
+  /// oversized body is answered 413 before it is even parsed, and
+  /// everything within the limit goes out unchanged.
+  #[test]
+  fn oversized_frames_never_reach_the_device() {
+    let limit = 1024;
+    let response = |body: Value| {
+      CoreWsFrame::Response(WsResponse {
+        id: 7,
+        status: 200,
+        body,
+      })
+    };
+    let small = response(serde_json::json!({ "data": "x" }));
+    assert_eq!(
+      encode_frame(&small, limit).unwrap(),
+      serde_json::to_string(&small).unwrap()
+    );
+    // Control bytes escape to six characters each: a body within
+    // the limit as bytes can still make an oversized frame.
+    let large =
+      response(serde_json::json!({ "data": "\0".repeat(400) }));
+    let text = encode_frame(&large, limit).unwrap();
+    assert!(text.len() <= limit);
+    let CoreWsFrame::Response(replaced) =
+      serde_json::from_str::<CoreWsFrame>(&text).unwrap()
+    else {
+      panic!("not a response: {text}");
+    };
+    assert_eq!(replaced.id, 7);
+    assert_eq!(replaced.status, 413);
+    assert!(
+      replaced.body["error"]
+        .as_str()
+        .unwrap()
+        .contains("websocket message limit")
+    );
+    // Other frames are dropped rather than replaced.
+    let events =
+      CoreWsFrame::Event(cicada_client::api::ws::WsEvents {
+        events: vec![
+          cicada_client::api::ws::ChangeEvent::AllChanged;
+          limit
+        ],
+      });
+    assert!(encode_frame(&events, limit).is_none());
+
+    // The body pre-check.
+    let replaced = response_from_bytes(
+      9,
+      StatusCode::OK,
+      &vec![b'a'; limit + 1],
+      limit,
+    );
+    assert_eq!((replaced.id, replaced.status), (9, 413));
+    let kept = response_from_bytes(
+      9,
+      StatusCode::CREATED,
+      br#"{"id":"x"}"#,
+      limit,
+    );
+    assert_eq!(
+      (kept.status, kept.body["id"].as_str()),
+      (201, Some("x"))
+    );
+    // A non-JSON body is carried as a string, as before.
+    let text =
+      response_from_bytes(9, StatusCode::OK, b"plain", limit);
+    assert_eq!(text.body, Value::String(String::from("plain")));
+  }
+
+  /// A Hello's declaration is capped before it is resolved or
+  /// stored, whatever the device sent.
+  #[test]
+  fn declared_mounts_are_capped() {
+    let now = chrono::Utc::now();
+    let device = DeviceRecord {
+      id: cicada_client::entities::device::DeviceId::from_u128(1),
+      name: String::from("capped"),
+      public_keys: Vec::new(),
+      enabled: true,
+      groups: Vec::new(),
+      connected: false,
+      periphery_version: None,
+      agent: None,
+      mounts: Vec::new(),
+      last_seen_at: None,
+      cidr_whitelist: Vec::new(),
+      created_at: now,
+      updated_at: now,
+      key_max_age_secs: 0,
+    };
+    let mounts = (0..MAX_DECLARED_MOUNTS * 4)
+      .map(|i| MountInfo {
+        filesystem: Some(format!("fs-{i}")),
+        environments: (0..MAX_MOUNT_ENVIRONMENTS * 2)
+          .map(|e| format!("env-{e}"))
+          .collect(),
+        kind: cicada_client::api::ws::MountKind::Tmpfs,
+        mountpoint: format!("/run/cicada/{i}"),
+        rw: false,
+      })
+      .collect();
+    let mounts = declared_mounts(&device, mounts);
+    assert_eq!(mounts.len(), MAX_DECLARED_MOUNTS);
+    assert!(mounts.iter().all(
+      |mount| mount.environments.len() == MAX_MOUNT_ENVIRONMENTS
+    ));
   }
 
   #[tokio::test]
