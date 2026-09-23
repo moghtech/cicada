@@ -6,11 +6,13 @@ Config files and secrets change over time, and a bad change to either can take a
 
 A **checkpoint** is a stored version of a file's or secret's data, encrypted at rest like the live copy.
 
-With checkpointing **enabled** (the default), every data change records a checkpoint first, so history accumulates without anyone thinking about it. The mode is set per [filesystem](./filesystems.md) with a per-file override, and individual API writes can force or skip one regardless. Checkpoints can also take a **name and description**, and "known good before cutover" beats scanning timestamps during an incident.
+With checkpointing **enabled** (the default), every data change records a checkpoint first, so history accumulates without anyone thinking about it. A save through a writable [FUSE mount](./mounts.md#fuse-mounts) counts as one change, recording one checkpoint of the contents the file is closed with rather than one per chunk written. A save made by writing a temp file and renaming it over the original (`sed -i` and most editors) checkpoints the original once, while the temp file, archived by the rename, keeps the checkpoint its own close recorded until it is purged. The mode is set per [filesystem](./filesystems.md) with a per-file override, and individual API writes can force or skip one regardless. Checkpoints can also take a **name and description**, and "known good before cutover" beats scanning timestamps during an incident.
 
 Checkpoints are listed per file or secret, and any one can be read back and re-applied to roll back a bad change. Rolling back is itself a data change, so it records a checkpoint too and you can roll forward again.
 
 Managing checkpoints (renaming, deleting, changing their encryption key) is admin-only, and they rotate with their file or secret onto a new [encryption key](./encryption.md).
+
+Deleting a checkpoint is permanent (checkpoints are not archived), and a file's or secret's **newest** checkpoint cannot be deleted. It records the current value, and its version number is the current version the [Vault API](./ecosystem/vault-api.md#versions-delete-undelete-destroy) serves, so deleting it would rewind the versions and hand its number to the next write. `DeleteCheckpoint` answers `400` for it, `BatchDeleteCheckpoints` refuses the whole batch when it names one, and the UI disables its Delete button. Older checkpoints delete freely, and deleting the file or secret itself (permanently) removes its whole history.
 
 For high-churn files where history is noise, set the file's (or filesystem's) checkpointing mode to `Disabled`.
 
@@ -19,6 +21,8 @@ For high-churn files where history is noise, set the file's (or filesystem's) ch
 Deleting an **active** file, folder, secret, filesystem, environment, secret provider, filesystem provider, key provider, or encryption key archives it rather than destroying it. Archived resources leave normal listings and device mounts, but stay encrypted in the database and can be **restored** at any time (folders restore with their whole subtree, and name collisions get a ` (restored)` suffix).
 
 Deleting an **archived** resource is permanent.
+
+An archived resource keeps referencing its [encryption key](./encryption.md#deleting-is-archiving), which can be archived after it. Restoring the resource then answers `409` until the key is restored first.
 
 So a fat-fingered delete of a production config file is a restore away from recovery, while purging for good stays possible when you mean it.
 
@@ -34,7 +38,7 @@ The page is backed by the `ListArchive` read, returning the same rows tagged by 
 
 Every archivable kind has batch writes taking a list of `ids`.
 
-- **Restore** covers `BatchRestoreFilesystems`, `BatchRestoreNodes`, `BatchRestoreEnvironments`, `BatchRestoreSecrets`, `BatchRestoreSecretProviders`, `BatchRestoreFilesystemProviders`, `BatchRestoreKeyProviders`, and `BatchRestoreEncryptionKeys`. Restores apply one id at a time, in order, **all or nothing**. The batch runs in one transaction, so any failure (an unknown id, one that is not archived, a key whose provider is archived) rolls back everything, and the response lists what was restored. The single-restore rules apply per id, so an encryption key needs its provider active, a name taken in the meantime gets the ` (restored)` suffix, and a restored key initializes on the spot. `BatchRestoreNodes` restores each id with its archived descendants and *skips* ids that are not archived (where `RestoreNode` would error), so an overlapping selection, such as a file inside a folder listed earlier, is fine.
+- **Restore** covers `BatchRestoreFilesystems`, `BatchRestoreNodes`, `BatchRestoreEnvironments`, `BatchRestoreSecrets`, `BatchRestoreSecretProviders`, `BatchRestoreFilesystemProviders`, `BatchRestoreKeyProviders`, and `BatchRestoreEncryptionKeys`. Restores apply one id at a time, in order, **all or nothing**. The batch runs in one transaction, so any failure (an unknown id, one that is not archived, a key whose provider is archived, an item whose encryption key is archived) rolls back everything, and the response lists what was restored. The single-restore rules apply per id, so an encryption key needs its provider active, a name taken in the meantime gets the ` (restored)` suffix, and a restored key initializes on the spot. `BatchRestoreNodes` restores each id with its archived descendants and *skips* ids that are not archived (where `RestoreNode` would error), so an overlapping selection, such as a file inside a folder listed earlier, is fine.
 - **Delete** covers `BatchDeleteFilesystems`, `BatchDeleteNodes`, `BatchDeleteEnvironments`, `BatchDeleteSecrets`, `BatchDeleteSecretProviders`, `BatchDeleteFilesystemProviders`, `BatchDeleteKeyProviders`, and `BatchDeleteEncryptionKeys`. This is the two-stage delete, decided per id. Active ids are archived, already archived ids removed permanently. The Archive page's **Permanently Delete** sends archived ids, so it purges, while the same request from a normal listing archives.
 
 ```bash

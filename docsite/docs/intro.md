@@ -192,7 +192,7 @@ Cicada delivers plain files, so anything reading a dotenv file, config file, or 
 
 ### Loading Komodo configuration from Cicada
 
-[Komodo](https://komo.do/) (and Cicada itself) implements the `mogh_config` library for configuration loading.  Keep Komodo's `core.config.toml` in a Cicada filesystem and load it directly into memory.
+[Komodo](https://komo.do/) loads its configuration with the `mogh_config` library, whose `cicada` feature accepts `cicada://` config paths. Keep Komodo's `core.config.toml` in a Cicada filesystem and load it directly into memory. (Cicada's own Core and Periphery build `mogh_config` without that feature, so they read their config from local files and the environment only.)
 
 ```toml
 # komodo/core.config.toml in Cicada

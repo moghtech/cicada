@@ -112,7 +112,7 @@ token_ttl_secs = 900
 - More issuers can be stored on the database by super admins, on the Access page's **Login** tab (each issuer has its own page, where its rules are edited and the [logins](../audit-logs.md) of its workloads are listed) or over the auth API (`/auth/manage/CreateTrustedIssuer`, `Update...`, `Delete...`, `ListTrustedIssuers`), which takes a super admin's API key for these requests (the [Terraform provider](../ecosystem/terraform.md)'s `cicada_trusted_issuer` uses them), next to the read-only ones from the config. Changes to a rule reach the tokens its user already holds, not just the next exchange: removing a rule or an issuer deletes the users of its rules, a rule that loses its admin flag or a group takes it from its user, and **disabling a rule or an issuer** leaves its users with nothing, which is the way to stop a compromised workload. For stored issuers that happens with the write, for the config's on the next start.
 - Failed exchanges count against the [auth rate limit](#sessions) by client IP. Hosted CI runners share IPs between customers, so keep the limit generous if workloads come from them.
 
-Users can additionally enroll **passkeys** and **TOTP** two-factor from their profile once signed in.
+Users can additionally enroll **passkeys** and **TOTP** two-factor from their profile once signed in. TOTP secrets are stored [encrypted](../encryption.md#totp-secrets) under a `Database`, `Disk` or `External` encryption key, never a Memory one, so TOTP enrollment needs such a key. Enrolling shows ten single-use recovery codes, which log in when the authenticator, or the key holding the secret, is unavailable.
 
 User registration behavior is controlled by three options.
 
@@ -129,7 +129,7 @@ jwt_ttl = "1-day"
 
 With an empty `jwt_secret`, all sessions are invalidated whenever Core restarts. Set a fixed secret to keep users logged in across restarts.
 
-Changes to how a user can log in (password, username, 2FA, linked logins, new API keys) and to how anyone can (login providers, trusted issuers) need a **recent login**: a session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good.
+Changes to how a user can log in (password, username, 2FA, linked logins, new API keys) and to how anyone can (login providers, trusted issuers) need a **recent login**: a session older than `reauthentication_window_seconds` (default `900`, `0` disables the check) gets `403` and has to log in again, second factor included. A leaked session token is then not enough to take an account over for good. An API key has no login to be recent: whatever the window, it is refused (`403`) every change to its user's own logins, and of these changes takes only the login provider and trusted issuer management (a super admin's key).
 
 A failed external login (registration disabled, not in an allowed group, denied at the provider) sends the browser back to the login page, which shows the reason, instead of leaving the user on a page of JSON.
 
@@ -176,8 +176,8 @@ If the configured database does not exist, Core creates it on startup (the user 
 ## Logging
 
 ```toml
-logging.level = "info"        # off / error / warn / info / debug / trace
-logging.stdio = "standard"    # standard / json / none
+logging.level = "info"        # error / warn / info / debug / trace
+logging.stdio = "standard"    # standard / json / none (none silences stdout)
 logging.otlp_endpoint = ""    # export traces via OpenTelemetry OTLP
 pretty_startup_config = true  # multi-line startup config log
 ```

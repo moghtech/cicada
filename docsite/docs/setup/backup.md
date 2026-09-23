@@ -7,20 +7,26 @@ A complete Cicada backup has three parts, and only two of them are files on the 
 All state lives in Postgres (filesystems, files, secrets, users, policies, checkpoints), with sensitive data encrypted at rest. Back it up with standard tooling.
 
 ```bash
-docker exec cicada-database pg_dump -U cicada -d cicada | gzip > cicada-backup.sql.gz
+set -o pipefail
+docker compose -p cicada -f cicada/core.compose.yaml exec -T cicada-database \
+  pg_dump -U cicada -d cicada | gzip > cicada-backup.sql.gz
 ```
 
-Restore into a fresh database and Core picks it up on next start.
+Without `pipefail`, the exit status is gzip's, which hides a failed dump.
+
+Restore into a fresh database **before Core starts on it**. Core migrates an empty database on startup, and the dump's tables would then collide with the ones it created. Start only the database service and load the dump, then start Core as the [recovery order](#recovery-in-order) describes.
 
 ```bash
-gunzip -c cicada-backup.sql.gz | docker exec -i cicada-database psql -U cicada -d cicada
+docker compose -p cicada -f cicada/core.compose.yaml up -d --wait cicada-database
+gunzip -c cicada-backup.sql.gz | docker compose -p cicada -f cicada/core.compose.yaml \
+  exec -T cicada-database psql -U cicada -d cicada -v ON_ERROR_STOP=1
 ```
 
 ## 2. Core's keys and config
 
 The `keys` volume holds Core's X25519 private key (`/config/keys`). Devices pin Core's public key for the Noise handshake, so restoring with a *different* key means every device fails to authenticate until its `core_public_key` is updated or refetched. Back the volume up alongside the database, with your config file if you use one.
 
-The same applies to each device's Periphery `keys` volume, since the device's identity *is* its keypair. A device restored without its key re-onboards.
+The same applies to each device's Periphery `keys` volume, since the device's identity *is* its keypair. A device restored without its key cannot onboard again under the same name, since Core reports the name taken. Give it a [recovery key](./connect-devices.mdx#recovery-keys), or delete the device so it onboards anew.
 
 ## 3. Memory encryption key material
 
@@ -32,7 +38,7 @@ If that material is lost, no backup brings the encrypted data back. Store it in 
 
 ## Recovery, in order
 
-1. Restore the Postgres dump.
-2. Restore the `keys` volume (or accept re-onboarding every device).
-3. Start Core, log in, and initialize each Memory encryption key.
-4. Devices reconnect and resume syncing on their own.
+1. Restore the Postgres dump, with only the database service running.
+2. Restore Core's `keys` volume, so the public key devices have pinned stays valid. Without it, every device fails to authenticate until its `core_public_key` is updated or refetched. A device whose own key was lost needs a [recovery key](./connect-devices.mdx#recovery-keys), or deleting so it onboards anew. So does a device that rotated its key after the dump was taken, since the restored database only knows its retired key.
+3. Start Core (`docker compose -p cicada -f cicada/core.compose.yaml up -d`), log in, and initialize each Memory encryption key.
+4. Devices whose keys the restored database still knows reconnect and resume syncing on their own.

@@ -2,6 +2,8 @@
 
 A **Filesystem** is a named tree of folders and files defined centrally in Cicada. File contents are stored [encrypted at rest](./encryption.md) like secrets, so they can hold sensitive information inline. You edit them in the Core UI or over the API, and devices mount the result locally without raw data touching any disk.
 
+A filesystem's name is its mount directory on devices, so it is one path component (not empty, not `.` or `..`, no `/`). It also cannot contain `,`, `|`, `;`, `?` or a line break, which separate [mount specs](./mounts.md), their parameters and hook selectors, and start the query of a `cicada://` path. A `=` or a bare `*` is allowed, but a [hook](./mounts.md#reload-and-restart-hooks) has to select such a filesystem by its mountpoint. See the [name rules](./ecosystem/api.md#name-rules).
+
 ## Configuration
 
 Each folder or file carries its own settings.
@@ -12,17 +14,19 @@ Each folder or file carries its own settings.
 
 ## Interpolation and Environment Layering
 
-Files interpolate against secret environments, governed by the file's interpolation mode. Which environments a file resolves against is set per api call or [device mount](./mounts.md), with the `env=` parameter.
+Files interpolate against secret environments, governed by the file's interpolation mode. Which environments a file resolves against is set per api call or [device mount](./mounts.md), with the `env=` parameter, by id or path.
 
 ```toml
 # staging device
-filesystems = ["app|env=base,staging"]
+filesystems = ["app|env=app/staging"]
 
 # production device
-filesystems = ["app|env=base,prod"]
+filesystems = ["app|env=app/prod"]
 ```
 
-Environments apply in order, and when a name exists in several, **the later one wins**. Shared values live once in `base`, and each deployment overrides only what differs. The template file is identical everywhere.
+[Environments form a tree](./secrets.md#environments), and a child inherits its parents. Shared values live once in `app`, `app/staging` and `app/prod` override only what differs, and `env=app/prod` resolves against both. The template file is identical everywhere.
+
+Several environments can also be listed, `,`-separated, for values that do not share a parent: `env=app/prod,shared/prod`. They apply in order, and when a name exists in several, **the later one wins**.
 
 A mount with no `env=` has no secrets available at all. Templates only resolve against environments you select explicitly, and that the device is granted by policy.
 

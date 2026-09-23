@@ -10,6 +10,9 @@ services:
       - /run/cicada:/run/cicada
       # Optional: Mount an additional root CA to trust
       # - /path/to/root_ca.crt:/usr/local/share/ca-certificates/root_ca.crt
+      # Optional: the Docker API for CICADA_HOOKS `docker=` actions.
+      # Root equivalent on the host; prefer the socket proxy below.
+      # - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       CICADA_ADDRESS: https://cicada.example.com
       CICADA_FILESYSTEMS: "my-filesystem|env=app/prod|uid=1000"
@@ -22,7 +25,8 @@ services:
       # CICADA_AUTO_SHUTDOWN: 30s
       ## Restart (or signal) the containers reading the mounts when
       ## their contents change. Needs the Docker API: bind the socket
-      ## above (root equivalent), or point at the socket proxy below.
+      ## in volumes above (root equivalent), or point at the socket
+      ## proxy below.
       # CICADA_HOOKS: "my-filesystem|docker=my-app"
       # CICADA_DOCKER_HOST: tcp://docker-socket-proxy:2375
 

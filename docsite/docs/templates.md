@@ -22,6 +22,8 @@ The reference syntax is set per filesystem and overridden per file, so you can p
 
 Files default to `Inherit`, taking the mode from their filesystem.
 
+A reference ends at the mode's closing delimiter and splits at its first `:` (see [missing secrets](#missing-secrets)), so Core refuses `:` in secret names. A name containing `]` cannot be referenced in `Brackets` mode, nor one containing `}` in `CurlyBrackets` or `EnvVar` mode, and a name containing the mode's opener (`[[`, `{{` or `${`) reads as a nested reference. Such names are allowed, since the other modes and the env file exports serve them, so pick the mode accordingly.
+
 :::info
 `EnvVar` mode matches only the `${SECRET_NAME}` form, and a bare `$SECRET_NAME` is never interpolated.
 :::

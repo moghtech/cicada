@@ -78,7 +78,8 @@ core_tls_insecure_skip_verify = false
 ## per mount. The wait restarts with every further change and runs
 ## out at five times this value at the latest. Two mounts syncing
 ## against a slow Core can still straddle it. Individual hooks
-## override it with `debounce=`.
+## override it with `debounce=`, which takes a duration (`500ms`,
+## `2s`; a bare number is seconds).
 ## Env: CICADA_HOOK_DEBOUNCE_MS
 ## Default: 1000
 # hook_debounce_ms = 1000
@@ -109,6 +110,16 @@ private_key = "file:/config/keys/cperiphery.key"
 ## this is set.
 ## Default: "" (disabled)
 # key_rotation_interval = "30d"
+
+## Core's public key, pinned for the Noise handshake. When empty, it
+## is fetched from Core's `/public_key` route on connect (trust on
+## first use). Accepts the PEM or base64 key inline, or
+## `file:/path/to/ccore.pub`: Core writes it next to its private key
+## (eg. `/config/keys/ccore.pub` on the Core host); copy it to this
+## device.
+## Env: CICADA_CORE_PUBLIC_KEY
+## Default: empty (fetched)
+# core_public_key = "file:/etc/cicada/keys/ccore.pub"
 
 ## Make Onboarding Keys in Access page.
 ## Not needed if device is already onboarded.
@@ -172,11 +183,13 @@ private_key = "file:/config/keys/cperiphery.key"
 ## `transport=http` syncs this mount over plain signed requests instead of
 ## the websocket (pushed wakes still apply whenever the socket is up).
 ##
-## Secret environments: `env=base,prod` (also `environments=`) selects the secret
-## environments used for interpolation. They are applied in order, so when the
-## same secret name exists in several, the later environment wins. The device
-## must be granted each environment by a policy. Without `env`, no secrets are
-## available to interpolate.
+## Secret environments: `env=app/prod` (also `environments=`) selects the secret
+## environments used for interpolation, by id or path. A child environment
+## inherits its parents, so `env=app/prod` already covers `app`. Several are
+## applied in order (`env=app/prod,shared/prod`), so when the same secret name
+## exists in several, the later environment wins. The device must be granted
+## each environment by a policy. Without `env`, no secrets are available to
+## interpolate.
 ##
 ## Example:
 ##
@@ -188,14 +201,14 @@ private_key = "file:/config/keys/cperiphery.key"
 ##   "app4|mount=/custom/app4|uid=1000|rw=true",  # mounts app4 to /custom/app4 with files owned by UID 1000 and GID 1000 with rw
 #    # mounts app5 to /custom/app5 with files owned by UID 1000 and GID 999, with 1001 allowed write access, 1002 read only
 ##   "app5|mount=/custom/app5|uid=1000|gid=999|allow=1001:rw,1002",
-##   "app9|env=base,prod",                       # mounts app9 with secrets from 'base', overlaid by 'prod'
+##   "app9|env=app/prod",                         # tmpfs at /run/cicada/app9 with secrets from 'app/prod' (and 'app', which it inherits)
 ##   "app6|kind=fuse",                            # serves app6 over FUSE at /run/cicada/app6
 ##   "app7|kind=tmpfs|sync=30s",                  # tmpfs at /run/cicada/app7, resynced every 30s
 ##   "app8|clear=false",                          # tmpfs at /run/cicada/app8, contents kept on shutdown
 ## ]
 ## ```
 ## Env: CICADA_FILESYSTEMS (specs separated by `;` or newlines, since `,` is used
-##   for lists inside a spec, eg. `CICADA_FILESYSTEMS="app1|env=base,prod;app2"`)
+##   for lists inside a spec, eg. `CICADA_FILESYSTEMS="app1|env=app/prod,shared;app2"`)
 ## Default: []
 filesystems = []
 
@@ -204,12 +217,13 @@ filesystems = []
 ## holding one file per secret, using
 ## `environment_names|mount=/path/to/file|uid=$UID|sync=60` syntax.
 ##
-## Before the first `|`, one or more environments (by name or id)
-## separated by `,`. They are merged by Core in order, so when several
-## hold the same secret name, the later environment wins. Entries
-## resolved through the environments' secret mappings are included,
-## local secrets taking priority. The device must be granted read on
-## every listed environment by a policy.
+## Before the first `|`, one or more environments (by id or path, eg.
+## `app/prod`) separated by `,`. They are merged by Core in order, so
+## when several hold the same secret name, the later environment wins.
+## A child environment inherits its parents (`app/prod` already covers
+## `app`), and entries resolved through the environments' secret
+## mappings are included, local secrets taking priority. The device
+## must be granted read on every listed environment by a policy.
 ##
 ## After the environments, the order of the parameters does not matter:
 ## - `kind` (or `format`): the layout. `env` (default) writes one file
@@ -220,12 +234,16 @@ filesystems = []
 ##   Kubernetes secret volumes. Secrets whose name is not a plain file
 ##   name (contains `/`, is `.` or `..`) are skipped with a warning.
 ## - `mount` (or `local`): the file to write, or with `kind=dir` the
-##   directory. Relative paths are relative to `$default_mount_root`;
-##   when omitted the target is
-##   `$default_mount_root/<names joined with '-'>/.env`, or
-##   `$default_mount_root/<names joined with '-'>/` with `kind=dir`.
-##   When the target is not RAM backed (tmpfs), a warning is logged, as
-##   the secrets are then written to persistent storage.
+##   directory. Relative paths are relative to `$default_mount_root`.
+##   When omitted, one environment nests by its path:
+##   `$default_mount_root/app/prod/.env`, or the directory
+##   `$default_mount_root/app/prod/` with `kind=dir` (the env file lives
+##   in its own directory so it can be bind mounted without exposing
+##   the mount root). Several join their paths with `-`, each `/`
+##   becoming `-` (`app/prod,app2/prod` ->
+##   `$default_mount_root/app-prod-app2-prod/.env`), so set `mount` for
+##   those. When the target is not RAM backed (tmpfs), a warning is
+##   logged, as the secrets are then written to persistent storage.
 ## - `uid` / `gid`: owner of the file(s). Defaults to the periphery
 ##   user, `gid` inherits `uid`.
 ## - `mode` (or `perm`): octal mode of the file(s), default `0600`.
@@ -245,6 +263,7 @@ filesystems = []
 ##
 ## ```
 ## environments = [
+##   "app/prod",                 # app/prod's secrets (app's included) to /run/cicada/app/prod/.env
 ##   "env1|mount=app1.env",      # writes env1 secrets to /run/cicada/app1.env
 ##   "env2,env3|mount=app2.env", # env2 and env3 merged, env3 overrides env2, to /run/cicada/app2.env
 ##   "env4|uid=1000|sync=30",    # /run/cicada/env4/.env owned by 1000:1000, re-fetched every 30s
@@ -272,8 +291,12 @@ environments = []
 ## - `docker=<container name>` or `docker=label:<key>=<value>` (every
 ##   container carrying the label; `label:<key>` for any value):
 ##   restarts the container(s) through the Docker API at `docker_host`,
-##   or sends them a signal with `signal=HUP`. `timeout=` is how long a
-##   restart waits before killing (docker's default, 10s, otherwise),
+##   or sends them a signal with `signal=HUP`. `timeout=` (whole
+##   seconds) is how long a restart waits for the container to stop
+##   before killing it; without it the container's own stop timeout
+##   applies (compose `stop_grace_period`, 10s when unset). Periphery
+##   waits for a restart up to that timeout plus 30s (5 minutes without
+##   `timeout=`), for label matches one container after another.
 ##   `host=` overrides `docker_host`, `all=true` lets a label match
 ##   stopped containers too (a restart starts them).
 ## - `http=<url>`: a request, `POST` unless `method=` says otherwise.
@@ -282,13 +305,19 @@ environments = []
 ##   `timeout=` (default `10s`), `insecure=true` to skip TLS
 ##   verification, `ca=<pem file>` to trust extra roots, `unix=<socket>`
 ##   to send over a unix socket. A `bearer=` or header value of
-##   `file:<path>` is read from the file each time the hook fires. The
-##   body may hold `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
+##   `file:<path>` is read from the file each time the hook fires, and
+##   so is the url of `http=file:<path>` (checked at startup when the
+##   file exists). A webhook whose token is part of the url's path
+##   (Slack, Discord, Portainer) belongs in such a file: logs show only
+##   its path. The body may hold `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
 ##   `{{mountpoints}}`, `{{environments}}` and `{{trigger}}`, replaced
 ##   literally.
 ## - `exec=<command line>`: a command, split like a shell would (quotes
-##   honored) but run without one, killed after `timeout=` (default
-##   `60s`). It inherits periphery's environment minus every `CICADA_*`
+##   honored) but run without one, its process group killed when it has
+##   not exited after `timeout=` (default `60s`). The run ends when the
+##   command exits, whatever it left running in the background (detach
+##   such a process: `setsid`, output redirected). It inherits
+##   periphery's environment minus every `CICADA_*`
 ##   variable, plus `CICADA_HOOK_MOUNTS`, `CICADA_HOOK_MOUNTPOINTS`,
 ##   `CICADA_HOOK_ENVIRONMENTS` and `CICADA_HOOK_TRIGGER`.
 ## - `kill=<signal>`: a signal (`HUP`, `USR1`, `TERM`, or a number) to a
@@ -297,9 +326,11 @@ environments = []
 ##   process with that command name whose parent is not named the
 ##   same: a master, not its workers).
 ##
-## Common parameters: `debounce=` overrides `hook_debounce_ms` for the
-## hook, `retries=` how often a failed run is retried (default 3, with
-## backoff).
+## Common parameters: `debounce=` (a duration: `500ms`, `2s`, `1m`; a
+## bare number is seconds) overrides `hook_debounce_ms` for the hook,
+## `retries=` how often a failed run is retried (default 3, with
+## backoff). The `timeout=` of `http=` and `exec=` takes the same
+## durations.
 ##
 ## A hook fires when a sync pass wrote different bytes, and for FUSE
 ## mounts (which write nothing) on the change events Core pushes. On a
@@ -309,7 +340,9 @@ environments = []
 ## restart never restarts the apps; with `clear=false` a change made
 ## while periphery was down does. Values may not contain `|`; in
 ## CICADA_HOOKS they may not contain `;` either. The startup config log
-## redacts `bearer=` and `header=` values and url credentials.
+## and the hook log lines redact `bearer=` and `header=` values, and the
+## credentials and query of the `http=` url and the docker `host=`. A
+## literal url's path is logged, and traced, verbatim.
 ##
 ## Example:
 ##
@@ -319,6 +352,7 @@ environments = []
 ##   "app+prod,app-config|docker=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
 ##   "*|docker=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
 ##   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
+##   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
 ##   "nginx|exec=systemctl reload nginx",                # on a bare host
 ##   "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
 ## ]
@@ -335,6 +369,8 @@ hooks = []
 ## tecnativa/docker-socket-proxy with `POST=1 ALLOW_RESTARTS=1`, which
 ## permits exactly stop, restart and kill by name; `label:` targets
 ## also need `CONTAINERS=1`). Individual hooks override it with `host=`.
+## The daemon takes no credentials: any in the url are dropped with a
+## warning, and the startup config log hides them.
 ## Env: CICADA_DOCKER_HOST
 ## Default: "unix:///var/run/docker.sock"
 # docker_host = "unix:///var/run/docker.sock"
@@ -430,7 +466,8 @@ default_mount_root = "/run/cicada"
 
 ## Specify the logging verbosity
 ## Env: CICADA_LOGGING_LEVEL
-## Options: off, error, warn, info, debug, trace
+## Options: error, warn, info, debug, trace
+## (There is no `off`: to silence stdout logging, set `logging.stdio = "none"`.)
 ## Default: info
 logging.level = "info"
 
@@ -471,8 +508,26 @@ logging.opentelemetry_scope_name = "Cicada"
 ## Default: false
 logging.pretty = false
 
+## Include information about the log location
+## (ie. the function which produced the log).
+## Env: CICADA_LOGGING_LOCATION
+## Default: false
+logging.location = false
+
+## Use ansi colors in the logs for readability.
+## Env: CICADA_LOGGING_ANSI
+## Default: true
+logging.ansi = true
+
 ## Specify whether startup config log
 ## is more human readable (multi-line)
 ## Env: CICADA_PRETTY_STARTUP_CONFIG
 ## Default: false
 pretty_startup_config = false
+
+## Unsafe: log the unsanitized (unredacted) startup config,
+## in order to verify everything is being passed correctly.
+## Never leave this enabled.
+## Env: CICADA_UNSAFE_UNSANITIZED_STARTUP_CONFIG
+## Default: false
+unsafe_unsanitized_startup_config = false

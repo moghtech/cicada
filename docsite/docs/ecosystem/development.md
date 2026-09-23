@@ -54,6 +54,8 @@ core_address = "http://localhost:9220"
 core_public_key = "file:.dev/keys/core.pub"
 private_key = "file:.dev/keys/periphery.key"
 device_name = "local"
+# set once an onboarding key exists (see "Starting the services")
+# onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 ```
 
 Create `ui/.env.development` with the following contents.
@@ -76,28 +78,34 @@ Start a Postgres instance in Docker.
 ```sh
 docker run -d --name cicada-postgres \
 -p 5432:5432 \
--v cicada-postgres-data:/var/lib/postgresql/data \
+-v cicada-postgres-data:/var/lib/postgresql \
 -e POSTGRES_USER=cicada \
 -e POSTGRES_PASSWORD=cicada \
 -e POSTGRES_DB=cicada \
-postgres
+postgres:18
 ```
 
-Core runs migrations automatically on startup. In separate terminals, run Core, Periphery, and the UI.
+Postgres 18+ images keep their data under `/var/lib/postgresql`, not `/var/lib/postgresql/data` like 17 and older, and refuse to start with a volume mounted at the old path. If an earlier run with the old path exited on startup, `docker rm -v cicada-postgres` and run the command again. The volume it left behind is empty and can be reused.
+
+Core runs migrations automatically on startup. In separate terminals, run Core and the UI.
 
 ```sh
 run dev-core       # CICADA_CONFIG_PATH=.dev/core.config.toml cargo run -p cicada_core
 ```
 
 ```sh
-run dev-periphery  # CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p cicada_periphery
-```
-
-```sh
 cd ui && npm install && npm run dev  # Start the UI in dev (watch) mode
 ```
 
-Once everything is running, open `http://localhost:5173` and create a user account.
+Once both are running, open `http://localhost:5173` and create a user account. The first user becomes a super admin.
+
+Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#create-an-onboarding-key), and without one it retries authentication forever. Create one on the Access page (it is shown once), set `onboarding_key` to it in `.dev/periphery.config.toml`, then run Periphery in another terminal.
+
+```sh
+run dev-periphery  # CICADA_CONFIG_PATH=.dev/periphery.config.toml cargo run -p cicada_periphery
+```
+
+Once the device exists, it authenticates with its own key and the onboarding key is no longer needed.
 
 ### Rebuilding the frontend client
 

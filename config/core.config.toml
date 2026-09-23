@@ -87,7 +87,8 @@ lock_login_credentials_for = []
 ## trusted issuers) need a login at most this many seconds old. Older
 ## sessions get 403 and have to log in again, second factor included,
 ## so a leaked session token is not enough to take an account over.
-## 0 disables the check.
+## 0 disables the check. API keys, having no login, are refused the
+## changes to their user's logins whatever this is set to.
 ## Env: CICADA_REAUTHENTICATION_WINDOW_SECONDS
 ## Default: 900 (15 minutes)
 reauthentication_window_seconds = 900
@@ -443,7 +444,9 @@ ssl_cert_file = "/config/ssl/cert.pem"
 
 ## Pass a full Postgres connection string.
 ## Example: postgres://username:password@localhost:5432/cicada
-## Env: CICADA_DATABASE_URI
+## The password may also be given as a `password` query parameter
+## (`...?user=cicada&password=...`). The startup log redacts both forms.
+## Env: CICADA_DATABASE_URI or CICADA_DATABASE_URI_FILE
 ## Default: postgres://localhost:5432/cicada
 database.uri = "postgres://localhost:5432/cicada"
 
@@ -468,7 +471,8 @@ database.db_name = "cicada"
 
 ## Specify the logging verbosity
 ## Env: CICADA_LOGGING_LEVEL
-## Options: off, error, warn, info, debug, trace
+## Options: error, warn, info, debug, trace
+## (There is no `off`: to silence stdout logging, set `logging.stdio = "none"`.)
 ## Default: info
 logging.level = "info"
 

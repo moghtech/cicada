@@ -8,7 +8,7 @@ Without an explicit key choice, Cicada uses the **default key**, meaning the one
 
 ## Memory keys
 
-The 32-byte master key is **never persisted anywhere**. Cicada generates it (or accepts one you supply) and returns it **once**, in the create response. Store it somewhere safe, a password manager, a KMS, a hardware token. It cannot be retrieved again.
+The 32-byte master key is **never persisted anywhere**. Cicada generates it (or accepts one you supply, base64url encoded with or without the trailing `=` padding) and returns it **once**, in the create response. Store it somewhere safe, a password manager, a KMS, a hardware token. It cannot be retrieved again.
 
 Since the key lives only in Core's process memory, it must be **initialized after every Core restart**, by an admin submitting the material through the UI's Initialize prompt or `InitializeEncryptionKey`. Until then the key shows *Uninitialized*, data bound to it cannot be read or written, and devices mounting affected filesystems receive no contents.
 
@@ -20,7 +20,7 @@ Anyone with database access sees only ciphertext, and a stolen database backup i
 
 ## Disk keys
 
-Disk keys point at a base64-encoded key file on the **Core host's local disk**, at a path you choose. An existing file is used as is, otherwise Cicada generates a key (or takes one you supply) and writes it there, readable only by the Core process user. It loads automatically with no initialization step, and is checked against the verification blob each time, so a swapped or corrupted file is rejected rather than silently encrypting under the wrong key.
+Disk keys point at a base64url-encoded key file (padding optional) on the **Core host's local disk**, at a path you choose. An existing file is used as is, otherwise Cicada generates a key (or takes one you supply) and writes it there, readable only by the Core process user. It loads automatically with no initialization step, and is checked against the verification blob each time, so a swapped or corrupted file is rejected rather than silently encrypting under the wrong key.
 
 Since the key never touches the database, Disk keys avoid key / data colocation when Core and the database are on different systems, so a stolen database alone is not enough. Anyone with filesystem access to the Core host still gets the key, so for stronger isolation use Memory keys.
 
@@ -39,7 +39,9 @@ The hierarchy is exactly two levels. Bootstrap keys are self-loading local kinds
 
 A **Memory bootstrap key** gives an unseal posture. After every restart, the External keys on the providers it bootstraps stay unloadable until its material is submitted through **Initialize**, so nothing on the host decrypts anything on its own. A **Disk bootstrap key** trades that for automatic startup while still protecting against offline disk theft.
 
-Creating a Vault or Barbican provider verifies the credential first, and **Test Provider** re-checks any time (for OVH KMS by unwrapping one of its keys, so it needs a key). Provider changes apply the next time a key loads, so keys already cached keep working until Core restarts or they are **uninitialized**. A bootstrap key counts as in-use by the providers it wraps, so it cannot be archived while they reference it, and bulk moves of its items accept only another `Disk` / `Memory` key as target when provider credentials are among them.
+Creating a Vault or Barbican provider verifies the credential first, and **Test Provider** re-checks any time (for OVH KMS by unwrapping one of its keys, so it needs a key). Provider changes apply the next time a key loads, so keys already cached keep working until Core restarts or they are **uninitialized**. A bootstrap key counts as in-use by the providers it wraps, so it cannot be archived while active ones reference it, and bulk moves of its items accept only another `Disk` / `Memory` key as target when provider credentials are among them.
+
+An update (`UpdateKeyProvider`) changes only the fields it sends. Sending a new credential switches the provider to database storage, and setting a file path switches it to files. An empty string clears a credential file path or one part of the stored credential. This lets an OvhKms provider drop its token and keep its certificate (or the other way round), or drop a separate private key file once the certificate PEM holds the key. What remains must still hold a credential for the kind: a token or a certificate for OvhKms, a token for Barbican and Vault. A certificate key path also needs its certificate path. An update that breaks either rule is refused with `400`, and so is one that would break them together with a concurrent update. An update that keeps a stored credential part is refused with `409` when the stored credential changed after the update read it, so a concurrent credential change is never silently reverted. Retry the update in that case.
 
 Deleting a provider is refused while any *active* encryption key lives on it, so delete the keys first. Like the other entities, deleting moves the provider to the [archive](./checkpoints.md#archive), from which it can be restored or permanently deleted. Archived keys keep referencing their provider, so they cannot be restored while it is archived, and the provider cannot be permanently deleted until they are purged.
 
@@ -136,6 +138,12 @@ Database keys store the base64-encoded master key in the database row itself and
 Database keys are an **unsafe development convenience, not for production**. The master key sits next to the data it encrypts, so database access means plaintext access.
 :::
 
+## TOTP secrets
+
+Users' TOTP two-factor secrets are envelope encrypted as well, bound to their user, under a key that loads by itself at startup. That is the default key when it is a `Database`, `Disk` or `External` key, and otherwise the most recently created active key of those kinds. A **Memory key never holds them**, since after a restart the admin who has to initialize it would first need TOTP to log in. With no such key (a Memory-only instance), TOTP enrollment is refused with `400`, so create a Disk or External key first. An External key on a provider bootstrapped by a Memory key also waits for that key's initialization, so prefer one that loads unattended. The recovery codes shown at enrollment are stored as bcrypt hashes, not encrypted.
+
+If the key cannot be loaded at login, for example a missing key file or an unreachable KMS, TOTP codes are refused with `503` and the reason. The user stays enrolled, so the second factor is still required, and everything else about the account keeps working, including logging in with a recovery code. The key's page lists the users whose secret it holds, the key counts as in use while it does, and a [bulk move](#rotation) carries the secrets along. It refuses a Memory key as the target when there are any.
+
 ## Ciphers
 
 Every key encrypts with one of two AEAD ciphers, chosen per key as `cipher` (create, or change later with `UpdateEncryptionKey`, the key page, or terraform).
@@ -161,8 +169,10 @@ Rotating a resource to a different key re-encrypts only the wrapped data keys, n
 
 Files rotate per filesystem. Changing a filesystem's key rotates every file on it, archived and checkpoints included. A rotation that fails part way leaves the rest on their previous keys and flags the filesystem unhealthy with the unrotated count, and saving the key again rotates the remainder (see [Filesystems](./filesystems.md#encryption-key)).
 
-A key's page shows everything encrypted with it, including filesystems using it, files, secrets, checkpoints, secret / filesystem provider credentials, the KMS credentials of key providers it bootstraps, and archived items still holding ciphertext. From there admins **bulk move** everything between keys in either direction, via `RotateEncryptionKey`. A move that fails part way leaves the already-moved items on the new key, and re-running it moves the rest.
+A key's page shows everything encrypted with it, including filesystems using it, files, secrets, checkpoints, secret / filesystem provider credentials, the KMS credentials of key providers it bootstraps, login provider client secrets, users' [TOTP secrets](#totp-secrets), and archived items still holding ciphertext. From there admins **bulk move** everything between keys in either direction, via `RotateEncryptionKey`. A move that fails part way leaves the already-moved items on the new key, and re-running it moves the rest.
 
 ## Deleting is archiving
 
-Deleting a key is blocked while any resource references it, so bulk move everything onto another first. Deleting an unreferenced key archives it. The record, including any KMS-wrapped blob or remote secret ref, is kept, but the key is hidden from listings, skipped at startup, and unusable until **restored**. That makes archiving a clean way to retire, say, an OVH KMS key without Core contacting the KMS on every boot. An archived key still pins its provider, which can be archived too but not permanently deleted until the key is purged, and the key cannot be restored while its provider is archived. Restoring initializes it on the spot, except Memory kinds, which always need their material submitted. Deleting an **archived** key removes it permanently.
+Deleting a key is blocked while any **active** resource references it, a checkpoint of an active file or secret included, so bulk move everything onto another key (or delete it) first. Deleting a key no active resource references archives it, so a `tofu destroy` that archives everything encrypted under a key archives the key too. The record, including any KMS-wrapped blob or remote secret ref, is kept, but the key is hidden from listings, skipped at startup, and unusable until **restored**. That makes archiving a clean way to retire, say, an OVH KMS key without Core contacting the KMS on every boot. An archived key still pins its provider, which can be archived too but not permanently deleted until the key is purged, and the key cannot be restored while its provider is archived. Restoring initializes it on the spot, except Memory kinds, which always need their material submitted.
+
+Archived resources keep referencing their key. While it is archived, reading their contents (such as an old version of a soft-deleted secret on the [Vault API](./ecosystem/vault-api.md)) answers `409` (restore the encryption key first), and so does restoring one, including a folder holding a file on the key and a file or secret with a checkpoint on it. Restore the key, then the resources. Deleting an **archived** key removes it permanently, once nothing references it anymore: while archived resources still do, it is refused (`400`), so purge them from the [archive](./checkpoints.md#archive) first.
