@@ -17,10 +17,11 @@ import {
 } from "mogh_ui";
 import { ICONS } from "@/lib/icons";
 import ResourceSelector from "@/components/resource-selector";
-import ResourceLink from "@/components/resource-link";
+import { EnvironmentLink } from "@/components/resource-link";
 import CheckpointTable from "@/components/checkpoint-table";
 import ConfirmCheckpointSave from "@/components/confirm-checkpoint-save";
 import LogsSection from "@/components/logs-table";
+import { validateSecretName } from "@/create/secret";
 
 export default function SecretPage() {
   const { secret: _secret } = useParams() as {
@@ -120,17 +121,29 @@ export default function SecretPage() {
             name={secret?.name}
             state="Secret"
             status={
-              <ResourceLink
-                type="Environment"
+              <EnvironmentLink
                 id={secret.environment}
-                resource={{ name: secret.environment_name ?? "" }}
+                path={secret.environment_name || undefined}
               />
             }
             icon={ICONS.Secret}
             intent={missingKey ? "Critical" : "Good"}
             onRename={
               write
-                ? async (name) => await updateSecret({ id: secret.id, name })
+                ? async (name) => {
+                    // Core's name rule, checked before the request
+                    // like the create form does.
+                    const error = validateSecretName(name);
+                    if (error) {
+                      notifications.show({
+                        title: "Invalid name",
+                        message: error,
+                        color: "red",
+                      });
+                      return;
+                    }
+                    await updateSecret({ id: secret.id, name });
+                  }
                 : undefined
             }
             action={
@@ -184,7 +197,7 @@ export default function SecretPage() {
             <Group gap="xs">
               <Text c="dimmed">Environment:</Text>
               <Text fw="bold">
-                {environment?.name ?? secret.environment_name}
+                {environment?.path ?? secret.environment_name}
               </Text>
               <Text c="dimmed" ml="md">
                 View only

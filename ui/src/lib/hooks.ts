@@ -197,6 +197,30 @@ export function useWriteAny<
   return { ...mutation, write };
 }
 
+/**
+ * The message of a failed request (a read's query error, or a
+ * write's rejection): the error, then its trace, which often holds
+ * the cause (eg. the provider a mapping failed to enumerate on
+ * being unreachable). `fallback` stands in for a missing error.
+ */
+export function requestErrorMessage(e: unknown, fallback: string): string {
+  const result = (
+    e as { result?: { error?: string; trace?: string[] } } | undefined
+  )?.result;
+  const error = result?.error || fallback;
+  return [error, ...errorTrace(error, result?.trace)].join(" | ");
+}
+
+/**
+ * The trace entries an error message does not already contain. A
+ * failure the auth rate limiter counted carries its causes twice:
+ * in the message (`Invalid api key | You have 4 attempts
+ * remaining`) and again as the trace below it.
+ */
+export function errorTrace(error: string, trace?: string[]): string[] {
+  return (trace ?? []).filter((entry) => !error.includes(entry));
+}
+
 /** The failure notification of a write request. */
 function notifyWriteError(
   type: WriteType,
@@ -204,8 +228,8 @@ function notifyWriteError(
 ) {
   console.log("Write error:", e);
   const msg = e.result?.error || "Unknown error. See console.";
-  const detail = e.result?.trace
-    ?.map((msg) => msg[0].toUpperCase() + msg.slice(1))
+  const detail = errorTrace(msg, e.result?.trace)
+    .map((msg) => msg[0].toUpperCase() + msg.slice(1))
     .join(" | ");
   let msg_log = msg[0].toUpperCase() + msg.slice(1) + " | ";
   if (detail) {

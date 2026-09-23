@@ -6,9 +6,15 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { splitPath } from "@/lib/environment";
+import {
+  environmentHref,
+  isInSubtree,
+  splitPath,
+  validateEnvironmentName,
+} from "@/lib/environment";
 import { Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
+import { useQueryClient } from "@tanstack/react-query";
 import { Types } from "cicada_client";
 import {
   EntityHeader,
@@ -26,7 +32,7 @@ import InfoRow from "@/components/info-row";
 import LogsSection from "@/components/logs-table";
 import SecretsTable from "@/pages/environments/secrets";
 import SecretMappingsTable from "@/pages/environments/mappings";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 /** The environment's path (a root's path is its name). */
 const pathOf = (environment: Types.EnvironmentRecord) =>
@@ -41,10 +47,26 @@ export default function EnvironmentPage() {
 
   const inv = useInvalidate();
   const nav = useNavigate();
+  const qc = useQueryClient();
 
   const { data: environment, isPending } = useRead("GetEnvironment", {
     environment: _environment,
   });
+
+  // A page opened by path (an ancestor breadcrumb, a log, a device
+  // mount) moves onto the id: a rename or move (made here or by
+  // anyone else) changes the path, which then no longer reads, so
+  // the page would keep showing the record as it was. The record
+  // seeds the id's read, so the page does not reload.
+  useEffect(() => {
+    if (environment && _environment !== environment.id) {
+      qc.setQueryData(
+        ["GetEnvironment", { environment: environment.id }],
+        environment,
+      );
+      nav(environmentHref(environment.id), { replace: true });
+    }
+  }, [environment?.id, _environment]);
 
   const path = environment ? pathOf(environment) : undefined;
   useSetTitle(path ? path + " | Environment" : undefined);
@@ -105,13 +127,14 @@ export default function EnvironmentPage() {
                 items={[
                   ...ancestors.map((name, i) => ({
                     label: name,
-                    // Only the direct parent is linked: its id is on
-                    // the record, the ancestors above it are known
-                    // by name only.
-                    to:
+                    // The direct parent by the id on the record, the
+                    // ancestors above it by their path (the page reads
+                    // either).
+                    to: environmentHref(
                       i === ancestors.length - 1 && environment.parent
-                        ? `/environments/${environment.parent}`
-                        : undefined,
+                        ? environment.parent
+                        : ancestors.slice(0, i + 1).join("/"),
+                    ),
                   })),
                   { label: environment.name },
                 ]}
@@ -137,8 +160,20 @@ export default function EnvironmentPage() {
             intent={unrotated > 0 ? "Critical" : "Good"}
             onRename={
               isAdmin
-                ? async (name) =>
-                    await updateEnvironment({ id: environment.id, name })
+                ? async (name) => {
+                    // Core's name rule, checked before the request
+                    // like the create form does.
+                    const error = validateEnvironmentName(name);
+                    if (error) {
+                      notifications.show({
+                        title: "Invalid name",
+                        message: error,
+                        color: "red",
+                      });
+                      return;
+                    }
+                    await updateEnvironment({ id: environment.id, name });
+                  }
                 : undefined
             }
             action={
@@ -178,6 +213,10 @@ export default function EnvironmentPage() {
           <ChildrenSection environment={environment} />
 
           <Config
+            // The drafts belong to the environment they were chosen
+            // on: moving to another environment's page (which reuses
+            // this element) starts from its own record.
+            key={environment.id}
             environment={environment}
             editable={isAdmin}
             onSave={async (update) =>
@@ -207,7 +246,7 @@ function ChildrenSection({
     <Section
       title="Children"
       icon={<ICONS.Environment size="1.3rem" />}
-      description={`Environments nested under this one, at ${pathOf(environment)}/<name>. A child inherits this environment's secrets and mappings beneath its own.`}
+      description={`Environments nested under this one, at ${pathOf(environment)}/<name>. A child inherits this environment's secrets and mappings beneath its own. Policies granting this environment do not reach its children: grant them separately.`}
       mt="md"
       isPending={isPending}
     >
@@ -253,6 +292,18 @@ function Config({
   // (move to the root).
   const currentParent = environment.parent ?? "";
   const parentChanged = newParent !== undefined && newParent !== currentParent;
+  const path = pathOf(environment);
+  // Known from the path: no read, which a client granted only this
+  // environment (not its parent) would be refused.
+  const parentPath = splitPath(path).ancestors.join("/");
+  // A change to the record (a save here, or anyone else's) ends the
+  // draft, so the selector follows the record again. A failed save
+  // leaves the record, and so the draft, as it was.
+  useEffect(() => setNewParent(undefined), [currentParent]);
+  useEffect(() => setNewKey(undefined), [environment.encryption_key]);
+  // A failed save has been notified (useWrite): nothing to rethrow.
+  const save = (update: Parameters<typeof onSave>[0]) =>
+    onSave(update).catch(() => {});
   return (
     <Section
       title="Configuration"
@@ -267,9 +318,15 @@ function Config({
                 type="Environment"
                 selected={newParent ?? currentParent}
                 onSelect={setNewParent}
-                // Under itself (or a descendant, which Core refuses)
-                // is no place for it.
+                // Under itself or one of its descendants (which Core
+                // refuses) is no place for it.
                 excludeId={environment.id}
+                filter={(option) =>
+                  !isInSubtree(
+                    (option as Types.EnvironmentRecord).path ?? option.name,
+                    path,
+                  )
+                }
                 clearable
                 placeholder="Root (no parent)"
                 targetProps={{
@@ -280,13 +337,16 @@ function Config({
               <Button
                 leftSection={<ICONS.Save size="1rem" />}
                 disabled={!parentChanged}
-                onClick={() => parentChanged && onSave({ parent: newParent })}
+                onClick={() => parentChanged && save({ parent: newParent })}
               >
                 Save
               </Button>
             </Group>
           ) : currentParent ? (
-            <EnvironmentLink id={currentParent} />
+            <EnvironmentLink
+              id={currentParent}
+              path={parentPath || undefined}
+            />
           ) : (
             <Text c="dimmed">Root (no parent)</Text>
           )}
@@ -310,7 +370,7 @@ function Config({
                   onClick={() =>
                     newKey &&
                     newKey !== environment.encryption_key &&
-                    onSave({ encryption_key: newKey })
+                    save({ encryption_key: newKey })
                   }
                 >
                   Save
@@ -335,7 +395,7 @@ function Config({
                     color="yellow"
                     loading={saving}
                     onClick={() =>
-                      onSave({
+                      save({
                         encryption_key: environment.encryption_key!,
                       })
                     }

@@ -29,13 +29,14 @@ export type ResourceSelectorType =
   | "SecretProvider";
 
 /** The list item shape the selector renders as an option. */
-type Item =
+export type ResourceSelectorItem =
   | Types.CheckpointListItem
   | Types.EncryptionKeyEntity
   | Types.EnvironmentRecord
   | Types.FilesystemProviderRecord
   | Types.KeyProviderRecord
   | Types.SecretProviderRecord;
+type Item = ResourceSelectorItem;
 
 interface Resource {
   list: Types.ReadRequest["type"];
@@ -128,6 +129,9 @@ interface BaseProps extends ComboboxProps {
   clearable?: boolean;
   /** Hide this option (eg. the resource being compared against). */
   excludeId?: string;
+  /** Hide the options this rejects (eg. the subtree an environment
+   * cannot move under). */
+  filter?: (item: ResourceSelectorItem) => boolean;
   /** The dropdown text when no option matches. */
   emptyText?: ReactNode;
 }
@@ -186,6 +190,7 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     targetProps,
     clearable,
     excludeId,
+    filter,
     emptyText = "No results.",
     ...comboboxProps
   } = props as AllProps;
@@ -215,11 +220,21 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
     (item) =>
       item.id !== excludeId &&
       (!kinds || kinds.includes((item as Types.EncryptionKeyEntity).kind)) &&
-      (!kind || (item as Types.KeyProviderRecord).kind === kind),
+      (!kind || (item as Types.KeyProviderRecord).kind === kind) &&
+      (!filter || filter(item)),
   );
   const filtered = resource.all
     ? [...matches].sort((a, b) => a.name.localeCompare(b.name))
     : matches;
+  // `excludeId` / `filter` hid every option of a full selector page:
+  // the matches past the page may still be options, so "No results."
+  // would say there are none.
+  const fetched = (data ?? []).length;
+  const pageHidden =
+    filtered.length === 0 &&
+    !resource.all &&
+    fetched > 0 &&
+    fetched >= searchParams.limit;
 
   const autoId =
     autoSelect &&
@@ -310,7 +325,13 @@ export default function ResourceSelector(props: ResourceSelectorProps) {
             </Combobox.Option>
           ))}
           {filtered.length === 0 && (
-            <Combobox.Empty>{emptyText}</Combobox.Empty>
+            <Combobox.Empty>
+              {pageHidden
+                ? search
+                  ? "No options here: narrow the search to find more."
+                  : "No options here: search by name to find more."
+                : emptyText}
+            </Combobox.Empty>
           )}
         </Combobox.Options>
       </Combobox.Dropdown>

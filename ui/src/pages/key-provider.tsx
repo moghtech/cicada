@@ -8,6 +8,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { planKeyProviderSave, type ProviderConfig } from "@/lib/key-provider";
 import { Button, PasswordInput, Stack, Textarea } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -34,14 +35,6 @@ import { EncryptionKeysTable } from "@/pages/encryption/keys";
 
 /** The record plus the write-only fields UpdateKeyProvider takes,
  * so the Config can edit them next to the stored ones. */
-type ProviderConfig = Types.KeyProviderRecord & {
-  /** A new inline credential to store (never returned by the API). */
-  credential: string;
-  /** OVH KMS only: a new mTLS access certificate PEM to store. */
-  certificate: string;
-  /** OVH KMS only: the private key PEM for `certificate`. */
-  certificate_key: string;
-};
 
 export default function KeyProviderPage() {
   const { keyProvider: _keyProvider } = useParams() as {
@@ -141,26 +134,11 @@ export default function KeyProviderPage() {
     },
   );
 
-  /** Translate the config draft into the update requests: new
-   * inline credential material (with its bootstrap key) or new
-   * file paths, never both. A bootstrap key change without new
-   * material moves the stored credential to that key, its own
-   * request. */
+  /** See [planKeyProviderSave]. */
   const save = async () => {
     if (!provider) return;
-    const {
-      credential,
-      certificate,
-      certificate_key,
-      encryption_key,
-      token_path,
-      certificate_path,
-      certificate_key_path,
-      ...rest
-    } = update;
-    const inline = !!(credential || certificate || certificate_key);
-    const files = !!(token_path || certificate_path || certificate_key_path);
-    if (inline && files) {
+    const plan = planKeyProviderSave(provider, update);
+    if (plan.conflict) {
       notifications.show({
         message:
           "Set either a new inline credential or credential file paths, not both.",
@@ -168,35 +146,8 @@ export default function KeyProviderPage() {
       });
       throw new Error("Conflicting credential update");
     }
-    const moveKey =
-      !inline &&
-      !files &&
-      provider.credential_set &&
-      encryption_key !== undefined;
-    if (Object.keys(rest).length || inline || files) {
-      await updateProvider({
-        id: provider.id,
-        ...rest,
-        ...(inline
-          ? {
-              credential: credential || undefined,
-              certificate: certificate || undefined,
-              certificate_key: certificate_key || undefined,
-              encryption_key,
-            }
-          : {}),
-        ...(files
-          ? {
-              token_path: token_path || undefined,
-              certificate_path: certificate_path || undefined,
-              certificate_key_path: certificate_key_path || undefined,
-            }
-          : {}),
-      });
-    }
-    if (moveKey) {
-      await updateProviderEncryptionKey({ id: provider.id, encryption_key });
-    }
+    if (plan.update) await updateProvider(plan.update);
+    if (plan.moveKey) await updateProviderEncryptionKey(plan.moveKey);
     setUpdate({});
   };
 

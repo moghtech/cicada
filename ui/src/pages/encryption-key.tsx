@@ -186,7 +186,12 @@ export default function EncryptionKeyPage() {
                     deleteEncryptionKey({ id: encryptionKey.id })
                   }
                   loading={deleteEncryptionKeyPending}
-                  disabled={usage ? total > 0 : true}
+                  // Archiving waits only on active items (usage
+                  // lists archived ones too); the purge of an
+                  // archived key on anything still referencing it.
+                  disabled={
+                    usage ? (archived ? total > 0 : usage.in_use) : true
+                  }
                   iconOnly
                 />
               )
@@ -420,7 +425,8 @@ function usageTotal(usage: Types.GetEncryptionKeyUsageResponse) {
     usage.secret_providers.length +
     usage.filesystem_providers.length +
     usage.key_providers.length +
-    usage.login_providers.length
+    usage.login_providers.length +
+    usage.users.length
   );
 }
 
@@ -505,7 +511,12 @@ function EncryptionKeyUsage({
       <UsageTable
         title="Environments"
         tableKey="enckey-usage-environments-v1"
-        data={usage.environments}
+        // Named (and sorted) by path: leaf names repeat across the
+        // tree.
+        data={usage.environments.map((environment) => ({
+          ...environment,
+          name: environment.path ?? environment.name,
+        }))}
         link={(environment) => ({
           to: `/environments/${environment.id}`,
           icon: <ICONS.Environment size="1rem" />,
@@ -565,6 +576,16 @@ function EncryptionKeyUsage({
         })}
         extra={[{ header: "Kind", accessorKey: "kind" }]}
       />
+
+      <UsageTable
+        title="User TOTP Secrets"
+        tableKey="enckey-usage-users-v1"
+        data={usage.users.map((user) => ({ ...user, name: user.username }))}
+        link={(user) => ({
+          to: `/users/${user.id}`,
+          icon: <ICONS.User size="1rem" />,
+        })}
+      />
     </Section>
   );
 }
@@ -586,8 +607,8 @@ function BulkMove({
         message:
           `Moved ${moved.filesystems} filesystems, ${moved.environments} environments, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
-          `${moved.secret_providers + moved.filesystem_providers + moved.login_providers} provider credentials ` +
-          `and ${moved.key_providers} key provider credentials.`,
+          `${moved.secret_providers + moved.filesystem_providers + moved.login_providers} provider credentials, ` +
+          `${moved.key_providers} key provider credentials and ${moved.users} user TOTP secrets.`,
         color: "green",
       });
       inv(

@@ -1,5 +1,5 @@
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
-import { Group, Text } from "@mantine/core";
+import { Group, Text, Tooltip } from "@mantine/core";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import { Types } from "cicada_client";
@@ -111,6 +111,16 @@ export default function CheckpointPage() {
     },
   });
 
+  // The target's newest checkpoint records its current value (the
+  // version the Vault API serves), so Core refuses to delete it:
+  // deleting it would rewind the version numbers.
+  const newestCheckpoint = useRead(
+    "ListCheckpoints",
+    { target: checkpoint?.target!, limit: 1 },
+    { enabled: !!checkpoint },
+  ).data?.[0];
+  const isNewest = !!checkpoint && newestCheckpoint?.id === checkpoint.id;
+
   const { mutateAsync: deleteCheckpoint, isPending: deleteCheckpointPending } =
     useWrite("DeleteCheckpoint", {
       onSuccess: () => {
@@ -162,7 +172,10 @@ export default function CheckpointPage() {
                   <PageBreadcrumbs
                     items={[
                       {
-                        label: (target as Types.SecretEntity).environment,
+                        // The environment's path, falling back to its id.
+                        label:
+                          (target as Types.SecretEntity).environment_name ||
+                          (target as Types.SecretEntity).environment,
                         to: `/environments/${(target as Types.SecretEntity).environment}`,
                       },
                       {
@@ -191,14 +204,27 @@ export default function CheckpointPage() {
               await updateCheckpoint({ id: checkpoint.id, name })
             }
             action={
-              <ConfirmDelete
-                entityType="Checkpoint"
-                name={checkpoint?.name ?? "Unknown"}
-                onConfirm={async () => deleteCheckpoint({ id: checkpoint.id })}
-                loading={deleteCheckpointPending}
-                disabled={false}
-                iconOnly
-              />
+              <Tooltip
+                label={`The newest checkpoint records the ${checkpoint.target.type === "Node" ? "file's" : "secret's"} current value and cannot be deleted.`}
+                disabled={!isNewest}
+                multiline
+                maw={300}
+              >
+                {/* A disabled button fires no mouse events: the
+                    wrapper carries the tooltip. */}
+                <div>
+                  <ConfirmDelete
+                    entityType="Checkpoint"
+                    name={checkpoint?.name ?? "Unknown"}
+                    onConfirm={async () =>
+                      deleteCheckpoint({ id: checkpoint.id })
+                    }
+                    loading={deleteCheckpointPending}
+                    disabled={isNewest}
+                    iconOnly
+                  />
+                </div>
+              </Tooltip>
             }
           />
 

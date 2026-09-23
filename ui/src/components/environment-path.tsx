@@ -5,23 +5,16 @@ import { Text, TextProps } from "@mantine/core";
 const INDENT_REM = 1.25;
 
 /**
- * The left indentation of a path in a tree-like listing: one step
- * per ancestor (a root is not indented), `undefined` for roots.
+ * The left indentation of a row nested `levels` deep in a tree-like
+ * listing (see [listedAncestors]), `undefined` at the left edge.
  */
-export function pathIndent(path: string): string | undefined {
-  const { depth } = splitPath(path);
-  return depth > 1 ? `${(depth - 1) * INDENT_REM}rem` : undefined;
+export function indentFor(levels: number): string | undefined {
+  return levels > 0 ? `${levels * INDENT_REM}rem` : undefined;
 }
 
 export interface EnvironmentPathProps extends TextProps {
   /** The environment's path (`app/prod`). */
   path: string;
-  /**
-   * Indent by depth, for a path-ordered listing that reads as a
-   * tree. Only indents the text: a link with an icon indents its
-   * whole row with [pathIndent] instead.
-   */
-  indent?: boolean;
 }
 
 /**
@@ -30,12 +23,11 @@ export interface EnvironmentPathProps extends TextProps {
  */
 export default function EnvironmentPath({
   path,
-  indent,
   ...props
 }: EnvironmentPathProps) {
   const { ancestors, leaf } = splitPath(path);
   return (
-    <Text span pl={indent ? pathIndent(path) : undefined} {...props}>
+    <Text span {...props}>
       {ancestors.map((ancestor, i) => (
         <Text span c="dimmed" key={i}>
           {ancestor}/

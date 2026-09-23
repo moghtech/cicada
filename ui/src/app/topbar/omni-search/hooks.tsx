@@ -203,6 +203,11 @@ export function useOmniSearch(): {
           data?.secrets?.map((secret) => ({
             id: secret.id,
             label: secret.name,
+            // The environment's path tells apart the same name
+            // defined at several levels of the tree.
+            description: secret.environment_name
+              ? `Environment: ${secret.environment_name}`
+              : undefined,
             onClick: () => nav(`/secrets/${secret.id}`),
             leftSection: <ICONS.Secret size="1.3rem" />,
           })) ?? [],
@@ -225,6 +230,9 @@ export function useOmniSearch(): {
           data?.secret_mappings?.map((mapping) => ({
             id: mapping.id,
             label: mapping.name,
+            description: mapping.environment_name
+              ? `Environment: ${mapping.environment_name}`
+              : undefined,
             onClick: () => nav(`/secret-mappings/${mapping.id}`),
             leftSection: <ICONS.SecretMapping size="1.3rem" />,
           })) ?? [],

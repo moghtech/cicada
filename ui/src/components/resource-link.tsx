@@ -4,7 +4,8 @@ import { Group } from "@mantine/core";
 import { Types } from "cicada_client";
 import { hexColorByIntention } from "mogh_ui";
 import { Link } from "react-router-dom";
-import EnvironmentPath, { pathIndent } from "@/components/environment-path";
+import EnvironmentPath, { indentFor } from "@/components/environment-path";
+import { environmentHref } from "@/lib/environment";
 
 export type ResourceType =
   | "EncryptionKey"
@@ -12,7 +13,6 @@ export type ResourceType =
   | "Secret"
   | "SecretProvider"
   | "SecretMapping"
-  | "Environment"
   | "FilesystemProvider"
   | "Filesystem"
   | "User"
@@ -27,7 +27,6 @@ type Resource =
   | Types.SecretListItem
   | Types.SecretProviderRecord
   | Types.SecretMappingRecord
-  | Types.EnvironmentRecord
   | Types.FilesystemProviderRecord
   | Types.FilesystemRecord
   | Types.UserListItem
@@ -59,7 +58,6 @@ const GET = {
   Secret: "GetSecretInfo",
   SecretProvider: "GetSecretProvider",
   SecretMapping: "GetSecretMapping",
-  Environment: "GetEnvironment",
   FilesystemProvider: "GetFilesystemProvider",
   Filesystem: "GetFilesystem",
   User: "GetUser",
@@ -80,8 +78,6 @@ function link(type: ResourceType, id: string) {
       return "/secret-providers/" + id;
     case "SecretMapping":
       return "/secret-mappings/" + id;
-    case "Environment":
-      return "/environments/" + id;
     case "FilesystemProvider":
       return "/filesystem-providers/" + id;
     case "Filesystem":
@@ -107,12 +103,14 @@ export function EnvironmentLink({
   path: provided,
   indent,
 }: {
+  /** The environment id, or its path (eg. a device's configured
+   * mount reference). */
   id: string;
-  /** The already known path; fetched by id when absent. */
+  /** The already known path; fetched by `id` when absent. */
   path?: string;
-  /** Indent the link by depth, for a path-ordered listing that
-   * reads as a tree (see EnvironmentPath). */
-  indent?: boolean;
+  /** The nesting level to indent the link by, for a path-ordered
+   * listing that reads as a tree (see [listedAncestors]). */
+  indent?: number;
 }) {
   const fetched = useRead(
     "GetEnvironment",
@@ -123,13 +121,20 @@ export function EnvironmentLink({
   const Icon = ICONS.Environment;
   return (
     <Group
-      renderRoot={(props) => <Link to={`/environments/${id}`} {...props} />}
+      // The resolved id when fetched, else the reference as given
+      // (encoded: a path holds `/`).
+      renderRoot={(props) => (
+        <Link to={environmentHref(fetched?.id ?? id)} {...props} />
+      )}
       gap="xs"
       wrap="nowrap"
       w="fit-content"
       className="hover-underline"
       onClick={(e) => e.stopPropagation()}
-      ml={indent && path ? pathIndent(path) : undefined}
+      ml={indent ? indentFor(indent) : undefined}
+      // Paths are case sensitive: keep their case in uppercased
+      // surroundings (eg. an entity header's status line).
+      tt="none"
     >
       <Icon size="1rem" color={hexColorByIntention("Good")} />
       {path ? <EnvironmentPath path={path} /> : "Unknown"}
@@ -137,12 +142,10 @@ export function EnvironmentLink({
   );
 }
 
-/** Users are named by `username`, environments by their `path`,
- * everything else by `name`. */
+/** Users are named by `username`, everything else by `name`. */
 function label(resource: Resource | undefined) {
   if (!resource) return undefined;
   if ("username" in resource) return resource.username;
-  if ("path" in resource && resource.path) return resource.path;
   return resource.name;
 }
 
@@ -174,9 +177,7 @@ export default function ResourceLink({
             : "Critical"
           : type === "Filesystem"
             ? "Good"
-            : type === "Environment"
-              ? "Good"
-              : "None";
+            : "None";
   return (
     <Group
       renderRoot={(props) => <Link to={link(type, id)} {...props} />}
@@ -188,11 +189,7 @@ export default function ResourceLink({
       tt="none"
     >
       <Icon size="1rem" color={hexColorByIntention(intention)} />
-      {type === "Environment" && text ? (
-        <EnvironmentPath path={text} />
-      ) : (
-        (text ?? "Unknown")
-      )}
+      {text ?? "Unknown"}
     </Group>
   );
 }

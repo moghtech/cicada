@@ -3,7 +3,12 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loginTokens, useWriteAny } from "./hooks";
+import {
+  errorTrace,
+  loginTokens,
+  requestErrorMessage,
+  useWriteAny,
+} from "./hooks";
 
 const mocks = vi.hoisted(() => ({
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
@@ -48,6 +53,50 @@ describe("loginTokens", () => {
     expect(() => loginTokens()).toThrow(
       "MoghAuth.LOGIN_TOKENS is unset: localStorage is unavailable.",
     );
+  });
+});
+
+describe("errorTrace", () => {
+  it("drops the causes a rate limited error already carries", () => {
+    const error = "Invalid api key | You have 4 attempts remaining";
+    expect(errorTrace(error, ["Invalid api key"])).toEqual([]);
+    expect(
+      requestErrorMessage(
+        { result: { error, trace: ["Invalid api key"] } },
+        "Failed.",
+      ),
+    ).toBe(error);
+  });
+
+  it("keeps the causes an error does not name", () => {
+    expect(
+      errorTrace("Failed to enumerate mapping", ["connection refused"]),
+    ).toEqual(["connection refused"]);
+    expect(errorTrace("Failed", undefined)).toEqual([]);
+  });
+});
+
+describe("requestErrorMessage", () => {
+  it("joins the error and its trace", () => {
+    // A mapping failure names the mapping; the cause is in the trace.
+    const e = {
+      status: 500,
+      result: {
+        error: "Secret mapping 'vault' failed to enumerate",
+        trace: ["error sending request", "connection refused"],
+      },
+    };
+    expect(requestErrorMessage(e, "Failed.")).toBe(
+      "Secret mapping 'vault' failed to enumerate | error sending request | connection refused",
+    );
+  });
+
+  it("falls back without a server error", () => {
+    expect(requestErrorMessage({ status: 502, result: {} }, "Failed.")).toBe(
+      "Failed.",
+    );
+    expect(requestErrorMessage(new Error("boom"), "Failed.")).toBe("Failed.");
+    expect(requestErrorMessage(undefined, "Failed.")).toBe("Failed.");
   });
 });
 

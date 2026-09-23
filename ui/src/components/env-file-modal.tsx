@@ -1,4 +1,9 @@
-import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import {
+  requestErrorMessage,
+  useInvalidate,
+  useRead,
+  useWrite,
+} from "@/lib/hooks";
 import {
   Button,
   Center,
@@ -47,13 +52,17 @@ export default function EnvFileModal({
   const [opened, { open, close }] = useDisclosure(false);
   const inv = useInvalidate();
 
-  const { data, isPending } = useRead(
+  const { data, isPending, error } = useRead(
     "GetEnvironmentEnvFile",
     // The editor edits local secrets and imports the result back:
     // mapping and inherited entries stay out.
     { environments: [environment], local_only: true },
     { enabled: opened },
   );
+  // Nothing to edit: never an empty editor in its place, which saved
+  // with "Delete secrets missing from the file" would archive every
+  // secret. (A failed refetch keeps the file already loaded.)
+  const loadError = data === undefined ? error : null;
 
   // Whether there is anything to inherit (the page holds the same
   // record, so this is answered from the cache).
@@ -131,13 +140,19 @@ export default function EnvFileModal({
               are that secret's description. Only secrets that actually changed
               are written.
             </Text>
-            <MonacoEditor
-              language="key_value"
-              value={edited ?? data?.env_file ?? ""}
-              onValueChange={write ? setEdited : undefined}
-              readOnly={!write}
-            />
-            {write && (
+            {loadError ? (
+              <Text c="red" fz="sm">
+                {requestErrorMessage(loadError, "Failed to load the env file.")}
+              </Text>
+            ) : (
+              <MonacoEditor
+                language="key_value"
+                value={edited ?? data?.env_file ?? ""}
+                onValueChange={write ? setEdited : undefined}
+                readOnly={!write}
+              />
+            )}
+            {write && !loadError && (
               <Group justify="space-between" align="center">
                 <Checkbox
                   label="Delete secrets missing from the file"
@@ -174,6 +189,15 @@ export default function EnvFileModal({
                     <Center py="md">
                       <Loader size="sm" />
                     </Center>
+                  ) : inherited.error ? (
+                    // Eg. a mapping in the chain failing to enumerate:
+                    // not an empty inheritance.
+                    <Text c="red" fz="sm">
+                      {requestErrorMessage(
+                        inherited.error,
+                        "Failed to load the inherited env file.",
+                      )}
+                    </Text>
                   ) : (
                     <MonacoEditor
                       language="key_value"

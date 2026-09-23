@@ -1,4 +1,5 @@
 import ResourceSelector from "@/components/resource-selector";
+import { validateEnvironmentName } from "@/lib/environment";
 import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
 import {
   Button,
@@ -13,6 +14,34 @@ import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import { useShiftKeyListener } from "mogh_ui";
+
+/**
+ * Core's secret name rule: what an env file can carry (trimmed, not
+ * empty, no `=` or line breaks, not starting with `#`, `export ` or a
+ * byte order mark), and no `:`, which every interpolation mode reads
+ * as the start of the missing value behaviour (`[[NAME:-default]]`).
+ * Returns the error message to show, or null when the name is valid.
+ */
+export function validateSecretName(name: string): string | null {
+  const trimmed = name.trim();
+  if (!trimmed) return "Name cannot be empty";
+  if (trimmed.includes("=")) return "Name cannot contain '='";
+  if (/[\r\n]/.test(trimmed)) return "Name cannot contain line breaks";
+  // Unlike Core's, JS whitespace includes the byte order mark: one
+  // among the leading whitespace is where Core's name would start.
+  const leading = name.slice(0, name.length - name.trimStart().length);
+  if (
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("export ") ||
+    leading.includes("\uFEFF")
+  ) {
+    return "Name cannot start with '#', 'export ' or a byte order mark";
+  }
+  if (trimmed.includes(":")) {
+    return "Name cannot contain ':' (it separates the name from the missing value behaviour in templates)";
+  }
+  return null;
+}
 
 export default function CreateSecret({
   environment,
@@ -81,7 +110,7 @@ function CreateSecretForm({
       data: "",
     },
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: validateSecretName,
       // Admins with no environment picked create one inline; other
       // users must pick an existing granted environment.
       environment: (environment, values) =>
@@ -91,10 +120,17 @@ function CreateSecretForm({
             ? "Select an environment or name a new one below"
             : "Environment cannot be empty",
       new_environment: (new_environment, values) =>
-        values.environment || !isAdmin || new_environment.trim()
+        values.environment || !isAdmin
           ? null
-          : "Select an environment or name a new one",
+          : new_environment.trim()
+            ? // The environment's own name rule (a root: one path
+              // segment).
+              validateEnvironmentName(new_environment)
+            : "Select an environment or name a new one",
     },
+    // Show the name rules' messages as they are typed: the disabled
+    // submit button never lets `onSubmit` validate.
+    validateInputOnChange: ["name", "new_environment"],
   });
   const environment = form.getValues().environment;
   return (
@@ -107,12 +143,18 @@ function CreateSecretForm({
           onSubmit={form.onSubmit(async (values) => {
             let environment = values.environment;
             if (!environment) {
-              const created = await createEnvironment({
-                name: values.new_environment.trim(),
-                description: "",
-                encryption_key: values.encryption_key,
-              });
-              environment = created.id;
+              try {
+                const created = await createEnvironment({
+                  name: values.new_environment.trim(),
+                  description: "",
+                  encryption_key: values.encryption_key,
+                });
+                environment = created.id;
+              } catch {
+                // useWrite has shown the error; no environment, no
+                // secret.
+                return;
+              }
             }
             createSecret({
               name: values.name,
@@ -151,6 +193,7 @@ function CreateSecretForm({
           <TextInput
             {...form.getInputProps("new_environment")}
             label="New Environment Name"
+            description="A root environment: move it under a parent from its page."
             placeholder="Enter environment name"
             key={form.key("new_environment")}
           />

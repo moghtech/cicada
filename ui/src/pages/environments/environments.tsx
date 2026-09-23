@@ -16,6 +16,8 @@ import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import { useMemo } from "react";
 import { notifications } from "@mantine/notifications";
 import BatchDelete from "@/components/batch-delete";
+import EnvironmentPath from "@/components/environment-path";
+import { listedAncestors } from "@/lib/environment";
 
 const EnvironmentsPage = () => {
   useSetTitle("Environments");
@@ -52,8 +54,8 @@ const EnvironmentsPage = () => {
   });
 
   // Path order without a search reads as a tree, each parent right
-  // above its children, so the rows indent by depth. Any other
-  // order, or a search, lists flat full paths.
+  // above its children, so the rows indent under their listed
+  // ancestors. Any other order, or a search, lists flat full paths.
   const tree =
     params.terms.length === 0 &&
     (params.sort_by === undefined ||
@@ -62,8 +64,12 @@ const EnvironmentsPage = () => {
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
   // rows or selection change.
-  const Table = useMemo(
-    () => (
+  const Table = useMemo(() => {
+    // Indent by the ancestors actually listed, not by depth: a
+    // scoped client lists only its granted environments, often
+    // without their ancestors, and pages split subtrees.
+    const listed = new Set((data ?? []).map((e) => e.path ?? e.name));
+    return (
       <DataTable
         tableKey="environments-table-v2"
         data={data ?? []}
@@ -80,7 +86,14 @@ const EnvironmentsPage = () => {
               <EnvironmentLink
                 id={row.original.id}
                 path={row.original.path ?? row.original.name}
-                indent={tree}
+                indent={
+                  tree
+                    ? listedAncestors(
+                        row.original.path ?? row.original.name,
+                        listed,
+                      )
+                    : undefined
+                }
               />
             ),
           },
@@ -143,9 +156,8 @@ const EnvironmentsPage = () => {
           ),
         ]}
       />
-    ),
-    [data, selectOptions, tableSortProps, tree],
-  );
+    );
+  }, [data, selectOptions, tableSortProps, tree]);
 
   return (
     <>
@@ -157,6 +169,10 @@ const EnvironmentsPage = () => {
             items={data}
             selectedIds={selectedIds}
             onDelete={(ids) => batchDelete({ ids })}
+            // Leaf names repeat across the tree: list full paths.
+            label={(environment) => (
+              <EnvironmentPath path={environment.path ?? environment.name} />
+            )}
             note="The environments move to the Archive, where they can be restored or permanently deleted. An archived environment stops resolving; its secrets stay put."
           />
         )}

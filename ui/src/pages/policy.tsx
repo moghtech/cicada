@@ -138,7 +138,7 @@ export default function PolicyPage() {
                     environments: (environments, set) => (
                       <ConfigItem
                         label="Environments"
-                        description="The specific environments the groups can interpolate."
+                        description="The specific environments the groups can interpolate. A granted environment brings what it inherits from its ancestors, but not its child environments: grant each child to be read, or use All Environments."
                       >
                         <IdMultiSelector
                           type="Environment"

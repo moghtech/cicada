@@ -56,6 +56,9 @@ function CreateEnvironmentForm({ close }: { close: () => void }) {
     validate: {
       name: validateEnvironmentName,
     },
+    // Show the name rule's message as it is typed: the disabled
+    // submit button never lets `onSubmit` validate.
+    validateInputOnChange: ["name"],
   });
   const { name, parent } = form.getValues();
   // The parent's path, to preview where the environment lives.
@@ -67,7 +70,10 @@ function CreateEnvironmentForm({ close }: { close: () => void }) {
   const parentPath = parent
     ? (parentRecord?.path ?? parentRecord?.name ?? "…")
     : undefined;
-  const location = `${parentPath ? parentPath + "/" : ""}${name.trim() || "<name>"}`;
+  // Only a valid name previews: `app/prod` typed as a name is refused,
+  // not nested.
+  const validName = name && !validateEnvironmentName(name) ? name.trim() : "";
+  const location = `${parentPath ? parentPath + "/" : ""}${validName || "<name>"}`;
   return (
     <Stack
       gap="md"

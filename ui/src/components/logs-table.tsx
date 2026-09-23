@@ -136,11 +136,13 @@ function targetLink(target: Types.LogTarget): string | undefined {
   }
 }
 
-/** The environments an interpolated file read applied, in the
- * order the request gave them (later ones win on name collisions),
- * under the target. Each links to its environment when the name
- * resolved to an active one at record time; a name that did not
- * (and so interpolated nothing) renders dimmed. */
+/** The environments the record concerns, under the target: a
+ * secret's environment, an interpolated file read's environments
+ * with the ancestors they inherit (root first, in the order the
+ * read applied them, later ones winning on name collisions), an
+ * inheriting export's ancestors. Each links to its environment when
+ * the name resolved to an active one at record time; a name that did
+ * not (and so interpolated nothing) renders dimmed. */
 function EnvironmentBadges({
   environments,
 }: {
