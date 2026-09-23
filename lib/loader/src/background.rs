@@ -6,7 +6,9 @@
 
 use std::{
   future::Future,
+  pin::Pin,
   sync::{Arc, LazyLock, Mutex},
+  task::Poll,
   time::{Duration, Instant},
 };
 
@@ -16,12 +18,12 @@ use cicada_client::{
   device::{LinkHooks, Shutdown, link, rotation},
   ws::WsConnection,
 };
-use tokio::sync::Notify;
+use tokio::{sync::Notify, task::JoinHandle};
 use tracing::{debug, error, info, warn};
 
 use crate::{
   Loader, Trigger,
-  cache::{Affected, Key},
+  cache::{Affected, Cache, Key},
   config::ExitOnChange,
   notify::{Change, publish},
 };
@@ -60,7 +62,9 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 
 /// Whether the background is running: then loads serve the cache
 /// the background keeps current instead of fetching (while the link
-/// is connected, see [crate::load]).
+/// is connected, see [crate::load]). An application that starts the
+/// background with [run] checks this first: `CICADA_BACKGROUND` (or
+/// what implies it) starts one on the first load.
 pub fn background_running() -> bool {
   *state() == State::Running
 }
@@ -136,6 +140,14 @@ impl Handle {
   }
 }
 
+/// The background the environment started on the first load
+/// ([auto_start]), until [spawn] hands it over.
+static AUTO: Mutex<Option<Handle>> = Mutex::new(None);
+
+fn auto() -> std::sync::MutexGuard<'static, Option<Handle>> {
+  AUTO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Starts the background on a dedicated thread (`cicada-loader`)
 /// with its own single threaded tokio runtime, so it works for
 /// applications with and without an async runtime of their own and
@@ -145,11 +157,30 @@ impl Handle {
 /// logged, comes back from [Handle::join], and every load reports it
 /// too; the background may then be started again.
 ///
-/// Errors when the background is running already (started by a
-/// previous call, or by `CICADA_BACKGROUND` on the first load) or
-/// was stopped: it runs once per process.
+/// When `CICADA_BACKGROUND` (or what implies it) started the
+/// background on the first load, the first call returns the handle
+/// to that one, so the same code works with and without it.
+/// Otherwise errors when the background is running already (a
+/// previous call, [run]) or was stopped: it runs once per process.
 pub fn spawn() -> anyhow::Result<Handle> {
-  let claim = claim()?;
+  let claim = match claim() {
+    Ok(claim) => claim,
+    Err(e) => {
+      if background_running()
+        && let Some(handle) = auto().take()
+      {
+        return Ok(handle);
+      }
+      return Err(e);
+    }
+  };
+  // A handle left from an auto-started background that ended (its
+  // initialization failed) is stale now.
+  auto().take();
+  spawn_claimed(claim)
+}
+
+fn spawn_claimed(claim: Claim) -> anyhow::Result<Handle> {
   let thread = std::thread::Builder::new()
     .name(String::from("cicada-loader"))
     .spawn(move || {
@@ -177,8 +208,12 @@ pub fn spawn() -> anyhow::Result<Handle> {
 /// `shutdown` resolves (or [Handle::shutdown] is called from
 /// elsewhere), for applications that own a runtime and want the
 /// loader's tasks on it. Initializes the loader if the first load
-/// has not. Errors when the background runs already or was stopped.
-/// Dropping the future (an aborted task) stops the background too.
+/// has not. Errors when the background runs already (including one
+/// `CICADA_BACKGROUND` started on the first load, see
+/// [background_running]) or was stopped. Dropping the future (an
+/// aborted task) stops the background too. Should one of its tasks
+/// end on its own (a bug), the background stops and this returns
+/// the error: loads go back to fetching from Core.
 ///
 /// ```no_run
 /// # async fn app() -> anyhow::Result<()> {
@@ -191,6 +226,7 @@ pub async fn run(
   shutdown: impl Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
   let claim = claim()?;
+  auto().take();
   run_claimed(claim, shutdown).await
 }
 
@@ -222,47 +258,110 @@ async fn run_inner(
   loader.declare_all();
 
   let hooks: Arc<dyn LinkHooks> = Arc::new(LoaderHooks);
-  let link_task = tokio::spawn(link::supervisor(
-    device.clone(),
-    SHUTDOWN.clone(),
-    hooks,
-  ));
-  let rotation_task = tokio::spawn(rotation::supervisor(
-    device.clone(),
-    loader.startup_max_age,
-  ));
-  let refresh_task = tokio::spawn(REFRESHER.clone().run(loader));
+  let tasks = vec![
+    (
+      "link",
+      tokio::spawn(link::supervisor(
+        device.clone(),
+        SHUTDOWN.clone(),
+        hooks,
+      )),
+    ),
+    (
+      "rotation",
+      tokio::spawn(rotation::supervisor(
+        device.clone(),
+        loader.startup_max_age,
+      )),
+    ),
+    ("refresh", tokio::spawn(REFRESHER.clone().run(loader))),
+  ];
   info!("cicada_loader background started");
 
-  tokio::select! {
-    _ = shutdown => {}
-    _ = SHUTDOWN.triggered() => {}
-  }
+  let (ended, running) = watch_tasks(tasks, async {
+    tokio::select! {
+      _ = shutdown => {}
+      _ = SHUTDOWN.triggered() => {}
+    }
+  })
+  .await;
   SHUTDOWN.trigger();
   device.link().close();
-  for task in [link_task, rotation_task, refresh_task] {
+  for (name, task) in running {
     if tokio::time::timeout(Duration::from_secs(5), task)
       .await
       .is_err()
     {
-      warn!("A cicada_loader background task did not stop in time");
+      warn!(
+        "The cicada_loader background {name} task did not stop in time"
+      );
     }
   }
   info!("cicada_loader background stopped");
-  Ok(())
+  match ended {
+    Some(name) => Err(anyhow!(
+      "The cicada_loader background {name} task ended unexpectedly, so the background stopped: loads fetch from Core again"
+    )),
+    None => Ok(()),
+  }
+}
+
+/// Waits for `stop`, unless one of `tasks` ends first. Each runs
+/// until the shutdown, so one ending early is a bug (or a panic),
+/// and nothing would keep the cache current any more: its name is
+/// returned, for the caller to stop the rest. Also returns the
+/// tasks still running. A stop wins over tasks that already ended:
+/// on a shutdown they end on their own, possibly before this is
+/// polled again.
+async fn watch_tasks(
+  mut tasks: Vec<(&'static str, JoinHandle<()>)>,
+  stop: impl Future<Output = ()>,
+) -> (Option<&'static str>, Vec<(&'static str, JoinHandle<()>)>) {
+  let ended = {
+    let any_ended = std::future::poll_fn(|cx| {
+      for (i, (_, task)) in tasks.iter_mut().enumerate() {
+        if let Poll::Ready(result) = Pin::new(task).poll(cx) {
+          return Poll::Ready((i, result));
+        }
+      }
+      Poll::Pending
+    });
+    tokio::select! {
+      biased;
+      _ = stop => None,
+      ended = any_ended => Some(ended),
+    }
+  };
+  let Some((i, result)) = ended else {
+    return (None, tasks);
+  };
+  let (name, _) = tasks.remove(i);
+  match result {
+    Ok(()) => error!(
+      "The cicada_loader background {name} task ended unexpectedly"
+    ),
+    Err(e) => {
+      error!("The cicada_loader background {name} task failed | {e}")
+    }
+  }
+  (Some(name), tasks)
 }
 
 /// Starts the background from the first load when the environment
-/// asks for it (`CICADA_BACKGROUND`). The handle is kept so the
-/// thread is never joined; it lives for the process.
+/// asks for it (`CICADA_BACKGROUND`). The handle is kept for [spawn]
+/// to hand over; otherwise the thread is never joined and lives for
+/// the process.
 pub(crate) fn auto_start() {
-  static AUTO: Mutex<Option<Handle>> = Mutex::new(None);
-  match spawn() {
+  // Held across the start: a concurrent spawn waits for the handle
+  // instead of finding the background running without one.
+  let mut auto = auto();
+  let started = claim().and_then(spawn_claimed);
+  match started {
     Ok(handle) => {
       info!(
         "Started the cicada_loader background (CICADA_BACKGROUND)"
       );
-      *AUTO.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+      *auto = Some(handle);
     }
     // Already running (the application called spawn / run first).
     Err(e) => {
@@ -274,7 +373,7 @@ pub(crate) fn auto_start() {
 /// Tells the refresher a new entry was declared to Core, to refresh
 /// it once Core subscribed the connection to its events.
 pub(crate) fn declared(key: Key) {
-  REFRESHER.lock().declared.push(key);
+  REFRESHER.declared(key);
 }
 
 /// What the link's pushes mean for the loaded entries, collected
@@ -306,12 +405,17 @@ impl Refresher {
     self.pending.lock().unwrap_or_else(|e| e.into_inner())
   }
 
+  fn declared(&self, key: Key) {
+    self.lock().declared.push(key);
+  }
+
   fn mark_all(&self, trigger: Trigger) {
     let mut pending = self.lock();
     pending.affected.mark_all();
     pending.trigger = Some(trigger);
-    // Everything is refreshed anyway.
-    pending.declared.clear();
+    // The declared entries stay: one loaded after this connection's
+    // Hello went out is only subscribed once the repeat Hello is
+    // processed, and must be refreshed after that, not just now.
     drop(pending);
     self.notify.notify_one();
   }
@@ -346,12 +450,12 @@ impl Refresher {
   }
 
   /// Takes what accumulated: the keys to refresh and the trigger.
-  fn take(&self, loader: &Loader) -> (Vec<Key>, Trigger) {
+  fn take(&self, cache: &Cache) -> (Vec<Key>, Trigger) {
     let mut pending = self.lock();
     let mut keys = if pending.affected.is_empty() {
       Vec::new()
     } else {
-      loader.cache.affected(&pending.affected)
+      cache.affected(&pending.affected)
     };
     for key in pending.explicit.drain(..) {
       if !keys.contains(&key) {
@@ -372,14 +476,15 @@ impl Refresher {
     // Deadlines are kept across iterations: the select recreates
     // its futures every loop, and a sleep restarted on every
     // notification would never fire.
-    let mut interval_at =
-      interval.map(|interval| Instant::now() + interval);
+    let mut interval_at = interval
+      .and_then(|interval| Instant::now().checked_add(interval));
     let mut retry_at: Option<Instant> = None;
     loop {
       tokio::select! {
         _ = self.notify.notified() => {}
         _ = tokio::time::sleep_until(interval_at.unwrap_or_else(Instant::now).into()), if interval_at.is_some() => {
-          interval_at = interval.map(|interval| Instant::now() + interval);
+          interval_at = interval
+            .and_then(|interval| Instant::now().checked_add(interval));
           self.mark_all(Trigger::Interval);
         }
         _ = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now).into()), if retry_at.is_some() => {
@@ -393,7 +498,7 @@ impl Refresher {
       if SHUTDOWN.sleep(debounce).await {
         return;
       }
-      let (keys, trigger) = self.take(loader);
+      let (keys, trigger) = self.take(&loader.cache);
       if keys.is_empty() {
         continue;
       }
@@ -422,6 +527,10 @@ impl Refresher {
       if !refreshed.failed.is_empty() {
         self.retry_later(refreshed.failed, trigger);
         retry_at = Some(Instant::now() + REFRESH_ERROR_RETRY);
+      }
+      if !refreshed.evicted.is_empty() {
+        // Dropped entries leave the declaration too.
+        loader.declare_all();
       }
       if refreshed.changed.is_empty() {
         continue;
@@ -497,5 +606,167 @@ impl LinkHooks for LoaderHooks {
       tokio::time::sleep(DECLARED_SETTLE).await;
       REFRESHER.mark_keys(declared, Trigger::Event);
     });
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::PathBuf;
+
+  use cicada_client::entities::filesystem::FilesystemId;
+  use zeroize::Zeroizing;
+
+  use super::*;
+  use crate::cache::EnvForm;
+
+  /// The one test of the process wide claim: STATE and SHUTDOWN are
+  /// globals, so no other test may depend on them.
+  #[test]
+  fn claim_runs_once_per_process() {
+    let first = claim().expect("idle claims");
+    assert!(background_running());
+    assert!(claim().is_err(), "second claim while running");
+    // Failed initialization: back to Idle, no shutdown.
+    drop(first);
+    assert_eq!(*state(), State::Idle);
+    assert!(!SHUTDOWN.is_triggered());
+    // A claim that ran: Stopped, the shutdown triggered, final.
+    let mut second = claim().expect("claim after an unused one");
+    second.ran = true;
+    drop(second);
+    assert_eq!(*state(), State::Stopped);
+    assert!(SHUTDOWN.is_triggered());
+    assert!(!background_running());
+    let err = claim().err().expect("stopped refuses");
+    assert!(err.to_string().contains("once per process"));
+  }
+
+  fn file_key(filesystem: &str, name: &str) -> Key {
+    Key::File {
+      filesystem: filesystem.into(),
+      path: PathBuf::from(name),
+      environments: Vec::new(),
+    }
+  }
+
+  #[test]
+  fn refresher_merges_what_accumulated() {
+    let cache = Cache::default();
+    let app = file_key("app", "config.yaml");
+    let other = file_key("other", "config.yaml");
+    for (key, id) in [(&app, "fs_app"), (&other, "fs_other")] {
+      cache.store_file(
+        key.clone(),
+        cache.ticket(),
+        FilesystemId(id.into()),
+        Zeroizing::new(String::new()),
+      );
+    }
+    let stack = Key::Env {
+      environments: vec!["app/prod".into()],
+    };
+    cache.store_env(
+      stack.clone(),
+      cache.ticket(),
+      EnvForm::Vars,
+      None,
+      Some(Vec::new()),
+    );
+    let refresher = Refresher::default();
+
+    // Nothing accumulated.
+    let (keys, trigger) = refresher.take(&cache);
+    assert!(keys.is_empty());
+    assert_eq!(trigger, Trigger::Event);
+
+    // An event reaches the entries it concerns.
+    refresher.mark_events(&[ChangeEvent::FilesystemChanged {
+      id: FilesystemId("fs_other".into()),
+    }]);
+    assert_eq!(
+      refresher.take(&cache),
+      (vec![other.clone()], Trigger::Event)
+    );
+
+    // Retries and explicit keys are deduplicated, and the trigger
+    // that first asked is kept.
+    refresher
+      .retry_later(vec![app.clone(), app.clone()], Trigger::Interval);
+    refresher.mark_keys(vec![app.clone()], Trigger::Event);
+    assert_eq!(
+      refresher.take(&cache),
+      (vec![app.clone()], Trigger::Interval)
+    );
+
+    // Everything, once, on a reconnect.
+    refresher.mark_keys(vec![app.clone()], Trigger::Event);
+    refresher.mark_all(Trigger::Reconnect);
+    let (mut keys, trigger) = refresher.take(&cache);
+    keys.sort_by_key(|key| key.loaded().to_string());
+    assert_eq!(keys, vec![stack, app.clone(), other]);
+    assert_eq!(trigger, Trigger::Reconnect);
+  }
+
+  /// An entry loaded after the connect Hello is only subscribed once
+  /// its repeat Hello is processed: the reconnect refresh must not
+  /// forget it.
+  #[test]
+  fn a_reconnect_keeps_the_declared_entries() {
+    let refresher = Refresher::default();
+    let key = file_key("app", "late.yaml");
+    refresher.declared(key.clone());
+    refresher.mark_all(Trigger::Reconnect);
+    assert_eq!(refresher.take_declared(), vec![key]);
+    assert!(refresher.take_declared().is_empty());
+  }
+
+  #[tokio::test]
+  async fn a_task_ending_early_is_noticed() {
+    let forever = || tokio::spawn(std::future::pending::<()>());
+    // Ends on its own: named, the others still running.
+    let (ended, running) = watch_tasks(
+      vec![("forever", forever()), ("early", tokio::spawn(async {}))],
+      std::future::pending(),
+    )
+    .await;
+    assert_eq!(ended, Some("early"));
+    assert_eq!(running.len(), 1);
+    running.into_iter().for_each(|(_, task)| task.abort());
+    // Panics: named too.
+    let (ended, _) = watch_tasks(
+      vec![("panics", tokio::spawn(async { panic!("boom") }))],
+      std::future::pending(),
+    )
+    .await;
+    assert_eq!(ended, Some("panics"));
+    // Stopped first: nothing ended, every task handed back.
+    let (ended, running) =
+      watch_tasks(vec![("forever", forever())], async {}).await;
+    assert_eq!(ended, None);
+    assert_eq!(running.len(), 1);
+    running.into_iter().for_each(|(_, task)| task.abort());
+    // A shutdown the tasks saw first (they ended before the watch
+    // was polled again): a stop, not a task ending early.
+    let shutdown = Shutdown::new();
+    let until_shutdown = || {
+      let shutdown = shutdown.clone();
+      tokio::spawn(async move { shutdown.triggered().await })
+    };
+    let tasks =
+      vec![("link", until_shutdown()), ("refresh", until_shutdown())];
+    shutdown.trigger();
+    while !tasks.iter().all(|(_, task)| task.is_finished()) {
+      tokio::task::yield_now().await;
+    }
+    // Repeated: an unbiased choice between two ready branches would
+    // report the task about half the time.
+    let mut tasks = tasks;
+    for _ in 0..32 {
+      let (ended, running) =
+        watch_tasks(tasks, shutdown.triggered()).await;
+      assert_eq!(ended, None);
+      assert_eq!(running.len(), 2);
+      tasks = running;
+    }
   }
 }

@@ -1,15 +1,26 @@
 //! The loader's configuration: the `CICADA_...` environment.
 
-use std::{path::PathBuf, time::Duration};
+use std::{ffi::OsString, path::PathBuf, time::Duration};
 
-use anyhow::Context as _;
-use cicada_client::device::DeviceConfig;
+use anyhow::{Context as _, anyhow};
+use cicada_client::{
+  device::DeviceConfig,
+  entities::config::{empty_or_redacted, redact_unless_file},
+};
 use serde::{Deserialize, Deserializer};
 use tracing::warn;
 
 /// The loader's configuration, read from the environment (the
 /// `CICADA_...` variables) on the first [crate::load] /
-/// [crate::cicada].
+/// [crate::cicada]. A variable set but empty (or blank) counts as
+/// unset, whatever its type: a compose `VAR: ${VAR}` with the host
+/// variable unset never fails the parse or overrides a default.
+/// The switches (`CICADA_BACKGROUND`,
+/// `CICADA_CORE_TLS_INSECURE_SKIP_VERIFY`) take `true` / `false`,
+/// `1` / `0`, `yes` / `no` or `on` / `off`, in any case.
+/// `CICADA_EXIT_ON_CHANGE` takes `true` / `false` (or `yes` / `no`,
+/// `on` / `off`) or an exit code, so `0` and `1` there are exit
+/// codes, not off and on.
 ///
 /// Non-exhaustive: it is only ever built by deserializing the
 /// environment, so new variables can be added without breaking
@@ -27,9 +38,11 @@ pub struct Env {
   /// variables are set.
   #[serde(default)]
   pub cicada_address: String,
-  /// Allow the loader to connect to Core
-  /// without validating the Core certs
-  #[serde(default)]
+  /// Allow the loader to connect to Core without validating the
+  /// Core certs. Testing only: Core is then not authenticated at
+  /// all (the device's signature only authenticates the device to
+  /// Core). Default: `false`.
+  #[serde(default, deserialize_with = "deserialize_flag")]
   pub cicada_core_tls_insecure_skip_verify: bool,
   /// Specify the core public key to use with authentication signature.
   /// If not specified, will be retrieved from the Core '/public_key' route.
@@ -61,7 +74,8 @@ pub struct Env {
   /// creation flow.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_onboarding_key: Option<String>,
-  /// Set `CICADA_ONBOARDING_KEY` with file
+  /// A file holding `CICADA_ONBOARDING_KEY` (trimmed), read when
+  /// that variable is unset: when both are set, the variable wins.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_onboarding_key_file: Option<PathBuf>,
   /// A single-use recovery key an admin created on the device page,
@@ -71,7 +85,8 @@ pub struct Env {
   /// private key.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_recovery_key: Option<String>,
-  /// Set `CICADA_RECOVERY_KEY` with file
+  /// A file holding `CICADA_RECOVERY_KEY` (trimmed), read when that
+  /// variable is unset: when both are set, the variable wins.
   #[serde(default, deserialize_with = "empty_is_none")]
   pub cicada_recovery_key_file: Option<PathBuf>,
   /// The device name to onboard as.
@@ -86,13 +101,15 @@ pub struct Env {
   pub cicada_device_cidr_whitelist: Vec<String>,
   /// The secret environments [crate::load] and the `load_env`
   /// functions use when given none, in order (later environments
-  /// win on secret name collisions), comma separated. The device
-  /// must be granted them by policy. Default: none.
+  /// win on secret name collisions), separated with `,` or `+`
+  /// like Periphery's `env=` (Core refuses both in environment
+  /// names). The device must be granted them by policy. Default:
+  /// none.
   ///
   /// Periphery reads a variable of the same name as environment
   /// *mount* specs: a container running both needs separate
   /// environments.
-  #[serde(default, deserialize_with = "deserialize_list")]
+  #[serde(default, deserialize_with = "deserialize_environments")]
   pub cicada_environments: Vec<String>,
   /// Rotate the device key once it is this old (`30d`, `12h`; at
   /// least `60s`). Empty disables scheduled rotation; the key still
@@ -102,7 +119,9 @@ pub struct Env {
   #[serde(default)]
   pub cicada_key_rotation_interval: String,
   /// Treat the websocket as dead after this long without any
-  /// inbound frame (Core pings every 20s). Default: `50`.
+  /// inbound frame (Core pings every
+  /// [PING_INTERVAL](cicada_client::api::ws::PING_INTERVAL); below
+  /// 45 is raised to it). Default: `50`.
   #[serde(default = "default_ws_silence_timeout_secs")]
   pub cicada_ws_silence_timeout_secs: u64,
   /// The longest wait between websocket reconnection attempts.
@@ -115,14 +134,14 @@ pub struct Env {
   /// calling [crate::spawn]. `true` starts it, `false` never does,
   /// unset starts it when `CICADA_EXIT_ON_CHANGE` or
   /// `CICADA_KEY_ROTATION_INTERVAL` needs it.
-  #[serde(default, deserialize_with = "empty_is_none")]
+  #[serde(default, deserialize_with = "deserialize_optional_flag")]
   pub cicada_background: Option<bool>,
   /// Exit the process when loaded configuration changes on Core,
   /// so a restart-managed container comes back with the new
   /// configuration: `true` exits with code 75 (`EX_TEMPFAIL`,
   /// non-zero so `restart: on-failure` restarts too), a number
-  /// exits with that code, `false` (default) never exits. Implies
-  /// `CICADA_BACKGROUND`.
+  /// exits with that code (`0` too: not a switch), `false`
+  /// (default) never exits. Implies `CICADA_BACKGROUND`.
   #[serde(default, deserialize_with = "deserialize_exit_on_change")]
   pub cicada_exit_on_change: ExitOnChange,
   /// How long a burst of change notifications settles before the
@@ -185,10 +204,39 @@ impl Env {
   /// variables. Errors instead of panicking: a library surfaces a
   /// bad environment through the caller's `Result`.
   pub fn from_env() -> anyhow::Result<Env> {
-    let mut env = envy::from_env::<Env>()
-      .context("Failed to parse the CICADA_... environment")?;
+    let mut env = Env::from_vars(std::env::vars_os())?;
     env.resolve_files()?;
     Ok(env)
+  }
+
+  /// Parses the `CICADA_...` variables among `vars` (named in any
+  /// case, like envy reads them), dropping those set but empty
+  /// first. Other variables are never read, so one that is not
+  /// valid unicode cannot fail the parse.
+  fn from_vars(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+  ) -> anyhow::Result<Env> {
+    let mut cicada = Vec::new();
+    for (name, value) in vars {
+      let Some(name) = name.to_str() else {
+        continue;
+      };
+      if !name
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+      {
+        continue;
+      }
+      let value = value
+        .into_string()
+        .map_err(|_| anyhow!("{name} is not valid unicode"))?;
+      if value.trim().is_empty() {
+        continue;
+      }
+      cicada.push((name.to_string(), value));
+    }
+    envy::from_iter(cicada)
+      .context("Failed to parse the CICADA_... environment")
   }
 
   fn resolve_files(&mut self) -> anyhow::Result<()> {
@@ -315,9 +363,6 @@ impl Env {
 /// spec is shown.
 impl std::fmt::Debug for Env {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    fn redacted(value: &str) -> &str {
-      if value.is_empty() { "" } else { "<redacted>" }
-    }
     f.debug_struct("Env")
       .field("cicada_core_address", &self.cicada_core_address)
       .field("cicada_address", &self.cicada_address)
@@ -336,16 +381,12 @@ impl std::fmt::Debug for Env {
       )
       .field(
         "cicada_private_key",
-        &if self.cicada_private_key.starts_with("file:") {
-          self.cicada_private_key.as_str()
-        } else {
-          redacted(&self.cicada_private_key)
-        },
+        &redact_unless_file(&self.cicada_private_key),
       )
       .field("cicada_private_key_file", &self.cicada_private_key_file)
       .field(
         "cicada_onboarding_key",
-        &self.cicada_onboarding_key.as_deref().map(redacted),
+        &self.cicada_onboarding_key.as_deref().map(empty_or_redacted),
       )
       .field(
         "cicada_onboarding_key_file",
@@ -353,7 +394,7 @@ impl std::fmt::Debug for Env {
       )
       .field(
         "cicada_recovery_key",
-        &self.cicada_recovery_key.as_deref().map(redacted),
+        &self.cicada_recovery_key.as_deref().map(empty_or_redacted),
       )
       .field(
         "cicada_recovery_key_file",
@@ -400,6 +441,43 @@ fn read_file_var(
       .trim()
       .to_string(),
   )
+}
+
+/// The prefix of the variables [Env] reads.
+const PREFIX: &str = "CICADA_";
+
+/// A switch: `true` / `false`, and the usual spellings of each
+/// (`1` / `0`, `yes` / `no`, `on` / `off`), in any case.
+fn parse_flag(raw: &str) -> Result<bool, String> {
+  match raw.trim().to_ascii_lowercase().as_str() {
+    "true" | "1" | "yes" | "on" => Ok(true),
+    "false" | "0" | "no" | "off" => Ok(false),
+    _ => Err(format!(
+      "expected true / false (or 1 / 0, yes / no, on / off), found {raw:?}"
+    )),
+  }
+}
+
+fn deserialize_flag<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+  D: Deserializer<'de>,
+{
+  let raw = String::deserialize(deserializer)?;
+  parse_flag(&raw).map_err(serde::de::Error::custom)
+}
+
+/// [deserialize_flag], empty meaning unset.
+fn deserialize_optional_flag<'de, D>(
+  deserializer: D,
+) -> Result<Option<bool>, D::Error>
+where
+  D: Deserializer<'de>,
+{
+  let raw = String::deserialize(deserializer)?;
+  if raw.trim().is_empty() {
+    return Ok(None);
+  }
+  parse_flag(&raw).map(Some).map_err(serde::de::Error::custom)
 }
 
 fn default_private_key() -> String {
@@ -454,12 +532,27 @@ where
   D: Deserializer<'de>,
 {
   let raw = String::deserialize(deserializer)?;
-  Ok(split_list(&raw))
+  Ok(split_list(&raw, &[',']))
 }
 
-fn split_list(raw: &str) -> Vec<String> {
+/// An environment list, separated with `,` or `+` (Periphery's
+/// `env=` grammar, so `CICADA_ENVIRONMENTS=app/prod+app2/prod`
+/// means the same everywhere), entries trimmed and empties dropped.
+fn deserialize_environments<'de, D>(
+  deserializer: D,
+) -> Result<Vec<String>, D::Error>
+where
+  D: Deserializer<'de>,
+{
+  let raw = String::deserialize(deserializer)?;
+  Ok(split_list(&raw, &[',', '+']))
+}
+
+/// `raw` split on any of `separators`, entries trimmed and empties
+/// dropped.
+fn split_list(raw: &str, separators: &[char]) -> Vec<String> {
   raw
-    .split(',')
+    .split(separators)
     .map(str::trim)
     .filter(|entry| !entry.is_empty())
     .map(String::from)
@@ -470,26 +563,52 @@ fn split_list(raw: &str) -> Vec<String> {
 mod tests {
   use super::*;
 
-  fn env(vars: &[(&str, &str)]) -> Env {
-    envy::from_iter::<_, Env>(
+  fn parse(vars: &[(&str, &str)]) -> anyhow::Result<Env> {
+    Env::from_vars(
       vars
         .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
         .collect::<Vec<_>>(),
     )
-    .unwrap()
+  }
+
+  fn env(vars: &[(&str, &str)]) -> Env {
+    parse(vars).unwrap()
   }
 
   #[test]
-  fn environments_list_is_comma_split_and_trimmed() {
-    assert_eq!(split_list("base, prod,"), ["base", "prod"]);
+  fn lists_are_comma_split_and_trimmed() {
+    assert_eq!(split_list("base, prod,", &[',']), ["base", "prod"]);
     // Environment paths pass through untouched.
     assert_eq!(
-      split_list("app/prod, app2/prod"),
+      split_list("app/prod, app2/prod", &[',']),
       ["app/prod", "app2/prod"]
     );
-    assert!(split_list("").is_empty());
-    assert!(split_list(" , ").is_empty());
+    assert!(split_list("", &[',']).is_empty());
+    assert!(split_list(" , ", &[',']).is_empty());
+  }
+
+  #[test]
+  fn environments_split_on_comma_and_plus() {
+    let environments = |raw: &str| {
+      env(&[("CICADA_ENVIRONMENTS", raw)]).cicada_environments
+    };
+    // `+` separates like `,`, as in Periphery's `env=`.
+    assert_eq!(
+      environments("app/prod+app2/prod"),
+      ["app/prod", "app2/prod"]
+    );
+    assert_eq!(
+      environments("base, app/prod + x,"),
+      ["base", "app/prod", "x"]
+    );
+    assert!(environments(" + , ").is_empty());
+    // Other lists stay comma separated.
+    assert_eq!(
+      env(&[("CICADA_DEVICE_CIDR_WHITELIST", "10.0.0.0/8, ::1")])
+        .cicada_device_cidr_whitelist,
+      ["10.0.0.0/8", "::1"]
+    );
   }
 
   #[test]
@@ -642,13 +761,74 @@ mod tests {
     assert_eq!(parsed.cicada_device_name, None);
     let parsed = env(&[core, ("CICADA_BACKGROUND", "false")]);
     assert_eq!(parsed.cicada_background, Some(false));
-    let bad = envy::from_iter::<_, Env>(
-      [core, ("CICADA_BACKGROUND", "maybe")]
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect::<Vec<_>>(),
+    assert!(parse(&[core, ("CICADA_BACKGROUND", "maybe")]).is_err());
+  }
+
+  /// Set but empty is unset for every variable, numbers and
+  /// switches included: the defaults apply.
+  #[test]
+  fn empty_variables_of_any_type_are_unset() {
+    let parsed = env(&[
+      ("CICADA_CORE_ADDRESS", "https://cicada.example.com"),
+      ("CICADA_CORE_CONNECT_TIMEOUT_SECS", ""),
+      ("CICADA_CORE_REQUEST_TIMEOUT_SECS", " "),
+      ("CICADA_WS_SILENCE_TIMEOUT_SECS", ""),
+      ("CICADA_WS_RECONNECT_MAX_BACKOFF_SECS", ""),
+      ("CICADA_SYNC_DEBOUNCE_MS", ""),
+      ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", ""),
+      ("CICADA_PRIVATE_KEY", ""),
+      ("CICADA_EXIT_ON_CHANGE", ""),
+    ]);
+    assert_eq!(parsed.cicada_core_connect_timeout_secs, 5);
+    assert_eq!(parsed.cicada_core_request_timeout_secs, 10);
+    assert_eq!(parsed.cicada_ws_silence_timeout_secs, 50);
+    assert_eq!(parsed.cicada_ws_reconnect_max_backoff_secs, 300);
+    assert_eq!(parsed.cicada_sync_debounce_ms, 500);
+    assert!(!parsed.cicada_core_tls_insecure_skip_verify);
+    assert_eq!(parsed.cicada_private_key, default_private_key());
+    assert_eq!(parsed.cicada_exit_on_change, ExitOnChange::Off);
+    // Lowercase names are read too (envy's rule), others ignored.
+    let parsed = env(&[
+      ("cicada_core_address", "https://cicada.example.com"),
+      ("CICADA_SYNC_DEBOUNCE_MS", "250"),
+      ("NOT_CICADA", "x"),
+    ]);
+    assert_eq!(
+      parsed.core_address().unwrap(),
+      "https://cicada.example.com"
     );
-    assert!(bad.is_err());
+    assert_eq!(parsed.cicada_sync_debounce_ms, 250);
+  }
+
+  #[test]
+  fn switches_take_the_usual_spellings() {
+    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    for (raw, expected) in [
+      ("true", true),
+      ("TRUE", true),
+      ("1", true),
+      ("yes", true),
+      ("On", true),
+      ("false", false),
+      ("0", false),
+      ("no", false),
+      ("off", false),
+    ] {
+      let parsed = env(&[
+        core,
+        ("CICADA_BACKGROUND", raw),
+        ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", raw),
+      ]);
+      assert_eq!(parsed.cicada_background, Some(expected), "{raw}");
+      assert_eq!(
+        parsed.cicada_core_tls_insecure_skip_verify, expected,
+        "{raw}"
+      );
+    }
+    assert!(
+      parse(&[core, ("CICADA_CORE_TLS_INSECURE_SKIP_VERIFY", "2")])
+        .is_err()
+    );
   }
 
   #[test]
@@ -665,6 +845,36 @@ mod tests {
         .sync_interval()
         .is_err()
     );
+  }
+
+  /// A `_FILE` variable is read only when the plain one is unset.
+  #[test]
+  fn the_plain_variable_wins_over_its_file() {
+    let file = std::env::temp_dir().join(format!(
+      "cicada-loader-onboarding-{}",
+      std::process::id()
+    ));
+    std::fs::write(&file, " O_from_file_O\n").unwrap();
+    let core = ("CICADA_CORE_ADDRESS", "https://cicada.example.com");
+    let path = file.display().to_string();
+    let mut parsed =
+      env(&[core, ("CICADA_ONBOARDING_KEY_FILE", &path)]);
+    parsed.resolve_files().unwrap();
+    assert_eq!(
+      parsed.cicada_onboarding_key.as_deref(),
+      Some("O_from_file_O")
+    );
+    let mut parsed = env(&[
+      core,
+      ("CICADA_ONBOARDING_KEY", "O_plain_O"),
+      ("CICADA_ONBOARDING_KEY_FILE", &path),
+    ]);
+    parsed.resolve_files().unwrap();
+    assert_eq!(
+      parsed.cicada_onboarding_key.as_deref(),
+      Some("O_plain_O")
+    );
+    let _ = std::fs::remove_file(file);
   }
 
   #[test]

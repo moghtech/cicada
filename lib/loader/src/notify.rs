@@ -17,7 +17,10 @@ use tracing::error;
 #[non_exhaustive]
 pub struct Change {
   /// The entries whose contents differ from what was loaded (or
-  /// notified) before, in load order.
+  /// notified) before, sorted as displayed. An entry Core refused
+  /// on the refresh (its grant revoked, the file or environment
+  /// gone) is listed too: it left the cache, and loading it again
+  /// returns Core's refusal.
   pub loaded: Vec<Loaded>,
   /// What caused the refresh that found the change.
   pub trigger: Trigger,

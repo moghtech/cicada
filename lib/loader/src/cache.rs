@@ -4,11 +4,28 @@
 //! background keeps it current. Contents are zeroized when replaced
 //! or dropped: interpolated configuration and environments carry
 //! secrets.
+//!
+//! Every fetch takes a [Ticket] before it starts, and stores only
+//! over contents an earlier-started fetch stored: of a foreground
+//! load and a background refresh racing on one entry, the one that
+//! started later wins, whichever lands last.
+//!
+//! An entry Core refuses on refresh (403: the grant revoked or the
+//! device disabled; 404: the file, filesystem or environment gone)
+//! is dropped, so the next load fetches and surfaces the refusal
+//! instead of the cache serving the old secrets. Only a failure to
+//! reach Core (or another error) keeps the last contents. The drop
+//! is remembered with the refresh's ticket, so a load that started
+//! before the refusal (and fetched what Core served then) does not
+//! cache it again.
 
 use std::{
   collections::{HashMap, HashSet},
   path::PathBuf,
-  sync::Mutex,
+  sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+  },
 };
 
 use anyhow::Context as _;
@@ -21,9 +38,10 @@ use cicada_client::{
     },
     ws::{ChangeEvent, MountInfo, MountKind},
   },
-  entities::filesystem::FilesystemId,
+  entities::{device::DEVICE_KEY_EXPIRED, filesystem::FilesystemId},
+  reqwest::StatusCode,
 };
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use zeroize::Zeroizing;
 
 use crate::{Loaded, env::EnvVar};
@@ -99,12 +117,21 @@ impl Key {
   }
 }
 
+/// Orders the fetches that store into the cache, see the module
+/// docs. Taken with [Cache::ticket] right before a fetch starts.
+#[derive(
+  Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord,
+)]
+pub(crate) struct Ticket(u64);
+
 /// The cached contents of a [Key].
 enum Entry {
   File {
     /// Resolved once, so a refresh skips GetFilesystem.
     filesystem_id: FilesystemId,
     contents: Zeroizing<String>,
+    /// The fetch that stored `contents`.
+    ticket: Ticket,
   },
   Env {
     /// The environments' fingerprint as of the last fetch, `None`
@@ -113,7 +140,11 @@ enum Entry {
     fingerprint: Option<String>,
     /// The forms the application asked for; only those refresh.
     env_file: Option<Zeroizing<String>>,
+    /// The fetch that stored `env_file`.
+    file_ticket: Ticket,
     vars: Option<Vec<EnvVar>>,
+    /// The fetch that stored `vars`.
+    vars_ticket: Ticket,
   },
 }
 
@@ -129,15 +160,40 @@ pub(crate) enum EnvForm {
 #[derive(Default)]
 pub(crate) struct Cache {
   entries: Mutex<HashMap<Key, Entry>>,
+  /// The entries Core refused on a refresh, with the refresh's
+  /// ticket: only a fetch started after it stores them again. Taken
+  /// while holding `entries`, never the other way round.
+  evicted: Mutex<HashMap<Key, Ticket>>,
+  /// The last [Ticket] handed out.
+  tickets: AtomicU64,
 }
 
 /// What a refresh pass found.
 #[derive(Debug, Default)]
 pub(crate) struct Refreshed {
-  /// Entries whose contents changed, in the order given.
+  /// Entries whose contents changed, or that Core refused and were
+  /// dropped ([Self::evicted]), sorted as displayed.
   pub changed: Vec<Loaded>,
   /// Entries that could not be fetched, to retry.
   pub failed: Vec<Key>,
+  /// Entries Core refused, dropped from the cache: the declaration
+  /// to Core shrinks.
+  pub evicted: Vec<Key>,
+}
+
+/// Whether Core refused the read itself (403: not granted, or the
+/// device disabled; 404: the file, filesystem or environment is
+/// gone), as opposed to not being reachable, or a device key that
+/// only needs recovering (expired), or no longer authenticating
+/// (401, which a rotation's key switch can cause for a moment).
+fn refused(e: &anyhow::Error) -> bool {
+  match e.downcast_ref::<StatusCode>() {
+    Some(&StatusCode::NOT_FOUND) => true,
+    Some(&StatusCode::FORBIDDEN) => {
+      !format!("{e:#}").contains(DEVICE_KEY_EXPIRED)
+    }
+    _ => false,
+  }
 }
 
 /// Which entries a burst of notifications concerns, mirroring how
@@ -314,6 +370,39 @@ impl Cache {
     self.entries.lock().unwrap_or_else(|e| e.into_inner())
   }
 
+  fn evicted(
+    &self,
+  ) -> std::sync::MutexGuard<'_, HashMap<Key, Ticket>> {
+    self.evicted.lock().unwrap_or_else(|e| e.into_inner())
+  }
+
+  /// Whether a fetch under `ticket` may add `key`, not cached: not
+  /// when a refresh started after it was refused (the fetch got what
+  /// Core served before the refusal). Call holding `entries`.
+  fn admits(&self, key: &Key, ticket: Ticket) -> bool {
+    let mut evicted = self.evicted();
+    match evicted.get(key) {
+      Some(refused) if *refused > ticket => {
+        debug!(
+          "Not caching {}: Core refused a later refresh",
+          key.loaded()
+        );
+        false
+      }
+      Some(_) => {
+        evicted.remove(key);
+        true
+      }
+      None => true,
+    }
+  }
+
+  /// A new [Ticket], later than every one before. Take it right
+  /// before the fetch whose result is stored with it.
+  pub(crate) fn ticket(&self) -> Ticket {
+    Ticket(self.tickets.fetch_add(1, Ordering::SeqCst) + 1)
+  }
+
   pub(crate) fn cached_file(
     &self,
     key: &Key,
@@ -356,31 +445,58 @@ impl Cache {
     }
   }
 
-  /// Stores a loaded file. `true` when the key is new (the
-  /// declaration to Core must grow).
+  /// Stores a loaded file, fetched under `ticket`, unless a fetch
+  /// started later stored it already, or a refresh started later
+  /// was refused. `true` when the key is new (the declaration to
+  /// Core must grow).
   pub(crate) fn store_file(
     &self,
     key: Key,
+    ticket: Ticket,
     filesystem_id: FilesystemId,
     contents: Zeroizing<String>,
   ) -> bool {
-    self
-      .lock()
-      .insert(
-        key,
-        Entry::File {
-          filesystem_id,
-          contents,
-        },
-      )
-      .is_none()
+    let mut entries = self.lock();
+    match entries.get_mut(&key) {
+      Some(Entry::File {
+        filesystem_id: cached_id,
+        contents: cached,
+        ticket: cached_ticket,
+      }) => {
+        if *cached_ticket <= ticket {
+          *cached_id = filesystem_id;
+          *cached = contents;
+          *cached_ticket = ticket;
+        } else {
+          debug!("Not caching a load a later fetch already replaced");
+        }
+        false
+      }
+      _ => {
+        if !self.admits(&key, ticket) {
+          return false;
+        }
+        entries.insert(
+          key,
+          Entry::File {
+            filesystem_id,
+            contents,
+            ticket,
+          },
+        );
+        true
+      }
+    }
   }
 
-  /// Stores a loaded environment stack in one form, keeping the
-  /// other. `true` when the key is new.
+  /// Stores a loaded environment stack in one form, fetched under
+  /// `ticket`, keeping the other (and keeping this one when a fetch
+  /// started later stored it already; nothing when a refresh started
+  /// later was refused). `true` when the key is new.
   pub(crate) fn store_env(
     &self,
     key: Key,
+    ticket: Ticket,
     form: EnvForm,
     env_file: Option<Zeroizing<String>>,
     vars: Option<Vec<EnvVar>>,
@@ -389,9 +505,20 @@ impl Cache {
     match entries.get_mut(&key) {
       Some(Entry::Env {
         env_file: cached_file,
+        file_ticket,
         vars: cached_vars,
+        vars_ticket,
         fingerprint,
       }) => {
+        let (cached_ticket, stored) = match form {
+          EnvForm::File => (file_ticket, cached_file.is_some()),
+          EnvForm::Vars => (vars_ticket, cached_vars.is_some()),
+        };
+        if stored && *cached_ticket > ticket {
+          debug!("Not caching a load a later fetch already replaced");
+          return false;
+        }
+        *cached_ticket = ticket;
         match form {
           EnvForm::File => *cached_file = env_file,
           EnvForm::Vars => *cached_vars = vars,
@@ -402,12 +529,17 @@ impl Cache {
         false
       }
       _ => {
+        if !self.admits(&key, ticket) {
+          return false;
+        }
         entries.insert(
           key,
           Entry::Env {
             fingerprint: None,
             env_file,
+            file_ticket: ticket,
             vars,
+            vars_ticket: ticket,
           },
         );
         true
@@ -463,7 +595,8 @@ impl Cache {
   }
 
   /// Re-fetches `keys` and replaces what differs, reporting the
-  /// entries that changed and the ones that could not be fetched.
+  /// entries that changed, the ones that could not be fetched, and
+  /// the ones Core refused (dropped, see the module docs).
   /// Environment stacks ask for the fingerprint first (not an
   /// audited content read) and only fetch when it moved, the gate
   /// periphery's env file mounts use.
@@ -474,9 +607,20 @@ impl Cache {
   ) -> Refreshed {
     let mut refreshed = Refreshed::default();
     for key in keys {
-      match self.refresh_one(fetch, key) {
+      let ticket = self.ticket();
+      match self.refresh_one(fetch, key, ticket) {
         Ok(true) => refreshed.changed.push(key.loaded()),
         Ok(false) => {}
+        Err(e) if refused(&e) => {
+          if self.evict(key, ticket) {
+            warn!(
+              "Core refused {}, dropped it from the cache: loading it again asks Core | {e:#}",
+              key.loaded()
+            );
+            refreshed.changed.push(key.loaded());
+            refreshed.evicted.push(key.clone());
+          }
+        }
         Err(e) => {
           if cicada_client::device::core_unreachable(&e) {
             debug!("Could not refresh {} | {e:#}", key.loaded());
@@ -487,6 +631,7 @@ impl Cache {
         }
       }
     }
+    refreshed.changed.sort_by_key(ToString::to_string);
     if !refreshed.changed.is_empty() {
       info!(
         "Loaded configuration changed | {}",
@@ -501,43 +646,67 @@ impl Cache {
     refreshed
   }
 
-  /// `Ok(true)` when the contents changed.
+  /// Drops an entry Core refused, unless a fetch started after
+  /// `ticket` stored it meanwhile (access came back), and remembers
+  /// the refusal against loads started before it. `true` when it was
+  /// dropped.
+  fn evict(&self, key: &Key, ticket: Ticket) -> bool {
+    let mut entries = self.lock();
+    let newer = match entries.get(key) {
+      None => return false,
+      Some(Entry::File { ticket: cached, .. }) => *cached > ticket,
+      Some(Entry::Env {
+        file_ticket,
+        vars_ticket,
+        ..
+      }) => *file_ticket > ticket || *vars_ticket > ticket,
+    };
+    if newer {
+      return false;
+    }
+    entries.remove(key);
+    self.evicted().insert(key.clone(), ticket);
+    true
+  }
+
+  /// `Ok(true)` when the contents changed. Fetched under `ticket`:
+  /// contents a later-started fetch stored are kept. An entry no
+  /// longer cached (dropped) is not fetched.
   fn refresh_one(
     &self,
     fetch: &impl Fetch,
     key: &Key,
+    ticket: Ticket,
   ) -> anyhow::Result<bool> {
+    if !self.lock().contains_key(key) {
+      return Ok(false);
+    }
     match key {
       Key::File { .. } => {
         let known_id = self.filesystem_id(key);
         let (filesystem_id, contents) =
           fetch.file(key, known_id.as_ref())?;
         let mut entries = self.lock();
-        match entries.get_mut(key) {
-          Some(Entry::File {
-            filesystem_id: cached_id,
-            contents: cached,
-          }) => {
-            let changed = *cached != contents;
-            *cached_id = filesystem_id;
-            if changed {
-              *cached = contents;
-            }
-            Ok(changed)
-          }
-          // Evicted meanwhile (never happens today, entries are
-          // only ever added): store it.
-          _ => {
-            entries.insert(
-              key.clone(),
-              Entry::File {
-                filesystem_id,
-                contents,
-              },
-            );
-            Ok(true)
-          }
+        let Some(Entry::File {
+          filesystem_id: cached_id,
+          contents: cached,
+          ticket: cached_ticket,
+        }) = entries.get_mut(key)
+        else {
+          // Dropped meanwhile: the next load fetches it.
+          return Ok(false);
+        };
+        if *cached_ticket > ticket {
+          // A load that started later stored newer contents.
+          return Ok(false);
         }
+        let changed = *cached != contents;
+        *cached_id = filesystem_id;
+        *cached_ticket = ticket;
+        if changed {
+          *cached = contents;
+        }
+        Ok(changed)
       }
       Key::Env { environments } => {
         let (fingerprint, volatile) =
@@ -547,6 +716,7 @@ impl Cache {
             fingerprint: cached,
             env_file,
             vars,
+            ..
           }) => {
             if !volatile
               && cached.as_deref() == Some(fingerprint.as_str())
@@ -571,25 +741,41 @@ impl Cache {
         let Some(Entry::Env {
           fingerprint: cached_fingerprint,
           env_file: cached_file,
+          file_ticket,
           vars: cached_vars,
+          vars_ticket,
         }) = entries.get_mut(key)
         else {
           return Ok(false);
         };
         let mut changed = false;
-        if let Some(env_file) = env_file
-          && cached_file.as_ref() != Some(&env_file)
-        {
-          *cached_file = Some(env_file);
-          changed = true;
+        // A form a later-started load stored is newer than this
+        // fetch: kept, and the fingerprint is not trusted over it.
+        let mut superseded = false;
+        if let Some(env_file) = env_file {
+          if *file_ticket > ticket {
+            superseded = true;
+          } else {
+            *file_ticket = ticket;
+            if cached_file.as_ref() != Some(&env_file) {
+              *cached_file = Some(env_file);
+              changed = true;
+            }
+          }
         }
-        if let Some(vars) = vars
-          && cached_vars.as_ref() != Some(&vars)
-        {
-          *cached_vars = Some(vars);
-          changed = true;
+        if let Some(vars) = vars {
+          if *vars_ticket > ticket {
+            superseded = true;
+          } else {
+            *vars_ticket = ticket;
+            if cached_vars.as_ref() != Some(&vars) {
+              *cached_vars = Some(vars);
+              changed = true;
+            }
+          }
         }
-        *cached_fingerprint = (!volatile).then_some(fingerprint);
+        *cached_fingerprint =
+          (!volatile && !superseded).then_some(fingerprint);
         Ok(changed)
       }
     }
@@ -611,6 +797,22 @@ mod tests {
     fingerprint: RefCell<(String, bool)>,
     fetches: RefCell<usize>,
     fail: RefCell<bool>,
+    /// Core answers every request with this status and message.
+    refuse: RefCell<Option<(StatusCode, &'static str)>>,
+    /// Runs inside a file fetch, standing in for a load that
+    /// happens meanwhile.
+    during_fetch: RefCell<Option<Box<dyn Fn()>>>,
+  }
+
+  impl Fake {
+    fn refusal(&self) -> anyhow::Result<()> {
+      match *self.refuse.borrow() {
+        Some((status, message)) => {
+          Err(anyhow::anyhow!(message).context(status))
+        }
+        None => Ok(()),
+      }
+    }
   }
 
   impl Fetch for Fake {
@@ -622,6 +824,10 @@ mod tests {
       *self.fetches.borrow_mut() += 1;
       if *self.fail.borrow() {
         anyhow::bail!("Core exploded");
+      }
+      self.refusal()?;
+      if let Some(during) = &*self.during_fetch.borrow() {
+        during();
       }
       let Key::File { path, .. } = key else {
         unreachable!()
@@ -640,6 +846,7 @@ mod tests {
       _: &[String],
     ) -> anyhow::Result<Zeroizing<String>> {
       *self.fetches.borrow_mut() += 1;
+      self.refusal()?;
       Ok(Zeroizing::new(self.env_file.borrow().clone()))
     }
 
@@ -663,6 +870,7 @@ mod tests {
       &self,
       _: &[String],
     ) -> anyhow::Result<(String, bool)> {
+      self.refusal()?;
       Ok(self.fingerprint.borrow().clone())
     }
   }
@@ -686,17 +894,20 @@ mod tests {
     let cache = Cache::default();
     assert!(cache.store_file(
       file_key("config.yaml"),
+      cache.ticket(),
       FilesystemId("fs_app".into()),
       Zeroizing::new("a: 1".into()),
     ));
     // Storing the same key again is not new.
     assert!(!cache.store_file(
       file_key("config.yaml"),
+      cache.ticket(),
       FilesystemId("fs_app".into()),
       Zeroizing::new("a: 2".into()),
     ));
     assert!(cache.store_env(
       env_key(),
+      cache.ticket(),
       EnvForm::File,
       Some(Zeroizing::new("A=1".into())),
       None
@@ -717,6 +928,7 @@ mod tests {
     let cache = Cache::default();
     cache.store_file(
       file_key("a.yaml"),
+      cache.ticket(),
       FilesystemId("fs_app".into()),
       Zeroizing::new("a".into()),
     );
@@ -727,10 +939,17 @@ mod tests {
     };
     cache.store_file(
       plain.clone(),
+      cache.ticket(),
       FilesystemId("fs_other".into()),
       Zeroizing::new("b".into()),
     );
-    cache.store_env(env_key(), EnvForm::Vars, None, Some(Vec::new()));
+    cache.store_env(
+      env_key(),
+      cache.ticket(),
+      EnvForm::Vars,
+      None,
+      Some(Vec::new()),
+    );
 
     let mut affected = Affected::default();
     assert!(affected.is_empty());
@@ -767,11 +986,13 @@ mod tests {
     let cache = Cache::default();
     cache.store_file(
       file_key("config.yaml"),
+      cache.ticket(),
       FilesystemId("fs_app".into()),
       Zeroizing::new("a: 1".into()),
     );
     cache.store_env(
       env_key(),
+      cache.ticket(),
       EnvForm::File,
       Some(Zeroizing::new("A=1\n".into())),
       None,
@@ -844,11 +1065,190 @@ mod tests {
     );
   }
 
+  /// Core refusing an entry (a revoked grant, a deleted file) drops
+  /// it, so the next load asks Core and gets the refusal instead of
+  /// old secrets; it is reported as changed. An unreachable Core,
+  /// or a key that only needs recovering, keeps the last contents.
+  #[test]
+  fn refused_entries_are_dropped() {
+    let fake = Fake::default();
+    fake
+      .files
+      .borrow_mut()
+      .insert("config.yaml".into(), "a: 1".into());
+    *fake.fingerprint.borrow_mut() = ("fp1".into(), false);
+    let cache = Cache::default();
+    let store = |cache: &Cache| {
+      cache.store_file(
+        file_key("config.yaml"),
+        cache.ticket(),
+        FilesystemId("fs_app".into()),
+        Zeroizing::new("a: 1".into()),
+      );
+      cache.store_env(
+        env_key(),
+        cache.ticket(),
+        EnvForm::File,
+        Some(Zeroizing::new("A=1\n".into())),
+        None,
+      );
+    };
+    store(&cache);
+    let keys = vec![file_key("config.yaml"), env_key()];
+
+    // A load that starts before the refusal.
+    let slow = cache.ticket();
+    *fake.refuse.borrow_mut() = Some((
+      StatusCode::FORBIDDEN,
+      "Device is not permitted to read this environment",
+    ));
+    let refreshed = cache.refresh(&fake, &keys);
+    assert!(refreshed.failed.is_empty());
+    assert_eq!(refreshed.evicted.len(), 2);
+    // Sorted as displayed.
+    assert_eq!(
+      refreshed.changed,
+      vec![env_key().loaded(), file_key("config.yaml").loaded()]
+    );
+    assert!(cache.cached_file(&file_key("config.yaml")).is_none());
+    assert!(cache.cached_env_file(&env_key()).is_none());
+    assert!(cache.mount_infos().is_empty());
+    // Nothing left to refresh.
+    let refreshed = cache.refresh(&fake, &keys);
+    assert!(
+      refreshed.changed.is_empty() && refreshed.failed.is_empty()
+    );
+    // The slow load lands after the refusal: what Core served
+    // before it is not cached again.
+    assert!(!cache.store_file(
+      file_key("config.yaml"),
+      slow,
+      FilesystemId("fs_app".into()),
+      Zeroizing::new("a: 1".into()),
+    ));
+    assert!(!cache.store_env(
+      env_key(),
+      slow,
+      EnvForm::Vars,
+      None,
+      Some(Vec::new()),
+    ));
+    assert!(cache.cached_file(&file_key("config.yaml")).is_none());
+    assert!(cache.cached_env_vars(&env_key()).is_none());
+    assert!(cache.mount_infos().is_empty());
+
+    // A load started after the refusal (access came back) caches.
+    store(&cache);
+    assert!(cache.cached_file(&file_key("config.yaml")).is_some());
+    assert!(cache.cached_env_file(&env_key()).is_some());
+
+    // Gone (404): dropped too.
+    *fake.refuse.borrow_mut() =
+      Some((StatusCode::NOT_FOUND, "No node at path"));
+    let refreshed = cache.refresh(&fake, &[file_key("config.yaml")]);
+    assert_eq!(refreshed.evicted, vec![file_key("config.yaml")]);
+
+    // An expired device key recovers: kept, retried.
+    store(&cache);
+    *fake.refuse.borrow_mut() = Some((
+      StatusCode::FORBIDDEN,
+      cicada_client::entities::device::DEVICE_KEY_EXPIRED,
+    ));
+    let refreshed = cache.refresh(&fake, &keys);
+    assert!(refreshed.evicted.is_empty());
+    assert_eq!(refreshed.failed.len(), 2);
+    assert!(cache.cached_file(&file_key("config.yaml")).is_some());
+  }
+
+  /// Of a foreground load and a refresh racing on one entry, the
+  /// one that started later wins, whichever stores last.
+  #[test]
+  fn the_later_started_fetch_wins() {
+    let cache = std::rc::Rc::new(Cache::default());
+    let fake = Fake::default();
+    let key = file_key("config.yaml");
+    cache.store_file(
+      key.clone(),
+      cache.ticket(),
+      FilesystemId("fs_app".into()),
+      Zeroizing::new("v1".into()),
+    );
+
+    // A slow load started before a refresh lands after it: the
+    // refresh's newer contents stay.
+    let slow_load = cache.ticket();
+    fake
+      .files
+      .borrow_mut()
+      .insert("config.yaml".into(), "v2".into());
+    let refreshed = cache.refresh(&fake, std::slice::from_ref(&key));
+    assert_eq!(refreshed.changed, vec![key.loaded()]);
+    assert!(!cache.store_file(
+      key.clone(),
+      slow_load,
+      FilesystemId("fs_app".into()),
+      Zeroizing::new("v1".into()),
+    ));
+    assert_eq!(cache.cached_file(&key).unwrap().as_str(), "v2");
+
+    // A load started during a refresh stores first: the refresh's
+    // older contents do not replace it, and nothing is notified.
+    fake
+      .files
+      .borrow_mut()
+      .insert("config.yaml".into(), "v3".into());
+    let loading = cache.clone();
+    let loaded = key.clone();
+    *fake.during_fetch.borrow_mut() = Some(Box::new(move || {
+      loading.store_file(
+        loaded.clone(),
+        loading.ticket(),
+        FilesystemId("fs_app".into()),
+        Zeroizing::new("v4".into()),
+      );
+    }));
+    let refreshed = cache.refresh(&fake, std::slice::from_ref(&key));
+    assert!(refreshed.changed.is_empty());
+    assert_eq!(cache.cached_file(&key).unwrap().as_str(), "v4");
+
+    // The same per form of an environment stack.
+    let older = cache.ticket();
+    let newer = cache.ticket();
+    cache.store_env(
+      env_key(),
+      newer,
+      EnvForm::File,
+      Some(Zeroizing::new("A=2\n".into())),
+      None,
+    );
+    cache.store_env(
+      env_key(),
+      older,
+      EnvForm::File,
+      Some(Zeroizing::new("A=1\n".into())),
+      None,
+    );
+    assert_eq!(
+      cache.cached_env_file(&env_key()).unwrap().as_str(),
+      "A=2\n"
+    );
+    // The other form is not newer: stored.
+    cache.store_env(
+      env_key(),
+      older,
+      EnvForm::Vars,
+      None,
+      Some(Vec::new()),
+    );
+    assert!(cache.cached_env_vars(&env_key()).is_some());
+  }
+
   #[test]
   fn env_forms_are_kept_side_by_side() {
     let cache = Cache::default();
     cache.store_env(
       env_key(),
+      cache.ticket(),
       EnvForm::File,
       Some(Zeroizing::new("A=1\n".into())),
       None,
@@ -856,6 +1256,7 @@ mod tests {
     assert!(cache.cached_env_vars(&env_key()).is_none());
     assert!(!cache.store_env(
       env_key(),
+      cache.ticket(),
       EnvForm::Vars,
       None,
       Some(vec![EnvVar {

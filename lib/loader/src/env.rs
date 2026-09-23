@@ -1,7 +1,8 @@
 //! Loading secret environments directly: a stack of environments
 //! as an env file, as name / value pairs, or deserialized into a
-//! struct the way `envy` reads the process environment.
+//! struct with `envy`, as if they were the process environment.
 
+use cicada_client::entities::config::REDACTED;
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
@@ -24,7 +25,7 @@ impl std::fmt::Debug for EnvVar {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     f.debug_struct("EnvVar")
       .field("name", &self.name)
-      .field("value", &"<redacted>")
+      .field("value", &REDACTED)
       .field("description", &self.description)
       .finish()
   }
@@ -56,12 +57,21 @@ pub fn load_env_vars(
   loader.load_env_vars(environments)
 }
 
-/// [load_env_vars] deserialized into `T` the way `envy` reads the
-/// process environment: secret names match the struct's fields
-/// case-insensitively (`DB_PASSWORD` fills `db_password`), values
-/// coerce into the field's type (numbers, booleans, `Option`,
-/// comma separated `Vec`s), and `#[serde(default)]` covers what the
-/// environments do not hold.
+/// [load_env_vars] deserialized into `T` by `envy`, as if the
+/// secrets were the process environment: secret names match the
+/// struct's fields case-insensitively (`DB_PASSWORD` fills
+/// `db_password`), values coerce into the field's type (numbers,
+/// booleans, `Option`, comma separated `Vec`s), and
+/// `#[serde(default)]` covers what the environments do not hold.
+///
+/// It is plain `envy`, so flat and strict: names do not nest on
+/// dots (`DATABASE.PASSWORD` stays one key, `database.password`,
+/// rather than filling a `database` struct), list entries are
+/// not trimmed and empty ones are kept (`a, b` gives `["a", " b"]`),
+/// and booleans must be exactly `true` / `false`. `mogh_config`'s
+/// `cicada://.env` source reads the same environments leniently
+/// instead: dots nest, list entries are trimmed with empty ones
+/// dropped, and booleans match in any case.
 ///
 /// ```no_run
 /// # fn main() -> anyhow::Result<()> {

@@ -41,9 +41,11 @@ let config = serde_yaml_ng::from_str::<AppConfig>(&contents)?;
 // (the same as passing an empty list).
 let contents = cicada_loader::load_from_env(&env.cicada_path)?;
 
-// The environments themselves, deserialized the way `envy` reads
-// the process environment (names match fields case-insensitively,
-// values coerce, comma separated lists become `Vec`s).
+// The environments themselves, deserialized with `envy` as if they
+// were the process environment (names match fields
+// case-insensitively, values coerce, comma separated lists become
+// `Vec`s). Plain envy: flat (no nesting on dots), list entries not
+// trimmed, booleans exactly `true` / `false`.
 #[derive(serde::Deserialize)]
 struct Secrets {
   db_password: String,
@@ -58,7 +60,8 @@ let vars = cicada_loader::load_env_vars(vec!["app/prod".into()])?;
 
 // Optional: the background thread. It holds the websocket to Core
 // (change notifications, device commands) and rotates the key on
-// schedule. `CICADA_BACKGROUND=true` starts it without this call.
+// schedule. `CICADA_BACKGROUND=true` starts it on the first load
+// without this call, and `spawn` then hands back that one.
 let _background = cicada_loader::spawn()?;
 cicada_loader::on_change(|change| {
   println!("configuration changed: {change}");
@@ -74,7 +77,11 @@ Loads return `anyhow::Result`s and are blocking: under an async
 runtime they belong in a blocking task. They are safe to call from
 several threads at once. Applications owning a tokio runtime can run
 the background on it with `cicada_loader::run(shutdown).await`
-instead of `spawn`.
+instead of `spawn`; `run` errors when the environment started the
+background already, so check `cicada_loader::background_running()`
+first. Should a task of the background end on its own, the
+background stops (logged, and `run` / `Handle::join` return the
+error) and loads fetch from Core again.
 
 Without the background, every load is a request to Core. With it
 running and connected, a path loaded before is served from a cache
@@ -83,10 +90,13 @@ websocket and the loaded entries are re-fetched and compared, so
 `on_change` / `subscribe` fire only when contents really changed
 (typically within a second). While the link is down (Core
 unreachable, the device disabled) loads fetch directly again, so a
-refused device is refused, not served stale secrets. Callbacks run
-on a background thread of the loader, never the caller's; a
-subscriber that fell far behind is told every loaded entry changed.
-Everything loaded stays cached for the process lifetime.
+refused device is refused, not served stale secrets. An entry Core
+refuses on a refresh (its grant revoked, the file or environment
+gone) leaves the cache and is reported as changed, so loading it
+again returns the refusal. Callbacks run on a background thread of
+the loader, never the caller's; a subscriber that fell far behind is
+told every loaded entry changed. Everything else loaded stays cached
+for the process lifetime.
 
 ## Env
 
@@ -100,7 +110,8 @@ CICADA_PRIVATE_KEY=file:/config/keys/cperiphery.key
 # The same as CICADA_PRIVATE_KEY=file:<path>.
 CICADA_PRIVATE_KEY_FILE=/config/keys/cperiphery.key
 # Only required on first auth onboard (and persisted keys).
-# Either the key itself, or a file holding it.
+# Either the key itself, or a file holding it (the key wins when
+# both are set).
 CICADA_ONBOARDING_KEY=O_..._O
 CICADA_ONBOARDING_KEY_FILE=/run/secrets/onboarding_key
 CICADA_DEVICE_NAME=My-App
@@ -108,7 +119,7 @@ CICADA_DEVICE_NAME=My-App
 # comma separated). Empty inherits the onboarding key's. Default: none.
 CICADA_DEVICE_CIDR_WHITELIST=
 # Secret environments to use when `load` / `load_env*` are given none,
-# each by id or path, in order (later wins on collisions), comma
+# each by id or path, in order (later wins on collisions), `,` or `+`
 # separated. A child inherits its parents, so `app/prod` alone
 # replaces the old `base,prod` stack. Default: none.
 # The device must be granted these environments by policy.
@@ -116,7 +127,8 @@ CICADA_DEVICE_CIDR_WHITELIST=
 CICADA_ENVIRONMENTS=app/prod
 # A single-use recovery key from the device page, for when Core
 # refuses the device key (expired, or replaced). Used on the first
-# load; remove it once used. Either the key, or a file holding it.
+# load; remove it once used. Either the key, or a file holding it
+# (the key wins when both are set).
 CICADA_RECOVERY_KEY=R_..._R
 CICADA_RECOVERY_KEY_FILE=/run/secrets/recovery_key
 # Rotate the device key once it is this old (30d, 12h; at least 60s).
@@ -128,13 +140,16 @@ CICADA_KEY_ROTATION_INTERVAL=30d
 # Run the background thread from the first load on (the websocket
 # link with change notifications, scheduled rotation, device commands)
 # without the app calling `spawn`. Unset: only when CICADA_EXIT_ON_CHANGE
-# or CICADA_KEY_ROTATION_INTERVAL needs it. `false` never. Set but
-# empty counts as unset, for every optional variable here. Default: unset
+# or CICADA_KEY_ROTATION_INTERVAL needs it. `false` never. The
+# switches (this one, CICADA_CORE_TLS_INSECURE_SKIP_VERIFY) also take
+# 1 / 0, yes / no and on / off. Set but empty counts as unset, for
+# every variable here. Default: unset
 CICADA_BACKGROUND=true
 # Exit the process when loaded configuration changes on Core, so a
 # restart-managed container comes back with the new configuration.
 # `true` exits with 75 (EX_TEMPFAIL, non-zero so `restart: on-failure`
-# restarts too), a number exits with that code. Implies
+# restarts too), a number exits with that code: not a switch, so 0
+# and 1 are exit codes here (yes / no, on / off still work). Implies
 # CICADA_BACKGROUND. Default: false
 CICADA_EXIT_ON_CHANGE=true
 # How long a burst of change notifications settles before the loaded
@@ -151,7 +166,8 @@ CICADA_WS_RECONNECT_MAX_BACKOFF_SECS=300
 # Core's public key, to skip fetching it from Core's /public_key.
 # Default: fetched.
 CICADA_CORE_PUBLIC_KEY=
-# Skip TLS certificate validation of Core. Default: false
+# Skip TLS certificate validation of Core. Testing only: Core is then
+# not authenticated at all. Default: false
 CICADA_CORE_TLS_INSECURE_SKIP_VERIFY=false
 # Request timeouts, in seconds. Defaults: 5 to connect, 10 per request.
 CICADA_CORE_CONNECT_TIMEOUT_SECS=5

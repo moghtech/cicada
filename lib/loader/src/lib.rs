@@ -29,7 +29,8 @@
 //! )?;
 //!
 //! // The environments themselves, as name / value pairs
-//! // deserialized the way `envy` reads the process environment.
+//! // deserialized with `envy`, as if they were the process
+//! // environment (flat: see [load_env_as]).
 //! #[derive(serde::Deserialize)]
 //! struct AppEnv {
 //!   db_password: String,
@@ -57,10 +58,16 @@
 //! loads serve a cache the background keeps current (while the link
 //! is down they fetch directly again), and [on_change] /
 //! [subscribe] tell the application when loaded contents changed,
-//! which only a real content change does. `CICADA_EXIT_ON_CHANGE`
-//! exits the process instead, for restart-managed containers.
-//! Everything loaded stays cached for the process lifetime, so the
-//! background can compare and declare it.
+//! which only a real content change does (or Core refusing an
+//! entry it served before). `CICADA_EXIT_ON_CHANGE` exits the
+//! process instead, for restart-managed containers. Everything
+//! loaded stays cached for the process lifetime, so the background
+//! can compare and declare it, unless Core refuses it on a refresh
+//! (see [load]).
+//!
+//! When the environment starts the background on the first load
+//! (`CICADA_BACKGROUND`, or what implies it), [spawn] hands back
+//! that one; [run] errors then, see [background_running].
 //!
 //! ```no_run
 //! # fn main() -> anyhow::Result<()> {
@@ -78,7 +85,10 @@
 
 use std::{
   path::Path,
-  sync::{Arc, Mutex, OnceLock},
+  sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+  },
   time::Duration,
 };
 
@@ -122,6 +132,14 @@ pub(crate) struct Loader {
   startup_max_age: MaxAge,
   /// The parsed `CICADA_SYNC_INTERVAL`.
   sync_interval: Option<Duration>,
+  /// Whether Core subscribes the link to the change events of every
+  /// loaded entry (see [cicada_client::device::Link::set_mounts]):
+  /// only then may loads trust the cache.
+  events_complete: AtomicBool,
+  /// Serializes [Loader::declare_all]: of concurrent declarations,
+  /// the last one sent covers every entry stored before it, and
+  /// `events_complete` matches it.
+  declaring: Mutex<()>,
 }
 
 static LOADER: OnceLock<Loader> = OnceLock::new();
@@ -153,7 +171,11 @@ static INIT: Mutex<()> = Mutex::new(());
 /// (see [on_change] for when it changes), and a new path is fetched
 /// and added to it. While the link is down (Core unreachable, the
 /// device disabled), loads fetch directly again, so a refused device
-/// is refused here too rather than served stale secrets.
+/// is refused here too rather than served stale secrets. An entry
+/// Core refuses on a refresh (its grant revoked, the file or
+/// environment gone) leaves the cache, so loading it again returns
+/// that refusal. Past 256 loaded entries with more filesystems and
+/// environments than Core can be told about, every load fetches.
 pub fn load(
   path: &Path,
   environments: Vec<String>,
@@ -214,6 +236,8 @@ pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
     cache: Cache::default(),
     startup_max_age,
     sync_interval,
+    events_complete: AtomicBool::new(true),
+    declaring: Mutex::new(()),
   });
   if loader.env.background_enabled() {
     background::auto_start();
@@ -223,16 +247,26 @@ pub(crate) fn loader() -> anyhow::Result<&'static Loader> {
 
 impl Loader {
   /// Whether loads serve the cache: the background keeps it current
-  /// only while its link to Core is up.
+  /// only while its link to Core is up, and only for entries whose
+  /// change events Core pushes.
   fn cache_serves(&self) -> bool {
-    background_running() && self.device.link().is_connected()
+    background_running()
+      && self.device.link().is_connected()
+      && self.events_complete.load(Ordering::SeqCst)
   }
 
   /// Declares what was loaded to Core, so the device page shows it
   /// and Core pushes the change events it concerns. Stored until
   /// the link connects, then sent as a repeat Hello.
   fn declare_all(&self) {
-    self.device.link().set_mounts(self.cache.mount_infos());
+    // Snapshot, declaration and flag in one step: an older snapshot
+    // declared after a newer one would drop an entry from what Core
+    // subscribes, and the flag must describe the last declaration.
+    let _declaring =
+      self.declaring.lock().unwrap_or_else(|e| e.into_inner());
+    let complete =
+      self.device.link().set_mounts(self.cache.mount_infos());
+    self.events_complete.store(complete, Ordering::SeqCst);
   }
 
   /// [Self::declare_all] for a newly loaded entry, which the
@@ -250,10 +284,16 @@ impl Loader {
     }
     let client = self.device.client()?;
     let known_id = self.cache.filesystem_id(&key);
+    let ticket = self.cache.ticket();
     let (filesystem_id, contents) =
       client.file(&key, known_id.as_ref())?;
     let result = contents.to_string();
-    if self.cache.store_file(key.clone(), filesystem_id, contents) {
+    if self.cache.store_file(
+      key.clone(),
+      ticket,
+      filesystem_id,
+      contents,
+    ) {
       self.declare(&key);
     }
     Ok(result)
@@ -270,11 +310,13 @@ impl Loader {
     {
       return Ok(contents.to_string());
     }
-    let contents =
-      self.device.client()?.env_file(key.environments())?;
+    let client = self.device.client()?;
+    let ticket = self.cache.ticket();
+    let contents = client.env_file(key.environments())?;
     let result = contents.to_string();
     if self.cache.store_env(
       key.clone(),
+      ticket,
       EnvForm::File,
       Some(contents),
       None,
@@ -295,9 +337,12 @@ impl Loader {
     {
       return Ok(vars);
     }
-    let vars = self.device.client()?.env_vars(key.environments())?;
+    let client = self.device.client()?;
+    let ticket = self.cache.ticket();
+    let vars = client.env_vars(key.environments())?;
     if self.cache.store_env(
       key.clone(),
+      ticket,
       EnvForm::Vars,
       None,
       Some(vars.clone()),
