@@ -32,11 +32,26 @@ use super::{
 /// current API version; the API documents that as deprecated, so a
 /// pinned `/v1.41` is a one-line change here.
 const DOCKER_API_PREFIX: &str = "";
+/// Every request but a restart: listing and killing answer at once.
+#[cfg(not(test))]
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// The dispatcher's bound on one attempt: a label may resolve to
-/// several containers.
-pub(super) const TIMEOUT_BOUND: Duration = Duration::from_secs(60);
+/// A restart answers once the container stopped and started again:
+/// its request may take the stop timeout (`timeout=`) plus this.
+#[cfg(not(test))]
+const START_MARGIN: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const START_MARGIN: Duration = Duration::from_secs(3);
+/// How long a restart without `timeout=` may take. The container's
+/// own stop timeout applies then (compose `stop_grace_period`, 10s
+/// when unset), which periphery cannot read without an inspect a
+/// socket proxy may deny.
+#[cfg(not(test))]
+const RESTART_CEILING: Duration = Duration::from_secs(300);
+#[cfg(test)]
+const RESTART_CEILING: Duration = Duration::from_secs(6);
 /// `tcp://host` without a port, as the docker CLI reads it.
 const DEFAULT_PORT: u16 = 2375;
 
@@ -45,8 +60,9 @@ pub struct DockerAction {
   pub target: DockerTarget,
   /// `signal=`: kill with it instead of restarting.
   pub signal: Option<Signal>,
-  /// `timeout=`: seconds a restart waits before killing (docker's
-  /// `t`, default 10 on the daemon).
+  /// `timeout=`: seconds a restart waits for the container to stop
+  /// before killing it (docker's `t`). Unset, the container's own
+  /// stop timeout applies.
   pub stop_timeout: Option<u64>,
   /// `all=`: a label also matches stopped containers, which a
   /// restart then starts.
@@ -102,29 +118,20 @@ impl DockerHost {
       let rest = rest.trim_end_matches('/');
       if rest.is_empty() {
         return Err(anyhow!(
-          "Invalid docker host {host:?} | no address"
+          "Invalid docker host {:?} | no address",
+          sanitize_url(host)
         ));
       }
-      let base = if has_port(rest) {
+      let address = rest.rsplit_once('@').map_or(rest, |(_, a)| a);
+      let url = if has_port(address) {
         format!("http://{rest}")
       } else {
         format!("http://{rest}:{DEFAULT_PORT}")
       };
-      return Ok(DockerHost::Http(base));
+      return http_base(&url, host).map(DockerHost::Http);
     }
     if host.starts_with("http://") || host.starts_with("https://") {
-      let mut url = reqwest::Url::parse(host).map_err(|e| {
-        anyhow!("Invalid docker host {:?} | {e}", sanitize_url(host))
-      })?;
-      // Credentials would end up in log lines, and the daemon
-      // takes none anyway.
-      let _ = url.set_username("");
-      let _ = url.set_password(None);
-      url.set_query(None);
-      url.set_fragment(None);
-      return Ok(DockerHost::Http(
-        url.to_string().trim_end_matches('/').to_string(),
-      ));
+      return http_base(host, host).map(DockerHost::Http);
     }
     Err(anyhow!(
       "Invalid docker host {:?} | expected unix:///path/to/docker.sock, tcp://host:2375 or http://host:2375",
@@ -140,6 +147,27 @@ impl DockerHost {
       DockerHost::Http(base) => base,
     }
   }
+}
+
+/// The base url of a tcp:// or http(s):// host (`host`, as given,
+/// for messages): no trailing slash, no query, and no credentials.
+/// Those would end up in log lines, and the daemon takes none, so
+/// both schemes drop them alike with a warning.
+fn http_base(url: &str, host: &str) -> anyhow::Result<String> {
+  let mut url = reqwest::Url::parse(url).map_err(|e| {
+    anyhow!("Invalid docker host {:?} | {e}", sanitize_url(host))
+  })?;
+  if !url.username().is_empty() || url.password().is_some() {
+    warn!(
+      "Ignoring the credentials in docker host {:?} | the Docker API takes none, and they would be logged",
+      sanitize_url(host)
+    );
+  }
+  let _ = url.set_username("");
+  let _ = url.set_password(None);
+  url.set_query(None);
+  url.set_fragment(None);
+  Ok(url.to_string().trim_end_matches('/').to_string())
 }
 
 /// Whether `host[:port]` ends in a port, an IPv6 literal in brackets
@@ -280,6 +308,9 @@ impl DockerAction {
       );
       return Ok(());
     }
+    // One after another, a rolling restart of label-matched
+    // replicas. Each request carries its own timeout, which bounds
+    // the attempt (the dispatcher sets none for docker).
     let mut failed = None;
     for (id, name) in containers {
       if let Err(e) = self.act(&id, &name).await {
@@ -289,6 +320,16 @@ impl DockerAction {
     // A retry hits the ones that succeeded again: a spare restart
     // beats a container left on stale configuration.
     failed.map_or(Ok(()), Err)
+  }
+
+  /// How long a restart request may take: the stop timeout plus
+  /// the start, or [RESTART_CEILING] when the container's own stop
+  /// timeout applies.
+  fn restart_timeout(&self) -> Duration {
+    match self.stop_timeout {
+      Some(t) => Duration::from_secs(t).saturating_add(START_MARGIN),
+      None => RESTART_CEILING,
+    }
   }
 
   fn verb(&self) -> String {
@@ -380,12 +421,12 @@ impl DockerAction {
   }
 
   async fn act(&self, id: &str, name: &str) -> anyhow::Result<()> {
-    let (url, what) = match &self.signal {
+    let (request, what) = match &self.signal {
       Some(signal) => (
-        format!(
+        self.client.post(format!(
           "{}?signal={signal}",
           self.url(&format!("/containers/{id}/kill"))
-        ),
+        )),
         format!("send {signal} to container {name}"),
       ),
       None => {
@@ -393,13 +434,16 @@ impl DockerAction {
         if let Some(t) = self.stop_timeout {
           url.push_str(&format!("?t={t}"));
         }
-        (url, format!("restart container {name}"))
+        // The daemon answers once the container is back up.
+        (
+          self.client.post(url).timeout(self.restart_timeout()),
+          format!("restart container {name}"),
+        )
       }
     };
-    let response =
-      self.client.post(&url).send().await.map_err(|e| {
-        anyhow!("docker: failed to {what} | {}", e.without_url())
-      })?;
+    let response = request.send().await.map_err(|e| {
+      anyhow!("docker: failed to {what} | {}", e.without_url())
+    })?;
     let status = response.status();
     match status.as_u16() {
       204 => {
@@ -461,7 +505,11 @@ async fn error_message(response: Response) -> String {
 #[cfg(test)]
 mod tests {
   use super::{
-    super::{HookTrigger, http::testing::serve, spec::HookParams},
+    super::{
+      HookTrigger,
+      http::testing::{serve, serve_after},
+      spec::HookParams,
+    },
     *,
   };
 
@@ -511,10 +559,26 @@ mod tests {
       DockerHost::parse("tcp://[::1]:2376").unwrap(),
       DockerHost::Http("http://[::1]:2376".into())
     );
+    // Credentials are dropped whatever the scheme: the daemon
+    // takes none, and they would be logged.
     assert_eq!(
       DockerHost::parse("http://u:p@host:2375/?x=1").unwrap(),
       DockerHost::Http("http://host:2375".into())
     );
+    assert_eq!(
+      DockerHost::parse("tcp://u:p@proxy:2375").unwrap(),
+      DockerHost::Http("http://proxy:2375".into())
+    );
+    assert_eq!(
+      DockerHost::parse("tcp://u:p@proxy").unwrap(),
+      DockerHost::Http("http://proxy:2375".into())
+    );
+    assert_eq!(
+      DockerHost::parse("tcp://u:2376@proxy").unwrap(),
+      DockerHost::Http("http://proxy:2375".into())
+    );
+    let err = DockerHost::parse("tcp://u:secret@").unwrap_err();
+    assert!(!format!("{err:#}").contains("secret"), "{err:#}");
     assert!(DockerHost::parse("unix://").is_err());
     assert!(DockerHost::parse("tcp://").is_err());
     assert!(DockerHost::parse("proxy:2375").is_err());
@@ -579,6 +643,48 @@ mod tests {
     restart.run(&change()).await.unwrap();
     let request = requests.recv().await.unwrap();
     assert_eq!(request.path, "/containers/app/restart?t=5");
+  }
+
+  /// A restart answers once the container is back up: the request
+  /// waits for the stop timeout plus the start, not the timeout of
+  /// the other requests (which would count it failed, and the retry
+  /// restart the container again). The test build shortens the
+  /// three constants (a paused clock races the real sockets).
+  #[tokio::test]
+  async fn a_restart_waits_for_its_stop_timeout() {
+    let delay = CLIENT_TIMEOUT + Duration::from_secs(1);
+    let (restart_base, mut requests) =
+      serve_after(delay, vec![(204, "")]).await;
+    let (ceiling_base, _ceiling_requests) =
+      serve_after(delay, vec![(204, "")]).await;
+    let (kill_base, _kill_requests) =
+      serve_after(delay, vec![(204, "")]).await;
+
+    let restart = action("app", "timeout=2", &restart_base);
+    assert_eq!(
+      restart.restart_timeout(),
+      Duration::from_secs(2) + START_MARGIN
+    );
+    // Without timeout=, the container's own stop timeout applies,
+    // bounded by the ceiling.
+    let ceiling = action("app", "", &ceiling_base);
+    assert_eq!(ceiling.restart_timeout(), RESTART_CEILING);
+    // A kill answers at once, and keeps the short timeout.
+    let kill = action("app", "signal=HUP", &kill_base);
+
+    let change = change();
+    let (restarted, ceilinged, killed) = tokio::join!(
+      restart.run(&change),
+      ceiling.run(&change),
+      kill.run(&change)
+    );
+    restarted.unwrap();
+    ceilinged.unwrap();
+    assert!(killed.is_err());
+    assert_eq!(
+      requests.recv().await.unwrap().path,
+      "/containers/app/restart?t=2"
+    );
   }
 
   #[tokio::test]

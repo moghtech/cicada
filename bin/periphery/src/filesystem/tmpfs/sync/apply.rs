@@ -84,7 +84,8 @@ fn mkdir_p(
 /// a base entry (loaded from a file the mount user can replace) or
 /// a planted symlink cannot make a rename reach outside the mount.
 ///
-/// Returns how many entries were renamed.
+/// Records each rename into `changes` once it landed, so a failure
+/// part way still reports the ones done.
 #[instrument(
   "TmpfsApplyMoves",
   skip_all,
@@ -94,7 +95,8 @@ pub(super) fn apply_moves(
   root: &Dir,
   base: &HashMap<PathBuf, RemoteNode>,
   remote: &RemoteTree,
-) -> anyhow::Result<usize> {
+  changes: &mut SyncChanges,
+) -> anyhow::Result<()> {
   let remote_by_id = remote
     .nodes
     .iter()
@@ -127,9 +129,8 @@ pub(super) fn apply_moves(
     }
   }
   if moves.is_empty() {
-    return Ok(0);
+    return Ok(());
   }
-  let count = moves.len();
 
   // Every directory renamed out of or into is held writable until
   // the moves are done, for an unprivileged periphery.
@@ -181,17 +182,18 @@ pub(super) fn apply_moves(
     root.rename(OsStr::new(&tmp), &dir, name).with_context(|| {
       format!("Failed to move {tmp:?} to {new:?}")
     })?;
+    changes.moved(1);
   }
 
   holds
     .release()
     .context("Failed to put back read-only modes after moving")?;
-  Ok(count)
+  Ok(())
 }
 
 /// Removes local entries that are not in the desired tree, or whose
 /// kind (file vs folder) does not match. Mismatches are recreated by
-/// [apply]. With `rw`, editor scratch files and the persisted sync
+/// [apply_into]. With `rw`, editor scratch files and the persisted sync
 /// state are left alone (an ro mount keeps neither). Symlinks never
 /// match anything and are always removed.
 ///
@@ -201,14 +203,28 @@ pub(super) fn apply_moves(
 /// the push did not know about it, and deleting it would lose it.
 /// It is pushed on the next pass instead.
 ///
-/// Returns the removals, plus whether any file kept held contents
-/// (see [SyncChanges]): this walk sees every entry of the tree,
-/// including the ones [apply] leaves alone.
+/// Records the removals into `changes` as they happen, plus
+/// whether any file kept held contents (see [SyncChanges]): this
+/// walk sees every entry of the tree, including the ones
+/// [apply_into] leaves alone.
 #[instrument(
   "TmpfsPrune",
   skip_all,
   fields(nodes = desired.len(), rw)
 )]
+pub(super) fn prune_into(
+  dir: &Dir,
+  rel_dir: &Path,
+  desired: &HashMap<PathBuf, RemoteNode>,
+  rw: bool,
+  scanned: Option<&HashMap<PathBuf, Node>>,
+  changes: &mut SyncChanges,
+) -> anyhow::Result<()> {
+  prune_dir(dir, rel_dir, desired, rw, scanned, changes)
+}
+
+/// [prune_into] fresh changes, returned.
+#[cfg(test)]
 pub(super) fn prune(
   dir: &Dir,
   rel_dir: &Path,
@@ -217,11 +233,11 @@ pub(super) fn prune(
   scanned: Option<&HashMap<PathBuf, Node>>,
 ) -> anyhow::Result<SyncChanges> {
   let mut changes = SyncChanges::default();
-  prune_dir(dir, rel_dir, desired, rw, scanned, &mut changes)?;
+  prune_into(dir, rel_dir, desired, rw, scanned, &mut changes)?;
   Ok(changes)
 }
 
-/// The recursive body of [prune], one call per directory.
+/// The recursive body of [prune_into], one call per directory.
 fn prune_dir(
   dir: &Dir,
   rel_dir: &Path,
@@ -258,7 +274,9 @@ fn prune_dir(
           .with_context(|| format!("Failed to open {rel:?}"))?;
         prune_dir(&child, &rel, desired, rw, scanned, changes)?
       }
-      (Some(NodeKind::File), Kind::File) => changes.seen(stat.size),
+      (Some(NodeKind::File), Kind::File) => {
+        changes.seen(&rel, stat.size)
+      }
       // Appeared after the push was planned (symlinks and special
       // files aside — those are never in a scan, and never ours).
       _ if matches!(kind, Kind::Dir | Kind::File)
@@ -275,16 +293,21 @@ fn prune_dir(
             format!("Failed to make {rel_dir:?} writable")
           })?);
         }
-        // A directory going away takes whatever it held with it.
+        // A directory going away takes whatever it held with it,
+        // less the files an earlier failed pass wrote.
         let held = if kind == Kind::Dir {
-          dir.holds_contents(&name).unwrap_or(false)
+          dir
+            .holds_contents_except(&name, &rel, &|path| {
+              changes.wrote(path)
+            })
+            .unwrap_or(false)
         } else {
           stat.size > 0
         };
         dir
           .remove_all(&name)
           .with_context(|| format!("Failed to remove {rel:?}"))?;
-        changes.remove_entry(held);
+        changes.remove_entry(&rel, held);
       }
     }
   }
@@ -298,7 +321,7 @@ fn prune_dir(
 
 /// Writes the desired tree below `root`: directories created,
 /// files written in place (see [write_preserving_inode]), owner and
-/// mode asserted on everything. Runs after [prune], so anything
+/// mode asserted on everything. Runs after [prune_into], so anything
 /// found of the wrong kind arrived in between — a symlink planted
 /// by the mount user, say — and is refused rather than followed.
 ///
@@ -308,21 +331,22 @@ fn prune_dir(
 /// A kept file is left entirely alone — its owner and mode are
 /// asserted again on the first sync that does write it.
 ///
-/// Returns what was created or rewritten (see [SyncChanges]).
+/// Records what was created or rewritten into `changes` as it
+/// happens (see [SyncChanges]).
 #[instrument(
   "TmpfsApply",
   skip_all,
   fields(nodes = desired.len(), rw)
 )]
-pub(super) fn apply(
+pub(super) fn apply_into(
   root: &Dir,
   desired: &HashMap<PathBuf, RemoteNode>,
   uid: u32,
   gid: u32,
   rw: bool,
   keep: Option<&HashSet<PathBuf>>,
-) -> anyhow::Result<SyncChanges> {
-  let mut changes = SyncChanges::default();
+  changes: &mut SyncChanges,
+) -> anyhow::Result<()> {
   // Re-assert root dir ownership in case the tmpfs
   // was mounted by an earlier run with other options.
   set_owner_perm(
@@ -371,7 +395,7 @@ pub(super) fn apply(
             parent.mkdir(name, 0o755).with_context(|| {
               format!("Failed to create directory {rel:?}")
             })?;
-            changes.created();
+            changes.created(rel);
           }
           Err(e) => {
             return Err(e)
@@ -387,6 +411,12 @@ pub(super) fn apply(
         )?;
       }
       NodeKind::File => {
+        // Contents unknown (see RemoteNode::unfetched): whatever
+        // the mount holds there stays, and nothing is written in
+        // its place.
+        if desired[rel].unfetched {
+          continue;
+        }
         // A kept path is only left alone while the file is
         // actually there. Gone (removed during the sync) it is
         // restored like any other missing file.
@@ -405,7 +435,7 @@ pub(super) fn apply(
           &parent, name, &node.data, uid, gid, perm,
         )
         .with_context(|| format!("Failed to write {rel:?}"))?;
-        changes.record(outcome, node.data.len());
+        changes.record(rel, outcome, node.data.len());
       }
     }
   }
@@ -413,10 +443,25 @@ pub(super) fn apply(
   holds
     .release()
     .context("Failed to put back read-only directory modes")?;
+  Ok(())
+}
+
+/// [apply_into] fresh changes, returned.
+#[cfg(test)]
+pub(super) fn apply(
+  root: &Dir,
+  desired: &HashMap<PathBuf, RemoteNode>,
+  uid: u32,
+  gid: u32,
+  rw: bool,
+  keep: Option<&HashSet<PathBuf>>,
+) -> anyhow::Result<SyncChanges> {
+  let mut changes = SyncChanges::default();
+  apply_into(root, desired, uid, gid, rw, keep, &mut changes)?;
   Ok(changes)
 }
 
-/// Single file equivalent of [apply]: writes the target in place
+/// Single file equivalent of [apply_into]: writes the target in place
 /// when it exists (keeping its inode), creates it atomically otherwise.
 pub(super) fn apply_file(
   options: &FilesystemMountOptions,
@@ -611,6 +656,140 @@ mod tests {
     assert!(!pruned.held_contents);
     assert!(!pruned.fires(true));
     assert!(pruned.fires(false));
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A pass failing part way keeps what it already changed in the
+  /// caller's changes, and the retry does not take its own earlier
+  /// writes for contents the target held: a clear=true restart
+  /// whose first attempt failed half way still does not fire.
+  #[test]
+  fn a_failing_pass_keeps_what_it_changed() {
+    let root = temp_root("partial");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    // A cleared target (the shutdown truncated a.txt), with
+    // something in the way of b/c.
+    std::fs::write(root.join("a.txt"), "").unwrap();
+    std::fs::create_dir(root.join("b")).unwrap();
+    std::os::unix::fs::symlink(
+      root.join("elsewhere"),
+      root.join("b/c"),
+    )
+    .unwrap();
+    let desired = HashMap::from([
+      (PathBuf::from("a.txt"), remote(file(0o644, "a"), 2)),
+      (PathBuf::from("b"), remote(folder(), 3)),
+      (PathBuf::from("b/c"), remote(folder(), 4)),
+      (PathBuf::from("b/c/x.txt"), remote(file(0o644, "x"), 5)),
+    ]);
+
+    let mut pending = SyncChanges::default();
+    apply_into(&dir, &desired, uid, gid, true, None, &mut pending)
+      .unwrap_err();
+    // a.txt was refilled before the failure.
+    assert_eq!(pending.written, 1);
+    assert!(!pending.held_contents);
+
+    std::fs::remove_file(root.join("b/c")).unwrap();
+    prune_into(
+      &dir,
+      Path::new(""),
+      &desired,
+      true,
+      None,
+      &mut pending,
+    )
+    .unwrap();
+    apply_into(&dir, &desired, uid, gid, true, None, &mut pending)
+      .unwrap();
+    // a.txt (unchanged now), b/c and b/c/x.txt.
+    assert_eq!(pending.written, 3);
+    assert!(
+      !pending.held_contents,
+      "periphery's own refill counted as held contents"
+    );
+    assert!(!pending.fires(true));
+    assert!(pending.fires(false));
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  /// A directory removed in Cicada between a failed first attempt
+  /// and its retry: the files below it the attempt refilled are
+  /// periphery's own bytes, so pruning it does not count as the
+  /// target having held contents. Files it never wrote still do.
+  #[test]
+  fn a_retry_pruning_a_directory_ignores_its_own_writes() {
+    let root = temp_root("partial-dir");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    // A cleared target (the shutdown truncated b/x.txt), with
+    // something in the way of c/d/e.
+    std::fs::create_dir(root.join("b")).unwrap();
+    std::fs::write(root.join("b/x.txt"), "").unwrap();
+    std::fs::create_dir_all(root.join("c/d")).unwrap();
+    std::os::unix::fs::symlink(
+      root.join("elsewhere"),
+      root.join("c/d/e"),
+    )
+    .unwrap();
+    let mut desired = HashMap::from([
+      (PathBuf::from("b"), remote(folder(), 2)),
+      (PathBuf::from("b/x.txt"), remote(file(0o644, "x"), 3)),
+      (PathBuf::from("c"), remote(folder(), 4)),
+      (PathBuf::from("c/d"), remote(folder(), 5)),
+      (PathBuf::from("c/d/e"), remote(folder(), 6)),
+    ]);
+
+    let mut pending = SyncChanges::default();
+    apply_into(&dir, &desired, uid, gid, true, None, &mut pending)
+      .unwrap_err();
+    // b/x.txt was refilled before the failure.
+    assert_eq!(pending.written, 1);
+    assert!(!pending.held_contents);
+
+    // b is removed in Cicada before the retry.
+    desired.remove(Path::new("b"));
+    desired.remove(Path::new("b/x.txt"));
+    prune_into(
+      &dir,
+      Path::new(""),
+      &desired,
+      true,
+      None,
+      &mut pending,
+    )
+    .unwrap();
+    // b and the symlink in the way.
+    assert_eq!(pending.removed, 2);
+    assert!(!root.join("b").exists());
+    assert!(
+      !pending.held_contents,
+      "periphery's own refill below a removed directory counted as held contents"
+    );
+    apply_into(&dir, &desired, uid, gid, true, None, &mut pending)
+      .unwrap();
+    assert!(!pending.fires(true));
+    assert!(pending.fires(false));
+
+    // A directory holding a file periphery never wrote.
+    std::fs::create_dir(root.join("g")).unwrap();
+    std::fs::write(root.join("g/h.txt"), "h").unwrap();
+    prune_into(
+      &dir,
+      Path::new(""),
+      &desired,
+      true,
+      None,
+      &mut pending,
+    )
+    .unwrap();
+    assert!(pending.held_contents);
+    assert!(pending.fires(true));
+
     std::fs::remove_dir_all(&root).unwrap();
   }
 
@@ -820,7 +999,9 @@ mod tests {
 
     // dir, its child (a move of its own, carried along), x.txt,
     // one and two are renamed.
-    assert_eq!(apply_moves(&dir, &base, &remote).unwrap(), 5);
+    let mut moved = SyncChanges::default();
+    apply_moves(&dir, &base, &remote, &mut moved).unwrap();
+    assert_eq!(moved.moved, 5);
     prune(&dir, Path::new(""), &remote.nodes, true, None).unwrap();
     apply(&dir, &remote.nodes, uid, gid, true, None).unwrap();
 

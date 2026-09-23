@@ -277,17 +277,7 @@ pub fn init(
       }
     }
   }
-  let event_mounts = filesystems
-    .iter()
-    .filter(|options| {
-      matches!(options.kind, crate::options::MountKind::Fuse)
-    })
-    .map(|options| EventMount {
-      mount: MountRef::filesystem(options),
-      filesystem: options.filesystem.clone(),
-      interpolated: options.interpolated,
-    })
-    .collect();
+  let event_mounts = event_mounts(filesystems.iter().copied());
   let dispatcher = DISPATCHER.get_or_init(|| {
     Arc::new(Dispatcher::new(
       hooks,
@@ -298,6 +288,24 @@ pub fn init(
   let task = tokio::spawn(dispatcher.clone().run());
   *dispatcher.task.lock().unwrap_or_else(|e| e.into_inner()) =
     Some(task);
+}
+
+/// The mounts whose changes arrive as Core's events: the FUSE ones.
+/// A tmpfs mount reports through its own sync pass, so routing the
+/// events to it too would fire its hooks twice.
+fn event_mounts<'a>(
+  filesystems: impl Iterator<Item = &'a FilesystemMountOptions>,
+) -> Vec<EventMount> {
+  filesystems
+    .filter(|options| {
+      matches!(options.kind, crate::options::MountKind::Fuse)
+    })
+    .map(|options| EventMount {
+      mount: MountRef::filesystem(options),
+      filesystem: options.filesystem.clone(),
+      interpolated: options.interpolated,
+    })
+    .collect()
 }
 
 fn list<'a>(mounts: impl Iterator<Item = &'a MountRef>) -> String {
@@ -321,12 +329,7 @@ pub fn changed(mount: &MountRef) {
 /// it changed. Called from the link task.
 pub fn filesystem_changed(id: &FilesystemId) {
   if let Some(dispatcher) = DISPATCHER.get() {
-    for event_mount in &dispatcher.event_mounts {
-      if &event_mount.filesystem == id {
-        dispatcher
-          .push(event_mount.mount.clone(), HookTrigger::Event);
-      }
-    }
+    dispatcher.filesystem_changed(id);
   }
 }
 
@@ -335,21 +338,14 @@ pub fn filesystem_changed(id: &FilesystemId) {
 /// coarse, ids are not matched against the mount's environments).
 pub fn environments_changed() {
   if let Some(dispatcher) = DISPATCHER.get() {
-    for event_mount in &dispatcher.event_mounts {
-      if event_mount.interpolated {
-        dispatcher
-          .push(event_mount.mount.clone(), HookTrigger::Event);
-      }
-    }
+    dispatcher.environments_changed();
   }
 }
 
 /// Core pushed a change of everything: every FUSE mount.
 pub fn all_changed() {
   if let Some(dispatcher) = DISPATCHER.get() {
-    for event_mount in &dispatcher.event_mounts {
-      dispatcher.push(event_mount.mount.clone(), HookTrigger::Event);
-    }
+    dispatcher.all_changed();
   }
 }
 
@@ -405,8 +401,34 @@ impl Dispatcher {
   fn for_test(
     hooks: &'static [Hook],
     debounce: Duration,
+    event_mounts: Vec<EventMount>,
   ) -> Arc<Dispatcher> {
-    Arc::new(Dispatcher::new(hooks, debounce, Vec::new()))
+    Arc::new(Dispatcher::new(hooks, debounce, event_mounts))
+  }
+
+  /// See [filesystem_changed].
+  fn filesystem_changed(&self, id: &FilesystemId) {
+    for event_mount in &self.event_mounts {
+      if &event_mount.filesystem == id {
+        self.push(event_mount.mount.clone(), HookTrigger::Event);
+      }
+    }
+  }
+
+  /// See [environments_changed].
+  fn environments_changed(&self) {
+    for event_mount in &self.event_mounts {
+      if event_mount.interpolated {
+        self.push(event_mount.mount.clone(), HookTrigger::Event);
+      }
+    }
+  }
+
+  /// See [all_changed].
+  fn all_changed(&self) {
+    for event_mount in &self.event_mounts {
+      self.push(event_mount.mount.clone(), HookTrigger::Event);
+    }
   }
 
   /// Queues a changed mount for the loop. A mount already queued
@@ -579,15 +601,20 @@ async fn run_once(
       hook.label, launch.change, launch.attempt
     );
     let started = Instant::now();
-    let bound = hook.action.timeout_bound();
     let run =
       std::panic::AssertUnwindSafe(hook.action.run(&launch.change))
         .catch_unwind();
-    let failed = match tokio::time::timeout(bound, run).await {
+    let result = match hook.action.timeout_bound() {
+      Some(bound) => {
+        tokio::time::timeout(bound, run).await.map_err(|_| bound)
+      }
+      None => Ok(run.await),
+    };
+    let failed = match result {
       Ok(Ok(Ok(()))) => None,
       Ok(Ok(Err(e))) => Some(format!("{e:#}")),
       Ok(Err(_)) => Some("the action panicked".to_string()),
-      Err(_) => Some(format!("timed out after {}s", bound.as_secs())),
+      Err(bound) => Some(format!("timed out after {bound:?}")),
     };
     match &failed {
       None => info!(
@@ -706,8 +733,11 @@ mod tests {
       Duration::from_millis(10),
       Some(2),
     );
-    let dispatcher =
-      Dispatcher::for_test(hooks(vec![hook]), Duration::from_secs(1));
+    let dispatcher = Dispatcher::for_test(
+      hooks(vec![hook]),
+      Duration::from_secs(1),
+      Vec::new(),
+    );
     let task = tokio::spawn(dispatcher.clone().run());
 
     // Two mounts within the debounce: one run with both.
@@ -755,6 +785,7 @@ mod tests {
     let dispatcher = Dispatcher::for_test(
       hooks(vec![slow, fast]),
       Duration::from_millis(100),
+      Vec::new(),
     );
     let task = tokio::spawn(dispatcher.clone().run());
 
@@ -794,6 +825,7 @@ mod tests {
     let dispatcher = Dispatcher::for_test(
       hooks(vec![hook]),
       Duration::from_millis(100),
+      Vec::new(),
     );
     let task = tokio::spawn(dispatcher.clone().run());
 
@@ -812,6 +844,121 @@ mod tests {
       1,
       "the pending wave was dropped"
     );
+  }
+
+  fn filesystem_options(
+    name: &str,
+    kind: crate::options::MountKind,
+    interpolated: bool,
+  ) -> FilesystemMountOptions {
+    FilesystemMountOptions {
+      name: name.to_string(),
+      filesystem: FilesystemId(format!("{name}-id")),
+      remote_path: None,
+      local_mountpoint: PathBuf::from(format!(
+        "/run/cicada/{name}-{}",
+        match kind {
+          crate::options::MountKind::Fuse => "fuse",
+          crate::options::MountKind::Tmpfs => "tmpfs",
+        }
+      )),
+      kind,
+      rw: false,
+      interpolated,
+      environments: Vec::new(),
+      uid: None,
+      gid: None,
+      sync_interval: Duration::from_secs(60),
+      clear_on_shutdown: true,
+      allow: Vec::new(),
+      transport: crate::options::Transport::Ws,
+    }
+  }
+
+  /// Core's change events reach the FUSE mounts only (a tmpfs
+  /// mount reports through its sync pass): a filesystem's event
+  /// its own mounts, an environments event the interpolated ones,
+  /// an everything event all of them.
+  #[tokio::test(start_paused = true)]
+  async fn events_route_to_the_fuse_mounts_only() {
+    use crate::options::MountKind as Kind;
+    let fuse_1 = filesystem_options("fs1", Kind::Fuse, true);
+    let fuse_2 = filesystem_options("fs2", Kind::Fuse, false);
+    let tmpfs_1 = filesystem_options("fs1", Kind::Tmpfs, true);
+    let routed =
+      event_mounts([&fuse_1, &fuse_2, &tmpfs_1].into_iter());
+    assert_eq!(
+      routed
+        .iter()
+        .map(|event_mount| &event_mount.mount.mountpoint)
+        .collect::<Vec<_>>(),
+      vec![&fuse_1.local_mountpoint, &fuse_2.local_mountpoint]
+    );
+    assert!(routed[0].interpolated && !routed[1].interpolated);
+
+    let (hook, recorder) = Recorder::hook(
+      vec![MountSelector::All],
+      0,
+      Duration::ZERO,
+      None,
+    );
+    let dispatcher = Dispatcher::for_test(
+      hooks(vec![hook]),
+      Duration::from_millis(100),
+      routed,
+    );
+    let inbox = |dispatcher: &Dispatcher| {
+      dispatcher
+        .take_inbox()
+        .into_iter()
+        .map(|(mount, trigger)| (mount.mountpoint, trigger))
+        .collect::<Vec<_>>()
+    };
+
+    dispatcher.filesystem_changed(&fuse_1.filesystem);
+    assert_eq!(
+      inbox(&dispatcher),
+      vec![(fuse_1.local_mountpoint.clone(), HookTrigger::Event)]
+    );
+    dispatcher.filesystem_changed(&FilesystemId("other".into()));
+    assert!(inbox(&dispatcher).is_empty());
+    dispatcher.environments_changed();
+    assert_eq!(
+      inbox(&dispatcher),
+      vec![(fuse_1.local_mountpoint.clone(), HookTrigger::Event)]
+    );
+    dispatcher.all_changed();
+    assert_eq!(
+      inbox(&dispatcher),
+      vec![
+        (fuse_1.local_mountpoint.clone(), HookTrigger::Event),
+        (fuse_2.local_mountpoint.clone(), HookTrigger::Event),
+      ]
+    );
+    // A sync report of a queued mount upgrades its trigger; an
+    // event never downgrades one.
+    dispatcher.all_changed();
+    dispatcher.push(MountRef::filesystem(&fuse_2), HookTrigger::Sync);
+    dispatcher.filesystem_changed(&fuse_2.filesystem);
+    assert_eq!(
+      inbox(&dispatcher),
+      vec![
+        (fuse_1.local_mountpoint.clone(), HookTrigger::Event),
+        (fuse_2.local_mountpoint.clone(), HookTrigger::Sync),
+      ]
+    );
+
+    // Through the loop: one run for the wave, with its trigger.
+    let task = tokio::spawn(dispatcher.clone().run());
+    dispatcher.filesystem_changed(&fuse_1.filesystem);
+    dispatcher.environments_changed();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let calls = recorder.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].mount_names(), "fs1");
+    assert_eq!(calls[0].trigger, HookTrigger::Event);
+    dispatcher.stop.trigger();
+    task.await.unwrap();
   }
 
   #[test]

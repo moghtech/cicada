@@ -3,7 +3,10 @@
 //! restart as a PATCH of the deployment, any webhook). The
 //! primitive the docker action is built on.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+  path::{Path, PathBuf},
+  time::Duration,
+};
 
 use anyhow::{Context as _, anyhow};
 use cicada_client::reqwest::{
@@ -22,7 +25,8 @@ const EXCERPT_LEN: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct HttpAction {
-  pub url: Url,
+  /// `http=`: the url, or the file holding it.
+  pub url: UrlSource,
   pub method: Method,
   /// `header=Name: value`, repeatable.
   pub headers: Vec<(HeaderName, ValueSource)>,
@@ -61,12 +65,87 @@ impl ValueSource {
   pub async fn resolve(&self) -> anyhow::Result<String> {
     match self {
       ValueSource::Literal(value) => Ok(value.clone()),
-      ValueSource::File(path) => tokio::fs::read_to_string(path)
-        .await
-        .map(|contents| contents.trim().to_string())
-        .with_context(|| format!("Failed to read {path:?}")),
+      ValueSource::File(path) => read_trimmed(path).await,
     }
   }
+}
+
+/// A `file:` value's contents, trimmed.
+async fn read_trimmed(path: &Path) -> anyhow::Result<String> {
+  tokio::fs::read_to_string(path)
+    .await
+    .map(|contents| contents.trim().to_string())
+    .with_context(|| format!("Failed to read {path:?}"))
+}
+
+/// The `http=` target: the url itself, or `file:<path>`, a file
+/// holding it that is read each time the hook fires. A webhook
+/// whose token is part of its path (Slack, Discord, a Portainer
+/// stack webhook) belongs in a file: logs, errors and the
+/// `HookRun` span then show the file's path, never the url, while
+/// a literal url is shown with only its credentials and query
+/// redacted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UrlSource {
+  Literal(Url),
+  File(PathBuf),
+}
+
+impl UrlSource {
+  /// The url to send this attempt to: a url file is read again,
+  /// so a rotated url is picked up, and checked like the spec's.
+  async fn resolve(
+    &self,
+    authorization: bool,
+  ) -> anyhow::Result<Url> {
+    match self {
+      UrlSource::Literal(url) => Ok(url.clone()),
+      UrlSource::File(path) => {
+        let contents = read_trimmed(path).await?;
+        check_file_url(path, &contents, authorization)
+      }
+    }
+  }
+}
+
+/// A url, checked: it parses, its scheme is http or https, and it
+/// carries no credentials when `authorization` (`bearer=` or an
+/// `Authorization` header) is set, since credentials in the url
+/// become a Basic `Authorization` header, which would then be sent
+/// next to the other one. The error never holds the url (a url
+/// parse error only names what is wrong): the caller names it, as
+/// redacted as it needs to be.
+fn check_url(url: &str, authorization: bool) -> anyhow::Result<Url> {
+  let url = Url::parse(url).map_err(|e| anyhow!("{e}"))?;
+  if !matches!(url.scheme(), "http" | "https") {
+    return Err(anyhow!("the scheme must be http or https"));
+  }
+  if authorization
+    && (!url.username().is_empty() || url.password().is_some())
+  {
+    return Err(anyhow!(
+      "the url carries credentials (sent as Basic authentication) and bearer= or an Authorization header is set too, use one of them"
+    ));
+  }
+  Ok(url)
+}
+
+/// [check_url] for the (trimmed) contents of an `http=file:` url
+/// file, the error naming the file only.
+fn check_file_url(
+  path: &Path,
+  contents: &str,
+  authorization: bool,
+) -> anyhow::Result<Url> {
+  if contents.is_empty() {
+    return Err(anyhow!(
+      "The url file http=file:{} holds no url",
+      path.display()
+    ));
+  }
+  check_url(contents, authorization).map_err(|e| {
+    anyhow!("Invalid url in http=file:{} | {e}", path.display())
+  })
 }
 
 impl HttpAction {
@@ -74,15 +153,15 @@ impl HttpAction {
     target: &str,
     params: &mut HookParams<'_>,
   ) -> anyhow::Result<HttpAction> {
-    // Errors carry the url with its credentials and query
-    // redacted: the refusal is logged.
-    let url = Url::parse(target).map_err(|e| {
-      anyhow!("Invalid http= url {:?} | {e}", sanitize_url(target))
-    })?;
-    if !matches!(url.scheme(), "http" | "https") {
+    let url_file = target
+      .strip_prefix("file:")
+      .map(|path| PathBuf::from(path.trim()));
+    if url_file
+      .as_ref()
+      .is_some_and(|path| path.as_os_str().is_empty())
+    {
       return Err(anyhow!(
-        "Invalid http= url {:?} | the scheme must be http or https",
-        sanitize_url(target)
+        "Empty path in http=file: | give it the path of a file holding the url"
       ));
     }
     let method = match params.one("method") {
@@ -121,15 +200,40 @@ impl HttpAction {
         "Both bearer= and an Authorization header are set | use one of them"
       ));
     }
-    // Credentials in the url become a Basic Authorization header,
-    // which would then be sent next to the other one.
-    if (bearer.is_some() || has_authorization)
-      && (!url.username().is_empty() || url.password().is_some())
-    {
-      return Err(anyhow!(
-        "The url carries credentials (sent as Basic authentication) and bearer= or an Authorization header is set too | use one of them"
-      ));
-    }
+    let authorization = bearer.is_some() || has_authorization;
+    let url = match url_file {
+      // Errors carry the url with its credentials and query
+      // redacted: the refusal is logged.
+      None => UrlSource::Literal(
+        check_url(target, authorization).map_err(|e| {
+          anyhow!(
+            "Invalid http= url {:?} | {e}",
+            sanitize_url(target)
+          )
+        })?,
+      ),
+      Some(path) => {
+        // Read now too, so a bad url fails at startup. A file not
+        // there yet (or empty) may be one of this periphery's own
+        // mounts, synced after the hooks are parsed: the hook is
+        // kept, and its runs fail (retried like any failure) until
+        // the file holds a url.
+        match std::fs::read_to_string(&path) {
+          Ok(contents) if !contents.trim().is_empty() => {
+            check_file_url(&path, contents.trim(), authorization)?;
+          }
+          Ok(_) => warn!(
+            "[HOOK] The url file http=file:{} is empty | the hook fails until it holds a url",
+            path.display()
+          ),
+          Err(e) => warn!(
+            "[HOOK] Cannot read the url file http=file:{} | the hook fails until it holds a url | {e}",
+            path.display()
+          ),
+        }
+        UrlSource::File(path)
+      }
+    };
     let content_type = params
       .one("content_type")
       .map(|content_type| {
@@ -192,9 +296,16 @@ impl HttpAction {
     })
   }
 
+  /// The request for logs and spans: the url redacted like the
+  /// hook's label, or only the path of the file holding it.
   pub fn describe(&self) -> String {
-    let mut description =
-      format!("{} {}", self.method, redacted(&self.url));
+    let url = match &self.url {
+      // The same redaction as the hook's label (a serialized url
+      // percent-encodes its credentials' delimiters).
+      UrlSource::Literal(url) => sanitize_url(url.as_str()),
+      UrlSource::File(path) => format!("file:{}", path.display()),
+    };
+    let mut description = format!("{} {url}", self.method);
     if let Some(unix) = &self.unix {
       description.push_str(&format!(" via {}", unix.display()));
     }
@@ -205,8 +316,10 @@ impl HttpAction {
   }
 
   pub async fn run(&self, change: &HookChange) -> anyhow::Result<()> {
-    let mut request =
-      self.client.request(self.method.clone(), self.url.clone());
+    let authorization = self.bearer.is_some()
+      || self.headers.iter().any(|(name, _)| *name == AUTHORIZATION);
+    let url = self.url.resolve(authorization).await?;
+    let mut request = self.client.request(self.method.clone(), url);
     for (name, source) in &self.headers {
       request = request.header(name.clone(), source.resolve().await?);
     }
@@ -256,26 +369,6 @@ fn classify(
   }
 }
 
-/// The url without credentials and query, for logs.
-fn redacted(url: &Url) -> String {
-  let mut url = url.clone();
-  let _ = url.set_username("");
-  let _ = url.set_password(None);
-  let query = url.query().is_some();
-  let fragment = url.fragment().map(str::to_string);
-  url.set_query(None);
-  url.set_fragment(None);
-  let mut out = url.to_string();
-  if query {
-    out.push_str("?<redacted>");
-  }
-  if let Some(fragment) = fragment {
-    out.push('#');
-    out.push_str(&fragment);
-  }
-  out
-}
-
 /// The body with its placeholders filled in, literally (nothing is
 /// escaped): `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
 /// `{{mountpoints}}`, `{{environments}}` and `{{trigger}}`.
@@ -314,6 +407,8 @@ pub(super) fn excerpt(text: &str) -> String {
 /// response per accepted connection, every request captured.
 #[cfg(test)]
 pub(super) mod testing {
+  use std::time::Duration;
+
   use tokio::{
     io::{
       AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _,
@@ -345,6 +440,14 @@ pub(super) mod testing {
   pub(crate) async fn serve(
     responses: Vec<(u16, &'static str)>,
   ) -> (String, mpsc::UnboundedReceiver<Captured>) {
+    serve_after(Duration::ZERO, responses).await
+  }
+
+  /// [serve], answering each request `delay` after reading it.
+  pub(crate) async fn serve_after(
+    delay: Duration,
+    responses: Vec<(u16, &'static str)>,
+  ) -> (String, mpsc::UnboundedReceiver<Captured>) {
     let listener =
       tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -352,7 +455,7 @@ pub(super) mod testing {
     tokio::spawn(async move {
       for (status, body) in responses {
         let (stream, _) = listener.accept().await.unwrap();
-        handle(stream, status, body, &tx).await;
+        handle(stream, status, body, delay, &tx).await;
       }
     });
     (format!("http://{addr}"), rx)
@@ -369,7 +472,7 @@ pub(super) mod testing {
     tokio::spawn(async move {
       for (status, body) in responses {
         let (stream, _) = listener.accept().await.unwrap();
-        handle(stream, status, body, &tx).await;
+        handle(stream, status, body, Duration::ZERO, &tx).await;
       }
     });
     rx
@@ -393,6 +496,7 @@ pub(super) mod testing {
     mut stream: S,
     status: u16,
     body: &str,
+    delay: Duration,
     tx: &mpsc::UnboundedSender<Captured>,
   ) {
     let mut buf = Vec::new();
@@ -444,6 +548,7 @@ pub(super) mod testing {
       headers,
       body: String::from_utf8_lossy(&request_body).to_string(),
     });
+    tokio::time::sleep(delay).await;
     let response = format!(
       "HTTP/1.1 {status} Status\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
       body.len()
@@ -455,6 +560,8 @@ pub(super) mod testing {
 
 #[cfg(test)]
 mod tests {
+  use cicada_client::entities::config::empty_or_redacted;
+
   use super::{
     super::{HookTrigger, MountRef, spec::HookParams},
     testing::{serve, serve_silent, serve_unix},
@@ -499,7 +606,7 @@ mod tests {
     );
     assert_eq!(
       action.describe(),
-      format!("PATCH {base}/hook?<redacted>")
+      format!("PATCH {base}/hook?{}", empty_or_redacted("x"))
     );
     action.run(&change()).await.unwrap();
     let request = requests.recv().await.unwrap();
@@ -522,6 +629,85 @@ mod tests {
     // A token file gone at fire time is a (retryable) failure.
     std::fs::remove_file(&token).unwrap();
     assert!(action.run(&change()).await.is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[tokio::test]
+  async fn url_file_is_reread_and_never_shown() {
+    let dir = std::env::temp_dir()
+      .join(format!("cicada-hook-url-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("webhook.url");
+    let (base, mut requests) =
+      serve(vec![(204, ""), (500, "boom")]).await;
+    // The token lives in the path, as in a Slack webhook.
+    std::fs::write(
+      &file,
+      format!("{base}/services/T0/B0/token-one\n"),
+    )
+    .unwrap();
+    let hook = action(&format!("file:{}", file.display()), "");
+    assert_eq!(hook.url, UrlSource::File(file.clone()));
+    assert_eq!(
+      hook.describe(),
+      format!("POST file:{}", file.display())
+    );
+    hook.run(&change()).await.unwrap();
+    assert_eq!(
+      requests.recv().await.unwrap().path,
+      "/services/T0/B0/token-one"
+    );
+
+    // Rotated: the next run reads the new url, and its failure
+    // names the file, never the url.
+    std::fs::write(&file, format!("{base}/services/T0/B0/token-two"))
+      .unwrap();
+    let err = format!("{:#}", hook.run(&change()).await.unwrap_err());
+    assert!(
+      err.contains("500")
+        && err.contains(&format!("file:{}", file.display())),
+      "{err}"
+    );
+    assert!(!err.contains("token-"), "{err}");
+    assert_eq!(
+      requests.recv().await.unwrap().path,
+      "/services/T0/B0/token-two"
+    );
+
+    // A url file turned bad, emptied or removed fails the run (a
+    // retry may find it fixed), the error naming only the file.
+    std::fs::write(&file, "ftp://host/token-three").unwrap();
+    let err = format!("{:#}", hook.run(&change()).await.unwrap_err());
+    assert!(
+      err.contains("scheme") && !err.contains("token-"),
+      "{err}"
+    );
+    std::fs::write(&file, "\n").unwrap();
+    let err = format!("{:#}", hook.run(&change()).await.unwrap_err());
+    assert!(err.contains("holds no url"), "{err}");
+    std::fs::remove_file(&file).unwrap();
+    let err = format!("{:#}", hook.run(&change()).await.unwrap_err());
+    assert!(err.contains("webhook.url"), "{err}");
+
+    // Credentials next to bearer= are refused at run time too,
+    // when a rotation brings them in.
+    std::fs::write(&file, format!("{base}/hook")).unwrap();
+    let bearer =
+      action(&format!("file:{}", file.display()), "bearer=t");
+    std::fs::write(
+      &file,
+      format!(
+        "{}/hook",
+        base.replace("http://", "http://u:token-four@")
+      ),
+    )
+    .unwrap();
+    let err =
+      format!("{:#}", bearer.run(&change()).await.unwrap_err());
+    assert!(
+      err.contains("credentials") && !err.contains("token-"),
+      "{err}"
+    );
     std::fs::remove_dir_all(&dir).unwrap();
   }
 
@@ -595,13 +781,17 @@ mod tests {
     let cut = excerpt(&long);
     assert!(cut.ends_with('…'));
     assert!(cut.len() < long.len() + 8);
+    // The description redacts like the label.
+    let marker = empty_or_redacted("x");
+    let hook = action("https://user:pw@host/p?q=1#f", "");
     assert_eq!(
-      redacted(&Url::parse("https://user:pw@host/p?q=1#f").unwrap()),
-      "https://host/p?<redacted>#f"
+      hook.describe(),
+      format!("POST https://host/p?{marker}#f")
     );
-    assert_eq!(
-      redacted(&Url::parse("http://host:8080/p").unwrap()),
-      "http://host:8080/p"
-    );
+    let hook = action("http://host:8080/p", "");
+    assert_eq!(hook.describe(), "POST http://host:8080/p");
+    // A url file is described by its path, read or not.
+    let hook = action("file: /nonexistent/webhook.url", "method=put");
+    assert_eq!(hook.describe(), "PUT file:/nonexistent/webhook.url");
   }
 }

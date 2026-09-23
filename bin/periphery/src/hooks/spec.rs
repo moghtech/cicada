@@ -43,7 +43,8 @@ pub struct Hook {
   pub label: String,
   pub selectors: Vec<MountSelector>,
   pub action: ActionSpec,
-  /// The `debounce=` override of `hook_debounce_ms`.
+  /// The `debounce=` override of `hook_debounce_ms` (see
+  /// [parse_hook_duration]).
   pub debounce: Option<Duration>,
   /// The `retries=` override of the default retry count.
   pub retries: Option<u32>,
@@ -126,16 +127,19 @@ impl ActionSpec {
 
   /// How long the dispatcher lets one attempt run before counting
   /// it as failed: the action's own timeout plus slack for the rest
-  /// of what it does (resolving containers, reading token files).
-  pub fn timeout_bound(&self) -> Duration {
+  /// of what it does (reading token and url files). None for
+  /// docker, whose requests each carry their own timeout: an
+  /// attempt takes one restart per container a label matches, and
+  /// how many is only known once it runs.
+  pub fn timeout_bound(&self) -> Option<Duration> {
     let slack = Duration::from_secs(5);
     match self {
-      ActionSpec::Docker(_) => super::docker::TIMEOUT_BOUND,
-      ActionSpec::Http(action) => action.timeout + slack,
-      ActionSpec::Exec(action) => action.timeout + slack,
-      ActionSpec::Kill(_) => super::signal::TIMEOUT_BOUND,
+      ActionSpec::Docker(_) => None,
+      ActionSpec::Http(action) => Some(action.timeout + slack),
+      ActionSpec::Exec(action) => Some(action.timeout + slack),
+      ActionSpec::Kill(_) => Some(super::signal::TIMEOUT_BOUND),
       #[cfg(test)]
-      ActionSpec::Test(_) => Duration::from_secs(30),
+      ActionSpec::Test(_) => Some(Duration::from_secs(30)),
     }
   }
 
@@ -221,8 +225,8 @@ impl<'a> HookParams<'a> {
     parse_bool_value(key, self.one(key), default)
   }
 
-  /// A duration parameter (`10`, `10s`, `5m`), a typo warns and
-  /// keeps the default.
+  /// A duration parameter (see [parse_hook_duration]), a typo
+  /// warns and keeps the default.
   pub(super) fn duration(
     &mut self,
     key: &'a str,
@@ -230,10 +234,9 @@ impl<'a> HookParams<'a> {
   ) -> Duration {
     match self.one(key) {
       None => default,
-      Some(value) => parse_duration(value).unwrap_or_else(|e| {
+      Some(value) => parse_hook_duration(value).unwrap_or_else(|e| {
         warn!(
-          "Invalid hook spec parameter {key}={value}, using {}s | {e:#}",
-          default.as_secs()
+          "Invalid hook spec parameter {key}={value}, using {default:?} | {e:#}"
         );
         default
       }),
@@ -252,6 +255,24 @@ impl<'a> HookParams<'a> {
       }
     }
   }
+}
+
+/// A hook duration (`debounce=`, and the `timeout=` of `http=` and
+/// `exec=`): the mount specs' syntax (`90` = seconds, `30s`, `5m`,
+/// `2h`, `1d`) plus milliseconds (`500ms`), since the global
+/// `hook_debounce_ms` goes below a second too.
+fn parse_hook_duration(value: &str) -> anyhow::Result<Duration> {
+  let value = value.trim();
+  if let Some(ms) = value.strip_suffix("ms") {
+    return ms
+      .trim()
+      .parse::<u64>()
+      .map(Duration::from_millis)
+      .map_err(|e| {
+        anyhow!("Invalid duration value in {value} | {e}")
+      });
+  }
+  parse_duration(value)
 }
 
 impl Hook {
@@ -320,7 +341,7 @@ impl Hook {
     };
 
     let debounce = params.one("debounce").and_then(|value| {
-      parse_duration(value)
+      parse_hook_duration(value)
         .inspect_err(|e| {
           warn!(
             "Invalid hook spec parameter debounce={value}, using hook_debounce_ms | {e:#}"
@@ -362,7 +383,9 @@ impl Hook {
 fn target_hint(key: &str) -> &'static str {
   match key {
     "docker" => "give it a container name, or label:<key>=<value>",
-    "http" => "give it the url to call",
+    "http" => {
+      "give it the url to call, or file:<path> of a file holding it"
+    }
     "exec" => "give it the command line to run",
     _ => "give it the signal to send, eg. kill=HUP",
   }
@@ -409,7 +432,9 @@ mod tests {
 
   use super::{
     super::{
-      docker::DockerTarget, http::ValueSource, signal::KillTarget,
+      docker::DockerTarget,
+      http::{UrlSource, ValueSource},
+      signal::KillTarget,
     },
     *,
   };
@@ -570,7 +595,12 @@ mod tests {
     let ActionSpec::Http(action) = &http.action else {
       panic!("{:?}", http.action);
     };
-    assert_eq!(action.url.as_str(), "https://prom:9090/-/reload");
+    assert_eq!(
+      action.url,
+      UrlSource::Literal(
+        "https://prom:9090/-/reload".parse().unwrap()
+      )
+    );
     assert_eq!(action.method, cicada_client::reqwest::Method::POST);
     assert_eq!(action.headers.len(), 2);
     assert_eq!(action.headers[0].0.as_str(), "x-one");
@@ -686,6 +716,53 @@ mod tests {
   }
 
   #[test]
+  fn hook_durations_take_milliseconds() {
+    let debounce =
+      |spec: &str| parse(spec).unwrap().debounce.unwrap_or_default();
+    assert_eq!(
+      debounce("app|exec=true|debounce=250ms"),
+      Duration::from_millis(250)
+    );
+    assert_eq!(
+      debounce("app|exec=true|debounce=1500ms"),
+      Duration::from_millis(1500)
+    );
+    // A bare number is seconds, like every other duration.
+    assert_eq!(
+      debounce("app|exec=true|debounce=2"),
+      Duration::from_secs(2)
+    );
+    assert_eq!(
+      debounce("app|exec=true|debounce=1m"),
+      Duration::from_secs(60)
+    );
+    assert!(
+      parse("app|exec=true|debounce=1.5s")
+        .unwrap()
+        .debounce
+        .is_none()
+    );
+    assert!(
+      parse("app|exec=true|debounce=ms")
+        .unwrap()
+        .debounce
+        .is_none()
+    );
+    let ActionSpec::Exec(action) =
+      parse("app|exec=true|timeout=500ms").unwrap().action
+    else {
+      unreachable!();
+    };
+    assert_eq!(action.timeout, Duration::from_millis(500));
+    let ActionSpec::Http(action) =
+      parse("app|http=http://x/|timeout=2500ms").unwrap().action
+    else {
+      unreachable!();
+    };
+    assert_eq!(action.timeout, Duration::from_millis(2500));
+  }
+
+  #[test]
   fn label_is_the_sanitized_spec() {
     let marker = sanitize_hook_spec("x|bearer=y")
       ["x|bearer=".len()..]
@@ -707,5 +784,89 @@ mod tests {
       format!("app|http=https://x/hook?{marker}")
     );
     assert!(!basic.label.contains("u:p@"));
+    // So are the docker host='s: every credential-bearing key the
+    // parser accepts (bearer, header, http, host) is covered.
+    let docker =
+      parse("app|docker=app|host=tcp://u:p@proxy:2375").unwrap();
+    assert_eq!(docker.label, "app|docker=app|host=tcp://proxy:2375");
+    // And a password the url parser cannot find.
+    let odd = parse("app|http=https://a:b/c@x/hook").unwrap_err();
+    assert!(!format!("{odd:#}").contains("b/c"), "{odd:#}");
+    assert_eq!(
+      sanitize_hook_spec("app|http=https://a:b/c@x/hook"),
+      format!("app|http=https://{marker}@x/hook")
+    );
+    // A url file is a path, not a secret: kept as given.
+    let file =
+      parse("app|http=file:/nonexistent/webhook.url|method=PUT")
+        .unwrap();
+    assert_eq!(
+      file.label,
+      "app|http=file:/nonexistent/webhook.url|method=PUT"
+    );
+  }
+
+  #[test]
+  fn http_url_from_a_file() {
+    let dir = std::env::temp_dir()
+      .join(format!("cicada-hook-spec-url-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("webhook.url");
+    let spec = format!("app|http=file:{}", file.display());
+
+    // Read at parse time: a url the file holds is checked then,
+    // and a bad one refuses the spec, naming only the file.
+    std::fs::write(
+      &file,
+      "https://hooks.slack.com/services/T0/B0/token-one\n",
+    )
+    .unwrap();
+    let hook = parse(&spec).unwrap();
+    let ActionSpec::Http(action) = &hook.action else {
+      panic!("{:?}", hook.action);
+    };
+    assert_eq!(action.url, UrlSource::File(file.clone()));
+    assert_eq!(hook.label, spec);
+    assert_eq!(
+      hook.action.describe(),
+      format!("POST file:{}", file.display())
+    );
+    for bad in [
+      "ftp://host/token-two",
+      "not a url token-two",
+      "https://host:99999/token-two",
+    ] {
+      std::fs::write(&file, bad).unwrap();
+      let err = format!("{:#}", parse(&spec).unwrap_err());
+      assert!(
+        err.contains("webhook.url") && !err.contains("token-"),
+        "{err}"
+      );
+    }
+    // Credentials in the url next to bearer= are refused too.
+    std::fs::write(&file, "https://u:token-three@host/hook").unwrap();
+    assert!(parse(&spec).is_ok());
+    let err = format!(
+      "{:#}",
+      parse(&format!("{spec}|bearer=t")).unwrap_err()
+    );
+    assert!(
+      err.contains("credentials") && !err.contains("token-"),
+      "{err}"
+    );
+
+    // A file not there yet, or empty (a mount this periphery has
+    // not synced yet), keeps the hook: its runs fail until the
+    // file holds a url.
+    std::fs::write(&file, " \n").unwrap();
+    assert!(parse(&spec).is_ok());
+    std::fs::remove_file(&file).unwrap();
+    assert!(parse(&spec).is_ok());
+    // A url file needs its path.
+    assert!(
+      format!("{:#}", parse("app|http=file: ").unwrap_err())
+        .contains("Empty path")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
   }
 }

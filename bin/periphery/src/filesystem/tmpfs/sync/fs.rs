@@ -21,7 +21,7 @@ use std::{
   os::{
     fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _},
     unix::{
-      ffi::OsStrExt as _,
+      ffi::{OsStrExt as _, OsStringExt as _},
       fs::{MetadataExt as _, PermissionsExt as _},
     },
   },
@@ -29,6 +29,8 @@ use std::{
 };
 
 use anyhow::Context as _;
+
+use crate::filesystem::NAME_MAX;
 
 /// Flags every open here carries: never follow a symlink at the
 /// final component, never leak the fd into a child.
@@ -260,13 +262,30 @@ impl Dir {
     &self,
     name: &OsStr,
   ) -> io::Result<bool> {
+    self.holds_contents_except(name, Path::new(name), &|_| false)
+  }
+
+  /// [Dir::holds_contents], not counting the files `skip` names:
+  /// `rel` is the path of the entry `name` as `skip` knows it, and
+  /// each file below is passed as `rel` joined with its path from
+  /// there. Periphery's own earlier writes are left out this way.
+  pub(crate) fn holds_contents_except(
+    &self,
+    name: &OsStr,
+    rel: &Path,
+    skip: &dyn Fn(&Path) -> bool,
+  ) -> io::Result<bool> {
     let stat = self.stat(name)?;
     match stat.kind {
-      Kind::File => Ok(stat.size > 0),
+      Kind::File => Ok(stat.size > 0 && !skip(rel)),
       Kind::Dir => {
         let dir = self.open_dir(Path::new(name))?;
         for entry in dir.entries()? {
-          if dir.holds_contents(&entry)? {
+          if dir.holds_contents_except(
+            &entry,
+            &rel.join(&entry),
+            skip,
+          )? {
             return Ok(true);
           }
         }
@@ -508,10 +527,49 @@ impl WriteHolds {
 /// place. Matches [super::is_scratch]: never pushed, and — for rw
 /// mounts — never pruned out from under a concurrent write.
 fn staging_name(name: &OsStr) -> OsString {
-  let mut tmp = OsString::from(".");
-  tmp.push(name);
-  tmp.push(".cicada-sync");
-  tmp
+  hidden_name(name, ".cicada-sync", NAME_MAX)
+}
+
+/// The hidden name `.<name><suffix>` the sync layer keeps next to
+/// `name` for its own use (a staging file, the persisted base), at
+/// most `max` bytes long: any name that fits a directory entry
+/// must also fit its decoration, or the file could never be
+/// written. Too long for it, the name keeps a prefix of itself,
+/// then `~` and a hash of the whole name, so it stays distinct per
+/// name and still starts with `.` and ends with `suffix`, which is
+/// all the scratch / base file matchers ([super::is_scratch],
+/// [super::is_base_file]) and the reserved secret file names go by.
+pub(super) fn hidden_name(
+  name: &OsStr,
+  suffix: &str,
+  max: usize,
+) -> OsString {
+  let bytes = name.as_bytes();
+  if 1 + bytes.len() + suffix.len() <= max {
+    let mut hidden = OsString::from(".");
+    hidden.push(name);
+    hidden.push(suffix);
+    return hidden;
+  }
+  // 64 bits of the name's SHA-256, as 16 hex digits.
+  let hash = super::digest(bytes)[..8]
+    .iter()
+    .map(|byte| format!("{byte:02x}"))
+    .collect::<String>();
+  let mut keep = max
+    .saturating_sub(2 + hash.len() + suffix.len())
+    .min(bytes.len());
+  // Cut on a character boundary (a UTF-8 name stays UTF-8).
+  while keep > 0 && keep < bytes.len() && bytes[keep] & 0xC0 == 0x80 {
+    keep -= 1;
+  }
+  let mut hidden = Vec::with_capacity(max);
+  hidden.push(b'.');
+  hidden.extend_from_slice(&bytes[..keep]);
+  hidden.push(b'~');
+  hidden.extend_from_slice(hash.as_bytes());
+  hidden.extend_from_slice(suffix.as_bytes());
+  OsString::from_vec(hidden)
 }
 
 /// What [write_preserving_inode] did to the file.
@@ -974,6 +1032,26 @@ mod tests {
       dir.holds_contents(OsStr::new("missing")),
       Err(e) if e.kind() == io::ErrorKind::NotFound
     ));
+    // Skipped files do not count, found by their path from `rel`.
+    let skip_full = |path: &Path| path == Path::new("t/deep/full");
+    assert!(
+      !dir
+        .holds_contents_except(
+          OsStr::new("tree"),
+          Path::new("t"),
+          &skip_full
+        )
+        .unwrap()
+    );
+    assert!(
+      dir
+        .holds_contents_except(
+          OsStr::new("tree"),
+          Path::new("tree"),
+          &skip_full
+        )
+        .unwrap()
+    );
 
     // A stale staging file is replaced.
     std::fs::write(root.join(".other.cicada-sync"), "stale").unwrap();
@@ -988,6 +1066,64 @@ mod tests {
     .unwrap();
     assert_eq!(std::fs::read(root.join("other")).unwrap(), b"o");
     assert!(!root.join(".other.cicada-sync").exists());
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn hidden_names_always_fit() {
+    let suffix = ".cicada-sync";
+    let hidden =
+      |name: &str| hidden_name(OsStr::new(name), suffix, NAME_MAX);
+    // Room for the decoration: the name as is.
+    assert_eq!(hidden("config.yaml"), ".config.yaml.cicada-sync");
+    let edge = "a".repeat(NAME_MAX - 1 - suffix.len());
+    assert_eq!(hidden(&edge).len(), NAME_MAX);
+    assert_eq!(hidden(&edge), format!(".{edge}{suffix}").as_str());
+
+    // One byte more, up to NAME_MAX: shortened and hashed, still
+    // matched as scratch, still distinct per name.
+    for len in [edge.len() + 1, NAME_MAX] {
+      let long = "a".repeat(len);
+      let name = hidden(&long);
+      assert!(name.len() <= NAME_MAX, "{}", name.len());
+      let name = name.to_str().unwrap();
+      assert!(name.starts_with(".aaaa") && name.ends_with(suffix));
+      assert!(name.contains('~'));
+      assert!(super::super::is_scratch(OsStr::new(name)));
+      assert_eq!(hidden(&long), name, "deterministic");
+    }
+    let a = format!("{}a", "x".repeat(NAME_MAX - 1));
+    let b = format!("{}b", "x".repeat(NAME_MAX - 1));
+    assert_ne!(hidden(&a), hidden(&b));
+
+    // Cut on a character boundary.
+    let name = hidden(&"é".repeat(NAME_MAX / 2));
+    assert!(name.len() <= NAME_MAX);
+    assert!(name.to_str().is_some());
+  }
+
+  #[test]
+  fn writes_names_up_to_name_max() {
+    let root = temp_root("name-max");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    // Created by rename from a staging file, whose decorated name
+    // would be 13 bytes over NAME_MAX.
+    let name = OsString::from("n".repeat(NAME_MAX));
+    assert_eq!(
+      write_preserving_inode(&dir, &name, b"v1", uid, gid, 0o600)
+        .unwrap(),
+      WriteOutcome::Created
+    );
+    assert_eq!(std::fs::read(root.join(&name)).unwrap(), b"v1");
+    // No staging file left behind.
+    assert_eq!(dir.entries().unwrap(), vec![name.clone()]);
+    // A replace (the unwritable-in-place path) stages the same way.
+    replace(&dir, &name, b"v2", uid, gid, 0o600).unwrap();
+    assert_eq!(std::fs::read(root.join(&name)).unwrap(), b"v2");
+    assert_eq!(dir.entries().unwrap(), vec![name]);
 
     std::fs::remove_dir_all(&root).unwrap();
   }

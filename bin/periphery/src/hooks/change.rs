@@ -1,14 +1,23 @@
 //! What a sync pass did to a mount's bytes on disk, and the rule
 //! deciding whether the change hooks fire for it.
 
-use std::fmt;
+use std::{
+  collections::HashSet,
+  fmt,
+  path::{Path, PathBuf},
+};
 
 use crate::filesystem::tmpfs::sync::WriteOutcome;
 
-/// The changes one sync pass made to a mount's target, accumulated
-/// by the writers (env file, secret directory, tmpfs tree or file)
-/// and judged by [SyncChanges::fires].
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// The changes made to a mount's target since the hooks last heard
+/// of it, recorded by the writers (env file, secret directory, tmpfs
+/// tree or file) as they go and judged by [SyncChanges::fires].
+///
+/// A failed pass keeps what it already did: the mount loop carries
+/// the changes over to the next pass, and across remount attempts,
+/// until a pass succeeds and reports them (see
+/// [crate::mount::run_sync_loop]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SyncChanges {
   /// Files (and directories) created or rewritten.
   pub written: usize,
@@ -16,44 +25,74 @@ pub struct SyncChanges {
   pub removed: usize,
   /// Entries renamed (a node moved in Cicada).
   pub moved: usize,
-  /// Whether any regular file held bytes before the pass, touched
-  /// or not. False for a fresh target, and for one the shutdown
-  /// clear truncated: that is what tells "periphery came back" from
-  /// "the contents changed while periphery was down".
+  /// Whether any regular file held bytes before periphery touched
+  /// it, rewritten or not. False for a fresh target, and for one
+  /// the shutdown clear truncated: that is what tells "periphery
+  /// came back" from "the contents changed while periphery was
+  /// down".
   pub held_contents: bool,
+  /// The target-relative paths written since the changes were last
+  /// reported. A later pass finding one of them unchanged (or
+  /// rewriting it) sees periphery's own bytes, not what the target
+  /// held before: its before state was recorded by the write.
+  written_paths: HashSet<PathBuf>,
 }
 
 impl SyncChanges {
-  /// Records what a file write did. `wanted_len` is the length of
-  /// the contents written: an untouched non-empty file still means
-  /// the target held contents.
-  pub fn record(&mut self, outcome: WriteOutcome, wanted_len: usize) {
+  /// Records what the write of the file at `path` (relative to the
+  /// target) did. `wanted_len` is the length of the contents
+  /// written: an untouched non-empty file still means the target
+  /// held contents.
+  pub fn record(
+    &mut self,
+    path: &Path,
+    outcome: WriteOutcome,
+    wanted_len: usize,
+  ) {
+    let before = !self.written_paths.contains(path);
     match outcome {
-      WriteOutcome::Unchanged => self.held_contents |= wanted_len > 0,
-      WriteOutcome::Created => self.written += 1,
+      WriteOutcome::Unchanged => {
+        self.held_contents |= before && wanted_len > 0
+      }
+      WriteOutcome::Created => {
+        self.written += 1;
+        self.written_paths.insert(path.to_path_buf());
+      }
       WriteOutcome::Replaced { previous_empty } => {
         self.written += 1;
-        self.held_contents |= !previous_empty;
+        self.held_contents |= before && !previous_empty;
+        self.written_paths.insert(path.to_path_buf());
       }
     }
   }
 
-  /// A directory created.
-  pub fn created(&mut self) {
+  /// The directory at `path` created.
+  pub fn created(&mut self, path: &Path) {
     self.written += 1;
+    self.written_paths.insert(path.to_path_buf());
   }
 
-  /// An entry looked at and kept, with the size of a regular file
-  /// (0 for anything else).
-  pub fn seen(&mut self, size: u64) {
-    self.held_contents |= size > 0;
+  /// The entry at `path` looked at and kept, with the size of a
+  /// regular file (0 for anything else).
+  pub fn seen(&mut self, path: &Path, size: u64) {
+    self.held_contents |=
+      size > 0 && !self.written_paths.contains(path);
   }
 
-  /// An entry removed, knowing whether it held contents (a file:
-  /// non-empty; a directory: any file below it was).
-  pub fn remove_entry(&mut self, held_contents: bool) {
+  /// The entry at `path` removed, knowing whether it held contents
+  /// (a file: non-empty; a directory: any file below it was, not
+  /// counting the ones periphery wrote, see [SyncChanges::wrote]).
+  pub fn remove_entry(&mut self, path: &Path, held_contents: bool) {
     self.removed += 1;
-    self.held_contents |= held_contents;
+    self.held_contents |=
+      held_contents && !self.written_paths.contains(path);
+  }
+
+  /// Whether periphery wrote the entry at `path` (relative to the
+  /// target) since the changes were last reported: bytes found
+  /// there are its own, not contents the target held.
+  pub fn wrote(&self, path: &Path) -> bool {
+    self.written_paths.contains(path)
   }
 
   /// `count` entries renamed.
@@ -61,11 +100,14 @@ impl SyncChanges {
     self.moved += count;
   }
 
+  /// Adds what `other` recorded after these.
+  #[cfg(test)]
   pub fn merge(&mut self, other: SyncChanges) {
     self.written += other.written;
     self.removed += other.removed;
     self.moved += other.moved;
     self.held_contents |= other.held_contents;
+    self.written_paths.extend(other.written_paths);
   }
 
   /// How many entries changed on disk.
@@ -102,8 +144,8 @@ mod tests {
 
   fn changes(outcomes: &[(WriteOutcome, usize)]) -> SyncChanges {
     let mut changes = SyncChanges::default();
-    for (outcome, len) in outcomes {
-      changes.record(*outcome, *len);
+    for (i, (outcome, len)) in outcomes.iter().enumerate() {
+      changes.record(Path::new(&i.to_string()), *outcome, *len);
     }
     changes
   }
@@ -112,6 +154,13 @@ mod tests {
   fn fires(changes: &SyncChanges) -> (bool, bool) {
     (changes.fires(true), changes.fires(false))
   }
+
+  const REFILLED: WriteOutcome = WriteOutcome::Replaced {
+    previous_empty: true,
+  };
+  const REWRITTEN: WriteOutcome = WriteOutcome::Replaced {
+    previous_empty: false,
+  };
 
   #[test]
   fn first_sync_rule() {
@@ -125,32 +174,14 @@ mod tests {
     );
     // A restart with clear=true: files refilled from empty.
     assert_eq!(
-      fires(&changes(&[
-        (
-          WriteOutcome::Replaced {
-            previous_empty: true
-          },
-          3
-        ),
-        (
-          WriteOutcome::Replaced {
-            previous_empty: true
-          },
-          5
-        ),
-      ])),
+      fires(&changes(&[(REFILLED, 3), (REFILLED, 5)])),
       (false, true)
     );
     // A restart with clear=false and a change made in between.
     assert_eq!(
       fires(&changes(&[
-        (
-          WriteOutcome::Replaced {
-            previous_empty: false
-          },
-          3
-        ),
-        (WriteOutcome::Unchanged, 5),
+        (REWRITTEN, 3),
+        (WriteOutcome::Unchanged, 5)
       ])),
       (true, true)
     );
@@ -183,10 +214,10 @@ mod tests {
     // sync is a cleared target being reshaped, a non-empty one is
     // real contents going away.
     let mut removed_empty = SyncChanges::default();
-    removed_empty.remove_entry(false);
+    removed_empty.remove_entry(Path::new("a"), false);
     assert_eq!(fires(&removed_empty), (false, true));
     let mut removed_full = SyncChanges::default();
-    removed_full.remove_entry(true);
+    removed_full.remove_entry(Path::new("a"), true);
     assert_eq!(fires(&removed_full), (true, true));
 
     // Moves and created directories count as changes; a kept
@@ -195,28 +226,53 @@ mod tests {
     moved.moved(2);
     assert_eq!(moved.changed(), 2);
     assert_eq!(fires(&moved), (false, true));
-    moved.seen(7);
+    moved.seen(Path::new("a"), 7);
     assert_eq!(fires(&moved), (true, true));
     let mut dir = SyncChanges::default();
-    dir.created();
+    dir.created(Path::new("d"));
     assert_eq!(dir.changed(), 1);
   }
 
+  /// A clear=true restart whose first attempt refilled a file and
+  /// then failed: the retry finds that file non-empty and
+  /// unchanged, but those are periphery's own bytes. The first sync
+  /// still does not fire.
   #[test]
-  fn merge_and_display() {
+  fn a_retried_first_sync_ignores_its_own_writes() {
+    let mut pending = SyncChanges::default();
+    // Attempt 1: refills a, creates the directory d with f, fails.
+    pending.record(Path::new("a"), REFILLED, 3);
+    pending.created(Path::new("d"));
+    pending.record(Path::new("d/f"), WriteOutcome::Created, 2);
+    // Attempt 2: a and d/f unchanged, b refilled, d/f removed.
+    pending.record(Path::new("a"), WriteOutcome::Unchanged, 3);
+    pending.seen(Path::new("d/f"), 2);
+    pending.record(Path::new("b"), REFILLED, 5);
+    pending.remove_entry(Path::new("d"), true);
+    assert!(!pending.held_contents);
+    assert_eq!(pending.changed(), 5);
+    assert_eq!(fires(&pending), (false, true));
+
+    // What the first attempt never reached still counts: c held
+    // contents before periphery started.
+    pending.record(Path::new("c"), WriteOutcome::Unchanged, 4);
+    assert_eq!(fires(&pending), (true, true));
+    // So does a rewrite of a file held before, once.
+    let mut pending = SyncChanges::default();
+    pending.record(Path::new("a"), REWRITTEN, 3);
+    pending.record(Path::new("a"), REWRITTEN, 3);
+    assert!(pending.held_contents);
+    assert_eq!(pending.written, 2);
+  }
+
+  #[test]
+  fn display() {
     let mut a = changes(&[(WriteOutcome::Created, 1)]);
-    let mut b = SyncChanges::default();
-    b.remove_entry(true);
-    b.moved(1);
-    a.merge(b);
+    a.remove_entry(Path::new("x"), true);
+    a.moved(1);
     assert_eq!(
-      a,
-      SyncChanges {
-        written: 1,
-        removed: 1,
-        moved: 1,
-        held_contents: true
-      }
+      (a.written, a.removed, a.moved, a.held_contents),
+      (1, 1, 1, true)
     );
     assert_eq!(a.changed(), 3);
     assert_eq!(a.to_string(), "1 written, 1 removed, 1 moved");

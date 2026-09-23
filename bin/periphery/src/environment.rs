@@ -79,9 +79,13 @@ struct Cache {
 /// re-fetching every `sync_interval`. On shutdown the file(s) are
 /// truncated, unless `clear=false` keeps their contents across
 /// restarts.
+///
+/// `pending` carries the changes of failed passes over to the next
+/// attempt (see [crate::mount::run_sync_loop]).
 pub fn mount(
   options: &EnvironmentMountOptions,
   ready: &crate::ready::Token,
+  pending: &mut SyncChanges,
 ) -> anyhow::Result<()> {
   let uid = options.uid.unwrap_or_else(|| unsafe { libc::getuid() });
   let gid = options.gid.unwrap_or_else(|| unsafe { libc::getgid() });
@@ -120,7 +124,8 @@ pub fn mount(
     options.sync_interval,
     &trigger,
     ready,
-    || sync(options, uid, gid, &mut cache),
+    pending,
+    |changes| sync(options, uid, gid, &mut cache, changes),
     || {},
   )?;
 
@@ -252,14 +257,16 @@ fn refuse_foreign_entries(mountpoint: &Path) -> anyhow::Result<()> {
 
 /// One fetch + write pass: fetches only when the fingerprint
 /// moved, and skips the write when the contents are already
-/// current, so an unchanged file keeps its mtime. Returns what
-/// changed on disk, for the change hooks.
+/// current, so an unchanged file keeps its mtime. Records what
+/// changed on disk into `changes` as it happens, for the change
+/// hooks.
 fn sync(
   options: &EnvironmentMountOptions,
   uid: u32,
   gid: u32,
   cache: &mut Cache,
-) -> anyhow::Result<SyncChanges> {
+  changes: &mut SyncChanges,
+) -> anyhow::Result<()> {
   // Read before any fetch, so a secret changing in between shows
   // up as a changed fingerprint next sync.
   let (fingerprint, volatile) = crate::secrets::fingerprint(
@@ -286,7 +293,6 @@ fn sync(
     cache.content.as_ref().context("No contents fetched")?;
 
   let mountpoint = &options.local_mountpoint;
-  let mut changes = SyncChanges::default();
   match content {
     Content::EnvFile(env_file) => {
       // In place when the file exists (truncate + rewrite), so the
@@ -306,7 +312,7 @@ fn sync(
         options.file_mode,
       )
       .with_context(|| format!("Failed to write {mountpoint:?}"))?;
-      changes.record(outcome, env_file.len());
+      changes.record(Path::new(""), outcome, env_file.len());
       if outcome.changed() {
         info!(
           "[ENV] Wrote environment file {} to {mountpoint:?} ({} bytes)",
@@ -316,24 +322,29 @@ fn sync(
       }
     }
     Content::Dir(files) => {
-      changes =
-        write_dir(mountpoint, files, uid, gid, options.file_mode)
-          .with_context(|| {
-            format!("Failed to write {mountpoint:?}")
-          })?;
-      if changes.changed() > 0 {
+      let (written, removed) = (changes.written, changes.removed);
+      write_dir_into(
+        mountpoint,
+        files,
+        uid,
+        gid,
+        options.file_mode,
+        changes,
+      )
+      .with_context(|| format!("Failed to write {mountpoint:?}"))?;
+      let (written, removed) =
+        (changes.written - written, changes.removed - removed);
+      if written + removed > 0 {
         info!(
-          "[ENV] Wrote secret directory {} to {mountpoint:?} ({} of {} files changed, {} removed)",
+          "[ENV] Wrote secret directory {} to {mountpoint:?} ({written} of {} files changed, {removed} removed)",
           options.name,
-          changes.written,
           files.len(),
-          changes.removed
         );
       }
     }
   }
 
-  Ok(changes)
+  Ok(())
 }
 
 /// Fetches the mount's contents from Core in the configured layout.
@@ -400,17 +411,13 @@ fn fetch(
 
 /// The file name a secret is written under in a directory mount:
 /// the secret name itself, when it is a single plain path
-/// component. Names with a `/` or NUL, `.`, `..`, the empty name
-/// and the names periphery reserves for its own staging files
-/// cannot be, and are skipped by the caller.
+/// component of at most NAME_MAX bytes (see
+/// [crate::filesystem::is_plain_file_name]). Names with a `/` or
+/// NUL, `.`, `..`, the empty name, longer ones and the names
+/// periphery reserves for its own staging files cannot be, and are
+/// skipped by the caller.
 fn secret_file_name(name: &str) -> Option<OsString> {
-  if name.is_empty()
-    || name == "."
-    || name == ".."
-    || name.contains(['/', '\0'])
-    // NAME_MAX: a longer name fails the write outright.
-    || name.len() > 255
-    || is_reserved(name)
+  if !crate::filesystem::is_plain_file_name(name) || is_reserved(name)
   {
     return None;
   }
@@ -418,7 +425,8 @@ fn secret_file_name(name: &str) -> Option<OsString> {
 }
 
 /// Names the sync layer creates for itself inside the directory:
-/// the private staging files of [write_preserving_inode].
+/// the private staging files of [write_preserving_inode] (for a
+/// long name, a shortened and hashed one, decorated the same).
 fn is_reserved(name: &str) -> bool {
   name.starts_with('.') && name.ends_with(".cicada-sync")
 }
@@ -445,15 +453,16 @@ fn dir_mode(file_mode: u32) -> u32 {
 /// their mtime, and existing ones rewritten through their inode so
 /// bind mounts of individual files into containers stay valid.
 /// The directory itself is owned by `uid:gid` with the mode derived
-/// from `file_mode` (see [dir_mode]). Returns what was written and
-/// removed (see [SyncChanges]).
-fn write_dir(
+/// from `file_mode` (see [dir_mode]). Records what was written and
+/// removed into `changes` as it happens (see [SyncChanges]).
+fn write_dir_into(
   mountpoint: &Path,
   files: &[SecretFile],
   uid: u32,
   gid: u32,
   file_mode: u32,
-) -> anyhow::Result<SyncChanges> {
+  changes: &mut SyncChanges,
+) -> anyhow::Result<()> {
   let dir = Dir::open(mountpoint).with_context(|| {
     format!("Failed to open directory {mountpoint:?}")
   })?;
@@ -469,7 +478,6 @@ fn write_dir(
 
   // Prune before writing: a stale directory (or symlink) under a
   // secret's name would otherwise fail its write.
-  let mut changes = SyncChanges::default();
   for name in dir.entries().with_context(|| {
     format!("Failed to read directory {mountpoint:?}")
   })? {
@@ -486,13 +494,13 @@ fn write_dir(
       _ => false,
     };
     if keep {
-      changes.seen(u64::from(held));
+      changes.seen(Path::new(&name), u64::from(held));
       continue;
     }
     match dir.remove_all(&name) {
       Ok(()) => {
         debug!("[ENV] Removed {:?} from {mountpoint:?}", name);
-        changes.remove_entry(held);
+        changes.remove_entry(Path::new(&name), held);
       }
       Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
       Err(e) => {
@@ -513,8 +521,29 @@ fn write_dir(
       file_mode,
     )
     .with_context(|| format!("Failed to write {:?}", file.name))?;
-    changes.record(outcome, file.value.len());
+    changes.record(Path::new(&file.name), outcome, file.value.len());
   }
+  Ok(())
+}
+
+/// [write_dir_into] fresh changes, returned.
+#[cfg(test)]
+fn write_dir(
+  mountpoint: &Path,
+  files: &[SecretFile],
+  uid: u32,
+  gid: u32,
+  file_mode: u32,
+) -> anyhow::Result<SyncChanges> {
+  let mut changes = SyncChanges::default();
+  write_dir_into(
+    mountpoint,
+    files,
+    uid,
+    gid,
+    file_mode,
+    &mut changes,
+  )?;
   Ok(changes)
 }
 
@@ -744,6 +773,39 @@ mod tests {
     assert!(!changes.held_contents);
     assert!(!changes.fires(true));
     assert!(std::fs::read_dir(&mount).unwrap().next().is_none());
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn write_dir_writes_names_up_to_name_max() {
+    let root = temp_root("write-dir-long");
+    let mount = root.join("secrets");
+    std::fs::create_dir(&mount).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    // The longest name secret_file_name accepts: its staging file
+    // must fit too, or no secret of the mount is written.
+    let long = "K".repeat(255);
+    assert!(secret_file_name(&long).is_some());
+    let changes = write_dir(
+      &mount,
+      &files(&[(&long, "v"), ("SHORT", "s")]),
+      uid,
+      gid,
+      0o600,
+    )
+    .unwrap();
+    assert_eq!(changes.written, 2);
+    assert_eq!(
+      std::fs::read_to_string(mount.join(&long)).unwrap(),
+      "v"
+    );
+    assert_eq!(
+      std::fs::read_to_string(mount.join("SHORT")).unwrap(),
+      "s"
+    );
+    assert_eq!(std::fs::read_dir(&mount).unwrap().count(), 2);
 
     std::fs::remove_dir_all(&root).unwrap();
   }

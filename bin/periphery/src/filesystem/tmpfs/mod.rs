@@ -19,9 +19,13 @@ const TMPFS_MAGIC: i64 = 0x0102_1994;
 /// /run), otherwise a tmpfs is mounted there. Blocks until shutdown, re-checking the mount
 /// and re-syncing contents every `sync_interval`. On shutdown the
 /// contents are cleared but the tmpfs itself is left mounted.
+///
+/// `pending` carries the changes of failed passes over to the next
+/// attempt (see [crate::mount::run_sync_loop]).
 pub fn mount(
   options: FilesystemMountOptions,
   ready: &crate::ready::Token,
+  pending: &mut crate::hooks::SyncChanges,
 ) -> anyhow::Result<()> {
   let uid = options.uid.unwrap_or_else(|| unsafe { libc::getuid() });
   let gid = options.gid.unwrap_or_else(|| unsafe { libc::getgid() });
@@ -69,8 +73,9 @@ pub fn mount(
     options.sync_interval,
     &trigger,
     ready,
-    || {
-      let outcome = syncer.sync()?;
+    pending,
+    |changes| {
+      let outcome = syncer.sync(changes)?;
       // A local change that landed while the sync was running was
       // deliberately not pushed (the push planned from an earlier
       // scan). Sync again right away, rather than leaving the edit
@@ -85,7 +90,7 @@ pub fn mount(
         );
         trigger.wake();
       }
-      Ok(outcome.changes)
+      Ok(())
     },
     || local_watch.ensure(&options, &trigger),
   )?;

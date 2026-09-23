@@ -33,6 +33,12 @@ pub(super) struct ContentCache {
   /// fetch. A change drops everything, see [Scope].
   scope: Option<Scope>,
   files: HashMap<String, CachedFile>,
+  /// Files whose contents Core could not send, too large for the
+  /// transport ([crate::api::too_large]), by node id: the
+  /// `updated_at` they were refused at. Each is warned about once,
+  /// and not asked for again until that moves (or the scope
+  /// changes), except under [Scope::Live], which asks every sync.
+  too_large: HashMap<String, Iso8601Timestamp>,
 }
 
 struct CachedFile {
@@ -91,6 +97,7 @@ impl ContentCache {
       (None, _) => {}
     }
     self.files.clear();
+    self.too_large.clear();
     self.scope = Some(scope);
   }
 
@@ -116,6 +123,23 @@ impl ContentCache {
   /// Forgets files no longer in the fetched tree.
   fn retain(&mut self, seen: &HashSet<String>) {
     self.files.retain(|id, _| seen.contains(id));
+    self.too_large.retain(|id, _| seen.contains(id));
+  }
+
+  /// Whether the file was refused as too large as it is now, so
+  /// asking again would only be refused again. Never under
+  /// [Scope::Live], where the contents can change without the
+  /// node's `updated_at` moving.
+  fn known_too_large(&self, item: &NodeListItem) -> bool {
+    !matches!(self.scope, Some(Scope::Live))
+      && self.too_large.get(&item.id.0) == Some(&item.updated_at)
+  }
+
+  /// Records that the file was refused as too large. False when it
+  /// already was as it is now: the warning was given.
+  fn mark_too_large(&mut self, item: &NodeListItem) -> bool {
+    self.too_large.insert(item.id.0.clone(), item.updated_at)
+      != Some(item.updated_at)
   }
 }
 
@@ -187,34 +211,56 @@ fn find_item(
 }
 
 /// The contents of a listed file: from the cache when current,
-/// read from Cicada (and cached) otherwise.
+/// read from Cicada (and cached) otherwise. None when Core cannot
+/// send them, too large for the mount's transport (see
+/// [crate::api::too_large]): the file is skipped rather than
+/// failing the whole pass on every retry, with a warning once per
+/// version of it, see [RemoteNode::unfetched].
 fn fetch_file(
   options: &FilesystemMountOptions,
   cache: &mut ContentCache,
   item: &NodeListItem,
   rel: &Path,
-) -> anyhow::Result<Node> {
+) -> anyhow::Result<Option<Node>> {
   if let Some(node) = cache.get(item) {
-    return Ok(node.clone());
+    return Ok(Some(node.clone()));
   }
-  let entity = crate::api(options.transport)
-    .read(GetNode {
-      id: item.id.clone(),
-      interpolated: options.interpolated,
-      environments: options.environments.clone(),
-    })
-    .with_context(|| {
-      format!("Failed to get node data for {rel:?}")
-    })?;
+  if cache.known_too_large(item) {
+    return Ok(None);
+  }
+  let entity = match crate::api(options.transport).read(GetNode {
+    id: item.id.clone(),
+    interpolated: options.interpolated,
+    environments: options.environments.clone(),
+  }) {
+    Ok(entity) => entity,
+    Err(e) if crate::api::too_large(&e) => {
+      if cache.mark_too_large(item) {
+        warn!(
+          "Filesystem {}: skipping {rel:?}, too large to fetch over this transport, its local copy (if any) is left as it is | use transport=http for this mount to sync it | {e:#}",
+          options.name
+        );
+      }
+      return Ok(None);
+    }
+    Err(e) => {
+      return Err(
+        e.context(format!("Failed to get node data for {rel:?}")),
+      );
+    }
+  };
   check_decrypted(&entity.data, &entity.encryption_key, rel)?;
   let node = Node::file(
     item.perm.unwrap_or(0o644) as u32,
     entity.data.map(String::into_bytes).unwrap_or_default(),
   );
   cache.insert(item, &node);
-  Ok(node)
+  Ok(Some(node))
 }
 
+/// The remote tree of the mount. None when it targets a single
+/// file whose contents are too large to fetch (see [fetch_file]):
+/// there is nothing else to sync, and the target is left as it is.
 #[instrument(
   "TmpfsFetch",
   skip_all,
@@ -223,7 +269,7 @@ fn fetch_file(
 pub(super) fn fetch(
   options: &FilesystemMountOptions,
   cache: &mut ContentCache,
-) -> anyhow::Result<Remote> {
+) -> anyhow::Result<Option<Remote>> {
   // Before any contents are read, so a secret changing in between
   // shows up as a scope change next fetch.
   cache.enter(&options.name, scope(options)?);
@@ -237,10 +283,13 @@ pub(super) fn fetch(
       let node = fetch_file(options, cache, &item, path)?;
       seen.insert(item.id.0.clone());
       cache.retain(&seen);
-      return Ok(Remote::File(RemoteNode {
-        id: item.id,
-        inode: item.inode,
-        node,
+      return Ok(node.map(|node| {
+        Remote::File(RemoteNode {
+          id: item.id,
+          inode: item.inode,
+          node,
+          unfetched: false,
+        })
       }));
     }
     item.inode
@@ -266,28 +315,35 @@ pub(super) fn fetch(
       })?;
     for item in items {
       // A name with path separators or '..' could escape the
-      // mountpoint when written to the real filesystem.
-      if item.name.is_empty()
-        || item.name == "."
-        || item.name == ".."
-        || item.name.contains('/')
-        || item.name.contains('\0')
-      {
+      // mountpoint when written to the real filesystem, and one
+      // longer than NAME_MAX cannot be written at all: skipped,
+      // rather than failing the whole pass on every sync.
+      if !crate::filesystem::is_plain_file_name(&item.name) {
         warn!(
-          "Filesystem {}: skipping node with unsafe name {:?}",
+          "Filesystem {}: skipping node with unusable name {:?}",
           options.name, item.name
         );
         continue;
       }
       let rel = rel.join(&item.name);
-      let node = match item.kind {
+      let (node, unfetched) = match item.kind {
         NodeKind::Folder => {
           stack.push((item.inode, rel.clone()));
-          Node::folder(item.perm.unwrap_or(0o755) as u32)
+          (Node::folder(item.perm.unwrap_or(0o755) as u32), false)
         }
         NodeKind::File => {
           seen.insert(item.id.0.clone());
-          fetch_file(options, cache, &item, &rel)?
+          match fetch_file(options, cache, &item, &rel)? {
+            Some(node) => (node, false),
+            // Kind and mode only, see RemoteNode::unfetched.
+            None => (
+              Node::file(
+                item.perm.unwrap_or(0o644) as u32,
+                Vec::new(),
+              ),
+              true,
+            ),
+          }
         }
       };
       nodes.insert(
@@ -296,13 +352,14 @@ pub(super) fn fetch(
           id: item.id,
           inode: item.inode,
           node,
+          unfetched,
         },
       );
     }
   }
 
   cache.retain(&seen);
-  Ok(Remote::Tree(RemoteTree { root_inode, nodes }))
+  Ok(Some(Remote::Tree(RemoteTree { root_inode, nodes })))
 }
 
 /// Core returns no data (rather than an error) when the node's
@@ -400,5 +457,50 @@ mod tests {
     cache.enter("test", Scope::Live);
     cache.insert(&item("a", t1), &a);
     assert_eq!(cache.get(&item("a", t1)), None);
+  }
+
+  /// A file Core refuses as too large (413) is warned about once
+  /// and not asked for again until it changes, where failing the
+  /// pass used to retry (and log) it forever.
+  #[test]
+  fn too_large_files_are_skipped_until_they_change() {
+    let t1 = "2026-01-01T00:00:00Z";
+    let t2 = "2026-01-01T00:00:01Z";
+    let mut cache = ContentCache::default();
+    cache.enter("test", Scope::Static);
+
+    assert!(!cache.known_too_large(&item("big", t1)));
+    // The first refusal warns, the same version again does not.
+    assert!(cache.mark_too_large(&item("big", t1)));
+    assert!(!cache.mark_too_large(&item("big", t1)));
+    assert!(cache.known_too_large(&item("big", t1)));
+    // Changed since: asked for again (it may fit now), and a
+    // refusal of the new version warns again.
+    assert!(!cache.known_too_large(&item("big", t2)));
+    assert!(cache.mark_too_large(&item("big", t2)));
+    assert!(cache.known_too_large(&item("big", t2)));
+
+    // Kept while the file is in the tree, forgotten once gone.
+    cache.retain(&HashSet::from(["big".to_string()]));
+    assert!(cache.known_too_large(&item("big", t2)));
+    cache.retain(&HashSet::new());
+    assert!(!cache.known_too_large(&item("big", t2)));
+
+    // A scope change (other secrets interpolated) asks again.
+    cache.mark_too_large(&item("big", t1));
+    cache.enter(
+      "test",
+      Scope::Interpolated {
+        mode: Default::default(),
+        fingerprint: "fp".into(),
+      },
+    );
+    assert!(!cache.known_too_large(&item("big", t1)));
+
+    // Live asks every sync, but warns once per version.
+    cache.enter("test", Scope::Live);
+    assert!(cache.mark_too_large(&item("big", t1)));
+    assert!(!cache.known_too_large(&item("big", t1)));
+    assert!(!cache.mark_too_large(&item("big", t1)));
   }
 }

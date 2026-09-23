@@ -148,8 +148,9 @@ pub fn environment_mount_options()
 }
 
 /// Parses the configured change hooks. Pure config parsing (a
-/// `ca=` file is read, nothing is contacted); a spec that fails to
-/// parse is skipped with a warning, like a mount spec.
+/// `ca=` file and an `http=file:` url file are read, nothing is
+/// contacted); a spec that fails to parse is skipped with a
+/// warning, like a mount spec.
 pub fn hook_options() -> &'static [Hook] {
   static HOOKS: OnceLock<Vec<Hook>> = OnceLock::new();
   HOOKS
@@ -353,11 +354,22 @@ pub fn periphery_config() -> &'static PeripheryConfig {
 /// merged here rather than through a serde alias because envy
 /// fails the whole environment ("duplicate field") when both are
 /// present (a panic before logging is even initialized).
+///
+/// A variable set but blank counts as unset, as it does for the
+/// loader: a compose `CICADA_CORE_ADDRESS: ${CICADA_CORE_ADDRESS}`
+/// with the host variable unset must neither override
+/// `CICADA_ADDRESS` nor blank out the config file's
+/// `core_address`. The value kept is trimmed.
 fn core_address_from_env(
   canonical: Option<String>,
   alias: Option<String>,
 ) -> Option<String> {
-  match (canonical, alias) {
+  let set = |value: Option<String>| {
+    value
+      .map(|value| value.trim().to_string())
+      .filter(|value| !value.is_empty())
+  };
+  match (set(canonical), set(alias)) {
     (Some(canonical), Some(alias)) => {
       // Before logger init: printed like the other startup notes.
       println!(
@@ -418,6 +430,29 @@ mod tests {
     );
     // Neither: the config file value applies.
     assert_eq!(address(None, None), None);
+
+    // Set but blank (compose `VAR: ${VAR}` with VAR unset) is
+    // unset, in either order, and never shadows the other.
+    for blank in ["", "  "] {
+      assert_eq!(
+        address(Some(blank), Some("https://alias.example.com"))
+          .as_deref(),
+        Some("https://alias.example.com")
+      );
+      assert_eq!(
+        address(Some("https://core.example.com"), Some(blank))
+          .as_deref(),
+        Some("https://core.example.com")
+      );
+      assert_eq!(address(Some(blank), None), None);
+      assert_eq!(address(None, Some(blank)), None);
+      assert_eq!(address(Some(blank), Some(blank)), None);
+    }
+    // Surrounding whitespace is not part of the address.
+    assert_eq!(
+      address(Some(" https://core.example.com\n"), None).as_deref(),
+      Some("https://core.example.com")
+    );
   }
 
   #[test]

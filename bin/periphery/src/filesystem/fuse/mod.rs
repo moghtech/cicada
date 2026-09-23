@@ -22,6 +22,9 @@ use crate::options::FilesystemMountOptions;
 mod fuser_impl;
 pub mod unmount;
 
+/// A file's mode when its node has no `perm` (Core's default).
+const DEFAULT_FILE_PERM: u16 = 0o644;
+
 pub struct FuseFs {
   /// Core requests over this mount's configured transport.
   api: crate::api::Api,
@@ -68,9 +71,137 @@ pub struct FuseFs {
 /// — measured after interpolation on interpolated mounts — without
 /// its contents, so they fetch nothing large and leave no audit
 /// record. Only `open` and `read` (and a truncate) fetch contents.
+///
+/// A handle also tracks the save it is part of. The kernel hands a
+/// save over in pieces — `open(O_TRUNC)`, one `write` per chunk, an
+/// `ftruncate` — and each piece reaches Core as its own write, none
+/// of them checkpointed: a partial file is no version worth
+/// restoring. The handle is marked `dirty` instead, and the save
+/// records its one checkpoint, of the final contents, when the
+/// handle is closed (see [FuseFs::take_save]).
+///
+/// And it holds back the end of a write that stops inside a
+/// multi-byte UTF-8 character ([HeldTail]): Core refuses contents
+/// that are not valid UTF-8, and the kernel splits a large write
+/// into chunks wherever the byte count falls, as buffered writers
+/// (stdio, Python's io) cut their own flushes.
 struct OpenFile {
   ino: u64,
   snapshot: Option<Arc<Snapshot>>,
+  /// The incomplete character the last write through this handle
+  /// ended with, reported written to the kernel but not sent yet.
+  held: Option<HeldTail>,
+  /// The contents changed through this handle since the last
+  /// checkpoint it recorded.
+  dirty: bool,
+  /// A `write` (or `ftruncate`) went through this handle since the
+  /// last checkpoint it recorded: the contents are no longer just
+  /// what `create` / `open(O_TRUNC)` left.
+  written: bool,
+  /// The handle created the file (`create`): its checkpoint is
+  /// the "Create file" one [CreateNode] records for a file
+  /// created with its contents.
+  ///
+  /// [CreateNode]: cicada_client::api::write::CreateNode
+  created: bool,
+}
+
+/// The 1 to 3 bytes a write ended with that start a multi-byte
+/// UTF-8 character, held back on the handle (see [OpenFile])
+/// because Core refuses a write leaving the contents invalid
+/// UTF-8. The kernel was told they are written: the next write
+/// through the handle picks them up when it continues right after
+/// them (the rest of the character), and anything else — another
+/// write, the close (`flush` / `release`), a truncate — sends them
+/// first, as they are, when Core refuses them only if they really
+/// are an incomplete character. A write over all of them, or a
+/// truncate cutting them off, drops them instead. A flush only
+/// tries ([FuseFs::flush_held]), and a failed write leaves them
+/// held as it found them. Meanwhile they count towards the size
+/// the mount reports and are served by reads (see
+/// [overlay_held]).
+///
+/// A write that starts inside a character without a held start
+/// (overwriting the middle of one in place) is still refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HeldTail {
+  /// The file offset of the first held byte.
+  offset: u64,
+  bytes: Vec<u8>,
+}
+
+impl HeldTail {
+  /// The offset right after the held bytes: where the write
+  /// continuing them starts.
+  fn end(&self) -> u64 {
+    self.offset + self.bytes.len() as u64
+  }
+}
+
+/// How many bytes at the end of `data` start a UTF-8 character
+/// they do not complete (0 to 3): what a write has to hold back
+/// for Core to accept the rest. 0 when `data` ends on a character
+/// boundary, or with bytes that are not UTF-8 at all (those are
+/// sent, and refused).
+fn incomplete_utf8_tail(data: &[u8]) -> usize {
+  // A character is at most 4 bytes: its start is one of the last
+  // 3 bytes, or it is complete.
+  for len in 1..=data.len().min(3) {
+    let tail = &data[data.len() - len..];
+    // Continuation bytes (10xxxxxx): the start is further back.
+    if tail[0] & 0xC0 == 0x80 {
+      continue;
+    }
+    return match std::str::from_utf8(tail) {
+      // Cut short of a valid character: `error_len` is None.
+      Err(e) if e.valid_up_to() == 0 && e.error_len().is_none() => {
+        len
+      }
+      _ => 0,
+    };
+  }
+  0
+}
+
+/// The bytes `[offset, offset + size)` of a file as the kernel was
+/// told it is: `contents` (Core's) with the `held` tails of its
+/// open handles written over them, a gap before one zero filled
+/// the way Core fills it.
+fn overlay_held(
+  contents: &[u8],
+  held: &[HeldTail],
+  offset: u64,
+  size: u32,
+) -> Vec<u8> {
+  let len = held
+    .iter()
+    .map(HeldTail::end)
+    .fold(contents.len() as u64, u64::max);
+  let start = offset.min(len);
+  let end = offset.saturating_add(size as u64).min(len);
+  let mut range = vec![0; (end - start) as usize];
+  let from_contents = end.min(contents.len() as u64);
+  if start < from_contents {
+    range[..(from_contents - start) as usize].copy_from_slice(
+      &contents[start as usize..from_contents as usize],
+    );
+  }
+  for tail in held {
+    for (pos, byte) in (tail.offset..).zip(&tail.bytes) {
+      if (start..end).contains(&pos) {
+        range[(pos - start) as usize] = *byte;
+      }
+    }
+  }
+  range
+}
+
+/// The save an open handle holds, taken off it by
+/// [FuseFs::take_save] to be checkpointed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingSave {
+  ino: u64,
+  created: bool,
 }
 
 /// An open handle's contents snapshot: the node's attributes and
@@ -98,7 +229,15 @@ impl Snapshot {
 
 impl FuseFs {
   const TTL: Duration = Duration::from_secs(10);
+  /// The unit of `st_blocks`, which is always 512 bytes.
   const BLOCK_SIZE: u64 = 512;
+  /// `st_blksize`, the preferred I/O size. Buffered writers size
+  /// their buffer by it (glibc stdio up to 8 KiB, Python's io
+  /// fully), and every buffer flush is a `write` reaching Core as
+  /// one request that re-encrypts the whole file, so it matches
+  /// the kernel's default FUSE write size (32 pages) rather than
+  /// the 512 byte block unit.
+  const IO_BLOCK_SIZE: u32 = 128 * 1024;
 
   pub fn mount(
     FilesystemMountOptions {
@@ -162,7 +301,7 @@ impl FuseFs {
         uid,
         gid,
         rdev: 0,
-        blksize: FuseFs::BLOCK_SIZE as u32,
+        blksize: FuseFs::IO_BLOCK_SIZE,
         flags: 0,
       }
     };
@@ -234,6 +373,15 @@ impl FuseFs {
     }
   }
 
+  /// The Cicada inode the kernel means by `ino`. The kernel always
+  /// addresses the mount root as inode 1, which is the Cicada
+  /// filesystem root only without `path=`: with one, the root is
+  /// that folder's inode. Every inode (or parent inode) the kernel
+  /// hands over goes through here.
+  fn resolve_ino(&self, ino: u64) -> u64 {
+    resolve_ino(self.root.ino.0, ino)
+  }
+
   fn node_to_file_attr(&self, node: &NodeEntity) -> fuser::FileAttr {
     node_to_file_attr(node, self.root.uid, self.root.gid)
   }
@@ -248,11 +396,16 @@ impl FuseFs {
   }
 
   /// Registers an open file, with its contents when they were
-  /// fetched (read-only opens), and returns the new handle.
+  /// fetched (read-only opens), and returns the new handle. A
+  /// handle that already changed the contents (`create`, an
+  /// `open(O_TRUNC)` that truncated) starts `dirty`, though not
+  /// `written`.
   fn open_handle(
     &self,
     ino: u64,
     node: Option<NodeEntity>,
+    dirty: bool,
+    created: bool,
   ) -> fuser::FileHandle {
     let fh = self.next_handle.fetch_add(1, Ordering::Relaxed);
     self.handles.lock().expect("handles lock poisoned").insert(
@@ -260,9 +413,82 @@ impl FuseFs {
       OpenFile {
         ino,
         snapshot: node.map(|node| Arc::new(self.snapshot(node))),
+        held: None,
+        dirty,
+        written: false,
+        created,
       },
     );
     fuser::FileHandle(fh)
+  }
+
+  /// Whether `fh` is an open handle (not the root's 0, not one
+  /// released already).
+  fn is_open(&self, fh: fuser::FileHandle) -> bool {
+    self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .contains_key(&fh.0)
+  }
+
+  /// Marks the save of an open handle as pending a checkpoint: its
+  /// contents were written through it. Unknown handles are left
+  /// alone.
+  fn mark_written(&self, fh: fuser::FileHandle) {
+    if let Some(open) = self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .get_mut(&fh.0)
+    {
+      open.dirty = true;
+      open.written = true;
+    }
+  }
+
+  /// Takes the pending save off an open handle, if its contents
+  /// changed since its last checkpoint. It is clean afterwards: a
+  /// later write marks it again.
+  ///
+  /// The release of the handle takes whatever is pending. A flush
+  /// (every `close` of a descriptor of it) takes it only once
+  /// something was written: a close before any write is typically
+  /// a shell redirect (`cmd > file`) closing its duplicate of the
+  /// descriptor after the open truncated the file and before the
+  /// command writes, and a checkpoint then would be of the emptied
+  /// file.
+  fn take_save(
+    &self,
+    fh: fuser::FileHandle,
+    flush: bool,
+  ) -> Option<PendingSave> {
+    let mut handles =
+      self.handles.lock().expect("handles lock poisoned");
+    let open = handles.get_mut(&fh.0)?;
+    if !open.dirty || (flush && !open.written) {
+      return None;
+    }
+    open.dirty = false;
+    open.written = false;
+    Some(PendingSave {
+      ino: open.ino,
+      created: std::mem::take(&mut open.created),
+    })
+  }
+
+  /// Puts back a save [Self::take_save] took whose checkpoint
+  /// failed, so the handle's release tries again.
+  fn restore_save(&self, fh: fuser::FileHandle, save: PendingSave) {
+    if let Some(open) = self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .get_mut(&fh.0)
+    {
+      open.dirty = true;
+      open.created |= save.created;
+    }
   }
 
   fn snapshot(&self, node: NodeEntity) -> Snapshot {
@@ -316,12 +542,114 @@ impl FuseFs {
     }
   }
 
+  /// Takes the tail held back on `fh` (see [HeldTail]), with the
+  /// inode of the handle.
+  fn take_held(
+    &self,
+    fh: fuser::FileHandle,
+  ) -> Option<(u64, HeldTail)> {
+    let mut handles =
+      self.handles.lock().expect("handles lock poisoned");
+    let open = handles.get_mut(&fh.0)?;
+    open.held.take().map(|held| (open.ino, held))
+  }
+
+  /// Holds `tail` back on `fh` until the write continuing it (see
+  /// [HeldTail]). Unknown handles are left alone: a write through
+  /// one never holds anything back.
+  fn hold(&self, fh: fuser::FileHandle, tail: HeldTail) {
+    if let Some(open) = self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .get_mut(&fh.0)
+    {
+      open.held = Some(tail);
+    }
+  }
+
+  /// Sends the tail held back on `fh` (see [HeldTail]) with `send`,
+  /// for a `flush`, which only tries: the tail stays held when
+  /// sending it fails. A flush comes with the close of every
+  /// descriptor of the handle, a duplicate's or a child process's
+  /// included, while another one may still be writing the rest of
+  /// the character. The release sends it for good.
+  fn flush_held(
+    &self,
+    fh: fuser::FileHandle,
+    send: impl FnOnce(u64, HeldTail) -> Result<(), fuser::Errno>,
+  ) -> Result<(), fuser::Errno> {
+    let Some((ino, held)) = self.take_held(fh) else {
+      return Ok(());
+    };
+    send(ino, held.clone()).inspect_err(|_| self.hold(fh, held))
+  }
+
+  /// Takes the tails every open handle of `ino` holds back, with
+  /// their handles: they are sent before a truncate.
+  fn take_held_of(
+    &self,
+    ino: u64,
+  ) -> Vec<(fuser::FileHandle, HeldTail)> {
+    self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .iter_mut()
+      .filter(|(_, open)| open.ino == ino)
+      .filter_map(|(fh, open)| {
+        open.held.take().map(|held| (fuser::FileHandle(*fh), held))
+      })
+      .collect()
+  }
+
+  /// The tails the open handles of `ino` hold back, for what the
+  /// mount reports of the file: its size and contents.
+  fn held_of(&self, ino: u64) -> Vec<HeldTail> {
+    self
+      .handles
+      .lock()
+      .expect("handles lock poisoned")
+      .values()
+      .filter(|open| open.ino == ino)
+      .filter_map(|open| open.held.clone())
+      .collect()
+  }
+
+  /// Sizes `attr` (a file's, as Core has it) by what the kernel was
+  /// told is written: the bytes held back on its open handles
+  /// included. Otherwise the kernel takes the smaller size for the
+  /// file's, and an `O_APPEND` write lands before the held bytes.
+  fn with_held_size(
+    &self,
+    mut attr: fuser::FileAttr,
+  ) -> fuser::FileAttr {
+    if let Some(end) =
+      self.held_of(attr.ino.0).iter().map(HeldTail::end).max()
+      && end > attr.size
+    {
+      attr.size = end;
+      attr.blocks = end.div_ceil(FuseFs::BLOCK_SIZE);
+    }
+    attr
+  }
+
   fn close_handle(&self, fh: fuser::FileHandle) {
     self
       .handles
       .lock()
       .expect("handles lock poisoned")
       .remove(&fh.0);
+  }
+}
+
+/// See [FuseFs::resolve_ino]: the kernel's root inode (1) is the
+/// mount's `root`, any other inode passes through.
+fn resolve_ino(root: u64, ino: u64) -> u64 {
+  if ino == fuser::INodeNo::ROOT.0 {
+    root
+  } else {
+    ino
   }
 }
 
@@ -383,9 +711,10 @@ fn file_attr(
     NodeKind::Folder => {
       (fuser::FileType::Directory, perm.unwrap_or(0o755))
     }
-    NodeKind::File => {
-      (fuser::FileType::RegularFile, perm.unwrap_or(0o644))
-    }
+    NodeKind::File => (
+      fuser::FileType::RegularFile,
+      perm.unwrap_or(DEFAULT_FILE_PERM),
+    ),
   };
   // Real mtime is load-bearing: the kernel invalidates cached pages
   // when it sees mtime change, so a constant mtime pins stale file
@@ -406,7 +735,317 @@ fn file_attr(
     uid,
     gid,
     rdev: 0,
-    blksize: FuseFs::BLOCK_SIZE as u32,
+    blksize: FuseFs::IO_BLOCK_SIZE,
     flags: 0,
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  /// A mount serving `root` as its root inode. No Core request is
+  /// made by the handle bookkeeping under test.
+  fn fuse_fs(root: u64) -> FuseFs {
+    let now = SystemTime::now();
+    FuseFs {
+      api: crate::api::Api::new(crate::options::Transport::Ws),
+      filesystem: FilesystemId("fs".into()),
+      root: fuser::FileAttr {
+        ino: fuser::INodeNo(root),
+        size: 0,
+        blocks: 0,
+        atime: now,
+        mtime: now,
+        ctime: now,
+        crtime: now,
+        kind: fuser::FileType::Directory,
+        perm: 0o755,
+        nlink: 2,
+        uid: 0,
+        gid: 0,
+        rdev: 0,
+        blksize: FuseFs::IO_BLOCK_SIZE,
+        flags: 0,
+      },
+      interpolated: false,
+      environments: Vec::new(),
+      allowed_uids: HashMap::new(),
+      generation: fuser::Generation(1),
+      ready: crate::ready::Token::new("test".into()),
+      handles: Mutex::new(HashMap::new()),
+      next_handle: AtomicU64::new(1),
+    }
+  }
+
+  #[test]
+  fn kernel_root_resolves_to_the_mount_root() {
+    // No path=: the kernel's root is the filesystem root.
+    let fs = fuse_fs(1);
+    assert_eq!(fs.resolve_ino(1), 1);
+    assert_eq!(fs.resolve_ino(7), 7);
+    // path=conf (inode 57): the kernel's root is the folder, and
+    // every other inode (the filesystem root included, which the
+    // kernel never hands over as such) passes through.
+    let fs = fuse_fs(57);
+    assert_eq!(fs.resolve_ino(1), 57);
+    assert_eq!(fs.resolve_ino(57), 57);
+    assert_eq!(fs.resolve_ino(7), 7);
+  }
+
+  #[test]
+  fn a_save_checkpoints_once_per_change() {
+    let fs = fuse_fs(1);
+    let flush = true;
+    let release = false;
+
+    // Opened for reading, or for writing without writing: no save.
+    let fh = fs.open_handle(5, None, false, false);
+    assert!(fs.is_open(fh));
+    assert_eq!(fs.take_save(fh, flush), None);
+    assert_eq!(fs.take_save(fh, release), None);
+
+    // Any number of writes: one save, taken once.
+    fs.mark_written(fh);
+    fs.mark_written(fh);
+    let save = PendingSave {
+      ino: 5,
+      created: false,
+    };
+    assert_eq!(fs.take_save(fh, flush), Some(save));
+    assert_eq!(fs.take_save(fh, flush), None);
+    assert_eq!(fs.take_save(fh, release), None);
+
+    // Written again after a flush: another save.
+    fs.mark_written(fh);
+    assert_eq!(fs.take_save(fh, flush), Some(save));
+
+    // A failed checkpoint is put back for the release.
+    fs.restore_save(fh, save);
+    assert_eq!(fs.take_save(fh, release), Some(save));
+
+    fs.close_handle(fh);
+    assert!(!fs.is_open(fh));
+    fs.mark_written(fh);
+    assert_eq!(fs.take_save(fh, release), None);
+  }
+
+  #[test]
+  fn a_truncating_open_saves_on_the_close_after_its_writes() {
+    let fs = fuse_fs(1);
+    let flush = true;
+    let release = false;
+    let save = PendingSave {
+      ino: 5,
+      created: false,
+    };
+
+    // `printf x > file`: the shell opens with O_TRUNC (the open
+    // truncates), closes its duplicate of the descriptor, then the
+    // command writes and exits. Only the last close checkpoints,
+    // the written contents.
+    let fh = fs.open_handle(5, None, true, false);
+    assert_eq!(fs.take_save(fh, flush), None);
+    fs.mark_written(fh);
+    assert_eq!(fs.take_save(fh, flush), Some(save));
+    assert_eq!(fs.take_save(fh, release), None);
+
+    // `: > file`: truncated, never written, the release records
+    // the emptied file.
+    let fh = fs.open_handle(5, None, true, false);
+    assert_eq!(fs.take_save(fh, flush), None);
+    assert_eq!(fs.take_save(fh, flush), None);
+    assert_eq!(fs.take_save(fh, release), Some(save));
+  }
+
+  #[test]
+  fn a_created_file_starts_its_save() {
+    let fs = fuse_fs(1);
+    let flush = true;
+    let release = false;
+    // `create` changed the contents already: closed without a
+    // write, the release still checkpoints it, as "Create file".
+    let fh = fs.open_handle(9, None, true, true);
+    let created = PendingSave {
+      ino: 9,
+      created: true,
+    };
+    assert_eq!(fs.take_save(fh, flush), None);
+    assert_eq!(fs.take_save(fh, release), Some(created));
+    fs.restore_save(fh, created);
+    assert_eq!(fs.take_save(fh, release), Some(created));
+    // Only its first checkpoint is the creation.
+    fs.mark_written(fh);
+    assert_eq!(
+      fs.take_save(fh, flush),
+      Some(PendingSave {
+        ino: 9,
+        created: false,
+      })
+    );
+
+    // Created and written: the flush records the creation.
+    let fh = fs.open_handle(10, None, true, true);
+    fs.mark_written(fh);
+    assert_eq!(
+      fs.take_save(fh, flush),
+      Some(PendingSave {
+        ino: 10,
+        created: true,
+      })
+    );
+    // Other handles are untouched.
+    let other = fs.open_handle(9, None, false, false);
+    assert_eq!(fs.take_save(other, release), None);
+  }
+
+  #[test]
+  fn incomplete_utf8_tails_are_found() {
+    let e_acute = "é".as_bytes(); // 2 bytes
+    let euro = "€".as_bytes(); // 3 bytes
+    let crab = "🦀".as_bytes(); // 4 bytes
+    // Ending on a character boundary.
+    assert_eq!(incomplete_utf8_tail(b""), 0);
+    assert_eq!(incomplete_utf8_tail(b"abc"), 0);
+    assert_eq!(incomplete_utf8_tail(e_acute), 0);
+    assert_eq!(incomplete_utf8_tail(euro), 0);
+    assert_eq!(incomplete_utf8_tail(crab), 0);
+    assert_eq!(incomplete_utf8_tail("a🦀".as_bytes()), 0);
+    // Cut inside a character: its start.
+    assert_eq!(incomplete_utf8_tail(&e_acute[..1]), 1);
+    assert_eq!(incomplete_utf8_tail(&euro[..1]), 1);
+    assert_eq!(incomplete_utf8_tail(&euro[..2]), 2);
+    assert_eq!(incomplete_utf8_tail(&crab[..1]), 1);
+    assert_eq!(incomplete_utf8_tail(&crab[..2]), 2);
+    assert_eq!(incomplete_utf8_tail(&crab[..3]), 3);
+    let cut = [b"abc".as_slice(), &crab[..3]].concat();
+    assert_eq!(incomplete_utf8_tail(&cut), 3);
+    // Not UTF-8 at all (a stray continuation byte, an impossible
+    // start, a start followed by ASCII): nothing held, sent to be
+    // refused.
+    assert_eq!(incomplete_utf8_tail(b"\xA9"), 0);
+    assert_eq!(incomplete_utf8_tail(b"a\xFF"), 0);
+    assert_eq!(incomplete_utf8_tail(b"\xC0"), 0);
+    assert_eq!(incomplete_utf8_tail(b"\xE2a"), 0);
+    assert_eq!(incomplete_utf8_tail(b"\xA9\xA9\xA9"), 0);
+  }
+
+  #[test]
+  fn reads_include_held_bytes() {
+    let held = |offset: u64, bytes: &[u8]| HeldTail {
+      offset,
+      bytes: bytes.to_vec(),
+    };
+    // Core has "caf", the first byte of `é` is held at 3.
+    let tails = [held(3, b"\xC3")];
+    assert_eq!(overlay_held(b"caf", &tails, 0, 100), b"caf\xC3");
+    assert_eq!(overlay_held(b"caf", &tails, 2, 1), b"f");
+    assert_eq!(overlay_held(b"caf", &tails, 3, 10), b"\xC3");
+    assert_eq!(overlay_held(b"caf", &tails, 4, 10), b"");
+    assert_eq!(overlay_held(b"caf", &tails, 99, 10), b"");
+    // Held over existing contents, and past the end (zero filled
+    // up to it, as Core fills a write past the end).
+    assert_eq!(
+      overlay_held(b"abcdef", &[held(1, b"\xE2\x82")], 0, 6),
+      b"a\xE2\x82def"
+    );
+    assert_eq!(
+      overlay_held(b"ab", &[held(4, b"\xC3")], 0, 10),
+      b"ab\0\0\xC3"
+    );
+    // Nothing held: the plain range.
+    assert_eq!(overlay_held(b"hello", &[], 1, 3), b"ell");
+  }
+
+  #[test]
+  fn held_bytes_are_per_handle_and_size_the_file() {
+    let fs = fuse_fs(1);
+    let tail = HeldTail {
+      offset: 10,
+      bytes: vec![0xC3],
+    };
+    let fh = fs.open_handle(5, None, false, false);
+    let other = fs.open_handle(5, None, false, false);
+    let elsewhere = fs.open_handle(6, None, false, false);
+    assert_eq!(fs.take_held(fh), None);
+
+    fs.hold(fh, tail.clone());
+    assert_eq!(fs.held_of(5), vec![tail.clone()]);
+    assert!(fs.held_of(6).is_empty());
+    // The file is as long as the kernel was told: past Core's 10
+    // bytes by the held one, never shorter than Core's.
+    let attr = |ino: u64, size: u64| {
+      file_attr(
+        ino,
+        NodeKind::File,
+        None,
+        size,
+        Default::default(),
+        Default::default(),
+        0,
+        0,
+      )
+    };
+    let sized = fs.with_held_size(attr(5, 10));
+    assert_eq!((sized.size, sized.blocks), (11, 1));
+    assert_eq!(fs.with_held_size(attr(5, 20)).size, 20);
+    assert_eq!(fs.with_held_size(attr(6, 10)).size, 10);
+
+    // Taken once, with the handle's inode.
+    assert_eq!(fs.take_held(fh), Some((5, tail.clone())));
+    assert_eq!(fs.take_held(fh), None);
+    assert_eq!(fs.with_held_size(attr(5, 10)).size, 10);
+
+    // A truncate takes what every handle of the file holds.
+    fs.hold(fh, tail.clone());
+    fs.hold(other, tail.clone());
+    fs.hold(elsewhere, tail.clone());
+    let mut taken = fs.take_held_of(5);
+    taken.sort_by_key(|(fh, _)| fh.0);
+    assert_eq!(
+      taken,
+      vec![(fh, tail.clone()), (other, tail.clone())]
+    );
+    assert!(fs.held_of(5).is_empty());
+    assert_eq!(fs.held_of(6), vec![tail.clone()]);
+
+    // Released handles hold nothing, and hold nothing more.
+    fs.close_handle(elsewhere);
+    assert!(fs.held_of(6).is_empty());
+    fs.hold(elsewhere, tail);
+    assert!(fs.held_of(6).is_empty());
+  }
+
+  /// A flush may come from a descriptor closed while another one of
+  /// the same handle still writes (a child process's copy): a tail
+  /// Core refuses then stays held for the write continuing it,
+  /// rather than being lost and failing that write.
+  #[test]
+  fn a_refused_flush_keeps_the_held_tail() {
+    let fs = fuse_fs(1);
+    let tail = HeldTail {
+      offset: 3,
+      bytes: vec![0xC3],
+    };
+    let fh = fs.open_handle(5, None, false, false);
+    // Nothing held: nothing sent.
+    assert_eq!(
+      fs.flush_held(fh, |_, _| panic!("nothing to send")),
+      Ok(())
+    );
+
+    fs.hold(fh, tail.clone());
+    assert_eq!(
+      fs.flush_held(fh, |ino, sent| {
+        assert_eq!((ino, &sent), (5, &tail));
+        Err(fuser::Errno::EIO)
+      }),
+      Err(fuser::Errno::EIO)
+    );
+    assert_eq!(fs.held_of(5), vec![tail.clone()]);
+
+    // Sent: no longer held.
+    assert_eq!(fs.flush_held(fh, |_, _| Ok(())), Ok(()));
+    assert!(fs.held_of(5).is_empty());
   }
 }

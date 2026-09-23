@@ -250,16 +250,22 @@ fn validate_relative_mount(mount: &str) -> anyhow::Result<&Path> {
 /// write, but it decides where this device writes files, so a name
 /// from an older Core (or one edited straight in the database) is
 /// checked here as well: `../../root/.ssh` would otherwise point a
-/// mount (with `rw=true`, a two way one) anywhere on the host.
+/// mount (with `rw=true`, a two way one) anywhere on the host. The
+/// name is one entry of the mount root, so it follows the rule of
+/// any entry a mount writes ([is_plain_file_name]), the length
+/// included: Core does not limit it, but a longer entry cannot be
+/// created. Only checked where the name places the mount: an
+/// absolute `mount=` does not use it.
+///
+/// [is_plain_file_name]: crate::filesystem::is_plain_file_name
 fn validate_filesystem_name(name: &str) -> anyhow::Result<&Path> {
-  let path = Path::new(name);
-  let mut components = path.components();
-  match (components.next(), components.next()) {
-    (Some(Component::Normal(_)), None) => Ok(path),
-    _ => Err(anyhow!(
-      "Invalid filesystem name {name:?} | it is mounted at <default_mount_root>/<name>, which requires a single plain path component | rename the filesystem in Cicada, or give the mount an absolute mount="
-    )),
+  if crate::filesystem::is_plain_file_name(name) {
+    return Ok(Path::new(name));
   }
+  Err(anyhow!(
+    "Invalid filesystem name {name:?} | it is mounted at <default_mount_root>/<name>, which requires a single plain path component (not empty, not '.' or '..', no '/' or NUL, at most {} bytes) | rename the filesystem in Cicada, or give the mount an absolute mount=",
+    crate::filesystem::NAME_MAX
+  ))
 }
 
 /// A configured environment item (an id like `env_01...`, or a
@@ -268,23 +274,22 @@ fn validate_filesystem_name(name: &str) -> anyhow::Result<&Path> {
 /// Core verbatim; only when it decides where this device writes
 /// files is it checked here, segment by segment: `..` or an empty
 /// segment would otherwise place the file outside its directory
-/// under the mount root. Core enforces the same leaf name rule
-/// (not empty, not `.` / `..`, no `/` or NUL) on environment
-/// names, so a valid path always passes.
+/// under the mount root. Unlike a filesystem name, the item may
+/// hold several segments (the `/` of an environment path nests its
+/// directories), so each segment between the `/`s follows the
+/// entry rule of [is_plain_file_name]. Core enforces the same leaf
+/// name rule (not empty, not `.` / `..`, no `/` or NUL) on
+/// environment names, so a valid path always passes.
+///
+/// [is_plain_file_name]: crate::filesystem::is_plain_file_name
 fn environment_path(item: &str) -> anyhow::Result<PathBuf> {
-  let invalid = || {
-    anyhow!(
-      "Invalid environment {item:?} | it is mounted under <default_mount_root>/{item}, so every segment of the path must be a plain name (not empty, not '.' or '..', no NUL) | set an explicit mount= on this spec to place it elsewhere"
-    )
-  };
   let mut path = PathBuf::new();
   for segment in item.split('/') {
-    if segment.is_empty()
-      || segment == "."
-      || segment == ".."
-      || segment.contains('\0')
-    {
-      return Err(invalid());
+    if !crate::filesystem::is_plain_file_name(segment) {
+      return Err(anyhow!(
+        "Invalid environment {item:?} | it is mounted under <default_mount_root>/{item}, so every segment of the path must be a plain name (not empty, not '.' or '..', no NUL, at most {} bytes) | set an explicit mount= on this spec to place it elsewhere",
+        crate::filesystem::NAME_MAX
+      ));
     }
     path.push(segment);
   }
@@ -485,15 +490,21 @@ impl FilesystemMountOptions {
     // Relative mountpoints resolve under the filesystem's own
     // directory in the mount root. Without a mountpoint, a remote
     // path is placed there under its own name, so eg. `path=a/b.yaml`
-    // ends up at `$root/$name/b.yaml`.
+    // ends up at `$root/$name/b.yaml`. An absolute mountpoint owes
+    // nothing to the name, which is then not checked.
     let root = &periphery_config().default_mount_root;
-    let base = root.join(validate_filesystem_name(&filesystem.name)?);
+    let base = || -> anyhow::Result<PathBuf> {
+      Ok(root.join(validate_filesystem_name(&filesystem.name)?))
+    };
     let mountpoint = match kv_map.get("mount").or(kv_map.get("local"))
     {
-      Some(mount) => base.join(validate_relative_mount(mount)?),
+      Some(mount) => match validate_relative_mount(mount)? {
+        mount if mount.is_absolute() => mount.to_path_buf(),
+        mount => base()?.join(mount),
+      },
       None => match path.as_ref().and_then(|path| path.file_name()) {
-        Some(name) => base.join(name),
-        None => base,
+        Some(name) => base()?.join(name),
+        None => base()?,
       },
     };
     validate_mountpoint(&mountpoint, root)?;
@@ -972,7 +983,11 @@ mod tests {
   /// straight into the database) must not move the mount there.
   #[test]
   fn rejects_filesystem_names_that_are_not_one_component() {
-    for name in ["../evil", "sub/dir", ".", "..", "", "/abs", "/"] {
+    let long = "x".repeat(crate::filesystem::NAME_MAX + 1);
+    for name in [
+      "../evil", "sub/dir", ".", "..", "", "/abs", "/", "app/",
+      "app/.", "a\0b", &long,
+    ] {
       let filesystems = filesystems_named(name);
       // Addressed by id, so it is the name itself that fails.
       let err = FilesystemMountOptions::parse("id-1", &filesystems)
@@ -980,6 +995,26 @@ mod tests {
       assert!(
         err.to_string().contains("Invalid filesystem name"),
         "name {name:?}: {err}"
+      );
+      // As does a relative mount=, which resolves below it.
+      let err =
+        FilesystemMountOptions::parse("id-1|mount=sub", &filesystems)
+          .unwrap_err();
+      assert!(
+        err.to_string().contains("Invalid filesystem name"),
+        "name {name:?}: {err}"
+      );
+      // An absolute mount= does not use the name: what the error
+      // advises works.
+      assert_eq!(
+        FilesystemMountOptions::parse(
+          "id-1|mount=/srv/app",
+          &filesystems
+        )
+        .unwrap()
+        .local_mountpoint,
+        PathBuf::from("/srv/app"),
+        "name {name:?}"
       );
     }
     // A plain name is fine, and still mounts under the root.
@@ -1272,7 +1307,11 @@ mod tests {
   /// `mount=` the item only reaches Core, which refuses it there.
   #[test]
   fn rejects_environment_items_that_escape_the_root() {
-    for item in ["../x", "a/../b", "a//b", "./a", "a/.", "a\0b"] {
+    let long =
+      format!("a/{}", "x".repeat(crate::filesystem::NAME_MAX + 1));
+    for item in
+      ["../x", "a/../b", "a//b", "./a", "a/.", "a\0b", "a/", &long]
+    {
       let err = EnvironmentMountOptions::parse(item).unwrap_err();
       assert!(
         err.to_string().contains(&format!("{item:?}")),

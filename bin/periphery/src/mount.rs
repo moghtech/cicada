@@ -80,17 +80,18 @@ impl Mount {
   /// Mounts and blocks until unmounted (fuse) or shutdown
   /// (tmpfs, environment files). The token is marked ready on the
   /// first successful sync (tmpfs, environment files) or once the
-  /// fuse session is being served.
+  /// fuse session is being served. `pending`: see [run_sync_loop].
   fn run(
     &self,
     ready: &'static crate::ready::Token,
+    pending: &mut SyncChanges,
   ) -> anyhow::Result<()> {
     match self {
       Mount::Filesystem(options) => {
-        crate::filesystem::mount((*options).clone(), ready)
+        crate::filesystem::mount((*options).clone(), ready, pending)
       }
       Mount::Environment(options) => {
-        crate::environment::mount(options, ready)
+        crate::environment::mount(options, ready, pending)
       }
     }
   }
@@ -110,15 +111,22 @@ pub struct SyncLabel<'a> {
 /// Drives one mount's sync loop until shutdown: sync, then sleep
 /// until a pushed change event (debounced into one sync) or the
 /// reconcile interval. Shared by tmpfs filesystem mounts and
-/// environment file mounts, see [SyncLabel]. `sync` reports what it
-/// changed on disk, which decides whether the change hooks are
-/// notified (see [SyncChanges::fires]); `on_synced` runs after
-/// every successful sync, the first of which also reports ready.
+/// environment file mounts, see [SyncLabel]. `sync` records what it
+/// changed on disk into the changes it is given, as it goes;
+/// whether the change hooks are notified is decided once a pass
+/// succeeds (see [after_pass]). `on_synced` runs after every
+/// successful sync, the first of which also reports ready.
+///
+/// `pending` holds the changes not reported yet: a failed pass
+/// keeps what it did there, for the next successful one to report.
+/// The caller keeps it across remount attempts, so a first sync
+/// that fails part way hands its writes to the retry.
 ///
 /// Fails out only while the FIRST sync has not succeeded: until
 /// then the target may be missing or empty, so the caller's
 /// backoff loop handles the error instead of exposing the target
 /// for a full sync interval.
+#[allow(clippy::too_many_arguments)]
 pub fn run_sync_loop(
   SyncLabel {
     desc,
@@ -130,7 +138,8 @@ pub fn run_sync_loop(
   sync_interval: Duration,
   trigger: &crate::ws::MountTrigger,
   ready: &crate::ready::Token,
-  mut sync: impl FnMut() -> anyhow::Result<SyncChanges>,
+  pending: &mut SyncChanges,
+  mut sync: impl FnMut(&mut SyncChanges) -> anyhow::Result<()>,
   mut on_synced: impl FnMut(),
 ) -> anyhow::Result<()> {
   let mut synced = false;
@@ -160,64 +169,77 @@ pub fn run_sync_loop(
         otel.status_code = tracing::field::Empty,
         otel.status_description = tracing::field::Empty,
       );
-      let result = span.in_scope(&mut sync);
-      match &result {
-        Ok(changes) => span.record("changed", changes.changed()),
-        Err(e) => {
-          // The exporter maps these onto the span status. The
-          // description last: it carries the error status too, and
-          // recording the code afterwards would blank it again.
-          span.record("otel.status_code", "ERROR");
-          span.record(
-            "otel.status_description",
-            format!("{e:#}").as_str(),
-          )
-        }
-      };
+      let before = pending.changed();
+      let result = span.in_scope(|| sync(pending));
+      // What this pass changed, failed or not.
+      span.record("changed", pending.changed() - before);
+      if let Err(e) = &result {
+        // The exporter maps these onto the span status. The
+        // description last: it carries the error status too, and
+        // recording the code afterwards would blank it again.
+        span.record("otel.status_code", "ERROR");
+        span.record(
+          "otel.status_description",
+          format!("{e:#}").as_str(),
+        );
+      }
       result
     };
 
     // A failure while connected retries soon rather than leaving
     // the target stale for the full reconcile interval; a
     // disconnection instead waits for the reconnect wake.
-    let mut retry_soon = false;
-    match result {
-      Err(e) => {
-        if !synced {
-          return Err(e);
-        }
-        if crate::api::core_unreachable(&e) {
-          // Not a mount failure: the target keeps serving the last
-          // synced contents; the reconnect wakes the trigger.
-          debug!(
-            "{desc}: Core is unreachable, serving the last synced contents"
-          );
-          // No reconnect wake will come over http: poll again soon.
-          retry_soon = transport == crate::options::Transport::Http;
-        } else {
-          error!("{desc}: Failed to sync | {e:#}");
-          retry_soon = true;
-        }
+    let retry_soon = match after_pass(
+      &mut synced,
+      pending,
+      result,
+      transport,
+      crate::should_shutdown(),
+    )? {
+      Pass::Failed {
+        unreachable: true,
+        retry_soon,
+        ..
+      } => {
+        // Not a mount failure: the target keeps serving the last
+        // synced contents; the reconnect wakes the trigger (or, over
+        // http, the retry polls again soon).
+        debug!(
+          "{desc}: Core is unreachable, serving the last synced contents"
+        );
+        retry_soon
       }
-      Ok(changes) => {
-        let first = !synced;
-        synced = true;
+      Pass::Failed {
+        error, retry_soon, ..
+      } => {
+        error!("{desc}: Failed to sync | {error:#}");
+        retry_soon
+      }
+      Pass::Synced {
+        changes,
+        first,
+        notify,
+      } => {
         ready.ready();
         // Outside the pass's span on purpose: a hook run is
         // coalesced over several mounts and has no single parent.
-        if changes.fires(first) && !crate::should_shutdown() {
+        if notify {
           debug!(
             "{desc}: contents changed ({changes}), notifying the change hooks"
           );
           crate::hooks::changed(mount);
-        } else if changes.changed() > 0 && !crate::should_shutdown() {
+        } else if first
+          && changes.changed() > 0
+          && !crate::should_shutdown()
+        {
           debug!(
             "{desc}: first sync changed a cleared or fresh target ({changes}), not notifying the change hooks"
           );
         }
         on_synced();
+        false
       }
-    }
+    };
 
     let max_wait = if retry_soon {
       crate::ws::SYNC_ERROR_RETRY.min(sync_interval)
@@ -238,6 +260,69 @@ pub fn run_sync_loop(
     };
   }
   Ok(())
+}
+
+/// How a sync pass went, as [run_sync_loop] acts on it.
+#[derive(Debug)]
+enum Pass {
+  /// Synced. `changes` are the ones reported by this pass (its own
+  /// and those failed passes left pending), `first` whether it was
+  /// the mount's first successful sync, `notify` whether the
+  /// change hooks are told.
+  Synced {
+    changes: SyncChanges,
+    first: bool,
+    notify: bool,
+  },
+  /// Failed after the first success: the loop keeps going, the
+  /// changes stay pending. `unreachable`: Core could not be
+  /// reached. `retry_soon`: sync again after the short error wait,
+  /// rather than the full interval.
+  Failed {
+    error: anyhow::Error,
+    unreachable: bool,
+    retry_soon: bool,
+  },
+}
+
+/// Books a pass's result: `synced` becomes true on the first
+/// success, `pending` is taken for the report on a success and kept
+/// on a failure. An error before the first success is returned, for
+/// the caller's backoff. On a success, the hooks are notified when
+/// [SyncChanges::fires] (the first-sync rule) and the process is
+/// not shutting down. After a failure a retry comes soon, except
+/// when Core is unreachable over the websocket, whose reconnect
+/// wakes the loop instead.
+fn after_pass(
+  synced: &mut bool,
+  pending: &mut SyncChanges,
+  result: anyhow::Result<()>,
+  transport: crate::options::Transport,
+  shutting_down: bool,
+) -> anyhow::Result<Pass> {
+  match result {
+    Err(e) if !*synced => Err(e),
+    Err(error) => {
+      let unreachable = crate::api::core_unreachable(&error);
+      Ok(Pass::Failed {
+        retry_soon: !unreachable
+          || transport == crate::options::Transport::Http,
+        unreachable,
+        error,
+      })
+    }
+    Ok(()) => {
+      let first = !*synced;
+      *synced = true;
+      let changes = std::mem::take(pending);
+      let notify = changes.fires(first) && !shutting_down;
+      Ok(Pass::Synced {
+        changes,
+        first,
+        notify,
+      })
+    }
+  }
 }
 
 /// Creates the default mount root if missing and applies the
@@ -668,6 +753,9 @@ pub async fn mounts() -> anyhow::Result<()> {
     handles.push(tokio::task::spawn_blocking(move || {
       let label = mount.label();
       let mut backoff = INITIAL_BACKOFF;
+      // What failed attempts changed on disk, for the attempt that
+      // syncs to report (see run_sync_loop).
+      let mut pending = SyncChanges::default();
       loop {
         let mounted_at = Instant::now();
 
@@ -676,7 +764,7 @@ pub async fn mounts() -> anyhow::Result<()> {
         // rides out disconnections itself) is retried as soon as the
         // supervisor reconnects, not after the full backoff.
         let mut wait_for_link = false;
-        if let Err(e) = mount.run(ready) {
+        if let Err(e) = mount.run(ready, &mut pending) {
           if e
             .downcast_ref::<crate::filesystem::Unrecoverable>()
             .is_some()
@@ -774,6 +862,179 @@ pub fn clear_all() {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  use crate::{
+    filesystem::tmpfs::sync::WriteOutcome, options::Transport,
+  };
+
+  /// [after_pass] of `result`, expecting a pass the loop goes on
+  /// from.
+  fn pass(
+    synced: &mut bool,
+    pending: &mut SyncChanges,
+    result: anyhow::Result<()>,
+    transport: Transport,
+    shutting_down: bool,
+  ) -> Pass {
+    after_pass(synced, pending, result, transport, shutting_down)
+      .unwrap()
+  }
+
+  fn created(pending: &mut SyncChanges, path: &str) {
+    pending.record(Path::new(path), WriteOutcome::Created, 1);
+  }
+
+  #[test]
+  fn the_first_sync_rule_decides_the_hooks() {
+    let (mut synced, mut pending) = (false, SyncChanges::default());
+
+    // Before the first success, an error goes to the caller's
+    // backoff, and what the pass did stays pending for the retry.
+    created(&mut pending, "a");
+    let err = after_pass(
+      &mut synced,
+      &mut pending,
+      Err(anyhow::anyhow!("boom")),
+      Transport::Ws,
+      false,
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "boom");
+    assert!(!synced);
+    assert_eq!(pending.written, 1);
+
+    // The first success filled a fresh target: not a change the
+    // applications missed.
+    created(&mut pending, "b");
+    let Pass::Synced {
+      changes,
+      first: true,
+      notify: false,
+    } = pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false)
+    else {
+      panic!("the first sync of a fresh target notified");
+    };
+    assert_eq!(changes.written, 2);
+    assert!(synced);
+    assert_eq!(pending, SyncChanges::default());
+
+    // Later passes: a change notifies, nothing changed does not.
+    pending.record(
+      Path::new("a"),
+      WriteOutcome::Replaced {
+        previous_empty: false,
+      },
+      1,
+    );
+    assert!(matches!(
+      pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false),
+      Pass::Synced {
+        first: false,
+        notify: true,
+        ..
+      }
+    ));
+    assert!(matches!(
+      pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false),
+      Pass::Synced { notify: false, .. }
+    ));
+
+    // Never while shutting down.
+    created(&mut pending, "c");
+    assert!(matches!(
+      pass(&mut synced, &mut pending, Ok(()), Transport::Ws, true),
+      Pass::Synced { notify: false, .. }
+    ));
+  }
+
+  #[test]
+  fn a_first_sync_over_held_contents_notifies() {
+    let (mut synced, mut pending) = (false, SyncChanges::default());
+    // clear=false: the target kept contents, one file differs.
+    pending.record(Path::new("kept"), WriteOutcome::Unchanged, 3);
+    created(&mut pending, "new");
+    assert!(matches!(
+      pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false),
+      Pass::Synced {
+        first: true,
+        notify: true,
+        ..
+      }
+    ));
+  }
+
+  /// A pass that failed after changing the target (a rename done,
+  /// then the prune failed) keeps its changes: the next pass,
+  /// changing nothing itself, reports them.
+  #[test]
+  fn changes_of_a_failed_pass_are_reported_by_the_next() {
+    let (mut synced, mut pending) = (false, SyncChanges::default());
+    pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false);
+
+    pending.moved(1);
+    let Pass::Failed {
+      unreachable: false,
+      retry_soon: true,
+      ..
+    } = pass(
+      &mut synced,
+      &mut pending,
+      Err(anyhow::anyhow!("prune failed")),
+      Transport::Ws,
+      false,
+    )
+    else {
+      panic!("a failure after the first sync did not retry soon");
+    };
+    assert_eq!(pending.moved, 1);
+    let Pass::Synced {
+      changes,
+      notify: true,
+      ..
+    } = pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false)
+    else {
+      panic!("the failed pass's rename was lost");
+    };
+    assert_eq!(changes.moved, 1);
+  }
+
+  /// Core unreachable after the first sync: the reconnect wakes a
+  /// websocket mount, an http mount polls again soon.
+  #[test]
+  fn an_unreachable_core_waits_for_the_reconnect_over_ws() {
+    let (mut synced, mut pending) = (false, SyncChanges::default());
+    pass(&mut synced, &mut pending, Ok(()), Transport::Ws, false);
+    let disconnected =
+      || Err(anyhow::Error::new(cicada_client::ws::WsDisconnected));
+    assert!(matches!(
+      pass(
+        &mut synced,
+        &mut pending,
+        disconnected(),
+        Transport::Ws,
+        false
+      ),
+      Pass::Failed {
+        unreachable: true,
+        retry_soon: false,
+        ..
+      }
+    ));
+    assert!(matches!(
+      pass(
+        &mut synced,
+        &mut pending,
+        disconnected(),
+        Transport::Http,
+        false
+      ),
+      Pass::Failed {
+        unreachable: true,
+        retry_soon: true,
+        ..
+      }
+    ));
+  }
 
   #[test]
   fn default_mode_keeps_existing_traversal_bits_only() {

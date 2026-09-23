@@ -19,23 +19,29 @@ use cicada_client::entities::node::{NodeId, NodeKind};
 
 use super::{
   BASE_FILE_SUFFIX, Node, Remote, RemoteNode, RemoteTree,
-  fs::{Dir, is_symlink_error},
+  fs::{Dir, hidden_name, is_symlink_error},
 };
-use crate::options::FilesystemMountOptions;
+use crate::{filesystem::NAME_MAX, options::FilesystemMountOptions};
+
+/// Appended to the base file's name for the temp file it is
+/// written to before the rename into place (see [save_base]).
+const BASE_TMP_SUFFIX: &str = ".tmp";
 
 /// Where the base snapshot is persisted: inside the mount for a
 /// directory target (`<mount>/.cicada-base`), next to the file for a
-/// file target (`<parent>/.<name>.cicada-base`).
+/// file target (`<parent>/.<name>.cicada-base`, shortened for a
+/// long name so it and its temp file still fit NAME_MAX, see
+/// [hidden_name]).
 pub fn base_file_path(mountpoint: &Path) -> Option<PathBuf> {
   if mountpoint.is_dir() {
     return Some(mountpoint.join(BASE_FILE_SUFFIX));
   }
   let name = mountpoint.file_name()?.to_string_lossy();
-  Some(
-    mountpoint
-      .parent()?
-      .join(format!(".{name}{BASE_FILE_SUFFIX}")),
-  )
+  Some(mountpoint.parent()?.join(hidden_name(
+    std::ffi::OsStr::new(&*name),
+    BASE_FILE_SUFFIX,
+    NAME_MAX - BASE_TMP_SUFFIX.len(),
+  )))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -110,7 +116,7 @@ pub(super) fn save_base(
   // be pushed after a crash between write and rename, nor wake the
   // local change watcher after every sync.
   let mut tmp = OsString::from(name);
-  tmp.push(".tmp");
+  tmp.push(BASE_TMP_SUFFIX);
   // Private from creation (never 0644 in between), and never
   // through a symlink the mount user may have planted at the name.
   let mut file = match dir.create_new(&tmp, 0o600) {
@@ -253,6 +259,7 @@ fn from_persisted(
         data: Vec::new(),
         digest,
       },
+      unfetched: false,
     },
   ))
 }
@@ -418,6 +425,39 @@ mod tests {
         .is_file()
     );
     assert_eq!(std::fs::read(root.join("elsewhere")).unwrap(), b"{}");
+
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
+  #[test]
+  fn long_file_targets_persist_their_base() {
+    let root = temp_root("persist-long");
+    // A single file target named up to NAME_MAX: its base file and
+    // the base's temp file are decorated names of it, which must
+    // still fit.
+    let target = root.join("t".repeat(NAME_MAX));
+    let mut options = options(target.clone());
+    options.clear_on_shutdown = false;
+    let path = base_file_path(&target).unwrap();
+    assert_eq!(path.parent(), Some(root.as_path()));
+    let name = path.file_name().unwrap();
+    assert!(name.len() + BASE_TMP_SUFFIX.len() <= NAME_MAX);
+    assert!(super::super::is_base_file(name));
+
+    save_base(&options, &Remote::File(remote(file(0o644, "v1"), 2)))
+      .unwrap();
+    assert!(path.is_file());
+    let Some(Remote::File(base)) = load_base(&options) else {
+      panic!("expected a file base");
+    };
+    assert_eq!(base.id.0, "id-2");
+    assert!(base.node.same(&file(0o644, "v1")));
+
+    // A name with room keeps the plain decoration.
+    assert_eq!(
+      base_file_path(&root.join("config.yaml")).unwrap(),
+      root.join(".config.yaml.cicada-base")
+    );
 
     std::fs::remove_dir_all(&root).unwrap();
   }

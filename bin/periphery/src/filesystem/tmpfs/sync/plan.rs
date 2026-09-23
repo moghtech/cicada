@@ -146,6 +146,13 @@ pub(super) fn plan(
     let b = base.get(&rel).map(|b| &b.node);
     let l = local.get(&rel);
     let r = remote.nodes.get(&rel);
+    if r.is_some_and(|r| r.unfetched) {
+      // Cicada's contents are unknown (see RemoteNode::unfetched):
+      // a local change there would overwrite whatever they are,
+      // never weighed against them. It waits, still a change
+      // against the kept base, until they can be fetched.
+      continue;
+    }
     let r_node = r.map(|r| &r.node);
 
     if same_opt(l, b) {
@@ -246,7 +253,7 @@ pub(super) fn plan_file(
 #[cfg(test)]
 mod tests {
   use super::{
-    super::test_support::{file, folder, remote},
+    super::test_support::{file, folder, remote, unfetched},
     *,
   };
 
@@ -361,5 +368,42 @@ mod tests {
       ]),
     };
     assert!(plan(&base, &local, &remote).is_empty());
+  }
+
+  /// A file too large to fetch has unknown contents in Cicada:
+  /// nothing is pushed for it, whatever the local side did (an
+  /// edit, a delete, a file created at its name). The placeholder
+  /// (an empty file of the node's mode) would otherwise read as
+  /// "unchanged since the base" wherever the base is an empty file
+  /// of that mode, and the local side would overwrite Cicada's
+  /// contents, or delete the file.
+  #[test]
+  fn plan_pushes_nothing_for_unfetched_files() {
+    let base = HashMap::from([
+      (PathBuf::from("edited.txt"), remote(file(0o644, "base"), 2)),
+      (PathBuf::from("deleted.txt"), remote(file(0o644, "base"), 3)),
+      (PathBuf::from("was_empty.txt"), remote(file(0o644, ""), 5)),
+      (
+        PathBuf::from("was_empty_deleted.txt"),
+        remote(file(0o644, ""), 6),
+      ),
+    ]);
+    let local = HashMap::from([
+      (PathBuf::from("edited.txt"), file(0o600, "local")),
+      (PathBuf::from("created.txt"), file(0o644, "local")),
+      (PathBuf::from("was_empty.txt"), file(0o644, "local")),
+    ]);
+    let remote = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("edited.txt"), unfetched(0o644, 2)),
+        (PathBuf::from("deleted.txt"), unfetched(0o644, 3)),
+        (PathBuf::from("created.txt"), unfetched(0o644, 4)),
+        (PathBuf::from("was_empty.txt"), unfetched(0o644, 5)),
+        (PathBuf::from("was_empty_deleted.txt"), unfetched(0o644, 6)),
+      ]),
+    };
+    let ops = plan(&base, &local, &remote);
+    assert!(ops.is_empty(), "{ops:?}");
   }
 }

@@ -36,11 +36,8 @@ use fetch::ContentCache;
 
 use crate::hooks::SyncChanges;
 
-/// What one [Syncer::sync] pass did.
+/// What one [Syncer::sync] pass found, besides its changes.
 pub struct SyncOutcome {
-  /// The changes made to the mount's contents, for the change
-  /// hooks.
-  pub changes: SyncChanges,
   /// Whether the mount changed under the sync — a local edit that
   /// landed after the scan the push planned from — so the caller
   /// can run another pass right away instead of leaving it
@@ -110,6 +107,13 @@ struct RemoteNode {
   id: NodeId,
   inode: u64,
   node: Node,
+  /// A file whose contents Core could not send, too large for the
+  /// mount's transport (see [fetch::fetch]): `node` holds its kind
+  /// and mode only. A pass leaves the local file alone, whatever
+  /// it holds, pushes nothing for it (Cicada's side is unknown, so
+  /// a local edit waits until the two can be compared) and keeps
+  /// its entry of the base (see [next_base]).
+  unfetched: bool,
 }
 
 struct RemoteTree {
@@ -169,7 +173,7 @@ struct FileScan {
   pushed: bool,
 }
 
-/// The paths [apply::apply] must not rewrite: those where Cicada
+/// The paths [apply::apply_into] must not rewrite: those where Cicada
 /// still holds what the base had, or exactly what the scan found
 /// locally (the contents this sync just pushed). Writing them
 /// would at best be a no-op and at worst revert an edit made
@@ -202,6 +206,31 @@ fn keep_local_file(
 ) -> bool {
   same_opt(Some(&remote.node), base)
     || same_opt(Some(&remote.node), scan.local.as_ref())
+}
+
+/// The tree a pass leaves as the next pass's base: what it fetched,
+/// except that an unfetched file (see [RemoteNode::unfetched])
+/// keeps the entry the old base had for its node (by id, so one
+/// moved in Cicada keeps it at its new path), or has none: its
+/// placeholder contents were never synced.
+fn next_base(
+  base: Option<&HashMap<PathBuf, RemoteNode>>,
+  mut tree: RemoteTree,
+) -> RemoteTree {
+  tree.nodes.retain(|_, r| {
+    if !r.unfetched {
+      return true;
+    }
+    let Some(b) =
+      base.and_then(|base| base.values().find(|b| b.id.0 == r.id.0))
+    else {
+      return false;
+    };
+    r.node = b.node.clone();
+    r.unfetched = false;
+    true
+  });
+  tree
 }
 
 /// Whether the mount changed under the sync: a path which is
@@ -251,9 +280,21 @@ impl<'a> Syncer<'a> {
     }
   }
 
-  /// One sync pass, see [SyncOutcome].
-  pub fn sync(&mut self) -> anyhow::Result<SyncOutcome> {
-    let remote = fetch::fetch(self.options, &mut self.cache)?;
+  /// One sync pass, see [SyncOutcome]. The changes made to the
+  /// mount's contents are recorded into `changes` as they happen,
+  /// for the change hooks: a pass failing part way keeps them.
+  pub fn sync(
+    &mut self,
+    changes: &mut SyncChanges,
+  ) -> anyhow::Result<SyncOutcome> {
+    let Some(remote) = fetch::fetch(self.options, &mut self.cache)?
+    else {
+      // A single file target too large to fetch (warned about):
+      // left as it is, and so is the base.
+      return Ok(SyncOutcome {
+        changed_meanwhile: false,
+      });
+    };
 
     // The kind of target (directory or file) is only known from the
     // source, so the target is ensured here, after fetching. A fresh
@@ -270,7 +311,6 @@ impl<'a> Syncer<'a> {
     }
 
     let mut changed_meanwhile = false;
-    let mut changes = SyncChanges::default();
 
     match remote {
       Remote::Tree(mut tree) => {
@@ -287,8 +327,8 @@ impl<'a> Syncer<'a> {
           // Re-fetch so server assigned ids / inodes
           // of pushed nodes are reflected.
           tree = match fetch::fetch(self.options, &mut self.cache)? {
-            Remote::Tree(tree) => tree,
-            Remote::File(_) => {
+            Some(Remote::Tree(tree)) => tree,
+            Some(Remote::File(_)) | None => {
               return Err(anyhow::anyhow!(
                 "Source changed from folder to file during sync"
               ));
@@ -297,26 +337,28 @@ impl<'a> Syncer<'a> {
         }
 
         if let Some(base) = base {
-          changes.moved(apply::apply_moves(&root, base, &tree)?);
+          apply::apply_moves(&root, base, &tree, changes)?;
         }
         let scanned = scan.as_ref().map(|scan| &scan.local);
-        changes.merge(apply::prune(
+        apply::prune_into(
           &root,
           Path::new(""),
           &tree.nodes,
           self.options.rw,
           scanned,
-        )?);
+          changes,
+        )?;
         let keep =
           scanned.map(|scanned| keep_local(base, scanned, &tree));
-        changes.merge(apply::apply(
+        apply::apply_into(
           &root,
           &tree.nodes,
           self.uid,
           self.gid,
           self.options.rw,
           keep.as_ref(),
-        )?);
+          changes,
+        )?;
 
         // Anything the mount user wrote between the scan and here
         // survived (prune and apply were limited to what the scan
@@ -328,7 +370,7 @@ impl<'a> Syncer<'a> {
             tree_changed_during_sync(&after, scanned, &tree);
         }
 
-        self.base = Some(Remote::Tree(tree));
+        self.base = Some(Remote::Tree(next_base(base, tree)));
       }
       Remote::File(mut node) => {
         let base = match &self.base {
@@ -340,11 +382,19 @@ impl<'a> Syncer<'a> {
 
         if scan.as_ref().is_some_and(|scan| scan.pushed) {
           node = match fetch::fetch(self.options, &mut self.cache)? {
-            Remote::File(node) => node,
-            Remote::Tree(_) => {
+            Some(Remote::File(node)) => node,
+            Some(Remote::Tree(_)) => {
               return Err(anyhow::anyhow!(
                 "Source changed from file to folder during sync"
               ));
+            }
+            // Grown past the transport since the push (warned
+            // about): the target stays as pushed, and the base as
+            // it was, until the file can be fetched again.
+            None => {
+              return Ok(SyncOutcome {
+                changed_meanwhile: false,
+              });
             }
           };
         }
@@ -368,7 +418,11 @@ impl<'a> Syncer<'a> {
             self.uid,
             self.gid,
           )?;
-          changes.record(outcome, node.node.data.len());
+          changes.record(
+            Path::new(""),
+            outcome,
+            node.node.data.len(),
+          );
         }
 
         if let Some(scan) = &scan {
@@ -395,10 +449,7 @@ impl<'a> Syncer<'a> {
       );
     }
 
-    Ok(SyncOutcome {
-      changes,
-      changed_meanwhile,
-    })
+    Ok(SyncOutcome { changed_meanwhile })
   }
 
   /// Pushes local changes to Cicada without pulling anything back.
@@ -414,11 +465,11 @@ impl<'a> Syncer<'a> {
       return Ok(());
     }
     match (&self.base, fetch::fetch(self.options, &mut self.cache)?) {
-      (Some(Remote::Tree(base)), Remote::Tree(remote)) => {
+      (Some(Remote::Tree(base)), Some(Remote::Tree(remote))) => {
         let root = self.open_root()?;
         self.push_tree(&root, Some(&base.nodes), &remote)?;
       }
-      (Some(Remote::File(base)), Remote::File(remote)) => {
+      (Some(Remote::File(base)), Some(Remote::File(remote))) => {
         self.push_file(Some(base), &remote)?;
       }
       _ => {}
@@ -543,7 +594,9 @@ mod tests {
   use super::{
     apply::{apply, prune},
     plan::{Op, plan, scan_local},
-    test_support::{file, ino, options, remote, temp_root},
+    test_support::{
+      file, ino, options, remote, temp_root, unfetched,
+    },
     *,
   };
 
@@ -662,6 +715,110 @@ mod tests {
     std::fs::remove_dir_all(&root).unwrap();
   }
 
+  /// A file Core cannot send (413, too large for the websocket)
+  /// used to fail the whole pass, every retry. It is skipped
+  /// instead: its local copy stays through prune and apply, nothing
+  /// is pushed for it, and the base keeps the entry it had, so a
+  /// local edit made meanwhile is still weighed once it can be
+  /// fetched again. The rest of the mount syncs as usual.
+  #[test]
+  fn unfetched_files_keep_their_local_copy_and_base_entry() {
+    let root = temp_root("unfetched");
+    let dir = Dir::open(&root).unwrap();
+    let uid = unsafe { libc::getuid() };
+    let gid = unsafe { libc::getgid() };
+    let read = |rel: &str| std::fs::read(root.join(rel)).unwrap();
+
+    let base = HashMap::from([
+      (PathBuf::from("big.txt"), remote(file(0o644, "v1"), 2)),
+      (PathBuf::from("small.txt"), remote(file(0o644, "v1"), 3)),
+    ]);
+    apply(&dir, &base, uid, gid, true, None).unwrap();
+
+    // Edited locally, while Cicada's copy grew too large to fetch.
+    std::fs::write(root.join("big.txt"), "local edit").unwrap();
+    let scanned = scan_local(&dir).unwrap();
+    let tree = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("big.txt"), unfetched(0o644, 2)),
+        (PathBuf::from("small.txt"), remote(file(0o644, "v2"), 3)),
+      ]),
+    };
+    assert!(plan(&base, &scanned, &tree).is_empty());
+    let keep = keep_local(Some(&base), &scanned, &tree);
+    let pruned =
+      prune(&dir, Path::new(""), &tree.nodes, true, Some(&scanned))
+        .unwrap();
+    assert_eq!(pruned.removed, 0);
+    let applied =
+      apply(&dir, &tree.nodes, uid, gid, true, Some(&keep)).unwrap();
+    assert_eq!(applied.written, 1);
+    assert_eq!(read("big.txt"), b"local edit");
+    assert_eq!(read("small.txt"), b"v2");
+    let after = scan_local(&dir).unwrap();
+    assert!(!tree_changed_during_sync(&after, &scanned, &tree));
+
+    // An ro mount (no base, no scan) leaves it alone too.
+    prune(&dir, Path::new(""), &tree.nodes, false, None).unwrap();
+    apply(&dir, &tree.nodes, uid, gid, false, None).unwrap();
+    assert_eq!(read("big.txt"), b"local edit");
+
+    // The next base keeps big.txt as last synced, never the
+    // placeholder...
+    let next = next_base(Some(&base), tree);
+    let big = &next.nodes[Path::new("big.txt")];
+    assert!(!big.unfetched);
+    assert!(big.node.same(&file(0o644, "v1")));
+    // ... so once it can be fetched again, the edit is a local
+    // change: pushed while Cicada still has v1.
+    let fetched = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([
+        (PathBuf::from("big.txt"), remote(file(0o644, "v1"), 2)),
+        (PathBuf::from("small.txt"), remote(file(0o644, "v2"), 3)),
+      ]),
+    };
+    assert!(matches!(
+      plan(&next.nodes, &after, &fetched).as_slice(),
+      [Op::UpdateData { rel, data, .. }]
+        if rel == Path::new("big.txt") && data == b"local edit"
+    ));
+
+    // Moved in Cicada meanwhile: the entry follows the node id.
+    let moved = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([(
+        PathBuf::from("sub/big.txt"),
+        unfetched(0o644, 2),
+      )]),
+    };
+    let next = next_base(Some(&base), moved);
+    assert!(
+      next.nodes[Path::new("sub/big.txt")]
+        .node
+        .same(&file(0o644, "v1"))
+    );
+    // Never synced before: no entry at all.
+    let fresh = RemoteTree {
+      root_inode: 1,
+      nodes: HashMap::from([(
+        PathBuf::from("big.txt"),
+        unfetched(0o644, 9),
+      )]),
+    };
+    assert!(next_base(Some(&base), fresh).nodes.is_empty());
+
+    // The ro apply made the root read-only.
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(
+      &root,
+      std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+  }
+
   /// The same window for a single file target.
   #[test]
   fn local_edits_during_a_file_sync_survive() {
@@ -721,6 +878,15 @@ mod test_support {
       id: NodeId(format!("id-{inode}")),
       inode,
       node,
+      unfetched: false,
+    }
+  }
+
+  /// [remote] for a file whose contents could not be fetched.
+  pub(super) fn unfetched(perm: u32, inode: u64) -> RemoteNode {
+    RemoteNode {
+      unfetched: true,
+      ..remote(Node::file(perm, Vec::new()), inode)
     }
   }
 

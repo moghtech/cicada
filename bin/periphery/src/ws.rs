@@ -1,7 +1,7 @@
 //! The link to Core, as this periphery uses it: the shared
 //! supervised websocket ([cicada_client::device::link]) carrying
 //! the read / write requests of ws-transport mounts (see
-//! [crate::api]), plus the pushed change events and commands that
+//! [mod@crate::api]), plus the pushed change events and commands that
 //! drive every mount's sync loop.
 //!
 //! - The request facade is [cicada_client::device::Link]
@@ -238,6 +238,9 @@ fn for_each_trigger(f: impl Fn(&TriggerInner)) {
   });
 }
 
+/// Wakes every mount loop (a reconnect, ForceSync, an everything
+/// event). No evidence of a change by itself: the change hooks
+/// hear only from [route_event] and the sync passes.
 pub fn wake_all() {
   for_each_trigger(wake);
 }
