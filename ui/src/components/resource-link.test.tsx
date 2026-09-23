@@ -1,6 +1,7 @@
 import { installDomShims, renderApp } from "@/test/render";
 import { screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "./resource-link";
 
 const mocks = vi.hoisted(() => ({
@@ -63,6 +64,34 @@ describe("EnvironmentLink", () => {
 });
 
 describe("ResourceLink", () => {
+  const WARNING = "#EAB308";
+  const GOOD = "#22C55E";
+  const filesystem = (last_error?: string) =>
+    ({ id: "fs-id", name: "configs", last_error }) as Types.FilesystemRecord;
+  const iconColor = (name: string) =>
+    screen
+      .getByRole("link", { name })
+      .querySelector("svg")
+      ?.getAttribute("stroke");
+
+  it("warns on a filesystem whose sync is failing", () => {
+    renderApp(
+      <ResourceLink
+        type="Filesystem"
+        id="fs-id"
+        resource={filesystem("Failed to reach repository")}
+      />,
+    );
+    expect(iconColor("configs")).toBe(WARNING);
+  });
+
+  it("shows a synced filesystem as good", () => {
+    renderApp(
+      <ResourceLink type="Filesystem" id="fs-id" resource={filesystem()} />,
+    );
+    expect(iconColor("configs")).toBe(GOOD);
+  });
+
   it("does not take environments", () => {
     // Environments read with `{ environment }`, not ResourceLink's
     // `{ id }`: they link through EnvironmentLink. Type-checked

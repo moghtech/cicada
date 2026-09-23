@@ -11,6 +11,7 @@ import {
   SortableHeader,
 } from "mogh_ui";
 import CreateNode from "@/create/node";
+import { syncFailing } from "@/lib/filesystem";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import { timestampColumns, useListPage } from "@/lib/list";
 import { formatBytes } from "@/lib/format";
@@ -174,7 +175,7 @@ const FolderPage = ({
         state={node ? "Folder" : "Filesystem"}
         status={<FilesystemSourceLink filesystem={filesystem} />}
         icon={node ? ICONS.Folder : ICONS.Filesystem}
-        intent={unrotated > 0 ? "Warning" : "Good"}
+        intent={unrotated > 0 || syncFailing(filesystem) ? "Warning" : "Good"}
         onRename={
           node && managed
             ? undefined

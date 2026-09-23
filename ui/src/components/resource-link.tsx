@@ -1,3 +1,4 @@
+import { syncFailing } from "@/lib/filesystem";
 import { useRead } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
 import { Group } from "@mantine/core";
@@ -176,7 +177,9 @@ export default function ResourceLink({
             ? "Good"
             : "Critical"
           : type === "Filesystem"
-            ? "Good"
+            ? syncFailing(resource as Types.FilesystemRecord | undefined)
+              ? "Warning"
+              : "Good"
             : "None";
   return (
     <Group

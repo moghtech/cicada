@@ -1,4 +1,5 @@
 import FilesystemSourceLink from "@/components/filesystem-source-link";
+import { syncFailing } from "@/lib/filesystem";
 import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
 import {
   Alert,
@@ -194,7 +195,7 @@ export default function FilePage({
         intent={
           node?.data === null
             ? "Critical"
-            : pendingRotation
+            : pendingRotation || syncFailing(filesystem)
               ? "Warning"
               : "Good"
         }
