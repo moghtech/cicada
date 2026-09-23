@@ -36,7 +36,7 @@ impl Device {
       .filter(|key| !key.is_empty())
   }
 
-  pub fn recovery_key_configured(&self) -> bool {
+  pub(crate) fn recovery_key_configured(&self) -> bool {
     self.recovery_key().is_some()
   }
 
@@ -44,7 +44,7 @@ impl Device {
   /// left in the configuration is then unused (or consumed already,
   /// after a recovery), and a standing credential for this device.
   /// Warns once per device.
-  pub fn warn_if_recovery_key_unused(&self) {
+  pub(crate) fn warn_if_recovery_key_unused(&self) {
     if self.recovery_key_configured() {
       self.recovery_warned.call_once(|| {
         warn!(
@@ -57,7 +57,7 @@ impl Device {
   /// Restores the device's access with the recovery key (module
   /// docs), leaving the new key live. Blocking.
   #[instrument("RecoverDevice", skip_all)]
-  pub fn recover(&self) -> anyhow::Result<()> {
+  pub(crate) fn recover(&self) -> anyhow::Result<()> {
     let recovery_key = self
       .recovery_key()
       .context("No recovery_key is configured")?;
@@ -150,5 +150,52 @@ impl Device {
     }
     info!("Recovered the device | {new_public}");
     Ok(())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use crate::device::testing::{
+    device, generate, sibling, temp_key_path, unreachable_core,
+  };
+
+  #[test]
+  fn recovery_needs_a_key_and_a_key_file() {
+    let file = temp_key_path("recover-needs");
+    let err = device(
+      &unreachable_core(),
+      format!("file:{}", file.display()),
+      None,
+    )
+    .recover()
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("No recovery_key"), "{err}");
+    let err = device(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      Some("R_recover_R"),
+    )
+    .recover()
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("not a file"), "{err}");
+  }
+
+  /// A recovery Core did not answer keeps the live key and the new
+  /// candidate at `<key>.next`: if Core recovered and only the
+  /// response was lost, that candidate is the device's key now.
+  #[test]
+  fn a_recovery_core_did_not_take_keeps_the_candidate() {
+    let key = temp_key_path("recover-candidate");
+    let device = device(
+      &unreachable_core(),
+      format!("file:{}", key.display()),
+      Some("R_recover_R"),
+    );
+    let live = std::fs::read(&key).unwrap();
+    assert!(device.recover().is_err());
+    assert_eq!(std::fs::read(&key).unwrap(), live);
+    assert!(sibling(&key, ".next").exists());
   }
 }

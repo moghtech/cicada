@@ -93,7 +93,9 @@ pub(crate) struct RotationState {
 
 /// The parsed `key_rotation_interval`: `None` when empty (disabled).
 /// Called by [Device::new] so a malformed value fails there.
-pub fn interval(config: &str) -> anyhow::Result<Option<Duration>> {
+pub(crate) fn interval(
+  config: &str,
+) -> anyhow::Result<Option<Duration>> {
   if config.trim().is_empty() {
     return Ok(None);
   }
@@ -124,7 +126,7 @@ pub enum MaxAge {
 
 impl Device {
   /// Rotate at the next opportunity (Core's `RotateKey` command).
-  pub fn request_rotation(&self) {
+  pub(crate) fn request_rotation(&self) {
     self.rotation.requested.notify_one();
   }
 
@@ -134,7 +136,7 @@ impl Device {
   /// and the first connect follows the onboarding or recovery the
   /// startup check could not ask past. Before the [supervisor]
   /// runs, the notification waits for it.
-  pub fn check_key_soon(&self) {
+  pub(crate) fn check_key_soon(&self) {
     self.rotation.check.notify_one();
   }
 
@@ -263,16 +265,10 @@ impl Device {
     }
   }
 
-  /// Rotates the device key now (the protocol in the module docs),
-  /// finishing a rotation a previous run left first. Blocking; one
-  /// rotation at a time.
-  pub fn rotate(&self, reason: &str) -> anyhow::Result<()> {
-    self.rotate_resuming(reason, false)
-  }
-
-  /// The protocol in the module docs. `resume` finishes what a
-  /// previous run left and stops there, unless a candidate is
-  /// waiting to be taken through.
+  /// The protocol in the module docs, finishing a rotation a
+  /// previous run left first. `resume` finishes what a previous run
+  /// left and stops there, unless a candidate is waiting to be
+  /// taken through. Blocking; one rotation at a time.
   #[instrument("RotateDeviceKey", skip_all, fields(reason))]
   fn rotate_resuming(
     &self,
@@ -348,24 +344,15 @@ impl Device {
 
       // Step 3: the new key must work before anything on disk
       // changes.
-      match candidate_client.get_client_state() {
-        CicadaClientState::Ok => {}
-        CicadaClientState::NotAuthenticated => {
+      match verified(candidate_client.get_client_state()) {
+        Verified::Commit => {}
+        Verified::Abort => {
           rotation.abort()?;
           return Err(anyhow!(
             "Core does not authenticate the newly registered key: dropped the candidate, the current key stays in use"
           ));
         }
-        CicadaClientState::RateLimited => {
-          return Err(anyhow!(
-            "Rate limited by Core while verifying the new key: the candidate is kept for the retry"
-          ));
-        }
-        CicadaClientState::OtherError(e) => {
-          return Err(e.context(
-            "Failed to verify the new key against Core: the candidate is kept for the retry",
-          ));
-        }
+        Verified::Retry(e) => return Err(e),
       }
     }
 
@@ -390,6 +377,32 @@ impl Device {
       previous.public
     );
     Ok(())
+  }
+}
+
+/// What the step 3 probe of a registered candidate decides.
+#[derive(Debug)]
+enum Verified {
+  /// Core authenticates the candidate: commit it.
+  Commit,
+  /// Core refuses it: drop the candidate, the current key stays in
+  /// use (committing would leave the device on a key Core refuses).
+  Abort,
+  /// Undecided (rate limited, Core unreachable, another error): the
+  /// candidate is kept for the retry, which registers it again.
+  Retry(anyhow::Error),
+}
+
+fn verified(state: CicadaClientState) -> Verified {
+  match state {
+    CicadaClientState::Ok => Verified::Commit,
+    CicadaClientState::NotAuthenticated => Verified::Abort,
+    CicadaClientState::RateLimited => Verified::Retry(anyhow!(
+      "Rate limited by Core while verifying the new key: the candidate is kept for the retry"
+    )),
+    CicadaClientState::OtherError(e) => Verified::Retry(e.context(
+      "Failed to verify the new key against Core: the candidate is kept for the retry",
+    )),
   }
 }
 
@@ -463,7 +476,7 @@ fn next_check(
 
 /// Runs until the device shuts down, started once the device is
 /// registered and Core reachable: rotates when the key is due (see
-/// [Device::rotation_startup]) and on [Device::request_rotation],
+/// [Device::rotation_startup]) and on Core's `RotateKey` command,
 /// and retries a pending rotation the startup check could not
 /// finish. `max_age`: what the startup check learned.
 pub async fn supervisor(device: Arc<Device>, mut max_age: MaxAge) {
@@ -574,6 +587,118 @@ async fn rotate(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::device::testing::{
+    device, generate, sibling, temp_key_path, unreachable_core,
+  };
+
+  /// The step 3 probe: only a refusal drops the candidate, anything
+  /// undecided keeps it for the retry.
+  #[test]
+  fn only_a_refused_candidate_is_dropped() {
+    assert!(matches!(
+      verified(CicadaClientState::Ok),
+      Verified::Commit
+    ));
+    assert!(matches!(
+      verified(CicadaClientState::NotAuthenticated),
+      Verified::Abort
+    ));
+    let Verified::Retry(e) = verified(CicadaClientState::RateLimited)
+    else {
+      panic!("rate limited must retry");
+    };
+    assert!(e.to_string().contains("kept for the retry"));
+    let Verified::Retry(e) = verified(CicadaClientState::OtherError(
+      anyhow!("connection refused"),
+    )) else {
+      panic!("an error must retry");
+    };
+    assert!(format!("{e:#}").contains("connection refused"));
+  }
+
+  /// A crash between keeping the previous key and moving the
+  /// candidate into place leaves `<key>.old` holding the live key:
+  /// nothing was switched, so the next start deletes it without
+  /// retiring anything (no Core needed).
+  #[test]
+  fn an_unswitched_commit_is_settled_locally() {
+    let key = temp_key_path("rotation-unswitched");
+    let device = device(
+      &unreachable_core(),
+      format!("file:{}", key.display()),
+      None,
+    );
+    let live = std::fs::read(&key).unwrap();
+    std::fs::copy(&key, sibling(&key, ".old")).unwrap();
+    assert!(device.keys.rotation_pending());
+    device.rotate_resuming("test", true).unwrap();
+    assert!(!sibling(&key, ".old").exists());
+    assert!(!device.keys.rotation_pending());
+    assert_eq!(std::fs::read(&key).unwrap(), live);
+  }
+
+  /// A committed rotation whose previous key is not retired yet:
+  /// shutdown leaves it for the next start, and a retire Core does
+  /// not take keeps it for the retry.
+  #[test]
+  fn a_previous_key_waits_until_retired() {
+    let key = temp_key_path("rotation-retire");
+    let spec = format!("file:{}", key.display());
+    let old = sibling(&key, ".old");
+    let resting = device(&unreachable_core(), spec.clone(), None);
+    generate().private.write_pem_sync(&old).unwrap();
+    resting.shutdown.trigger();
+    resting.rotate_resuming("test", true).unwrap();
+    assert!(old.exists(), "shutdown retires nothing");
+
+    let running = device(&unreachable_core(), spec, None);
+    assert!(running.rotate_resuming("test", true).is_err());
+    assert!(old.exists(), "kept for the retry");
+  }
+
+  /// A candidate Core never registered stays at `<key>.next` for
+  /// the retry, and the live key stays in use.
+  #[test]
+  fn an_unregistered_candidate_is_kept() {
+    let key = temp_key_path("rotation-candidate");
+    let device = device(
+      &unreachable_core(),
+      format!("file:{}", key.display()),
+      None,
+    );
+    let live = std::fs::read(&key).unwrap();
+    let candidate = device
+      .keys
+      .begin_rotation(PkiKind::OneWay)
+      .unwrap()
+      .candidate()
+      .public
+      .clone();
+    let err = device
+      .rotate_resuming("test", false)
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("register the new public key"), "{err}");
+    assert_eq!(std::fs::read(&key).unwrap(), live);
+    // The same candidate resumes next time.
+    let resumed =
+      device.keys.begin_rotation(PkiKind::OneWay).unwrap();
+    assert_eq!(resumed.candidate().public, candidate);
+  }
+
+  #[test]
+  fn an_inline_key_cannot_rotate() {
+    let device = device(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      None,
+    );
+    let err = device
+      .rotate_resuming("test", false)
+      .unwrap_err()
+      .to_string();
+    assert!(err.contains("cannot be rotated"), "{err}");
+  }
 
   #[test]
   fn interval_parses_with_a_floor() {

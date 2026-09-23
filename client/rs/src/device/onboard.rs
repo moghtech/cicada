@@ -19,7 +19,7 @@ impl Device {
     skip_all,
     fields(device = %self.config.device_name)
   )]
-  pub fn onboard(&self) -> anyhow::Result<()> {
+  pub(crate) fn onboard(&self) -> anyhow::Result<()> {
     info!("Attempting onboarding...");
 
     let onboarding_key = match &self.config.onboarding_key {

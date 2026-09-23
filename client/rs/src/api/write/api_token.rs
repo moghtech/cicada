@@ -61,6 +61,8 @@ pub struct CreateApiTokenResponse {
   /// with the api key for a fresh token instead.
   #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub max_expires: Iso8601Timestamp,
+  /// Whether the token can be extended with [RenewApiToken] (up to
+  /// `max_expires`). Always true for a minted token.
   pub renewable: bool,
 }
 

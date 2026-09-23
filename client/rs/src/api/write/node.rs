@@ -79,7 +79,9 @@ pub struct CreateNode {
   /// under the filesystem's encryption key.
   pub data: Option<String>,
   /// Whether to store the contents as a restorable checkpoint.
-  /// This will always be done if checkpointing is enabled on the node.
+  /// Default: the new node's `checkpointing` mode (`Inherit`, the
+  /// default, takes the filesystem's). `true` records one and
+  /// `false` skips it either way.
   pub checkpoint: Option<bool>,
   /// Save the checkpoint with this name.
   pub checkpoint_name: Option<String>,
@@ -202,7 +204,9 @@ pub struct UpdateNodeData {
   /// The node data
   pub data: String,
   /// Whether to store the contents as a restorable checkpoint.
-  /// This will always be done if checkpointing is enabled on the node.
+  /// Default: the node's checkpointing mode (`Inherit` takes the
+  /// filesystem's). `true` records one and `false` skips it either
+  /// way.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint: Option<bool>,
   /// Save the checkpoint with this name.
@@ -244,7 +248,10 @@ pub fn update_node_data_bytes() {}
 /// This is more efficient method than sending entire new data for every write.
 /// Response: [UpdateNodeDataBytesResponse].
 ///
-/// Only files hold data: the request is a 400 on a folder.
+/// Only files hold data: the request is a 400 on a folder. File
+/// contents are text: a write leaving them invalid UTF-8 (binary
+/// data, or a chunk ending inside a multi-byte character) is a 400
+/// too, and nothing is stored.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -261,7 +268,9 @@ pub struct UpdateNodeDataBytes {
   /// The update offset
   pub offset: U64,
   /// Whether to store the contents as a restorable checkpoint.
-  /// This will always be done if checkpointing is enabled on the node.
+  /// Default: the node's checkpointing mode (`Inherit` takes the
+  /// filesystem's). `true` records one and `false` skips it either
+  /// way.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpoint: Option<bool>,
   /// Save the checkpoint with this name.

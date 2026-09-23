@@ -159,7 +159,9 @@ pub fn find_secret() {}
 pub struct FindSecret {
   /// secret name
   pub name: String,
-  /// The secret's environment, by id or name
+  /// The secret's environment, by id or path (`app/prod`). Looks
+  /// in this environment only: a secret it inherits from an
+  /// ancestor is not found here.
   pub environment: String,
 }
 
@@ -197,15 +199,19 @@ pub fn get_environment_env_file() {}
 
 /// Export the secrets of one or more environments as a merged
 /// `.env` file, one `NAME=value` line per secret, ordered by
-/// name. Entries resolved through the environments' secret
-/// mappings are included (see `local_only`), with interpolation's
-/// priority: within an environment local secrets outrank the
-/// mapping chain (in position order), and the environments are
-/// applied in order — when several hold the same secret name, the
-/// later environment's entry (value and description) wins. A
-/// secret's description is written as `#` comment lines directly
-/// above its entry (one line per description line); mapping
-/// entries carry the mapping's name as description. Values
+/// name. Each requested environment is expanded to its ancestor
+/// chain (root first) beneath it, so a child carries what it
+/// inherits, and entries resolved through the environments'
+/// secret mappings are included (see `local_only`), with
+/// interpolation's priority: within an environment local secrets
+/// outrank the mapping chain (in position order), and the
+/// environments are applied in order — when several hold the same
+/// secret name, the later environment's entry (value and
+/// description) wins. A secret's description is written as `#`
+/// comment lines directly above its entry (one line per
+/// description line); mapping entries carry the mapping's name as
+/// description, and inherited entries are annotated
+/// `via environment '<path>'` above their own description. Values
 /// needing it are double quoted, with `\n` style escapes. A
 /// single environment's `local_only` file round trips through
 /// [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
@@ -217,12 +223,14 @@ pub fn get_environment_env_file() {}
 #[response(GetEnvironmentEnvFileResponse)]
 #[error(mogh_error::Error)]
 pub struct GetEnvironmentEnvFile {
-  /// The environments to export, each by id or name, applied in
-  /// order: later environments win on secret name collisions.
-  /// Must not be empty.
+  /// The environments to export, each by id or path (`app/prod`),
+  /// applied in order: later environments win on secret name
+  /// collisions. Each is expanded to its ancestor chain (root
+  /// first) beneath it. Must not be empty.
   pub environments: Vec<String>,
-  /// Only export the environments' local secrets, leaving out
-  /// entries resolved through their secret mappings. For flows
+  /// Only export the requested environments' own local secrets,
+  /// leaving out entries resolved through secret mappings and
+  /// entries inherited from ancestor environments. For flows
   /// that edit local secrets and round trip through
   /// UpdateEnvironmentEnvFile (the API env editor, the terraform
   /// environment env file resource). Default: `false`.
@@ -257,9 +265,10 @@ pub fn get_environment_secrets() {}
 
 /// Export the merged secrets of one or more environments as
 /// structured entries, one per secret name, ordered by name: the
-/// same merge as [GetEnvironmentEnvFile] (mapping entries
-/// included, local secrets outranking them, later environments
-/// winning collisions) without the `.env` rendering, so values
+/// same merge as [GetEnvironmentEnvFile] (each environment
+/// expanded to its ancestor chain, mapping entries included, local
+/// secrets outranking them, later environments winning
+/// collisions) without the `.env` rendering, so values
 /// arrive verbatim. For consumers that deliver secrets as
 /// individual files (the periphery secret directory mount) or
 /// otherwise need name / value pairs rather than a dotenv file.
@@ -272,12 +281,14 @@ pub fn get_environment_secrets() {}
 #[response(GetEnvironmentSecretsResponse)]
 #[error(mogh_error::Error)]
 pub struct GetEnvironmentSecrets {
-  /// The environments to export, each by id or name, applied in
-  /// order: later environments win on secret name collisions.
-  /// Must not be empty.
+  /// The environments to export, each by id or path (`app/prod`),
+  /// applied in order: later environments win on secret name
+  /// collisions. Each is expanded to its ancestor chain (root
+  /// first) beneath it. Must not be empty.
   pub environments: Vec<String>,
-  /// Only export the environments' local secrets, leaving out
-  /// entries resolved through their secret mappings.
+  /// Only export the requested environments' own local secrets,
+  /// leaving out entries resolved through secret mappings and
+  /// entries inherited from ancestor environments.
   /// Default: `false`.
   #[serde(default)]
   pub local_only: bool,
@@ -318,13 +329,14 @@ pub struct EnvironmentSecretEntry {
 pub fn get_environments_fingerprint() {}
 
 /// An opaque fingerprint over everything the environments' secret
-/// material depends on: the resolved environment ids (in order),
-/// every active local secret, the secret mapping chains, and the
-/// mappings' remote store state (metadata only — no secret value
-/// is read, and the read is not audited as a content read). Any
-/// change that can alter what GetEnvironmentEnvFile or
-/// interpolation would serve moves the fingerprint, so pollers
-/// (periphery mounts) skip content reads while it holds still.
+/// material depends on: the resolved environment ids and their
+/// ancestors (in order), every active local secret, the secret
+/// mapping chains, and the mappings' remote store state (metadata
+/// only — no secret value is read, and the read is not audited as
+/// a content read). Any change that can alter what
+/// GetEnvironmentEnvFile or interpolation would serve moves the
+/// fingerprint, so pollers (periphery mounts) skip content reads
+/// while it holds still.
 /// Remote state is cached per mapping for the provider's
 /// `cache_ttl_secs`, the same freshness content reads have.
 /// Response: [GetEnvironmentsFingerprintResponse].
@@ -335,8 +347,9 @@ pub fn get_environments_fingerprint() {}
 #[response(GetEnvironmentsFingerprintResponse)]
 #[error(mogh_error::Error)]
 pub struct GetEnvironmentsFingerprint {
-  /// The environments, each by id or name, in the order the
-  /// consumer applies them. May be empty.
+  /// The environments, each by id or path (`app/prod`), in the
+  /// order the consumer applies them. Each is expanded to its
+  /// ancestor chain, whose secrets it inherits. May be empty.
   #[serde(default)]
   pub environments: Vec<String>,
 }

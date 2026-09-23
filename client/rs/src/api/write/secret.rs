@@ -35,7 +35,10 @@ pub fn create_secret() {}
 pub struct CreateSecret {
   /// The name of the secret. It must survive env file syntax.
   /// So not empty, no `=` or line breaks, and not starting with `#` or
-  /// `export ` (400).
+  /// `export ` (400). No `:` either: it separates the name from the
+  /// missing value behaviour in interpolation references
+  /// (`[[NAME:-default]]`), so such a secret could never be
+  /// interpolated (400).
   pub name: String,
   /// The environment the secret belongs to, by id (the
   /// environment name is not accepted here). A secret name must
@@ -83,7 +86,9 @@ pub struct UpdateSecret {
   pub id: SecretId,
   /// The name of the secret. Trimmed, and it must survive env
   /// file syntax: not empty, no `=` or line breaks, and not
-  /// starting with `#` or `export ` (400).
+  /// starting with `#` or `export ` (400). No `:` either: it
+  /// separates the name from the missing value behaviour in
+  /// interpolation references (`[[NAME:-default]]`) (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Move the secret into this environment, by id (the

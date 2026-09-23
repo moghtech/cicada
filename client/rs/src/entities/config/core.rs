@@ -8,7 +8,10 @@ use serde::Deserialize;
 
 use crate::entities::{
   Timelength,
-  config::logger::{LogConfig, LogLevel, StdioLogMode},
+  config::{
+    logger::{LogConfig, LogLevel, StdioLogMode},
+    redact_unless_file,
+  },
 };
 
 /// # Cicada Core Environment Variables
@@ -32,7 +35,7 @@ pub struct Env {
   )]
   pub cicada_config_paths: Vec<PathBuf>,
   /// If specifying folders, use this to narrow down which
-  /// files will be matched to parse into the final [PeripheryConfig].
+  /// files will be matched to parse into the final [CoreConfig].
   /// Only files inside the folders which have names containing a keywords
   /// provided to `config_keywords` will be included.
   /// Keywords support wildcard matching syntax.
@@ -273,7 +276,7 @@ pub struct CoreConfig {
   pub port: u16,
 
   /// IP address the core server binds to.
-  /// Default: [::].
+  /// Default: `[::]`.
   #[serde(default = "default_core_bind_ip")]
   pub bind_ip: String,
 
@@ -374,8 +377,9 @@ pub struct CoreConfig {
   /// leaked session token is not enough to take an account over
   /// for good. The login provider / trusted issuer requests alone
   /// also take the api key of a super admin (Terraform, scripts),
-  /// which has no login to be recent, and is refused everything
-  /// else. `0` disables the check.
+  /// which has no login to be recent; the account requests refuse
+  /// api keys (`403`) whatever this is set to. `0` disables the
+  /// check on sessions.
   /// Default: `900` (15 minutes).
   #[serde(default = "default_reauthentication_window_seconds")]
   pub reauthentication_window_seconds: u64,
@@ -619,11 +623,7 @@ impl CoreConfig {
       bind_ip: config.bind_ip,
       jwt_secret: empty_or_redacted(&config.jwt_secret),
       jwt_ttl: config.jwt_ttl,
-      private_key: if self.private_key.starts_with("file:") {
-        self.private_key.clone()
-      } else {
-        empty_or_redacted(&self.private_key)
-      },
+      private_key: redact_unless_file(&self.private_key),
       database: config.database.sanitized(),
       local_auth: config.local_auth,
       disable_user_registration: config.disable_user_registration,
@@ -661,12 +661,6 @@ impl CoreConfig {
       ui_index_force_no_cache: config.ui_index_force_no_cache,
     }
   }
-
-  // pub fn oidc_enabled(&self) -> bool {
-  //   self.oidc_enabled
-  //     && !self.oidc_provider.is_empty()
-  //     && !self.oidc_client_id.is_empty()
-  // }
 }
 
 /// Provide database connection information.
@@ -678,7 +672,9 @@ impl CoreConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct DatabaseConfig {
   /// Postgres connection string, eg.
-  /// `postgres://username:password@localhost:5432/cicada`.
+  /// `postgres://username:password@localhost:5432/cicada`. The
+  /// password may also be given as a `password` query parameter;
+  /// the startup log redacts both forms.
   ///
   /// The username / password can also be given
   /// using the dedicated fields.
@@ -742,19 +738,125 @@ impl DatabaseConfig {
   }
 }
 
-/// Redacts the password from a `scheme://user:password@host/...`
-/// style connection string.
+/// The connection string query parameters the startup log shows
+/// as written: the ones the Postgres driver (sqlx) reads which
+/// carry no secret. `password` shows with its value redacted, and
+/// any other parameter is redacted whole.
+const VISIBLE_DATABASE_URI_PARAMS: &[&str] = &[
+  "sslmode",
+  "ssl-mode",
+  "sslrootcert",
+  "ssl-root-cert",
+  "ssl-ca",
+  "sslcert",
+  "ssl-cert",
+  "sslkey",
+  "ssl-key",
+  "statement-cache-capacity",
+  "host",
+  "hostaddr",
+  "port",
+  "dbname",
+  "user",
+  "application_name",
+  "options",
+];
+
+/// Redacts the credentials of a database connection string for the
+/// startup log: the password of its `user:password@` userinfo, and
+/// the value of a `password` query parameter, which the Postgres
+/// driver accepts as well. Host, database and the known driver
+/// parameters (`sslmode`, ...) stay as written, for debugging;
+/// unknown parameters and any fragment are redacted.
+///
+/// The string is split the way the url parser (which the driver
+/// uses) splits it: it drops ASCII tabs and newlines anywhere and
+/// trims leading and trailing control characters and spaces, the
+/// authority runs to the first `/`, `?` or `#`, and its userinfo to
+/// the last `@` within it, so an `@` in the query never moves the
+/// split. A string that does not parse as a url, which Core could
+/// not connect with either, is redacted whole: where a password
+/// would sit in it is anyone's guess. So is one the parser reads
+/// differently from what it most likely meant: without an
+/// authority (`postgres:/u:p@h/db`, a path to the parser), or with
+/// an `@` in its path (`postgres://u:12/p@h/db`, a `/` in the
+/// password ending the authority early).
 fn sanitize_uri(uri: &str) -> String {
-  let Some((scheme, rest)) = uri.split_once("://") else {
-    return uri.to_string();
+  let Ok(url) = reqwest::Url::parse(uri) else {
+    return empty_or_redacted(uri);
   };
-  let Some((userinfo, host)) = rest.rsplit_once('@') else {
-    return uri.to_string();
-  };
-  match userinfo.split_once(':') {
-    Some((user, _)) => format!("{scheme}://{user}:#####@{host}"),
-    None => uri.to_string(),
+  if !url.has_authority() {
+    return empty_or_redacted(uri);
   }
+  // As the parser reads it, so the raw pieces below line up with
+  // its query pairs: a piece of only a tab is no pair to it.
+  let normalized = uri
+    .trim_matches(|c: char| c <= ' ')
+    .chars()
+    .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+    .collect::<String>();
+  let Some((scheme, rest)) = normalized.split_once("://") else {
+    return empty_or_redacted(uri);
+  };
+  let prefix = format!("{scheme}://");
+  let (authority, tail) =
+    rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+  let path = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
+  if path.contains('@') {
+    return empty_or_redacted(uri);
+  }
+  let authority = match authority.rsplit_once('@') {
+    Some((userinfo, host)) => match userinfo.split_once(':') {
+      Some((user, password)) => {
+        format!("{user}:{}@{host}", empty_or_redacted(password))
+      }
+      None => format!("{userinfo}@{host}"),
+    },
+    None => authority.to_string(),
+  };
+  let (tail, fragment) = match tail.split_once('#') {
+    Some((tail, fragment)) => (tail, Some(fragment)),
+    None => (tail, None),
+  };
+  let mut out = prefix + &authority;
+  match tail.split_once('?') {
+    Some((path, query)) => {
+      // The parser's decoded keys, in order: it skips the empty
+      // `&` separated pieces, like the loop below.
+      let mut keys = url.query_pairs().map(|(key, _)| key);
+      let query = query
+        .split('&')
+        .map(|pair| {
+          if pair.is_empty() {
+            return String::new();
+          }
+          let key = keys.next().unwrap_or_default();
+          if key == "password" {
+            let (raw_key, value) =
+              pair.split_once('=').unwrap_or((pair, ""));
+            format!("{raw_key}={}", empty_or_redacted(value))
+          } else if VISIBLE_DATABASE_URI_PARAMS
+            .contains(&key.as_ref())
+            || key.starts_with("options[")
+          {
+            pair.to_string()
+          } else {
+            empty_or_redacted(pair)
+          }
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+      out.push_str(path);
+      out.push('?');
+      out.push_str(&query);
+    }
+    None => out.push_str(tail),
+  }
+  if let Some(fragment) = fragment {
+    out.push('#');
+    out.push_str(&empty_or_redacted(fragment));
+  }
+  out
 }
 
 #[cfg(feature = "core")]
@@ -812,5 +914,153 @@ impl mogh_server::session::SessionConfig for &CoreConfig {
   }
   fn allow_cross_site(&self) -> bool {
     self.session_allow_cross_site
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn redacted() -> String {
+    empty_or_redacted("x")
+  }
+
+  /// The userinfo password and a `password` query parameter are
+  /// redacted wherever the url parser puts them, raw or percent
+  /// encoded, and nothing else moves.
+  #[test]
+  fn sanitize_uri_redacts_passwords() {
+    let r = redacted();
+    for (uri, expected) in [
+      // No credentials: unchanged.
+      (
+        "postgres://localhost:5432/cicada",
+        String::from("postgres://localhost:5432/cicada"),
+      ),
+      ("postgres://u@h/db", String::from("postgres://u@h/db")),
+      // Userinfo, the user kept.
+      (
+        "postgres://u:p@h:5432/db",
+        format!("postgres://u:{r}@h:5432/db"),
+      ),
+      (
+        "postgres://u:p@h/db?sslmode=require",
+        format!("postgres://u:{r}@h/db?sslmode=require"),
+      ),
+      // A raw `@` in the password belongs to the userinfo (the
+      // last `@` of the authority splits it), an encoded one too.
+      ("postgres://u:p@ss@h/db", format!("postgres://u:{r}@h/db")),
+      (
+        "postgres://u:p%40s%3As@h/db",
+        format!("postgres://u:{r}@h/db"),
+      ),
+      // The query form the driver accepts.
+      (
+        "postgres://h:5432/db?user=u&password=p",
+        format!("postgres://h:5432/db?user=u&password={r}"),
+      ),
+      (
+        "postgres://u@h/db?password=p&sslmode=verify-full",
+        format!("postgres://u@h/db?password={r}&sslmode=verify-full"),
+      ),
+      // An encoded key is the same parameter to the driver.
+      (
+        "postgres://h/db?pass%77ord=p",
+        format!("postgres://h/db?pass%77ord={r}"),
+      ),
+      // An `@` in the query does not move the authority split.
+      (
+        "postgres://u:p@h/db?application_name=me@corp&password=x@y",
+        format!(
+          "postgres://u:{r}@h/db?application_name=me@corp&password={r}"
+        ),
+      ),
+      (
+        "postgres://h/db?application_name=a@b",
+        String::from("postgres://h/db?application_name=a@b"),
+      ),
+      // Unknown parameters and fragments are redacted whole.
+      (
+        "postgres://h/db?sslpassword=p",
+        format!("postgres://h/db?{r}"),
+      ),
+      (
+        "postgres://u:5432#ss@h/db",
+        format!("postgres://u:5432#{r}"),
+      ),
+      // The parser drops tabs and newlines anywhere (and trims
+      // the ends): a piece of only such a character is no query
+      // pair, and does not shift the keys onto the password.
+      (
+        "postgres://h/db?\t&password=p&sslmode=require",
+        format!("postgres://h/db?&password={r}&sslmode=require"),
+      ),
+      (
+        "postgres://u@h/db?user=u&\n&password=p&host=h",
+        format!("postgres://u@h/db?user=u&&password={r}&host=h"),
+      ),
+      (
+        "postgres://h/db?\r&password=p",
+        format!("postgres://h/db?&password={r}"),
+      ),
+      (
+        "postgres://h/db?pass\tword=p",
+        format!("postgres://h/db?password={r}"),
+      ),
+      (" postgres://u:p@h/db\n", format!("postgres://u:{r}@h/db")),
+      // No authority (missing its `//`, the rest is a path to the
+      // parser), or an `@` in the path (a `/` in the password ends
+      // the authority early): the parser's reading is not what was
+      // meant, and where the password sits unclear, all of it goes.
+      ("u:p@h/db", r.clone()),
+      ("postgres:/u:p@h/db", r.clone()),
+      ("postgres://u:12/p@h/db", r.clone()),
+      // Not a url at all (a raw `#` in the password leaves the
+      // port unparseable): nothing to go by, all of it goes.
+      ("postgres://u:p#ss@h/db", r.clone()),
+      ("hunter2", r.clone()),
+      ("", String::new()),
+    ] {
+      assert_eq!(sanitize_uri(uri), expected, "{uri}");
+    }
+  }
+
+  /// Every secret the startup log would show is redacted, a
+  /// `file:` private key (a path) stays readable.
+  #[test]
+  fn core_config_sanitized_redacts_secrets() {
+    let r = redacted();
+    let mut config = CoreConfig {
+      jwt_secret: String::from("jwt-secret"),
+      private_key: String::from("inline-private-key"),
+      database: DatabaseConfig {
+        uri: String::from(
+          "postgres://db:5432/cicada?password=hunter2",
+        ),
+        username: String::from("cicada"),
+        password: String::from("hunter2"),
+        db_name: String::from("cicada"),
+      },
+      ..Default::default()
+    };
+    config.oidc.client_secret = String::from("oidc-secret");
+    config.github_oauth.client_secret = String::from("gh-secret");
+    let sanitized = config.sanitized();
+    assert_eq!(sanitized.jwt_secret, r);
+    assert_eq!(sanitized.private_key, r);
+    assert_eq!(
+      sanitized.database.uri,
+      format!("postgres://db:5432/cicada?password={r}")
+    );
+    assert_eq!(sanitized.database.password, r);
+    assert_eq!(sanitized.oidc.client_secret, r);
+    assert_eq!(sanitized.github_oauth.client_secret, r);
+    assert!(!format!("{sanitized:?}").contains("hunter2"));
+    // Empty stays empty (not set), a key file path stays visible.
+    config.jwt_secret = String::new();
+    config.private_key = String::from("file:/config/keys/core.key");
+    let sanitized = config.sanitized();
+    assert_eq!(sanitized.jwt_secret, "");
+    assert_eq!(sanitized.private_key, "file:/config/keys/core.key");
   }
 }

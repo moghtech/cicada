@@ -3,7 +3,9 @@ use serde_json::json;
 use typeshare::typeshare;
 
 use crate::entities::{
-  Iso8601Timestamp, JsonValue, external_login::ExternalLoginRecord,
+  EncryptedData, Iso8601Timestamp, JsonValue,
+  encryption_key::EncryptionKeyId,
+  external_login::ExternalLoginRecord,
 };
 
 /// Users list item queryable from the API
@@ -139,10 +141,11 @@ pub struct UserWorkload {
   pub last_subject: String,
 }
 
-/// Users on the database
-#[typeshare]
+/// Users on the database, credentials included. Core's own row
+/// type: no api request returns it (they return [UserEntity] /
+/// [UserListItem]), so it is neither typeshared nor in the OpenAPI
+/// schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UserRecord {
   /// The unique user id
   pub id: UserId,
@@ -161,9 +164,19 @@ pub struct UserRecord {
   // =======
   /// User passkey config for 2fa
   pub passkey: Option<JsonValue>,
-  /// User totp secret.
-  /// TODO: encryption
-  pub totp_secret: String,
+  /// The encryption key the TOTP secret is encrypted under, set
+  /// exactly when `totp_secret` is.
+  pub totp_encryption_key: Option<EncryptionKeyId>,
+  /// The TOTP secret, envelope encrypted under
+  /// `totp_encryption_key` with the user id as associated data.
+  /// Null when the user is not enrolled in TOTP 2fa.
+  pub totp_secret: Option<EncryptedData>,
+  /// The bcrypt hashes of the TOTP recovery codes not used yet.
+  /// Every TOTP enrollment replaces them (the codes themselves are
+  /// shown once, at enrollment), each recovery login consumes one,
+  /// and unenrollment clears them.
+  #[serde(default)]
+  pub totp_recovery_codes: Vec<String>,
   /// Allow external logins to skip 2fa.
   pub external_skip_2fa: bool,
   // ===============
@@ -193,20 +206,29 @@ pub struct UserRecord {
   // = TIMESTAMPS =
   // ===============
   /// Created at as ISO8601 timestamp.
-  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
   /// Updated at as ISO8601 timestamp.
-  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
 }
 
 impl UserRecord {
+  /// Redacts every credential. The TOTP secret's envelope and the
+  /// recovery code hashes are redacted in place, so whether TOTP is
+  /// set and how many codes remain stay visible.
   pub fn sanitize(&mut self) {
     if !self.password.is_empty() {
       self.password = String::from("redacted");
     }
-    if !self.totp_secret.is_empty() {
-      self.totp_secret = String::from("redacted");
+    if let Some(totp_secret) = self.totp_secret.as_mut() {
+      *totp_secret = EncryptedData {
+        key: String::from("redacted"),
+        key_nonce: String::from("redacted"),
+        data: String::from("redacted"),
+        data_nonce: String::from("redacted"),
+      };
+    }
+    for code in &mut self.totp_recovery_codes {
+      *code = String::from("redacted");
     }
     if let Some(passkey) = self.passkey.as_mut() {
       *passkey = json!("redacted")
@@ -250,7 +272,7 @@ mod tests {
 
   fn record(
     password: &str,
-    totp_secret: &str,
+    totp: bool,
     passkey: Option<JsonValue>,
   ) -> UserRecord {
     UserRecord {
@@ -260,7 +282,20 @@ mod tests {
       enabled: true,
       password: String::from(password),
       passkey,
-      totp_secret: String::from(totp_secret),
+      totp_encryption_key: totp
+        .then(|| EncryptionKeyId(String::from("enckey_0"))),
+      totp_secret: totp.then(|| EncryptedData {
+        key: String::from("wrapped-key"),
+        key_nonce: String::from("key-nonce"),
+        data: String::from("sealed-secret"),
+        data_nonce: String::from("data-nonce"),
+      }),
+      // Enrollment stores the codes with the secret.
+      totp_recovery_codes: if totp {
+        vec![String::from("$2b$code-1"), String::from("$2b$code-2")]
+      } else {
+        Vec::new()
+      },
       external_skip_2fa: true,
       groups: vec![String::from("devs")],
       admin: true,
@@ -277,15 +312,27 @@ mod tests {
   /// set"), and everything else survives untouched.
   #[test]
   fn sanitize_redacts_credentials_only() {
-    let mut user = record(
-      "$2b$hash",
-      "JBSWY3DPEHPK3PXP",
-      Some(json!({"credential_id": "abc"})),
-    );
+    let mut user =
+      record("$2b$hash", true, Some(json!({"credential_id": "abc"})));
     let before = user.clone();
     user.sanitize();
     assert_eq!(user.password, "redacted");
-    assert_eq!(user.totp_secret, "redacted");
+    // The envelope is redacted field by field, still set.
+    let totp_secret = user.totp_secret.as_ref().unwrap();
+    for field in [
+      &totp_secret.key,
+      &totp_secret.key_nonce,
+      &totp_secret.data,
+      &totp_secret.data_nonce,
+    ] {
+      assert_eq!(field, "redacted");
+    }
+    assert_eq!(
+      user.totp_encryption_key.as_ref().map(|key| key.0.as_str()),
+      Some("enckey_0")
+    );
+    // Each recovery code hash is redacted, the count survives.
+    assert_eq!(user.totp_recovery_codes, ["redacted", "redacted"]);
     assert_eq!(user.passkey, Some(json!("redacted")));
     assert_eq!(user.id, before.id);
     assert_eq!(user.username, before.username);
@@ -299,14 +346,16 @@ mod tests {
     assert_eq!(user.created_at, before.created_at);
     assert_eq!(user.updated_at, before.updated_at);
 
-    let mut unset = record("", "", None);
+    let mut unset = record("", false, None);
     unset.sanitize();
     assert_eq!(unset.password, "");
-    assert_eq!(unset.totp_secret, "");
+    assert!(unset.totp_secret.is_none());
+    assert!(unset.totp_recovery_codes.is_empty());
     assert_eq!(unset.passkey, None);
     // Idempotent.
     user.sanitize();
     assert_eq!(user.password, "redacted");
+    assert_eq!(user.totp_recovery_codes, ["redacted", "redacted"]);
     assert_eq!(user.passkey, Some(json!("redacted")));
   }
 }

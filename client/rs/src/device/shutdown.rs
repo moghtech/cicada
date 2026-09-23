@@ -55,9 +55,12 @@ impl Shutdown {
 
   /// Blocking sleep in short increments, returning early (with
   /// `true`) once triggered, so long waits never delay a shutdown.
+  /// A duration too long to represent waits for the trigger alone.
   pub fn sleep_unless_triggered(&self, duration: Duration) -> bool {
-    let deadline = std::time::Instant::now() + duration;
-    while std::time::Instant::now() < deadline {
+    let deadline = std::time::Instant::now().checked_add(duration);
+    while deadline
+      .is_none_or(|deadline| std::time::Instant::now() < deadline)
+    {
       if self.is_triggered() {
         return true;
       }

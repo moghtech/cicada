@@ -71,7 +71,7 @@ pub type ListEnvironmentsResponse = Vec<EnvironmentRecord>;
 #[utoipa::path(
   post,
   path = "/read/GetEnvironment",
-  description = "Get a secret environment by id or name",
+  description = "Get a secret environment by id or path",
   request_body(content = GetEnvironment),
   responses(
     (status = 200, description = "The environment", body = GetEnvironmentResponse),
@@ -81,11 +81,10 @@ pub type ListEnvironmentsResponse = Vec<EnvironmentRecord>;
 )]
 pub fn get_environment() {}
 
-/// Get a secret environment by id or path, including the calling
-/// client's read / write access to it.
+/// Get an active secret environment by id or path (`app/prod`),
+/// including the calling client's read / write access to it.
+/// FORBIDDEN (403) unless the client may read secrets in it.
 /// Response: [GetEnvironmentResponse].
-/// An active environment by id or path. FORBIDDEN (403) unless the
-/// client may read secrets in it. Response: [GetEnvironmentResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

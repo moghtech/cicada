@@ -38,7 +38,10 @@ pub struct CreateFilesystem {
   /// The name of the filesystem. Devices mount it at
   /// `<mount_root>/<name>`, so it is trimmed and must be a single
   /// ordinary path component. So not empty, not `.` or `..`, and
-  /// without `/` or NUL characters (400).
+  /// without `/` or NUL characters (400). None of `, | ; ?` or a
+  /// line break either: they separate mount specs, their
+  /// parameters and hook selectors, and start the query of a
+  /// `cicada://` path (400).
   pub name: String,
   /// The default checkpointing mode
   /// - `"Enabled"`
@@ -102,7 +105,9 @@ pub struct UpdateFilesystem {
   /// The name of the filesystem. Trimmed; it must be a single
   /// ordinary path component: not empty, not `.` or `..`, and
   /// without `/` or NUL characters (400) — devices mount it at
-  /// `<mount_root>/<name>`.
+  /// `<mount_root>/<name>`. None of `, | ; ?` or a line break
+  /// either: they separate mount specs, their parameters and hook
+  /// selectors, and start the query of a `cicada://` path (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The default checkpointing mode

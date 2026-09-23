@@ -121,6 +121,7 @@ pub type RotateCheckpointEnvelopeKeyResponse = CheckpointEntity;
   request_body(content = DeleteCheckpoint),
   responses(
     (status = 200, description = "The deleted checkpoint", body = DeleteCheckpointResponse),
+    (status = 400, description = "The checkpoint is its target's newest", body = mogh_error::Serror),
     (status = 404, description = "Checkpoint not found", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
@@ -128,6 +129,12 @@ pub type RotateCheckpointEnvelopeKeyResponse = CheckpointEntity;
 pub fn delete_checkpoint() {}
 
 /// Delete a checkpoint. Response: [DeleteCheckpointResponse].
+///
+/// A target's newest checkpoint cannot be deleted (400): its value
+/// is the target's current contents, and for secrets its number is
+/// the current Vault version, which must never be reused. Older
+/// checkpoints can be pruned freely; deleting the target removes
+/// them all.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -153,12 +160,16 @@ pub type DeleteCheckpointResponse = CheckpointEntity;
   request_body(content = BatchDeleteCheckpoints),
   responses(
     (status = 200, description = "The deleted checkpoints", body = BatchDeleteCheckpointsResponse),
+    (status = 400, description = "A checkpoint in the batch is its target's newest", body = mogh_error::Serror),
     (status = 500, description = "Request failed", body = mogh_error::Serror)
   ),
 )]
 pub fn batch_delete_checkpoints() {}
 
 /// Batch delete checkpoints. Response: [BatchDeleteCheckpointsResponse].
+///
+/// Refused as a whole (400, naming it) if any checkpoint in the
+/// batch is its target's newest, see [DeleteCheckpoint].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

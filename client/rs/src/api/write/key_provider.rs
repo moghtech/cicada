@@ -131,9 +131,16 @@ pub type CreateKeyProviderResponse = KeyProviderRecord;
 )]
 pub fn update_key_provider() {}
 
-/// Update a key provider. Fields left null are unchanged. Changes
-/// apply the next time a key on the provider loads (keys already
-/// loaded stay cached; Uninitialize one to force a reload).
+/// Update a key provider. Fields left null are unchanged; an empty
+/// string clears the fields documented so (the credential id, the
+/// credential file paths and the inline credential parts). The
+/// result must still hold a usable credential for the kind, or the
+/// update is refused (400), also when concurrent updates together
+/// would leave none. An update keeping a stored inline credential
+/// part is refused (409, retry) when the stored credential changed
+/// since it was read. Changes apply the next time a key on
+/// the provider loads (keys already loaded stay cached;
+/// Uninitialize one to force a reload).
 /// Admin only.
 /// Response: [UpdateKeyProviderResponse].
 #[typeshare]
@@ -166,16 +173,24 @@ pub struct UpdateKeyProvider {
   /// under `encryption_key` when given, else the provider's
   /// current bootstrap key), switching the provider off (and
   /// clearing) its credential file paths. Cannot be combined with
-  /// the file path fields. Conversely, updating a file path field
+  /// the file path fields. Conversely, setting a file path field
   /// on a provider holding an inline credential switches it back
   /// to files, clearing the stored credential.
+  ///
+  /// An empty string clears the stored token, keeping an OvhKms
+  /// provider's stored `certificate`; clearing the last inline
+  /// credential part is refused (400), switch to files instead.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub credential: Option<String>,
   /// OvhKms kind only. Store the mTLS access certificate PEM
   /// inline, alongside (or instead of) `credential`. May hold the
   /// private key combined, or pass it via `certificate_key`. A
   /// partial update (only `credential` or only `certificate`)
-  /// keeps the other stored part.
+  /// keeps the other stored part, unless it is explicitly cleared
+  /// with an empty string.
+  ///
+  /// An empty string clears the stored certificate (and its
+  /// private key), keeping the stored token.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate: Option<String>,
   /// OvhKms kind only. The private key PEM for `certificate`.
@@ -188,15 +203,23 @@ pub struct UpdateKeyProvider {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub encryption_key: Option<EncryptionKeyId>,
   /// Update the path to the bearer token / application credential
-  /// secret / Vault token file on the Core host.
+  /// secret / Vault token file on the Core host. An empty string
+  /// clears it: a provider on files still needs a credential file
+  /// (OvhKms this or `certificate_path`, Barbican / Vault this),
+  /// else 400. Only a path being set switches a provider holding
+  /// an inline credential to files; clearing one does not.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
   /// OvhKms kind only. Update the path to the mTLS access
-  /// certificate PEM file on the Core host.
+  /// certificate PEM file on the Core host. An empty string clears
+  /// it: `token_path` must remain, and `certificate_key_path` be
+  /// cleared along with it (or unset), else 400.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_path: Option<String>,
   /// OvhKms kind only. Update the path to the mTLS access
-  /// certificate's private key PEM file on the Core host.
+  /// certificate's private key PEM file on the Core host. An empty
+  /// string clears it (the certificate PEM file then holds the
+  /// private key combined).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_key_path: Option<String>,
 }

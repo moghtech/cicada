@@ -17,6 +17,7 @@ use crate::{
     node::NodeListItem,
     secret::SecretListItem,
     secret_provider::SecretProviderRecord,
+    user::UserListItem,
   },
 };
 
@@ -201,4 +202,10 @@ pub struct GetEncryptionKeyUsageResponse {
   /// Login providers whose client secret is encrypted with this
   /// key.
   pub login_providers: Vec<LoginProviderRecord>,
+  /// Users whose TOTP secret is encrypted with this key.
+  pub users: Vec<UserListItem>,
+  /// Whether any active item references the key. The lists above
+  /// include archived items, which do not count: an active key can
+  /// be archived exactly when this is false.
+  pub in_use: bool,
 }

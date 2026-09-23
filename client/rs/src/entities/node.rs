@@ -124,10 +124,11 @@ pub struct NodeEntity {
   pub updated_at: Iso8601Timestamp,
 }
 
-/// Nodes stored on the database, with encrypted data
-#[typeshare]
+/// Nodes stored on the database, with encrypted data. Core's
+/// own row type: no api request returns it (they return
+/// [NodeEntity] and the list items), so it is neither
+/// typeshared nor in the OpenAPI schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NodeRecord {
   /// The unique node id
   pub id: NodeId,
@@ -170,13 +171,10 @@ pub struct NodeRecord {
   pub data: Option<EncryptedData>,
   /// When the node was archived (moved to the archive by a delete),
   /// as ISO8601 timestamp. Null for active nodes.
-  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
-  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
   /// Updated at as ISO8601 timestamp.
-  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
 }
 

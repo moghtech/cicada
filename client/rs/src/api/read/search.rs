@@ -47,20 +47,34 @@ pub struct Search {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SearchResponse {
+  /// Encryption keys whose name matches. Connection config is
+  /// redacted for non-admin users.
   pub encryption_keys: Vec<EncryptionKeyEntity>,
-  /// Key providers whose name matches.
+  /// Key providers whose name matches. Connection config is
+  /// redacted for non-admin users.
   pub key_providers: Vec<KeyProviderRecord>,
-  /// Secret environments whose name matches. Access flags are not
-  /// stamped in search results.
+  /// Secret environments whose path matches, narrowed to granted
+  /// environments. The read / write access flags are stamped per
+  /// client, as in ListEnvironments.
   pub environments: Vec<EnvironmentRecord>,
+  /// Secrets whose name matches, narrowed to granted environments
+  /// (secrets of archived environments excluded).
   pub secrets: Vec<SecretListItem>,
+  /// Secret providers whose name matches. Connection config is
+  /// redacted for non-admin users.
   pub secret_providers: Vec<SecretProviderRecord>,
   /// Filesystem providers whose name matches. Claims are not
-  /// hydrated in search results.
+  /// hydrated in search results, and connection config is redacted
+  /// for non-admin users.
   pub filesystem_providers: Vec<FilesystemProviderRecord>,
-  /// Secret mappings whose name matches.
+  /// Secret mappings whose name matches, narrowed to granted
+  /// environments.
   pub secret_mappings: Vec<SecretMappingRecord>,
+  /// Filesystems whose name matches, narrowed to granted
+  /// filesystems.
   pub filesystems: Vec<FilesystemRecord>,
+  /// Nodes whose name matches, narrowed to granted filesystems
+  /// (nodes of archived filesystems excluded).
   pub nodes: Vec<NodeListItem>,
   /// Policies whose name matches. Admin users only, empty for
   /// everyone else.

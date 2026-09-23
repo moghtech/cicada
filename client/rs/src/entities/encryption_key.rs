@@ -6,7 +6,8 @@ use crate::entities::{
   Iso8601Timestamp, key_provider::KeyProviderId,
 };
 
-/// Record fields are encrypted by storing them as [EncryptedData] type.
+/// Record fields are encrypted by storing them as
+/// [EncryptedData](crate::entities::EncryptedData) type.
 /// These keys are themselves encrypted using an [EncryptionKeyRecord],
 /// which can point to an in-memory key or a remote KMS.
 #[typeshare]
@@ -74,7 +75,8 @@ impl EncryptionKeyEntity {
   }
 }
 
-/// Record fields are encrypted by storing them as [EncryptedData] type.
+/// Record fields are encrypted by storing them as
+/// [EncryptedData](crate::entities::EncryptedData) type.
 /// These keys are themselves encrypted using an [EncryptionKeyRecord],
 /// which can point to an in-memory key or a remote KMS.
 #[typeshare]

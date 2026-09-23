@@ -35,8 +35,11 @@ pub fn create_environment() {}
 #[error(mogh_error::Error)]
 pub struct CreateEnvironment {
   /// The leaf name of the environment, unique among the active
-  /// environments sharing its parent. Not empty, not `.` / `..`,
-  /// no `/`.
+  /// environments sharing its parent. Trimmed, not empty, not `.`
+  /// / `..`, no `/` or NUL, and none of `+ , & | ; ? =` or a line
+  /// break: the separators of the environment lists and specs of
+  /// mount specs (`env=`), `CICADA_ENVIRONMENTS` and
+  /// `cicada://…?env=` paths, which have no escape (400).
   pub name: String,
   /// The parent environment (id or path). The new environment
   /// inherits it, and lives at `<parent path>/<name>`. Omitted: a
@@ -85,7 +88,8 @@ pub struct UpdateEnvironment {
   /// The leaf name of the environment. Interpolation requests,
   /// mounts and the Vault compatible API address environments by
   /// path, so renaming changes the paths of the environment and
-  /// its whole subtree.
+  /// its whole subtree. The [CreateEnvironment] name rule applies
+  /// (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Move the environment under another parent (id or path), or
@@ -248,8 +252,11 @@ pub fn batch_restore_environments() {}
 /// Batch restore archived environments. Admin only.
 /// Response: [BatchRestoreEnvironmentsResponse].
 ///
-/// Restores apply per id in order (see [RestoreEnvironment]), all
-/// or nothing: any failure rolls back the whole batch.
+/// Restores apply parents first (see [RestoreEnvironment]: a child
+/// only restores under an active parent), so a child and its
+/// parent restore together in any request order; the response
+/// keeps request order. All or nothing: any failure rolls back the
+/// whole batch.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

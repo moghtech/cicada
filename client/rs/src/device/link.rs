@@ -4,15 +4,15 @@
 //!
 //! - [Link] is the request facade: blocking `read` / `write` for
 //!   synchronous callers (periphery's sync loops and FUSE handlers,
-//!   the loader's threads), async twins for tasks on the runtime.
-//!   While the socket is down requests fail fast with
-//!   [WsDisconnected], so callers degrade into quick errors instead
-//!   of hanging.
+//!   the loader's threads). While the socket is down requests fail
+//!   fast with [WsDisconnected], so callers degrade into quick
+//!   errors instead of hanging.
 //! - [supervisor] owns the connection: connect (onboarding on 401,
 //!   recovery on an expired key), serve until it dies, back off,
 //!   reconnect.
 
 use std::{
+  collections::HashSet,
   sync::{Arc, Mutex, OnceLock, RwLock},
   time::{Duration, Instant},
 };
@@ -29,7 +29,7 @@ use crate::{
     write::CicadaWriteRequest,
     ws::{
       ChangeEvent, DeviceCommand, HELLO_THROTTLE, MountInfo,
-      WS_PROTOCOL, WsHello,
+      PING_INTERVAL, WS_PROTOCOL, WsHello,
     },
   },
   ws::{WsConnectOptions, WsConnection, WsDisconnected, WsPush},
@@ -37,14 +37,22 @@ use crate::{
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// A connection that stayed up at least this long was healthy, so
-/// the reconnect after it starts back at [INITIAL_BACKOFF]. One
-/// that died sooner, or that Core kicked, keeps escalating instead.
+/// the escalation starts over: the reconnect after it waits
+/// [INITIAL_BACKOFF] at most, whatever an earlier outage pushed the
+/// backoff to. A healthy connection Core kicked (a Core restart, a
+/// device update) waits that first step before reconnecting; one
+/// that dropped otherwise reconnects at once. A connection that
+/// died sooner keeps escalating instead: two instances sharing a
+/// key supersede each other in turns, and a flapping Core should
+/// not be hammered.
 const HEALTHY_AFTER: Duration = Duration::from_secs(15);
 /// Every Hello carries the mount declaration, and Core stores it
 /// per connection and re-resolves its event subscriptions from it,
 /// so it stays small. Identical declarations collapse into one, and
-/// a runaway config is truncated rather than sent.
-pub const MAX_DECLARED_MOUNTS: usize = 256;
+/// a runaway config is truncated rather than sent, keeping a mount
+/// for every filesystem and environment first (see
+/// [normalize_mounts]).
+pub(crate) const MAX_DECLARED_MOUNTS: usize = 256;
 /// A repeat Hello waits this long past the throttle (and past the
 /// last change to the declaration) so a burst of changes collapses
 /// into one, and so the throttle is measured with a margin: Core
@@ -53,6 +61,17 @@ const REHELLO_SETTLE: Duration = Duration::from_secs(1);
 
 /// What the link tells its owner. Every method has a no-op default;
 /// `()` implements it for owners that only request.
+///
+/// Every hook is called inline on the task [supervisor] runs as,
+/// inside its tokio runtime. While a hook runs, the connection's
+/// push loop (events, commands, kicks, repeat Hellos) waits for it,
+/// and on a current-thread runtime (the loader's) so does all
+/// request traffic. Hooks must return quickly and never block:
+/// record what happened (set a flag, notify a condvar, send on a
+/// channel) and do the work elsewhere, on the owner's own threads
+/// or in a `tokio::task::spawn_blocking` task (the runtime context
+/// is available). Never call the blocking [Link::read] /
+/// [Link::write] from a hook itself: they panic inside the runtime.
 pub trait LinkHooks: Send + Sync + 'static {
   /// A connection is up and stored: requests go through, and
   /// anything may have changed while disconnected.
@@ -67,10 +86,6 @@ pub trait LinkHooks: Send + Sync + 'static {
   /// A repeat Hello went out with these mounts: Core subscribes the
   /// connection to their change events once it processes it.
   fn on_hello(&self, _mounts: &[MountInfo]) {}
-  /// Core is closing the connection, after the reason was logged.
-  fn on_kick(&self, _reason: &str) {}
-  /// The connection is gone; requests fail fast until the next one.
-  fn on_disconnect(&self) {}
 }
 
 impl LinkHooks for () {}
@@ -86,7 +101,7 @@ pub struct Link {
   connected: watch::Sender<bool>,
   request_timeout: Duration,
   /// The declared mounts, sent in every Hello.
-  mounts: Mutex<Vec<MountInfo>>,
+  declaration: Mutex<Declaration>,
   /// The declaration changed while connected: re-Hello, coalesced
   /// and throttled by [run_connection].
   rehello: Notify,
@@ -99,13 +114,13 @@ impl Link {
       connection: RwLock::new(None),
       connected: watch::channel(false).0,
       request_timeout,
-      mounts: Mutex::new(Vec::new()),
+      declaration: Mutex::new(Declaration::default()),
       rehello: Notify::new(),
     }
   }
 
   /// The live connection, if any.
-  pub fn connection(&self) -> Option<WsConnection> {
+  pub(crate) fn connection(&self) -> Option<WsConnection> {
     self
       .connection
       .read()
@@ -120,20 +135,22 @@ impl Link {
   }
 
   /// Whether the link is connected right now. For blocking threads
-  /// polling for a reconnect without the runtime.
+  /// polling for a reconnect without the runtime. Tracks every
+  /// (dis)connect, whether or not anything waits on the change.
   pub fn is_connected(&self) -> bool {
     *self.connected.borrow()
   }
 
   /// Follows [Self::is_connected] changes.
-  pub fn subscribe(&self) -> watch::Receiver<bool> {
+  pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
     self.connected.subscribe()
   }
 
   /// A typed read over the socket, blocking the calling thread.
   /// Fails fast with [WsDisconnected] while the socket is down (or
   /// before the supervisor started). Must run off the runtime
-  /// threads (a blocking pool thread, a caller's own thread).
+  /// threads (a blocking pool thread, a caller's own thread): it
+  /// panics on one, [LinkHooks] included.
   pub fn read<T>(&self, request: T) -> anyhow::Result<T::Response>
   where
     T: Serialize + CicadaReadRequest,
@@ -145,7 +162,8 @@ impl Link {
     self.block_on_request(conn.read(request))
   }
 
-  /// A typed write over the socket, blocking the calling thread.
+  /// A typed write over the socket, blocking the calling thread,
+  /// like [Self::read].
   pub fn write<T>(&self, request: T) -> anyhow::Result<T::Response>
   where
     T: Serialize + CicadaWriteRequest,
@@ -155,36 +173,6 @@ impl Link {
       return Err(WsDisconnected.into());
     };
     self.block_on_request(conn.write(request))
-  }
-
-  /// A typed read over the socket, for tasks on the runtime.
-  pub async fn read_async<T>(
-    &self,
-    request: T,
-  ) -> anyhow::Result<T::Response>
-  where
-    T: Serialize + CicadaReadRequest,
-    T::Response: DeserializeOwned,
-  {
-    let Some(conn) = self.connection() else {
-      return Err(WsDisconnected.into());
-    };
-    self.bounded(conn.read(request)).await
-  }
-
-  /// A typed write over the socket, for tasks on the runtime.
-  pub async fn write_async<T>(
-    &self,
-    request: T,
-  ) -> anyhow::Result<T::Response>
-  where
-    T: Serialize + CicadaWriteRequest,
-    T::Response: DeserializeOwned,
-  {
-    let Some(conn) = self.connection() else {
-      return Err(WsDisconnected.into());
-    };
-    self.bounded(conn.write(request)).await
   }
 
   /// Runs the request future on the runtime from this (non-async)
@@ -217,18 +205,39 @@ impl Link {
   /// live connection Core's view is refreshed with a repeat Hello,
   /// coalesced with other changes and spaced by [HELLO_THROTTLE]
   /// (Core drops repeat Hellos that come faster).
-  pub fn set_mounts(&self, mounts: Vec<MountInfo>) {
-    *self.mounts.lock().unwrap_or_else(|e| e.into_inner()) =
-      normalize_mounts(mounts);
+  ///
+  /// Returns whether Core still subscribes the connection to the
+  /// change events of every mount given. Past 256 distinct mounts
+  /// the declaration is truncated, keeping one mount for each
+  /// filesystem and environment first, so this only turns `false`
+  /// when those alone do not fit: then some mounts get no change
+  /// events, and an owner serving content from a cache that events
+  /// keep current must stop trusting it.
+  pub fn set_mounts(&self, mounts: Vec<MountInfo>) -> bool {
+    let next = normalize_mounts(mounts);
+    let complete = next.complete;
+    let mut declaration =
+      self.declaration.lock().unwrap_or_else(|e| e.into_inner());
+    // Logged when the truncation changes, not on every declaration
+    // (the loader re-declares on every new load).
+    if (next.omitted, next.complete)
+      != (declaration.omitted, declaration.complete)
+    {
+      next.warn_truncated();
+    }
+    *declaration = next;
+    drop(declaration);
     self.rehello.notify_one();
+    complete
   }
 
   /// The declared mounts.
-  pub fn mounts(&self) -> Vec<MountInfo> {
+  pub(crate) fn mounts(&self) -> Vec<MountInfo> {
     self
-      .mounts
+      .declaration
       .lock()
       .unwrap_or_else(|e| e.into_inner())
+      .mounts
       .clone()
   }
 
@@ -250,35 +259,127 @@ impl Link {
   }
 }
 
+/// A mount declaration after [normalize_mounts].
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Declaration {
+  /// What goes out in the Hello, in the given order.
+  pub(crate) mounts: Vec<MountInfo>,
+  /// The distinct mounts left out past [MAX_DECLARED_MOUNTS].
+  pub(crate) omitted: usize,
+  /// Whether the declared mounts still name every filesystem and
+  /// environment the full set does. Core subscribes the connection
+  /// to exactly those, so then every mount, listed or not, gets its
+  /// change events.
+  pub(crate) complete: bool,
+}
+
+impl Default for Declaration {
+  fn default() -> Self {
+    Declaration {
+      mounts: Vec::new(),
+      omitted: 0,
+      complete: true,
+    }
+  }
+}
+
+impl Declaration {
+  fn warn_truncated(&self) {
+    let declared = self.mounts.len();
+    let total = declared + self.omitted;
+    if !self.complete {
+      warn!(
+        "Declaring {declared} of {total} mounts to Core | the rest name filesystems or environments no declared mount does, so Core pushes no change events for them"
+      );
+    } else if self.omitted > 0 {
+      warn!(
+        "Declaring {declared} of {total} mounts to Core | the rest are not listed on the device, but every filesystem and environment they use is, so they still get change events"
+      );
+    }
+  }
+}
+
 /// Deduplicates and caps a mount declaration, see
-/// [MAX_DECLARED_MOUNTS].
-pub fn normalize_mounts(mounts: Vec<MountInfo>) -> Vec<MountInfo> {
+/// [MAX_DECLARED_MOUNTS]. Past the cap, the mounts naming a
+/// filesystem or environment no earlier pick names come first (Core
+/// resolves its event subscriptions from those two alone, so they
+/// keep every mount subscribed), then the rest in order. The result
+/// keeps the given order, so equal sets declare equal.
+pub(crate) fn normalize_mounts(
+  mounts: Vec<MountInfo>,
+) -> Declaration {
   let mut unique = Vec::<MountInfo>::with_capacity(mounts.len());
   for mount in mounts {
     if !unique.contains(&mount) {
       unique.push(mount);
     }
   }
-  if unique.len() > MAX_DECLARED_MOUNTS {
-    warn!(
-      "Declaring only the first {MAX_DECLARED_MOUNTS} of {} mounts to Core | the rest still work, they are just not listed on the device",
-      unique.len()
-    );
-    unique.truncate(MAX_DECLARED_MOUNTS);
+  if unique.len() <= MAX_DECLARED_MOUNTS {
+    return Declaration {
+      mounts: unique,
+      ..Declaration::default()
+    };
   }
-  unique
+  let mut picked = vec![false; unique.len()];
+  let mut count = 0;
+  let mut complete = true;
+  let mut filesystems = HashSet::<&str>::new();
+  let mut environments = HashSet::<&str>::new();
+  for (i, mount) in unique.iter().enumerate() {
+    let new_filesystem = mount
+      .filesystem
+      .as_deref()
+      .is_some_and(|filesystem| !filesystems.contains(filesystem));
+    let new_environment =
+      mount.environments.iter().any(|environment| {
+        !environments.contains(environment.as_str())
+      });
+    if !new_filesystem && !new_environment {
+      continue;
+    }
+    if count == MAX_DECLARED_MOUNTS {
+      complete = false;
+      break;
+    }
+    picked[i] = true;
+    count += 1;
+    filesystems.extend(mount.filesystem.as_deref());
+    environments
+      .extend(mount.environments.iter().map(String::as_str));
+  }
+  for pick in &mut picked {
+    if count == MAX_DECLARED_MOUNTS {
+      break;
+    }
+    if !*pick {
+      *pick = true;
+      count += 1;
+    }
+  }
+  let omitted = unique.len() - count;
+  let mounts = unique
+    .into_iter()
+    .zip(picked)
+    .filter_map(|(mount, picked)| picked.then_some(mount))
+    .collect();
+  Declaration {
+    mounts,
+    omitted,
+    complete,
+  }
 }
 
 /// Owns the websocket until `link_shutdown` triggers: connect
 /// (onboarding on 401), serve until the connection dies, back off,
 /// reconnect. Spawn once on the runtime the blocking requests
-/// should run on.
+/// should run on. The `hooks` run inline on this task (see
+/// [LinkHooks]).
 ///
 /// `link_shutdown` is not the device's shutdown on purpose: a
 /// periphery keeps the link up past its own shutdown, until the
 /// mounts pushed their final changes.
 ///
-/// Spans: one `CoreConnect` per attempt (see [connect]), closed
+/// Spans: one `CoreConnect` per attempt (see `connect`), closed
 /// once its outcome is known, and one `CoreConnection` over each
 /// live connection, closed when it dies. Never one over the loop
 /// itself: a span that never closes never exports, and everything
@@ -291,15 +392,18 @@ pub async fn supervisor(
   let link = &device.link;
   let _ = link.handle.set(tokio::runtime::Handle::current());
   let config = &device.config;
-  // Floor: anywhere near Core's 20s ping period, a healthy but
-  // briefly delayed ping would tear the connection down and force
-  // a full resync, the exact storm a low value would cause. Two
-  // ping periods plus slack; anything below is a config typo.
-  let silence_timeout_secs = config.ws_silence_timeout_secs.max(45);
+  // Floor: anywhere near Core's ping period, a healthy but briefly
+  // delayed ping would tear the connection down and force a full
+  // resync, the exact storm a low value would cause. Two ping
+  // periods plus slack; anything below is a config typo.
+  let silence_timeout_secs = config
+    .ws_silence_timeout_secs
+    .max(silence_timeout_floor_secs());
   if silence_timeout_secs != config.ws_silence_timeout_secs {
     warn!(
-      "ws_silence_timeout_secs = {} is too close to Core's 20s ping period, using {silence_timeout_secs}s",
-      config.ws_silence_timeout_secs
+      "ws_silence_timeout_secs = {} is too close to Core's {}s ping period, using {silence_timeout_secs}s",
+      config.ws_silence_timeout_secs,
+      PING_INTERVAL.as_secs()
     );
   }
   let options = WsConnectOptions {
@@ -347,7 +451,9 @@ pub async fn supervisor(
           if link_shutdown.is_triggered() {
             conn.close();
           }
-          let _ = link.connected.send(true);
+          // send_replace: a plain send stores nothing while no one
+          // subscribes, which would leave is_connected stale.
+          link.connected.send_replace(true);
           hooks.on_connect(&conn);
           run_connection(
             &device,
@@ -363,37 +469,32 @@ pub async fn supervisor(
         .await;
 
         link.store(None);
-        let _ = link.connected.send(false);
-        hooks.on_disconnect();
+        link.connected.send_replace(false);
         if link_shutdown.is_triggered() {
           continue;
         }
-        // A connection Core kicked, or one that died within
-        // seconds, was not healthy: keep escalating the backoff
-        // instead of reconnecting at once. Two devices sharing a
-        // key otherwise supersede each other in a tight loop.
-        // A rotation retired the key this session was admitted
-        // under: nothing is wrong, reconnect at once under the new
-        // key (the client already signs with it).
-        if kicked
-          .as_deref()
-          .is_some_and(|reason| reason.contains("public key removed"))
-        {
-          info!("Reconnecting under the rotated device key");
-          backoff = INITIAL_BACKOFF;
-          continue;
-        }
-        if kicked.is_some() || connected_at.elapsed() < HEALTHY_AFTER
-        {
-          warn!(
-            "Lost Core websocket connection, reconnecting in {}s...",
-            backoff.as_secs()
-          );
-          backoff =
-            sleep_backoff(backoff, max_backoff, &link_shutdown).await;
-        } else {
-          backoff = INITIAL_BACKOFF;
-          warn!("Lost Core websocket connection, reconnecting...");
+        let (reconnect, from) = after_connection(
+          backoff,
+          connected_at.elapsed(),
+          kicked.as_deref(),
+        );
+        backoff = from;
+        match reconnect {
+          Reconnect::Rotated => {
+            info!("Reconnecting under the rotated device key")
+          }
+          Reconnect::Now => {
+            warn!("Lost Core websocket connection, reconnecting...")
+          }
+          Reconnect::Backoff => {
+            warn!(
+              "Lost Core websocket connection, reconnecting in {}s...",
+              backoff.as_secs()
+            );
+            backoff =
+              sleep_backoff(backoff, max_backoff, &link_shutdown)
+                .await;
+          }
         }
       }
       // Just onboarded: the next connect should authenticate, so
@@ -485,21 +586,67 @@ async fn connect(
   Connect::Failed
 }
 
+/// The `ws_silence_timeout_secs` floor: two of Core's
+/// [PING_INTERVAL]s plus slack.
+fn silence_timeout_floor_secs() -> u64 {
+  (PING_INTERVAL * 2).as_secs() + 5
+}
+
+/// How the supervisor reconnects after a connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reconnect {
+  /// A rotation retired the key the session was admitted under:
+  /// nothing is wrong, reconnect at once under the new key (the
+  /// client already signs with it).
+  Rotated,
+  /// A healthy connection that dropped: reconnect at once.
+  Now,
+  /// Sleep the backoff first: Core kicked the connection, or it
+  /// died within seconds.
+  Backoff,
+}
+
+/// What follows a connection that lived `lived` and ended, `kicked`
+/// with Core's reason or not, and the backoff from here. The choice
+/// rests on this connection alone: a healthy one (see
+/// [HEALTHY_AFTER]) resets the escalation, kicked or not, so an
+/// earlier outage never taxes a routine Core restart.
+fn after_connection(
+  backoff: Duration,
+  lived: Duration,
+  kicked: Option<&str>,
+) -> (Reconnect, Duration) {
+  if kicked
+    .is_some_and(|reason| reason.contains("public key removed"))
+  {
+    return (Reconnect::Rotated, INITIAL_BACKOFF);
+  }
+  let healthy = lived >= HEALTHY_AFTER;
+  let backoff = if healthy { INITIAL_BACKOFF } else { backoff };
+  if kicked.is_some() || !healthy {
+    (Reconnect::Backoff, backoff)
+  } else {
+    (Reconnect::Now, backoff)
+  }
+}
+
+/// The backoff after one more failed or unhealthy attempt: doubled,
+/// up to `max_backoff`.
+fn escalate(backoff: Duration, max_backoff: Duration) -> Duration {
+  (backoff * 2).min(max_backoff)
+}
+
 /// Sleeps `backoff` (±25% jitter, so devices that lost Core
-/// together do not all reconnect in the same instant) and returns
-/// the next, doubled backoff. In 250ms increments so the link
-/// shutdown stays responsive.
+/// together do not all reconnect in the same instant), ending early
+/// on the link shutdown, and returns the next backoff.
 async fn sleep_backoff(
   backoff: Duration,
   max_backoff: Duration,
   link_shutdown: &Shutdown,
 ) -> Duration {
   let jittered = backoff.mul_f64(rand::random_range(0.75..=1.25));
-  let deadline = Instant::now() + jittered;
-  while Instant::now() < deadline && !link_shutdown.is_triggered() {
-    tokio::time::sleep(Duration::from_millis(250)).await;
-  }
-  (backoff * 2).min(max_backoff)
+  link_shutdown.sleep(jittered).await;
+  escalate(backoff, max_backoff)
 }
 
 /// When a repeat Hello may go out: right away (settled) the first
@@ -515,8 +662,9 @@ fn next_rehello(last: Option<Instant>, now: Instant) -> Instant {
 
 /// Serves one live connection: routes pushes to the hooks and
 /// refreshes the mount declaration on change, until the connection
-/// dies or the link shuts down. Returns the reason when Core kicked
-/// the connection.
+/// dies or the link shuts down (the connection is closed then, even
+/// a quiet one). Returns the reason when Core kicked the
+/// connection.
 async fn run_connection(
   device: &Arc<Device>,
   hooks: &Arc<dyn LinkHooks>,
@@ -538,32 +686,30 @@ async fn run_connection(
   loop {
     tokio::select! {
       _ = conn.closed() => {
-        // Core queues its courtesy Kick right before closing, so
-        // both are often ready together and the close may win the
-        // select: take a Kick still sitting in the channel, so the
-        // reason (and the reconnect policy it decides) is known.
-        while let Ok(WsPush::Kick(reason)) = push_rx.try_recv() {
-          note_kick(&reason);
-          hooks.on_kick(&reason);
-          kicked = Some(reason);
-        }
+        // The reader marks the connection closed only after queuing
+        // its last push, so both are often ready together and the
+        // close may win the select. Everything still queued counts:
+        // an event, a command, and Core's courtesy Kick right
+        // before its close, whose reason decides the reconnect
+        // policy.
+        return drain_pushes(device, hooks.as_ref(), &mut push_rx)
+          .or(kicked);
+      }
+      _ = link_shutdown.triggered() => {
+        // A quiet connection wakes no other arm (pings never
+        // surface): close it here, not on the next push.
+        conn.close();
         return kicked;
       }
       push = push_rx.recv() => {
         match push {
           None => return kicked,
-          Some(WsPush::Events(events)) => hooks.on_events(events),
-          Some(WsPush::Command(command)) => {
-            if let DeviceCommand::RotateKey {} = &command {
-              info!("Core requested a device key rotation");
-              device.request_rotation();
+          Some(push) => {
+            if let Some(reason) =
+              handle_push(device, hooks.as_ref(), push)
+            {
+              kicked = Some(reason);
             }
-            hooks.on_command(&command);
-          }
-          Some(WsPush::Kick(reason)) => {
-            note_kick(&reason);
-            hooks.on_kick(&reason);
-            kicked = Some(reason);
           }
         }
       }
@@ -582,7 +728,7 @@ async fn run_connection(
           debug!("Refreshing the mount declaration on Core");
           let mounts = hello.mounts.clone();
           // A failed send means the connection died: the closed
-          // arm takes it from here, draining a queued Kick.
+          // arm takes it from here, draining what is queued.
           if conn.send_hello(hello).await.is_err() {
             continue;
           }
@@ -601,6 +747,50 @@ async fn run_connection(
   }
 }
 
+/// Routes one push to the hooks: events and commands (a
+/// `RotateKey` requests the rotation first), and Core's kick,
+/// logged, whose reason is returned.
+fn handle_push(
+  device: &Device,
+  hooks: &dyn LinkHooks,
+  push: WsPush,
+) -> Option<String> {
+  match push {
+    WsPush::Events(events) => {
+      hooks.on_events(events);
+      None
+    }
+    WsPush::Command(command) => {
+      if let DeviceCommand::RotateKey {} = &command {
+        info!("Core requested a device key rotation");
+        device.request_rotation();
+      }
+      hooks.on_command(&command);
+      None
+    }
+    WsPush::Kick(reason) => {
+      note_kick(&reason);
+      Some(reason)
+    }
+  }
+}
+
+/// Handles every push still queued on a connection that closed,
+/// returning the last kick reason among them.
+fn drain_pushes(
+  device: &Device,
+  hooks: &dyn LinkHooks,
+  push_rx: &mut mpsc::Receiver<WsPush>,
+) -> Option<String> {
+  let mut kicked = None;
+  while let Ok(push) = push_rx.try_recv() {
+    if let Some(reason) = handle_push(device, hooks, push) {
+      kicked = Some(reason);
+    }
+  }
+  kicked
+}
+
 /// Logs Core's reason for closing the connection.
 fn note_kick(reason: &str) {
   if reason.contains("superseded") {
@@ -615,30 +805,155 @@ fn note_kick(reason: &str) {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::api::ws::MountKind;
+  use crate::{api::ws::MountKind, device::DeviceConfig};
 
-  #[test]
-  fn declared_mounts_are_deduplicated_and_capped() {
-    let mount = |mountpoint: &str| MountInfo {
-      filesystem: Some("app".to_string()),
+  fn mount(filesystem: &str, mountpoint: &str) -> MountInfo {
+    MountInfo {
+      filesystem: Some(filesystem.to_string()),
       environments: Vec::new(),
       kind: MountKind::Tmpfs,
       mountpoint: mountpoint.to_string(),
       rw: false,
-    };
+    }
+  }
+
+  #[test]
+  fn declared_mounts_are_deduplicated_and_capped() {
     // The same declaration twice collapses; a differing one stays.
+    let declaration = normalize_mounts(vec![
+      mount("app", "/run/cicada/app"),
+      mount("app", "/run/cicada/app"),
+      mount("app", "/run/cicada/other"),
+    ]);
     assert_eq!(
-      normalize_mounts(vec![
-        mount("/run/cicada/app"),
-        mount("/run/cicada/app"),
-        mount("/run/cicada/other"),
-      ]),
-      vec![mount("/run/cicada/app"), mount("/run/cicada/other")]
+      declaration,
+      Declaration {
+        mounts: vec![
+          mount("app", "/run/cicada/app"),
+          mount("app", "/run/cicada/other")
+        ],
+        omitted: 0,
+        complete: true,
+      }
     );
     let many = (0..MAX_DECLARED_MOUNTS + 10)
-      .map(|i| mount(&format!("/run/cicada/{i}")))
+      .map(|i| mount("app", &format!("/run/cicada/{i}")))
       .collect::<Vec<_>>();
-    assert_eq!(normalize_mounts(many).len(), MAX_DECLARED_MOUNTS);
+    let declaration = normalize_mounts(many);
+    assert_eq!(declaration.mounts.len(), MAX_DECLARED_MOUNTS);
+    assert_eq!(declaration.omitted, 10);
+    assert!(declaration.complete);
+  }
+
+  /// Truncation keeps a mount for every filesystem and environment
+  /// first, so Core still subscribes the connection to all of them,
+  /// wherever they sort.
+  #[test]
+  fn truncation_keeps_every_subscription() {
+    let mut mounts = (0..MAX_DECLARED_MOUNTS)
+      .map(|i| mount("a", &format!("a/{i}")))
+      .collect::<Vec<_>>();
+    mounts.push(MountInfo {
+      environments: vec!["zz-env".into()],
+      ..mount("a", "a/zz-env")
+    });
+    mounts.push(mount("zz", "zz/config.yaml"));
+    let declaration = normalize_mounts(mounts.clone());
+    assert!(declaration.complete);
+    assert_eq!(declaration.omitted, 2);
+    assert_eq!(declaration.mounts.len(), MAX_DECLARED_MOUNTS);
+    assert!(
+      declaration.mounts.contains(&mount("zz", "zz/config.yaml"))
+    );
+    assert!(
+      declaration
+        .mounts
+        .iter()
+        .any(|mount| mount.environments == ["zz-env"])
+    );
+    // The given order is kept: equal sets declare equal.
+    let positions = declaration
+      .mounts
+      .iter()
+      .map(|declared| {
+        mounts.iter().position(|mount| mount == declared).unwrap()
+      })
+      .collect::<Vec<_>>();
+    assert!(positions.is_sorted());
+    assert_eq!(normalize_mounts(mounts), declaration);
+
+    // More filesystems than fit: incomplete, some mounts get no
+    // change events.
+    let declaration = normalize_mounts(
+      (0..MAX_DECLARED_MOUNTS + 1)
+        .map(|i| mount(&format!("fs-{i}"), &format!("/m/{i}")))
+        .collect(),
+    );
+    assert!(!declaration.complete);
+    assert_eq!(declaration.omitted, 1);
+  }
+
+  #[test]
+  fn a_healthy_connection_resets_the_backoff() {
+    let escalated = Duration::from_secs(300);
+    let long = HEALTHY_AFTER + Duration::from_secs(3600);
+    let short = Duration::from_secs(2);
+    // Kicked after a long, healthy connection (a Core restart):
+    // the escalation of an earlier outage is forgotten, and only
+    // the first step is waited.
+    assert_eq!(
+      after_connection(
+        escalated,
+        long,
+        Some("core is shutting down")
+      ),
+      (Reconnect::Backoff, INITIAL_BACKOFF)
+    );
+    // Dropped after a long connection: at once.
+    assert_eq!(
+      after_connection(escalated, long, None),
+      (Reconnect::Now, INITIAL_BACKOFF)
+    );
+    // Short lived, kicked or not (two instances superseding each
+    // other, a flapping Core): keeps escalating.
+    assert_eq!(
+      after_connection(
+        Duration::from_secs(8),
+        short,
+        Some("superseded by a newer connection")
+      ),
+      (Reconnect::Backoff, Duration::from_secs(8))
+    );
+    assert_eq!(
+      after_connection(Duration::from_secs(8), short, None),
+      (Reconnect::Backoff, Duration::from_secs(8))
+    );
+    // A rotation retired the session's key: at once, reset.
+    assert_eq!(
+      after_connection(
+        escalated,
+        short,
+        Some("device public key removed")
+      ),
+      (Reconnect::Rotated, INITIAL_BACKOFF)
+    );
+    // Each escalation doubles, up to the configured cap.
+    let max = Duration::from_secs(300);
+    assert_eq!(
+      escalate(INITIAL_BACKOFF, max),
+      Duration::from_secs(2)
+    );
+    assert_eq!(escalate(Duration::from_secs(200), max), max);
+    assert_eq!(escalate(max, max), max);
+  }
+
+  #[test]
+  fn the_silence_floor_follows_the_ping_interval() {
+    assert_eq!(silence_timeout_floor_secs(), 45);
+    assert!(
+      DeviceConfig::default().ws_silence_timeout_secs
+        >= silence_timeout_floor_secs()
+    );
   }
 
   #[test]
@@ -671,7 +986,298 @@ mod tests {
       mountpoint: ".env".into(),
       rw: false,
     };
-    link.set_mounts(vec![mount.clone(), mount.clone()]);
+    assert!(link.set_mounts(vec![mount.clone(), mount.clone()]));
     assert_eq!(link.mounts(), vec![mount]);
+    // A declaration that cannot subscribe everything says so.
+    assert!(
+      !link.set_mounts(
+        (0..MAX_DECLARED_MOUNTS + 1)
+          .map(|i| MountInfo {
+            filesystem: Some(format!("fs-{i}")),
+            ..MountInfo {
+              filesystem: None,
+              environments: Vec::new(),
+              kind: MountKind::Loader,
+              mountpoint: format!("fs-{i}/config.yaml"),
+              rw: false,
+            }
+          })
+          .collect()
+      )
+    );
+  }
+
+  /// What the hooks saw, in order.
+  #[derive(Default)]
+  struct Recorder(Mutex<Vec<String>>);
+
+  impl Recorder {
+    fn seen(&self) -> Vec<String> {
+      self.0.lock().unwrap().clone()
+    }
+
+    fn push(&self, what: impl Into<String>) {
+      self.0.lock().unwrap().push(what.into());
+    }
+  }
+
+  impl LinkHooks for Recorder {
+    fn on_connect(&self, _conn: &WsConnection) {
+      self.push("connect");
+    }
+    fn on_events(&self, events: Vec<ChangeEvent>) {
+      self.push(format!("events {}", events.len()));
+    }
+    fn on_command(&self, command: &DeviceCommand) {
+      self.push(format!("command {command:?}"));
+    }
+    fn on_hello(&self, mounts: &[MountInfo]) {
+      self.push(format!("hello {}", mounts.len()));
+    }
+  }
+
+  /// A device with an inline key, built without network.
+  fn test_device(core_address: &str) -> Device {
+    crate::device::testing::device(
+      core_address,
+      crate::device::testing::generate().private.into_inner(),
+      None,
+    )
+  }
+
+  /// Everything queued when the connection closed is handled, not
+  /// just a leading Kick: an event or command before the Kick is
+  /// delivered, and the Kick behind it still decides the reconnect.
+  #[test]
+  fn a_closed_connection_drains_every_queued_push() {
+    let device = test_device("http://localhost:9120");
+    let hooks = Recorder::default();
+    let (tx, mut rx) = mpsc::channel(8);
+    tx.try_send(WsPush::Events(vec![ChangeEvent::AllChanged]))
+      .unwrap();
+    tx.try_send(WsPush::Command(DeviceCommand::ForceSync {}))
+      .unwrap();
+    tx.try_send(WsPush::Kick("device updated".into())).unwrap();
+    tx.try_send(WsPush::Events(vec![ChangeEvent::AllChanged]))
+      .unwrap();
+    assert_eq!(
+      drain_pushes(&device, &hooks, &mut rx).as_deref(),
+      Some("device updated")
+    );
+    assert_eq!(
+      hooks.seen(),
+      ["events 1", "command ForceSync", "events 1"]
+    );
+    assert_eq!(drain_pushes(&device, &hooks, &mut rx), None);
+  }
+
+  mod connection {
+    //! [supervisor] against a fake in-process Core: the blocking
+    //! client under the `device` feature, the same socket code the
+    //! periphery and the loader run.
+
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+    use crate::{
+      api::{
+        read::GetVersion,
+        ws::{
+          CoreWsFrame, DeviceWsFrame, WsEvents, WsKick, WsResponse,
+          WsWelcome,
+        },
+      },
+      entities::device::DeviceId,
+    };
+
+    type ServerSocket =
+      tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// Accepts connections forever, answering each Hello with a
+    /// Welcome and handing the socket over.
+    async fn fake_core()
+    -> (String, mpsc::UnboundedReceiver<(ServerSocket, Instant)>)
+    {
+      let listener =
+        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let address =
+        format!("http://{}", listener.local_addr().unwrap());
+      let (tx, rx) = mpsc::unbounded_channel();
+      tokio::spawn(async move {
+        loop {
+          let (stream, _) = listener.accept().await.unwrap();
+          let accepted = Instant::now();
+          let mut socket =
+            tokio_tungstenite::accept_async(stream).await.unwrap();
+          let hello = socket.next().await.unwrap().unwrap();
+          let frame: DeviceWsFrame =
+            serde_json::from_str(hello.to_text().unwrap()).unwrap();
+          assert!(matches!(frame, DeviceWsFrame::Hello(_)));
+          send(
+            &mut socket,
+            CoreWsFrame::Welcome(WsWelcome {
+              protocol: WS_PROTOCOL,
+              version: "test".into(),
+              device_id: DeviceId("dev_test".into()),
+            }),
+          )
+          .await;
+          if tx.send((socket, accepted)).is_err() {
+            return;
+          }
+        }
+      });
+      (address, rx)
+    }
+
+    async fn send(socket: &mut ServerSocket, frame: CoreWsFrame) {
+      socket
+        .send(Message::text(serde_json::to_string(&frame).unwrap()))
+        .await
+        .unwrap();
+    }
+
+    /// Core's courtesy Kick, then its close, back to back.
+    async fn kick(mut socket: ServerSocket, reason: &str) -> Instant {
+      send(
+        &mut socket,
+        CoreWsFrame::Kick(WsKick {
+          reason: reason.into(),
+        }),
+      )
+      .await;
+      let _ = socket.close(None).await;
+      Instant::now()
+    }
+
+    async fn next_connection(
+      connections: &mut mpsc::UnboundedReceiver<(
+        ServerSocket,
+        Instant,
+      )>,
+    ) -> (ServerSocket, Instant) {
+      tokio::time::timeout(
+        Duration::from_secs(10),
+        connections.recv(),
+      )
+      .await
+      .expect("the supervisor reconnects")
+      .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn supervisor_serves_reconnects_and_shuts_down() {
+      let (address, mut connections) = fake_core().await;
+      let device = Arc::new(test_device(&address));
+      let hooks = Arc::new(Recorder::default());
+      let link_shutdown = Shutdown::new();
+      let supervisor = tokio::spawn(supervisor(
+        device.clone(),
+        link_shutdown.clone(),
+        hooks.clone(),
+      ));
+
+      // An event, then a rotation's kick and the close right
+      // behind it: the event is delivered and the kick decides an
+      // immediate reconnect, whichever the select sees first.
+      let (mut socket, _) = next_connection(&mut connections).await;
+      send(
+        &mut socket,
+        CoreWsFrame::Event(WsEvents {
+          events: vec![ChangeEvent::AllChanged],
+        }),
+      )
+      .await;
+      let closed = kick(socket, "device public key removed").await;
+      let (socket, accepted) =
+        next_connection(&mut connections).await;
+      assert!(
+        accepted - closed < Duration::from_millis(700),
+        "reconnected after {:?}",
+        accepted - closed
+      );
+      // The hook runs once the client read the Welcome.
+      tokio::time::timeout(Duration::from_secs(3), async {
+        while hooks.seen().len() < 3 {
+          tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+      })
+      .await
+      .unwrap();
+      assert_eq!(hooks.seen(), ["connect", "events 1", "connect"]);
+
+      // A short connection Core kicked: back off first.
+      let closed = kick(socket, "device updated").await;
+      let (mut socket, accepted) =
+        next_connection(&mut connections).await;
+      assert!(
+        accepted - closed >= Duration::from_millis(700),
+        "reconnected after {:?}",
+        accepted - closed
+      );
+
+      // Requests ride the live connection, from a blocking thread
+      // (once the client stored it).
+      tokio::time::timeout(Duration::from_secs(3), async {
+        while !device.link().is_connected() {
+          tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+      })
+      .await
+      .unwrap();
+      let requesting = device.clone();
+      let request = tokio::task::spawn_blocking(move || {
+        requesting.link().read(GetVersion {})
+      });
+      let id = loop {
+        let message = socket.next().await.unwrap().unwrap();
+        if let Message::Text(text) = message
+          && let DeviceWsFrame::Read(request) =
+            serde_json::from_str(&text).unwrap()
+        {
+          break request.id;
+        }
+      };
+      send(
+        &mut socket,
+        CoreWsFrame::Response(WsResponse {
+          id,
+          status: 200,
+          body: serde_json::json!({ "version": "9.9.9" }),
+        }),
+      )
+      .await;
+      assert_eq!(request.await.unwrap().unwrap().version, "9.9.9");
+      assert!(device.link().is_connected());
+
+      // The link shutdown closes even a quiet connection and ends
+      // the supervisor, without waiting for a push.
+      link_shutdown.trigger();
+      tokio::time::timeout(Duration::from_secs(3), supervisor)
+        .await
+        .expect("the supervisor stops on the link shutdown")
+        .unwrap();
+      assert!(!device.link().is_connected());
+      let closed =
+        tokio::time::timeout(Duration::from_secs(3), async {
+          loop {
+            match socket.next().await {
+              Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                return;
+              }
+              Some(Ok(_)) => {}
+            }
+          }
+        })
+        .await;
+      assert!(closed.is_ok(), "the device closed the socket");
+
+      // The device holds a blocking http client, which must not be
+      // dropped on a runtime thread.
+      tokio::task::spawn_blocking(move || drop(device))
+        .await
+        .unwrap();
+    }
   }
 }

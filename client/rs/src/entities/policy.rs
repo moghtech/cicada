@@ -22,9 +22,10 @@ pub struct PolicyRecord {
   /// Secret environments the groups can interpolate into files.
   /// Bypassed by `all_environments`.
   pub environments: Vec<EnvironmentId>,
-  /// The current names of `environments`, index aligned with it.
-  /// Resolved when read, so the list follows renames. Ignored on
-  /// write: environments are granted by id.
+  /// The current paths of `environments` (`app/prod`), index
+  /// aligned with it. Resolved when read, so the list follows
+  /// renames and reparenting. Ignored on write: environments are
+  /// granted by id.
   pub environment_names: Vec<String>,
   /// Grant every environment, current and future, instead of the
   /// `environments` list. The list is kept (but ignored) while

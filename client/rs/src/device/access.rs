@@ -16,7 +16,7 @@ use crate::{
 /// Whether Core refused the device key as expired (403 starting
 /// with [DEVICE_KEY_EXPIRED], the contract with Core's auth), which
 /// only a recovery key can fix.
-pub fn key_expired(e: &anyhow::Error) -> bool {
+pub(crate) fn key_expired(e: &anyhow::Error) -> bool {
   e.downcast_ref::<StatusCode>() == Some(&StatusCode::FORBIDDEN)
     && format!("{e:#}").contains(DEVICE_KEY_EXPIRED)
 }
@@ -35,7 +35,7 @@ pub fn core_unreachable(e: &anyhow::Error) -> bool {
 /// Why the device's key does not authenticate. Sits in an anyhow
 /// chain (`downcast_ref::<Denied>()`) like the crate's status codes.
 #[derive(Debug)]
-pub enum Denied {
+pub(crate) enum Denied {
   /// 401: Core does not know the key. Never onboarded, or the key
   /// was replaced (a recovery, an admin). Onboarding (or a recovery
   /// key) helps.
@@ -81,7 +81,9 @@ impl std::error::Error for Denied {}
 
 impl Denied {
   /// Maps the auth probe's outcome.
-  pub fn classify(state: CicadaClientState) -> Result<(), Denied> {
+  pub(crate) fn classify(
+    state: CicadaClientState,
+  ) -> Result<(), Denied> {
     match state {
       CicadaClientState::Ok => Ok(()),
       CicadaClientState::NotAuthenticated => Err(Denied::Unknown),
@@ -109,7 +111,7 @@ impl Denied {
 impl Device {
   /// Whether the device's key authenticates right now (one
   /// `GetVersion` under it). Blocking.
-  pub fn probe(&self) -> Result<(), Denied> {
+  pub(crate) fn probe(&self) -> Result<(), Denied> {
     // Building the client fetches Core's public key: not a refusal
     // of the device's key, so it is never classified as one (a
     // proxy's 403 on `/public_key` is not a disabled device).
@@ -126,8 +128,7 @@ impl Device {
   /// Makes sure the device authenticates, in one pass: an unknown
   /// device onboards (or recovers), an expired key recovers, then
   /// the key is probed again. Anything else (disabled, rate
-  /// limited, unreachable) is an error carrying the [Denied] for
-  /// the caller to classify. Blocking.
+  /// limited, unreachable) is an error saying why. Blocking.
   pub fn ensure_access(&self) -> anyhow::Result<()> {
     match self.probe() {
       Ok(()) => {
@@ -231,7 +232,10 @@ impl Device {
   /// an unknown device it could not recover (none configured, or
   /// the device was deleted with its recovery keys) onboards. Ok
   /// when the next attempt should authenticate. Blocking.
-  pub fn regain_access(&self, expired: bool) -> anyhow::Result<()> {
+  pub(crate) fn regain_access(
+    &self,
+    expired: bool,
+  ) -> anyhow::Result<()> {
     if self.recovery_key_configured() {
       match self.recover() {
         Ok(()) => return Ok(()),
@@ -254,6 +258,24 @@ impl Device {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::device::testing::{device, generate, unreachable_core};
+
+  /// Refusals that no local step can fix say what an operator must
+  /// do, before any request is made.
+  #[test]
+  fn regaining_access_explains_what_is_missing() {
+    let device = device(
+      &unreachable_core(),
+      generate().private.into_inner(),
+      None,
+    );
+    // Expired, no recovery key: never onboards.
+    let err = device.regain_access(true).unwrap_err().to_string();
+    assert!(err.contains("recovery key"), "{err}");
+    // Unknown, no recovery and no onboarding key.
+    let err = device.regain_access(false).unwrap_err().to_string();
+    assert!(err.contains("no onboarding key"), "{err}");
+  }
 
   #[test]
   fn expired_keys_are_told_apart_from_other_refusals() {

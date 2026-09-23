@@ -17,8 +17,10 @@ pub struct SecretListItem {
   /// The environment the secret belongs to.
   /// A secret name must be unique within an environment.
   pub environment: EnvironmentId,
-  /// The environment's name. Derived, read-only; queries that
-  /// skip the lookup yield an empty string.
+  /// The environment's path (`app/prod`: its ancestors' names
+  /// and its own, joined by `/`). Derived, read-only, following
+  /// renames and reparenting; queries that skip the lookup yield an
+  /// empty string.
   #[serde(default)]
   pub environment_name: String,
   /// An optional description for the secret
@@ -51,8 +53,10 @@ pub struct SecretEntity {
   /// The environment the secret belongs to.
   /// A secret name must be unique within an environment.
   pub environment: EnvironmentId,
-  /// The environment's name. Derived, read-only; queries that
-  /// skip the lookup yield an empty string.
+  /// The environment's path (`app/prod`: its ancestors' names
+  /// and its own, joined by `/`). Derived, read-only, following
+  /// renames and reparenting; queries that skip the lookup yield an
+  /// empty string.
   #[serde(default)]
   pub environment_name: String,
   /// An optional description for the secret
@@ -75,10 +79,11 @@ pub struct SecretEntity {
   pub updated_at: Iso8601Timestamp,
 }
 
-/// Secrets stored on the database, with encrypted data
-#[typeshare]
+/// Secrets stored on the database, with encrypted data. Core's
+/// own row type: no api request returns it (they return
+/// [SecretEntity] and the list items), so it is neither
+/// typeshared nor in the OpenAPI schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SecretRecord {
   /// The unique secret id.
   pub id: SecretId,
@@ -87,8 +92,10 @@ pub struct SecretRecord {
   /// The environment the secret belongs to.
   /// A secret name must be unique within an environment.
   pub environment: EnvironmentId,
-  /// The environment's name. Derived, read-only; queries that
-  /// skip the lookup yield an empty string.
+  /// The environment's path (`app/prod`: its ancestors' names
+  /// and its own, joined by `/`). Derived, read-only, following
+  /// renames and reparenting; queries that skip the lookup yield an
+  /// empty string.
   #[serde(default)]
   pub environment_name: String,
   /// Optional description for the secret.
@@ -100,13 +107,10 @@ pub struct SecretRecord {
   pub data: Option<EncryptedData>,
   /// When the secret was archived (moved to the archive by a
   /// delete), as ISO8601 timestamp. Null for active secrets.
-  #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub archived: Option<Iso8601Timestamp>,
   /// Created at as ISO8601 timestamp.
-  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
   /// Updated at as ISO8601 timestamp.
-  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
 }
 
@@ -145,7 +149,7 @@ pub enum SecretSortBy {
   /// Sort by name (case insensitive), A to Z. Default.
   #[default]
   Name,
-  /// Sort by environment name, A to Z.
+  /// Sort by environment path (case insensitive), A to Z.
   Environment,
   /// Sort by creation time, newest first.
   CreatedAt,

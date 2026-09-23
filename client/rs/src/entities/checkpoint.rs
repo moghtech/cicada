@@ -56,10 +56,11 @@ pub struct CheckpointEntity {
   pub updated_at: Iso8601Timestamp,
 }
 
-/// Checkpoints stored on the database, with encrypted data
-#[typeshare]
+/// Checkpoints stored on the database, with encrypted data. Core's
+/// own row type: no api request returns it (they return
+/// [CheckpointEntity] and the list items), so it is neither
+/// typeshared nor in the OpenAPI schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct CheckpointRecord {
   /// The unique checkpoint id
   pub id: CheckpointId,
@@ -76,10 +77,8 @@ pub struct CheckpointRecord {
   /// Data associated with the checkpoint.
   pub data: EncryptedData,
   /// Created at as ISO8601 timestamp.
-  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub created_at: Iso8601Timestamp,
   /// Updated at as ISO8601 timestamp.
-  #[cfg_attr(feature = "utoipa", schema(value_type = String))]
   pub updated_at: Iso8601Timestamp,
 }
 

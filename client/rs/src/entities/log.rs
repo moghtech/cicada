@@ -161,27 +161,36 @@ pub struct LogTarget {
   /// The environments the record concerns: on a secret target,
   /// the environment the secret belongs to; on an interpolated
   /// file read, the environments interpolated into the contents,
-  /// in the order the request applied them (later environments
-  /// win on name collisions). A plain file read, or any other
-  /// target, carries none. The ListLogs `targets` filter matches
-  /// them, so an environment's trail includes its secrets'
-  /// requests and the file reads interpolated with it.
+  /// the ancestors they inherit included (root first), in the
+  /// order the read applied them (later environments win on name
+  /// collisions); on an environment export (not `local_only`) or
+  /// Vault map read, the ancestors the environment inherits. A
+  /// plain file read, or any other target, carries none. The
+  /// ListLogs `targets` filter matches them, so an environment's
+  /// trail includes its secrets' requests, the file reads
+  /// interpolated with it and its descendants' inheriting reads.
   pub environments: Vec<LogEnvironment>,
 }
 
-/// An environment a file read interpolated, see
-/// [LogTarget::environments]. The name is the request's (a
-/// snapshot: records outlive the environment and survive
-/// renames); the id is resolved at record time, and is missing
-/// when no active environment had the name — a non admin request
-/// naming one fails with the attempt recorded, an admin's skips it.
+/// An environment a record concerns (a secret's, one a file read
+/// interpolated, or an ancestor a read inherited from), see
+/// [LogTarget::environments]. The request's reference (id or
+/// path) is resolved at record time: the name is the path it
+/// resolved to (a snapshot: records outlive the environment and
+/// survive renames), and the id is missing when no active
+/// environment matched — the name is then the reference as the
+/// request gave it, surrounding `/` dropped. A non admin request
+/// naming such a reference fails with the attempt recorded, an
+/// admin's skips it.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct LogEnvironment {
-  /// The environment id, when an active environment had the name.
+  /// The environment id, when an active environment matched the
+  /// reference.
   pub id: Option<crate::entities::environment::EnvironmentId>,
-  /// The environment name as the request gave it.
+  /// The environment path at record time, or the reference as the
+  /// request gave it when nothing matched.
   pub name: String,
 }
 

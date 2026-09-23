@@ -12,11 +12,12 @@
 
 use std::path::PathBuf;
 
-use mogh_auth_client::config::empty_or_redacted;
 use serde::Deserialize;
 
-use crate::entities::config::logger::{
-  LogConfig, LogLevel, StdioLogMode,
+use crate::entities::config::{
+  REDACTED, empty_or_redacted,
+  logger::{LogConfig, LogLevel, StdioLogMode},
+  redact_unless_file,
 };
 
 /// # Periphery Environment Variables
@@ -225,7 +226,9 @@ pub struct PeripheryConfig {
 
   /// Treat the Core websocket as dead after this many seconds
   /// without any inbound frame, and reconnect. Core pings every
-  /// 20s, so the default tolerates two missed pings.
+  /// [PING_INTERVAL](crate::api::ws::PING_INTERVAL), so the default
+  /// tolerates two missed pings; anything below two of those plus
+  /// 5s (45s) reads as a typo and is raised to it.
   ///
   /// Default: `50`
   #[serde(default = "default_ws_silence_timeout_secs")]
@@ -251,7 +254,8 @@ pub struct PeripheryConfig {
   /// application with several mounts is restarted once per change
   /// wave rather than once per mount. The wait restarts with every
   /// further change, and runs out at five times this value at the
-  /// latest. Individual hooks override it with `debounce=`.
+  /// latest. Individual hooks override it with `debounce=`, which
+  /// takes a duration (`500ms`, `2s`; a bare number is seconds).
   ///
   /// Default: `1000`
   #[serde(default = "default_hook_debounce_ms")]
@@ -299,7 +303,7 @@ pub struct PeripheryConfig {
   pub device_cidr_whitelist: Vec<String>,
 
   /// Specify the core public key to use with authentication signature.
-  /// If not specified, will be retreived from the Core '/public_key' route.
+  /// If not specified, will be retrieved from the Core '/public_key' route.
   #[serde(default)]
   pub core_public_key: String,
 
@@ -352,11 +356,15 @@ pub struct PeripheryConfig {
   ///   is `.` or `..`) are skipped with a warning.
   /// - `mount` (or `local`): the file to write, or with `kind=dir`
   ///   the directory. Relative paths are relative to
-  ///   `$default_mount_root`; when omitted the target is
-  ///   `$default_mount_root/<names joined with '-'>/.env`, or
-  ///   `$default_mount_root/<names joined with '-'>/` with
-  ///   `kind=dir` (the env file lives in its own directory so it
-  ///   can be bind mounted without exposing the mount root). The
+  ///   `$default_mount_root`. When omitted, one environment nests
+  ///   by its path: `$default_mount_root/app/prod/.env`, or the
+  ///   directory `$default_mount_root/app/prod/` with `kind=dir`
+  ///   (the env file lives in its own directory so it can be bind
+  ///   mounted without exposing the mount root). Several join
+  ///   their paths with `-`, each `/` becoming `-`
+  ///   (`app/prod,app2/prod` →
+  ///   `$default_mount_root/app-prod-app2-prod/.env`), so set
+  ///   `mount` for those. The
   ///   mountpoint may not be the mount root itself or one of its
   ///   parents. When the target is not RAM backed (tmpfs), a
   ///   warning is logged, as the secrets are then written to
@@ -475,10 +483,14 @@ pub struct PeripheryConfig {
   ///   (every container carrying the label; `label:<key>` for any
   ///   value): restarts the container(s) through the Docker API at
   ///   `docker_host`, or sends them a signal with `signal=HUP`.
-  ///   `timeout=` is how long a restart waits before killing
-  ///   (docker's default, 10s, otherwise), `host=` overrides
-  ///   `docker_host`, `all=true` lets a label match stopped
-  ///   containers too (a restart starts them).
+  ///   `timeout=` (whole seconds) is how long a restart waits for
+  ///   the container to stop before killing it; without it the
+  ///   container's own stop timeout applies (compose
+  ///   `stop_grace_period`, 10s when unset). Periphery waits for a
+  ///   restart up to that timeout plus 30s (5 minutes without
+  ///   `timeout=`), for label matches one container after another.
+  ///   `host=` overrides `docker_host`, `all=true` lets a label
+  ///   match stopped containers too (a restart starts them).
   /// - `http=<url>`: a request, `POST` unless `method=` says
   ///   otherwise. `header=Name: value` (repeatable), `bearer=` for
   ///   an `Authorization: Bearer` header, `body=`, `content_type=`,
@@ -486,12 +498,18 @@ pub struct PeripheryConfig {
   ///   verification, `ca=<pem file>` to trust extra roots, and
   ///   `unix=<socket>` to send over a unix socket. A `bearer=` or
   ///   header value of `file:<path>` is read from the file each
-  ///   time the hook fires. The body may hold `{{now}}` (RFC 3339,
-  ///   UTC), `{{mounts}}`, `{{mountpoints}}`, `{{environments}}`
-  ///   and `{{trigger}}`, replaced literally.
+  ///   time the hook fires, and so is the url of `http=file:<path>`
+  ///   (checked at startup when the file exists), for a webhook
+  ///   whose token is part of the url's path (Slack, Discord,
+  ///   Portainer): logs show only the file's path. The body may
+  ///   hold `{{now}}` (RFC 3339, UTC), `{{mounts}}`,
+  ///   `{{mountpoints}}`, `{{environments}}` and `{{trigger}}`,
+  ///   replaced literally.
   /// - `exec=<command line>`: a command, split like a shell would
-  ///   (quotes honored) but run without one, killed after
-  ///   `timeout=` (default `60s`). It inherits periphery's
+  ///   (quotes honored) but run without one, its process group
+  ///   killed when it has not exited after `timeout=` (default
+  ///   `60s`). The run ends when the command exits, whatever it
+  ///   left running in the background. It inherits periphery's
   ///   environment minus every `CICADA_*` variable, plus
   ///   `CICADA_HOOK_MOUNTS`, `CICADA_HOOK_MOUNTPOINTS`,
   ///   `CICADA_HOOK_ENVIRONMENTS` and `CICADA_HOOK_TRIGGER`.
@@ -502,9 +520,11 @@ pub struct PeripheryConfig {
   ///   whose parent is not named the same, so a master and not its
   ///   workers).
   ///
-  /// Common parameters: `debounce=` overrides `hook_debounce_ms`
+  /// Common parameters: `debounce=` (a duration: `500ms`, `2s`,
+  /// `1m`; a bare number is seconds) overrides `hook_debounce_ms`
   /// for the hook, `retries=` how often a failed run is retried
-  /// (default 3, with backoff).
+  /// (default 3, with backoff). The `timeout=` of `http=` and
+  /// `exec=` takes the same durations.
   ///
   /// A hook fires when a sync pass wrote different bytes, and for
   /// FUSE mounts (which write nothing) on the change events Core
@@ -514,8 +534,11 @@ pub struct PeripheryConfig {
   /// file, so a periphery restart never restarts the applications;
   /// with `clear=false` a change made while periphery was down
   /// does. Values may not contain `|`; in `CICADA_HOOKS` they may
-  /// not contain `;` either. The startup config log redacts
-  /// `bearer=` and `header=` values and url credentials.
+  /// not contain `;` either. The startup config log and the hook
+  /// log lines redact `bearer=` and `header=` values, and the
+  /// credentials and query of the `http=` url and the docker
+  /// `host=` (see [sanitize_hook_spec]). A literal url's path is
+  /// logged, and traced, verbatim.
   ///
   /// Example:
   ///
@@ -525,6 +548,7 @@ pub struct PeripheryConfig {
   ///   "app+prod,app-config|docker=app|signal=HUP",        # send it SIGHUP instead, once per wave over both mounts
   ///   "*|docker=label:cicada.reload=true|signal=HUP",     # every container with that label, on any change
   ///   "prometheus|http=http://prometheus:9090/-/reload",  # a reload endpoint
+  ///   "app|http=file:/etc/cicada/portainer-webhook.url",  # a webhook whose token is in its path (a Portainer stack redeploy)
   ///   "nginx|exec=systemctl reload nginx",                # on a bare host
   ///   "app|kill=HUP|comm=app",                            # a sidecar sharing the PID namespace
   /// ]
@@ -540,7 +564,9 @@ pub struct PeripheryConfig {
   /// as tecnativa/docker-socket-proxy with `POST=1
   /// ALLOW_RESTARTS=1`, which permits exactly stop, restart and
   /// kill by name; `label:` targets also need `CONTAINERS=1`).
-  /// Individual hooks override it with `host=`.
+  /// Individual hooks override it with `host=`. The daemon takes
+  /// no credentials: any in the url are dropped with a warning,
+  /// and the startup config log hides them.
   ///
   /// Default: `unix:///var/run/docker.sock`
   #[serde(default = "default_docker_host")]
@@ -755,11 +781,7 @@ impl PeripheryConfig {
         .ws_reconnect_max_backoff_secs,
       sync_debounce_ms: self.sync_debounce_ms,
       hook_debounce_ms: self.hook_debounce_ms,
-      private_key: if self.private_key.starts_with("file:") {
-        self.private_key.clone()
-      } else {
-        empty_or_redacted(&self.private_key)
-      },
+      private_key: redact_unless_file(&self.private_key),
       onboarding_key: self
         .onboarding_key
         .as_ref()
@@ -786,7 +808,7 @@ impl PeripheryConfig {
         .iter()
         .map(|spec| sanitize_hook_spec(spec))
         .collect(),
-      docker_host: self.docker_host.clone(),
+      docker_host: sanitize_url(&self.docker_host),
       logging: self.logging.clone(),
       pretty_startup_config: self.pretty_startup_config,
       unsafe_unsanitized_startup_config: self
@@ -821,7 +843,14 @@ pub(crate) fn split_filesystem_specs(raw: &str) -> Vec<String> {
 /// A hook spec with its credentials redacted, for logs: `bearer=`
 /// values (unless a `file:` path), `header=` values (the name is
 /// kept, a `file:` path too), and the credentials and query of the
-/// `http=` url. Everything else, the body included, is kept as is.
+/// `http=` url (unless an `http=file:` path) and of the docker
+/// `host=` (see [sanitize_url]). Everything else, the body and a
+/// url's path included, is kept as is.
+///
+/// Periphery's hook parser (`bin/periphery/src/hooks/spec.rs`)
+/// defines these keys: a new credential-bearing parameter there
+/// needs its arm in `sanitize_segment`, and a case in the parser's
+/// `label_is_the_sanitized_spec` test.
 pub fn sanitize_hook_spec(spec: &str) -> String {
   // Every segment, the first included: a spec missing its mount
   // list (`http=https://u:p@host|method=POST`) is refused by the
@@ -852,52 +881,102 @@ fn sanitize_segment(segment: &str) -> String {
       }
       None => empty_or_redacted(value),
     },
-    "http" => sanitize_url(value),
+    // `http=file:<path>` names the file holding the url: a path,
+    // kept like a `bearer=file:` one.
+    "http" if value.starts_with("file:") => value.to_string(),
+    "http" | "host" => sanitize_url(value),
     _ => value.to_string(),
   };
   format!("{key}={sanitized}")
 }
 
-fn redact_unless_file(value: &str) -> String {
-  if value.starts_with("file:") {
-    value.to_string()
-  } else {
-    empty_or_redacted(value)
+/// The url without its `user:password@`, with its query redacted
+/// (webhook tokens tend to live there) and its fragment kept, for
+/// logs.
+///
+/// A url that parses is sanitized exactly. One that does not, or
+/// one with an `@` past its parsed authority (an unencoded `/`,
+/// `?` or `#` in a password ends the authority early, so what
+/// parsed as the host and port was the credentials), has
+/// everything up to its last `@` replaced by the redaction marker
+/// (`https://<marker>@host/p`). The marker stays visible because
+/// that `@` may sit in the path, so what follows it is not always
+/// the host. When a `?` or `#` precedes that `@`, the rest may be
+/// the query and is redacted whole. Both over-redact rather than
+/// guess where the credentials end. Paths without a scheme
+/// (`/var/run/docker.sock`) are kept as is.
+pub fn sanitize_url(url: &str) -> String {
+  if let Ok(parsed) = reqwest::Url::parse(url)
+    && !parsed.cannot_be_a_base()
+    && !parsed.path().contains('@')
+    && !parsed.query().is_some_and(|query| query.contains('@'))
+    && !parsed
+      .fragment()
+      .is_some_and(|fragment| fragment.contains('@'))
+  {
+    return sanitize_parsed_url(&parsed);
   }
+  sanitize_unparsed_url(url)
 }
 
-/// The url without its `user:password@` and with its query
-/// redacted (webhook tokens tend to live there).
-pub fn sanitize_url(url: &str) -> String {
-  let (url, fragment) = match url.split_once('#') {
-    Some((url, fragment)) => (url, Some(fragment)),
-    None => (url, None),
-  };
-  let (url, query) = match url.split_once('?') {
-    Some((url, _)) => (url, true),
-    None => (url, false),
-  };
-  // With or without a scheme: whatever precedes the first `/` is
-  // the authority, and its `user:password@` goes.
-  let (prefix, rest) = match url.split_once("://") {
-    Some((scheme, rest)) => (format!("{scheme}://"), rest),
-    None => (String::new(), url),
-  };
-  let (authority, path) = match rest.split_once('/') {
-    Some((authority, path)) => (authority, Some(path)),
-    None => (rest, None),
-  };
-  let host = authority
-    .rsplit_once('@')
-    .map_or(authority, |(_, host)| host);
-  let mut out = match path {
-    Some(path) => format!("{prefix}{host}/{path}"),
-    None => format!("{prefix}{host}"),
-  };
+/// [sanitize_url] of a url whose credentials, if any, the parser
+/// found.
+fn sanitize_parsed_url(url: &reqwest::Url) -> String {
+  let mut url = url.clone();
+  let _ = url.set_username("");
+  let _ = url.set_password(None);
+  let query = url.query().is_some();
+  let fragment = url.fragment().map(str::to_string);
+  url.set_query(None);
+  url.set_fragment(None);
+  // Built as a string: `set_query` would percent-encode the marker.
+  let mut out = url.to_string();
   if query {
     out.push('?');
-    out.push_str(&empty_or_redacted("query"));
+    out.push_str(REDACTED);
   }
+  if let Some(fragment) = fragment {
+    out.push('#');
+    out.push_str(&fragment);
+  }
+  out
+}
+
+/// [sanitize_url] of a url the parser could not be trusted with.
+fn sanitize_unparsed_url(url: &str) -> String {
+  // A scheme only when it looks like one: `://` may also sit in
+  // the query of a url without one.
+  let (prefix, rest) = match url.split_once("://") {
+    Some((scheme, rest))
+      if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| {
+          c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+        }) =>
+    {
+      (&url[..scheme.len() + 3], rest)
+    }
+    _ => ("", url),
+  };
+  let (rest, marker) = match rest.rsplit_once('@') {
+    // The `@` may end credentials holding a `?` or `#`, or sit in
+    // the query itself: what follows it cannot be told apart from
+    // the query.
+    Some((dropped, _)) if dropped.contains(['?', '#']) => {
+      return format!("{prefix}{REDACTED}");
+    }
+    // Marked rather than dropped silently: the `@` may sit in the
+    // path, so what follows it is not always the host.
+    Some((_, rest)) => (rest, format!("{REDACTED}@")),
+    None => (rest, String::new()),
+  };
+  let (rest, fragment) = match rest.split_once('#') {
+    Some((rest, fragment)) => (rest, Some(fragment)),
+    None => (rest, None),
+  };
+  let mut out = match rest.split_once('?') {
+    Some((rest, _)) => format!("{prefix}{marker}{rest}?{REDACTED}"),
+    None => format!("{prefix}{marker}{rest}"),
+  };
   if let Some(fragment) = fragment {
     out.push('#');
     out.push_str(fragment);
@@ -1054,6 +1133,12 @@ mod tests {
         "app|http=http://host/p|bearer=file:/run/token|header=X-Token: {redacted}|header=X-File: file:/etc/f|header={redacted}"
       )
     );
+    // So is an http= url file's (sanitize_url would turn it into a
+    // file:// url).
+    assert_eq!(
+      sanitize_hook_spec("app|http= file:/run/secrets/webhook.url "),
+      "app|http=file:/run/secrets/webhook.url"
+    );
     // Nothing else is touched: the body, docker, exec and kill
     // specs, parameters without a value, a spec without an action.
     for spec in [
@@ -1078,14 +1163,108 @@ mod tests {
       ),
       format!("http=https://host/hook?{redacted}|method=PATCH")
     );
+    // The docker host= drops its credentials and query too.
+    assert_eq!(
+      sanitize_hook_spec("app|docker=app|host=https://u:p@h:2376"),
+      "app|docker=app|host=https://h:2376/"
+    );
+    assert_eq!(
+      sanitize_hook_spec("app|docker=app|host=tcp://u:p@proxy?x=1"),
+      format!("app|docker=app|host=tcp://proxy?{redacted}")
+    );
+    for spec in [
+      "app|docker=app|host=unix:///var/run/docker.sock",
+      "app|docker=app|host=/run/podman/podman.sock",
+      "app|docker=app|host=tcp://proxy:2375",
+    ] {
+      assert_eq!(sanitize_hook_spec(spec), spec);
+    }
+  }
+
+  #[test]
+  fn sanitize_url_never_shows_credentials() {
+    let redacted = empty_or_redacted("x");
     assert_eq!(sanitize_url("https://h/p"), "https://h/p");
-    assert_eq!(sanitize_url("https://u@h"), "https://h");
-    assert_eq!(sanitize_url("user:pw@host/p"), "host/p");
+    assert_eq!(sanitize_url("https://u@h"), "https://h/");
+    assert_eq!(
+      sanitize_url("user:pw@host/p"),
+      format!("{redacted}@host/p")
+    );
     assert_eq!(sanitize_url("plain"), "plain");
     assert_eq!(
       sanitize_url("https://a:b@h?x=1"),
-      format!("https://h?{redacted}")
+      format!("https://h/?{redacted}")
     );
+    assert_eq!(
+      sanitize_url("https://u:p@h/p?q=1#f"),
+      format!("https://h/p?{redacted}#f")
+    );
+    // An '@' in the password, and percent-encoded delimiters.
+    assert_eq!(
+      sanitize_url("https://admin:p@ss@host/p"),
+      "https://host/p"
+    );
+    assert_eq!(
+      sanitize_url("https://admin:a%2Fb%3Fc@host/p"),
+      "https://host/p"
+    );
+    // Sockets and hosts without credentials are kept.
+    for url in [
+      "unix:///var/run/docker.sock",
+      "/var/run/docker.sock",
+      "tcp://h:2375",
+      "http://127.0.0.1:2375/",
+    ] {
+      assert_eq!(sanitize_url(url), url);
+    }
+    assert_eq!(
+      sanitize_url("tcp://u:p@proxy:2375"),
+      "tcp://proxy:2375"
+    );
+
+    // An unencoded '/', '?' or '#' in a password ends the authority
+    // early: the url does not parse (the password is read as a
+    // port), or parses with the credentials as host and port.
+    assert_eq!(
+      sanitize_url("https://admin:abc/def==@grafana:3000/api/reload"),
+      format!("https://{redacted}@grafana:3000/api/reload")
+    );
+    assert_eq!(
+      sanitize_url("https://admin:abc/def==@grafana/hook?token=1#f"),
+      format!("https://{redacted}@grafana/hook?{redacted}#f")
+    );
+    // An '@' in the path takes the same road, and the marker shows
+    // what follows it is not passed off as the host.
+    assert_eq!(
+      sanitize_url("https://api.example.com/users/@me/reload"),
+      format!("https://{redacted}@me/reload")
+    );
+    assert_eq!(
+      sanitize_url(
+        "https://hooks.example.com/notify/@channel?token=x"
+      ),
+      format!("https://{redacted}@channel?{redacted}")
+    );
+    for (url, secrets) in [
+      ("https://admin:ab?cd@host/p", ["ab", "cd"]),
+      ("https://admin:ab#cd@host/p", ["ab", "cd"]),
+      ("https://admin:12/34@host/p", ["12", "34"]),
+      ("https://admin:12?34@host/p", ["12", "34"]),
+      ("https://admin:12#34@host/p", ["12", "34"]),
+      ("https://tok/en@host/p", ["tok", "en"]),
+      // An '@' in the query: the whole query may follow it.
+      ("https://host/hook?mail=a@b.c&token=12", ["token", "12"]),
+      ("host/hook?next=https://a@b&token=12", ["token", "12"]),
+    ] {
+      let sanitized = sanitize_url(url);
+      for secret in secrets {
+        assert!(
+          !sanitized.contains(secret),
+          "{url} -> {sanitized} shows {secret}"
+        );
+      }
+      assert!(!sanitized.contains("admin"), "{url} -> {sanitized}");
+    }
   }
 
   #[test]
@@ -1109,6 +1288,28 @@ mod tests {
     );
     assert_eq!(config.hook_debounce_ms, 1000);
     assert_eq!(config.docker_host, "unix:///var/run/docker.sock");
+    assert_eq!(
+      config.sanitized().docker_host,
+      "unix:///var/run/docker.sock"
+    );
+
+    // Keys: a file: spec is shown, anything else redacted.
+    let config = super::PeripheryConfig {
+      private_key: "MC4CAQAwBQYDK2VuBCIEI".to_string(),
+      onboarding_key: Some("O-secret".to_string()),
+      recovery_key: Some(String::new()),
+      docker_host: "tcp://user:pass@proxy:2375".to_string(),
+      ..Default::default()
+    };
+    let sanitized = config.sanitized();
+    assert_eq!(sanitized.private_key, redacted);
+    assert_eq!(sanitized.onboarding_key, Some(redacted.clone()));
+    assert_eq!(sanitized.recovery_key, Some(String::new()));
+    assert_eq!(sanitized.docker_host, "tcp://proxy:2375");
+    assert_eq!(
+      super::PeripheryConfig::default().sanitized().private_key,
+      super::PeripheryConfig::default().private_key
+    );
   }
 
   #[test]

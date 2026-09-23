@@ -8,15 +8,20 @@
 //! globals, no config file, no signal handling. The caller builds
 //! it from a [DeviceConfig] and a [Shutdown], and runs the two
 //! supervisors ([rotation::supervisor] and [link::supervisor]) on
-//! its own tokio runtime. Every other entry point is blocking and
-//! belongs off the runtime threads.
+//! its own tokio runtime. The other async entry points,
+//! [Device::rotation_startup], [Device::wait_for_access] and
+//! [Device::wait_connected], are for tasks on that runtime too.
+//! Everything else is blocking and belongs off the runtime threads
+//! (a blocking pool thread, the caller's own): the blocking
+//! [Link::read] / [Link::write] panic on a runtime thread.
 //!
 //! The key pair is the device's only credential today. Everything
-//! specific to it stays in [access], [onboard], [recover] and
-//! [rotation]; the link and the callers only ever ask for the
-//! [client](Device::client) and for [access](Device::ensure_access),
-//! so another credential (a platform issued workload token) can be
-//! added behind those without touching them.
+//! specific to it stays in the private `access`, `onboard` and
+//! `recover` modules and in [rotation]; the link and the callers
+//! only ever ask for the [client](Device::client) and for
+//! [access](Device::ensure_access), so another credential (a
+//! platform issued workload token) can be added behind those
+//! without touching them.
 
 mod access;
 pub mod link;
@@ -33,14 +38,18 @@ use std::{
 use mogh_error::anyhow::{self, Context as _};
 use mogh_pki::{PkiKind, RotatableKeyPair, SpkiPublicKey};
 
-pub use access::{Denied, core_unreachable, key_expired};
+pub use access::core_unreachable;
+pub(crate) use access::key_expired;
 pub use link::{Link, LinkHooks};
 pub use rotation::MaxAge;
 pub use shutdown::Shutdown;
 
 use crate::{
-  CicadaClient, entities::ClientType,
-  entities::config::periphery::PeripheryConfig,
+  CicadaClient,
+  entities::ClientType,
+  entities::config::{
+    empty_or_redacted, periphery::PeripheryConfig, redact_unless_file,
+  },
 };
 
 /// What a device needs to reach Core and identify itself. Raw
@@ -53,8 +62,12 @@ pub struct DeviceConfig {
   /// [crate::http_address]). Required.
   pub core_address: String,
   /// Skip TLS certificate verification of Core (self-signed
-  /// certificates). The Noise signature still authenticates Core's
-  /// identity at the application layer. Default: `false`.
+  /// certificates). Testing only: Core is then not authenticated
+  /// at all. The Noise signature only authenticates this device to
+  /// Core, so a man-in-the-middle can read and forge responses,
+  /// pushes and request bodies, and supply its own `/public_key`
+  /// when `core_public_key` is unset. For a self-signed or private
+  /// CA Core, trust its CA instead. Default: `false`.
   pub core_tls_insecure_skip_verify: bool,
   /// Seconds to wait for a connection to Core. Default: `5`.
   pub core_connect_timeout_secs: u64,
@@ -84,8 +97,10 @@ pub struct DeviceConfig {
   /// Core's request, and before it expires under a max age).
   pub key_rotation_interval: String,
   /// Treat the websocket as dead after this long without any
-  /// inbound frame. Core pings every 20s; anything below 45s reads
-  /// as a typo and is raised to it. Default: `50`.
+  /// inbound frame. Core pings every
+  /// [PING_INTERVAL](crate::api::ws::PING_INTERVAL); anything below
+  /// two of those plus 5s (45s) reads as a typo and is raised to
+  /// it. Default: `50`.
   pub ws_silence_timeout_secs: u64,
   /// The longest wait between websocket reconnection attempts.
   /// Default: `300`.
@@ -122,6 +137,9 @@ impl Default for DeviceConfig {
   }
 }
 
+/// Every field is mapped by name, with no `..` fallback: a new
+/// [DeviceConfig] field fails to compile here until Periphery's
+/// config carries it.
 impl From<&PeripheryConfig> for DeviceConfig {
   fn from(config: &PeripheryConfig) -> Self {
     DeviceConfig {
@@ -140,7 +158,10 @@ impl From<&PeripheryConfig> for DeviceConfig {
       ws_silence_timeout_secs: config.ws_silence_timeout_secs,
       ws_reconnect_max_backoff_secs: config
         .ws_reconnect_max_backoff_secs,
-      ..DeviceConfig::default()
+      // Periphery is the agent without a name.
+      agent: None,
+      // This crate's version; Periphery sets its own.
+      version: env!("CARGO_PKG_VERSION").to_string(),
     }
   }
 }
@@ -148,9 +169,6 @@ impl From<&PeripheryConfig> for DeviceConfig {
 /// Secrets never reach a log: only a `file:` key spec is shown.
 impl std::fmt::Debug for DeviceConfig {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    fn redacted(value: &str) -> &str {
-      if value.is_empty() { "" } else { "<redacted>" }
-    }
     f.debug_struct("DeviceConfig")
       .field("core_address", &self.core_address)
       .field(
@@ -165,21 +183,14 @@ impl std::fmt::Debug for DeviceConfig {
         "core_request_timeout_secs",
         &self.core_request_timeout_secs,
       )
-      .field(
-        "private_key",
-        &if self.private_key.starts_with("file:") {
-          self.private_key.as_str()
-        } else {
-          redacted(&self.private_key)
-        },
-      )
+      .field("private_key", &redact_unless_file(&self.private_key))
       .field(
         "onboarding_key",
-        &self.onboarding_key.as_deref().map(redacted),
+        &self.onboarding_key.as_deref().map(empty_or_redacted),
       )
       .field(
         "recovery_key",
-        &self.recovery_key.as_deref().map(redacted),
+        &self.recovery_key.as_deref().map(empty_or_redacted),
       )
       .field("device_name", &self.device_name)
       .field("device_cidr_whitelist", &self.device_cidr_whitelist)
@@ -262,23 +273,10 @@ impl Device {
     })
   }
 
-  pub fn config(&self) -> &DeviceConfig {
-    &self.config
-  }
-
   /// The device's key pair. For reporting (the public key at
   /// startup); the rotation owns its changes.
   pub fn keys(&self) -> &RotatableKeyPair {
     &self.keys
-  }
-
-  /// The parsed `key_rotation_interval`, `None` when disabled.
-  pub fn rotation_interval(&self) -> Option<Duration> {
-    self.rotation_interval
-  }
-
-  pub fn shutdown(&self) -> &Shutdown {
-    &self.shutdown
   }
 
   /// The websocket link to Core, live once [link::supervisor] runs.
@@ -348,7 +346,7 @@ impl Device {
   /// configured timeouts (nothing may hang a supervisor or a
   /// caller's thread) and honoring `core_tls_insecure_skip_verify`,
   /// so that a self-signed Core can be onboarded against.
-  pub fn reqwest_client(
+  pub(crate) fn reqwest_client(
     &self,
   ) -> anyhow::Result<crate::reqwest::blocking::Client> {
     crate::reqwest::blocking::Client::builder()
@@ -396,9 +394,13 @@ pub fn install_crypto_provider() {
 /// Rejects a `core_address` that can never connect (empty,
 /// unsupported scheme, no host), so startup fails with a clear
 /// error instead of the websocket supervisor retrying it forever.
-/// Applies the client's normalization first: `ws(s)://` is
-/// accepted, and a bare `host[:port]` defaults to `https://`.
-pub fn validate_core_address(address: &str) -> anyhow::Result<()> {
+/// Applies the client's normalization first (the one every request
+/// and the websocket url go through): `ws(s)://` is accepted, a
+/// scheme in any case, and a bare `host[:port]` defaults to
+/// `https://`.
+pub(crate) fn validate_core_address(
+  address: &str,
+) -> anyhow::Result<()> {
   let address = address.trim();
   if address.is_empty() {
     anyhow::bail!(
@@ -419,6 +421,67 @@ pub fn validate_core_address(address: &str) -> anyhow::Result<()> {
   Ok(())
 }
 
+/// Devices for the tests of this module: no network is needed to
+/// build one (Core's public key is configured), and a Core that is
+/// not listening makes every request fail at once.
+#[cfg(test)]
+pub(crate) mod testing {
+  use std::path::{Path, PathBuf};
+
+  use mogh_pki::{EncodedKeyPair, PkiKind};
+
+  use super::{Device, DeviceConfig, Shutdown};
+
+  /// A fresh key pair.
+  pub(crate) fn generate() -> EncodedKeyPair {
+    EncodedKeyPair::generate(PkiKind::OneWay).unwrap()
+  }
+
+  /// An address nothing listens on: requests are refused at once.
+  pub(crate) fn unreachable_core() -> String {
+    let listener =
+      std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    format!("http://{address}")
+  }
+
+  /// `<dir>/device.key` in a fresh, empty directory unique to
+  /// `name` (and this process).
+  pub(crate) fn temp_key_path(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir()
+      .join(format!("cicada-device-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join("device.key")
+  }
+
+  /// `<key>.next` / `<key>.old`, the rotation's checkpoints.
+  pub(crate) fn sibling(key: &Path, suffix: &str) -> PathBuf {
+    PathBuf::from(format!("{}{suffix}", key.display()))
+  }
+
+  /// A device on `private_key` (a spec: inline, or `file:`)
+  /// reaching `core_address`.
+  pub(crate) fn device(
+    core_address: &str,
+    private_key: String,
+    recovery_key: Option<&str>,
+  ) -> Device {
+    Device::new(
+      DeviceConfig {
+        core_address: core_address.to_string(),
+        private_key,
+        recovery_key: recovery_key.map(String::from),
+        core_public_key: generate().public.into_inner(),
+        ..DeviceConfig::default()
+      },
+      Shutdown::new(),
+    )
+    .unwrap()
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -436,6 +499,10 @@ mod tests {
       "cicada.example.com",
       "localhost:9120",
       "[::1]:9120",
+      // Any case: the stored address is lowercased, so these
+      // connect too.
+      "HTTPS://cicada.example.com",
+      "WSS://cicada.example.com",
     ] {
       assert!(validate_core_address(ok).is_ok(), "{ok}");
     }
@@ -483,6 +550,60 @@ mod tests {
       from_periphery.key_rotation_interval,
       defaults.key_rotation_interval
     );
+  }
+
+  /// Every periphery setting reaches the device, not just the
+  /// defaults: a field the mapping forgot would silently fall back.
+  #[test]
+  fn every_periphery_setting_reaches_the_device() {
+    let periphery = PeripheryConfig {
+      core_address: "https://core.example.com".into(),
+      core_tls_insecure_skip_verify: true,
+      core_connect_timeout_secs: 7,
+      core_request_timeout_secs: 13,
+      private_key: "file:/keys/test.key".into(),
+      onboarding_key: Some("O_onboard_O".into()),
+      recovery_key: Some("R_recover_R".into()),
+      device_name: "device-1".into(),
+      device_cidr_whitelist: vec!["10.0.0.0/8".into()],
+      core_public_key: "core-public-key".into(),
+      key_rotation_interval: "30d".into(),
+      ws_silence_timeout_secs: 90,
+      ws_reconnect_max_backoff_secs: 60,
+      ..PeripheryConfig::default()
+    };
+    let DeviceConfig {
+      core_address,
+      core_tls_insecure_skip_verify,
+      core_connect_timeout_secs,
+      core_request_timeout_secs,
+      private_key,
+      onboarding_key,
+      recovery_key,
+      device_name,
+      device_cidr_whitelist,
+      core_public_key,
+      key_rotation_interval,
+      ws_silence_timeout_secs,
+      ws_reconnect_max_backoff_secs,
+      agent,
+      version,
+    } = DeviceConfig::from(&periphery);
+    assert_eq!(core_address, "https://core.example.com");
+    assert!(core_tls_insecure_skip_verify);
+    assert_eq!(core_connect_timeout_secs, 7);
+    assert_eq!(core_request_timeout_secs, 13);
+    assert_eq!(private_key, "file:/keys/test.key");
+    assert_eq!(onboarding_key.as_deref(), Some("O_onboard_O"));
+    assert_eq!(recovery_key.as_deref(), Some("R_recover_R"));
+    assert_eq!(device_name, "device-1");
+    assert_eq!(device_cidr_whitelist, ["10.0.0.0/8"]);
+    assert_eq!(core_public_key, "core-public-key");
+    assert_eq!(key_rotation_interval, "30d");
+    assert_eq!(ws_silence_timeout_secs, 90);
+    assert_eq!(ws_reconnect_max_backoff_secs, 60);
+    assert_eq!(agent, None);
+    assert_eq!(version, env!("CARGO_PKG_VERSION"));
   }
 
   fn generated_key() -> String {

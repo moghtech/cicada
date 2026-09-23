@@ -10,12 +10,13 @@ use crate::entities::{
 ///
 /// The provider carries what its repositories share: the base URL
 /// (eg. `https://github.com`) and the access token. Filesystems
-/// name the repository themselves — a
-/// [crate::entities::filesystem::FilesystemSource] maps a repo
-/// subfolder (at a branch / tag, or the remote HEAD) onto the
-/// filesystem, and Core reconciles the git tree into ordinary
-/// nodes — encrypted at rest and interpolation-eligible, so
-/// devices see plain files. Git is the source of truth for
+/// name the repository themselves — a filesystem's source
+/// (`repo` / `git_ref` / `subpath` on its
+/// [FilesystemRecord](crate::entities::filesystem::FilesystemRecord))
+/// maps a repo subfolder (at a branch / tag, or the remote HEAD)
+/// onto the filesystem, and Core reconciles the git tree into
+/// ordinary nodes — encrypted at rest and interpolation-eligible,
+/// so devices see plain files. Git is the source of truth for
 /// sourced filesystems: node-tree writes are rejected
 /// (filesystem-level settings stay editable), deletions in git
 /// archive nodes, and no checkpoints are written (git already is

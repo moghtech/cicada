@@ -254,14 +254,17 @@ pub fn rotate_encryption_key() {}
 
 /// Move everything encrypted with the `from` key onto the `to` key:
 /// nodes, secrets, checkpoints, secret / filesystem provider
-/// credentials, and the KMS credentials of key providers
-/// bootstrapped by `from` have their envelope keys re-encrypted
-/// under the new master (the data itself is not re-encrypted, so
-/// this is cheap), and filesystems and environments pointing at
-/// `from` as their default key are re-pointed. Both keys must be
-/// usable (initialized), and moving key provider credentials
-/// requires `to` to be a Disk or Memory kind key. Archived items
-/// are included, so nothing is left pinning the old key.
+/// credentials, the KMS credentials of key providers bootstrapped
+/// by `from`, login provider client secrets and users' TOTP secrets
+/// have their envelope keys re-encrypted under the new master (the
+/// data itself is not re-encrypted, so this is cheap), and
+/// filesystems and environments pointing at `from` as their default
+/// key are re-pointed. Both keys must be usable (initialized).
+/// Moving key provider credentials requires `to` to be a Disk or
+/// Memory kind key. While `from` holds any TOTP secret, `to` must
+/// be a Database, Disk or External kind key, otherwise the rotation
+/// is refused (400) before anything moves. Archived items are
+/// included, so nothing is left pinning the old key.
 /// Admin only. Response: [RotateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -303,6 +306,8 @@ pub struct RotateEncryptionKeyResponse {
   /// Number of login provider client secrets moved to the target
   /// key.
   pub login_providers: u32,
+  /// Number of users' TOTP secrets moved to the target key.
+  pub users: u32,
 }
 
 //
@@ -327,9 +332,12 @@ pub fn delete_encryption_key() {}
 /// can be restored ([RestoreEncryptionKey]) or deleted again.
 /// Deleting an already archived key removes it permanently.
 ///
-/// An active key can only be archived while nothing references it;
-/// move everything off of it ([RotateEncryptionKey]) first. Archived
-/// keys are hidden from listings and not loaded until restored.
+/// An active key can only be archived while no active item
+/// references it (400 otherwise); move them off of it
+/// ([RotateEncryptionKey]) first. Archived items keep referencing
+/// it: they cannot be restored until the key is (409), and they
+/// block its permanent deletion (400) until purged. Archived keys
+/// are hidden from listings and not loaded until restored.
 /// The check and the archive share one transaction with the key
 /// row locked, so a write pinning the key cannot slip between
 /// them. It either lands first (and the delete is refused) or
@@ -368,9 +376,11 @@ pub fn batch_delete_encryption_keys() {}
 /// semantics as [DeleteEncryptionKey] applied to each key. Admin
 /// only. Response: [BatchDeleteEncryptionKeysResponse].
 ///
-/// One transaction over the whole batch. A key that is still in
-/// use (or an unknown id) refuses the request, leaving every key
-/// in it untouched.
+/// One transaction over the whole batch. A key still in use by
+/// active items (or an unknown id) refuses the request, leaving
+/// every key in it untouched. Archived items do not count: they
+/// cannot be restored until their key is (409), and they block
+/// its permanent deletion (400) until purged.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

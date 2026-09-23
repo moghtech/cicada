@@ -51,15 +51,17 @@ export enum MountKind {
 
 /**
  * A device mount declared in [WsHello]. References are the raw
- * configured strings (id or name); Core resolves them.
+ * configured strings (a filesystem by id or name, an environment
+ * by id or path); Core resolves them.
  */
 export interface MountInfo {
 	/** The mounted filesystem (id or name), for filesystem mounts. */
 	filesystem?: string;
 	/**
-	 * The environments (id or name, in application order) the
-	 * mount interpolates with, or serves as an env file / secret
-	 * directory.
+	 * The environments (id or path, `app/prod`, in application
+	 * order) the mount interpolates with, or serves as an env file /
+	 * secret directory. Core subscribes the connection to their
+	 * ancestors' changes as well, since they inherit from them.
 	 */
 	environments?: string[];
 	/** How the mount serves its content. */
@@ -273,7 +275,8 @@ export enum EncryptionKeyKind {
 export type KeyProviderId = string;
 
 /**
- * Record fields are encrypted by storing them as [EncryptedData] type.
+ * Record fields are encrypted by storing them as
+ * [EncryptedData](crate::entities::EncryptedData) type.
  * These keys are themselves encrypted using an [EncryptionKeyRecord],
  * which can point to an in-memory key or a remote KMS.
  */
@@ -445,12 +448,13 @@ export enum FilesystemProviderKind {
  * 
  * The provider carries what its repositories share: the base URL
  * (eg. `https://github.com`) and the access token. Filesystems
- * name the repository themselves — a
- * [crate::entities::filesystem::FilesystemSource] maps a repo
- * subfolder (at a branch / tag, or the remote HEAD) onto the
- * filesystem, and Core reconciles the git tree into ordinary
- * nodes — encrypted at rest and interpolation-eligible, so
- * devices see plain files. Git is the source of truth for
+ * name the repository themselves — a filesystem's source
+ * (`repo` / `git_ref` / `subpath` on its
+ * [FilesystemRecord](crate::entities::filesystem::FilesystemRecord))
+ * maps a repo subfolder (at a branch / tag, or the remote HEAD)
+ * onto the filesystem, and Core reconciles the git tree into
+ * ordinary nodes — encrypted at rest and interpolation-eligible,
+ * so devices see plain files. Git is the source of truth for
  * sourced filesystems: node-tree writes are rejected
  * (filesystem-level settings stay editable), deletions in git
  * archive nodes, and no checkpoints are written (git already is
@@ -946,9 +950,10 @@ export interface PolicyRecord {
 	 */
 	environments: EnvironmentId[];
 	/**
-	 * The current names of `environments`, index aligned with it.
-	 * Resolved when read, so the list follows renames. Ignored on
-	 * write: environments are granted by id.
+	 * The current paths of `environments` (`app/prod`), index
+	 * aligned with it. Resolved when read, so the list follows
+	 * renames and reparenting. Ignored on write: environments are
+	 * granted by id.
 	 */
 	environment_names: string[];
 	/**
@@ -1084,8 +1089,10 @@ export interface SecretMappingRecord {
 	/** The environment this mapping serves. */
 	environment: EnvironmentId;
 	/**
-	 * The environment's name. Derived, read-only; queries that
-	 * skip the lookup yield an empty string.
+	 * The environment's path (`app/prod`: its ancestors' names
+	 * and its own, joined by `/`). Derived, read-only, following
+	 * renames and reparenting; queries that skip the lookup yield an
+	 * empty string.
 	 */
 	environment_name?: string;
 	/**
@@ -1260,8 +1267,10 @@ export interface SecretEntity {
 	 */
 	environment: EnvironmentId;
 	/**
-	 * The environment's name. Derived, read-only; queries that
-	 * skip the lookup yield an empty string.
+	 * The environment's path (`app/prod`: its ancestors' names
+	 * and its own, joined by `/`). Derived, read-only, following
+	 * renames and reparenting; queries that skip the lookup yield an
+	 * empty string.
 	 */
 	environment_name?: string;
 	/** An optional description for the secret */
@@ -1462,7 +1471,8 @@ export type CopyNodeResponse = NodeEntity;
 export type CreateDeviceResponse = DeviceRecord;
 
 /**
- * Record fields are encrypted by storing them as [EncryptedData] type.
+ * Record fields are encrypted by storing them as
+ * [EncryptedData](crate::entities::EncryptedData) type.
  * These keys are themselves encrypted using an [EncryptionKeyRecord],
  * which can point to an in-memory key or a remote KMS.
  */
@@ -1774,8 +1784,10 @@ export interface SecretListItem {
 	 */
 	environment: EnvironmentId;
 	/**
-	 * The environment's name. Derived, read-only; queries that
-	 * skip the lookup yield an empty string.
+	 * The environment's path (`app/prod`: its ancestors' names
+	 * and its own, joined by `/`). Derived, read-only, following
+	 * renames and reparenting; queries that skip the lookup yield an
+	 * empty string.
 	 */
 	environment_name?: string;
 	/** An optional description for the secret */
@@ -2119,17 +2131,27 @@ export enum LogTargetKind {
 }
 
 /**
- * An environment a file read interpolated, see
- * [LogTarget::environments]. The name is the request's (a
- * snapshot: records outlive the environment and survive
- * renames); the id is resolved at record time, and is missing
- * when no active environment had the name — a non admin request
- * naming one fails with the attempt recorded, an admin's skips it.
+ * An environment a record concerns (a secret's, one a file read
+ * interpolated, or an ancestor a read inherited from), see
+ * [LogTarget::environments]. The request's reference (id or
+ * path) is resolved at record time: the name is the path it
+ * resolved to (a snapshot: records outlive the environment and
+ * survive renames), and the id is missing when no active
+ * environment matched — the name is then the reference as the
+ * request gave it, surrounding `/` dropped. A non admin request
+ * naming such a reference fails with the attempt recorded, an
+ * admin's skips it.
  */
 export interface LogEnvironment {
-	/** The environment id, when an active environment had the name. */
+	/**
+	 * The environment id, when an active environment matched the
+	 * reference.
+	 */
 	id?: EnvironmentId;
-	/** The environment name as the request gave it. */
+	/**
+	 * The environment path at record time, or the reference as the
+	 * request gave it when nothing matched.
+	 */
 	name: string;
 }
 
@@ -2158,11 +2180,14 @@ export interface LogTarget {
 	 * The environments the record concerns: on a secret target,
 	 * the environment the secret belongs to; on an interpolated
 	 * file read, the environments interpolated into the contents,
-	 * in the order the request applied them (later environments
-	 * win on name collisions). A plain file read, or any other
-	 * target, carries none. The ListLogs `targets` filter matches
-	 * them, so an environment's trail includes its secrets'
-	 * requests and the file reads interpolated with it.
+	 * the ancestors they inherit included (root first), in the
+	 * order the read applied them (later environments win on name
+	 * collisions); on an environment export (not `local_only`) or
+	 * Vault map read, the ancestors the environment inherits. A
+	 * plain file read, or any other target, carries none. The
+	 * ListLogs `targets` filter matches them, so an environment's
+	 * trail includes its secrets' requests, the file reads
+	 * interpolated with it and its descendants' inheriting reads.
 	 */
 	environments: LogEnvironment[];
 }
@@ -2556,7 +2581,12 @@ export interface BatchDeleteApiKeys {
 	ids: ApiKeyId[];
 }
 
-/** Batch delete checkpoints. Response: [BatchDeleteCheckpointsResponse]. */
+/**
+ * Batch delete checkpoints. Response: [BatchDeleteCheckpointsResponse].
+ * 
+ * Refused as a whole (400, naming it) if any checkpoint in the
+ * batch is its target's newest, see [DeleteCheckpoint].
+ */
 export interface BatchDeleteCheckpoints {
 	/** The checkpoint IDs */
 	ids: CheckpointId[];
@@ -2573,9 +2603,11 @@ export interface BatchDeleteDevices {
  * semantics as [DeleteEncryptionKey] applied to each key. Admin
  * only. Response: [BatchDeleteEncryptionKeysResponse].
  * 
- * One transaction over the whole batch. A key that is still in
- * use (or an unknown id) refuses the request, leaving every key
- * in it untouched.
+ * One transaction over the whole batch. A key still in use by
+ * active items (or an unknown id) refuses the request, leaving
+ * every key in it untouched. Archived items do not count: they
+ * cannot be restored until their key is (409), and they block
+ * its permanent deletion (400) until purged.
  */
 export interface BatchDeleteEncryptionKeys {
 	/** The encryption key IDs */
@@ -2737,8 +2769,11 @@ export interface BatchRestoreEncryptionKeys {
  * Batch restore archived environments. Admin only.
  * Response: [BatchRestoreEnvironmentsResponse].
  * 
- * Restores apply per id in order (see [RestoreEnvironment]), all
- * or nothing: any failure rolls back the whole batch.
+ * Restores apply parents first (see [RestoreEnvironment]: a child
+ * only restores under an active parent), so a child and its
+ * parent restore together in any request order; the response
+ * keeps request order. All or nothing: any failure rolls back the
+ * whole batch.
  */
 export interface BatchRestoreEnvironments {
 	/** The environment IDs */
@@ -2842,59 +2877,6 @@ export interface BatchRestoreSecrets {
 }
 
 /**
- * Stored as nested record field for data that requires application level encryption.
- * Implements envelope encryption, ensuring encryption master key rotation
- * doesn't require re-encrypting the data itself.
- */
-export interface EncryptedData {
-	/**
-	 * The field key, encrypted with encryption key,
-	 * and base64 encoded.
-	 */
-	key: string;
-	/**
-	 * Unencrypted, base64 encoded random nonce used to
-	 * encrypt the 'key' with the encryption key.
-	 * May be empty string when using external KMS.
-	 */
-	key_nonce: string;
-	/**
-	 * Encrypted using the (decrypted) field key + data_nonce,
-	 * and base64 encoded.
-	 */
-	data: string;
-	/**
-	 * Unencrypted, base64 encoded random nonce used to
-	 * encrypt the 'data' with this [EncryptedData::key]
-	 */
-	data_nonce: string;
-}
-
-/** Checkpoints stored on the database, with encrypted data */
-export interface CheckpointRecord {
-	/** The unique checkpoint id */
-	id: CheckpointId;
-	/** The associated node or secret */
-	target: CheckpointTarget;
-	/** The optional name of the checkpoint */
-	name: string;
-	/** The optional description for the checkpoint */
-	description: string;
-	/**
-	 * The master encryption key for this secret, if set.
-	 * If this is not null while data is, it means
-	 * the encryption key is not initialized.
-	 */
-	encryption_key: EncryptionKeyId;
-	/** Data associated with the checkpoint. */
-	data: EncryptedData;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
-}
-
-/**
  * Copy a node. Folders copy recursively with everything under
  * them, entirely server side, from a snapshot of the source tree
  * (a copy landing inside the tree is not picked up again). File
@@ -2952,6 +2934,10 @@ export interface CreateApiTokenResponse {
 	 * with the api key for a fresh token instead.
 	 */
 	max_expires: Iso8601Timestamp;
+	/**
+	 * Whether the token can be extended with [RenewApiToken] (up to
+	 * `max_expires`). Always true for a minted token.
+	 */
 	renewable: boolean;
 }
 
@@ -3058,8 +3044,11 @@ export interface CreateEncryptionKey {
 export interface CreateEnvironment {
 	/**
 	 * The leaf name of the environment, unique among the active
-	 * environments sharing its parent. Not empty, not `.` / `..`,
-	 * no `/`.
+	 * environments sharing its parent. Trimmed, not empty, not `.`
+	 * / `..`, no `/` or NUL, and none of `+ , & | ; ? =` or a line
+	 * break: the separators of the environment lists and specs of
+	 * mount specs (`env=`), `CICADA_ENVIRONMENTS` and
+	 * `cicada://…?env=` paths, which have no escape (400).
 	 */
 	name: string;
 	/**
@@ -3084,7 +3073,10 @@ export interface CreateFilesystem {
 	 * The name of the filesystem. Devices mount it at
 	 * `<mount_root>/<name>`, so it is trimmed and must be a single
 	 * ordinary path component. So not empty, not `.` or `..`, and
-	 * without `/` or NUL characters (400).
+	 * without `/` or NUL characters (400). None of `, | ; ?` or a
+	 * line break either: they separate mount specs, their
+	 * parameters and hook selectors, and start the query of a
+	 * `cicada://` path (400).
 	 */
 	name: string;
 	/**
@@ -3344,7 +3336,9 @@ export interface CreateNode {
 	data?: string;
 	/**
 	 * Whether to store the contents as a restorable checkpoint.
-	 * This will always be done if checkpointing is enabled on the node.
+	 * Default: the new node's `checkpointing` mode (`Inherit`, the
+	 * default, takes the filesystem's). `true` records one and
+	 * `false` skips it either way.
 	 */
 	checkpoint?: boolean;
 	/** Save the checkpoint with this name. */
@@ -3477,7 +3471,10 @@ export interface CreateSecret {
 	/**
 	 * The name of the secret. It must survive env file syntax.
 	 * So not empty, no `=` or line breaks, and not starting with `#` or
-	 * `export ` (400).
+	 * `export ` (400). No `:` either: it separates the name from the
+	 * missing value behaviour in interpolation references
+	 * (`[[NAME:-default]]`), so such a secret could never be
+	 * interpolated (400).
 	 */
 	name: string;
 	/**
@@ -3643,7 +3640,15 @@ export interface CreateUser {
 	cidr_whitelist?: string[];
 }
 
-/** Delete a checkpoint. Response: [DeleteCheckpointResponse]. */
+/**
+ * Delete a checkpoint. Response: [DeleteCheckpointResponse].
+ * 
+ * A target's newest checkpoint cannot be deleted (400): its value
+ * is the target's current contents, and for secrets its number is
+ * the current Vault version, which must never be reused. Older
+ * checkpoints can be pruned freely; deleting the target removes
+ * them all.
+ */
 export interface DeleteCheckpoint {
 	/** The checkpoint ID */
 	id: CheckpointId;
@@ -3662,9 +3667,12 @@ export interface DeleteDevice {
  * can be restored ([RestoreEncryptionKey]) or deleted again.
  * Deleting an already archived key removes it permanently.
  * 
- * An active key can only be archived while nothing references it;
- * move everything off of it ([RotateEncryptionKey]) first. Archived
- * keys are hidden from listings and not loaded until restored.
+ * An active key can only be archived while no active item
+ * references it (400 otherwise); move them off of it
+ * ([RotateEncryptionKey]) first. Archived items keep referencing
+ * it: they cannot be restored until the key is (409), and they
+ * block its permanent deletion (400) until purged. Archived keys
+ * are hidden from listings and not loaded until restored.
  * The check and the archive share one transaction with the key
  * row locked, so a write pinning the key cannot slip between
  * them. It either lands first (and the delete is refused) or
@@ -3846,6 +3854,35 @@ export interface DeleteUser {
 }
 
 /**
+ * Stored as nested record field for data that requires application level encryption.
+ * Implements envelope encryption, ensuring encryption master key rotation
+ * doesn't require re-encrypting the data itself.
+ */
+export interface EncryptedData {
+	/**
+	 * The field key, encrypted with encryption key,
+	 * and base64 encoded.
+	 */
+	key: string;
+	/**
+	 * Unencrypted, base64 encoded random nonce used to
+	 * encrypt the 'key' with the encryption key.
+	 * May be empty string when using external KMS.
+	 */
+	key_nonce: string;
+	/**
+	 * Encrypted using the (decrypted) field key + data_nonce,
+	 * and base64 encoded.
+	 */
+	data: string;
+	/**
+	 * Unencrypted, base64 encoded random nonce used to
+	 * encrypt the 'data' with this [EncryptedData::key]
+	 */
+	data_nonce: string;
+}
+
+/**
  * Find a node. Response: [NodeEntity].
  * 
  * Query using either:
@@ -3933,7 +3970,11 @@ export interface FindNodeWithPath {
 export interface FindSecret {
 	/** secret name */
 	name: string;
-	/** The secret's environment, by id or name */
+	/**
+	 * The secret's environment, by id or path (`app/prod`). Looks
+	 * in this environment only: a secret it inherits from an
+	 * ancestor is not found here.
+	 */
 	environment: string;
 }
 
@@ -4234,14 +4275,21 @@ export interface GetEncryptionKeyUsageResponse {
 	 * key.
 	 */
 	login_providers: LoginProviderRecord[];
+	/** Users whose TOTP secret is encrypted with this key. */
+	users: UserListItem[];
+	/**
+	 * Whether any active item references the key. The lists above
+	 * include archived items, which do not count: an active key can
+	 * be archived exactly when this is false.
+	 */
+	in_use: boolean;
 }
 
 /**
- * Get a secret environment by id or path, including the calling
- * client's read / write access to it.
+ * Get an active secret environment by id or path (`app/prod`),
+ * including the calling client's read / write access to it.
+ * FORBIDDEN (403) unless the client may read secrets in it.
  * Response: [GetEnvironmentResponse].
- * An active environment by id or path. FORBIDDEN (403) unless the
- * client may read secrets in it. Response: [GetEnvironmentResponse].
  */
 export interface GetEnvironment {
 	/** Environment id or path (`app/prod`) */
@@ -4251,15 +4299,19 @@ export interface GetEnvironment {
 /**
  * Export the secrets of one or more environments as a merged
  * `.env` file, one `NAME=value` line per secret, ordered by
- * name. Entries resolved through the environments' secret
- * mappings are included (see `local_only`), with interpolation's
- * priority: within an environment local secrets outrank the
- * mapping chain (in position order), and the environments are
- * applied in order — when several hold the same secret name, the
- * later environment's entry (value and description) wins. A
- * secret's description is written as `#` comment lines directly
- * above its entry (one line per description line); mapping
- * entries carry the mapping's name as description. Values
+ * name. Each requested environment is expanded to its ancestor
+ * chain (root first) beneath it, so a child carries what it
+ * inherits, and entries resolved through the environments'
+ * secret mappings are included (see `local_only`), with
+ * interpolation's priority: within an environment local secrets
+ * outrank the mapping chain (in position order), and the
+ * environments are applied in order — when several hold the same
+ * secret name, the later environment's entry (value and
+ * description) wins. A secret's description is written as `#`
+ * comment lines directly above its entry (one line per
+ * description line); mapping entries carry the mapping's name as
+ * description, and inherited entries are annotated
+ * `via environment '<path>'` above their own description. Values
  * needing it are double quoted, with `\n` style escapes. A
  * single environment's `local_only` file round trips through
  * [UpdateEnvironmentEnvFile](crate::api::write::UpdateEnvironmentEnvFile)
@@ -4267,14 +4319,16 @@ export interface GetEnvironment {
  */
 export interface GetEnvironmentEnvFile {
 	/**
-	 * The environments to export, each by id or name, applied in
-	 * order: later environments win on secret name collisions.
-	 * Must not be empty.
+	 * The environments to export, each by id or path (`app/prod`),
+	 * applied in order: later environments win on secret name
+	 * collisions. Each is expanded to its ancestor chain (root
+	 * first) beneath it. Must not be empty.
 	 */
 	environments: string[];
 	/**
-	 * Only export the environments' local secrets, leaving out
-	 * entries resolved through their secret mappings. For flows
+	 * Only export the requested environments' own local secrets,
+	 * leaving out entries resolved through secret mappings and
+	 * entries inherited from ancestor environments. For flows
 	 * that edit local secrets and round trip through
 	 * UpdateEnvironmentEnvFile (the API env editor, the terraform
 	 * environment env file resource). Default: `false`.
@@ -4291,9 +4345,10 @@ export interface GetEnvironmentEnvFileResponse {
 /**
  * Export the merged secrets of one or more environments as
  * structured entries, one per secret name, ordered by name: the
- * same merge as [GetEnvironmentEnvFile] (mapping entries
- * included, local secrets outranking them, later environments
- * winning collisions) without the `.env` rendering, so values
+ * same merge as [GetEnvironmentEnvFile] (each environment
+ * expanded to its ancestor chain, mapping entries included, local
+ * secrets outranking them, later environments winning
+ * collisions) without the `.env` rendering, so values
  * arrive verbatim. For consumers that deliver secrets as
  * individual files (the periphery secret directory mount) or
  * otherwise need name / value pairs rather than a dotenv file.
@@ -4302,14 +4357,16 @@ export interface GetEnvironmentEnvFileResponse {
  */
 export interface GetEnvironmentSecrets {
 	/**
-	 * The environments to export, each by id or name, applied in
-	 * order: later environments win on secret name collisions.
-	 * Must not be empty.
+	 * The environments to export, each by id or path (`app/prod`),
+	 * applied in order: later environments win on secret name
+	 * collisions. Each is expanded to its ancestor chain (root
+	 * first) beneath it. Must not be empty.
 	 */
 	environments: string[];
 	/**
-	 * Only export the environments' local secrets, leaving out
-	 * entries resolved through their secret mappings.
+	 * Only export the requested environments' own local secrets,
+	 * leaving out entries resolved through secret mappings and
+	 * entries inherited from ancestor environments.
 	 * Default: `false`.
 	 */
 	local_only?: boolean;
@@ -4317,21 +4374,23 @@ export interface GetEnvironmentSecrets {
 
 /**
  * An opaque fingerprint over everything the environments' secret
- * material depends on: the resolved environment ids (in order),
- * every active local secret, the secret mapping chains, and the
- * mappings' remote store state (metadata only — no secret value
- * is read, and the read is not audited as a content read). Any
- * change that can alter what GetEnvironmentEnvFile or
- * interpolation would serve moves the fingerprint, so pollers
- * (periphery mounts) skip content reads while it holds still.
+ * material depends on: the resolved environment ids and their
+ * ancestors (in order), every active local secret, the secret
+ * mapping chains, and the mappings' remote store state (metadata
+ * only — no secret value is read, and the read is not audited as
+ * a content read). Any change that can alter what
+ * GetEnvironmentEnvFile or interpolation would serve moves the
+ * fingerprint, so pollers (periphery mounts) skip content reads
+ * while it holds still.
  * Remote state is cached per mapping for the provider's
  * `cache_ttl_secs`, the same freshness content reads have.
  * Response: [GetEnvironmentsFingerprintResponse].
  */
 export interface GetEnvironmentsFingerprint {
 	/**
-	 * The environments, each by id or name, in the order the
-	 * consumer applies them. May be empty.
+	 * The environments, each by id or path (`app/prod`), in the
+	 * order the consumer applies them. Each is expanded to its
+	 * ancestor chain, whose secrets it inherits. May be empty.
 	 */
 	environments?: string[];
 }
@@ -5457,7 +5516,7 @@ export interface ListSecretProviders {
 export enum SecretSortBy {
 	/** Sort by name (case insensitive), A to Z. Default. */
 	Name = "Name",
-	/** Sort by environment name, A to Z. */
+	/** Sort by environment path (case insensitive), A to Z. */
 	Environment = "Environment",
 	/** Sort by creation time, newest first. */
 	CreatedAt = "CreatedAt",
@@ -5595,70 +5654,6 @@ export interface MoveNode {
 	 * The client must be granted every environment by policy.
 	 */
 	environments?: string[];
-}
-
-/** Nodes stored on the database, with encrypted data */
-export interface NodeRecord {
-	/** The unique node id */
-	id: NodeId;
-	/** Filesystem ID */
-	filesystem: FilesystemId;
-	/** The inode number */
-	inode: U64;
-	/** The parent inode number */
-	parent: U64;
-	/** The name of the node */
-	name: string;
-	/**
-	 * The file permission integer.
-	 * Usually represented as octet like 0o644.
-	 * If not provided, will use defaults:
-	 * - Folder: 0o755
-	 * - File: 0o644
-	 */
-	perm?: number;
-	/**
-	 * The kind of node.
-	 * - Folder,
-	 * - File,
-	 */
-	kind: NodeKind;
-	/**
-	 * The file checkpointing mode
-	 * - `"Inherit"` (default)
-	 * - `"Enabled"`
-	 * - `"Disabled"`
-	 */
-	checkpointing: CheckpointingMode;
-	/** The interpolation mode */
-	interpolation: InterpolationMode;
-	/** The encryption key used with data */
-	encryption_key?: EncryptionKeyId;
-	/**
-	 * The git blob this node's data was synced from, when the
-	 * filesystem is populated by a filesystem provider. Null on
-	 * hand-managed nodes.
-	 */
-	synced_oid?: string;
-	/**
-	 * The byte length of `data`'s plaintext, 0 for folders. See
-	 * [NodeListItem::size].
-	 */
-	size: U64;
-	/**
-	 * Data associated with the node.
-	 * For files, this contains the file contents.
-	 */
-	data?: EncryptedData;
-	/**
-	 * When the node was archived (moved to the archive by a delete),
-	 * as ISO8601 timestamp. Null for active nodes.
-	 */
-	archived?: Iso8601Timestamp;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
 }
 
 /**
@@ -5876,14 +5871,17 @@ export interface RotateCheckpointEnvelopeKey {
 /**
  * Move everything encrypted with the `from` key onto the `to` key:
  * nodes, secrets, checkpoints, secret / filesystem provider
- * credentials, and the KMS credentials of key providers
- * bootstrapped by `from` have their envelope keys re-encrypted
- * under the new master (the data itself is not re-encrypted, so
- * this is cheap), and filesystems and environments pointing at
- * `from` as their default key are re-pointed. Both keys must be
- * usable (initialized), and moving key provider credentials
- * requires `to` to be a Disk or Memory kind key. Archived items
- * are included, so nothing is left pinning the old key.
+ * credentials, the KMS credentials of key providers bootstrapped
+ * by `from`, login provider client secrets and users' TOTP secrets
+ * have their envelope keys re-encrypted under the new master (the
+ * data itself is not re-encrypted, so this is cheap), and
+ * filesystems and environments pointing at `from` as their default
+ * key are re-pointed. Both keys must be usable (initialized).
+ * Moving key provider credentials requires `to` to be a Disk or
+ * Memory kind key. While `from` holds any TOTP secret, `to` must
+ * be a Database, Disk or External kind key, otherwise the rotation
+ * is refused (400) before anything moves. Archived items are
+ * included, so nothing is left pinning the old key.
  * Admin only. Response: [RotateEncryptionKeyResponse].
  */
 export interface RotateEncryptionKey {
@@ -5923,6 +5921,8 @@ export interface RotateEncryptionKeyResponse {
 	 * key.
 	 */
 	login_providers: number;
+	/** Number of users' TOTP secrets moved to the target key. */
+	users: number;
 }
 
 /**
@@ -6017,24 +6017,52 @@ export interface Search {
 
 /** Response for [Search]. */
 export interface SearchResponse {
+	/**
+	 * Encryption keys whose name matches. Connection config is
+	 * redacted for non-admin users.
+	 */
 	encryption_keys: EncryptionKeyEntity[];
-	/** Key providers whose name matches. */
+	/**
+	 * Key providers whose name matches. Connection config is
+	 * redacted for non-admin users.
+	 */
 	key_providers: KeyProviderRecord[];
 	/**
-	 * Secret environments whose name matches. Access flags are not
-	 * stamped in search results.
+	 * Secret environments whose path matches, narrowed to granted
+	 * environments. The read / write access flags are stamped per
+	 * client, as in ListEnvironments.
 	 */
 	environments: EnvironmentRecord[];
+	/**
+	 * Secrets whose name matches, narrowed to granted environments
+	 * (secrets of archived environments excluded).
+	 */
 	secrets: SecretListItem[];
+	/**
+	 * Secret providers whose name matches. Connection config is
+	 * redacted for non-admin users.
+	 */
 	secret_providers: SecretProviderRecord[];
 	/**
 	 * Filesystem providers whose name matches. Claims are not
-	 * hydrated in search results.
+	 * hydrated in search results, and connection config is redacted
+	 * for non-admin users.
 	 */
 	filesystem_providers: FilesystemProviderRecord[];
-	/** Secret mappings whose name matches. */
+	/**
+	 * Secret mappings whose name matches, narrowed to granted
+	 * environments.
+	 */
 	secret_mappings: SecretMappingRecord[];
+	/**
+	 * Filesystems whose name matches, narrowed to granted
+	 * filesystems.
+	 */
 	filesystems: FilesystemRecord[];
+	/**
+	 * Nodes whose name matches, narrowed to granted filesystems
+	 * (nodes of archived filesystems excluded).
+	 */
 	nodes: NodeListItem[];
 	/**
 	 * Policies whose name matches. Admin users only, empty for
@@ -6056,42 +6084,6 @@ export interface SearchResponse {
 	 * everyone else.
 	 */
 	users: UserListItem[];
-}
-
-/** Secrets stored on the database, with encrypted data */
-export interface SecretRecord {
-	/** The unique secret id. */
-	id: SecretId;
-	/** The name of the secret. */
-	name: string;
-	/**
-	 * The environment the secret belongs to.
-	 * A secret name must be unique within an environment.
-	 */
-	environment: EnvironmentId;
-	/**
-	 * The environment's name. Derived, read-only; queries that
-	 * skip the lookup yield an empty string.
-	 */
-	environment_name?: string;
-	/** Optional description for the secret. */
-	description: string;
-	/**
-	 * The key the secret's data is currently wrapped under — the
-	 * environment's key, except mid key-rotation.
-	 */
-	encryption_key?: EncryptionKeyId;
-	/** Data associated with the secret. */
-	data?: EncryptedData;
-	/**
-	 * When the secret was archived (moved to the archive by a
-	 * delete), as ISO8601 timestamp. Null for active secrets.
-	 */
-	archived?: Iso8601Timestamp;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
 }
 
 /**
@@ -6370,7 +6362,8 @@ export interface UpdateEnvironment {
 	 * The leaf name of the environment. Interpolation requests,
 	 * mounts and the Vault compatible API address environments by
 	 * path, so renaming changes the paths of the environment and
-	 * its whole subtree.
+	 * its whole subtree. The [CreateEnvironment] name rule applies
+	 * (400).
 	 */
 	name?: string;
 	/**
@@ -6443,7 +6436,9 @@ export interface UpdateFilesystem {
 	 * The name of the filesystem. Trimmed; it must be a single
 	 * ordinary path component: not empty, not `.` or `..`, and
 	 * without `/` or NUL characters (400) — devices mount it at
-	 * `<mount_root>/<name>`.
+	 * `<mount_root>/<name>`. None of `, | ; ?` or a line break
+	 * either: they separate mount specs, their parameters and hook
+	 * selectors, and start the query of a `cicada://` path (400).
 	 */
 	name?: string;
 	/**
@@ -6576,9 +6571,16 @@ export interface UpdateFilesystemProviderEncryptionKey {
 }
 
 /**
- * Update a key provider. Fields left null are unchanged. Changes
- * apply the next time a key on the provider loads (keys already
- * loaded stay cached; Uninitialize one to force a reload).
+ * Update a key provider. Fields left null are unchanged; an empty
+ * string clears the fields documented so (the credential id, the
+ * credential file paths and the inline credential parts). The
+ * result must still hold a usable credential for the kind, or the
+ * update is refused (400), also when concurrent updates together
+ * would leave none. An update keeping a stored inline credential
+ * part is refused (409, retry) when the stored credential changed
+ * since it was read. Changes apply the next time a key on
+ * the provider loads (keys already loaded stay cached;
+ * Uninitialize one to force a reload).
  * Admin only.
  * Response: [UpdateKeyProviderResponse].
  */
@@ -6609,9 +6611,13 @@ export interface UpdateKeyProvider {
 	 * under `encryption_key` when given, else the provider's
 	 * current bootstrap key), switching the provider off (and
 	 * clearing) its credential file paths. Cannot be combined with
-	 * the file path fields. Conversely, updating a file path field
+	 * the file path fields. Conversely, setting a file path field
 	 * on a provider holding an inline credential switches it back
 	 * to files, clearing the stored credential.
+	 * 
+	 * An empty string clears the stored token, keeping an OvhKms
+	 * provider's stored `certificate`; clearing the last inline
+	 * credential part is refused (400), switch to files instead.
 	 */
 	credential?: string;
 	/**
@@ -6619,7 +6625,11 @@ export interface UpdateKeyProvider {
 	 * inline, alongside (or instead of) `credential`. May hold the
 	 * private key combined, or pass it via `certificate_key`. A
 	 * partial update (only `credential` or only `certificate`)
-	 * keeps the other stored part.
+	 * keeps the other stored part, unless it is explicitly cleared
+	 * with an empty string.
+	 * 
+	 * An empty string clears the stored certificate (and its
+	 * private key), keeping the stored token.
 	 */
 	certificate?: string;
 	/** OvhKms kind only. The private key PEM for `certificate`. */
@@ -6633,17 +6643,25 @@ export interface UpdateKeyProvider {
 	encryption_key?: EncryptionKeyId;
 	/**
 	 * Update the path to the bearer token / application credential
-	 * secret / Vault token file on the Core host.
+	 * secret / Vault token file on the Core host. An empty string
+	 * clears it: a provider on files still needs a credential file
+	 * (OvhKms this or `certificate_path`, Barbican / Vault this),
+	 * else 400. Only a path being set switches a provider holding
+	 * an inline credential to files; clearing one does not.
 	 */
 	token_path?: string;
 	/**
 	 * OvhKms kind only. Update the path to the mTLS access
-	 * certificate PEM file on the Core host.
+	 * certificate PEM file on the Core host. An empty string clears
+	 * it: `token_path` must remain, and `certificate_key_path` be
+	 * cleared along with it (or unset), else 400.
 	 */
 	certificate_path?: string;
 	/**
 	 * OvhKms kind only. Update the path to the mTLS access
-	 * certificate's private key PEM file on the Core host.
+	 * certificate's private key PEM file on the Core host. An empty
+	 * string clears it (the certificate PEM file then holds the
+	 * private key combined).
 	 */
 	certificate_key_path?: string;
 }
@@ -6748,7 +6766,9 @@ export interface UpdateNodeData {
 	data: string;
 	/**
 	 * Whether to store the contents as a restorable checkpoint.
-	 * This will always be done if checkpointing is enabled on the node.
+	 * Default: the node's checkpointing mode (`Inherit` takes the
+	 * filesystem's). `true` records one and `false` skips it either
+	 * way.
 	 */
 	checkpoint?: boolean;
 	/** Save the checkpoint with this name. */
@@ -6770,7 +6790,10 @@ export interface UpdateNodeData {
  * This is more efficient method than sending entire new data for every write.
  * Response: [UpdateNodeDataBytesResponse].
  * 
- * Only files hold data: the request is a 400 on a folder.
+ * Only files hold data: the request is a 400 on a folder. File
+ * contents are text: a write leaving them invalid UTF-8 (binary
+ * data, or a chunk ending inside a multi-byte character) is a 400
+ * too, and nothing is stored.
  */
 export interface UpdateNodeDataBytes {
 	/** The filesystem id */
@@ -6783,7 +6806,9 @@ export interface UpdateNodeDataBytes {
 	offset: U64;
 	/**
 	 * Whether to store the contents as a restorable checkpoint.
-	 * This will always be done if checkpointing is enabled on the node.
+	 * Default: the node's checkpointing mode (`Inherit` takes the
+	 * filesystem's). `true` records one and `false` skips it either
+	 * way.
 	 */
 	checkpoint?: boolean;
 	/** Save the checkpoint with this name. */
@@ -6873,7 +6898,9 @@ export interface UpdateSecret {
 	/**
 	 * The name of the secret. Trimmed, and it must survive env
 	 * file syntax: not empty, no `=` or line breaks, and not
-	 * starting with `#` or `export ` (400).
+	 * starting with `#` or `export ` (400). No `:` either: it
+	 * separates the name from the missing value behaviour in
+	 * interpolation references (`[[NAME:-default]]`) (400).
 	 */
 	name?: string;
 	/**
@@ -7046,61 +7073,6 @@ export interface UpdateUser {
 	cidr_whitelist?: string[];
 }
 
-/** Users on the database */
-export interface UserRecord {
-	/** The unique user id */
-	id: UserId;
-	/** The name of the user, ie username */
-	username: string;
-	/** Link for user avatar, or empty string. */
-	avatar: string;
-	/**
-	 * Whether user is enabled.
-	 * Disabled users cannot log in and have no API access.
-	 */
-	enabled: boolean;
-	/**
-	 * Hashed user password.
-	 * Empty if local login is not set.
-	 */
-	password: string;
-	/** User passkey config for 2fa */
-	passkey?: JsonValue;
-	/**
-	 * User totp secret.
-	 * TODO: encryption
-	 */
-	totp_secret: string;
-	/** Allow external logins to skip 2fa. */
-	external_skip_2fa: boolean;
-	/** The groups to which this user belongs. */
-	groups: string[];
-	/** User has full API access as an administrator. */
-	admin: boolean;
-	/**
-	 * User can grant and revoke other users' `admin` and
-	 * `super_admin` flags, and is the only kind of user who can
-	 * edit or delete a super admin. Users cannot change their own
-	 * flags. The first user to sign up is one.
-	 */
-	super_admin: boolean;
-	/**
-	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
-	 * from which this user's logins and api calls are accepted.
-	 * Empty means all ips allowed.
-	 */
-	cidr_whitelist?: string[];
-	/**
-	 * Set on the user of a workload identity rule, null on every
-	 * other user. See [UserWorkload].
-	 */
-	workload?: UserWorkload;
-	/** Created at as ISO8601 timestamp. */
-	created_at: Iso8601Timestamp;
-	/** Updated at as ISO8601 timestamp. */
-	updated_at: Iso8601Timestamp;
-}
-
 /**
  * An invalidation pushed to subscribed devices: something that
  * can alter served content changed. Carries no content and no
@@ -7125,9 +7097,12 @@ export type ChangeEvent =
 	ids: EnvironmentId[];
 }}
 	/**
-	 * A broad change (policies, groups) that can alter what the
-	 * device is permitted to see anywhere: treat every mount as
-	 * dirty.
+	 * Something that can change what any of the device's mounts
+	 * are served: a policy write that grants or revokes what the
+	 * device's mounts declare (Core sends it only to the devices
+	 * whose resolved interest changed), or a change Core could not
+	 * narrow down (it then errs on the side of resyncing). Treat
+	 * every mount as dirty.
 	 */
 	| { type: "AllChanged", params?: undefined };
 

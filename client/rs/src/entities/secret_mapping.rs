@@ -32,8 +32,10 @@ pub struct SecretMappingRecord {
   pub name: String,
   /// The environment this mapping serves.
   pub environment: EnvironmentId,
-  /// The environment's name. Derived, read-only; queries that
-  /// skip the lookup yield an empty string.
+  /// The environment's path (`app/prod`: its ancestors' names
+  /// and its own, joined by `/`). Derived, read-only, following
+  /// renames and reparenting; queries that skip the lookup yield an
+  /// empty string.
   #[serde(default)]
   pub environment_name: String,
   /// The secret provider the mapping resolves through — it
