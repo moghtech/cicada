@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -94,12 +95,14 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the secret, as used in interpolation placeholders.",
 				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"environment": schema.StringAttribute{
 				MarkdownDescription: "The environment id (`env_...`) the secret belongs to. Reference a " +
 					"`cicada_environment` resource or data source (paths are not accepted here). " +
 					"Changing it moves the secret into the other environment in place.",
-				Required: true,
+				Required:   true,
+				Validators: []validator.String{environmentId},
 			},
 			"environment_name": schema.StringAttribute{
 				MarkdownDescription: "The path of the environment the secret belongs to (`app/prod`: " +

@@ -263,18 +263,28 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 	}
 }
 
+// validateTrustedIssuer rejects the key source combinations the API
+// would refuse, at plan time (ValidateConfig) and again before a
+// request is sent.
 func validateTrustedIssuer(m *trustedIssuerModel, diags *diag.Diagnostics) {
 	if m.KeysSource.IsUnknown() || m.Keys.IsUnknown() {
 		return
 	}
-	if m.KeysSource.ValueString() == "Discovery" {
+	// `keys_source` defaults to Discovery, and the raw config
+	// ValidateConfig sees holds an omitted attribute as null, not the
+	// default.
+	source := "Discovery"
+	if !m.KeysSource.IsNull() {
+		source = m.KeysSource.ValueString()
+	}
+	if source == "Discovery" {
 		if !m.Keys.IsNull() {
 			diags.AddAttributeError(path.Root("keys"), "Keys are discovered",
 				"`keys` only applies to the `JwksUri` and `Static` sources.")
 		}
 	} else if m.Keys.IsNull() || m.Keys.ValueString() == "" {
 		diags.AddAttributeError(path.Root("keys"), "Missing keys",
-			"The `"+m.KeysSource.ValueString()+"` source requires `keys`.")
+			"The `"+source+"` source requires `keys`.")
 	}
 }
 
@@ -351,19 +361,35 @@ func issuerBody(ctx context.Context, m *trustedIssuerModel, id string, prior []w
 	}
 }
 
-// findTrustedIssuer looks the stored issuer up by its auth id or its
-// record id. nil when there is none.
-func findTrustedIssuer(ctx context.Context, c *client.Client, id string) (*client.TrustedIssuerRecord, error) {
+// findTrustedIssuers lists the stored issuers match accepts.
+func findTrustedIssuers(ctx context.Context, c *client.Client, match func(*client.TrustedIssuerRecord) bool) ([]client.TrustedIssuerRecord, error) {
 	var records []client.TrustedIssuerRecord
 	if err := c.Read(ctx, "ListTrustedIssuers", map[string]any{}, &records); err != nil {
 		return nil, err
 	}
+	var found []client.TrustedIssuerRecord
 	for i := range records {
-		if records[i].IssuerId == id || records[i].Id == id {
-			return &records[i], nil
+		if match(&records[i]) {
+			found = append(found, records[i])
 		}
 	}
-	return nil, nil
+	return found, nil
+}
+
+// trustedIssuerIdMatch matches an issuer by its auth id or its record
+// id, either of which identifies it.
+func trustedIssuerIdMatch(id string) func(*client.TrustedIssuerRecord) bool {
+	return func(r *client.TrustedIssuerRecord) bool { return r.IssuerId == id || r.Id == id }
+}
+
+// findTrustedIssuer looks the stored issuer up by its auth id or its
+// record id. nil when there is none.
+func findTrustedIssuer(ctx context.Context, c *client.Client, id string) (*client.TrustedIssuerRecord, error) {
+	found, err := findTrustedIssuers(ctx, c, trustedIssuerIdMatch(id))
+	if err != nil || len(found) == 0 {
+		return nil, err
+	}
+	return &found[0], nil
 }
 
 func (r *trustedIssuerResource) settle(ctx context.Context, plan *trustedIssuerModel, issuerId string, diags *diag.Diagnostics) {

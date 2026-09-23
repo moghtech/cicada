@@ -105,18 +105,21 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"endpoint": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind: the server address, eg. `https://vault.example.com:8200`. " +
 					"`Barbican` kind: the Key Manager endpoint, eg. `https://keymanager.example.com:9311`.",
-				Required: true,
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"auth_endpoint": schema.StringAttribute{
 				MarkdownDescription: "`Barbican` kind only (required): the Keystone identity endpoint " +
 					"used to authenticate, eg. `https://keystone.example.com:5000`.",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"credential_id": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind (optional): the AppRole role id; the provider then logs in " +
 					"through `auth/approle/login` and `token_path` holds the secret id. " +
 					"`Barbican` kind (required): the Keystone application credential id (UUID).",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"credential": schema.StringAttribute{
 				MarkdownDescription: "The provider credential, stored on the Cicada database encrypted " +
@@ -139,7 +142,7 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 				Validators: []validator.String{
 					stringvalidator.AlsoRequires(path.MatchRoot("credential")),
 				},
-				PlanModifiers: []planmodifier.String{credentialEncryptionKeyModifier{}},
+				PlanModifiers: []planmodifier.String{secretEncryptionKeyModifier{attr: "credential", what: "credential"}},
 			},
 			"token_path": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind: path to a file on the Cicada Core host containing the " +
@@ -147,7 +150,8 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 					"path to a file on the Cicada Core host containing the application credential secret. " +
 					"The file is read on use, so it can be rotated externally. Exactly one of `credential` " +
 					"/ `token_path` must be set.",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"cache_ttl_secs": schema.Int64Attribute{
 				MarkdownDescription: "How long fetched values are served from the Cicada Core memory cache " +
@@ -159,43 +163,6 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
-	}
-}
-
-// credentialEncryptionKeyModifier plans the computed `encryption_key`
-// to match what the API will store: null in `token_path` mode, the
-// key already in state while it stays inline, and unknown when a
-// credential is first stored without an explicit key (the server
-// picks the default).
-type credentialEncryptionKeyModifier struct{}
-
-func (credentialEncryptionKeyModifier) Description(ctx context.Context) string {
-	return "Tracks the credential's encryption key across credential source changes."
-}
-
-func (m credentialEncryptionKeyModifier) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-
-func (credentialEncryptionKeyModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
-	// An explicit config value stands as planned.
-	if !req.ConfigValue.IsNull() {
-		return
-	}
-	var credential types.String
-	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("credential"), &credential)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	if credential.IsNull() {
-		// token_path mode: the API stores no key.
-		res.PlanValue = types.StringNull()
-		return
-	}
-	if !req.StateValue.IsNull() {
-		res.PlanValue = req.StateValue
-	} else {
-		res.PlanValue = types.StringUnknown()
 	}
 }
 

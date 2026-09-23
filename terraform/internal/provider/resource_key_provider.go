@@ -98,9 +98,12 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"reachable from Cicada Core at apply time (`OvhKms` is exercised when its first key is created). " +
 			"Only `kind` and `kms_id` force a replacement; everything else " +
 			"updates in place (keys already loaded stay cached until Core restarts or they are " +
-			"uninitialized). A destroy archives the provider, and is refused while an active encryption key " +
-			"lives on it (destroy the keys first — their archived records keep pinning the provider until " +
-			"both are permanently deleted from the Archive page).",
+			"uninitialized), and removing a credential part or file path from the config clears it, eg. " +
+			"an `OvhKms` provider dropping `token_path` for mTLS only. An update sends the `OvhKms` inline " +
+			"credential as exactly the configured parts, so a stored part the config leaves out is cleared, " +
+			"including one stored before an import. A destroy archives the provider, and " +
+			"is refused while an active encryption key lives on it (destroy the keys first — their archived " +
+			"records keep pinning the provider until both are permanently deleted from the Archive page).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The key provider id (`keyprov_...`).",
@@ -121,24 +124,28 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				MarkdownDescription: "`OvhKms` kind: the regional KMS REST endpoint, eg. `https://eu-west-rbx.okms.ovh.net`. " +
 					"`Barbican` kind: the Key Manager endpoint, eg. `https://keymanager.example.com:9311`. " +
 					"`Vault` kind: the server address, eg. `https://vault.example.com:8200`.",
-				Required: true,
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"auth_endpoint": schema.StringAttribute{
 				MarkdownDescription: "`Barbican` kind only (required): the Keystone identity endpoint " +
 					"used to authenticate, eg. `https://keystone.example.com:5000`.",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"kms_id": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind only (required): the KMS (okms) domain id (UUID). " +
 					"Changing it replaces the provider (the wrapped keys are bound to the domain).",
 				Optional:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:    []validator.String{noSurroundingSpace},
 			},
 			"credential_id": schema.StringAttribute{
 				MarkdownDescription: "`Barbican` kind (required): the Keystone application credential id (UUID). " +
 					"`Vault` kind (optional): the AppRole role id; the provider then logs in through " +
 					"`auth/approle/login` and the credential holds the secret id.",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"credential": schema.StringAttribute{
 				MarkdownDescription: "The KMS credential, stored on the Cicada database encrypted under " +
@@ -182,13 +189,15 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"path to a file on the Cicada Core host containing the Vault token, or the AppRole " +
 					"secret id when `credential_id` is set. Alternatively store the credential inline with " +
 					"`credential`.",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"certificate_path": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind only (one of `token_path` / `certificate_path` required): " +
 					"path to a PEM file on the Cicada Core host containing the mTLS access certificate. " +
 					"May also hold the private key (combined PEM) when `certificate_key_path` is not set.",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"certificate_key_path": schema.StringAttribute{
 				MarkdownDescription: "`OvhKms` kind only (optional): path to a PEM file on the Cicada Core " +
@@ -196,6 +205,7 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"combined into `certificate_path`.",
 				Optional: true,
 				Validators: []validator.String{
+					noSurroundingSpace,
 					stringvalidator.AlsoRequires(path.MatchRoot("certificate_path")),
 				},
 			},
@@ -337,20 +347,32 @@ func (r *keyProviderResource) Update(ctx context.Context, req resource.UpdateReq
 	// The credential source in the plan wins: the API treats each
 	// as a switch to that source, so re-sending the planned one
 	// keeps the stored credential in sync and applies source /
-	// bootstrap key changes.
+	// bootstrap key changes. A part or path the config dropped is
+	// sent as "", which clears it: null would keep the stored one
+	// in effect.
 	if !plan.Credential.IsNull() || !plan.Certificate.IsNull() {
-		body["credential"] = optString(plan.Credential)
-		body["certificate"] = optString(plan.Certificate)
+		if kind == "OvhKms" {
+			// The planned token / certificate are the whole inline
+			// credential: a part the config leaves out is always
+			// cleared, since null would merge the stored part back.
+			// State cannot tell whether one is stored (these are never
+			// read back, so an imported provider holds neither).
+			body["credential"] = stringOrClear(plan.Credential)
+			body["certificate"] = stringOrClear(plan.Certificate)
+		} else {
+			body["credential"] = optString(plan.Credential)
+			body["certificate"] = optString(plan.Certificate)
+		}
 		body["certificate_key"] = optString(plan.CertificateKey)
 		body["encryption_key"] = optString(plan.EncryptionKey)
 	} else {
 		// Sending the file paths also clears any stored inline
 		// credential server side, covering the switch back from
 		// `credential` to files.
-		body["token_path"] = optString(plan.TokenPath)
+		body["token_path"] = clearableString(plan.TokenPath, state.TokenPath)
 		if kind == "OvhKms" {
-			body["certificate_path"] = optString(plan.CertificatePath)
-			body["certificate_key_path"] = optString(plan.CertificateKeyPath)
+			body["certificate_path"] = clearableString(plan.CertificatePath, state.CertificatePath)
+			body["certificate_key_path"] = clearableString(plan.CertificateKeyPath, state.CertificateKeyPath)
 		}
 	}
 	// Kind specific fields can only be sent for their kind.
@@ -370,6 +392,28 @@ func (r *keyProviderResource) Update(ctx context.Context, req resource.UpdateReq
 	}
 	plan.fromApi(&provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+// clearableString is the update value of an attribute UpdateKeyProvider
+// clears on an empty string: "" when the config dropped a value the
+// state holds, else the planned value (null leaves it unchanged).
+func clearableString(plan, state types.String) *string {
+	if plan.IsNull() && !state.IsNull() && !state.IsUnknown() {
+		empty := ""
+		return &empty
+	}
+	return optString(plan)
+}
+
+// stringOrClear is the update value of an attribute UpdateKeyProvider
+// clears on an empty string, when the plan is authoritative: "" for a
+// null value, else the planned value.
+func stringOrClear(plan types.String) *string {
+	if plan.IsNull() {
+		empty := ""
+		return &empty
+	}
+	return optString(plan)
 }
 
 func (r *keyProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {

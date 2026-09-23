@@ -73,7 +73,10 @@ func (r *deviceResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Required:            true,
 			},
 			"public_keys": schema.SetAttribute{
-				MarkdownDescription: "The device's public keys (SPKI, base64, as `cicada_onboarding_key.public_key` returns one), any of which authenticates its requests; at least one. " +
+				MarkdownDescription: "The device's public keys (base64 SPKI of an X25519 key, eg. the body of " +
+					"`openssl pkey -in device.key -pubout`), any of which authenticates its requests; at least one. " +
+					"Never reuse an onboarding key's public key: every holder of its private key (which each " +
+					"onboarding Periphery is handed) would authenticate as this device. " +
 					"A Periphery rotating its own key pair (`key_rotation_interval`) changes this list on the server, " +
 					"so add `lifecycle { ignore_changes = [public_keys] }` to a device whose Periphery rotates " +
 					"(including every device with a nonzero `key_max_age_secs`).",

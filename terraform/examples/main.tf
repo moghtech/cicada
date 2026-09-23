@@ -10,6 +10,10 @@ provider "cicada" {}
 # A fresh Cicada has no encryption key. Database keys are for development only;
 # use a Memory key (initialized after each Core start) in production, or a
 # Disk key (loaded from a file on the Core host) to keep the key off the database.
+#
+# `tofu destroy` archives everything encrypted under the key, then the
+# key itself. The archived records keep referencing it: restore the key
+# before any of them, and purge them before purging the key.
 resource "cicada_encryption_key" "dev" {
   name = "tf-dev-key"
   kind = "Database"
@@ -40,9 +44,11 @@ resource "cicada_node" "env" {
 }
 
 # Environments form a tree, addressed by path (`tf-app/tf-prod`). A
-# child inherits its ancestors' secrets beneath its own: a read of
-# `tf-app/tf-prod` sees `tf-app`'s secrets too, so the shared ones
-# live in the parent and the child holds only what differs.
+# child inherits its ancestors' secrets beneath its own: interpolation,
+# mounts and the Vault API reading `tf-app/tf-prod` see `tf-app`'s
+# secrets too, so the shared ones live in the parent and the child
+# holds only what differs. (The cicada_secret data source looks a
+# secret up only in the environment that holds it.)
 resource "cicada_environment" "app" {
   name        = "tf-app"
   description = "managed by tofu"
@@ -50,8 +56,10 @@ resource "cicada_environment" "app" {
 
 # The environment holds the environment-wide encryption key: every
 # secret in it encrypts under that key. `parent` takes the parent's
-# id; `name` is the leaf, unique among siblings. Renaming or
-# reparenting moves the whole subtree in place.
+# id (not a path); `name` is the leaf, unique among siblings.
+# Renaming or reparenting moves the whole subtree in place, but the
+# descendants' `path` in state only follows on the next refresh:
+# reference environments by `id` where it matters within the apply.
 resource "cicada_environment" "prod" {
   name           = "tf-prod"
   parent         = cicada_environment.app.id
@@ -194,9 +202,22 @@ resource "cicada_onboarding_key" "app" {
   device_key_max_age_secs = 90 * 24 * 60 * 60
 }
 
+# The device's own key pair: generate it on the device, eg.
+#   openssl genpkey -algorithm X25519 -out device.key
+#   openssl pkey -in device.key -pubout   # the base64 line is the key
+# Never an onboarding key's public key: every holder of that private
+# key (each onboarding Periphery) would authenticate as the device.
+variable "manual_device_public_key" {
+  description = "Base64 SPKI public key of the manual device's own X25519 key pair."
+  type        = string
+  # A throwaway key whose private half was discarded: nothing can
+  # authenticate with it.
+  default = "MCowBQYDK2VuAyEAIvf5L9W3tANCVXtTNI81C629QW/CHisQ0WMagh9e6yc="
+}
+
 resource "cicada_device" "manual" {
   name             = "tf-manual-device"
-  public_keys      = [cicada_onboarding_key.app.public_key]
+  public_keys      = [var.manual_device_public_key]
   groups           = ["app-servers"]
   key_max_age_secs = 30 * 24 * 60 * 60
   # A Periphery rotating its key changes the list on the server.
@@ -252,18 +273,22 @@ data "cicada_node" "env_interpolated" {
   path         = "/config/app.env"
   interpolated = true
   # By id or path. The child's read layers tf-app's secrets beneath
-  # its own.
-  environments = [cicada_environment.prod.path]
+  # its own. The id stays valid across a rename / reparent within the
+  # same apply, which a path read from state would not.
+  environments = [cicada_environment.prod.id]
   depends_on   = [cicada_node.env, cicada_secret.db_password]
 }
 
+# The environment that holds the secret, by id or path: the lookup is
+# local, a secret tf-prod only inherits from tf-app is not found here.
 data "cicada_secret" "by_name" {
   name        = "DB_PASSWORD"
-  environment = cicada_environment.prod.id # id or path both work
+  environment = cicada_environment.prod.id
   depends_on  = [cicada_secret.db_password]
 }
 
-# By path; `name` alone only finds a root environment.
+# By path; `name` alone only finds a root environment. The path comes
+# from state, so after a rename of tf-app it follows on the next refresh.
 data "cicada_environment" "by_path" {
   path = cicada_environment.prod.path
 }

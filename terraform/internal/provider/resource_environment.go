@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -61,12 +62,21 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"(every secret in it encrypts under that key) and the secret mappings its unresolved names " +
 			"fall back to.\n\n" +
 			"Environments form a tree. `parent` nests one under another, and a child inherits its " +
-			"ancestors' secrets beneath its own: a read of `app/prod` sees `app`'s secrets too, so the " +
-			"shared secrets live in the parent and the child holds only what differs. `name` is the leaf " +
-			"name, unique among siblings; the computed `path` (ancestor names joined by `/`, eg. " +
-			"`app/prod`) is how interpolation requests, the Vault compatible API and the data sources " +
-			"address the environment. Renaming or reparenting happens in place (no replacement) and " +
-			"changes the paths of the whole subtree.\n\n" +
+			"ancestors' secrets beneath its own: interpolation (`cicada_node` with `environments`), " +
+			"mounts and the Vault API reading `app/prod` see `app`'s secrets too, so the shared secrets " +
+			"live in the parent and the child holds only what differs (the `cicada_secret` data source " +
+			"looks a secret up only in the environment that holds it). `name` is the leaf name, unique " +
+			"among siblings; the computed `path` (ancestor names joined by `/`, eg. `app/prod`) is how " +
+			"interpolation requests, the Vault compatible API and the data source lookups address the " +
+			"environment, while resources (`parent`, `cicada_secret.environment`, " +
+			"`cicada_secret_mapping.environment`, `cicada_policy.environments`) take its `id`. Renaming " +
+			"or reparenting happens in place (no replacement) and changes the paths of the whole " +
+			"subtree.\n\n" +
+			"~> Renaming or reparenting an environment leaves its descendants' `path` stale in state " +
+			"until the next refresh: they are not part of the apply, so a reference to a child's `path` " +
+			"carries the old value in that apply and the next plan reports it changed outside Terraform. " +
+			"Reference child environments by `id` where the value matters within the apply, and record " +
+			"the new paths with `apply -refresh-only` (or the next apply) after such a change.\n\n" +
 			"A destroy archives an active environment (restorable in the Cicada UI); destroying it again " +
 			"deletes it permanently along with its secrets and mappings. Cicada refuses (409) to archive " +
 			"an environment that still has active children, and to delete one permanently while any " +
@@ -82,17 +92,18 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 				MarkdownDescription: "The leaf name of the environment: unique among the environments " +
 					"sharing its `parent`, not globally. With the parent's path it makes up `path`, so " +
 					"renaming changes the paths of the environment and its whole subtree, in place.",
-				Required: true,
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"parent": schema.StringAttribute{
 				MarkdownDescription: "The parent environment id (`env_...`), typically " +
-					"`cicada_environment.<parent>.id`; omit it for a root environment. The child inherits " +
-					"the parent's secrets (and what the parent inherits) beneath its own and lives at " +
-					"`<parent path>/<name>`. Changing it reparents the environment in place, moving its " +
-					"whole subtree; removing it moves the environment back to the root. The API also " +
-					"accepts a path here, but the id is what Cicada reports back, so a path would diff on " +
-					"every plan.",
-				Optional: true,
+					"`cicada_environment.<parent>.id` or the `cicada_environment` data source's `id`; omit " +
+					"it for a root environment. The child inherits the parent's secrets (and what the " +
+					"parent inherits) beneath its own and lives at `<parent path>/<name>`. Changing it " +
+					"reparents the environment in place, moving its whole subtree; removing it moves the " +
+					"environment back to the root. Must be an id: paths are not accepted here.",
+				Optional:   true,
+				Validators: []validator.String{environmentId},
 			},
 			"path": schema.StringAttribute{
 				MarkdownDescription: "The environment's path: its ancestors' names and its own joined by " +
@@ -100,7 +111,7 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 					"`name` and `parent`. Interpolation requests (`cicada_node` with `environments`), the " +
 					"`cicada_secret` / `cicada_environment` data sources and the Vault compatible API " +
 					"address environments by path. Renaming or moving an ancestor changes it too, which " +
-					"state picks up on the next refresh.",
+					"state only picks up on the next refresh (reference the `id` where that matters).",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{useStateUnlessChanged{deps: []string{"name", "parent"}}},
 			},

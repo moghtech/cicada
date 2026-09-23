@@ -70,7 +70,9 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada filesystem. Files and folders (`cicada_node`) live inside a filesystem, " +
 			"and policies grant groups access to it. Set `filesystem_provider` + `repo` to populate the filesystem " +
-			"from a git repository instead of managing nodes by hand.\n\n~> Destroying a filesystem deletes every node on it.",
+			"from a git repository instead of managing nodes by hand.\n\n~> Destroying a filesystem archives it " +
+			"(restorable in the Cicada UI); purging it from the Archive page (or deleting it again through " +
+			"the API) permanently deletes it and every node on it.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The filesystem id (`fs_...`).",
@@ -80,6 +82,7 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The name of the filesystem. Must be unique.",
 				Required:            true,
+				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"checkpointing": schema.StringAttribute{
 				MarkdownDescription: "Default checkpointing mode for files on the filesystem: `Enabled` or `Disabled`.",

@@ -80,9 +80,11 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 			},
 			"environment": schema.StringAttribute{
-				MarkdownDescription: "The environment (`env_...`) the mapping serves. Changing it moves " +
-					"the mapping into another environment in place.",
-				Required: true,
+				MarkdownDescription: "The environment id (`env_...`) the mapping serves, typically " +
+					"`cicada_environment.<name>.id` (paths are not accepted here). Changing it moves the " +
+					"mapping into another environment in place.",
+				Required:   true,
+				Validators: []validator.String{environmentId},
 			},
 			"environment_name": schema.StringAttribute{
 				MarkdownDescription: "The path of the environment the mapping serves (`app/prod`). Read-only.",
@@ -118,14 +120,17 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 					"mode each name is read at `sub/path/{name}` (just the mount is allowed). " +
 					"`Barbican` providers: the name of the secret holding the map (`Map` mode, required), or " +
 					"the prefix prepended to each name (`Path` mode, may be omitted).",
-				Optional: true,
-				Computed: true,
-				Default:  stringdefault.StaticString(""),
+				Optional:   true,
+				Computed:   true,
+				Default:    stringdefault.StaticString(""),
+				Validators: []validator.String{emptyOrNoSurroundingSpace},
 			},
 			"field": schema.StringAttribute{
 				MarkdownDescription: "`Vault` providers, `Path` mode only (optional): the key within each " +
-					"fetched KV secret holding the value. Defaults to `value`.",
-				Optional: true,
+					"fetched KV secret holding the value. Defaults to `value` (omit it rather than " +
+					"setting an empty string).",
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),

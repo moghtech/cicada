@@ -2,10 +2,10 @@ package provider
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -18,32 +18,11 @@ type loginProviderDataSource struct{ baseDataSource }
 
 func newLoginProviderDataSource() datasource.DataSource { return &loginProviderDataSource{} }
 
+// loginProviderDataSourceModel is the resource's record attributes,
+// with `secret_set` in place of the write-only `client_secret`.
 type loginProviderDataSourceModel struct {
-	Id                           types.String `tfsdk:"id"`
-	RecordId                     types.String `tfsdk:"record_id"`
-	Name                         types.String `tfsdk:"name"`
-	Slug                         types.String `tfsdk:"slug"`
-	Kind                         types.String `tfsdk:"kind"`
-	Enabled                      types.Bool   `tfsdk:"enabled"`
-	RegistrationDisabled         types.Bool   `tfsdk:"registration_disabled"`
-	ClientId                     types.String `tfsdk:"client_id"`
-	SecretSet                    types.Bool   `tfsdk:"secret_set"`
-	ProviderUrl                  types.String `tfsdk:"provider_url"`
-	RedirectHost                 types.String `tfsdk:"redirect_host"`
-	UseFullEmail                 types.Bool   `tfsdk:"use_full_email"`
-	AutoRedirect                 types.Bool   `tfsdk:"auto_redirect"`
-	AdditionalAudiences          types.Set    `tfsdk:"additional_audiences"`
-	AdditionalScopes             types.Set    `tfsdk:"additional_scopes"`
-	GroupsClaim                  types.String `tfsdk:"groups_claim"`
-	AllowedGroups                types.Set    `tfsdk:"allowed_groups"`
-	AdminGroups                  types.Set    `tfsdk:"admin_groups"`
-	TokenExchangeEnabled         types.Bool   `tfsdk:"token_exchange_enabled"`
-	TokenExchangeAudiences       types.Set    `tfsdk:"token_exchange_audiences"`
-	TokenExchangeMaxTokenAgeSecs types.Int64  `tfsdk:"token_exchange_max_token_age_secs"`
-	EncryptionKey                types.String `tfsdk:"encryption_key"`
-	RedirectUri                  types.String `tfsdk:"redirect_uri"`
-	CreatedAt                    types.String `tfsdk:"created_at"`
-	UpdatedAt                    types.String `tfsdk:"updated_at"`
+	loginProviderRecordModel
+	SecretSet types.Bool `tfsdk:"secret_set"`
 }
 
 func (d *loginProviderDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -53,13 +32,14 @@ func (d *loginProviderDataSource) Metadata(_ context.Context, req datasource.Met
 func (d *loginProviderDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a stored login provider by `id` (its auth id, or its `loginprov_...` " +
-			"record id) or `name`. Providers from the Core config are not stored, and not found here. " +
-			"Super admin only (the listing carries the providers' configuration).",
+			"record id), `slug` or `name`. Names are not unique (slugs are): a name several providers " +
+			"share is an error, look those up by `slug`. Providers from the Core config are not stored, " +
+			"and not found here. Super admin only (the listing carries the providers' configuration).",
 		Attributes: map[string]schema.Attribute{
 			"id":                                lookupString("The provider id on the auth api, or the Cicada record id (`loginprov_...`)."),
 			"record_id":                         computedString("The Cicada record id (`loginprov_...`)."),
-			"name":                              lookupString("The provider name."),
-			"slug":                              computedString("The slug naming the provider in its urls."),
+			"name":                              lookupString("The provider name. Not unique: prefer `slug` as a lookup key."),
+			"slug":                              lookupString("The slug naming the provider in its urls, unique among the providers."),
 			"kind":                              computedString("`Oidc`, `Github` or `Google`."),
 			"enabled":                           computedBool("Whether users can log in with the provider: enabled, and configured enough to work (a client id, and for `Oidc` a provider url)."),
 			"registration_disabled":             computedBool("Whether sign ups through the provider are disabled."),
@@ -86,7 +66,7 @@ func (d *loginProviderDataSource) Schema(_ context.Context, _ datasource.SchemaR
 }
 
 func (d *loginProviderDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
-	return exactlyOneOf("id", "name")
+	return exactlyOneOf("id", "name", "slug")
 }
 
 func (d *loginProviderDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
@@ -95,60 +75,38 @@ func (d *loginProviderDataSource) Read(ctx context.Context, req datasource.ReadR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var records []client.LoginProvider
-	if err := d.client.Read(ctx, "ListLoginProviders", map[string]any{}, &records); err != nil {
+	var match func(*client.LoginProvider) bool
+	var what string
+	switch {
+	case !m.Id.IsNull():
+		match, what = loginProviderIdMatch(m.Id.ValueString()), "with id "+strconv.Quote(m.Id.ValueString())
+	case !m.Slug.IsNull():
+		slug := m.Slug.ValueString()
+		match, what = func(p *client.LoginProvider) bool { return p.Slug == slug }, "with slug "+strconv.Quote(slug)
+	default:
+		name := m.Name.ValueString()
+		match, what = func(p *client.LoginProvider) bool { return p.Name == name }, "named "+strconv.Quote(name)
+	}
+	records, err := findLoginProviders(ctx, d.client, match)
+	if err != nil {
 		res.Diagnostics.AddError("Failed to list login providers", err.Error())
 		return
 	}
-	var found *client.LoginProvider
-	for i := range records {
-		p := &records[i]
-		if !m.Id.IsNull() && (p.ProviderId == m.Id.ValueString() || p.Id == m.Id.ValueString()) ||
-			!m.Name.IsNull() && p.Name == m.Name.ValueString() {
-			found = p
-			break
-		}
-	}
-	if found == nil {
-		res.Diagnostics.AddError("Login provider not found", "No stored login provider matches the lookup.")
+	found, ok := exactlyOneMatch(records, "Login provider", what+" among the stored providers",
+		func(p *client.LoginProvider) string { return p.Slug },
+		"look it up by `slug` or `id`.", &res.Diagnostics)
+	if !ok {
 		return
 	}
-	fillLoginProviderDataSource(ctx, &m, found, &res.Diagnostics)
+	m.fromApi(ctx, found, &res.Diagnostics)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	// The effective flag (enabled, and configured enough to work)
+	// rather than the configured one the resource tracks.
+	m.Enabled = types.BoolValue(found.Enabled)
+	m.SecretSet = types.BoolValue(found.SecretSet)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
-}
-
-func fillLoginProviderDataSource(ctx context.Context, m *loginProviderDataSourceModel, p *client.LoginProvider, diags *diag.Diagnostics) {
-	if p.Config == nil {
-		diags.AddError("Login provider configuration withheld",
-			"The API only hands a provider's configuration to super admins: use a super-admin key.")
-		return
-	}
-	params := p.Config.Params
-	m.Id = types.StringValue(p.ProviderId)
-	m.RecordId = types.StringValue(p.Id)
-	m.Name = types.StringValue(p.Name)
-	m.Slug = types.StringValue(p.Slug)
-	m.Kind = types.StringValue(p.Config.Kind)
-	m.Enabled = types.BoolValue(p.Enabled)
-	m.RegistrationDisabled = types.BoolValue(p.RegistrationDisabled)
-	m.ClientId = types.StringValue(params.ClientId)
-	m.SecretSet = types.BoolValue(p.SecretSet)
-	m.ProviderUrl = types.StringValue(params.Provider)
-	m.RedirectHost = types.StringValue(params.RedirectHost)
-	m.UseFullEmail = types.BoolValue(params.UseFullEmail)
-	m.AutoRedirect = types.BoolValue(params.AutoRedirect)
-	m.AdditionalAudiences = stringSetValue(ctx, params.AdditionalAudiences, diags)
-	m.AdditionalScopes = stringSetValue(ctx, params.AdditionalScopes, diags)
-	m.GroupsClaim = types.StringValue(params.GroupsClaim)
-	m.AllowedGroups = stringSetValue(ctx, params.AllowedGroups, diags)
-	m.AdminGroups = stringSetValue(ctx, params.AdminGroups, diags)
-	m.TokenExchangeEnabled = types.BoolValue(p.TokenExchange.Enabled)
-	m.TokenExchangeAudiences = stringSetValue(ctx, p.TokenExchange.Audiences, diags)
-	m.TokenExchangeMaxTokenAgeSecs = types.Int64Value(p.TokenExchange.MaxTokenAgeSecs)
-	m.EncryptionKey = types.StringPointerValue(p.EncryptionKey)
-	m.RedirectUri = types.StringValue(p.RedirectUri)
-	m.CreatedAt = types.StringValue(p.CreatedAt)
-	m.UpdatedAt = types.StringValue(p.UpdatedAt)
 }
 
 // ---------------------------------------------------------------------------
@@ -180,8 +138,8 @@ func (d *trustedIssuerDataSource) Metadata(_ context.Context, req datasource.Met
 func (d *trustedIssuerDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a stored trusted issuer by `id` (its auth id, or its `issuer_...` " +
-			"record id) or `name`. Issuers from the Core config are not stored, and not found here. " +
-			"Admin only.",
+			"record id) or `name`. Names are not unique: a name several issuers share is an error, look " +
+			"those up by `id`. Issuers from the Core config are not stored, and not found here. Admin only.",
 		Attributes: map[string]schema.Attribute{
 			"id":                 lookupString("The issuer id on the auth api, or the Cicada record id (`issuer_...`)."),
 			"record_id":          computedString("The Cicada record id (`issuer_...`)."),
@@ -209,22 +167,23 @@ func (d *trustedIssuerDataSource) Read(ctx context.Context, req datasource.ReadR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var records []client.TrustedIssuerRecord
-	if err := d.client.Read(ctx, "ListTrustedIssuers", map[string]any{}, &records); err != nil {
+	var match func(*client.TrustedIssuerRecord) bool
+	var what string
+	if !m.Id.IsNull() {
+		match, what = trustedIssuerIdMatch(m.Id.ValueString()), "with id "+strconv.Quote(m.Id.ValueString())
+	} else {
+		name := m.Name.ValueString()
+		match, what = func(r *client.TrustedIssuerRecord) bool { return r.Issuer.Name == name }, "named "+strconv.Quote(name)
+	}
+	records, err := findTrustedIssuers(ctx, d.client, match)
+	if err != nil {
 		res.Diagnostics.AddError("Failed to list trusted issuers", err.Error())
 		return
 	}
-	var found *client.TrustedIssuerRecord
-	for i := range records {
-		r := &records[i]
-		if !m.Id.IsNull() && (r.IssuerId == m.Id.ValueString() || r.Id == m.Id.ValueString()) ||
-			!m.Name.IsNull() && r.Issuer.Name == m.Name.ValueString() {
-			found = r
-			break
-		}
-	}
-	if found == nil {
-		res.Diagnostics.AddError("Trusted issuer not found", "No stored trusted issuer matches the lookup.")
+	found, ok := exactlyOneMatch(records, "Trusted issuer", what+" among the stored issuers",
+		func(r *client.TrustedIssuerRecord) string { return r.Id },
+		"look it up by `id`.", &res.Diagnostics)
+	if !ok {
 		return
 	}
 	issuer := found.Issuer

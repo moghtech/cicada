@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
@@ -43,9 +44,12 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Manage [Cicada](https://mogh.tech/cicada) filesystems, files, secrets, policies, " +
 			"devices, keys and users through the Cicada Core API.\n\n" +
-			"Authenticate with an API key pair (created on the user profile page) or a JWT. " +
+			"Authenticate with an API key pair (created on the user profile page) or a JWT, not both. " +
 			"Every option can also be set through the environment: `CICADA_ADDRESS`, `CICADA_API_KEY`, " +
-			"`CICADA_API_SECRET`, `CICADA_JWT`.",
+			"`CICADA_API_SECRET`, `CICADA_JWT` (an empty value in the provider block counts as unset). A " +
+			"credential set in the provider block wins over the environment's other kind (a `CICADA_JWT` in " +
+			"the environment does not replace a configured `api_key`, nor `CICADA_API_KEY` a configured " +
+			"`jwt`); a key pair and a JWT from the same place are refused.",
 		Attributes: map[string]schema.Attribute{
 			"address": schema.StringAttribute{
 				MarkdownDescription: "Base address of Cicada Core, eg. `https://cicada.example.com`. Env: `CICADA_ADDRESS`.",
@@ -62,12 +66,71 @@ func (p *cicadaProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 				Sensitive:           true,
 			},
 			"jwt": schema.StringAttribute{
-				MarkdownDescription: "JWT to use instead of an API key pair. Env: `CICADA_JWT`.",
-				Optional:            true,
-				Sensitive:           true,
+				MarkdownDescription: "JWT to use instead of an API key pair (not together with one). Env: " +
+					"`CICADA_JWT`, which is ignored while `api_key` / `api_secret` are set (non-empty) in the provider block.",
+				Optional:  true,
+				Sensitive: true,
 			},
 		},
 	}
+}
+
+// credentials are the provider's resolved connection settings.
+type credentials struct {
+	address, apiKey, apiSecret, jwt string
+}
+
+// resolveCredentials resolves the provider block against the
+// environment (getenv). Every attribute falls back to its variable
+// when null or empty (a module passing `jwt = var.jwt` with an empty
+// default has not set it), but the credential is picked as a unit:
+// the kind set in the provider block wins over the environment's
+// other kind (a CICADA_JWT exported for another tool must not replace
+// a configured api key, which the client would otherwise send the JWT
+// in place of), and a key pair and a JWT from the same place are
+// refused rather than one silently winning.
+func resolveCredentials(cfg providerModel, getenv func(string) string, diags *diag.Diagnostics) credentials {
+	// given: set in the provider block. An unknown value counts, so
+	// it is refused by pick rather than replaced by the environment.
+	given := func(v types.String) bool { return v.IsUnknown() || (!v.IsNull() && v.ValueString() != "") }
+	pick := func(attr string, v types.String, env string) string {
+		if v.IsUnknown() {
+			diags.AddAttributeError(path.Root(attr), "Unknown provider configuration",
+				"The provider cannot be configured with an unknown value for "+attr+
+					". Set it statically or through the "+env+" environment variable.")
+			return ""
+		}
+		if given(v) {
+			return v.ValueString()
+		}
+		return getenv(env)
+	}
+
+	var c credentials
+	c.address = pick("address", cfg.Address, "CICADA_ADDRESS")
+	keyInConfig := given(cfg.ApiKey) || given(cfg.ApiSecret)
+	jwtInConfig := given(cfg.Jwt)
+	switch {
+	case keyInConfig && jwtInConfig:
+		diags.AddError("Conflicting Cicada credentials",
+			"Set either `api_key` + `api_secret` or `jwt` in the provider block, not both.")
+	case keyInConfig:
+		// A half of the pair may still come from the environment.
+		c.apiKey = pick("api_key", cfg.ApiKey, "CICADA_API_KEY")
+		c.apiSecret = pick("api_secret", cfg.ApiSecret, "CICADA_API_SECRET")
+	case jwtInConfig:
+		c.jwt = pick("jwt", cfg.Jwt, "CICADA_JWT")
+	default:
+		c.apiKey = getenv("CICADA_API_KEY")
+		c.apiSecret = getenv("CICADA_API_SECRET")
+		c.jwt = getenv("CICADA_JWT")
+		if c.jwt != "" && (c.apiKey != "" || c.apiSecret != "") {
+			diags.AddError("Conflicting Cicada credentials",
+				"Both CICADA_JWT and CICADA_API_KEY / CICADA_API_SECRET are set. Unset one, or set the "+
+					"credential to use in the provider block (which then wins over the environment).")
+		}
+	}
+	return c
 }
 
 func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRequest, res *provider.ConfigureResponse) {
@@ -77,32 +140,16 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		return
 	}
 
-	pick := func(attr string, v types.String, env string) string {
-		if v.IsUnknown() {
-			res.Diagnostics.AddAttributeError(path.Root(attr), "Unknown provider configuration",
-				"The provider cannot be configured with an unknown value for "+attr+
-					". Set it statically or through the "+env+" environment variable.")
-			return ""
-		}
-		if !v.IsNull() {
-			return v.ValueString()
-		}
-		return os.Getenv(env)
-	}
-
-	address := pick("address", cfg.Address, "CICADA_ADDRESS")
-	apiKey := pick("api_key", cfg.ApiKey, "CICADA_API_KEY")
-	apiSecret := pick("api_secret", cfg.ApiSecret, "CICADA_API_SECRET")
-	jwt := pick("jwt", cfg.Jwt, "CICADA_JWT")
+	creds := resolveCredentials(cfg, os.Getenv, &res.Diagnostics)
 	if res.Diagnostics.HasError() {
 		return
 	}
 
-	if address == "" {
+	if creds.address == "" {
 		res.Diagnostics.AddAttributeError(path.Root("address"), "Missing Cicada address",
 			"Set `address` in the provider block or the CICADA_ADDRESS environment variable.")
 	}
-	if apiKey == "" && apiSecret == "" && jwt == "" {
+	if creds.apiKey == "" && creds.apiSecret == "" && creds.jwt == "" {
 		res.Diagnostics.AddError("Missing Cicada credentials",
 			"Set `api_key` + `api_secret` (or CICADA_API_KEY + CICADA_API_SECRET), or `jwt` (CICADA_JWT).")
 	}
@@ -111,10 +158,10 @@ func (p *cicadaProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	}
 
 	c, err := client.New(client.Config{
-		Address:   address,
-		ApiKey:    apiKey,
-		ApiSecret: apiSecret,
-		Jwt:       jwt,
+		Address:   creds.address,
+		ApiKey:    creds.apiKey,
+		ApiSecret: creds.apiSecret,
+		Jwt:       creds.jwt,
 	})
 	if err != nil {
 		res.Diagnostics.AddError("Invalid provider configuration", err.Error())

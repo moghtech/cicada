@@ -452,6 +452,19 @@ func (e SecretProvider) IsArchived() bool     { return e.Archived != nil }
 func (e FilesystemProvider) IsArchived() bool { return e.Archived != nil }
 func (e Environment) IsArchived() bool        { return e.Archived != nil }
 
+// GetId / GetName expose the id and name of the entities the data
+// sources look up by name, so one lookup serves them all.
+func (e EncryptionKey) GetId() string        { return e.Id }
+func (e EncryptionKey) GetName() string      { return e.Name }
+func (e KeyProvider) GetId() string          { return e.Id }
+func (e KeyProvider) GetName() string        { return e.Name }
+func (e SecretProvider) GetId() string       { return e.Id }
+func (e SecretProvider) GetName() string     { return e.Name }
+func (e SecretMapping) GetId() string        { return e.Id }
+func (e SecretMapping) GetName() string      { return e.Name }
+func (e FilesystemProvider) GetId() string   { return e.Id }
+func (e FilesystemProvider) GetName() string { return e.Name }
+
 // PublicKeyStrings returns the device's public keys as plain strings,
 // for the Terraform set attribute.
 func (d *Device) PublicKeyStrings() []string {

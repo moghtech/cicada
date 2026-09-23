@@ -35,7 +35,11 @@ func newLoginProviderResource() resource.Resource { return &loginProviderResourc
 
 type loginProviderResource struct{ baseResource }
 
-type loginProviderModel struct {
+// loginProviderRecordModel holds the attributes the resource and the
+// data source both map from Cicada's record of a provider (fromApi):
+// everything but the resource's write-only `client_secret` and the
+// data source's `secret_set`.
+type loginProviderRecordModel struct {
 	Id                           types.String `tfsdk:"id"`
 	RecordId                     types.String `tfsdk:"record_id"`
 	Name                         types.String `tfsdk:"name"`
@@ -44,7 +48,6 @@ type loginProviderModel struct {
 	Enabled                      types.Bool   `tfsdk:"enabled"`
 	RegistrationDisabled         types.Bool   `tfsdk:"registration_disabled"`
 	ClientId                     types.String `tfsdk:"client_id"`
-	ClientSecret                 types.String `tfsdk:"client_secret"`
 	ProviderUrl                  types.String `tfsdk:"provider_url"`
 	RedirectHost                 types.String `tfsdk:"redirect_host"`
 	UseFullEmail                 types.Bool   `tfsdk:"use_full_email"`
@@ -63,9 +66,15 @@ type loginProviderModel struct {
 	UpdatedAt                    types.String `tfsdk:"updated_at"`
 }
 
-// fromApi maps Cicada's record of the provider. `client_secret` is
-// never returned by the API, so it is kept from config / state.
-func (m *loginProviderModel) fromApi(ctx context.Context, p *client.LoginProvider, diags *diag.Diagnostics) {
+type loginProviderModel struct {
+	loginProviderRecordModel
+	ClientSecret types.String `tfsdk:"client_secret"`
+}
+
+// fromApi maps Cicada's record of the provider. `enabled` is the
+// configured flag. The resource's `client_secret` is never returned
+// by the API, so it is kept from config / state.
+func (m *loginProviderRecordModel) fromApi(ctx context.Context, p *client.LoginProvider, diags *diag.Diagnostics) {
 	if p.Config == nil {
 		diags.AddError("Login provider configuration withheld",
 			"The API only hands a provider's configuration to super admins: use a super-admin key.")
@@ -283,7 +292,7 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators: []validator.String{
 					stringvalidator.AlsoRequires(path.MatchRoot("client_secret")),
 				},
-				PlanModifiers: []planmodifier.String{clientSecretEncryptionKeyModifier{}},
+				PlanModifiers: []planmodifier.String{secretEncryptionKeyModifier{attr: "client_secret", what: "client secret"}},
 			},
 			"redirect_uri": schema.StringAttribute{
 				MarkdownDescription: "The redirect / callback URI to register at the provider " +
@@ -293,41 +302,6 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
-	}
-}
-
-// clientSecretEncryptionKeyModifier plans the computed
-// `encryption_key` to match what the API will store: null without a
-// `client_secret`, the key already in state while the secret stays,
-// and unknown when a secret is first stored without an explicit key
-// (the server picks the default).
-type clientSecretEncryptionKeyModifier struct{}
-
-func (clientSecretEncryptionKeyModifier) Description(ctx context.Context) string {
-	return "Tracks the client secret's encryption key across secret changes."
-}
-
-func (m clientSecretEncryptionKeyModifier) MarkdownDescription(ctx context.Context) string {
-	return m.Description(ctx)
-}
-
-func (clientSecretEncryptionKeyModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
-	if !req.ConfigValue.IsNull() {
-		return
-	}
-	var secret types.String
-	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("client_secret"), &secret)...)
-	if res.Diagnostics.HasError() {
-		return
-	}
-	if secret.IsNull() {
-		res.PlanValue = types.StringNull()
-		return
-	}
-	if !req.StateValue.IsNull() {
-		res.PlanValue = req.StateValue
-	} else {
-		res.PlanValue = types.StringUnknown()
 	}
 }
 
@@ -355,7 +329,10 @@ func validateLoginProvider(m *loginProviderModel, diags *diag.Diagnostics) {
 				"`provider_url`, `redirect_host`, `use_full_email`, `auto_redirect`, `additional_audiences`, "+
 					"`additional_scopes`, `groups_claim`, `allowed_groups` and `admin_groups` only apply to `Oidc` providers.")
 		}
-		if m.Enabled.ValueBool() && !m.ClientSecret.IsUnknown() && m.ClientSecret.IsNull() {
+		// `enabled` defaults to true, and the raw config ValidateConfig
+		// sees holds an omitted attribute as null, not the default.
+		enabled := m.Enabled.IsNull() || !m.Enabled.IsUnknown() && m.Enabled.ValueBool()
+		if enabled && !m.ClientSecret.IsUnknown() && m.ClientSecret.IsNull() {
 			diags.AddAttributeError(path.Root("client_secret"), "Missing client secret",
 				"`"+m.Kind.ValueString()+"` providers need a `client_secret` to be enabled.")
 		}
@@ -426,19 +403,35 @@ func clearClientSecret(plan, state types.String) bool {
 	return plan.IsNull() && !state.IsNull()
 }
 
-// findLoginProvider looks the stored provider up by its auth id or
-// its record id. nil when there is none (deleted outside Terraform).
-func findLoginProvider(ctx context.Context, c *client.Client, id string) (*client.LoginProvider, error) {
+// findLoginProviders lists the stored providers match accepts.
+func findLoginProviders(ctx context.Context, c *client.Client, match func(*client.LoginProvider) bool) ([]client.LoginProvider, error) {
 	var records []client.LoginProvider
 	if err := c.Read(ctx, "ListLoginProviders", map[string]any{}, &records); err != nil {
 		return nil, err
 	}
+	var found []client.LoginProvider
 	for i := range records {
-		if records[i].ProviderId == id || records[i].Id == id {
-			return &records[i], nil
+		if match(&records[i]) {
+			found = append(found, records[i])
 		}
 	}
-	return nil, nil
+	return found, nil
+}
+
+// loginProviderIdMatch matches a provider by its auth id or its
+// record id, either of which identifies it.
+func loginProviderIdMatch(id string) func(*client.LoginProvider) bool {
+	return func(p *client.LoginProvider) bool { return p.ProviderId == id || p.Id == id }
+}
+
+// findLoginProvider looks the stored provider up by its auth id or
+// its record id. nil when there is none (deleted outside Terraform).
+func findLoginProvider(ctx context.Context, c *client.Client, id string) (*client.LoginProvider, error) {
+	found, err := findLoginProviders(ctx, c, loginProviderIdMatch(id))
+	if err != nil || len(found) == 0 {
+		return nil, err
+	}
+	return &found[0], nil
 }
 
 // settle re-reads the record after a create / update, moves the

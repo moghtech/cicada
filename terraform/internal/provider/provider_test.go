@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -132,5 +133,81 @@ func TestKeyMaxAge(t *testing.T) {
 		if res.Diagnostics.HasError() {
 			t.Errorf("%v: diagnostics = %v, want none", v, res.Diagnostics)
 		}
+	}
+}
+
+// TestResolveCredentials checks the credential is picked as a unit: the
+// kind set in the provider block wins over the environment's other
+// kind (a CICADA_JWT exported for another tool must not replace a
+// configured key, which the client would send the JWT in place of), a
+// half of a configured pair may come from the environment, and a key
+// pair and a JWT from the same place are refused. An empty attribute
+// counts as unset.
+func TestResolveCredentials(t *testing.T) {
+	env := func(vars map[string]string) func(string) string {
+		return func(name string) string { return vars[name] }
+	}
+	allEnv := map[string]string{
+		"CICADA_ADDRESS": "https://cicada.example.com", "CICADA_API_KEY": "env-key",
+		"CICADA_API_SECRET": "env-secret", "CICADA_JWT": "env-jwt",
+	}
+	block := func(key, secret, jwt *string) providerModel {
+		return providerModel{
+			Address:   types.StringNull(),
+			ApiKey:    types.StringPointerValue(key),
+			ApiSecret: types.StringPointerValue(secret),
+			Jwt:       types.StringPointerValue(jwt),
+		}
+	}
+	s := func(v string) *string { return &v }
+	cases := []struct {
+		name    string
+		cfg     providerModel
+		env     map[string]string
+		want    credentials
+		refused bool
+	}{
+		{"key in block beats CICADA_JWT", block(s("k"), s("s"), nil), allEnv,
+			credentials{address: "https://cicada.example.com", apiKey: "k", apiSecret: "s"}, false},
+		{"jwt in block beats CICADA_API_KEY", block(nil, nil, s("j")), allEnv,
+			credentials{address: "https://cicada.example.com", jwt: "j"}, false},
+		{"secret from the environment", block(s("k"), nil, nil), allEnv,
+			credentials{address: "https://cicada.example.com", apiKey: "k", apiSecret: "env-secret"}, false},
+		{"key pair from the environment", block(nil, nil, nil), map[string]string{"CICADA_API_KEY": "ek", "CICADA_API_SECRET": "es"},
+			credentials{apiKey: "ek", apiSecret: "es"}, false},
+		{"jwt from the environment", block(nil, nil, nil), map[string]string{"CICADA_JWT": "ej"},
+			credentials{jwt: "ej"}, false},
+		{"both in the block", block(s("k"), s("s"), s("j")), nil, credentials{}, true},
+		{"both in the environment", block(nil, nil, nil), allEnv, credentials{}, true},
+		// An empty attribute (a module variable defaulting to "") is
+		// unset: it neither picks the kind nor hides the environment.
+		{"empty key pair, jwt in block", block(s(""), s(""), s("j")), allEnv,
+			credentials{address: "https://cicada.example.com", jwt: "j"}, false},
+		{"empty jwt, key pair in block", block(s("k"), s("s"), s("")), allEnv,
+			credentials{address: "https://cicada.example.com", apiKey: "k", apiSecret: "s"}, false},
+		{"empty key, CICADA_JWT", block(s(""), nil, nil), map[string]string{"CICADA_JWT": "ej"},
+			credentials{jwt: "ej"}, false},
+		{"empty secret from the environment", block(s("k"), s(""), s("")), allEnv,
+			credentials{address: "https://cicada.example.com", apiKey: "k", apiSecret: "env-secret"}, false},
+		{"all empty, key pair from the environment", block(s(""), s(""), s("")), map[string]string{"CICADA_API_KEY": "ek", "CICADA_API_SECRET": "es"},
+			credentials{apiKey: "ek", apiSecret: "es"}, false},
+	}
+	for _, c := range cases {
+		var diags diag.Diagnostics
+		got := resolveCredentials(c.cfg, env(c.env), &diags)
+		if diags.HasError() != c.refused {
+			t.Errorf("%s: diagnostics = %v, want refused = %v", c.name, diags, c.refused)
+			continue
+		}
+		if !c.refused && got != c.want {
+			t.Errorf("%s: got %+v, want %+v", c.name, got, c.want)
+		}
+	}
+
+	// An unknown value (eg. from a resource not yet created) is refused.
+	var diags diag.Diagnostics
+	resolveCredentials(providerModel{Address: types.StringNull(), ApiKey: types.StringUnknown(), ApiSecret: types.StringValue("s"), Jwt: types.StringNull()}, env(nil), &diags)
+	if !diags.HasError() {
+		t.Error("an unknown api_key must be refused")
 	}
 }

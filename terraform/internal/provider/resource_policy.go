@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -10,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/setdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -100,11 +102,15 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:             booldefault.StaticBool(false),
 			},
 			"environments": schema.SetAttribute{
-				MarkdownDescription: "Secret environment ids (`env_...`) the groups can interpolate into files. Ignored while `all_environments` is set.",
-				ElementType:         types.StringType,
-				Optional:            true,
-				Computed:            true,
-				Default:             setdefault.StaticValue(emptyStringSet()),
+				MarkdownDescription: "Secret environment ids (`env_...`, not paths) the groups can interpolate " +
+					"into files. Ignored while `all_environments` is set. Grants flow up the environment tree: " +
+					"an environment brings its ancestors' secrets along, but granting a parent grants none of " +
+					"its children (granting `app` does not reach `app/prod`).",
+				ElementType: types.StringType,
+				Optional:    true,
+				Computed:    true,
+				Default:     setdefault.StaticValue(emptyStringSet()),
+				Validators:  []validator.Set{setvalidator.ValueStringsAre(environmentId)},
 			},
 			"all_environments": schema.BoolAttribute{
 				MarkdownDescription: "Grant every secret environment, current and future, instead of `environments`. Defaults to `false`.",

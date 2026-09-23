@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
 
@@ -68,6 +71,16 @@ func TestParseEnvFile(t *testing.T) {
 			want:    []envFileEntry{entry("A", "1", "")},
 		},
 		{
+			name:    "leading byte order mark",
+			content: "\uFEFFA=1\nB=2\n",
+			want:    []envFileEntry{entry("A", "1", ""), entry("B", "2", "")},
+		},
+		{
+			name:    "byte order mark before a description",
+			content: "\uFEFF# described\nA=1\n",
+			want:    []envFileEntry{entry("A", "1", "described")},
+		},
+		{
 			name:    "empty file",
 			content: "",
 			want:    nil,
@@ -94,6 +107,13 @@ func TestParseEnvFileRejectsMalformed(t *testing.T) {
 		{"A='unterminated", "line 1"},
 		{"A=\"closed\" extra", "line 1"},
 		{"A=\"bad \\x escape\"", "line 1"},
+		// Names the server refuses: one `export ` prefix is stripped,
+		// a byte order mark only at the start of the file, and a lone
+		// CR does not end a line.
+		{"export #A=1", "line 1"},
+		{"A=1\nexport export A=1", "line 2"},
+		{"A=1\n\uFEFFB=2", "line 2"},
+		{"A\rB=1", "line 1"},
 	} {
 		_, err := parseEnvFile(tc.content)
 		if err == nil {
@@ -220,5 +240,56 @@ func TestEnvFileReadIsLocalOnly(t *testing.T) {
 	}
 	if !equal(entries, []envFileEntry{entry("A", "1", "own secret")}) {
 		t.Errorf("entries = %+v", entries)
+	}
+}
+
+// TestEnvFileDelete checks a destroy deletes exactly the secrets the
+// file names: the environment (id or path) resolved through
+// GetEnvironment, its secrets listed by id (ListSecrets binds ids
+// only), then one BatchDeleteSecrets of the named ones — never a
+// secret the file does not list.
+func TestEnvFileDelete(t *testing.T) {
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/read/GetEnvironment": respond(client.Environment{Id: "env_1", Name: "prod", Path: "app/prod"}),
+		"/read/ListSecrets": respond([]client.Secret{
+			{Id: "secret_a", Name: "A", Environment: "env_1"},
+			{Id: "secret_b", Name: "B", Environment: "env_1"},
+			{Id: "secret_c", Name: "C", Environment: "env_1"},
+		}),
+		"/write/BatchDeleteSecrets": respond([]client.Secret{}),
+	})
+	r := &environmentEnvFileResource{baseResource{client: c}}
+	s := resourceSchemaOf(t, r)
+	state := stateOf(t, s, environmentEnvFileModel{
+		Environment:    types.StringValue("app/prod"),
+		EnvFile:        types.StringValue("A=1\n# described\nB=2\n"),
+		DeleteUnlisted: types.BoolValue(false),
+	})
+	res := resource.DeleteResponse{State: state}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &res)
+	if res.Diagnostics.HasError() {
+		t.Fatal(res.Diagnostics)
+	}
+	if paths := strings.Join(fake.paths(), " "); paths != "/read/GetEnvironment /read/ListSecrets /write/BatchDeleteSecrets" {
+		t.Fatalf("requests: %s", paths)
+	}
+	if env := fake.sent("/read/GetEnvironment")["environment"]; env != "app/prod" {
+		t.Errorf("environment lookup: %v", env)
+	}
+	if envs, _ := fake.sent("/read/ListSecrets")["environments"].([]any); len(envs) != 1 || envs[0] != "env_1" {
+		t.Errorf("secrets listed by: %v", fake.sent("/read/ListSecrets"))
+	}
+	ids, _ := fake.sent("/write/BatchDeleteSecrets")["ids"].([]any)
+	if len(ids) != 2 || ids[0] != "secret_a" || ids[1] != "secret_b" {
+		t.Errorf("deleted ids: %v", ids)
+	}
+
+	// An environment already gone leaves nothing to delete.
+	gone, c := newFakeCore(t, map[string]fakeHandler{"/read/GetEnvironment": apiError(http.StatusNotFound, "no environment")})
+	r = &environmentEnvFileResource{baseResource{client: c}}
+	res = resource.DeleteResponse{State: state}
+	r.Delete(context.Background(), resource.DeleteRequest{State: state}, &res)
+	if res.Diagnostics.HasError() || len(gone.paths()) != 1 {
+		t.Errorf("gone environment: %v %v", res.Diagnostics, gone.paths())
 	}
 }

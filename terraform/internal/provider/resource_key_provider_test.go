@@ -1,0 +1,202 @@
+package provider
+
+import (
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/types"
+
+	"github.com/moghtech/terraform-provider-cicada/internal/client"
+)
+
+// keyProviderValue is an `OvhKms` key provider with the given inline
+// credential parts and credential file paths (nil = unset).
+func keyProviderValue(credential, certificate, tokenPath, certificatePath, certificateKeyPath *string) keyProviderModel {
+	m := keyProviderModel{
+		Id:                 types.StringValue("keyprov_1"),
+		Name:               types.StringValue("okms"),
+		Kind:               types.StringValue("OvhKms"),
+		Endpoint:           types.StringValue("https://eu-west-rbx.okms.ovh.net"),
+		KmsId:              types.StringValue("kms"),
+		Credential:         types.StringPointerValue(credential),
+		Certificate:        types.StringPointerValue(certificate),
+		TokenPath:          types.StringPointerValue(tokenPath),
+		CertificatePath:    types.StringPointerValue(certificatePath),
+		CertificateKeyPath: types.StringPointerValue(certificateKeyPath),
+		CreatedAt:          types.StringValue(testTime),
+		UpdatedAt:          types.StringValue(testTime),
+	}
+	if credential != nil || certificate != nil {
+		m.EncryptionKey = types.StringValue("enckey_1")
+	}
+	return m
+}
+
+// TestKeyProviderUpdateClearsDroppedFields checks a credential part or
+// file path removed from the config is sent as "", which Core clears.
+// Null means unchanged there: the dropped path would stay in effect
+// (and read back into state, failing the apply as inconsistent), and a
+// dropped `OvhKms` token / certificate would be merged back from the
+// stored credential. The inline parts are never read back, so an
+// `OvhKms` part the config leaves out is always sent as "".
+func TestKeyProviderUpdateClearsDroppedFields(t *testing.T) {
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/UpdateKeyProvider": respond(client.KeyProvider{
+			Id: "keyprov_1", Name: "okms", Kind: "OvhKms", Endpoint: "https://eu-west-rbx.okms.ovh.net",
+			CreatedAt: testTime, UpdatedAt: testTime,
+		}),
+	})
+	r := &keyProviderResource{baseResource{client: c}}
+	token, cert := ptr("token"), ptr("-----BEGIN CERTIFICATE-----")
+	tokenPath, certPath, keyPath := ptr("/run/okms-token"), ptr("/run/okms.pem"), ptr("/run/okms.key")
+	cleared := ptr("")
+	cases := []struct {
+		name           string
+		prior, planned keyProviderModel
+		// want is the expected value of each listed body field (nil =
+		// sent as null, meaning unchanged).
+		want map[string]*string
+	}{
+		{
+			"token path dropped (mTLS only)",
+			keyProviderValue(nil, nil, tokenPath, certPath, nil),
+			keyProviderValue(nil, nil, nil, certPath, nil),
+			map[string]*string{"token_path": cleared, "certificate_path": certPath, "certificate_key_path": nil},
+		},
+		{
+			"key path dropped (combined PEM)",
+			keyProviderValue(nil, nil, nil, certPath, keyPath),
+			keyProviderValue(nil, nil, nil, certPath, nil),
+			map[string]*string{"token_path": nil, "certificate_path": certPath, "certificate_key_path": cleared},
+		},
+		{
+			"certificate paths dropped (token only)",
+			keyProviderValue(nil, nil, tokenPath, certPath, keyPath),
+			keyProviderValue(nil, nil, tokenPath, nil, nil),
+			map[string]*string{"token_path": tokenPath, "certificate_path": cleared, "certificate_key_path": cleared},
+		},
+		{
+			"paths unchanged",
+			keyProviderValue(nil, nil, tokenPath, certPath, keyPath),
+			keyProviderValue(nil, nil, tokenPath, certPath, keyPath),
+			map[string]*string{"token_path": tokenPath, "certificate_path": certPath, "certificate_key_path": keyPath},
+		},
+		{
+			"inline certificate dropped",
+			keyProviderValue(token, cert, nil, nil, nil),
+			keyProviderValue(token, nil, nil, nil, nil),
+			map[string]*string{"credential": token, "certificate": cleared},
+		},
+		{
+			"inline token dropped",
+			keyProviderValue(token, cert, nil, nil, nil),
+			keyProviderValue(nil, cert, nil, nil, nil),
+			map[string]*string{"credential": cleared, "certificate": cert},
+		},
+		{
+			// State holds no write-only part after an import, yet Core
+			// may store a certificate: the part the config leaves out is
+			// cleared all the same, not merged back.
+			"inline after an import",
+			keyProviderValue(nil, nil, nil, nil, nil),
+			keyProviderValue(token, nil, nil, nil, nil),
+			map[string]*string{"credential": token, "certificate": cleared},
+		},
+		{
+			"inline token only, unchanged",
+			keyProviderValue(token, nil, nil, nil, nil),
+			keyProviderValue(token, nil, nil, nil, nil),
+			map[string]*string{"credential": token, "certificate": cleared},
+		},
+		{
+			"inline token and certificate, unchanged",
+			keyProviderValue(token, cert, nil, nil, nil),
+			keyProviderValue(token, cert, nil, nil, nil),
+			map[string]*string{"credential": token, "certificate": cert},
+		},
+		{
+			// The inline credential is dropped by the switch to files
+			// itself, not by a clear.
+			"inline to files",
+			keyProviderValue(token, cert, nil, nil, nil),
+			keyProviderValue(nil, nil, nil, certPath, nil),
+			map[string]*string{"token_path": nil, "certificate_path": certPath, "certificate_key_path": nil},
+		},
+		{
+			// Switching to inline clears every path server side.
+			"files to inline",
+			keyProviderValue(nil, nil, tokenPath, certPath, nil),
+			keyProviderValue(token, nil, nil, nil, nil),
+			map[string]*string{"credential": token, "certificate": cleared},
+		},
+	}
+	for _, uc := range cases {
+		fake.reset()
+		if _, diags := runUpdate(t, r, uc.prior, uc.planned); diags.HasError() {
+			t.Fatalf("%s: %v", uc.name, diags)
+		}
+		body := fake.sent("/write/UpdateKeyProvider")
+		for field, want := range uc.want {
+			got, sent := body[field]
+			if !sent {
+				t.Errorf("%s: %s not sent: %v", uc.name, field, body)
+				continue
+			}
+			switch {
+			case want == nil && got != nil:
+				t.Errorf("%s: %s = %q, want null", uc.name, field, got)
+			case want != nil && got != *want:
+				t.Errorf("%s: %s = %v, want %q", uc.name, field, got, *want)
+			}
+		}
+		// Only one credential source travels.
+		inline := uc.planned.Credential.ValueString() != "" || uc.planned.Certificate.ValueString() != ""
+		for _, field := range []string{"credential", "certificate", "token_path", "certificate_path", "certificate_key_path"} {
+			_, sent := body[field]
+			isInline := field == "credential" || field == "certificate"
+			if sent && isInline != inline {
+				t.Errorf("%s: %s sent alongside the other credential source: %v", uc.name, field, body)
+			}
+		}
+	}
+}
+
+// TestKeyProviderUpdateNeverClearsForOtherKinds checks `certificate` /
+// the certificate paths are never sent for a `Vault` provider (they
+// only apply to `OvhKms`), and a dropped `Vault` inline token is only
+// replaced by the switch to its token file.
+func TestKeyProviderUpdateNeverClearsForOtherKinds(t *testing.T) {
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/UpdateKeyProvider": respond(client.KeyProvider{
+			Id: "keyprov_1", Name: "kms", Kind: "Vault", Endpoint: "https://vault.example.com",
+			CreatedAt: testTime, UpdatedAt: testTime,
+		}),
+	})
+	r := &keyProviderResource{baseResource{client: c}}
+	inline := keyProviderModel{
+		Id: types.StringValue("keyprov_1"), Name: types.StringValue("kms"), Kind: types.StringValue("Vault"),
+		Endpoint: types.StringValue("https://vault.example.com"), Credential: types.StringValue("token"),
+		EncryptionKey: types.StringValue("enckey_1"), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+	}
+	files := inline
+	files.Credential, files.EncryptionKey = types.StringNull(), types.StringNull()
+	files.TokenPath = types.StringValue("/etc/vault-token")
+	for _, uc := range []struct {
+		name           string
+		prior, planned keyProviderModel
+	}{
+		{"inline", inline, inline},
+		{"inline to files", inline, files},
+		{"files to inline", files, inline},
+	} {
+		fake.reset()
+		if _, diags := runUpdate(t, r, uc.prior, uc.planned); diags.HasError() {
+			t.Fatalf("%s: %v", uc.name, diags)
+		}
+		body := fake.sent("/write/UpdateKeyProvider")
+		for field, value := range body {
+			if value == "" {
+				t.Errorf("%s: %s sent as \"\": %v", uc.name, field, body)
+			}
+		}
+	}
+}

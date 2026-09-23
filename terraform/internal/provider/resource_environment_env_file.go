@@ -364,13 +364,17 @@ func summarizeNames(names []string, limit int) string {
 }
 
 // parseEnvFile parses an env file into its entries, mirroring the
-// server's parser (`bin/core/src/env_file.rs`): `#` comment lines
-// directly above an entry are its description, a blank line
-// detaches them, an `export ` prefix is accepted, and values are
+// server's parser (`bin/core/src/env_file.rs`): a leading byte order
+// mark is dropped, `#` comment lines directly above an entry are its
+// description, a blank line detaches them, an `export ` prefix is
+// accepted, names the server refuses are refused, and values are
 // unquoted, single quoted (literal) or double quoted with `\n`
 // style escapes. Read compares the parsed entries rather than the
 // text, so the same secrets written two ways are not drift.
 func parseEnvFile(content string) ([]envFileEntry, error) {
+	// A byte order mark (editors on Windows save one) is not part of
+	// the first name.
+	content = strings.TrimPrefix(content, "\uFEFF")
 	var entries []envFileEntry
 	var comments []string
 	var text strings.Builder
@@ -406,6 +410,9 @@ func parseEnvFile(content string) ([]envFileEntry, error) {
 		if name == "" {
 			return nil, fmt.Errorf("invalid env file on line %d: missing name before `=`", number)
 		}
+		if !representableName(name) {
+			return nil, fmt.Errorf("invalid env file on line %d: %q cannot be a secret name (it starts with '#', 'export ' or a byte order mark, or contains a line break)", number, name)
+		}
 		if names[name] {
 			return nil, fmt.Errorf("invalid env file on line %d: duplicate entry for `%s`", number, name)
 		}
@@ -425,6 +432,16 @@ func parseEnvFile(content string) ([]envFileEntry, error) {
 		text.Reset()
 	}
 	return entries, nil
+}
+
+// representableName mirrors the server's `representable_name`: a
+// name the export can write and the parser read back unchanged.
+func representableName(name string) bool {
+	return name != "" && strings.TrimSpace(name) == name &&
+		!strings.HasPrefix(name, "#") &&
+		!strings.HasPrefix(name, "export ") &&
+		!strings.HasPrefix(name, "\uFEFF") &&
+		!strings.ContainsAny(name, "=\r\n")
 }
 
 // parseEnvValue parses the value after `=`, already trimmed: double

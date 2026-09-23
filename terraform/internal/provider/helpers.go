@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -139,6 +140,56 @@ func (m useStateUnlessChanged) PlanModifyInt64(ctx context.Context, req planmodi
 		res.PlanValue = req.StateValue
 	}
 }
+
+// secretEncryptionKeyModifier plans the computed `encryption_key` of
+// a resource holding a write-only secret (`attr`: a provider's
+// `credential`, a login provider's `client_secret`) to match what the
+// API will store: null without the secret (eg. `token_path` mode),
+// the key already in state while the secret stays, and unknown when a
+// secret is first stored without an explicit key (the server picks
+// the default). An explicit config value stands as planned.
+type secretEncryptionKeyModifier struct {
+	// attr is the secret's attribute, what names it in descriptions.
+	attr, what string
+}
+
+func (m secretEncryptionKeyModifier) Description(context.Context) string {
+	return "Tracks the " + m.what + "'s encryption key across " + m.what + " changes."
+}
+
+func (m secretEncryptionKeyModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m secretEncryptionKeyModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	if !req.ConfigValue.IsNull() {
+		return
+	}
+	var secret types.String
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root(m.attr), &secret)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	if secret.IsNull() {
+		res.PlanValue = types.StringNull()
+		return
+	}
+	if !req.StateValue.IsNull() {
+		res.PlanValue = req.StateValue
+	} else {
+		res.PlanValue = types.StringUnknown()
+	}
+}
+
+// environmentId checks an attribute taking an environment id. The
+// API resolves a path (`app/prod`) there too, but reports the id
+// back, so a path would never match the applied state ("inconsistent
+// result after apply", then a replacement on every apply).
+var environmentId = stringvalidator.RegexMatches(
+	regexp.MustCompile(`^env_\S+$`),
+	"must be an environment id (`env_...`), not a path: reference `cicada_environment.<name>.id` "+
+		"or the `cicada_environment` data source's `id`",
+)
 
 // The provider / key kinds the API accepts, spelled once for the
 // `kind` validators.
@@ -412,6 +463,105 @@ func deleteManaged(ctx context.Context, c *client.Client, reqType, id, label str
 	if err := c.Manage(ctx, reqType, map[string]any{"id": id}, nil); err != nil && !client.IsNotFound(err) {
 		diags.AddError("Failed to delete "+label, err.Error())
 	}
+}
+
+// named is implemented by the client entity types the data sources
+// look up by name (see lookupByIdOrName).
+type named interface {
+	GetId() string
+	GetName() string
+}
+
+// nameLookup describes a data source's id-or-name lookup, see
+// lookupByIdOrName.
+type nameLookup[T named] struct {
+	// label names the entity in errors, capitalized ("Encryption key").
+	label string
+	// get reads one entity by `{"id": ...}`; list lists them.
+	get, list string
+	// narrow, when set, keeps only the name matches it accepts, and
+	// scope names that narrowing in the errors (" in environment
+	// app/prod").
+	narrow func(*T) bool
+	scope  string
+	// describe spells a match in the ambiguity error (default: its
+	// id); hint closes the error: how to pick one of the matches
+	// (default: by id).
+	describe func(*T) string
+	hint     string
+}
+
+// lookupByIdOrName is the data source counterpart of readEntity: the
+// entity by `id` (through the Get request), or by exact `name`
+// (through the List request, as the Get takes an id only). A name
+// matching no entity or several is an error, never the first row that
+// happens to sort first; so is an archived record, which the listing
+// leaves out but an id lookup can land on.
+func lookupByIdOrName[T named](ctx context.Context, c *client.Client, l nameLookup[T], id, name types.String, diags *diag.Diagnostics) (*T, bool) {
+	lower := strings.ToLower(l.label)
+	var out T
+	if !id.IsNull() {
+		if err := c.Read(ctx, l.get, map[string]any{"id": id.ValueString()}, &out); err != nil {
+			diags.AddError("Failed to read "+lower, err.Error())
+			return nil, false
+		}
+	} else {
+		// limit 0 disables pagination; the name as a search term
+		// narrows the listing server side (a case insensitive
+		// substring match, the exact one is checked here).
+		var all []T
+		if err := c.Read(ctx, l.list, map[string]any{
+			"limit": 0,
+			"terms": []string{name.ValueString()},
+		}, &all); err != nil {
+			diags.AddError("Failed to list "+lower+"s", err.Error())
+			return nil, false
+		}
+		var matches []T
+		for i := range all {
+			if all[i].GetName() == name.ValueString() && (l.narrow == nil || l.narrow(&all[i])) {
+				matches = append(matches, all[i])
+			}
+		}
+		describe, hint := l.describe, l.hint
+		if describe == nil {
+			describe = func(x *T) string { return (*x).GetId() }
+		}
+		if hint == "" {
+			hint = "look it up by `id`."
+		}
+		found, ok := exactlyOneMatch(matches, l.label, "named "+strconv.Quote(name.ValueString())+l.scope, describe, hint, diags)
+		if !ok {
+			return nil, false
+		}
+		out = *found
+	}
+	if a, ok := any(&out).(archivable); ok && a.IsArchived() {
+		archivedError(l.label, out.GetId(), diags)
+		return nil, false
+	}
+	return &out, true
+}
+
+// exactlyOneMatch is a lookup's single match: none is "<label> not
+// found", several an ambiguity error listing them (describe) and how
+// to pick one (hint). `what` spells the lookup (`named "x"`).
+func exactlyOneMatch[T any](matches []T, label, what string, describe func(*T) string, hint string, diags *diag.Diagnostics) (*T, bool) {
+	lower := strings.ToLower(label)
+	switch len(matches) {
+	case 0:
+		diags.AddError(label+" not found", "No "+lower+" "+what+".")
+		return nil, false
+	case 1:
+		return &matches[0], true
+	}
+	described := make([]string, len(matches))
+	for i := range matches {
+		described[i] = describe(&matches[i])
+	}
+	diags.AddError("Ambiguous "+lower,
+		fmt.Sprintf("%d %ss are %s (%s): %s", len(matches), lower, what, strings.Join(described, ", "), hint))
+	return nil, false
 }
 
 // archivedError reports a data source lookup that landed on an

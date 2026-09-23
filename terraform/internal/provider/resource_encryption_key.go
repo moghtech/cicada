@@ -108,11 +108,15 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"and `default` can be changed in place; changing `kind`, `key` or `key_id` (or `path` on an " +
 			"`External` key, whose remote location is fixed at creation) replaces the key.\n\n" +
 			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
-			"delete a key that is still referenced, so a rotation must create the new key and re-point every " +
+			"delete a key that active records still reference, so a rotation must create the new key and re-point every " +
 			"filesystem / node / secret before the old key is destroyed; `create_before_destroy` gives " +
 			"exactly that ordering (with Terraform's default ordering the delete runs first and fails). " +
 			"Because key names are unique and both keys briefly coexist, rotate to a **new** `name` as well. " +
 			"A destroy archives the key (Cicada's archive-before-delete); permanently delete it from the Archive page.\n\n" +
+			"~> Destroying the resources encrypted under a key only archives them. Archived records do not " +
+			"keep the key from archiving, so a `destroy` of a whole configuration archives the key last, but " +
+			"they still reference it: restoring one needs the key restored first (409), and the key can only " +
+			"be permanently deleted once they are.\n\n" +
 			"~> `terraform import` of an `External` kind key cannot recover `path` (the API never returns " +
 			"the KV location), so the first plan against a config with `path` set schedules a " +
 			"replacement. Prefer managing `External` keys from creation.",
@@ -161,7 +165,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"there, the key is loaded from it, otherwise the key is written to it. The location " +
 					"of an `External` key is fixed at creation and never read back from the API: changing " +
 					"it replaces the key.",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplaceIf(
 						func(ctx context.Context, req planmodifier.StringRequest, res *stringplanmodifier.RequiresReplaceIfFuncResponse) {
@@ -187,6 +192,7 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"key id (UUID) used to wrap the master key.",
 				Optional:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Validators:    []validator.String{noSurroundingSpace},
 			},
 			"default": schema.BoolAttribute{
 				MarkdownDescription: "Make this key the explicit default for newly encrypted data when no key " +
@@ -271,9 +277,18 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		res.Diagnostics.AddError("Failed to create encryption key", err.Error())
 		return
 	}
-	// The record does not carry `initialized`; fetch the entity for an accurate value.
-	if err := r.client.Read(ctx, "GetEncryptionKey", map[string]any{"id": key.Id}, &key); err != nil {
+	// The record does not carry `initialized`; fetch the entity for
+	// an accurate value. The read decodes into `key`, so keep the
+	// created record apart: a failed read must not clobber it.
+	created := key
+	if err := r.client.Read(ctx, "GetEncryptionKey", map[string]any{"id": created.Id}, &key); err != nil {
 		res.Diagnostics.AddError("Failed to read created encryption key", err.Error())
+		// The key exists: track it (tainted) rather than leave an
+		// orphan the next apply collides with (names are unique).
+		// `initialized` falls back to the kind's usual value until
+		// the replacement.
+		plan.fromApi(&created)
+		res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 		return
 	}
 	plan.fromApi(&key)

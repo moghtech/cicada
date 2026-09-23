@@ -19,6 +19,7 @@ func TestNewValidation(t *testing.T) {
 		{"no address", Config{ApiKey: "k", ApiSecret: "s"}, false},
 		{"no creds", Config{Address: "http://x"}, false},
 		{"key without secret", Config{Address: "http://x", ApiKey: "k"}, false},
+		{"key and jwt", Config{Address: "http://x", ApiKey: "k", ApiSecret: "s", Jwt: "j"}, false},
 	}
 	for _, c := range cases {
 		_, err := New(c.cfg)

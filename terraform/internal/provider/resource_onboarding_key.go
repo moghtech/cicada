@@ -102,8 +102,9 @@ func (r *onboardingKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 			},
 			"private_key": schema.StringAttribute{
-				MarkdownDescription: "PKCS#8 PEM private key. If omitted, a fresh key pair is generated. " +
-					"Cicada stores only the public key.",
+				MarkdownDescription: "The onboarding private key: a raw key of up to 32 characters, or PKCS#8 " +
+					"(PEM or base64 DER). If omitted, Cicada generates a 32-character `O_..._O` key. Cicada " +
+					"stores only the public key.",
 				Optional:      true,
 				Computed:      true,
 				Sensitive:     true,

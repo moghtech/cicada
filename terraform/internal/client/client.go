@@ -51,6 +51,12 @@ func New(cfg Config) (*Client, error) {
 	if !hasKey && cfg.Jwt == "" {
 		return nil, fmt.Errorf("either api_key + api_secret or jwt is required")
 	}
+	// Both would leave the caller's identity to a precedence rule
+	// (the JWT goes first), silently acting as someone other than
+	// the configured key.
+	if hasKey && cfg.Jwt != "" {
+		return nil, fmt.Errorf("provide either api_key + api_secret or jwt, not both")
+	}
 	hc := cfg.HttpClient
 	if hc == nil {
 		hc = &http.Client{Timeout: 60 * time.Second}

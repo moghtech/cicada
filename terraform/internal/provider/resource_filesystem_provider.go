@@ -34,6 +34,18 @@ var (
 		regexp.MustCompile(`^$|^[^/\s]$|^[^/\s].*[^/\s]$`),
 		"must not have leading / trailing slashes or whitespace",
 	)
+	// noSurroundingSpace for an attribute whose empty default is
+	// legitimate (the API stores "" as is).
+	emptyOrNoSurroundingSpace = stringvalidator.RegexMatches(
+		regexp.MustCompile(`^$|^\S(.*\S)?$`),
+		"must not have leading / trailing whitespace",
+	)
+	// A git host endpoint: the API also strips trailing slashes, so
+	// `https://github.com/` would read back as `https://github.com`.
+	noSurroundingSpaceOrTrailingSlash = stringvalidator.RegexMatches(
+		regexp.MustCompile(`^[^/\s]$|^\S.*[^/\s]$`),
+		"must not be empty, have leading / trailing whitespace, or end with `/`",
+	)
 )
 
 func newFilesystemProviderResource() resource.Resource { return &filesystemProviderResource{} }
@@ -107,9 +119,11 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 				Validators:          []validator.String{stringvalidator.OneOf("Git")},
 			},
 			"endpoint": schema.StringAttribute{
-				MarkdownDescription: "The base https URL repository paths are appended to, eg. `https://github.com`.",
-				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace},
+				MarkdownDescription: "The base https URL repository paths are appended to, eg. " +
+					"`https://github.com`, without a trailing slash. Changing it syncs every sourced " +
+					"filesystem again.",
+				Required:   true,
+				Validators: []validator.String{noSurroundingSpaceOrTrailingSlash},
 			},
 			"poll_interval_secs": schema.Int64Attribute{
 				MarkdownDescription: "Seconds between automatic syncs; `0` syncs only on a manual Refresh " +
@@ -121,7 +135,8 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			"credential": schema.StringAttribute{
 				MarkdownDescription: "The https token for a private repository, stored on the Cicada " +
 					"database encrypted under `encryption_key`. Write-only: never read back from the API. " +
-					"At most one of `credential` / `token_path`; omit both for a public repository.",
+					"At most one of `credential` / `token_path`; omit both for a public repository. " +
+					"Changing the credential source (or the token) syncs every sourced filesystem again.",
 				Optional:  true,
 				Sensitive: true,
 				Validators: []validator.String{
@@ -136,12 +151,13 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 				Validators: []validator.String{
 					stringvalidator.AlsoRequires(path.MatchRoot("credential")),
 				},
-				PlanModifiers: []planmodifier.String{credentialEncryptionKeyModifier{}},
+				PlanModifiers: []planmodifier.String{secretEncryptionKeyModifier{attr: "credential", what: "credential"}},
 			},
 			"token_path": schema.StringAttribute{
 				MarkdownDescription: "Path to a file on the Cicada Core host holding the https token, read " +
 					"on use so it can be rotated externally. At most one of `credential` / `token_path`.",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
@@ -194,25 +210,7 @@ func (r *filesystemProviderResource) Update(ctx context.Context, req resource.Up
 	if res.Diagnostics.HasError() {
 		return
 	}
-	body := map[string]any{
-		"id":                 state.Id.ValueString(),
-		"name":               plan.Name.ValueString(),
-		"endpoint":           plan.Endpoint.ValueString(),
-		"poll_interval_secs": optInt64(plan.PollIntervalSecs),
-	}
-	// At most one credential source is set (schema validated). The
-	// API treats each as a switch to that source, so re-sending the
-	// planned one keeps the stored credential in sync; with neither
-	// set, clear_credential drops whatever was stored (public repo).
-	if !plan.Credential.IsNull() {
-		body["credential"] = plan.Credential.ValueString()
-		// `encryption_key` may only accompany `credential`.
-		body["encryption_key"] = optString(plan.EncryptionKey)
-	} else if !plan.TokenPath.IsNull() {
-		body["token_path"] = plan.TokenPath.ValueString()
-	} else {
-		body["clear_credential"] = true
-	}
+	body := filesystemProviderUpdateBody(&plan, &state)
 	var provider client.FilesystemProvider
 	if err := r.client.Write(ctx, "UpdateFilesystemProvider", body, &provider); err != nil {
 		res.Diagnostics.AddError("Failed to update filesystem provider", err.Error())
@@ -220,6 +218,48 @@ func (r *filesystemProviderResource) Update(ctx context.Context, req resource.Up
 	}
 	plan.fromApi(&provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+// filesystemProviderUpdateBody is the UpdateFilesystemProvider body
+// for a plan over the prior state. The API syncs every sourced
+// filesystem inline whenever `endpoint` or a credential field is
+// sent, before it answers, so those only travel when they change: a
+// rename or a new poll interval must not refetch every repository
+// (nor risk the client timeout on a large provider).
+func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[string]any {
+	body := map[string]any{
+		"id":                 state.Id.ValueString(),
+		"name":               plan.Name.ValueString(),
+		"poll_interval_secs": optInt64(plan.PollIntervalSecs),
+	}
+	if !plan.Endpoint.Equal(state.Endpoint) {
+		body["endpoint"] = plan.Endpoint.ValueString()
+	}
+	// At most one credential source is set (schema validated), and
+	// the API treats each as a switch to that source.
+	switch {
+	case !plan.Credential.IsNull():
+		// A new token, or the stored one moving to another key
+		// (`encryption_key` may only accompany `credential`). The
+		// token is never read back, so after an import state holds
+		// none and the configured one is sent once.
+		if !plan.Credential.Equal(state.Credential) || !plan.EncryptionKey.Equal(state.EncryptionKey) {
+			body["credential"] = plan.Credential.ValueString()
+			body["encryption_key"] = optString(plan.EncryptionKey)
+		}
+	case !plan.TokenPath.IsNull():
+		if !plan.TokenPath.Equal(state.TokenPath) {
+			body["token_path"] = plan.TokenPath.ValueString()
+		}
+	default:
+		// Neither: a public repository. Drop whatever was stored — a
+		// stored inline token shows as its encryption key even when
+		// state never held the token itself (an import).
+		if !state.Credential.IsNull() || !state.TokenPath.IsNull() || !state.EncryptionKey.IsNull() {
+			body["clear_credential"] = true
+		}
+	}
+	return body
 }
 
 func (r *filesystemProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {

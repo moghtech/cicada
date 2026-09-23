@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/datasourcevalidator"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -165,7 +166,9 @@ func (d *nodeDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 			"environments": schema.ListAttribute{
 				MarkdownDescription: "Secret environments to interpolate, by id or path (`app/prod`), applied in " +
 					"order (later wins on name collisions). A child environment brings its ancestors' " +
-					"secrets along beneath its own.",
+					"secrets along beneath its own. Interpolation requests address environments by path, so " +
+					"an id (`env_...`) is resolved to the environment's current path first: unlike a path " +
+					"read from state, it stays valid across a rename or reparent in the same apply.",
 				ElementType: types.StringType,
 				Optional:    true,
 			},
@@ -200,6 +203,23 @@ func (d *nodeDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	environments := stringListToSlice(ctx, m.Environments, &res.Diagnostics)
 	if environments == nil {
 		environments = []string{}
+	}
+	// Interpolation requests address environments by path only (an
+	// id there resolves to nothing: the secrets read as missing, or
+	// the request as forbidden); resolve ids to their current path.
+	// A plain read ignores `environments`, so it resolves nothing.
+	if interpolated {
+		for i, env := range environments {
+			if !strings.HasPrefix(env, "env_") {
+				continue
+			}
+			var e client.Environment
+			if err := d.client.Read(ctx, "GetEnvironment", map[string]any{"environment": env}, &e); err != nil {
+				res.Diagnostics.AddAttributeError(path.Root("environments"), "Failed to resolve environment "+env, err.Error())
+				return
+			}
+			environments[i] = e.Path
+		}
 	}
 	var node client.Node
 	var err error
@@ -253,11 +273,15 @@ func (d *secretDataSource) Metadata(_ context.Context, req datasource.MetadataRe
 
 func (d *secretDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a secret by `id`, or by `name` + `environment`.",
+		MarkdownDescription: "Look up a secret by `id`, or by `name` + `environment`. The lookup is local " +
+			"to the environment: a secret `app/prod` only inherits from `app` is not found there (404). " +
+			"Look it up in the environment that holds it, or read the effective value through " +
+			"`cicada_node` with `interpolated = true` + `environments`.",
 		Attributes: map[string]schema.Attribute{
-			"id":               lookupString("The secret id (`secret_...`)."),
-			"name":             lookupString("The secret name. Required with `environment`."),
-			"environment":      lookupString("The secret's environment, by id or path (`app/prod`). Required with `name`."),
+			"id":   lookupString("The secret id (`secret_...`)."),
+			"name": lookupString("The secret name. Required with `environment`."),
+			"environment": lookupString("The environment holding the secret, by id or path (`app/prod`); " +
+				"inherited secrets are not found. Required with `name`."),
 			"environment_name": computedString("The path of the secret's environment (`app/prod`)."),
 			"description":      computedString("The description."),
 			"data":             schema.StringAttribute{MarkdownDescription: "The secret value.", Computed: true, Sensitive: true},
@@ -413,6 +437,7 @@ type deviceDataSourceModel struct {
 	KeyMaxAgeSecs    types.Int64  `tfsdk:"key_max_age_secs"`
 	Connected        types.Bool   `tfsdk:"connected"`
 	PeripheryVersion types.String `tfsdk:"periphery_version"`
+	Agent            types.String `tfsdk:"agent"`
 	LastSeenAt       types.String `tfsdk:"last_seen_at"`
 	CreatedAt        types.String `tfsdk:"created_at"`
 	UpdatedAt        types.String `tfsdk:"updated_at"`
@@ -434,7 +459,8 @@ func (d *deviceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 			"cidr_whitelist":    computedStringSet("Source ip whitelist (CIDR ranges / bare ips) for the device's requests; empty allows all ips."),
 			"key_max_age_secs":  computedInt64("How long each public key authenticates after it was added to the device, in seconds; `0` means the keys never expire."),
 			"connected":         computedBool("Whether the device's websocket is currently connected to Cicada Core. Live state, refreshed on every read."),
-			"periphery_version": computedString("The Periphery version the connected device reported, or null while disconnected."),
+			"periphery_version": computedString("The version the connected device's agent reported (the Periphery version, or the `agent`'s crate version), or null while disconnected."),
+			"agent":             computedString("Which agent holds the device's connection: `cicada_loader` for an application loading its configuration in-process; null for Periphery, and while disconnected (check `connected`)."),
 			"last_seen_at":      computedString("When the device last had a live connection (ISO 8601), or null if it never connected."),
 			"created_at":        computedString("Creation time (ISO 8601)."),
 			"updated_at":        computedString("Last update time (ISO 8601)."),
@@ -462,6 +488,7 @@ func (d *deviceDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 	m.KeyMaxAgeSecs = types.Int64Value(device.KeyMaxAgeSecs)
 	m.Connected = types.BoolValue(device.Connected)
 	m.PeripheryVersion = types.StringPointerValue(device.PeripheryVersion)
+	m.Agent = types.StringPointerValue(device.Agent)
 	m.LastSeenAt = types.StringPointerValue(device.LastSeenAt)
 	m.CreatedAt = types.StringValue(device.CreatedAt)
 	m.UpdatedAt = types.StringValue(device.UpdatedAt)
@@ -522,37 +549,10 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var key client.EncryptionKey
-	if !m.Id.IsNull() {
-		if err := d.client.Read(ctx, "GetEncryptionKey", map[string]any{"id": m.Id.ValueString()}, &key); err != nil {
-			res.Diagnostics.AddError("Failed to read encryption key", err.Error())
-			return
-		}
-	} else {
-		// GetEncryptionKey takes an id only; resolve the name through the list.
-		// limit 0 disables pagination: the lookup must scan every key.
-		var keys []client.EncryptionKey
-		if err := d.client.Read(ctx, "ListEncryptionKeys", map[string]any{"limit": 0}, &keys); err != nil {
-			res.Diagnostics.AddError("Failed to list encryption keys", err.Error())
-			return
-		}
-		found := false
-		for _, k := range keys {
-			if k.Name == m.Name.ValueString() {
-				key, found = k, true
-				break
-			}
-		}
-		if !found {
-			res.Diagnostics.AddError("Encryption key not found", "No encryption key named "+m.Name.ValueString())
-			return
-		}
-	}
-	// The by-name list filters archived rows, but an id lookup can
-	// land on an archived (soft-deleted) record, which must not read
-	// as live.
-	if key.Archived != nil {
-		archivedError("Encryption key", key.Id, &res.Diagnostics)
+	key, ok := lookupByIdOrName(ctx, d.client, nameLookup[client.EncryptionKey]{
+		label: "Encryption key", get: "GetEncryptionKey", list: "ListEncryptionKeys",
+	}, m.Id, m.Name, &res.Diagnostics)
+	if !ok {
 		return
 	}
 	m.Id = types.StringValue(key.Id)
@@ -563,7 +563,7 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.KeyProvider = types.StringPointerValue(key.Provider)
 	m.KeyId = types.StringPointerValue(key.KeyId)
 	m.Default = types.BoolValue(key.Default)
-	m.Initialized = initializedValue(&key)
+	m.Initialized = initializedValue(key)
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)
 	res.Diagnostics.Append(res.State.Set(ctx, &m)...)
@@ -629,37 +629,10 @@ func (d *keyProviderDataSource) Read(ctx context.Context, req datasource.ReadReq
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var provider client.KeyProvider
-	if !m.Id.IsNull() {
-		if err := d.client.Read(ctx, "GetKeyProvider", map[string]any{"id": m.Id.ValueString()}, &provider); err != nil {
-			res.Diagnostics.AddError("Failed to read key provider", err.Error())
-			return
-		}
-	} else {
-		// GetKeyProvider takes an id only; resolve the name through the list.
-		// limit 0 disables pagination: the lookup must scan every provider.
-		var providers []client.KeyProvider
-		if err := d.client.Read(ctx, "ListKeyProviders", map[string]any{"limit": 0}, &providers); err != nil {
-			res.Diagnostics.AddError("Failed to list key providers", err.Error())
-			return
-		}
-		found := false
-		for _, p := range providers {
-			if p.Name == m.Name.ValueString() {
-				provider, found = p, true
-				break
-			}
-		}
-		if !found {
-			res.Diagnostics.AddError("Key provider not found", "No key provider named "+m.Name.ValueString())
-			return
-		}
-	}
-	// The by-name list filters archived rows, but an id lookup can
-	// land on an archived (soft-deleted) record, which must not read
-	// as live.
-	if provider.Archived != nil {
-		archivedError("Key provider", provider.Id, &res.Diagnostics)
+	provider, ok := lookupByIdOrName(ctx, d.client, nameLookup[client.KeyProvider]{
+		label: "Key provider", get: "GetKeyProvider", list: "ListKeyProviders",
+	}, m.Id, m.Name, &res.Diagnostics)
+	if !ok {
 		return
 	}
 	m.Id = types.StringValue(provider.Id)
@@ -735,37 +708,10 @@ func (d *secretProviderDataSource) Read(ctx context.Context, req datasource.Read
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var provider client.SecretProvider
-	if !m.Id.IsNull() {
-		if err := d.client.Read(ctx, "GetSecretProvider", map[string]any{"id": m.Id.ValueString()}, &provider); err != nil {
-			res.Diagnostics.AddError("Failed to read secret provider", err.Error())
-			return
-		}
-	} else {
-		// GetSecretProvider takes an id only; resolve the name through the list.
-		// limit 0 disables pagination: the lookup must scan every provider.
-		var providers []client.SecretProvider
-		if err := d.client.Read(ctx, "ListSecretProviders", map[string]any{"limit": 0}, &providers); err != nil {
-			res.Diagnostics.AddError("Failed to list secret providers", err.Error())
-			return
-		}
-		found := false
-		for _, p := range providers {
-			if p.Name == m.Name.ValueString() {
-				provider, found = p, true
-				break
-			}
-		}
-		if !found {
-			res.Diagnostics.AddError("Secret provider not found", "No secret provider named "+m.Name.ValueString())
-			return
-		}
-	}
-	// The by-name list filters archived rows, but an id lookup can
-	// land on an archived (soft-deleted) record, which must not read
-	// as live.
-	if provider.Archived != nil {
-		archivedError("Secret provider", provider.Id, &res.Diagnostics)
+	provider, ok := lookupByIdOrName(ctx, d.client, nameLookup[client.SecretProvider]{
+		label: "Secret provider", get: "GetSecretProvider", list: "ListSecretProviders",
+	}, m.Id, m.Name, &res.Diagnostics)
+	if !ok {
 		return
 	}
 	m.Id = types.StringValue(provider.Id)
@@ -810,11 +756,14 @@ func (d *secretMappingDataSource) Metadata(_ context.Context, req datasource.Met
 
 func (d *secretMappingDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
-		MarkdownDescription: "Look up a secret mapping by `id` or `name`.",
+		MarkdownDescription: "Look up a secret mapping by `id`, or by `name` (plus `environment` when " +
+			"several environments hold a mapping of that name: names are only unique within an " +
+			"environment, and an ambiguous name is an error).",
 		Attributes: map[string]schema.Attribute{
-			"id":               lookupString("The secret mapping id (`secmap_...`)."),
-			"name":             lookupString("The secret mapping name."),
-			"environment":      computedString("The environment (`env_...`) the mapping serves."),
+			"id":   lookupString("The secret mapping id (`secmap_...`)."),
+			"name": lookupString("The secret mapping name, unique within its environment."),
+			"environment": lookupString("The environment the mapping serves. As a lookup key (with `name`), " +
+				"by id or path (`app/prod`), keeping that spelling; otherwise the environment id (`env_...`)."),
 			"environment_name": computedString("The path of the environment the mapping serves (`app/prod`)."),
 			"secret_provider":  computedString("The secret provider (`secprov_...`) the mapping resolves through."),
 			"position": schema.Int64Attribute{
@@ -832,7 +781,8 @@ func (d *secretMappingDataSource) Schema(_ context.Context, _ datasource.SchemaR
 }
 
 func (d *secretMappingDataSource) ConfigValidators(_ context.Context) []datasource.ConfigValidator {
-	return exactlyOneOf("id", "name")
+	return append(exactlyOneOf("id", "name"),
+		datasourcevalidator.Conflicting(path.MatchRoot("id"), path.MatchRoot("environment")))
 }
 
 func (d *secretMappingDataSource) Read(ctx context.Context, req datasource.ReadRequest, res *datasource.ReadResponse) {
@@ -841,35 +791,37 @@ func (d *secretMappingDataSource) Read(ctx context.Context, req datasource.ReadR
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var mapping client.SecretMapping
-	if !m.Id.IsNull() {
-		if err := d.client.Read(ctx, "GetSecretMapping", map[string]any{"id": m.Id.ValueString()}, &mapping); err != nil {
-			res.Diagnostics.AddError("Failed to read secret mapping", err.Error())
+	// Mapping names are unique per environment only (a same-named
+	// mapping per environment of a tree is the usual pattern), so a
+	// name lookup narrows to `environment` when set and refuses an
+	// ambiguous name otherwise.
+	lookup := nameLookup[client.SecretMapping]{
+		label: "Secret mapping", get: "GetSecretMapping", list: "ListSecretMappings",
+		describe: func(sm *client.SecretMapping) string { return sm.Id + " in " + sm.EnvironmentName },
+		hint:     "set `environment` (id or path) to pick one, or look it up by `id`.",
+	}
+	if env := m.Environment; !env.IsNull() {
+		// Resolve the id or path the way Core does (a path is
+		// normalized: `/app/prod/` is `app/prod`), then narrow on the
+		// id; an unknown environment is its own error.
+		var e client.Environment
+		if err := d.client.Read(ctx, "GetEnvironment", map[string]any{"environment": env.ValueString()}, &e); err != nil {
+			res.Diagnostics.AddAttributeError(path.Root("environment"), "Failed to resolve environment "+env.ValueString(), err.Error())
 			return
 		}
-	} else {
-		// GetSecretMapping takes an id only; resolve the name through the list.
-		// limit 0 disables pagination: the lookup must scan every mapping.
-		var mappings []client.SecretMapping
-		if err := d.client.Read(ctx, "ListSecretMappings", map[string]any{"limit": 0}, &mappings); err != nil {
-			res.Diagnostics.AddError("Failed to list secret mappings", err.Error())
-			return
-		}
-		found := false
-		for _, sm := range mappings {
-			if sm.Name == m.Name.ValueString() {
-				mapping, found = sm, true
-				break
-			}
-		}
-		if !found {
-			res.Diagnostics.AddError("Secret mapping not found", "No secret mapping named "+m.Name.ValueString())
-			return
-		}
+		lookup.narrow = func(sm *client.SecretMapping) bool { return sm.Environment == e.Id }
+		lookup.scope = " in environment " + e.Path
+	}
+	mapping, ok := lookupByIdOrName(ctx, d.client, lookup, m.Id, m.Name, &res.Diagnostics)
+	if !ok {
+		return
 	}
 	m.Id = types.StringValue(mapping.Id)
 	m.Name = types.StringValue(mapping.Name)
-	m.Environment = types.StringValue(mapping.Environment)
+	// A configured `environment` keeps its spelling (id or path).
+	if m.Environment.IsNull() {
+		m.Environment = types.StringValue(mapping.Environment)
+	}
 	m.EnvironmentName = types.StringValue(mapping.EnvironmentName)
 	m.SecretProvider = types.StringValue(mapping.Provider)
 	m.Position = types.Int64Value(mapping.Position)
@@ -935,37 +887,10 @@ func (d *filesystemProviderDataSource) Read(ctx context.Context, req datasource.
 	if res.Diagnostics.HasError() {
 		return
 	}
-	var provider client.FilesystemProvider
-	if !m.Id.IsNull() {
-		if err := d.client.Read(ctx, "GetFilesystemProvider", map[string]any{"id": m.Id.ValueString()}, &provider); err != nil {
-			res.Diagnostics.AddError("Failed to read filesystem provider", err.Error())
-			return
-		}
-	} else {
-		// GetFilesystemProvider takes an id only; resolve the name through the list.
-		// limit 0 disables pagination: the lookup must scan every provider.
-		var providers []client.FilesystemProvider
-		if err := d.client.Read(ctx, "ListFilesystemProviders", map[string]any{"limit": 0}, &providers); err != nil {
-			res.Diagnostics.AddError("Failed to list filesystem providers", err.Error())
-			return
-		}
-		found := false
-		for _, p := range providers {
-			if p.Name == m.Name.ValueString() {
-				provider, found = p, true
-				break
-			}
-		}
-		if !found {
-			res.Diagnostics.AddError("Filesystem provider not found", "No filesystem provider named "+m.Name.ValueString())
-			return
-		}
-	}
-	// The by-name list filters archived rows, but an id lookup can
-	// land on an archived (soft-deleted) record, which must not read
-	// as live.
-	if provider.Archived != nil {
-		archivedError("Filesystem provider", provider.Id, &res.Diagnostics)
+	provider, ok := lookupByIdOrName(ctx, d.client, nameLookup[client.FilesystemProvider]{
+		label: "Filesystem provider", get: "GetFilesystemProvider", list: "ListFilesystemProviders",
+	}, m.Id, m.Name, &res.Diagnostics)
+	if !ok {
 		return
 	}
 	m.Id = types.StringValue(provider.Id)
@@ -1150,9 +1075,11 @@ func (d *environmentDataSource) Metadata(_ context.Context, req datasource.Metad
 func (d *environmentDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, res *datasource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a secret environment by `id`, `path` or `name`. Environments form a " +
-			"tree addressed by path (`app/prod`); a child inherits its ancestors' secrets, so a read of " +
-			"`app/prod` sees `app`'s secrets beneath its own. `name` alone only finds a root environment " +
-			"(a root's path is its name): look nested environments up by `path`.",
+			"tree addressed by path (`app/prod`); a child inherits its ancestors' secrets, so interpolation " +
+			"(`cicada_node` with `environments`), mounts and the Vault API reading `app/prod` see `app`'s " +
+			"secrets beneath its own (the `cicada_secret` data source looks a secret up only in the " +
+			"environment that holds it). `name` alone only finds a root environment (a root's path is its " +
+			"name): look nested environments up by `path`.",
 		Attributes: map[string]schema.Attribute{
 			"id":                lookupString("The environment id (`env_...`)."),
 			"path":              lookupString("The environment path: its ancestors' names and its own joined by `/`, root first (`app/prod`). A root's path is its name."),
