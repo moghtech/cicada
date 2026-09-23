@@ -43,11 +43,22 @@ pub const WS_CLOSE_PROTOCOL_MISMATCH: u16 = 4001;
 pub const HELLO_THROTTLE: std::time::Duration =
   std::time::Duration::from_secs(5);
 
+/// How often Core pings every device websocket. A device treats the
+/// connection as dead after a silence timeout (default 50s) that
+/// must stay well above this: two missed pings, not a briefly
+/// delayed one. The device runtime's silence floor derives from it,
+/// so Core's pinger must use this value too.
+pub const PING_INTERVAL: std::time::Duration =
+  std::time::Duration::from_secs(20);
+
 /// Maximum size of a single websocket message (and of a single
 /// frame within it), applied by both ends, ie Core's upgrade config
 /// and the device's connector. Anything larger closes the
-/// connection, so a device never lets one oversized request kill
-/// the link. It refuses to send it in the first place.
+/// connection, so neither end sends one: a device refuses to send
+/// an oversized request in the first place, and Core answers a
+/// request whose response would exceed it with a `413` response in
+/// its place (the content is too large for the websocket transport,
+/// use the http one), so one oversized file never kills the link.
 ///
 /// Deliberately generous (the HTTP api caps bodies far lower); it
 /// is a backstop against a single frame exhausting memory, not a
@@ -170,16 +181,20 @@ pub struct WsKick {
 }
 
 /// A device mount declared in [WsHello]. References are the raw
-/// configured strings (id or name); Core resolves them.
+/// configured strings (a filesystem by id or name, an environment
+/// by id or path); Core resolves them.
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+  Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize,
+)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct MountInfo {
   /// The mounted filesystem (id or name), for filesystem mounts.
   pub filesystem: Option<String>,
-  /// The environments (id or name, in application order) the
-  /// mount interpolates with, or serves as an env file / secret
-  /// directory.
+  /// The environments (id or path, `app/prod`, in application
+  /// order) the mount interpolates with, or serves as an env file /
+  /// secret directory. Core subscribes the connection to their
+  /// ancestors' changes as well, since they inherit from them.
   #[serde(default)]
   pub environments: Vec<String>,
   /// How the mount serves its content.
@@ -193,7 +208,7 @@ pub struct MountInfo {
 /// The kind of a device mount.
 #[typeshare]
 #[derive(
-  Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize,
+  Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize,
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum MountKind {
@@ -212,6 +227,78 @@ pub enum MountKind {
   /// loaded as an env file (`filesystem` None, `mountpoint`
   /// `.env`). Nothing is written to disk.
   Loader,
+}
+
+/// The most mounts one [WsHello] declares. Core stores the
+/// declaration per connection and re-resolves the connection's
+/// event subscriptions from it (on connect, on every repeat Hello
+/// and periodically), so it stays small: Core caps every
+/// declaration it receives with [normalize_mounts]. What it cuts
+/// off gets no change events, so a device relying on them keeps
+/// its declaration within the caps itself.
+pub const MAX_DECLARED_MOUNTS: usize = 256;
+
+/// The most environments one declared [MountInfo] lists, see
+/// [MAX_DECLARED_MOUNTS] and [normalize_mount_environments].
+pub const MAX_MOUNT_ENVIRONMENTS: usize = 64;
+
+/// Deduplicates and caps a mount declaration, as Core does with
+/// every one it receives: each mount's environments go through
+/// [normalize_mount_environments], identical mounts collapse into
+/// one, and at most [MAX_DECLARED_MOUNTS] remain. The second value
+/// is whether anything was cut off (collapsed duplicates don't
+/// count), for the caller to warn about: a mount left out of the
+/// declaration still works, it just gets no pushed change events
+/// (the periodic reconcile sync still covers it) and is not listed
+/// on the device.
+///
+/// Linear in the declaration's size, whatever a peer sends.
+pub fn normalize_mounts(
+  mounts: Vec<MountInfo>,
+) -> (Vec<MountInfo>, bool) {
+  let mut truncated = false;
+  let mut seen = std::collections::HashSet::new();
+  let mut unique = Vec::new();
+  for mut mount in mounts {
+    truncated |= normalize_mount_environments(&mut mount);
+    if seen.contains(&mount) {
+      continue;
+    }
+    if unique.len() == MAX_DECLARED_MOUNTS {
+      truncated = true;
+      break;
+    }
+    seen.insert(mount.clone());
+    unique.push(mount);
+  }
+  (unique, truncated)
+}
+
+/// Deduplicates a mount's environments (each keeps its first
+/// occurrence, in order) and keeps at most
+/// [MAX_MOUNT_ENVIRONMENTS] of them, the part of [normalize_mounts]
+/// applying to one mount. Returns whether an environment was cut
+/// off (a collapsed duplicate does not count): Core subscribes the
+/// connection to none of their changes.
+pub fn normalize_mount_environments(mount: &mut MountInfo) -> bool {
+  let mut environments = Vec::with_capacity(
+    mount.environments.len().min(MAX_MOUNT_ENVIRONMENTS),
+  );
+  let mut seen = std::collections::HashSet::new();
+  let mut truncated = false;
+  for environment in std::mem::take(&mut mount.environments) {
+    if seen.contains(&environment) {
+      continue;
+    }
+    if environments.len() == MAX_MOUNT_ENVIRONMENTS {
+      truncated = true;
+      break;
+    }
+    seen.insert(environment.clone());
+    environments.push(environment);
+  }
+  mount.environments = environments;
+  truncated
 }
 
 /// An invalidation pushed to subscribed devices: something that
@@ -233,9 +320,12 @@ pub enum ChangeEvent {
   /// change-gated, so a spurious wake is cheap, and the ids are
   /// informational.
   EnvironmentsChanged { ids: Vec<EnvironmentId> },
-  /// A broad change (policies, groups) that can alter what the
-  /// device is permitted to see anywhere: treat every mount as
-  /// dirty.
+  /// Something that can change what any of the device's mounts
+  /// are served: a policy write that grants or revokes what the
+  /// device's mounts declare (Core sends it only to the devices
+  /// whose resolved interest changed), or a change Core could not
+  /// narrow down (it then errs on the side of resyncing). Treat
+  /// every mount as dirty.
   AllChanged,
 }
 
@@ -257,4 +347,83 @@ pub enum DeviceCommand {
   /// [AddDevicePublicKey]: crate::api::write::AddDevicePublicKey
   /// [RetireOtherDevicePublicKeys]: crate::api::write::RetireOtherDevicePublicKeys
   RotateKey {},
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn mount(mountpoint: &str, environments: &[&str]) -> MountInfo {
+    MountInfo {
+      filesystem: None,
+      environments: environments
+        .iter()
+        .map(|e| e.to_string())
+        .collect(),
+      kind: MountKind::EnvFile,
+      mountpoint: String::from(mountpoint),
+      rw: false,
+    }
+  }
+
+  /// Duplicates collapse without counting as a cut, the mount and
+  /// environment caps hold whatever arrives, and order is kept.
+  #[test]
+  fn normalize_mounts_dedupes_and_caps() {
+    let (mounts, truncated) = normalize_mounts(vec![
+      mount("/a", &["app/prod", "app", "app/prod"]),
+      mount("/b", &["shared"]),
+      mount("/a", &["app/prod", "app"]),
+    ]);
+    assert!(!truncated);
+    assert_eq!(
+      mounts,
+      [mount("/a", &["app/prod", "app"]), mount("/b", &["shared"])]
+    );
+
+    // Far over the mount cap, with every mount a duplicate but the
+    // first few hundred.
+    let many = (0..MAX_DECLARED_MOUNTS + 10)
+      .map(|i| mount(&format!("/m{i}"), &["env"]))
+      .chain(std::iter::repeat_n(mount("/m0", &["env"]), 10_000))
+      .collect();
+    let (mounts, truncated) = normalize_mounts(many);
+    assert!(truncated);
+    assert_eq!(mounts.len(), MAX_DECLARED_MOUNTS);
+    assert_eq!(mounts[0], mount("/m0", &["env"]));
+
+    // Exactly at the caps: nothing is cut.
+    let environments = (0..MAX_MOUNT_ENVIRONMENTS)
+      .map(|i| format!("env-{i}"))
+      .collect::<Vec<_>>();
+    let at_cap = MountInfo {
+      environments: environments.clone(),
+      ..mount("/cap", &[])
+    };
+    let (mounts, truncated) = normalize_mounts(vec![at_cap.clone()]);
+    assert!(!truncated);
+    assert_eq!(mounts, [at_cap]);
+
+    // One environment over: the first ones are kept.
+    let over = MountInfo {
+      environments: environments
+        .iter()
+        .cloned()
+        .chain([String::from("one-too-many")])
+        .collect(),
+      ..mount("/over", &[])
+    };
+    let (mounts, truncated) = normalize_mounts(vec![over.clone()]);
+    assert!(truncated);
+    assert_eq!(mounts[0].environments, environments);
+
+    // One mount on its own, the same way: duplicates collapse
+    // without counting as a cut, the cap does count.
+    let mut deduped = mount("/one", &["a", "b", "a"]);
+    assert!(!normalize_mount_environments(&mut deduped));
+    assert_eq!(deduped, mount("/one", &["a", "b"]));
+    let mut capped = over;
+    assert!(normalize_mount_environments(&mut capped));
+    assert_eq!(capped.environments, environments);
+  }
 }

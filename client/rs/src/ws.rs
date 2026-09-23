@@ -12,19 +12,17 @@
 
 use std::{
   collections::HashMap,
-  str::FromStr,
   sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
   },
-  time::{Duration, SystemTime, UNIX_EPOCH},
+  time::Duration,
 };
 
 use futures_util::{SinkExt as _, StreamExt as _};
-use http::{Method, StatusCode, Uri};
+use http::{Method, StatusCode};
 use mogh_error::anyhow::{self, Context as _, anyhow};
 use mogh_error::deserialize_error;
-use mogh_pki::one_way::OneWayNoiseHandshake;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -43,7 +41,9 @@ use crate::{
       WsWelcome,
     },
   },
-  pki_auth_prologue,
+  request::{
+    API_SIGNATURE_HEADER, API_TIMESTAMP_HEADER, API_TYPE_HEADER,
+  },
 };
 
 /// The message / frame size limit of the device websocket, applied
@@ -83,15 +83,16 @@ pub enum WsPush {
 
 #[derive(Debug, Clone)]
 pub struct WsConnectOptions {
-  /// Skip TLS certificate verification (`wss` only). The Noise
-  /// signature still authenticates Core's identity at the
-  /// application layer.
+  /// Skip TLS certificate verification (`wss` only). Testing
+  /// only: nothing else authenticates Core (the Noise signature
+  /// authenticates the device to Core, not Core to the device).
   pub insecure_skip_verify: bool,
   /// Abort the connection attempt after this long.
   pub connect_timeout: Duration,
   /// Treat the connection as dead after this long without any
-  /// inbound frame. Core pings every 20s; missing two pings means
-  /// the link is gone.
+  /// inbound frame. Core pings every
+  /// [PING_INTERVAL](crate::api::ws::PING_INTERVAL); missing two
+  /// pings means the link is gone.
   pub silence_timeout: Duration,
 }
 
@@ -215,29 +216,16 @@ impl CicadaClient {
   /// The signed upgrade request for `GET /ws`.
   fn ws_request(&self) -> anyhow::Result<http::Request<()>> {
     let url = ws_url(&self.address)?;
-    let timestamp = SystemTime::now()
-      .duration_since(UNIX_EPOCH)?
-      .as_millis() as i64;
-    let prologue = pki_auth_prologue(
-      &Method::GET,
-      // Safe unwrap, /ws is a valid Uri.
-      &Uri::from_str("/ws").unwrap(),
-      timestamp,
-    );
-    let mut handshake = OneWayNoiseHandshake::new_initiator(
-      &self.private_key,
-      &self.core_public_key,
-      prologue.as_bytes(),
-    )?;
-    let signature = handshake.generate_signature()?;
-
+    let (timestamp, signature) = self.sign(&Method::GET, "/ws")?;
     let mut request = url
       .into_client_request()
       .context("Invalid Core websocket url")?;
     let headers = request.headers_mut();
-    headers.insert("x-api-type", self.client_type.as_ref().parse()?);
-    headers.insert("x-api-signature", signature.parse()?);
-    headers.insert("x-api-timestamp", timestamp.to_string().parse()?);
+    headers
+      .insert(API_TYPE_HEADER, self.client_type.as_ref().parse()?);
+    headers.insert(API_SIGNATURE_HEADER, signature.parse()?);
+    headers
+      .insert(API_TIMESTAMP_HEADER, timestamp.to_string().parse()?);
     Ok(request)
   }
 }
@@ -484,7 +472,8 @@ async fn read_loop(
     let frame =
       tokio::time::timeout(silence_timeout, stream.next()).await;
     let message = match frame {
-      // Silence: the link is dead (Core pings every 20s).
+      // Silence: the link is dead (Core pings every
+      // PING_INTERVAL).
       Err(_) => {
         tracing::debug!(
           "No inbound ws frame within the silence timeout"
@@ -580,8 +569,9 @@ async fn write_loop(
 
 /// A rustls connector that skips certificate verification, for
 /// `core_tls_insecure_skip_verify` deployments (self-signed Core
-/// certificates). The Noise signature still pins Core's identity
-/// at the application layer.
+/// certificates). Testing only: with verification off Core is
+/// unauthenticated, as the Noise signature only proves the
+/// device's identity to Core.
 fn insecure_connector() -> tokio_tungstenite::Connector {
   #[derive(Debug)]
   struct NoVerify(Arc<rustls::crypto::CryptoProvider>);
@@ -669,6 +659,17 @@ mod tests {
       "wss://cicada.example.com/ws"
     );
     assert!(ws_url("localhost:7770").is_err());
+    // The client stores the address normalized, scheme lowercased:
+    // an uppercase scheme validates, so it must connect too.
+    assert_eq!(
+      ws_url(&crate::http_address("HTTPS://cicada.example.com"))
+        .unwrap(),
+      "wss://cicada.example.com/ws"
+    );
+    assert_eq!(
+      ws_url(&crate::http_address("WS://localhost:7770")).unwrap(),
+      "ws://localhost:7770/ws"
+    );
   }
 }
 

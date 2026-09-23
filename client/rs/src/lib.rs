@@ -184,23 +184,24 @@ impl<'a> CicadaClientBuilder<'a> {
   }
 }
 
-/// Normalizes a configured Core address for HTTP requests: a
-/// `ws(s)://` address (the websocket is the primary transport, so
-/// users may configure it that way) maps to `http(s)://`, an
-/// address without a scheme defaults to `https://`, and a
-/// trailing slash is dropped so path joins stay clean. The
-/// websocket url is derived from the result, so `https` there
-/// means `wss`.
+/// Normalizes a configured Core address for HTTP requests: the
+/// scheme is lowercased (`HTTPS://` is `https://`), a `ws(s)://`
+/// address (the websocket is the primary transport, so users may
+/// configure it that way) maps to `http(s)://`, an address without
+/// a scheme defaults to `https://`, and a trailing slash is dropped
+/// so path joins stay clean. The websocket url is derived from the
+/// result, so `https` there means `wss`.
 pub fn http_address(address: &str) -> String {
   let address = address.trim();
-  let address = if let Some(rest) = address.strip_prefix("wss://") {
-    format!("https://{rest}")
-  } else if let Some(rest) = address.strip_prefix("ws://") {
-    format!("http://{rest}")
-  } else if address.contains("://") {
-    address.to_string()
-  } else {
-    format!("https://{address}")
+  let address = match address.split_once("://") {
+    Some((scheme, rest)) => {
+      match scheme.to_ascii_lowercase().as_str() {
+        "wss" => format!("https://{rest}"),
+        "ws" => format!("http://{rest}"),
+        scheme => format!("{scheme}://{rest}"),
+      }
+    }
+    None => format!("https://{address}"),
   };
   address.trim_end_matches('/').to_string()
 }
@@ -244,6 +245,12 @@ mod tests {
       ("localhost:9120/", "https://localhost:9120"),
       ("[::1]:9120", "https://[::1]:9120"),
       ("ftp://x", "ftp://x"),
+      // Schemes are case-insensitive: normalized once, here, so
+      // the websocket url derived from the result connects too.
+      ("HTTPS://c.example.com", "https://c.example.com"),
+      ("Http://localhost:9120", "http://localhost:9120"),
+      ("WSS://c.example.com/", "https://c.example.com"),
+      ("WS://localhost:9120", "http://localhost:9120"),
     ] {
       assert_eq!(http_address(input), expected, "{input}");
     }

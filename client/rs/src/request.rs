@@ -24,7 +24,47 @@ type ReqwestRequestBuilder = reqwest::RequestBuilder;
 #[cfg(feature = "blocking")]
 type ReqwestRequestBuilder = reqwest::blocking::RequestBuilder;
 
+/// The header carrying a signed request's [ClientType](crate::entities::ClientType).
+pub(crate) const API_TYPE_HEADER: &str = "x-api-type";
+/// The header carrying a signed request's Noise signature.
+pub(crate) const API_SIGNATURE_HEADER: &str = "x-api-signature";
+/// The header carrying the timestamp (unix millis) the signature's
+/// prologue covers.
+pub(crate) const API_TIMESTAMP_HEADER: &str = "x-api-timestamp";
+
 impl CicadaClient {
+  /// Signs a request to `path` with `method`, the scheme every
+  /// authenticated request shares (http `/read` / `/write` and the
+  /// websocket upgrade): a Noise signature over the
+  /// [prologue](crate::pki_auth_prologue) of method, path and the
+  /// current timestamp. Returns `(timestamp, signature)`, for the
+  /// [API_TIMESTAMP_HEADER] and [API_SIGNATURE_HEADER] headers
+  /// (with the client type in [API_TYPE_HEADER]).
+  pub(crate) fn sign(
+    &self,
+    method: &Method,
+    path: &str,
+  ) -> anyhow::Result<(i64, String)> {
+    let timestamp = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .context("Failed to get system timestamp, which is required for request signature")?
+      .as_millis() as i64;
+
+    let prologue =
+      pki_auth_prologue(method, &Uri::from_str(path)?, timestamp);
+
+    let signature = OneWayNoiseHandshake::new_initiator(
+      &self.private_key,
+      &self.core_public_key,
+      prologue.as_bytes(),
+    )
+    .context("Failed to generate request handshake")?
+    .generate_signature()
+    .context("Failed to generate request signature")?;
+
+    Ok((timestamp, signature))
+  }
+
   #[cfg(not(feature = "blocking"))]
   pub async fn auth_login<T>(
     &self,
@@ -228,32 +268,14 @@ impl CicadaClient {
     endpoint: &str,
     body: &B,
   ) -> anyhow::Result<ReqwestRequestBuilder> {
-    let timestamp = SystemTime::now()
-      .duration_since(UNIX_EPOCH)
-      .context("Failed to get system timestamp, which is required for request signature")?
-      .as_millis() as i64;
-
-    let prologue = pki_auth_prologue(
-      &Method::POST,
-      &Uri::from_str(endpoint)?,
-      timestamp,
-    );
-
-    let signature = OneWayNoiseHandshake::new_initiator(
-      &self.private_key,
-      &self.core_public_key,
-      prologue.as_bytes(),
-    )
-    .context("Failed to generate request handshake")?
-    .generate_signature()
-    .context("Failed to generate request signature")?;
-
+    let (timestamp, signature) =
+      self.sign(&Method::POST, endpoint)?;
     let request = self
       .reqwest
       .post(format!("{}{endpoint}", self.address))
-      .header("x-api-type", self.client_type.as_ref())
-      .header("x-api-signature", signature)
-      .header("x-api-timestamp", timestamp)
+      .header(API_TYPE_HEADER, self.client_type.as_ref())
+      .header(API_SIGNATURE_HEADER, signature)
+      .header(API_TIMESTAMP_HEADER, timestamp)
       .header("content-type", "application/json");
     // The current span's trace context, when this process exports
     // traces (see mogh_logger's trace context helpers): Core joins
@@ -294,8 +316,8 @@ impl CicadaClient {
     json_response(res)
   }
 
-  /// Get client state based on
-  /// authenticated call to [api::read::GetVersion].
+  /// Get client state based on an authenticated call to
+  /// [GetVersion](crate::api::read::GetVersion).
   #[cfg(not(feature = "blocking"))]
   pub async fn get_client_state(&self) -> crate::CicadaClientState {
     let req = match self.signed_post("/read", &version_request()) {
@@ -329,8 +351,8 @@ impl CicadaClient {
     }
   }
 
-  /// Get client state based on
-  /// authenticated call to [api::read::GetVersion].
+  /// Get client state based on an authenticated call to
+  /// [GetVersion](crate::api::read::GetVersion).
   #[cfg(feature = "blocking")]
   pub fn get_client_state(&self) -> crate::CicadaClientState {
     let req = match self.signed_post("/read", &version_request()) {
@@ -574,6 +596,74 @@ fn json_response<R: DeserializeOwned>(
     match res.text() {
       Ok(res) => Err(deserialize_error(res).context(status)),
       Err(e) => Err(anyhow!("{e:?}").context(status)),
+    }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use mogh_pki::{
+    EncodedKeyPair, Pkcs8PrivateKey, PkiKind, SpkiPublicKey,
+  };
+
+  use super::*;
+  use crate::entities::ClientType;
+
+  /// The one signing scheme every authenticated request shares
+  /// verifies the way Core's auth does: as this device, and over
+  /// exactly the method, path and timestamp it was made for.
+  #[test]
+  fn signatures_verify_over_their_prologue() {
+    let device = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+    let core = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+    let client = CicadaClient {
+      reqwest: Default::default(),
+      address: String::from("http://localhost:9120"),
+      auth_address: String::from("http://localhost:9120/auth"),
+      client_type: ClientType::Device,
+      private_key: Pkcs8PrivateKey::maybe_raw_bytes(
+        device.private.as_str(),
+      )
+      .unwrap(),
+      core_public_key: SpkiPublicKey::maybe_pem_to_raw_bytes(
+        core.public.as_str(),
+      )
+      .unwrap(),
+    };
+    let core_private =
+      Pkcs8PrivateKey::maybe_raw_bytes(core.private.as_str())
+        .unwrap();
+    let verify = |method: &Method,
+                  path: &str,
+                  timestamp: i64,
+                  signature: &str| {
+      let prologue = pki_auth_prologue(
+        method,
+        &Uri::from_str(path).unwrap(),
+        timestamp,
+      );
+      OneWayNoiseHandshake::new_responder(
+        &core_private,
+        prologue.as_bytes(),
+      )
+      .unwrap()
+      .validate_signature(signature)
+    };
+    for (method, path) in
+      [(Method::POST, "/read"), (Method::GET, "/ws")]
+    {
+      let (timestamp, signature) =
+        client.sign(&method, path).unwrap();
+      let signer =
+        verify(&method, path, timestamp, &signature).unwrap();
+      assert_eq!(signer.as_str(), device.public.as_str());
+      // Another path, or another timestamp, does not verify.
+      assert!(
+        verify(&method, "/write", timestamp, &signature).is_err()
+      );
+      assert!(
+        verify(&method, path, timestamp + 1, &signature).is_err()
+      );
     }
   }
 }

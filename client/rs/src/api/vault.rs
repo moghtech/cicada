@@ -1,10 +1,12 @@
 //! OpenAPI documentation for Core's Vault / OpenBao compatible
-//! API, following the empty stub pattern of the [read](super::read)
-//! / [write](super::write) apis: each endpoint is an empty fn
-//! carrying a `#[utoipa::path]` annotation, gathered by [VaultApi]
-//! and nested under `/vault/v1` by
-//! [CicadaApi](crate::openapi::CicadaApi). Paths here are relative
-//! to that prefix.
+//! API, following the empty stub pattern of the
+//! [read](crate::api::read) / [write](mod@crate::api::write)
+//! apis: each endpoint is an empty fn carrying a
+//! `#[utoipa::path]` annotation, gathered by
+//! [CicadaVaultApi](crate::api::vault::CicadaVaultApi) and
+//! nested under `/vault/v1` by
+//! [CicadaApi](crate::openapi::CicadaApi). Paths here are
+//! relative to that prefix.
 //!
 //! These are documentation shapes only — the Vault dialect
 //! (response envelopes, `{"errors": []}`) is served by Core for
@@ -23,6 +25,7 @@ use utoipa::{OpenApi, ToSchema};
   sys_internal_ui_mounts,
   // AUTH
   approle_login,
+  jwt_login,
   token_lookup_self,
   token_renew_self,
   token_revoke_self,
@@ -65,14 +68,16 @@ pub struct VaultEnvelope {
 /// The `auth` block of login / renew responses.
 #[derive(Serialize, ToSchema)]
 pub struct VaultAuth {
-  /// The short lived `T_.._T` token, presented as `X-Vault-Token`
-  /// on subsequent requests.
+  /// The token presented as `X-Vault-Token` on subsequent
+  /// requests: the short lived `T_.._T` token of an AppRole login,
+  /// or the Cicada session token of a JWT login.
   pub client_token: String,
   pub policies: Vec<String>,
   /// Seconds until the token expires.
   pub lease_duration: i64,
   pub renewable: bool,
-  /// The cicada user id behind the api key.
+  /// The cicada user id behind the token: the api key's user, or
+  /// the session's.
   pub entity_id: String,
   pub token_type: String,
   pub orphan: bool,
@@ -108,6 +113,20 @@ pub struct ApproleLoginBody {
   pub role_id: String,
   /// The api key secret (`S_.._S`).
   pub secret_id: String,
+}
+
+/// JWT login body: a platform or provider token to exchange.
+#[derive(Serialize, ToSchema)]
+pub struct JwtLoginBody {
+  /// The token of a trusted issuer (a CI job's or Kubernetes
+  /// service account's platform token) or of a login provider with
+  /// token exchange enabled (a user's ID token).
+  pub jwt: String,
+  /// Optional: the workload identity rule, or for a user's token
+  /// the login provider, to log in through (by name or id). Given,
+  /// that one alone is evaluated; omitted, the rules and providers
+  /// are matched from the token itself.
+  pub role: Option<String>,
 }
 
 /// Version list body for delete / undelete / destroy. The Vault
@@ -169,7 +188,7 @@ pub fn sys_leader() {}
   description = "Mount discovery: `vault kv` subcommands call this to learn the mount is KV v2 before building `data/` / `metadata/` paths. Only the virtual `secret` mount exists.",
   params(
     ("path" = String, Path, description = "The KV location being probed, starting with the mount (`secret/...`)"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 200, description = "The mount: `type` kv, `options.version` \"2\"", body = VaultEnvelope),
@@ -196,12 +215,27 @@ pub fn sys_internal_ui_mounts() {}
 pub fn approle_login() {}
 
 #[utoipa::path(
+  post,
+  path = "/auth/jwt/login",
+  tag = TAG,
+  description = "Vault's JWT auth method: exchange the token of a trusted issuer (workload identity: a CI job, a Kubernetes service account) or of a login provider with token exchange for a Cicada session token, returned in `auth.client_token` and presented as `X-Vault-Token`. The RFC 8693 exchange of `POST /auth/token`, in the Vault dialect (PUT is also accepted). The session token is neither renewable nor revocable: it lives for the rule's (or the session's) ttl, reported as `lease_duration`, and a workload exchanges its next platform token when it needs a new one.",
+  request_body(content = JwtLoginBody),
+  responses(
+    (status = 200, description = "The session token in `auth.client_token`", body = VaultEnvelope),
+    (status = 400, description = "Invalid token, or a role the token does not qualify for", body = VaultErrors),
+    (status = 429, description = "Too many failed attempts from this ip", body = VaultErrors),
+    (status = 503, description = "The issuer's keys are unreachable", body = VaultErrors),
+  ),
+)]
+pub fn jwt_login() {}
+
+#[utoipa::path(
   get,
   path = "/auth/token/lookup-self",
   tag = TAG,
-  description = "The presented token's properties. Leased tokens report their real ttl / expire time; static api key credentials report a non-expiring token. Used by clients to validate credentials on startup.",
+  description = "The presented token's properties. Leased tokens and session tokens report their real ttl / expire time; static api key credentials report a non-expiring token. Used by clients to validate credentials on startup.",
   params(
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 200, description = "The token properties", body = VaultEnvelope),
@@ -214,14 +248,14 @@ pub fn token_lookup_self() {}
   post,
   path = "/auth/token/renew-self",
   tag = TAG,
-  description = "Extend the presented token's lease (default 1 hour when no increment given), capped at its hard max — after which the client re-authenticates through AppRole login. Static api key credentials have no lease and are refused.",
+  description = "Extend the presented token's lease (default 1 hour when no increment given), capped at its hard max — after which the client re-authenticates through AppRole login. Static api key credentials have no lease and are refused, and so are session tokens (JWT login), which live for their ttl.",
   request_body(content = RenewSelfBody),
   params(
     ("X-Vault-Token" = String, Header, description = "The AppRole token to renew"),
   ),
   responses(
     (status = 200, description = "The extended lease in `auth.lease_duration`", body = VaultEnvelope),
-    (status = 400, description = "Not a renewable (leased) token", body = VaultErrors),
+    (status = 400, description = "Not a renewable (leased) token: static api key credentials, or a session token", body = VaultErrors),
   ),
 )]
 pub fn token_renew_self() {}
@@ -230,13 +264,13 @@ pub fn token_renew_self() {}
   post,
   path = "/auth/token/revoke-self",
   tag = TAG,
-  description = "Revoke the presented token: it stops authenticating immediately.",
+  description = "Revoke the presented AppRole token: it stops authenticating immediately. Static api key credentials and session tokens (JWT login) have no lease to revoke and are refused.",
   params(
     ("X-Vault-Token" = String, Header, description = "The AppRole token to revoke"),
   ),
   responses(
     (status = 204, description = "Revoked"),
-    (status = 400, description = "Not a leased token", body = VaultErrors),
+    (status = 400, description = "Not a leased token: static api key credentials, or a session token", body = VaultErrors),
   ),
 )]
 pub fn token_revoke_self() {}
@@ -249,11 +283,11 @@ pub fn token_revoke_self() {}
   get,
   path = "/secret/data/{path}",
   tag = TAG,
-  description = "Read a secret. `<environment>/<name>` returns the secret's value under the `value` field; `<environment>` alone is the read only Map mode view — every secret in the environment as one name -> value map. Old versions of archived (soft deleted) secrets stay readable.",
+  description = "Read a secret. `<environment>` is the environment's path (`app/prod`), and reads see its effective secrets: `<environment>/<name>` returns the value of the secret under the `value` field, its own or inherited from the nearest ancestor holding the name; `<environment>` alone is the read only Map mode view — every secret the environment sees, its ancestors' included (the nearest wins), as one name -> value map. Old versions of archived (soft deleted) secrets stay readable.",
   params(
-    ("path" = String, Path, description = "`<environment>` or `<environment>/<name>` (the name may contain `/`)"),
+    ("path" = String, Path, description = "`<environment>` or `<environment>/<name>`: the longest leading part that is an environment's path (`app/prod`) the client can read is the environment, the rest the name (which may contain `/`)"),
     ("version" = Option<i32>, Query, description = "Read this version of the secret's checkpoint chain instead of the current value"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 200, description = "`data.data` holds the value(s), `data.metadata` the version", body = VaultEnvelope),
@@ -271,7 +305,7 @@ pub fn read_kv_secret() {}
   request_body(content = KvWriteBody),
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 200, description = "The created version's metadata", body = VaultEnvelope),
@@ -288,7 +322,7 @@ pub fn write_kv_secret() {}
   description = "Soft delete: archives the secret (cicada archive-before-delete). Old versions stay readable and `undelete/` restores it.",
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 204, description = "Archived"),
@@ -301,11 +335,11 @@ pub fn delete_kv_secret() {}
   get,
   path = "/secret/metadata/{path}",
   tag = TAG,
-  description = "Secret metadata: the full version map of the checkpoint chain (`?list=true`, or the LIST method, instead lists the names under the path, folded at `/` like Vault folders).",
+  description = "Secret metadata: the full version map of the checkpoint chain. `?list=true`, or the LIST method, instead lists what is under the path: the environment's child environments the client can read, as folders, and its own secret names, folded at `/` like Vault folders (inherited names are not listed). An environment the client cannot read lists only the folders leading down to the environments it is granted beneath it.",
   params(
     ("path" = String, Path, description = "`<environment>/<name>` (or `<environment>` for LIST)"),
     ("list" = Option<bool>, Query, description = "`true` lists child names instead of reading metadata"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 200, description = "`data.versions`, `data.current_version` — or `data.keys` for LIST", body = VaultEnvelope),
@@ -318,13 +352,13 @@ pub fn read_kv_metadata() {}
   get,
   path = "/secret/metadata",
   tag = TAG,
-  description = "LIST on the mount root (`?list=true` or the LIST method): the environments, as folders, the client can read.",
+  description = "LIST on the mount root (`?list=true` or the LIST method): the root environments, as folders, the client can read or has a granted environment beneath.",
   params(
     ("list" = Option<bool>, Query, description = "Must be `true` (or use the LIST method)"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
-    (status = 200, description = "`data.keys` holds `<environment>/` entries", body = VaultEnvelope),
+    (status = 200, description = "`data.keys` holds `<root environment>/` entries", body = VaultEnvelope),
     (status = 404, description = "No readable environments (empty `errors`)", body = VaultErrors),
   ),
 )]
@@ -337,7 +371,7 @@ pub fn list_kv_environments() {}
   description = "Full removal, honoring cicada's two stage delete: archives an active secret, permanently removes an already archived one (with its version history) — so completing the removal takes a second call.",
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 204, description = "Archived, or permanently removed"),
@@ -354,7 +388,7 @@ pub fn delete_kv_metadata() {}
   request_body(content = KvVersionsBody),
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 204, description = "Archived"),
@@ -371,7 +405,7 @@ pub fn delete_kv_versions() {}
   request_body(content = KvVersionsBody),
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 204, description = "Restored"),
@@ -389,7 +423,7 @@ pub fn undelete_kv_secret() {}
   request_body(content = KvVersionsBody),
   params(
     ("path" = String, Path, description = "`<environment>/<name>`"),
-    ("X-Vault-Token" = String, Header, description = "AppRole token, or api key as `<key>:<secret>`"),
+    ("X-Vault-Token" = String, Header, description = "An AppRole login token, a Cicada session token (from a JWT login, `POST /auth/token` or the UI), or an api key as `<key>:<secret>`"),
   ),
   responses(
     (status = 204, description = "Versions destroyed"),
