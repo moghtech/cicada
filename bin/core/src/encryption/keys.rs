@@ -29,7 +29,11 @@ use super::key_provider::{
 
 /// Convert an [EncryptionKeyRecord] to the non-sensitive
 /// [EncryptionKeyEntity], with `initialized` status from the
-/// loaded key map.
+/// loaded key map. `self_loading` needs the database and is left
+/// false: [encryption_key_entity] / [encryption_key_entities] (or
+/// [set_self_loading]) fill it in, which every response of an
+/// active key goes through. False is right as is for an archived
+/// key, which never loads.
 pub fn convert_encryption_key(
   key: EncryptionKeyRecord,
 ) -> EncryptionKeyEntity {
@@ -49,11 +53,70 @@ pub fn convert_encryption_key(
     provider: key.provider,
     key_id: key.key_id,
     default: key.default,
+    app: key.app,
+    unrotated_app_secrets: 0,
+    self_loading: false,
     archived: key.archived,
     created_at: key.created_at,
     updated_at: key.updated_at,
     initialized: Some(initialized),
   }
+}
+
+/// Fills in `self_loading` (whether the key loads by itself after
+/// a restart, `encryption_key_self_loading` in the schema) on the
+/// entities, with one query. Not secret: it survives
+/// [EncryptionKeyEntity::redact_config].
+pub async fn set_self_loading(
+  entities: &mut [EncryptionKeyEntity],
+) -> mogh_error::Result<()> {
+  let ids = entities
+    .iter()
+    .map(|key| key.id.clone())
+    .collect::<Vec<_>>();
+  let self_loading =
+    query::encryption_key::self_loading_encryption_keys(&ids).await?;
+  for entity in entities {
+    entity.self_loading = crate::db::sql::id_uuid(&entity.id)
+      .is_ok_and(|id| self_loading.contains(&id));
+  }
+  Ok(())
+}
+
+/// [convert_encryption_key] plus what needs the database:
+/// `self_loading`, and the app key's health: on the key holding the
+/// app flag, `unrotated_app_secrets` counts the app secrets still
+/// resting under another key (0 on every other key).
+pub async fn encryption_key_entity(
+  key: EncryptionKeyRecord,
+) -> mogh_error::Result<EncryptionKeyEntity> {
+  let mut entity = convert_encryption_key(key);
+  set_self_loading(std::slice::from_mut(&mut entity)).await?;
+  if entity.app {
+    entity.unrotated_app_secrets =
+      query::encryption_key::count_unrotated_app_secrets(&entity.id)
+        .await?;
+  }
+  Ok(entity)
+}
+
+/// [encryption_key_entity] over a listing: one `self_loading`
+/// query, and one count, for the app key (at most one key holds
+/// the flag).
+pub async fn encryption_key_entities(
+  keys: Vec<EncryptionKeyRecord>,
+) -> mogh_error::Result<Vec<EncryptionKeyEntity>> {
+  let mut entities = keys
+    .into_iter()
+    .map(convert_encryption_key)
+    .collect::<Vec<_>>();
+  set_self_loading(&mut entities).await?;
+  if let Some(app) = entities.iter_mut().find(|key| key.app) {
+    app.unrotated_app_secrets =
+      query::encryption_key::count_unrotated_app_secrets(&app.id)
+        .await?;
+  }
+  Ok(entities)
 }
 
 /// The uninitialized-key message. [super::decrypt_data] matches it
@@ -64,8 +127,8 @@ pub fn convert_encryption_key(
 pub const KEY_NOT_INITIALIZED: &str =
   "Encryption key not initialized";
 
-/// Whether a key load error means the key (or the Memory key
-/// bootstrapping its provider) awaits initialization.
+/// Whether a key load error means the key (or the Memory key at
+/// the end of its provider chain) awaits initialization.
 pub fn is_not_initialized(e: &mogh_error::Error) -> bool {
   e.error
     .chain()
@@ -270,8 +333,8 @@ impl EncryptionKeys {
       }
       Err(e) => {
         // A remote load that failed for real (not one waiting on
-        // its provider's Memory bootstrap key) is not retried for
-        // FAILURE_TTL.
+        // a Memory key at the end of its provider chain) is not
+        // retried for FAILURE_TTL.
         if encryption_key.kind.is_external()
           && !is_not_initialized(&e)
         {
@@ -452,10 +515,12 @@ pub async fn initialize_encryption_keys() {
     }
   };
   // Local kinds load first: External keys reach their KMS through
-  // a key provider whose inline credential decrypts under a local
-  // bootstrap key. An External key whose provider is bootstrapped
-  // by a Memory key stays unloadable (and warns) until the Memory
-  // key is initialized; it retries on use.
+  // a key provider whose inline credential decrypts under a
+  // bootstrap key. An External bootstrap key (a chain of
+  // providers) loads lazily inside the load of the key it
+  // bootstraps, deduped by the per-key load lock. An External key
+  // whose chain ends at a Memory key stays unloadable (and warns)
+  // until the Memory key is initialized; it retries on use.
   let (local, external): (Vec<_>, Vec<_>) = keys
     .into_iter()
     .filter(|key| !matches!(key.kind, EncryptionKeyKind::Memory))

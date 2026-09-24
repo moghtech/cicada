@@ -7,7 +7,10 @@ use crate::{
     pool, query,
     sql::{Page, Sort},
   },
-  encryption::convert_encryption_key,
+  encryption::{
+    convert_encryption_key, encryption_key_entities,
+    encryption_key_entity, set_self_loading,
+  },
 };
 
 impl Resolve<ReadArgs> for ListArchivedEncryptionKeys {
@@ -22,6 +25,7 @@ impl Resolve<ReadArgs> for ListArchivedEncryptionKeys {
     )
     .await?
     .into_iter()
+    // Archived keys never load: `self_loading` stays false.
     .map(convert_encryption_key)
     .collect();
     Ok(keys)
@@ -35,22 +39,28 @@ impl Resolve<ReadArgs> for ListEncryptionKeys {
   ) -> Result<Self::Response, Self::Error> {
     client.users_only()?;
     let redact = !client.is_admin_user();
-    let keys = query::encryption_key::list_all_encryption_keys(
+    let records = query::encryption_key::list_all_encryption_keys(
       &self.terms,
       Page::api(self.limit, self.page),
       Sort::api(self.sort_by, self.sort_desc),
       self.provider.as_ref(),
     )
-    .await?
-    .into_iter()
-    .map(|key| {
-      let mut key = convert_encryption_key(key);
-      if redact {
-        key.redact_config();
-      }
-      key
-    })
-    .collect();
+    .await?;
+    let keys = if redact {
+      let mut keys = records
+        .into_iter()
+        .map(|key| {
+          let mut key = convert_encryption_key(key);
+          key.redact_config();
+          key
+        })
+        .collect::<Vec<_>>();
+      // Not secret: the Memory warnings need it.
+      set_self_loading(&mut keys).await?;
+      keys
+    } else {
+      encryption_key_entities(records).await?
+    };
     Ok(keys)
   }
 }
@@ -65,11 +75,13 @@ impl Resolve<ReadArgs> for GetEncryptionKey {
     client.users_only()?;
     let key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
-    let mut key = convert_encryption_key(key);
     if !client.is_admin_user() {
+      let mut key = convert_encryption_key(key);
       key.redact_config();
+      set_self_loading(std::slice::from_mut(&mut key)).await?;
+      return Ok(key);
     }
-    Ok(key)
+    encryption_key_entity(key).await
   }
 }
 

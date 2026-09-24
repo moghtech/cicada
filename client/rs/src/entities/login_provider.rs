@@ -22,11 +22,11 @@ use crate::entities::{
 /// `github_oauth`, `google_oauth`), which are never stored and do
 /// not appear here.
 ///
-/// The client secret is stored like every other provider
-/// credential: envelope encrypted under an encryption key (the
-/// instance default key when the provider is created), write-only
-/// over the api. Move it to another key with
-/// [UpdateLoginProviderEncryptionKey](crate::api::write::UpdateLoginProviderEncryptionKey).
+/// The client secret is envelope encrypted under the **app key**,
+/// write-only over the api. It is an app secret: it follows the app
+/// key (choosing another app key moves every client secret onto
+/// it), so it has no per-provider key choice. See
+/// [UpdateEncryptionKey](crate::api::write::UpdateEncryptionKey).
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -68,7 +68,9 @@ pub struct LoginProviderRecord {
   /// Whether a client secret is stored (encrypted) on the
   /// database. The secret itself is write-only and never returned.
   pub secret_set: bool,
-  /// The encryption key the client secret is encrypted under.
+  /// The encryption key the client secret is encrypted under: the
+  /// app key, unless a move onto the current app key has not
+  /// finished yet (see `unrotated_app_secrets` on the app key).
   /// Null when the provider has no client secret.
   pub encryption_key: Option<EncryptionKeyId>,
   /// Created at as ISO8601 timestamp.

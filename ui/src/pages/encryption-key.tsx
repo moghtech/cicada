@@ -17,7 +17,7 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { Badge, Group, Stack, Text } from "@mantine/core";
+import { Alert, Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
@@ -48,7 +48,11 @@ export default function EncryptionKeyPage() {
     encryptionKey: string;
   };
 
-  const isAdmin = useUser().data?.admin ?? false;
+  const user = useUser().data;
+  const isAdmin = user?.admin ?? false;
+  // Only super admins choose or move the app key: the secrets
+  // under it decide who can log in.
+  const superAdmin = user?.super_admin ?? false;
 
   const inv = useInvalidate();
   const nav = useNavigate();
@@ -91,11 +95,21 @@ export default function EncryptionKeyPage() {
 
   const { mutateAsync: updateEncryptionKey } = useWrite("UpdateEncryptionKey", {
     onSuccess: () => {
-      inv(["ListEncryptionKeys"], ["GetEncryptionKey"]);
       notifications.show({
         message: "Saved changes to encryption key.",
         color: "green",
       });
+    },
+    // Settled, not only succeeded: setting the app flag commits it
+    // before the app secrets move, so a move that fails part way
+    // still changed the key (and moved some secrets).
+    onSettled: () => {
+      inv(
+        ["ListEncryptionKeys"],
+        ["GetEncryptionKey"],
+        ["GetEncryptionKeyUsage"],
+        ["ListLoginProviders"],
+      );
     },
   });
 
@@ -141,6 +155,11 @@ export default function EncryptionKeyPage() {
   });
 
   const manageable = !!encryptionKey && kindInitializable(encryptionKey.kind);
+  const unrotatedApp = Number(encryptionKey?.unrotated_app_secrets ?? 0);
+  // Uninitializing the app key takes a super admin: it leaves TOTP
+  // (recovery codes aside) and every stored login provider unusable
+  // for everyone until it loads again.
+  const uninitLocked = !!encryptionKey?.app && !superAdmin;
 
   return (
     <PageGuard
@@ -162,7 +181,11 @@ export default function EncryptionKeyPage() {
             }
             icon={ICONS.EncryptionKey}
             intent={
-              !archived && encryptionKey.initialized ? "Good" : "Critical"
+              archived || !encryptionKey.initialized
+                ? "Critical"
+                : unrotatedApp > 0
+                  ? "Warning"
+                  : "Good"
             }
             onRename={
               isAdmin && !archived
@@ -189,14 +212,27 @@ export default function EncryptionKeyPage() {
                   // Archiving waits only on active items (usage
                   // lists archived ones too); the purge of an
                   // archived key on anything still referencing it.
+                  // Archiving the app key takes a super admin.
                   disabled={
-                    usage ? (archived ? total > 0 : usage.in_use) : true
+                    usage
+                      ? archived
+                        ? total > 0
+                        : usage.in_use || (!!encryptionKey.app && !superAdmin)
+                      : true
                   }
                   iconOnly
                 />
               )
             }
           />
+
+          {!archived && encryptionKey.app && unrotatedApp > 0 && (
+            <UnfinishedAppMove
+              encryptionKey={encryptionKey}
+              unrotated={unrotatedApp}
+              superAdmin={superAdmin}
+            />
+          )}
 
           <Section
             title="Details"
@@ -209,6 +245,11 @@ export default function EncryptionKeyPage() {
                 {encryptionKey.default && !archived && (
                   <Badge color="Good" variant="light">
                     Default
+                  </Badge>
+                )}
+                {encryptionKey.app && !archived && (
+                  <Badge color="Good" variant="light">
+                    App
                   </Badge>
                 )}
                 {isAdmin &&
@@ -224,6 +265,7 @@ export default function EncryptionKeyPage() {
                         icon={<ICONS.Clear size="1rem" />}
                         onClick={() => uninit({ id: encryptionKey.id })}
                         loading={uninitPending}
+                        disabled={uninitLocked}
                         confirmProps={{ variant: "filled", color: "red" }}
                       >
                         Uninitialize
@@ -233,6 +275,15 @@ export default function EncryptionKeyPage() {
                     ))
                   ))}
               </InfoRow>
+              {isAdmin &&
+                !archived &&
+                manageable &&
+                encryptionKey.initialized &&
+                uninitLocked && (
+                  <Text size="sm" c="dimmed">
+                    This is the app key: uninitializing it takes a super admin.
+                  </Text>
+                )}
               <EncryptionKeyKindInfo
                 encryptionKey={encryptionKey}
                 providerKind={providerKind}
@@ -245,12 +296,29 @@ export default function EncryptionKeyPage() {
                   />
                 </InfoRow>
               )}
+              {external && !archived && !loadsByItself(encryptionKey) && (
+                <InfoRow label="Loads by Itself" align="center">
+                  <Badge color="Warning" variant="light">
+                    No
+                  </Badge>
+                  <Text size="sm" c="dimmed">
+                    Its provider chain ends at a Memory key (or runs through an
+                    archived one): after a restart it waits for that key.
+                  </Text>
+                </InfoRow>
+              )}
               <TimestampRows record={encryptionKey} />
             </Stack>
           </Section>
 
           {isAdmin && !archived && usage && (
-            <BulkMove encryptionKey={encryptionKey} inUse={total > 0} />
+            <BulkMove
+              encryptionKey={encryptionKey}
+              inUse={total > 0}
+              totpUsers={usage.users.length}
+              loginProviders={usage.login_providers.length}
+              superAdmin={superAdmin}
+            />
           )}
 
           <EncryptionKeyConfig
@@ -259,6 +327,7 @@ export default function EncryptionKeyPage() {
             update={update}
             setUpdate={setUpdate}
             disabled={!isAdmin || archived}
+            superAdmin={superAdmin}
             onSave={() =>
               updateEncryptionKey({ id: encryptionKey.id, ...update })
             }
@@ -275,8 +344,9 @@ export default function EncryptionKeyPage() {
   );
 }
 
-/** The editable settings: the default flag, the cipher, and the
- * kind specific location (Disk key file, External key provider).
+/** The editable settings: the default and app flags, the cipher,
+ * and the kind specific location (Disk key file, External key
+ * provider).
  * Only edited fields land in `update`, so the draft is a valid
  * UpdateEncryptionKey body as is. */
 function EncryptionKeyConfig({
@@ -285,6 +355,7 @@ function EncryptionKeyConfig({
   update,
   setUpdate,
   disabled,
+  superAdmin,
   onSave,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
@@ -296,14 +367,19 @@ function EncryptionKeyConfig({
     React.SetStateAction<Partial<Types.EncryptionKeyEntity>>
   >;
   disabled: boolean;
+  /** Only a super admin changes the app flag. */
+  superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
   const disk = encryptionKey.kind === Types.EncryptionKeyKind.Disk;
   const external = encryptionKey.kind === Types.EncryptionKeyKind.External;
+  const memory = encryptionKey.kind === Types.EncryptionKeyKind.Memory;
+  const selfLoading = loadsByItself(encryptionKey);
   const providerLabel = providerKind && kindLabel(providerKind);
   const original: Types.EncryptionKeyEntity = {
     ...encryptionKey,
     path: encryptionKey.path ?? "",
+    app: encryptionKey.app ?? false,
   };
   return (
     <Config
@@ -325,6 +401,16 @@ function EncryptionKeyConfig({
                 label: "Default Key",
                 description:
                   "Used for newly encrypted data when no key is picked. Turning it on takes the flag off the current default key; off goes back to the most recently created key.",
+              },
+              app: {
+                label: "App Key",
+                type: "boolean",
+                description: `App secrets are the secrets a login reads: users' TOTP secrets and stored login providers' client secrets. They all rest under the app key: turning it on takes the flag off the current app key and moves every app secret onto this one (an uninitialized key must be initialized first). Off moves nothing; new app secrets then go under the default key if it loads by itself after a restart (no Memory or archived key on its provider chain), else the most recently created key which does. Super admin only.${
+                  selfLoading
+                    ? ""
+                    : ` This key ${NOT_SELF_LOADING}. ${restartConsequence("it", memory)} Keep a login which needs no key: a password, an api key or a login provider from the Core config.`
+                }`,
+                disabled: !superAdmin,
               },
             },
           },
@@ -590,16 +676,213 @@ function EncryptionKeyUsage({
   );
 }
 
+/** On the app key: app secrets a move onto it left under their
+ * previous keys (a set of the app flag that failed part way).
+ * Setting the flag again moves the remainder. */
+function UnfinishedAppMove({
+  encryptionKey,
+  unrotated,
+  superAdmin,
+}: {
+  encryptionKey: Types.EncryptionKeyEntity;
+  unrotated: number;
+  superAdmin: boolean;
+}) {
+  const inv = useInvalidate();
+  const { mutate: finish, isPending } = useWrite("UpdateEncryptionKey", {
+    onSuccess: () => {
+      notifications.show({
+        message: "Moved the remaining app secrets onto the app key.",
+        color: "green",
+      });
+    },
+    // A move failing part way again still moved some.
+    onSettled: () => {
+      inv(
+        ["ListEncryptionKeys"],
+        ["GetEncryptionKey"],
+        ["GetEncryptionKeyUsage"],
+        ["ListLoginProviders"],
+      );
+    },
+  });
+  return (
+    <Alert color="yellow" title="App secret move unfinished">
+      <Group justify="space-between">
+        <Text size="sm">
+          {unrotated === 1
+            ? "1 app secret (a user TOTP secret or login provider client secret) is still under its previous key"
+            : `${unrotated} app secrets (user TOTP secrets, login provider client secrets) are still under their previous keys`}
+          : the last move onto the app key failed part way. Fix the cause, then
+          finish the move
+          {superAdmin
+            ? "."
+            : " (setting the app key again takes a super admin)."}
+        </Text>
+        {superAdmin && (
+          <Button
+            size="xs"
+            color="yellow"
+            variant="light"
+            loading={isPending}
+            onClick={() => finish({ id: encryptionKey.id, app: true })}
+          >
+            Finish Move
+          </Button>
+        )}
+      </Group>
+    </Alert>
+  );
+}
+
+/** Counts app secrets for the bulk move notes, e.g. "2 user TOTP
+ * secrets and 1 login provider client secret". */
+function appSecretsText(users: number, loginProviders: number) {
+  const parts = [];
+  if (users > 0) {
+    parts.push(`${users} user TOTP secret${users === 1 ? "" : "s"}`);
+  }
+  if (loginProviders > 0) {
+    parts.push(
+      `${loginProviders} login provider client secret${loginProviders === 1 ? "" : "s"}`,
+    );
+  }
+  return parts.join(" and ");
+}
+
+/** Whether the key loads by itself after a Core restart (the
+ * server's `self_loading`: no Memory or archived key on its
+ * provider chain), else it waits for an operator. Falls back to
+ * the kind for a response without the field. */
+function loadsByItself(key: Types.EncryptionKeyEntity) {
+  return key.self_loading ?? key.kind !== Types.EncryptionKeyKind.Memory;
+}
+
+/** Why app secrets on a key (see [loadsByItself]) need an operator
+ * after a restart, following "This key" / "The target key". */
+const NOT_SELF_LOADING =
+  "doesn't load by itself after a restart (a Memory key, or an External key whose provider chain ends at one)";
+
+/** What app secrets on a key which doesn't load by itself mean
+ * after a restart. `memory`: the key is a Memory key itself, else
+ * the Memory key is further down its provider chain. */
+const restartConsequence = (target: string, memory: boolean) =>
+  `After every restart, TOTP only passes with a recovery code and stored login providers show as disabled until ${
+    memory
+      ? `${target} is initialized`
+      : `${target} loads again (initialize it, or the Memory key its provider chain ends at)`
+  }.`;
+
+/** What a bulk move carries besides the data: the App flag, when
+ * the source is the app key (it moves to the target before
+ * anything else; the Default flag stays), and app secrets landing
+ * on a key which doesn't load by itself. */
+function MoveNote({
+  flag,
+  defaultStays,
+  notSelfLoading,
+  targetMemory,
+  secrets,
+  source,
+  target,
+}: {
+  /** The source is the app key: the flag moves too. */
+  flag: boolean;
+  /** The source is also the default key, which stays so. */
+  defaultStays: boolean;
+  /** App secrets (or the flag) land on a key which doesn't load
+   * by itself after a restart. */
+  notSelfLoading: boolean;
+  /** The target is a Memory key itself (else an External key whose
+   * provider chain ends at one). */
+  targetMemory: boolean;
+  /** The app secrets moving, when known. */
+  secrets: string;
+  /** Names the source key in the text ("This key"). */
+  source: string;
+  /** Names the target key in the text ("the target key"). */
+  target: string;
+}) {
+  if (!flag && !notSelfLoading) return null;
+  return (
+    <Alert
+      color={notSelfLoading ? "yellow" : "blue"}
+      title={
+        notSelfLoading
+          ? "Moving app secrets onto a key which doesn't load by itself"
+          : "The App flag moves too"
+      }
+    >
+      <Stack gap={4}>
+        {flag && (
+          <Text size="sm">
+            {source} is the app key: the App flag moves to {target} before
+            anything else, so new app secrets land there too.
+            {defaultStays && " The Default flag stays where it is."}
+          </Text>
+        )}
+        {notSelfLoading && (
+          <Text size="sm">
+            {secrets
+              ? `${secrets} will move too. `
+              : flag
+                ? ""
+                : "Any app secrets on the source key (user TOTP secrets, login provider client secrets) move too. "}
+            {`${target.charAt(0).toUpperCase()}${target.slice(1)} ${NOT_SELF_LOADING}. `}
+            {restartConsequence(target, targetMemory)}
+          </Text>
+        )}
+      </Stack>
+    </Alert>
+  );
+}
+
 function BulkMove({
   encryptionKey,
   inUse,
+  totpUsers,
+  loginProviders,
+  superAdmin,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
   inUse: boolean;
+  /** Users whose TOTP secret rests under this key. */
+  totpUsers: number;
+  /** Login providers whose client secret rests under this key. */
+  loginProviders: number;
+  superAdmin: boolean;
 }) {
   const inv = useInvalidate();
   const [target, setTarget] = useState<string | undefined>(undefined);
   const [source, setSource] = useState<string | undefined>(undefined);
+  // The other key's kind and flags: app secrets can move onto a
+  // key which doesn't load by itself after a restart (the
+  // operator's call), but the move deserves a warning, and a source
+  // holding the app flag hands it over.
+  const { data: targetKey } = useRead(
+    "GetEncryptionKey",
+    { id: target ?? "" },
+    { enabled: !!target },
+  );
+  const { data: sourceKey } = useRead(
+    "GetEncryptionKey",
+    { id: source ?? "" },
+    { enabled: !!source },
+  );
+  const isApp = !!encryptionKey.app;
+  const secrets = appSecretsText(totpUsers, loginProviders);
+  const targetLoaded = !!target && targetKey?.id === target;
+  const targetNotSelfLoading = targetLoaded && !loadsByItself(targetKey);
+  const targetMemory =
+    targetLoaded && targetKey.kind === Types.EncryptionKeyKind.Memory;
+  const sourceApp = !!source && sourceKey?.id === source && !!sourceKey.app;
+  const thisNotSelfLoading = !loadsByItself(encryptionKey);
+  const thisMemory = encryptionKey.kind === Types.EncryptionKeyKind.Memory;
+  // Moving the app key, or a login provider's client secret, away
+  // takes a super admin. A source's login provider secrets are
+  // unknown here: the server refuses those.
+  const outLocked = !superAdmin && (isApp || loginProviders > 0);
+  const inLocked = !superAdmin && sourceApp;
 
   const { mutate: rotate, isPending } = useWrite("RotateEncryptionKey", {
     onSuccess: (moved) => {
@@ -607,8 +890,9 @@ function BulkMove({
         message:
           `Moved ${moved.filesystems} filesystems, ${moved.environments} environments, ${moved.nodes} files, ` +
           `${moved.secrets} secrets, ${moved.checkpoints} checkpoints, ` +
-          `${moved.secret_providers + moved.filesystem_providers + moved.login_providers} provider credentials, ` +
-          `${moved.key_providers} key provider credentials and ${moved.users} user TOTP secrets.`,
+          `${moved.secret_providers + moved.filesystem_providers} provider credentials, ` +
+          `${moved.key_providers} key provider credentials, ${moved.login_providers} login provider client secrets ` +
+          `and ${moved.users} user TOTP secrets.`,
         color: "green",
       });
       inv(
@@ -623,6 +907,7 @@ function BulkMove({
         ["ListFilesystemProviders"],
         ["ListKeyProviders"],
         ["GetKeyProvider"],
+        ["ListLoginProviders"],
         ["ListEncryptionKeys"],
         ["GetEncryptionKey"],
       );
@@ -654,11 +939,31 @@ function BulkMove({
             target && rotate({ from: encryptionKey.id, to: target })
           }
           loading={isPending}
-          disabled={!inUse || !target || target === encryptionKey.id}
+          disabled={
+            !inUse || outLocked || !target || target === encryptionKey.id
+          }
         >
           Move
         </ConfirmButton>
       </Group>
+      {outLocked && (
+        <Text size="sm" c="dimmed">
+          {isApp
+            ? "This is the app key: moving it takes a super admin."
+            : "Login provider client secrets rest under this key: moving them takes a super admin."}
+        </Text>
+      )}
+      {!!target && target !== encryptionKey.id && (
+        <MoveNote
+          flag={isApp}
+          defaultStays={!!encryptionKey.default}
+          notSelfLoading={targetNotSelfLoading && (isApp || !!secrets)}
+          targetMemory={targetMemory}
+          secrets={secrets}
+          source="This key"
+          target="the target key"
+        />
+      )}
       <Group gap="md">
         <Text w="16rem">Move everything onto this key from:</Text>
         <ResourceSelector
@@ -674,11 +979,27 @@ function BulkMove({
             source && rotate({ from: source, to: encryptionKey.id })
           }
           loading={isPending}
-          disabled={!source || source === encryptionKey.id}
+          disabled={inLocked || !source || source === encryptionKey.id}
         >
           Move
         </ConfirmButton>
       </Group>
+      {inLocked && (
+        <Text size="sm" c="dimmed">
+          The source is the app key: moving it takes a super admin.
+        </Text>
+      )}
+      {!!source && source !== encryptionKey.id && (
+        <MoveNote
+          flag={sourceApp}
+          defaultStays={!!sourceKey?.default}
+          notSelfLoading={thisNotSelfLoading}
+          targetMemory={thisMemory}
+          secrets=""
+          source="The source key"
+          target="this key"
+        />
+      )}
     </Section>
   );
 }

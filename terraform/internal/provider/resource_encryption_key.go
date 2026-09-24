@@ -2,8 +2,11 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -28,18 +31,20 @@ func newEncryptionKeyResource() resource.Resource { return &encryptionKeyResourc
 type encryptionKeyResource struct{ baseResource }
 
 type encryptionKeyModel struct {
-	Id          types.String `tfsdk:"id"`
-	Name        types.String `tfsdk:"name"`
-	Kind        types.String `tfsdk:"kind"`
-	Cipher      types.String `tfsdk:"cipher"`
-	Key         types.String `tfsdk:"key"`
-	Path        types.String `tfsdk:"path"`
-	KeyProvider types.String `tfsdk:"key_provider"`
-	KeyId       types.String `tfsdk:"key_id"`
-	Default     types.Bool   `tfsdk:"default"`
-	Initialized types.Bool   `tfsdk:"initialized"`
-	CreatedAt   types.String `tfsdk:"created_at"`
-	UpdatedAt   types.String `tfsdk:"updated_at"`
+	Id                  types.String `tfsdk:"id"`
+	Name                types.String `tfsdk:"name"`
+	Kind                types.String `tfsdk:"kind"`
+	Cipher              types.String `tfsdk:"cipher"`
+	Key                 types.String `tfsdk:"key"`
+	Path                types.String `tfsdk:"path"`
+	KeyProvider         types.String `tfsdk:"key_provider"`
+	KeyId               types.String `tfsdk:"key_id"`
+	Default             types.Bool   `tfsdk:"default"`
+	App                 types.Bool   `tfsdk:"app"`
+	UnrotatedAppSecrets types.Int64  `tfsdk:"unrotated_app_secrets"`
+	Initialized         types.Bool   `tfsdk:"initialized"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
 // fromApi maps the entity. `key` is never returned by the API, so it
@@ -58,6 +63,8 @@ func (m *encryptionKeyModel) fromApi(k *client.EncryptionKey) {
 	m.KeyProvider = types.StringPointerValue(k.Provider)
 	m.KeyId = types.StringPointerValue(k.KeyId)
 	m.Default = types.BoolValue(k.Default)
+	m.App = types.BoolValue(k.App)
+	m.UnrotatedAppSecrets = types.Int64Value(k.UnrotatedAppSecrets)
 	m.Initialized = initializedValue(k)
 	m.CreatedAt = types.StringValue(k.CreatedAt)
 	m.UpdatedAt = types.StringValue(k.UpdatedAt)
@@ -104,15 +111,18 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"secret ref on the database row.\n" +
 			"  - `Vault`: the key is stored as a KV v2 secret at `path` in HashiCorp Vault or OpenBao, " +
 			"keeping only the KV location on the database row.\n\n" +
-			"Only `name`, `path` (on `Disk` keys), `key_provider` (to a provider of the same kind), `cipher` " +
-			"and `default` can be changed in place; changing `kind`, `key` or `key_id` (or `path` on an " +
+			"Only `name`, `path` (on `Disk` keys), `key_provider` (to a provider of the same kind), `cipher`, " +
+			"`default` and `app` can be changed in place; changing `kind`, `key` or `key_id` (or `path` on an " +
 			"`External` key, whose remote location is fixed at creation) replaces the key.\n\n" +
 			"~> Always set `lifecycle { create_before_destroy = true }` on this resource. Cicada refuses to " +
 			"delete a key that active records still reference, so a rotation must create the new key and re-point every " +
 			"filesystem / node / secret before the old key is destroyed; `create_before_destroy` gives " +
 			"exactly that ordering (with Terraform's default ordering the delete runs first and fails). " +
 			"Because key names are unique and both keys briefly coexist, rotate to a **new** `name` as well. " +
-			"A destroy archives the key (Cicada's archive-before-delete); permanently delete it from the Archive page.\n\n" +
+			"A destroy archives the key (Cicada's archive-before-delete); permanently delete it from the Archive page. " +
+			"The replacement of an `app` key takes the flag and moves the app secrets onto itself when it is " +
+			"created. A move failing part way there only warns, and the old key's delete is then refused while it " +
+			"still holds some: finish the move (see `app`), then apply again.\n\n" +
 			"~> Destroying the resources encrypted under a key only archives them. Archived records do not " +
 			"keep the key from archiving, so a `destroy` of a whole configuration archives the key last, but " +
 			"they still reference it: restoring one needs the key restored first (409), and the key can only " +
@@ -198,10 +208,44 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				MarkdownDescription: "Make this key the explicit default for newly encrypted data when no key " +
 					"is picked. Only one key can be the default: setting it takes the flag off any key " +
 					"currently holding it. When no key is marked default, the most recently created " +
-					"active key is used.",
+					"active key is used. Set it on at most one managed key (two would take it off each " +
+					"other on every apply); a flag set outside Terraform on a managed key is taken back " +
+					"by the next apply unless the configuration sets it too.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
+			},
+			"app": schema.BoolAttribute{
+				MarkdownDescription: "Make this key the **app key**, the one every app secret rests under: " +
+					"users' TOTP secrets and stored login providers' client secrets (the secrets a login " +
+					"reads). Only one key can hold the flag: setting it takes the flag off any key currently " +
+					"holding it and moves every app secret under another key onto this one (the key must be " +
+					"loaded: 409 while it awaits initialization). A move failing part way keeps the flag, " +
+					"leaving the remainder on their previous keys (see `unrotated_app_secrets`): a create warns, " +
+					"an update fails. A re-apply does not finish the move (the provider only sends `app` when it " +
+					"changes, and the flag is already set): finish it with the button on the key's page in the UI, " +
+					"or `UpdateEncryptionKey` with `app: true`. Unsetting it moves nothing: new app secrets then " +
+					"go under the default key if it loads by itself, else the most recently created key which " +
+					"does (`Memory` keys, and `External` keys whose chain ends at a `Memory` key, are skipped). " +
+					"Changing it needs a **super-admin** key, so other updates leave it out. Any kind will do, " +
+					"but a `Memory` app key leaves the app secrets unreadable after every Core restart until it " +
+					"is initialized: TOTP then only passes with a recovery code and stored login providers " +
+					"show as disabled, so keep a login which needs no key (a password, an api key, or a Core " +
+					"config provider). " +
+					"Like `default`, set it on at most one managed key, and a flag set outside Terraform on a " +
+					"managed key is taken back by the next apply unless the configuration sets it too.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+			},
+			"unrotated_app_secrets": schema.Int64Attribute{
+				MarkdownDescription: "On the app key: the number of app secrets still resting under another " +
+					"key. Nonzero marks an unfinished / failed move onto it, finished by setting the app key " +
+					"again once the cause is fixed (the button on the key's page in the UI, or " +
+					"`UpdateEncryptionKey` with `app: true`; a re-apply does not). 0 on every other key. " +
+					"Unknown in the plan of every update of the key: Cicada changes the count without any " +
+					"change to this resource (a move finished outside Terraform, the flag taken by another key).",
+				Computed: true,
 			},
 			"initialized": schema.BoolAttribute{
 				MarkdownDescription: "Whether the key is currently loaded in Core memory (`Memory` keys need " +
@@ -269,9 +313,14 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		"provider": optString(plan.KeyProvider),
 		"key_id":   optString(plan.KeyId),
 		"default":  plan.Default.ValueBool(),
+		"app":      plan.App.ValueBool(),
 	}
 	// CreateEncryptionKey returns the full record, which includes the key material for
-	// Disk and Database keys; only the entity fields are kept.
+	// Disk and Database keys; only the entity fields are kept. A key
+	// created as the app key moves every app secret onto itself; a
+	// move failing part way does not fail the create (the response
+	// is the only copy of a Memory key's material): the key holds the
+	// flag either way, and the entity read below counts what is left.
 	var key client.EncryptionKey
 	if err := r.client.Write(ctx, "CreateEncryptionKey", body, &key); err != nil {
 		res.Diagnostics.AddError("Failed to create encryption key", err.Error())
@@ -291,8 +340,35 @@ func (r *encryptionKeyResource) Create(ctx context.Context, req resource.CreateR
 		res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
 		return
 	}
+	if plan.App.ValueBool() {
+		warnUnmovedAppSecrets(&key, &res.Diagnostics)
+	}
 	plan.fromApi(&key)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+// partialAppMove is part of Cicada Core's error for a move of the app
+// secrets that failed part way (the only update error which keeps the
+// app flag set).
+const partialAppMove = "app secrets; the rest keep"
+
+// finishAppMove says how to move the app secrets a failed move onto
+// the app key left behind. Terraform only sends `app` when it
+// changes, and the refresh reads the kept flag back, so a re-apply
+// does not.
+const finishAppMove = "A re-apply does not move them (the flag is already set, so `app` is not sent again): " +
+	"fix the cause (Cicada Core logs each secret it failed to move), then set the app key again with the button " +
+	"on the key's page in the UI, or UpdateEncryptionKey with app: true, to move the remainder."
+
+// warnUnmovedAppSecrets warns when app secrets still rest under
+// another key after the app flag was set on key without an error: a
+// create always succeeds, only logging a failed move.
+func warnUnmovedAppSecrets(key *client.EncryptionKey, diags *diag.Diagnostics) {
+	if key.App && key.UnrotatedAppSecrets > 0 {
+		diags.AddWarning("App secrets partly moved onto the app key",
+			fmt.Sprintf("%d app secret(s) still rest under a key other than the app key %s. %s",
+				key.UnrotatedAppSecrets, key.Id, finishAppMove))
+	}
 }
 
 func (r *encryptionKeyResource) Read(ctx context.Context, req resource.ReadRequest, res *resource.ReadResponse) {
@@ -322,6 +398,13 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 		"default": plan.Default.ValueBool(),
 		"cipher":  optString(plan.Cipher),
 	}
+	// `app` only goes out when it changes: changing it needs a super
+	// admin (and setting it moves every app secret onto the key),
+	// which an unrelated update should not.
+	appChanged := !plan.App.Equal(state.App)
+	if appChanged {
+		body["app"] = plan.App.ValueBool()
+	}
 	kind := plan.Kind.ValueString()
 	// `path` can only be sent for Disk kind keys.
 	if kind == "Disk" {
@@ -340,14 +423,25 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 		}
 		body["provider"] = optString(plan.KeyProvider)
 	}
+	setsApp := appChanged && plan.App.ValueBool()
 	var key client.EncryptionKey
 	if err := r.client.Write(ctx, "UpdateEncryptionKey", body, &key); err != nil {
-		res.Diagnostics.AddError("Failed to update encryption key", err.Error())
+		detail := err.Error()
+		// Only a move failing part way keeps the flag set; every other
+		// error (403, 409 awaiting initialization, 400) leaves it unset,
+		// and a re-apply retries the whole change.
+		if setsApp && strings.Contains(detail, partialAppMove) {
+			detail += "\n\nA move of the app secrets failing part way keeps the app flag on the key. " + finishAppMove
+		}
+		res.Diagnostics.AddError("Failed to update encryption key", detail)
 		return
 	}
 	if err := r.client.Read(ctx, "GetEncryptionKey", map[string]any{"id": key.Id}, &key); err != nil {
 		res.Diagnostics.AddError("Failed to read updated encryption key", err.Error())
 		return
+	}
+	if setsApp {
+		warnUnmovedAppSecrets(&key, &res.Diagnostics)
 	}
 	plan.fromApi(&key)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)

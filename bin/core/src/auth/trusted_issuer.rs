@@ -25,12 +25,13 @@ use cicada_client::entities::{
   log::LogTargetKind, trusted_issuer::TrustedIssuerId,
   user::UserRecord,
 };
-use mogh_auth_client::config::TrustedIssuer;
+use mogh_auth_client::config::{TrustedIssuer, TrustedIssuerKeys};
 use mogh_auth_server::provider::workload::WorkloadIdentity;
 
 use crate::{
   api::audit::AuditTarget,
   auth::load_cache::LoadCache,
+  clients::ensure_url_no_userinfo,
   config::core_config,
   db::query::{
     trusted_issuer as query,
@@ -88,9 +89,42 @@ pub async fn audit_target(
   }
 }
 
+/// Refuses (400) an issuer whose urls carry credentials: the
+/// `issuer` (discovery is fetched below it) and a `JwksUri` key
+/// set. The auth server refuses them before calling in here; this
+/// is the backstop, so Cicada never stores one either way. A
+/// `Static` key set is json, not a url.
+pub fn ensure_issuer_urls(
+  issuer: &TrustedIssuer,
+) -> mogh_error::Result<()> {
+  ensure_url_no_userinfo("issuer", &issuer.issuer)?;
+  if let TrustedIssuerKeys::JwksUri(url) = &issuer.keys {
+    ensure_url_no_userinfo("keys", url)?;
+  }
+  Ok(())
+}
+
+/// Refuses a Core config whose `trusted_issuers` carry credentials
+/// in a url, like [ensure_issuer_urls] refuses a stored one. Run at
+/// startup before the config is logged (the startup log prints the
+/// issuers as they are): the error names the issuer and the field,
+/// never the url.
+pub fn ensure_static_issuer_urls() -> mogh_error::Result<()> {
+  for issuer in &core_config().trusted_issuers {
+    ensure_issuer_urls(issuer).map_err(|e| {
+      e.error.context(format!(
+        "Invalid 'trusted_issuers' config: issuer '{}'",
+        issuer.id
+      ))
+    })?;
+  }
+  Ok(())
+}
+
 pub async fn create_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
+  ensure_issuer_urls(&issuer)?;
   let created = query::create_trusted_issuer(&issuer).await;
   CACHE.invalidate();
   created
@@ -103,6 +137,7 @@ pub async fn create_issuer(
 pub async fn update_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
+  ensure_issuer_urls(&issuer)?;
   let updated = query::update_trusted_issuer(&issuer).await;
   CACHE.invalidate();
   let (id, deleted) = updated?;

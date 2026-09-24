@@ -86,10 +86,11 @@ pub struct CreateKeyProvider {
   /// OvhKms kind only: the private key PEM for `certificate`,
   /// when it is not combined into it. Write-only.
   pub certificate_key: Option<String>,
-  /// The local bootstrap key the inline credential is encrypted
-  /// under. Must be a Disk or Memory kind key. Required alongside
-  /// `credential` / `certificate`: the choice of bootstrap key is
-  /// a security decision, so there is no default.
+  /// The bootstrap key the inline credential is encrypted under,
+  /// any kind (an External one chains this provider behind its
+  /// provider). Required alongside `credential` / `certificate`:
+  /// the choice of bootstrap key is a security decision, so there
+  /// is no default.
   pub encryption_key: Option<EncryptionKeyId>,
   /// For OvhKms kind (one of `token_path` / `certificate_path`
   /// required), path to a file on the Core host containing a bearer
@@ -196,8 +197,9 @@ pub struct UpdateKeyProvider {
   /// OvhKms kind only. The private key PEM for `certificate`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_key: Option<String>,
-  /// The local bootstrap key (Disk or Memory kind) for the inline
-  /// credential. Only valid alongside `credential` /
+  /// The bootstrap key for the inline credential, any kind whose
+  /// own load chain does not pass through this provider (400
+  /// otherwise). Only valid alongside `credential` /
   /// `certificate`; use [UpdateKeyProviderEncryptionKey] to move
   /// a stored credential to another bootstrap key.
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,9 +246,11 @@ pub type UpdateKeyProviderResponse = KeyProviderRecord;
 pub fn update_key_provider_encryption_key() {}
 
 /// Move a key provider's stored inline credential onto another
-/// local bootstrap key (Disk or Memory kind), re-encrypting its
-/// envelope key with the new master key. No-op for providers
-/// using credential files. Admin only.
+/// bootstrap key, re-encrypting its envelope key with the new
+/// master key. The key may be any kind whose own load chain does
+/// not pass through this provider (400 otherwise: the key would
+/// load through itself). No-op for providers using credential
+/// files. Admin only.
 ///
 /// Compare-and-swap on the credential it read: an
 /// [UpdateKeyProvider] storing a fresh credential in between
@@ -262,7 +266,7 @@ pub fn update_key_provider_encryption_key() {}
 pub struct UpdateKeyProviderEncryptionKey {
   /// The key provider ID
   pub id: KeyProviderId,
-  /// The new bootstrap key ID (Disk or Memory kind)
+  /// The new bootstrap key ID
   pub encryption_key: EncryptionKeyId,
 }
 

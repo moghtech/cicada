@@ -1,14 +1,20 @@
 //! Key rotations: moving the envelope-holding rows (nodes,
 //! secrets, checkpoints, provider credentials, users' TOTP
 //! secrets) onto another master key — container-wide (a
-//! filesystem's or environment's key) or key-wide (everything
-//! under one key).
+//! filesystem's or environment's key), app-wide (every app secret
+//! onto the app key) or key-wide (everything under one key).
 //!
 //! Every rotation reads a row's envelope, rewraps it in Rust and
 //! writes it back outside any transaction, so each write is a
 //! compare-and-swap on the wrapped DEK it read (the `*_if` query
 //! functions): a row written concurrently keeps its new envelope
 //! and is skipped, never overwritten with the rewrapped old one.
+//! The provider credentials re-read their envelope apart from the
+//! listing, together with the key it rests under: one rewritten
+//! under another key since the listing is skipped too (or counts
+//! as nothing to move when it already rests under the target),
+//! never unwrapped with the stale listed key and counted as a
+//! failure.
 
 use cicada_client::entities::{
   EncryptedData,
@@ -24,10 +30,7 @@ use cicada_client::entities::{
   secret_provider::SecretProviderRecord,
   user::UserRecord,
 };
-use mogh_error::{
-  AddStatusCodeError as _, StatusCode,
-  anyhow::{Context as _, anyhow},
-};
+use mogh_error::anyhow::{Context as _, anyhow};
 
 use crate::db::query;
 
@@ -44,9 +47,15 @@ trait RotationRow {
   /// The associated data the envelope was encrypted with (the
   /// owning row's id).
   fn associated_data(&self) -> &String;
-  /// The key the envelope currently rests under.
+  /// The key the envelope rests under: as listed, then as read by
+  /// [take_envelope](RotationRow::take_envelope).
   fn encryption_key(&self) -> Option<&EncryptionKeyId>;
-  /// Takes the envelope to rotate, if the row holds one.
+  /// Takes the envelope to rotate, if the row holds one. Rows
+  /// whose listing carries no envelope (the provider credentials)
+  /// re-read it here, and refresh
+  /// [encryption_key](RotationRow::encryption_key) from the same
+  /// read, so a row rewritten since the listing shows it (see
+  /// [take_listed_envelope]).
   async fn take_envelope(
     &mut self,
   ) -> mogh_error::Result<Option<EncryptedData>>;
@@ -192,8 +201,13 @@ impl RotationRow for SecretProviderRecord {
   async fn take_envelope(
     &mut self,
   ) -> mogh_error::Result<Option<EncryptedData>> {
-    query::secret_provider::get_secret_provider_credential(&self.id)
-      .await
+    let (key, data) =
+      query::secret_provider::get_secret_provider_credential_with_key(
+        &self.id,
+      )
+      .await?;
+    self.encryption_key = key;
+    Ok(data)
   }
   async fn write_if(
     &self,
@@ -225,7 +239,13 @@ impl RotationRow for KeyProviderRecord {
   async fn take_envelope(
     &mut self,
   ) -> mogh_error::Result<Option<EncryptedData>> {
-    query::key_provider::get_key_provider_credential(&self.id).await
+    let (key, data) =
+      query::key_provider::get_key_provider_credential_with_key(
+        &self.id,
+      )
+      .await?;
+    self.encryption_key = key;
+    Ok(data)
   }
   async fn write_if(
     &self,
@@ -257,10 +277,12 @@ impl RotationRow for FilesystemProviderRecord {
   async fn take_envelope(
     &mut self,
   ) -> mogh_error::Result<Option<EncryptedData>> {
-    query::filesystem_provider::get_filesystem_provider_credential(
+    let (key, data) = query::filesystem_provider::get_filesystem_provider_credential_with_key(
       &self.id,
     )
-    .await
+    .await?;
+    self.encryption_key = key;
+    Ok(data)
   }
   async fn write_if(
     &self,
@@ -292,8 +314,13 @@ impl RotationRow for LoginProviderRecord {
   async fn take_envelope(
     &mut self,
   ) -> mogh_error::Result<Option<EncryptedData>> {
-    query::login_provider::get_login_provider_credential(&self.id)
-      .await
+    let (key, data) =
+      query::login_provider::get_login_provider_credential_with_key(
+        &self.id,
+      )
+      .await?;
+    self.encryption_key = key;
+    Ok(data)
   }
   async fn write_if(
     &self,
@@ -349,10 +376,36 @@ enum Moved {
   Yes,
   /// The row holds no envelope: nothing to move.
   Nothing,
-  /// The row was written concurrently, after its envelope was
-  /// read: the write-back was skipped and the row keeps the
-  /// envelope (and key) of that write.
+  /// The row was written concurrently, after it was listed or
+  /// its envelope read: the write-back was skipped (or never
+  /// attempted: its envelope rests under another key than the
+  /// listed one) and the row keeps the envelope (and key) of that
+  /// write.
   Skipped,
+}
+
+/// Takes the envelope of `row`, listed under `listed`, for a move
+/// onto `to`. `Err` carries the outcome when there is nothing to
+/// rewrap: no envelope ([Moved::Nothing]), or the envelope was
+/// rewritten under another key since the listing (only the
+/// provider credentials, which re-read it, can tell): already
+/// under `to` it is [Moved::Nothing], under a third key
+/// [Moved::Skipped]. Unwrapping it with the stale `listed` key
+/// would fail and count the row as a failure although its writer
+/// left nothing behind under `listed`.
+async fn take_listed_envelope<R: RotationRow>(
+  row: &mut R,
+  listed: &EncryptionKeyId,
+  to: &EncryptionKeyId,
+) -> mogh_error::Result<Result<EncryptedData, Moved>> {
+  let Some(data) = row.take_envelope().await? else {
+    return Ok(Err(Moved::Nothing));
+  };
+  Ok(match row.encryption_key() {
+    Some(current) if current.0 == listed.0 => Ok(data),
+    Some(current) if current.0 == to.0 => Err(Moved::Nothing),
+    _ => Err(Moved::Skipped),
+  })
 }
 
 /// Rewraps `data` (read from `row`) from `from` onto `to` and
@@ -436,18 +489,39 @@ pub async fn rotate_secret_onto_key(
   Ok(())
 }
 
-/// One entity of a filesystem / environment wide key rotation.
-/// Checkpoints move first, the entity row last, so the entity's
-/// differing key keeps it in the rotation set until everything
-/// under it has moved.
+/// One entity of a filesystem / environment wide key rotation, or
+/// one app secret of the move onto the app key: its envelope moves
+/// off the key it was listed under. Checkpoints move first, the
+/// entity row last, so the entity's differing key keeps it in the
+/// rotation set until everything under it has moved.
 async fn rotate_row_onto_key<R: RotationRow>(
   mut row: R,
   new_key: &EncryptionKeyId,
 ) -> mogh_error::Result<Moved> {
-  let Some(data) = row.take_envelope().await? else {
-    return Ok(Moved::Nothing);
+  let listed = row.encryption_key().cloned();
+  let data = match listed.as_ref() {
+    Some(listed) => {
+      match take_listed_envelope(&mut row, listed, new_key).await? {
+        Ok(data) => data,
+        Err(outcome) => return Ok(outcome),
+      }
+    }
+    None => {
+      let Some(data) = row.take_envelope().await? else {
+        return Ok(Moved::Nothing);
+      };
+      match row.encryption_key() {
+        // Listed without a key, a provider's credential written
+        // since.
+        Some(current) if current.0 == new_key.0 => {
+          return Ok(Moved::Nothing);
+        }
+        Some(_) => return Ok(Moved::Skipped),
+        None => data,
+      }
+    }
   };
-  let old_key = row.encryption_key().cloned().with_context(|| {
+  let old_key = listed.with_context(|| {
     format!("{} has data but no encryption key", R::NOUN)
   })?;
   if let Some(target) = row.checkpoint_target() {
@@ -525,6 +599,99 @@ async fn rotate_all_onto_key<R: RotationRow>(
   Ok(rotated)
 }
 
+/// Move every app secret resting under another key onto `app_key`,
+/// the app key: users' TOTP secrets and login providers' client
+/// secrets. Same failure posture as [rotate_all_onto_key] (target
+/// usable first, per-row compare-and-swap, a failed row keeps its
+/// previous key and does not stop the run, a row written
+/// concurrently is skipped, never failed: its writer sealed it
+/// under the app key already, see [take_listed_envelope] for a
+/// login provider saved after the listing); the remainder is
+/// surfaced by the app key's
+/// `unrotated_app_secrets` count, and setting the app key again
+/// moves it. Returns the number of secrets moved.
+pub async fn rotate_app_secrets_onto_key(
+  app_key: &EncryptionKeyId,
+) -> mogh_error::Result<u32> {
+  // The target key must be usable before touching any rows.
+  encryption_keys()
+    .get_or_insert(&app_key.0)
+    .await
+    .map_err(|e| e.error.context("Encryption key is not usable"))?;
+  let users =
+    query::user::list_user_records_with_totp_off_key(app_key).await?;
+  let providers =
+    query::login_provider::list_login_providers_with_secret_off_key(
+      app_key,
+    )
+    .await?;
+  move_listed_app_secrets(users, providers, app_key).await
+}
+
+/// The move of [rotate_app_secrets_onto_key] over its listing (the
+/// app key checked usable already). Split out so the tests can
+/// hand it a listing that went stale.
+pub(crate) async fn move_listed_app_secrets(
+  users: Vec<UserRecord>,
+  providers: Vec<LoginProviderRecord>,
+  app_key: &EncryptionKeyId,
+) -> mogh_error::Result<u32> {
+  let total = (users.len() + providers.len()) as u32;
+  let mut moved = 0u32;
+  let mut first_error: Option<mogh_error::Error> = None;
+  move_app_secrets(users, app_key, &mut moved, &mut first_error)
+    .await;
+  move_app_secrets(providers, app_key, &mut moved, &mut first_error)
+    .await;
+  if let Some(e) = first_error {
+    return Err(
+      e.error
+        .context(format!(
+          "Moved {moved} of {total} app secrets; the rest keep \
+          their previous key. Fix the cause and set the app key \
+          again to move the remainder"
+        ))
+        .into(),
+    );
+  }
+  Ok(moved)
+}
+
+/// One set of [rotate_app_secrets_onto_key].
+async fn move_app_secrets<R: RotationRow>(
+  rows: Vec<R>,
+  app_key: &EncryptionKeyId,
+  moved: &mut u32,
+  first_error: &mut Option<mogh_error::Error>,
+) {
+  let noun = R::NOUN;
+  for row in rows {
+    let name = row.name().to_string();
+    match rotate_row_onto_key(row, app_key).await {
+      Ok(Moved::Yes) => *moved += 1,
+      Ok(Moved::Nothing) => {}
+      Ok(Moved::Skipped) => warn!(
+        "Skipped moving {noun} '{name}' onto the app key '{}': it \
+        was written during the move",
+        app_key.0
+      ),
+      Err(e) => {
+        warn!(
+          "Failed to move {noun} '{name}' onto the app key '{}' | {:#}",
+          app_key.0, e.error
+        );
+        if first_error.is_none() {
+          *first_error = Some(
+            e.error
+              .context(format!("Failed to move {noun} '{name}'"))
+              .into(),
+          );
+        }
+      }
+    }
+  }
+}
+
 /// The envelope-holding rows moved by a key-wide rotation
 /// ([RotateEncryptionKey](cicada_client::api::write::RotateEncryptionKey));
 /// reference-only rows (no data under the key) are re-pointed
@@ -546,9 +713,11 @@ pub struct KeyContentsMoved {
 /// previous key and does not stop the run (moved rows stay moved);
 /// the first error surfaces after every set has been attempted,
 /// and re-running the rotation moves the remainder. A row written
-/// concurrently (skipped) counts the same way: it still holds
+/// concurrently (skipped) counts the same way: it may still hold
 /// data under the old key, so the key is not free until a re-run
-/// moves it.
+/// moves it (or finds nothing left). A provider credential
+/// rewritten under `to` since the listing is not skipped: nothing
+/// of it is left under `from` ([take_listed_envelope]).
 #[derive(Default)]
 struct RotationTally {
   failed: u32,
@@ -617,14 +786,12 @@ impl RotationTally {
 
 /// Move every row holding data under `from` onto `to`: nodes,
 /// secrets, checkpoints, the four provider credential kinds and
-/// the users' TOTP secrets. `dependent_key_providers` is the
+/// the users' TOTP secrets (the app secrets move along: when `from`
+/// is the app key, the resolver has moved the flag onto `to`
+/// first). `dependent_key_providers` is the
 /// (already validated) list of key providers bootstrapped by
 /// `from`. Both keys must already be loaded and usable. See
 /// [RotationTally] for the failure posture.
-///
-/// TOTP secrets never rest under a Memory key (see
-/// [holds_totp_secrets](query::user::holds_totp_secrets)): with any
-/// under `from`, such a `to` is refused (400) before a row moves.
 ///
 /// Unlike the filesystem / environment wide rotations this moves
 /// checkpoints by their own key, not per owning entity: a
@@ -637,28 +804,6 @@ pub async fn rotate_key_contents(
 ) -> mogh_error::Result<KeyContentsMoved> {
   let mut moved = KeyContentsMoved::default();
   let mut tally = RotationTally::default();
-
-  let totp_users =
-    query::user::list_user_records_by_totp_encryption_key(from)
-      .await?;
-  if !totp_users.is_empty() {
-    let to_key =
-      query::encryption_key::get_encryption_key(&to.0).await?;
-    if !query::user::holds_totp_secrets(to_key.kind) {
-      return Err(
-        anyhow!(
-          "Key '{}' holds the TOTP secrets of {} user(s), which \
-          can't move onto the {} key '{}': TOTP secrets need a \
-          Database, Disk or External key",
-          from.0,
-          totp_users.len(),
-          to_key.kind,
-          to_key.name
-        )
-        .status_code(StatusCode::BAD_REQUEST),
-      );
-    }
-  }
 
   rotate_set(
     query::encryption_key::list_node_records_by_encryption_key(from)
@@ -732,8 +877,15 @@ pub async fn rotate_key_contents(
     &mut moved.login_providers,
   )
   .await;
-  rotate_set(totp_users, from, to, &mut tally, &mut moved.users)
-    .await;
+  rotate_set(
+    query::user::list_user_records_by_totp_encryption_key(from)
+      .await?,
+    from,
+    to,
+    &mut tally,
+    &mut moved.users,
+  )
+  .await;
 
   tally.finish(moved)
 }
@@ -749,9 +901,9 @@ async fn rotate_set<R: RotationRow>(
 ) {
   for mut row in rows {
     let result = async {
-      match row.take_envelope().await? {
-        Some(data) => move_envelope(&row, data, from, to).await,
-        None => Ok(Moved::Nothing),
+      match take_listed_envelope(&mut row, from, to).await? {
+        Ok(data) => move_envelope(&row, data, from, to).await,
+        Err(outcome) => Ok(outcome),
       }
     }
     .await;

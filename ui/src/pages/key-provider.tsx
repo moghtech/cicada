@@ -365,8 +365,8 @@ function ProviderConfig({
                     label="Encryption Key"
                     description={
                       inline
-                        ? "The local Disk or Memory key the new credential is encrypted under. Empty: the provider's current key."
-                        : "The local Disk or Memory key the stored credential is encrypted under. Changing it re-encrypts the credential under the new key."
+                        ? "The bootstrap key the new credential is encrypted under, any kind (an External key chains this provider behind its provider; one whose chain leads back here is refused). Empty: the provider's current key."
+                        : "The bootstrap key the stored credential is encrypted under, any kind (an External key chains this provider behind its provider; one whose chain leads back here is refused). Changing it re-encrypts the credential under the new key."
                     }
                   >
                     <ResourceSelector
@@ -377,10 +377,6 @@ function ProviderConfig({
                         undefined
                       }
                       onSelect={(encryption_key) => set({ encryption_key })}
-                      kinds={[
-                        Types.EncryptionKeyKind.Disk,
-                        Types.EncryptionKeyKind.Memory,
-                      ]}
                       disabled={disabled || files}
                       targetProps={{ w: { base: "100%", sm: 400 } }}
                     />

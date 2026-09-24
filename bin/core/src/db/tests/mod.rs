@@ -225,6 +225,7 @@ fn disk_key_query(
     verification_nonce: String::from("verification-nonce"),
     cipher: Default::default(),
     default: false,
+    app: false,
   }
 }
 
@@ -241,6 +242,20 @@ fn set_default_key(
     path: None,
     provider: None,
     default: Some(default),
+    app: None,
+  }
+}
+
+/// The update making an encryption key the app key (or taking the
+/// flag off it), everything else unchanged.
+fn set_app_key(
+  id: &cicada_client::entities::encryption_key::EncryptionKeyId,
+  app: bool,
+) -> cicada_client::api::write::UpdateEncryptionKey {
+  cicada_client::api::write::UpdateEncryptionKey {
+    app: Some(app),
+    default: None,
+    ..set_default_key(id, false)
   }
 }
 
@@ -406,6 +421,8 @@ async fn full_db_suite(pool: PgPool) {
   search_suite().await;
   secret_providers_suite().await;
   key_providers_suite().await;
+  key_chain_suite().await;
+  self_loading_suite().await;
   filesystem_providers_suite().await;
   managed_archive_purge_suite().await;
   batch_restore_suite().await;
@@ -446,6 +463,7 @@ async fn full_db_suite(pool: PgPool) {
   env_file_suite().await;
   sorting_suite().await;
   admin_gate_suite().await;
+  app_key_gate_suite().await;
   filesystem_update_gate_suite().await;
   content_read_guard_suite().await;
   read_audit_suite().await;
@@ -455,8 +473,11 @@ async fn full_db_suite(pool: PgPool) {
   crate::api::vault_auth_suite().await;
   workload_identity_suite().await;
   auth_audit_suite().await;
-  // Last: it leaves a second super admin behind.
+  // Last: they leave more super admins behind. The remainder
+  // suite needs an instance holding no other app secret, which the
+  // login providers suite leaves.
   login_providers_suite().await;
+  app_key_remainder_suite().await;
 }
 
 /// A user client for the permission / resolver suites: a freshly
@@ -475,6 +496,28 @@ async fn user_client(
     groups: Some(groups),
     admin: Some(admin),
     super_admin: None,
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  crate::auth::middleware::Client::User(
+    query::user::get_user_entity(user.id.0).await.unwrap(),
+  )
+}
+
+/// A super admin client (usernames must be unique across suites).
+/// Stays a super admin: the last one can't be stood down.
+async fn super_admin_client(
+  username: &str,
+) -> crate::auth::middleware::Client {
+  let user = query::user::create_user(CreateUser {
+    username: String::from(username),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(true),
+    super_admin: Some(true),
     cidr_whitelist: None,
   })
   .await
@@ -505,6 +548,7 @@ async fn seeded_memory_key(
       verification_nonce: String::from("verification-nonce"),
       cipher: Default::default(),
       default: false,
+      app: false,
     },
   )
   .await

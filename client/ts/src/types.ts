@@ -330,6 +330,32 @@ export interface EncryptionKeyEntity {
 	 */
 	default?: boolean;
 	/**
+	 * Whether this key is the **app key**: the one every app secret
+	 * rests under (users' TOTP secrets and login providers' client
+	 * secrets, the secrets a login reads), whatever its kind (a
+	 * Memory key leaves them unreadable after a restart until it is
+	 * initialized). At most one key holds the flag; choosing a key
+	 * moves every app secret onto it. When none holds it, new app
+	 * secrets go under the default key if it loads by itself, else
+	 * the most recently created key which does.
+	 */
+	app?: boolean;
+	/**
+	 * On the app key: the number of app secrets still resting under
+	 * another key (an unfinished / failed move onto it). Nonzero
+	 * marks an unhealthy app key; setting the app flag on it again
+	 * moves the remainder. 0 on every other key.
+	 */
+	unrotated_app_secrets?: number;
+	/**
+	 * Whether the key loads by itself after a Core restart: false
+	 * for a Memory key, and for an External key whose provider
+	 * chain ends at a Memory key (or runs through an archived
+	 * one), which all wait for an admin to initialize them. The
+	 * app key fallback only picks keys which do.
+	 */
+	self_loading?: boolean;
+	/**
 	 * When the encryption key was archived (moved to the archive
 	 * by a delete), as ISO8601 timestamp. Null for active keys.
 	 * Archived keys are hidden from listings and not loaded
@@ -707,11 +733,12 @@ export enum KeyProviderKind {
  * credential rotation, touches one row.
  * 
  * The provider credential is stored one of two ways: inline on
- * the database, envelope encrypted under a local **bootstrap key**
- * (`encryption_key`, a Disk or Memory kind key — never a remote
- * one, keeping the trust hierarchy two levels deep), or as files
- * on the Core host referenced by `token_path` /
- * `certificate_path` (allowing external rotation). Inline
+ * the database, envelope encrypted under a **bootstrap key**
+ * (`encryption_key`, any kind; an External one chains the
+ * provider behind another provider, and a chain looping back to
+ * the provider is refused), or as files on the Core host
+ * referenced by `token_path` / `certificate_path` (allowing
+ * external rotation). Inline
  * credentials are write-only over the API: records only expose
  * `credential_set`.
  */
@@ -763,8 +790,8 @@ export interface KeyProviderRecord {
 	 */
 	credential_set: boolean;
 	/**
-	 * The local bootstrap key (Disk or Memory kind) the inline
-	 * credential is encrypted under. Null when the provider uses
+	 * The bootstrap key the inline credential is encrypted under.
+	 * Null when the provider uses
 	 * credential files on the Core host.
 	 */
 	encryption_key?: EncryptionKeyId;
@@ -1538,6 +1565,17 @@ export interface EncryptionKeyRecord {
 	 */
 	default?: boolean;
 	/**
+	 * Whether this key is the **app key**: the one every app secret
+	 * rests under (users' TOTP secrets and login providers' client
+	 * secrets, the secrets a login reads), whatever its kind (a
+	 * Memory key leaves them unreadable after a restart until it is
+	 * initialized). At most one key holds the flag; choosing a key
+	 * moves every app secret onto it. When none holds it, new app
+	 * secrets go under the default key if it loads by itself, else
+	 * the most recently created key which does.
+	 */
+	app?: boolean;
+	/**
 	 * When the encryption key was archived (moved to the archive
 	 * by a delete), as ISO8601 timestamp. Null for active keys.
 	 * Archived keys are hidden from listings and not loaded
@@ -1977,11 +2015,11 @@ export type LoginProviderId = string;
  * `github_oauth`, `google_oauth`), which are never stored and do
  * not appear here.
  * 
- * The client secret is stored like every other provider
- * credential: envelope encrypted under an encryption key (the
- * instance default key when the provider is created), write-only
- * over the api. Move it to another key with
- * [UpdateLoginProviderEncryptionKey](crate::api::write::UpdateLoginProviderEncryptionKey).
+ * The client secret is envelope encrypted under the **app key**,
+ * write-only over the api. It is an app secret: it follows the app
+ * key (choosing another app key moves every client secret onto
+ * it), so it has no per-provider key choice. See
+ * [UpdateEncryptionKey](crate::api::write::UpdateEncryptionKey).
  */
 export interface LoginProviderRecord {
 	/** The unique login provider id */
@@ -2036,7 +2074,9 @@ export interface LoginProviderRecord {
 	 */
 	secret_set: boolean;
 	/**
-	 * The encryption key the client secret is encrypted under.
+	 * The encryption key the client secret is encrypted under: the
+	 * app key, unless a move onto the current app key has not
+	 * finished yet (see `unrotated_app_secrets` on the app key).
 	 * Null when the provider has no client secret.
 	 */
 	encryption_key?: EncryptionKeyId;
@@ -2460,9 +2500,6 @@ export type UpdateKeyProviderEncryptionKeyResponse = KeyProviderRecord;
 
 /** Response for [UpdateKeyProvider]. */
 export type UpdateKeyProviderResponse = KeyProviderRecord;
-
-/** Response for [UpdateLoginProviderEncryptionKey]. */
-export type UpdateLoginProviderEncryptionKeyResponse = LoginProviderRecord;
 
 /** Response for [UpdateNodeDataBytes]. */
 export type UpdateNodeDataBytesResponse = NodeEntity;
@@ -3030,6 +3067,14 @@ export interface CreateEncryptionKey {
 	 */
 	default?: boolean;
 	/**
+	 * Create the key as the **app key** (any kind), taking the flag
+	 * off any key currently holding it and moving every app secret
+	 * (users' TOTP secrets, login providers' client secrets) onto
+	 * it, as [UpdateEncryptionKey] `app: true` does. Super admin
+	 * only.
+	 */
+	app?: boolean;
+	/**
 	 * The AEAD cipher data under the key is encrypted with.
 	 * Default: XChaCha20-Poly1305. Changeable later with
 	 * [UpdateEncryptionKey].
@@ -3243,10 +3288,11 @@ export interface CreateKeyProvider {
 	 */
 	certificate_key?: string;
 	/**
-	 * The local bootstrap key the inline credential is encrypted
-	 * under. Must be a Disk or Memory kind key. Required alongside
-	 * `credential` / `certificate`: the choice of bootstrap key is
-	 * a security decision, so there is no default.
+	 * The bootstrap key the inline credential is encrypted under,
+	 * any kind (an External one chains this provider behind its
+	 * provider). Required alongside `credential` / `certificate`:
+	 * the choice of bootstrap key is a security decision, so there
+	 * is no default.
 	 */
 	encryption_key?: EncryptionKeyId;
 	/**
@@ -5877,11 +5923,15 @@ export interface RotateCheckpointEnvelopeKey {
  * data itself is not re-encrypted, so this is cheap), and
  * filesystems and environments pointing at `from` as their default
  * key are re-pointed. Both keys must be usable (initialized).
- * Moving key provider credentials requires `to` to be a Disk or
- * Memory kind key. While `from` holds any TOTP secret, `to` must
- * be a Database, Disk or External kind key, otherwise the rotation
- * is refused (400) before anything moves. Archived items are
- * included, so nothing is left pinning the old key.
+ * Moving key provider credentials requires `to` not to load
+ * through any of those providers (an External `to` on one of
+ * them, or on a provider chained behind one, would load through
+ * itself), otherwise the rotation is refused (400) before
+ * anything moves. Archived items are included, so nothing is left
+ * pinning the old key. The default flag stays on `from`; the app
+ * flag moves to `to` with the app secrets (every app secret
+ * follows the app key). Super admin only when `from` is the app
+ * key or holds any login provider's client secret.
  * Admin only. Response: [RotateEncryptionKeyResponse].
  */
 export interface RotateEncryptionKey {
@@ -5912,8 +5962,7 @@ export interface RotateEncryptionKeyResponse {
 	filesystem_providers: number;
 	/**
 	 * Number of key provider inline credentials moved to the
-	 * target key. Requires the target to be a Disk or Memory kind
-	 * key when nonzero.
+	 * target key.
 	 */
 	key_providers: number;
 	/**
@@ -5959,8 +6008,11 @@ export interface RotateKeyProviderEnvelopeKey {
 
 /**
  * Re-encrypt a login provider's stored client secret with a
- * freshly generated envelope key. No-op for providers without a
- * client secret. Super admin only.
+ * freshly generated envelope key, under the key it rests on. No-op
+ * for providers without a client secret. Super admin only. (Which
+ * key a secret rests under is not a per-provider choice: every
+ * client secret follows the app key, see
+ * [UpdateEncryptionKey](crate::api::write::UpdateEncryptionKey).)
  * 
  * Compare-and-swap on the secret it read: an update of the
  * provider storing a fresh client secret in between makes this
@@ -6216,6 +6268,9 @@ export interface TestSecretProviderResponse {
 
 /**
  * Uninitialize an in-memory encryption key after it has been initialized.
+ * Admin only; the app key takes a super admin, as unloading it
+ * takes every app secret with it (TOTP logins, stored login
+ * providers) until it is initialized again.
  * Response: [UninitializeEncryptionKeyResponse].
  */
 export interface UninitializeEncryptionKey {
@@ -6332,7 +6387,8 @@ export interface UpdateEncryptionKey {
 	 * key's location on the KMS (`key`, `key_id`)
 	 * is unchanged; a loaded key stays cached until uninitialized
 	 * or the next restart, when it loads through the new provider
-	 * and is verified as usual.
+	 * and is verified as usual. Refused (400) when the new
+	 * provider's credential loads through this key (a loop).
 	 */
 	provider?: KeyProviderId;
 	/**
@@ -6342,6 +6398,32 @@ export interface UpdateEncryptionKey {
 	 * the most-recently-created fallback.
 	 */
 	default?: boolean;
+	/**
+	 * `true` makes this key the **app key**, the one every app
+	 * secret rests under (users' TOTP secrets and login providers'
+	 * client secrets: the secrets a login reads), taking the flag
+	 * off any key currently holding it. Any kind will do; a Memory
+	 * key leaves them unreadable after every restart until it is
+	 * initialized (TOTP then only passes with a recovery code, and
+	 * stored login providers show as disabled).
+	 * 
+	 * Every app secret under another key then moves onto it (only
+	 * the wrapped data keys are re-encrypted). The key must be
+	 * loaded first (409 while it awaits initialization). A move
+	 * that fails part way keeps the flag, leaves the remainder on
+	 * their previous keys (counted by the entity's
+	 * `unrotated_app_secrets`) and errors; sending `true` again
+	 * moves the rest.
+	 * 
+	 * `false` unsets it and moves nothing: new app secrets then go
+	 * under the default key if it loads by itself (no Memory key on
+	 * its provider chain), else the most recently created key which
+	 * does.
+	 * 
+	 * Super admin only whenever it changes the flag or moves
+	 * secrets (`true`, or `false` on the app key).
+	 */
+	app?: boolean;
 	/**
 	 * Switch the cipher new data under the key is encrypted with.
 	 * Existing data keeps its cipher (recorded on each ciphertext)
@@ -6635,8 +6717,9 @@ export interface UpdateKeyProvider {
 	/** OvhKms kind only. The private key PEM for `certificate`. */
 	certificate_key?: string;
 	/**
-	 * The local bootstrap key (Disk or Memory kind) for the inline
-	 * credential. Only valid alongside `credential` /
+	 * The bootstrap key for the inline credential, any kind whose
+	 * own load chain does not pass through this provider (400
+	 * otherwise). Only valid alongside `credential` /
 	 * `certificate`; use [UpdateKeyProviderEncryptionKey] to move
 	 * a stored credential to another bootstrap key.
 	 */
@@ -6668,9 +6751,11 @@ export interface UpdateKeyProvider {
 
 /**
  * Move a key provider's stored inline credential onto another
- * local bootstrap key (Disk or Memory kind), re-encrypting its
- * envelope key with the new master key. No-op for providers
- * using credential files. Admin only.
+ * bootstrap key, re-encrypting its envelope key with the new
+ * master key. The key may be any kind whose own load chain does
+ * not pass through this provider (400 otherwise: the key would
+ * load through itself). No-op for providers using credential
+ * files. Admin only.
  * 
  * Compare-and-swap on the credential it read: an
  * [UpdateKeyProvider] storing a fresh credential in between
@@ -6681,27 +6766,7 @@ export interface UpdateKeyProvider {
 export interface UpdateKeyProviderEncryptionKey {
 	/** The key provider ID */
 	id: KeyProviderId;
-	/** The new bootstrap key ID (Disk or Memory kind) */
-	encryption_key: EncryptionKeyId;
-}
-
-/**
- * Move a login provider's stored client secret to another
- * encryption key, by re-encrypting its envelope key with the new
- * master key. No-op for providers without a client secret.
- * Super admin only, like the providers' management over the auth
- * api.
- * 
- * Compare-and-swap on the secret it read: an update of the
- * provider storing a fresh client secret in between makes this
- * fail with 409 rather than reverting it.
- * Just retry in this case.
- * Response: [UpdateLoginProviderEncryptionKeyResponse].
- */
-export interface UpdateLoginProviderEncryptionKey {
-	/** The login provider ID */
-	id: LoginProviderId;
-	/** The new encryption key ID */
+	/** The new bootstrap key ID */
 	encryption_key: EncryptionKeyId;
 }
 
@@ -7315,7 +7380,6 @@ export type WriteRequest =
 	| { type: "BatchDeleteKeyProviders", params: BatchDeleteKeyProviders }
 	| { type: "RestoreKeyProvider", params: RestoreKeyProvider }
 	| { type: "BatchRestoreKeyProviders", params: BatchRestoreKeyProviders }
-	| { type: "UpdateLoginProviderEncryptionKey", params: UpdateLoginProviderEncryptionKey }
 	| { type: "RotateLoginProviderEnvelopeKey", params: RotateLoginProviderEnvelopeKey }
 	| { type: "CreateEncryptionKey", params: CreateEncryptionKey }
 	| { type: "UpdateEncryptionKey", params: UpdateEncryptionKey }

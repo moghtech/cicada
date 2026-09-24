@@ -91,7 +91,7 @@ What `path` and `field` mean depends on the provider's kind, listed below. A pro
 
 Endpoints are plain base URLs. One carrying credentials (`https://user:password@vault.example.com`) is refused with `400`, since the credential belongs in the credential field where it is encrypted and kept out of logs. Plain `http://` stays allowed for in-cluster OpenBao. [Filesystem providers](./filesystems.md) and [key providers](./encryption.md#key-providers) follow the same rule.
 
-Both kinds also back [encryption key providers](./encryption.md#key-providers) (which add OVH KMS). Those are the root of trust, so their credentials are encrypted only under local Disk / Memory bootstrap keys, or kept on the Core host.
+Both kinds also back [encryption key providers](./encryption.md#key-providers) (which add OVH KMS). Their credentials are encrypted under a bootstrap key of your choice, or kept on the Core host.
 
 Fetched values are cached in Core memory per mapping (`cache_ttl_secs`, default 120 seconds), Path mode misses included, so template reads don't hammer the store. Updating or deleting a mapping or provider drops the cache immediately. Mappings are plain config, so deleting one takes effect at once and the environment falls back to the rest of the chain. Providers and environments archive-before-delete instead. Archiving a provider suspends its mappings while keeping their config, and archiving an environment stops it resolving while its secrets wait for restore. Purging either deletes them.
 

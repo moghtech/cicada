@@ -55,7 +55,7 @@ interface Resource {
   label?: (item: Item) => string;
   /** The option icon color. Defaults to Good. */
   intention?: (item: Item) => ColorIntention;
-  /** Extra option decoration (eg. the default key badge). */
+  /** Extra option decoration (eg. the default and app key badges). */
   badge?: (item: Item) => ReactNode;
 }
 
@@ -75,12 +75,20 @@ const RESOURCES: Record<ResourceSelectorType, Resource> = {
     placeholder: "Select encryption key",
     intention: (item) =>
       (item as Types.EncryptionKeyEntity).initialized ? "Good" : "Critical",
-    badge: (item) =>
-      (item as Types.EncryptionKeyEntity).default && (
-        <Badge size="xs" variant="light">
-          Default
-        </Badge>
-      ),
+    badge: (item) => (
+      <>
+        {(item as Types.EncryptionKeyEntity).default && (
+          <Badge size="xs" variant="light">
+            Default
+          </Badge>
+        )}
+        {(item as Types.EncryptionKeyEntity).app && (
+          <Badge size="xs" variant="light">
+            App
+          </Badge>
+        )}
+      </>
+    ),
   },
   Environment: {
     list: "ListEnvironments",

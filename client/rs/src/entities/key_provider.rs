@@ -16,11 +16,12 @@ use crate::entities::{
 /// credential rotation, touches one row.
 ///
 /// The provider credential is stored one of two ways: inline on
-/// the database, envelope encrypted under a local **bootstrap key**
-/// (`encryption_key`, a Disk or Memory kind key — never a remote
-/// one, keeping the trust hierarchy two levels deep), or as files
-/// on the Core host referenced by `token_path` /
-/// `certificate_path` (allowing external rotation). Inline
+/// the database, envelope encrypted under a **bootstrap key**
+/// (`encryption_key`, any kind; an External one chains the
+/// provider behind another provider, and a chain looping back to
+/// the provider is refused), or as files on the Core host
+/// referenced by `token_path` / `certificate_path` (allowing
+/// external rotation). Inline
 /// credentials are write-only over the API: records only expose
 /// `credential_set`.
 #[typeshare]
@@ -61,8 +62,8 @@ pub struct KeyProviderRecord {
   /// returned. When false, the credential is read from the files
   /// at `token_path` / `certificate_path` instead.
   pub credential_set: bool,
-  /// The local bootstrap key (Disk or Memory kind) the inline
-  /// credential is encrypted under. Null when the provider uses
+  /// The bootstrap key the inline credential is encrypted under.
+  /// Null when the provider uses
   /// credential files on the Core host.
   pub encryption_key: Option<EncryptionKeyId>,
   /// For OvhKms providers, path to a file on the Core host

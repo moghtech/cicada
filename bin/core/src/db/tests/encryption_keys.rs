@@ -47,6 +47,7 @@ pub(super) async fn encryption_keys_suite()
       verification_nonce: String::from("verification-nonce"),
       cipher: Default::default(),
       default: false,
+      app: false,
     }
   }
 
@@ -159,6 +160,7 @@ pub(super) async fn encryption_keys_suite()
       path: None,
       provider: Some(okms.id.clone()),
       default: None,
+      app: None,
       cipher: None,
     }
     .resolve(&args)
@@ -178,6 +180,7 @@ pub(super) async fn encryption_keys_suite()
       provider: Some(vault_provider.id.clone()),
       key_id: Some(String::from("service-key-uuid")),
       default: false,
+      app: false,
       cipher: None,
     }
     .resolve(&args)
@@ -198,6 +201,7 @@ pub(super) async fn encryption_keys_suite()
       provider: Some(vault_provider.id.clone()),
       key_id: None,
       default: false,
+      app: false,
       cipher: None,
     }
     .resolve(&args)
@@ -212,6 +216,7 @@ pub(super) async fn encryption_keys_suite()
       provider: None,
       key_id: None,
       default: false,
+      app: false,
       cipher: None,
     }
     .resolve(&args)
@@ -324,6 +329,180 @@ pub(super) async fn default_encryption_key_suite(
     c.id.0
   );
 
+  // The app flag works the same way: one holder, creates /
+  // updates move it, archiving clears it. Its holder wins the app
+  // pick over the default key; without one the pick falls back to
+  // the default key (a Disk one here).
+  let app_pick = || async {
+    ek::app_encryption_key().await.unwrap().unwrap().id.0
+  };
+  let a = ek::update_encryption_key(set_app_key(&a.id, true))
+    .await
+    .unwrap();
+  assert!(a.app);
+  let b = ek::update_encryption_key(set_default_key(&b.id, true))
+    .await
+    .unwrap();
+  assert_eq!(app_pick().await, a.id.0);
+  let b = ek::update_encryption_key(set_app_key(&b.id, true))
+    .await
+    .unwrap();
+  assert!(b.app);
+  assert!(!ek::get_encryption_key(&a.id.0).await.unwrap().app);
+  let d = ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+    app: true,
+    ..disk_key_query("default-d")
+  })
+  .await
+  .unwrap();
+  assert!(d.app);
+  assert!(!ek::get_encryption_key(&b.id.0).await.unwrap().app);
+  assert_eq!(app_pick().await, d.id.0);
+  // The entity carries the app key's health: no app secret exists
+  // yet, so none rests under another key.
+  let entity = crate::encryption::encryption_key_entity(d.clone())
+    .await
+    .unwrap();
+  assert!(entity.app);
+  assert_eq!(entity.unrotated_app_secrets, 0);
+  let archived =
+    ek::delete_encryption_key(d.id.0.clone()).await.unwrap();
+  assert!(!archived.app);
+  assert_eq!(app_pick().await, b.id.0);
+  // An archived key can't be chosen, like the default (400).
+  {
+    use mogh_resolver::Resolve as _;
+    let args = write_args(super_admin_client("ek-app-flag").await);
+    let refused = set_app_key(&d.id, true)
+      .resolve(&args)
+      .await
+      .expect_err("archived app key");
+    assert_eq!(refused.status, axum::http::StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", refused.error)
+        .contains("cannot be made the app key"),
+      "{:#}",
+      refused.error
+    );
+  }
+  ek::delete_encryption_key(d.id.0).await.unwrap();
+  let b = ek::update_encryption_key(set_default_key(&b.id, false))
+    .await
+    .unwrap();
+  let b = ek::update_encryption_key(set_app_key(&b.id, false))
+    .await
+    .unwrap();
+  assert!(!b.default && !b.app);
+
+  // Without an app key, the fallback only picks a key which loads
+  // by itself: never a Memory default (c, the newest, wins over
+  // it), nor an External key whose provider chain ends at a Memory
+  // key, default or newest. An External key on a provider with a
+  // credential file loads by itself, and is picked.
+  {
+    use crate::db::{query::key_provider as kp, sql::new_id};
+    use cicada_client::entities::{
+      encryption_key::EncryptionKeyKind,
+      key_provider::KeyProviderKind,
+    };
+    let provider_query = |name: &str,
+                          bootstrap: Option<uuid::Uuid>|
+     -> kp::CreateKeyProviderQuery {
+      kp::CreateKeyProviderQuery {
+        id: new_id(),
+        name: name.to_string(),
+        kind: KeyProviderKind::Vault,
+        endpoint: String::from("http://127.0.0.1:8200"),
+        auth_endpoint: None,
+        kms_id: None,
+        credential_id: None,
+        token_path: bootstrap
+          .is_none()
+          .then(|| String::from("/var/lib/cicada/vault-token")),
+        certificate_path: None,
+        certificate_key_path: None,
+        encryption_key: bootstrap,
+        credential: bootstrap.map(|_| encrypted_data("app-chain")),
+      }
+    };
+    let external_query =
+      |name: &str,
+       provider: &cicada_client::entities::key_provider::KeyProviderRecord|
+       -> ek::CreateEncryptionKeyQuery {
+        ek::CreateEncryptionKeyQuery {
+          kind: EncryptionKeyKind::External,
+          path: None,
+          key: Some(String::from("secret/cicada/app-chain")),
+          provider: Some(
+            crate::db::sql::id_uuid(&provider.id).unwrap(),
+          ),
+          ..disk_key_query(name)
+        }
+      };
+
+    let memory =
+      ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+        kind: EncryptionKeyKind::Memory,
+        path: None,
+        default: true,
+        ..disk_key_query("default-app-memory")
+      })
+      .await
+      .unwrap();
+    assert_eq!(app_pick().await, c.id.0);
+    let chained = kp::create_key_provider(provider_query(
+      "default-app-chained",
+      Some(crate::db::sql::id_uuid(&memory.id).unwrap()),
+    ))
+    .await
+    .unwrap();
+    let external = ek::create_encryption_key(external_query(
+      "default-app-external",
+      &chained,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(app_pick().await, c.id.0);
+    let external =
+      ek::update_encryption_key(set_default_key(&external.id, true))
+        .await
+        .unwrap();
+    assert!(external.default);
+    assert_eq!(app_pick().await, c.id.0);
+    // The chain, not the kind, decides: on a provider holding its
+    // credential in a file the External key loads by itself.
+    let standalone = kp::create_key_provider(provider_query(
+      "default-app-standalone",
+      None,
+    ))
+    .await
+    .unwrap();
+    let loads = ek::create_encryption_key(external_query(
+      "default-app-loads",
+      &standalone,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(app_pick().await, loads.id.0);
+    // A chosen app key is picked whatever its chain.
+    ek::update_encryption_key(set_app_key(&external.id, true))
+      .await
+      .unwrap();
+    assert_eq!(app_pick().await, external.id.0);
+
+    for key in [&loads, &external] {
+      purge_key(&key.id).await;
+    }
+    for provider in [standalone, chained] {
+      kp::delete_key_provider(provider.id.0.clone())
+        .await
+        .unwrap();
+      kp::delete_key_provider(provider.id.0).await.unwrap();
+    }
+    purge_key(&memory.id).await;
+    assert_eq!(app_pick().await, c.id.0);
+  }
+
   // Purge the suite's keys, restoring the pre-suite selection.
   for id in [a.id, b.id, c.id] {
     ek::delete_encryption_key(id.0.clone()).await.unwrap();
@@ -354,6 +533,7 @@ pub(super) async fn encryption_key_usage_suite(
       verification_nonce: String::from("verification-nonce"),
       cipher: Default::default(),
       default: false,
+      app: false,
     })
     .await
     .unwrap();
@@ -504,6 +684,7 @@ pub(super) async fn filesystem_key_rotation_suite(
       verification_nonce: String::from("verification-nonce"),
       cipher: Default::default(),
       default: false,
+      app: false,
     })
     .await
     .unwrap();
@@ -671,6 +852,7 @@ pub(super) async fn key_initialization_suite() {
     provider: None,
     key_id: None,
     default: false,
+    app: false,
   }
   .resolve(&admin)
   .await
@@ -748,6 +930,7 @@ pub(super) async fn key_initialization_suite() {
     provider: None,
     key_id: None,
     default: false,
+    app: false,
   }
   .resolve(&admin)
   .await
@@ -765,6 +948,7 @@ pub(super) async fn key_initialization_suite() {
     provider: None,
     key_id: None,
     default: false,
+    app: false,
   }
   .resolve(&admin)
   .await
@@ -959,6 +1143,7 @@ pub(super) async fn encryption_key_delete_suite() {
     provider: None,
     key_id: None,
     default: false,
+    app: false,
   }
   .resolve(&admin)
   .await
@@ -975,6 +1160,7 @@ pub(super) async fn encryption_key_delete_suite() {
     provider: None,
     key_id: None,
     default: false,
+    app: false,
   }
   .resolve(&admin)
   .await
@@ -986,6 +1172,7 @@ pub(super) async fn encryption_key_delete_suite() {
     provider: None,
     cipher: None,
     default: None,
+    app: None,
   };
   let err = update(&other_file).resolve(&admin).await.unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);

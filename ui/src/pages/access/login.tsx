@@ -9,8 +9,8 @@ import { useRead } from "@/lib/hooks";
  * the auth api, and the audit trail of the logins themselves. The
  * tables are mogh_ui's: the providers and issuers from the Core
  * config are listed read only, the stored ones can be edited. A
- * provider's client secret is encrypted under an encryption key;
- * which one shows on the key's page. */
+ * stored provider's client secret is an app secret: it rests under
+ * the app key (no per-provider choice), listed on the key's page. */
 export default function LoginPage() {
   return (
     <>

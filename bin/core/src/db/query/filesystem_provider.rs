@@ -271,8 +271,20 @@ pub async fn update_filesystem_provider(
 pub async fn get_filesystem_provider_credential(
   id: &FilesystemProviderId,
 ) -> mogh_error::Result<Option<EncryptedData>> {
+  Ok(get_filesystem_provider_credential_with_key(id).await?.1)
+}
+
+/// The key the stored credential rests under with the envelope,
+/// read together (see
+/// [keyed_credential](crate::db::row::keyed_credential)).
+pub async fn get_filesystem_provider_credential_with_key(
+  id: &FilesystemProviderId,
+) -> mogh_error::Result<(
+  Option<EncryptionKeyId>,
+  Option<EncryptedData>,
+)> {
   let row = sqlx::query(
-    "SELECT credential_key, credential_key_nonce, \
+    "SELECT encryption_key, credential_key, credential_key_nonce, \
     credential_data, credential_data_nonce \
     FROM filesystem_providers WHERE id = $1",
   )
@@ -282,7 +294,7 @@ pub async fn get_filesystem_provider_credential(
   .context("Failed to query filesystem provider credential")?
   .context("No filesystem provider found with given ID")
   .status_code(StatusCode::NOT_FOUND)?;
-  Ok(crate::db::row::opt_envelope(&row, "credential")?)
+  Ok(crate::db::row::keyed_credential(&row)?)
 }
 
 /// Store the (encrypted) inline credential under the key, guarded

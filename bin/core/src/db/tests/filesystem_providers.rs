@@ -339,6 +339,7 @@ pub(super) async fn filesystem_providers_suite() {
         verification_nonce: String::from("vn"),
         cipher: Default::default(),
         default: false,
+        app: false,
       },
     )
     .await

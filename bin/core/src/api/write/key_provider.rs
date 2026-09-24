@@ -29,7 +29,7 @@ use crate::{
   encryption::{
     encrypt_data,
     key_provider::{
-      ensure_bootstrap_kind, probe_key_provider,
+      ensure_bootstrap_key, probe_key_provider,
       resolve_provider_credential,
     },
     rotate_encryption_key, rotate_envelope_key,
@@ -284,14 +284,21 @@ async fn stored_credential(
 }
 
 /// Load and vet the bootstrap key an inline credential is
-/// encrypted under.
+/// encrypted under ([ensure_bootstrap_key]): `provider` is the
+/// provider it would bootstrap, None on a create (a new provider
+/// can't be on any key's chain yet).
 async fn bootstrap_key(
   id: &EncryptionKeyId,
+  provider: Option<&KeyProviderId>,
 ) -> mogh_error::Result<
   cicada_client::entities::encryption_key::EncryptionKeyRecord,
 > {
   let key = query::encryption_key::get_encryption_key(&id.0).await?;
-  ensure_bootstrap_kind(&key)?;
+  ensure_bootstrap_key(
+    &key,
+    provider.map(std::slice::from_ref).unwrap_or_default(),
+  )
+  .await?;
   Ok(key)
 }
 
@@ -392,13 +399,13 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
           inline,
           has_file_paths,
         )?;
-        Some(bootstrap_key(&id).await?)
+        Some(bootstrap_key(&id, None).await?)
       }
       (Some(_), None) => {
         return Err(
           anyhow!(
-            "Inline credentials require 'encryption_key': the local \
-            'Disk' or 'Memory' kind bootstrap key to encrypt the credential under"
+            "Inline credentials require 'encryption_key': the \
+            bootstrap key to encrypt the credential under"
           )
           .status_code(StatusCode::BAD_REQUEST),
         );
@@ -692,10 +699,11 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
         .or_else(|| provider.encryption_key.clone())
         .context(
           "Storing an inline credential requires 'encryption_key': \
-          the local 'Disk' or 'Memory' kind bootstrap key to encrypt the credential under",
+          the bootstrap key to encrypt the credential under",
         )
         .status_code(StatusCode::BAD_REQUEST)?;
-      let bootstrap = bootstrap_key(&bootstrap_id).await?;
+      let bootstrap =
+        bootstrap_key(&bootstrap_id, Some(&provider.id)).await?;
       let encrypted =
         encrypt_credential(&bootstrap.id, &inline, &provider.id.0)
           .await?;
@@ -785,7 +793,8 @@ impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
       // Nothing stored to move: credential-file providers no-op.
       return Ok(provider);
     };
-    let bootstrap = bootstrap_key(&self.encryption_key).await?;
+    let bootstrap =
+      bootstrap_key(&self.encryption_key, Some(&provider.id)).await?;
     let current = provider.encryption_key.as_ref().context(
       "Key provider has a credential but no bootstrap key",
     )?;

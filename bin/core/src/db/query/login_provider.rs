@@ -224,8 +224,20 @@ pub async fn update_login_provider(
 pub async fn get_login_provider_credential(
   id: &LoginProviderId,
 ) -> mogh_error::Result<Option<EncryptedData>> {
+  Ok(get_login_provider_credential_with_key(id).await?.1)
+}
+
+/// The key the stored credential rests under with the envelope,
+/// read together (see
+/// [keyed_credential](crate::db::row::keyed_credential)).
+pub async fn get_login_provider_credential_with_key(
+  id: &LoginProviderId,
+) -> mogh_error::Result<(
+  Option<EncryptionKeyId>,
+  Option<EncryptedData>,
+)> {
   let row = sqlx::query(
-    "SELECT credential_key, credential_key_nonce, \
+    "SELECT encryption_key, credential_key, credential_key_nonce, \
     credential_data, credential_data_nonce \
     FROM login_providers WHERE id = $1",
   )
@@ -235,7 +247,7 @@ pub async fn get_login_provider_credential(
   .context("Failed to query login provider credential")?
   .context("No login provider found with given ID")
   .status_code(StatusCode::NOT_FOUND)?;
-  Ok(opt_envelope(&row, "credential")?)
+  Ok(crate::db::row::keyed_credential(&row)?)
 }
 
 /// Store the (encrypted) client secret under the key, guarded on
@@ -283,6 +295,26 @@ pub async fn list_login_providers_by_encryption_key(
   .fetch_all(pool())
   .await
   .context("Failed to query login providers by encryption key")?
+  .iter()
+  .map(login_provider_record)
+  .collect()
+}
+
+/// Login providers whose client secret rests under another key
+/// than `key`: the providers' part of moving every app secret onto
+/// the app key.
+pub async fn list_login_providers_with_secret_off_key(
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<Vec<LoginProviderRecord>> {
+  sqlx::query(
+    "SELECT * FROM login_providers \
+    WHERE encryption_key IS NOT NULL AND encryption_key <> $1 \
+    ORDER BY name ASC",
+  )
+  .bind(id_uuid(key)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query login providers under another key")?
   .iter()
   .map(login_provider_record)
   .collect()

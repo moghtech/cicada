@@ -31,7 +31,7 @@ pub struct Barbican {
 impl Barbican {
   /// For Barbican kind key providers, the application credential
   /// secret comes from the decrypted inline credential (wrapped
-  /// by a local bootstrap key), or the provider's `token_path`
+  /// by a bootstrap key), or the provider's `token_path`
   /// file.
   pub fn from_key_provider(
     provider: &KeyProviderRecord,

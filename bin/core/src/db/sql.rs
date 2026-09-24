@@ -16,7 +16,9 @@ use uuid::Uuid;
 ///
 /// - a unique violation (SQLSTATE 23505) to 409 CONFLICT: the
 ///   name-availability pre-checks race with concurrent writes and
-///   the (partial) unique indexes enforce this.
+///   the (partial) unique indexes enforce this. So do the
+///   single-holder encryption key flags (default, app), when two
+///   writes set one on different keys at once.
 /// - a restrict violation (SQLSTATE 23001) to 400 BAD REQUEST: a
 ///   purge of a row an ON DELETE RESTRICT reference still pins (an
 ///   encryption key still in use, a key provider a key uses, an
@@ -27,6 +29,13 @@ use uuid::Uuid;
 ///   a request naming the well formed id of a row that does not
 ///   exist (an unknown filesystem in a policy's list) is the
 ///   caller's mistake.
+/// - the key chain check (SQLSTATE 23514 on
+///   `encryption_key_chain_acyclic`, raised by the
+///   `ensure_acyclic_key_chain` trigger) to 400 BAD REQUEST: a
+///   key provider move or bootstrap key change that would make an
+///   External key load through itself. The handlers doing work
+///   before the write check first; this is the one guard every
+///   writer passes, race free.
 /// - a deadlock (40P01) or serialization failure (40001) to 409
 ///   CONFLICT: two concurrent writes locked the same rows in
 ///   opposite orders (eg. crossing environment reparents, each
@@ -57,6 +66,25 @@ pub fn conflict_on_unique_violation(
             ),
           ))
         }
+        // The single-holder key flags: a concurrent write gave the
+        // flag to another key between this one's clear and set.
+        Some("23505")
+          if matches!(
+            db.constraint(),
+            Some(
+              "encryption_keys_single_default"
+                | "encryption_keys_single_app"
+            )
+          ) =>
+        {
+          Some((
+            StatusCode::CONFLICT,
+            String::from(
+              "A concurrent change gave the flag to another key; \
+              retry the request",
+            ),
+          ))
+        }
         Some("23505") => Some((
           StatusCode::CONFLICT,
           format!(
@@ -81,6 +109,12 @@ pub fn conflict_on_unique_violation(
             db.constraint().unwrap_or("foreign key constraint")
           ),
         )),
+        Some("23514")
+          if db.constraint()
+            == Some("encryption_key_chain_acyclic") =>
+        {
+          Some((StatusCode::BAD_REQUEST, db.message().to_string()))
+        }
         Some("40P01" | "40001") => Some((
           StatusCode::CONFLICT,
           String::from(

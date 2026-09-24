@@ -57,7 +57,7 @@ func (d *loginProviderDataSource) Schema(_ context.Context, _ datasource.SchemaR
 			"token_exchange_enabled":            computedBool("Whether the provider's tokens can be exchanged for Cicada tokens."),
 			"token_exchange_audiences":          computedStringSet("The other client ids whose tokens are accepted for exchange."),
 			"token_exchange_max_token_age_secs": computedInt64("The maximum age of a token accepted for exchange (0: until it expires)."),
-			"encryption_key":                    computedString("The encryption key the client secret is encrypted under, when one is stored."),
+			"encryption_key":                    computedString("The encryption key the client secret rests under, when one is stored: the app key (while none is chosen, the key the secret fell back to)."),
 			"redirect_uri":                      computedString("The redirect / callback URI registered at the provider."),
 			"created_at":                        computedString("Creation time (ISO 8601)."),
 			"updated_at":                        computedString("Last update time (ISO 8601)."),

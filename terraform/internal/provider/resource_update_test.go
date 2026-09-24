@@ -7,7 +7,11 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/providerserver"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
@@ -408,13 +412,15 @@ func TestSecretUpdateBody(t *testing.T) {
 func encryptionKeyValue(kind string) encryptionKeyModel {
 	return encryptionKeyModel{
 		Id: types.StringValue("enckey_1"), Name: types.StringValue("main"), Kind: types.StringValue(kind),
-		Cipher: types.StringValue("XChaCha20Poly1305"), Default: types.BoolValue(false),
-		Initialized: types.BoolValue(true), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+		Cipher: types.StringValue("XChaCha20Poly1305"), Default: types.BoolValue(false), App: types.BoolValue(false),
+		UnrotatedAppSecrets: types.Int64Value(0), Initialized: types.BoolValue(true),
+		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	}
 }
 
 // TestEncryptionKeyUpdateBody checks `path` only goes out for Disk
-// keys and `provider` only for External ones.
+// keys, `provider` only for External ones, and `app` only when it
+// changes (changing it needs a super admin).
 func TestEncryptionKeyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": respond(client.EncryptionKey{Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305", CreatedAt: testTime, UpdatedAt: testTime}),
@@ -426,17 +432,272 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	external := encryptionKeyValue("External")
 	external.KeyProvider = types.StringValue("keyprov_1")
 	external.Path = types.StringValue("secret/cicada/key")
+	appKey := encryptionKeyValue("Database")
+	appKey.App = types.BoolValue(true)
+	renamedAppKey := appKey
+	renamedAppKey.Name = types.StringValue("renamed")
 	cases := []updateCase[encryptionKeyModel]{
 		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "cipher,default,id,name"},
 		{"disk", disk, disk, "cipher,default,id,name,path"},
 		{"external", external, external, "cipher,default,id,name,provider"},
+		{"app key renamed", appKey, renamedAppKey, "cipher,default,id,name"},
+		{"app set", encryptionKeyValue("Database"), appKey, "app,cipher,default,id,name"},
+		{"app unset", appKey, encryptionKeyValue("Database"), "app,cipher,default,id,name"},
 	}
 	for _, uc := range cases {
 		fake.reset()
 		_, _ = runUpdate(t, r, uc.prior, uc.planned)
-		if keys := keysOf(fake.sent("/write/UpdateEncryptionKey")); keys != uc.keys {
+		sent := fake.sent("/write/UpdateEncryptionKey")
+		if keys := keysOf(sent); keys != uc.keys {
 			t.Errorf("%s: body keys %s, want %s", uc.name, keys, uc.keys)
 		}
+		if app, ok := sent["app"]; ok && app != uc.planned.App.ValueBool() {
+			t.Errorf("%s: app %v", uc.name, app)
+		}
+	}
+}
+
+// TestUnrotatedAppSecretsPlan runs the framework's plan of an app
+// key: `unrotated_app_secrets` is unknown in the plan of every update
+// (Cicada changes the count without any change to the resource, so a
+// planned value could contradict the apply), while a plan without
+// changes keeps the state value (no perpetual diff).
+func TestUnrotatedAppSecretsPlan(t *testing.T) {
+	ctx := context.Background()
+	s := resourceSchemaOf(t, &encryptionKeyResource{})
+	typ := s.Type().TerraformType(ctx)
+	server := providerserver.NewProtocol6(New("test")())()
+	dynamic := func(v tftypes.Value) *tfprotov6.DynamicValue {
+		t.Helper()
+		dv, err := tfprotov6.NewDynamicValue(typ, v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &dv
+	}
+	prior := encryptionKeyValue("Database")
+	prior.App, prior.UnrotatedAppSecrets = types.BoolValue(true), types.Int64Value(2)
+	// plan plans the key with its configuration named name, `app`
+	// set as given. The proposed state is Terraform's: the
+	// configuration over the prior state's computed values.
+	plan := func(name string, app bool) encryptionKeyModel {
+		t.Helper()
+		proposed := prior
+		proposed.Name, proposed.App = types.StringValue(name), types.BoolValue(app)
+		config := rawObject(t, typ, map[string]tftypes.Value{
+			"name": tfString(name), "kind": tfString("Database"), "app": tfBool(app),
+		})
+		res, err := server.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+			TypeName:         "cicada_encryption_key",
+			PriorState:       dynamic(stateOf(t, s, prior).Raw),
+			ProposedNewState: dynamic(stateOf(t, s, proposed).Raw),
+			Config:           dynamic(config),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range res.Diagnostics {
+			t.Fatalf("plan %s: %s: %s", name, d.Summary, d.Detail)
+		}
+		raw, err := res.PlannedState.Unmarshal(typ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out encryptionKeyModel
+		if diags := (tfsdk.Plan{Schema: s, Raw: raw}).Get(ctx, &out); diags.HasError() {
+			t.Fatal(diags)
+		}
+		return out
+	}
+	if out := plan("main", true); out.UnrotatedAppSecrets.IsUnknown() || out.UnrotatedAppSecrets.ValueInt64() != 2 {
+		t.Errorf("no change: planned %v", out.UnrotatedAppSecrets)
+	}
+	// A rename leaves `app` alone, but the count is not the
+	// resource's to keep.
+	if out := plan("renamed", true); !out.UnrotatedAppSecrets.IsUnknown() || out.Id.ValueString() != "enckey_1" {
+		t.Errorf("rename: planned unrotated=%v id=%v", out.UnrotatedAppSecrets, out.Id)
+	}
+	if out := plan("main", false); !out.UnrotatedAppSecrets.IsUnknown() {
+		t.Errorf("app unset: planned %v", out.UnrotatedAppSecrets)
+	}
+}
+
+// appKeyEntity is the entity of the key `enckey_1` holding the app
+// flag, with unrotated app secrets left.
+func appKeyEntity(unrotated int64) client.EncryptionKey {
+	key := encryptionKeyEntity()
+	key.App, key.UnrotatedAppSecrets = true, unrotated
+	return key
+}
+
+// encryptionKeyEntity is the entity of the Database key `enckey_1`.
+func encryptionKeyEntity() client.EncryptionKey {
+	return client.EncryptionKey{
+		Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305",
+		CreatedAt: testTime, UpdatedAt: testTime,
+	}
+}
+
+// warningsContain reports whether some warning's summary or detail
+// contains text.
+func warningsContain(diags diag.Diagnostics, text string) bool {
+	for _, d := range diags.Warnings() {
+		if strings.Contains(d.Summary(), text) || strings.Contains(d.Detail(), text) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestEncryptionKeyUpdateSetsApp checks setting the app flag: a move
+// which leaves app secrets behind without an error warns, and a
+// failed move (the flag is kept, but the refresh reads it back so a
+// re-apply sends no `app`) says how to finish it.
+func TestEncryptionKeyUpdateSetsApp(t *testing.T) {
+	unrotated := int64(0)
+	updateStatus := http.StatusOK
+	_, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/UpdateEncryptionKey": func(map[string]any) (int, any) {
+			if updateStatus != http.StatusOK {
+				return updateStatus, map[string]any{"error": "Moved 1 of 3 app secrets; the rest keep their previous key"}
+			}
+			return http.StatusOK, appKeyEntity(unrotated)
+		},
+		"/read/GetEncryptionKey": func(map[string]any) (int, any) { return http.StatusOK, appKeyEntity(unrotated) },
+	})
+	r := &encryptionKeyResource{baseResource{client: c}}
+	prior := encryptionKeyValue("Database")
+	planned := prior
+	planned.App = types.BoolValue(true)
+	planned.UnrotatedAppSecrets, planned.UpdatedAt = types.Int64Unknown(), types.StringUnknown()
+
+	out, diags := runUpdate(t, r, prior, planned)
+	if diags.HasError() || len(diags.Warnings()) > 0 {
+		t.Fatalf("full move: %v", diags)
+	}
+	if !out.App.ValueBool() || out.UnrotatedAppSecrets.ValueInt64() != 0 {
+		t.Errorf("full move state: app=%v unrotated=%v", out.App, out.UnrotatedAppSecrets)
+	}
+
+	unrotated = 2
+	out, diags = runUpdate(t, r, prior, planned)
+	if diags.HasError() || !warningsContain(diags, "2 app secret(s) still rest") {
+		t.Errorf("unfinished move: %v", diags)
+	}
+	if out.UnrotatedAppSecrets.ValueInt64() != 2 {
+		t.Errorf("unfinished move state: unrotated=%v", out.UnrotatedAppSecrets)
+	}
+
+	updateStatus = http.StatusServiceUnavailable
+	_, diags = runUpdate(t, r, prior, planned)
+	if !errorsContain(diags, "Moved 1 of 3") || !errorsContain(diags, "set the app key again") {
+		t.Errorf("failed move: %v", diags)
+	}
+	// Unsetting the flag, or any other change, carries no such hint.
+	_, diags = runUpdate(t, r, planned, prior)
+	if !diags.HasError() || errorsContain(diags, "set the app key again") {
+		t.Errorf("failed unset: %v", diags)
+	}
+}
+
+// plannedNewKey is a create plan for a Database key, the computed
+// attributes unknown.
+func plannedNewKey(app bool) encryptionKeyModel {
+	planned := encryptionKeyValue("Database")
+	planned.App = types.BoolValue(app)
+	planned.Id, planned.Cipher, planned.Initialized = types.StringUnknown(), types.StringUnknown(), types.BoolUnknown()
+	planned.UnrotatedAppSecrets = types.Int64Unknown()
+	planned.CreatedAt, planned.UpdatedAt = types.StringUnknown(), types.StringUnknown()
+	return planned
+}
+
+// TestEncryptionKeyCreateAppKey checks a key created as the app key:
+// `app` travels in the create body, and a move of the app secrets
+// failing part way, which Cicada only logs (the create answers 200:
+// its response is the only copy of a Memory key's material), shows
+// as the entity's `unrotated_app_secrets` and warns how to finish it
+// (a re-apply does not). A failed create adopts nothing.
+func TestEncryptionKeyCreateAppKey(t *testing.T) {
+	// The create answers the record: key material, no
+	// `unrotated_app_secrets`.
+	record := map[string]any{
+		"id": "enckey_1", "name": "main", "kind": "Database", "cipher": "XChaCha20Poly1305", "app": true,
+		"key": "bWFzdGVyLWtleQ", "created_at": testTime, "updated_at": testTime,
+	}
+	entity := appKeyEntity(0)
+	createStatus := http.StatusOK
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/CreateEncryptionKey": func(map[string]any) (int, any) {
+			if createStatus != http.StatusOK {
+				return createStatus, map[string]any{"error": "An encryption key named 'main' already exists"}
+			}
+			return http.StatusOK, record
+		},
+		"/read/GetEncryptionKey": func(map[string]any) (int, any) { return http.StatusOK, entity },
+	})
+	r := &encryptionKeyResource{baseResource{client: c}}
+	requests := func() string { return strings.Join(fake.paths(), ",") }
+	const created = "/write/CreateEncryptionKey,/read/GetEncryptionKey"
+
+	// Every app secret moved.
+	out, stored, diags := runCreate(t, r, plannedNewKey(true))
+	if diags.HasError() || len(diags.Warnings()) > 0 || !stored {
+		t.Fatalf("create: stored=%v diags=%v", stored, diags)
+	}
+	if !out.App.ValueBool() || out.UnrotatedAppSecrets.ValueInt64() != 0 || out.Id.ValueString() != "enckey_1" {
+		t.Errorf("create state: %+v", out)
+	}
+	if sent := fake.sent("/write/CreateEncryptionKey"); sent["app"] != true {
+		t.Errorf("create body: %v", sent)
+	}
+	if paths := requests(); paths != created {
+		t.Errorf("create requests: %s", paths)
+	}
+
+	// The move fails part way: still a 200, the entity counts the
+	// remainder.
+	entity = appKeyEntity(2)
+	fake.reset()
+	out, stored, diags = runCreate(t, r, plannedNewKey(true))
+	if diags.HasError() || !stored {
+		t.Fatalf("partial move: stored=%v diags=%v", stored, diags)
+	}
+	if !warningsContain(diags, "2 app secret(s) still rest") || !warningsContain(diags, "re-apply does not") ||
+		!warningsContain(diags, "UpdateEncryptionKey with app: true") {
+		t.Errorf("partial move warnings: %v", diags)
+	}
+	if !out.App.ValueBool() || out.UnrotatedAppSecrets.ValueInt64() != 2 {
+		t.Errorf("partial move state: %+v", out)
+	}
+	if paths := requests(); paths != created {
+		t.Errorf("partial move requests: %s", paths)
+	}
+
+	// A failed create made no key: nothing is looked up or tracked.
+	createStatus = http.StatusConflict
+	fake.reset()
+	_, stored, diags = runCreate(t, r, plannedNewKey(true))
+	if !errorsContain(diags, "already exists") || stored {
+		t.Errorf("failed create: stored=%v diags=%v", stored, diags)
+	}
+	if paths := requests(); paths != "/write/CreateEncryptionKey" {
+		t.Errorf("failed create requests: %s", paths)
+	}
+
+	// A plain key sends `app: false` and warns about nothing.
+	createStatus = http.StatusOK
+	record["app"] = false
+	entity = encryptionKeyEntity()
+	fake.reset()
+	out, _, diags = runCreate(t, r, plannedNewKey(false))
+	if diags.HasError() || len(diags.Warnings()) > 0 || out.App.ValueBool() {
+		t.Fatalf("plain create: state=%+v diags=%v", out, diags)
+	}
+	if sent := fake.sent("/write/CreateEncryptionKey"); sent["app"] != false {
+		t.Errorf("plain create body: %v", sent)
+	}
+	if paths := requests(); paths != created {
+		t.Errorf("plain create requests: %s", paths)
 	}
 }
 
@@ -451,10 +712,7 @@ func TestEncryptionKeyCreateKeepsStateOnFailedRead(t *testing.T) {
 		}),
 		"/read/GetEncryptionKey": apiError(http.StatusBadGateway, "upstream unavailable"),
 	})
-	planned := encryptionKeyValue("Database")
-	planned.Id, planned.Cipher, planned.Initialized = types.StringUnknown(), types.StringUnknown(), types.BoolUnknown()
-	planned.CreatedAt, planned.UpdatedAt = types.StringUnknown(), types.StringUnknown()
-	out, stored, diags := runCreate(t, &encryptionKeyResource{baseResource{client: c}}, planned)
+	out, stored, diags := runCreate(t, &encryptionKeyResource{baseResource{client: c}}, plannedNewKey(false))
 	if !diags.HasError() {
 		t.Fatal("the failed read must fail the apply")
 	}

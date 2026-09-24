@@ -100,6 +100,88 @@ pub(super) async fn workload_identity_suite() {
     );
   }
 
+  // Urls carrying credentials (URL userinfo) are refused (400) by
+  // the hooks too, whatever the auth server let through: the issuer
+  // and a JWKS url, on create and update. Nothing is stored, and the
+  // refusal never echoes the credential.
+  let with_credentials = |mut issuer: TrustedIssuer, field: &str| {
+    match field {
+      "issuer" => {
+        issuer.issuer =
+          String::from("https://ci:hunter2@token.example.com")
+      }
+      _ => {
+        issuer.keys = TrustedIssuerKeys::JwksUri(String::from(
+          "http://ci:hunter2@token.example.com/jwks",
+        ))
+      }
+    }
+    issuer
+  };
+  let refused = |err: mogh_error::Error, field: &str| {
+    assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
+    let message = format!("{:#}", err.error);
+    assert!(message.contains(&format!("'{field}'")), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
+  };
+  for field in ["issuer", "keys"] {
+    let err = ti::create_issuer(with_credentials(
+      issuer("wlIssuerCreds001", Vec::new()),
+      field,
+    ))
+    .await
+    .unwrap_err();
+    refused(err, field);
+    // Through the auth server's hook as well.
+    let err = crate::auth::CicadaAuthImpl
+      .create_trusted_issuer(with_credentials(
+        issuer("wlIssuerCreds001", Vec::new()),
+        field,
+      ))
+      .await
+      .unwrap_err();
+    refused(err, field);
+    let err =
+      ti::update_issuer(with_credentials(github.clone(), field))
+        .await
+        .unwrap_err();
+    refused(err, field);
+    let err = crate::auth::CicadaAuthImpl
+      .update_trusted_issuer(with_credentials(github.clone(), field))
+      .await
+      .unwrap_err();
+    refused(err, field);
+  }
+  // A username alone is a credential too.
+  let mut username_only = issuer("wlIssuerCreds001", Vec::new());
+  username_only.keys = TrustedIssuerKeys::JwksUri(String::from(
+    "https://ci@token.example.com/jwks",
+  ));
+  refused(
+    ti::create_issuer(username_only).await.unwrap_err(),
+    "keys",
+  );
+  assert_eq!(
+    ti::list_issuers().await.unwrap(),
+    [github.clone(), cluster.clone()]
+  );
+  assert!(
+    query::trusted_issuer::find_trusted_issuer_id("wlIssuerCreds001")
+      .await
+      .unwrap()
+      .is_none()
+  );
+  // An `@` outside the authority is no credential, and a static
+  // key set is json.
+  let mut at_in_path = issuer("wlIssuerCreds002", Vec::new());
+  at_in_path.keys = TrustedIssuerKeys::JwksUri(String::from(
+    "https://token.example.com/keys/ci@example.com",
+  ));
+  ti::create_issuer(at_in_path).await.unwrap();
+  ti::delete_issuer(String::from("wlIssuerCreds002"))
+    .await
+    .unwrap();
+
   // ==== the user of a rule ====
 
   // Created on first use: enabled whatever `enable_new_users`

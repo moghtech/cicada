@@ -10,9 +10,10 @@
 //!   admins over the auth api. The auth server owns the shape of
 //!   the configuration, so it is stored as json, except for the
 //!   client secret: that is blanked out of the json and stored
-//!   envelope encrypted under an encryption key (the provider's
-//!   TypeID as associated data), like every other provider
-//!   credential.
+//!   envelope encrypted (the provider's TypeID as associated data).
+//!   It is an app secret, so it rests under the app key (see
+//!   [seal_app_secret]) and follows the flag when another key is
+//!   chosen; there is no per provider key choice.
 //!
 //! The auth server asks for the stored providers on every
 //! (unauthenticated) `GetLoginOptions`, so the decrypted list is
@@ -26,14 +27,13 @@ use std::{sync::LazyLock, time::Duration};
 
 use cicada_client::entities::{
   EncryptedData,
-  encryption_key::EncryptionKeyId,
   external_login::ExternalLoginKind,
   log::LogTargetKind,
   login_provider::{LoginProviderId, LoginProviderRecord},
   typeid::ResourceId as _,
 };
 use mogh_auth_client::config::{
-  ExternalLoginProvider, ExternalLoginProviderConfig,
+  ExternalLoginProvider, ExternalLoginProviderConfig, OidcConfig,
   TokenExchangeConfig,
 };
 use mogh_error::{
@@ -43,8 +43,9 @@ use mogh_error::{
 use zeroize::Zeroize as _;
 
 use crate::{
-  api::{audit::AuditTarget, write::credential_encryption_key},
+  api::audit::AuditTarget,
   auth::load_cache::LoadCache,
+  clients::ensure_url_no_userinfo,
   config::core_config,
   db::{
     query::login_provider::{
@@ -53,7 +54,7 @@ use crate::{
     },
     sql::{id_uuid, new_id},
   },
-  encryption::{decrypt_string, encrypt_data},
+  encryption::{decrypt_string, seal_app_secret},
 };
 
 /// How long the decrypted stored providers are served from memory.
@@ -138,9 +139,10 @@ impl Drop for DecryptedProviders {
 static CACHE: LoadCache<DecryptedProviders> =
   LoadCache::new(CACHE_TTL);
 
-/// Drops the cached providers: after every write here, and when an
-/// encryption key becomes usable (its providers were unusable
-/// until then).
+/// Drops the cached providers: after every write here, whenever
+/// client secrets move to another key, and when an encryption key
+/// becomes usable (its providers were unusable until then) or is
+/// uninitialized (they are unusable from then on).
 pub fn invalidate_cache() {
   CACHE.invalidate();
 }
@@ -328,13 +330,48 @@ fn token_exchange_json(
   )
 }
 
+/// Refuses (400) a provider whose urls carry credentials: the
+/// OIDC `provider` (discovery and the token endpoint are reached
+/// below it) and `redirect_host`. The auth server refuses them
+/// before calling in here; this is the backstop, so Cicada never
+/// stores one either way. Github / Google have no configurable
+/// urls.
+pub fn ensure_provider_urls(
+  config: &ExternalLoginProviderConfig,
+) -> mogh_error::Result<()> {
+  match config {
+    ExternalLoginProviderConfig::Oidc(config) => {
+      ensure_oidc_urls(config)
+    }
+    ExternalLoginProviderConfig::Github(_)
+    | ExternalLoginProviderConfig::Google(_) => Ok(()),
+  }
+}
+
+fn ensure_oidc_urls(config: &OidcConfig) -> mogh_error::Result<()> {
+  ensure_url_no_userinfo("provider", &config.provider)?;
+  ensure_url_no_userinfo("redirect_host", &config.redirect_host)
+}
+
+/// Refuses a Core config whose `oidc` urls carry credentials, like
+/// [ensure_provider_urls] refuses a stored provider. Run at startup
+/// before the config is logged (the startup log prints the urls as
+/// they are), whether or not the provider is enabled: the error
+/// names the field, never the url.
+pub fn ensure_static_provider_urls() -> mogh_error::Result<()> {
+  ensure_oidc_urls(&core_config().oidc)
+    .map_err(|e| e.error.context("Invalid 'oidc' config"))?;
+  Ok(())
+}
+
 /// Stores a provider created over the auth api, under the id the
-/// auth server generated for it. Its client secret is encrypted
-/// under the instance default encryption key;
-/// `UpdateLoginProviderEncryptionKey` moves it to another.
+/// auth server generated for it. Its client secret, if any, is
+/// sealed under the app key ([seal_app_secret]); a provider without
+/// one holds no envelope and no key.
 pub async fn create_provider(
   provider: ExternalLoginProvider,
 ) -> mogh_error::Result<LoginProviderRecord> {
+  ensure_provider_urls(&provider.config)?;
   let (config, secret) = split_secret(provider.config)?;
   // The id is generated up front so the secret can be encrypted
   // (with the id as associated data) and inserted atomically with
@@ -343,15 +380,12 @@ pub async fn create_provider(
   let secret = if secret.is_empty() {
     None
   } else {
-    let encryption_key =
-      credential_encryption_key(None, None).await?;
-    let encrypted = encrypt_data(
-      &encryption_key.0,
+    let (encryption_key, encrypted) = seal_app_secret(
       secret.as_bytes(),
       &LoginProviderId::from_u128(id.as_u128()).0,
     )
     .await?;
-    Some((id_uuid(&encryption_key)?, encrypted))
+    Some((id_uuid(&encryption_key.id)?, encrypted))
   };
   let created =
     query::create_login_provider(CreateLoginProviderQuery {
@@ -372,20 +406,21 @@ pub async fn create_provider(
 /// Replaces a stored provider with the one the auth server merged
 /// (it always carries the final client secret: a new one, or the
 /// existing one carried over). The envelope is only rewritten when
-/// the secret really changed, under the key it already rests
-/// under, so saving a provider does not churn its envelope or
-/// move it off a key it was deliberately put on.
+/// the secret really changed, then sealed under the app key
+/// ([seal_app_secret]); an unchanged secret keeps its envelope (no
+/// churn, even while it rests under another key: moving the app
+/// secrets onto the app key is the app flag's job).
 ///
 /// While the stored secret cannot be decrypted the provider was
 /// handed out [unusable](unusable_provider), and what comes back
 /// may just echo that (disabled, no secret). Saving it would
 /// disable the provider for good, so the update is refused unless
 /// it enters the client secret again, which is the way out when
-/// the key is lost: the fresh secret is stored under the current
-/// key if that still encrypts, else under the default key.
+/// the key is lost: the fresh secret is sealed under the app key.
 pub async fn update_provider(
   provider: ExternalLoginProvider,
 ) -> mogh_error::Result<LoginProviderRecord> {
+  ensure_provider_urls(&provider.config)?;
   let StoredLoginProvider {
     record,
     secret: envelope,
@@ -407,39 +442,21 @@ pub async fn update_provider(
       UpdateSecret::Keep
     }
     Ok(_) if secret.is_empty() => UpdateSecret::Clear,
-    Ok(_) => {
-      let encryption_key = credential_encryption_key(
-        None,
-        record.encryption_key.clone(),
-      )
-      .await?;
-      let encrypted = encrypt_data(
-        &encryption_key.0,
-        secret.as_bytes(),
-        &record.id.0,
-      )
-      .await?;
-      UpdateSecret::Set(encryption_key, encrypted)
-    }
+    Ok(_) => seal_secret(secret.as_bytes(), &record.id.0).await?,
     Err(e) if secret.is_empty() => {
       warn!("Refusing login provider update | {:#}", e.error);
       return Err(
         anyhow!(
-          "The client secret of '{}' cannot be decrypted right now           (its encryption key is unavailable), so the provider shows           as disabled. Enter the client secret again to store it           under a usable key, or make its encryption key available",
+          "The client secret of '{}' cannot be decrypted right now \
+          (its encryption key is unavailable), so the provider shows \
+          as disabled. Enter the client secret again to store it \
+          under the app key, or make its encryption key available",
           record.name
         )
         .status_code(StatusCode::CONFLICT),
       );
     }
-    Err(_) => {
-      let (encryption_key, encrypted) = encrypt_under_usable_key(
-        record.encryption_key.clone(),
-        secret.as_bytes(),
-        &record.id.0,
-      )
-      .await?;
-      UpdateSecret::Set(encryption_key, encrypted)
-    }
+    Err(_) => seal_secret(secret.as_bytes(), &record.id.0).await?,
   };
 
   let updated =
@@ -457,31 +474,14 @@ pub async fn update_provider(
   updated
 }
 
-/// Encrypts under `current`, falling back to the instance default
-/// key when `current` cannot encrypt (the reason the secret is
-/// being entered again).
-async fn encrypt_under_usable_key(
-  current: Option<EncryptionKeyId>,
-  data: &[u8],
+/// A changed client secret, sealed under the app key.
+async fn seal_secret(
+  secret: &[u8],
   associated_data: &String,
-) -> mogh_error::Result<(EncryptionKeyId, EncryptedData)> {
-  let default = credential_encryption_key(None, None).await?;
-  let mut last_error = None;
-  for encryption_key in current.into_iter().chain([default]) {
-    match encrypt_data(&encryption_key.0, data, associated_data).await
-    {
-      Ok(encrypted) => return Ok((encryption_key, encrypted)),
-      Err(e) => {
-        warn!(
-          "Cannot encrypt login provider client secret under key           '{}' | {:#}",
-          encryption_key.0, e.error
-        );
-        last_error = Some(e);
-      }
-    }
-  }
-  // The chain always holds the default key.
-  Err(last_error.expect("at least one encryption key was tried"))
+) -> mogh_error::Result<UpdateSecret> {
+  let (encryption_key, encrypted) =
+    seal_app_secret(secret, associated_data).await?;
+  Ok(UpdateSecret::Set(encryption_key.id, encrypted))
 }
 
 /// Deletes a stored provider and every user's link to it.
@@ -495,7 +495,7 @@ pub async fn delete_provider(
 
 #[cfg(test)]
 mod tests {
-  use mogh_auth_client::config::{NamedOauthConfig, OidcConfig};
+  use mogh_auth_client::config::NamedOauthConfig;
 
   use super::*;
 

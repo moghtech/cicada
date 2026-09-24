@@ -108,7 +108,6 @@ use crate::api::write;
     write::restore_key_provider,
     write::batch_restore_key_providers,
     // LOGIN PROVIDER
-    write::update_login_provider_encryption_key,
     write::rotate_login_provider_envelope_key,
     // ENCRYPTION KEY
     write::create_encryption_key,

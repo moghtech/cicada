@@ -49,7 +49,7 @@ pub async fn decrypt_data<A: AssociatedData>(
     match encryption_keys().get_or_insert(encryption_key_id).await {
       Ok(master) => master,
       // A key awaiting initialization (Memory kind, or a remote key
-      // whose Memory bootstrap awaits initialization) reads as
+      // whose provider chain ends at one) reads as
       // absent data. Any other load failure (unreachable KMS, bad
       // key file) is a real error: silently empty data would look
       // like data loss.

@@ -336,6 +336,7 @@ pub(super) async fn key_providers_suite() {
       path: None,
       provider: Some(provider2.id.clone()),
       default: None,
+      app: None,
     },
   )
   .await
@@ -915,4 +916,585 @@ async fn key_provider_clears_suite(
     kp::delete_key_provider(provider.0).await.unwrap();
   }
   purge_key(&bootstrap.id).await;
+}
+
+/// Bootstrap keys of any kind, loops refused. An External key's
+/// provider can be bootstrapped by another External key, chaining
+/// providers (D -> P1 <- K1 -> P2 <- K2 here: K1 lives on P1, which
+/// D bootstraps, and bootstraps P2, which K2 lives on). A change
+/// closing a loop is refused by the `ensure_acyclic_key_chain`
+/// trigger whichever writer makes it (400 through the central
+/// mapping), and by the handlers' pre-check before any work: a
+/// key-wide rotation moves nothing. Purges its own fixtures.
+pub(super) async fn key_chain_suite() {
+  use cicada_client::{
+    api::write::{
+      CreateKeyProvider, RotateEncryptionKey, UpdateEncryptionKey,
+      UpdateKeyProviderEncryptionKey,
+    },
+    entities::{
+      encryption_key::{EncryptionKeyKind, EncryptionKeyRecord},
+      key_provider::{KeyProviderKind, KeyProviderRecord},
+    },
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::db::query::{encryption_key as ek, key_provider as kp};
+  use crate::db::sql::{
+    conflict_on_unique_violation, id_uuid, new_id,
+  };
+  use crate::encryption::encryption_keys;
+
+  async fn provider(
+    name: &str,
+    bootstrap: &EncryptionKeyRecord,
+  ) -> KeyProviderRecord {
+    kp::create_key_provider(kp::CreateKeyProviderQuery {
+      id: new_id(),
+      name: String::from(name),
+      kind: KeyProviderKind::Vault,
+      endpoint: String::from("http://127.0.0.1:8200"),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: Some(id_uuid(&bootstrap.id).unwrap()),
+      credential: Some(encrypted_data(name)),
+    })
+    .await
+    .unwrap()
+  }
+
+  /// An External key on `provider`, its material seeded as if
+  /// loaded from the KMS.
+  async fn external_key(
+    name: &str,
+    provider: &KeyProviderRecord,
+    byte: u8,
+  ) -> EncryptionKeyRecord {
+    let key =
+      ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+        kind: EncryptionKeyKind::External,
+        path: None,
+        key: Some(format!("secret/cicada/{name}")),
+        provider: Some(id_uuid(&provider.id).unwrap()),
+        ..disk_key_query(name)
+      })
+      .await
+      .unwrap();
+    encryption_keys().insert(
+      key.id.0.clone(),
+      mogh_encryption::Key::from_bytes(&mut [byte; 32]),
+      Default::default(),
+    );
+    key
+  }
+
+  /// The trigger's refusal: SQLSTATE 23514 on the chain
+  /// constraint, a 400 naming the looping key once mapped.
+  fn loop_refused(err: mogh_error::Error, looped: &str) {
+    let refusal = err.error.chain().find_map(|cause| {
+      let db =
+        cause.downcast_ref::<sqlx::Error>()?.as_database_error()?;
+      Some((
+        db.code()?.into_owned(),
+        db.constraint().map(String::from),
+      ))
+    });
+    assert_eq!(
+      refusal,
+      Some((
+        String::from("23514"),
+        Some(String::from("encryption_key_chain_acyclic"))
+      )),
+      "{:#}",
+      err.error
+    );
+    let mapped = conflict_on_unique_violation(err);
+    assert_eq!(mapped.status, axum::http::StatusCode::BAD_REQUEST);
+    assert!(
+      format!("{:#}", mapped.error)
+        .contains(&format!("Encryption key '{looped}' would load")),
+      "{:#}",
+      mapped.error
+    );
+  }
+
+  let root = seeded_memory_key("chain-root", 91).await;
+  let p1 = provider("chain-p1", &root).await;
+  let k1 = external_key("chain-k1", &p1, 92).await;
+  // Chained: P2's credential under an External key.
+  let p2 = provider("chain-p2", &k1).await;
+  let k2 = external_key("chain-k2", &p2, 93).await;
+
+  // The pre-check walk: a key's chain passes its own provider and
+  // every provider behind it, never one in front of it.
+  assert_eq!(
+    kp::key_chain_reaches_provider(
+      &k2.id,
+      std::slice::from_ref(&p1.id)
+    )
+    .await
+    .unwrap()
+    .as_deref(),
+    Some("chain-p1")
+  );
+  assert_eq!(
+    kp::key_chain_reaches_provider(
+      &k1.id,
+      std::slice::from_ref(&p2.id)
+    )
+    .await
+    .unwrap(),
+    None
+  );
+  assert_eq!(
+    kp::key_chain_reaches_provider(
+      &root.id,
+      &[p1.id.clone(), p2.id.clone()]
+    )
+    .await
+    .unwrap(),
+    None
+  );
+
+  // The trigger, at the query layer (no handler pre-check): P1
+  // under K1, which lives on P1 ...
+  let err = kp::update_key_provider_credential_if(
+    &p1.id,
+    &k1.id,
+    encrypted_data("chain-p1-self"),
+    "chain-p1-key",
+  )
+  .await
+  .expect_err("a key bootstrapping its own provider");
+  loop_refused(err, "chain-k1");
+  // ... P1 under K2, whose chain runs through P1 ...
+  let err = kp::update_key_provider_credential_if(
+    &p1.id,
+    &k2.id,
+    encrypted_data("chain-p1-loop"),
+    "chain-p1-key",
+  )
+  .await
+  .expect_err("a two provider loop");
+  loop_refused(err, "chain-k2");
+  // ... and K1 moved onto P2, which K1 bootstraps.
+  let err = ek::update_encryption_key(UpdateEncryptionKey {
+    provider: Some(p2.id.clone()),
+    ..set_default_key(&k1.id, false)
+  })
+  .await
+  .expect_err("a key moved behind itself");
+  loop_refused(err, "chain-k1");
+  // Nothing landed.
+  assert_eq!(
+    kp::get_key_provider(&p1.id.0)
+      .await
+      .unwrap()
+      .encryption_key
+      .unwrap()
+      .0,
+    root.id.0
+  );
+  assert_eq!(
+    ek::get_encryption_key(&k1.id.0)
+      .await
+      .unwrap()
+      .provider
+      .unwrap()
+      .0,
+    p1.id.0
+  );
+  // A change that keeps the chain open lands: P2 onto the root and
+  // back behind K1.
+  assert!(
+    kp::update_key_provider_credential_if(
+      &p2.id,
+      &root.id,
+      encrypted_data("chain-p2-root"),
+      "chain-p2-key",
+    )
+    .await
+    .unwrap()
+  );
+  assert!(
+    kp::update_key_provider_credential_if(
+      &p2.id,
+      &k1.id,
+      encrypted_data("chain-p2-back"),
+      "chain-p2-root-key",
+    )
+    .await
+    .unwrap()
+  );
+
+  // The handlers refuse before any work.
+  let args = write_args(
+    user_client("key-chain-admin", true, Vec::new()).await,
+  );
+  let err = UpdateKeyProviderEncryptionKey {
+    id: p1.id.clone(),
+    encryption_key: k2.id.clone(),
+  }
+  .resolve(&args)
+  .await
+  .expect_err("a bootstrap key loading through the provider");
+  assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", err.error)
+      .contains("loads through key provider 'chain-p1'"),
+    "{:#}",
+    err.error
+  );
+  // A key-wide rotation of the root onto K1 would move P1's
+  // credential under K1, which lives on P1: refused up front, and
+  // nothing moved.
+  let err = RotateEncryptionKey {
+    from: root.id.clone(),
+    to: k1.id.clone(),
+  }
+  .resolve(&args)
+  .await
+  .expect_err("a rotation closing a loop");
+  assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", err.error)
+      .contains("loads through key provider 'chain-p1'"),
+    "{:#}",
+    err.error
+  );
+  let untouched = kp::get_key_provider_credential(&p1.id)
+    .await
+    .unwrap()
+    .unwrap();
+  assert_eq!(untouched.data, "chain-p1-data");
+
+  // Any kind bootstraps through the handlers: a Database key on
+  // create (refused before), then an External key (K2, at the end
+  // of the chain) on a move, which decrypts through the chain.
+  let database =
+    ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      kind: EncryptionKeyKind::Database,
+      path: None,
+      key: Some(String::from("placeholder")),
+      ..disk_key_query("chain-database")
+    })
+    .await
+    .unwrap();
+  encryption_keys().insert(
+    database.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [94; 32]),
+    Default::default(),
+  );
+  let okms = CreateKeyProvider {
+    name: String::from("chain-okms"),
+    kind: KeyProviderKind::OvhKms,
+    endpoint: String::from("https://eu-west-rbx.okms.ovh.net"),
+    auth_endpoint: None,
+    kms_id: Some(String::from(
+      "0b0e0f00-0000-4000-8000-000000000000",
+    )),
+    credential_id: None,
+    credential: Some(String::from("chain-token")),
+    certificate: None,
+    certificate_key: None,
+    encryption_key: Some(database.id.clone()),
+    token_path: None,
+    certificate_path: None,
+    certificate_key_path: None,
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(okms.encryption_key.as_ref().unwrap().0, database.id.0);
+  let okms = UpdateKeyProviderEncryptionKey {
+    id: okms.id.clone(),
+    encryption_key: k2.id.clone(),
+  }
+  .resolve(&args)
+  .await
+  .unwrap();
+  assert_eq!(okms.encryption_key.as_ref().unwrap().0, k2.id.0);
+  let credential =
+    crate::encryption::key_provider::resolve_provider_credential(
+      &okms,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+  {
+    use secrecy::ExposeSecret as _;
+    assert_eq!(
+      credential.token.unwrap().expose_secret(),
+      "chain-token"
+    );
+  }
+
+  // Cleanup, front of the chain first (the RESTRICT references
+  // hold each purge until what points at it is gone).
+  kp::delete_key_provider(okms.id.0.clone()).await.unwrap();
+  kp::delete_key_provider(okms.id.0).await.unwrap();
+  purge_key(&database.id).await;
+  purge_key(&k2.id).await;
+  kp::delete_key_provider(p2.id.0.clone()).await.unwrap();
+  kp::delete_key_provider(p2.id.0).await.unwrap();
+  purge_key(&k1.id).await;
+  kp::delete_key_provider(p1.id.0.clone()).await.unwrap();
+  kp::delete_key_provider(p1.id.0).await.unwrap();
+  purge_key(&root.id).await;
+  for key in [&database, &k2, &k1, &root] {
+    encryption_keys().remove(&key.id.0);
+  }
+}
+
+/// `self_loading` on the key entity (`encryption_key_self_loading`
+/// in the schema), what the UI's Memory warnings key off: true for
+/// Disk / Database keys and an External key on a provider with
+/// credential files, false for a Memory key, an External key whose
+/// provider chain ends at a Memory key (directly or through another
+/// External key), and an archived key. Every response carrying the
+/// entity fills it in, the redacted ones (non-admin readers)
+/// included. Purges its own fixtures.
+pub(super) async fn self_loading_suite() {
+  use cicada_client::{
+    api::{
+      read::{
+        GetEncryptionKey, ListArchivedEncryptionKeys,
+        ListEncryptionKeys,
+      },
+      write::RestoreEncryptionKey,
+    },
+    entities::{
+      encryption_key::{
+        EncryptionKeyEntity, EncryptionKeyKind, EncryptionKeyRecord,
+      },
+      key_provider::{KeyProviderKind, KeyProviderRecord},
+    },
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::db::query::{encryption_key as ek, key_provider as kp};
+  use crate::db::sql::{id_uuid, new_id};
+
+  /// A Vault provider: its credential under `bootstrap`, or read
+  /// from a file on the Core host when None.
+  async fn provider(
+    name: &str,
+    bootstrap: Option<&EncryptionKeyRecord>,
+  ) -> KeyProviderRecord {
+    kp::create_key_provider(kp::CreateKeyProviderQuery {
+      id: new_id(),
+      name: String::from(name),
+      kind: KeyProviderKind::Vault,
+      endpoint: String::from("http://127.0.0.1:8200"),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: bootstrap
+        .is_none()
+        .then(|| String::from("/var/lib/cicada/vault-token")),
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: bootstrap.map(|key| id_uuid(&key.id).unwrap()),
+      credential: bootstrap.map(|_| encrypted_data(name)),
+    })
+    .await
+    .unwrap()
+  }
+
+  async fn external_key(
+    name: &str,
+    provider: &KeyProviderRecord,
+  ) -> EncryptionKeyRecord {
+    ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      kind: EncryptionKeyKind::External,
+      path: None,
+      key: Some(format!("secret/cicada/{name}")),
+      provider: Some(id_uuid(&provider.id).unwrap()),
+      ..disk_key_query(name)
+    })
+    .await
+    .unwrap()
+  }
+
+  let disk = disk_key("selfload-disk").await;
+  let database =
+    ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+      kind: EncryptionKeyKind::Database,
+      path: None,
+      key: Some(String::from("placeholder")),
+      ..disk_key_query("selfload-database")
+    })
+    .await
+    .unwrap();
+  let memory = seeded_memory_key("selfload-memory", 71).await;
+  let files = provider("selfload-files", None).await;
+  let on_files = external_key("selfload-on-files", &files).await;
+  let on_memory_provider =
+    provider("selfload-memory-provider", Some(&memory)).await;
+  let on_memory =
+    external_key("selfload-on-memory", &on_memory_provider).await;
+  // Two hops: the chain still ends at the Memory key.
+  let chained_provider =
+    provider("selfload-chained-provider", Some(&on_memory)).await;
+  let chained =
+    external_key("selfload-chained", &chained_provider).await;
+  // Two hops ending at a Disk key.
+  let on_disk_provider =
+    provider("selfload-disk-provider", Some(&disk)).await;
+  let on_disk =
+    external_key("selfload-on-disk", &on_disk_provider).await;
+
+  let expected = [
+    (&disk, true),
+    (&database, true),
+    (&memory, false),
+    (&on_files, true),
+    (&on_memory, false),
+    (&chained, false),
+    (&on_disk, true),
+  ];
+
+  fn check(
+    keys: &[EncryptionKeyEntity],
+    expected: &[(&EncryptionKeyRecord, bool)],
+    reader: &str,
+  ) {
+    for (key, self_loading) in expected {
+      let entity = keys
+        .iter()
+        .find(|entity| entity.id.0 == key.id.0)
+        .unwrap_or_else(|| {
+          panic!("{reader}: '{}' not listed", key.name)
+        });
+      assert_eq!(
+        entity.self_loading, *self_loading,
+        "{reader}: '{}'",
+        key.name
+      );
+    }
+  }
+
+  // The helpers: one key, and a listing (one query).
+  for (key, self_loading) in expected {
+    let entity =
+      crate::encryption::encryption_key_entity(key.clone())
+        .await
+        .unwrap();
+    assert_eq!(entity.self_loading, self_loading, "{}", key.name);
+  }
+  let entities = crate::encryption::encryption_key_entities(
+    expected.iter().map(|(key, _)| (*key).clone()).collect(),
+  )
+  .await
+  .unwrap();
+  check(&entities, &expected, "encryption_key_entities");
+  // No query for nothing.
+  assert!(
+    crate::encryption::encryption_key_entities(Vec::new())
+      .await
+      .unwrap()
+      .is_empty()
+  );
+
+  // The read api, for an admin and redacted for a plain user: it is
+  // not secret, the UI warns every reader of a key which is not.
+  let admin_client =
+    user_client("selfload-admin", true, Vec::new()).await;
+  let admin = read_args(admin_client.clone());
+  let user =
+    read_args(user_client("selfload-user", false, Vec::new()).await);
+  for (args, reader) in [(&admin, "admin"), (&user, "user")] {
+    let listed = ListEncryptionKeys {
+      terms: vec![String::from("selfload-")],
+      provider: None,
+      limit: Some(0),
+      page: None,
+      sort_by: Default::default(),
+      sort_desc: None,
+    }
+    .resolve(args)
+    .await
+    .unwrap();
+    assert_eq!(listed.len(), expected.len(), "{reader}");
+    check(&listed, &expected, reader);
+    for (key, self_loading) in expected {
+      let got = GetEncryptionKey { id: key.id.clone() }
+        .resolve(args)
+        .await
+        .unwrap();
+      assert_eq!(
+        got.self_loading, self_loading,
+        "{reader}: {}",
+        key.name
+      );
+    }
+  }
+  // The redacted listing keeps it (and redacts the config).
+  let redacted = GetEncryptionKey {
+    id: disk.id.clone(),
+  }
+  .resolve(&user)
+  .await
+  .unwrap();
+  assert!(redacted.self_loading && redacted.path.is_none());
+
+  // Archived keys never load, nor does a key whose chain runs
+  // through one (archiving at the query layer, below the handlers'
+  // in-use check); restored, the Disk key does again.
+  ek::delete_encryption_key(disk.id.0.clone()).await.unwrap();
+  let got = crate::encryption::encryption_key_entity(
+    ek::get_encryption_key(&on_disk.id.0).await.unwrap(),
+  )
+  .await
+  .unwrap();
+  assert!(!got.self_loading, "a chain through an archived key");
+  let archived = ListArchivedEncryptionKeys {
+    terms: vec![String::from("selfload-disk")],
+    limit: Some(0),
+    page: None,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(archived.len(), 1);
+  assert!(!archived[0].self_loading);
+  let restored = RestoreEncryptionKey {
+    id: disk.id.clone(),
+  }
+  .resolve(&write_args(admin_client))
+  .await
+  .unwrap();
+  assert!(restored.self_loading);
+
+  purge_key(&on_disk.id).await;
+  kp::delete_key_provider(on_disk_provider.id.0.clone())
+    .await
+    .unwrap();
+  kp::delete_key_provider(on_disk_provider.id.0)
+    .await
+    .unwrap();
+  purge_key(&chained.id).await;
+  kp::delete_key_provider(chained_provider.id.0.clone())
+    .await
+    .unwrap();
+  kp::delete_key_provider(chained_provider.id.0)
+    .await
+    .unwrap();
+  purge_key(&on_memory.id).await;
+  kp::delete_key_provider(on_memory_provider.id.0.clone())
+    .await
+    .unwrap();
+  kp::delete_key_provider(on_memory_provider.id.0)
+    .await
+    .unwrap();
+  purge_key(&on_files.id).await;
+  kp::delete_key_provider(files.id.0.clone()).await.unwrap();
+  kp::delete_key_provider(files.id.0).await.unwrap();
+  purge_key(&memory.id).await;
+  purge_key(&database.id).await;
+  purge_key(&disk.id).await;
 }

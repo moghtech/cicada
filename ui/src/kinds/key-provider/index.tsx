@@ -33,12 +33,11 @@ export type CreateKeyProviderValues = {
 };
 
 /** Where a key provider's KMS credential lives: encrypted on the
- * database under a local bootstrap key, or files on the Core
- * host. */
+ * database under a bootstrap key, or files on the Core host. */
 export const CREDENTIAL_SOURCE_DESCRIPTIONS: Record<CredentialSource, string> =
   {
     Database:
-      "The credential is stored on the database, encrypted under a local Disk or Memory bootstrap key.",
+      "The credential is stored on the database, encrypted under a bootstrap key of any kind. A Database key leaves a database breach enough to read it; an External key chains this provider behind another.",
     File: "The credential is read from files on the Core host.",
   };
 

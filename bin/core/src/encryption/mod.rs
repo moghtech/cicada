@@ -1,16 +1,19 @@
 //! Application level encryption: master keys ([keys]), the data
 //! envelopes under them ([envelope]), the entity decrypt helpers
-//! ([entities]) and the key rotations ([rotation]). The public
+//! ([entities]), the key rotations ([rotation]) and the sealing of
+//! app secrets under the app key ([app]). The public
 //! surface is re-exported here explicitly, so callers use
 //! `crate::encryption::<item>` paths; add to the lists below when a
 //! new item needs to be reachable from outside the module.
 
+mod app;
 mod entities;
 mod envelope;
 pub mod key_provider;
 mod keys;
 mod rotation;
 
+pub use app::seal_app_secret;
 pub use entities::decrypt_secret_value;
 pub use entities::{
   Interpolation, decrypt_checkpoint, decrypt_checkpoints_lossy,
@@ -21,14 +24,16 @@ pub use envelope::{
   decrypt_data, decrypt_string, encrypt_data, into_plain,
   rotate_encryption_key, rotate_envelope_key,
 };
-#[cfg(test)]
-pub use keys::is_not_initialized;
 pub use keys::{
   cipher_of, convert_encryption_key, decode_master_key,
-  encryption_keys, initialize_encryption_keys, verify_master_key,
+  encryption_key_entities, encryption_key_entity, encryption_keys,
+  initialize_encryption_keys, is_not_initialized, set_self_loading,
+  verify_master_key,
 };
+#[cfg(test)]
+pub(crate) use rotation::move_listed_app_secrets;
 pub use rotation::{
-  rotate_environment_encryption_key,
+  rotate_app_secrets_onto_key, rotate_environment_encryption_key,
   rotate_filesystem_encryption_key, rotate_key_contents,
   rotate_nodes_onto_key, rotate_secret_onto_key,
 };

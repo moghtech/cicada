@@ -67,6 +67,17 @@ CREATE TABLE encryption_keys (
   -- index below); when none does, default selection falls back to
   -- the most recently created active key. Archiving clears it.
   is_default              BOOLEAN NOT NULL DEFAULT FALSE,
+  -- The app key: the key app secrets (the secrets a login reads:
+  -- users' TOTP secrets and stored login providers' client secrets)
+  -- rest under. Any kind (a Memory key is the operator's call:
+  -- after a restart TOTP only passes with a recovery code, and
+  -- stored login providers are disabled, until it is initialized).
+  -- Choosing a key moves every app secret onto it. At most one key
+  -- holds the flag (partial unique index below); when none does,
+  -- new app secrets fall back to the default key if it loads by
+  -- itself (encryption_key_self_loading below), else the newest
+  -- active key that does. Archiving clears it.
+  is_app                  BOOLEAN NOT NULL DEFAULT FALSE,
   -- Archive-before-delete. A key can only be archived while no
   -- active item references it, and is not loaded until restored.
   -- Archived items keep referencing it (the RESTRICT foreign keys
@@ -81,6 +92,8 @@ CREATE UNIQUE INDEX encryption_keys_name_active
   ON encryption_keys (name) WHERE archived IS NULL;
 CREATE UNIQUE INDEX encryption_keys_single_default
   ON encryption_keys (is_default) WHERE is_default;
+CREATE UNIQUE INDEX encryption_keys_single_app
+  ON encryption_keys (is_app) WHERE is_app;
 CREATE INDEX encryption_keys_provider
   ON encryption_keys(provider) WHERE provider IS NOT NULL;
 CREATE INDEX encryption_keys_name_trgm
@@ -94,11 +107,14 @@ CREATE INDEX encryption_keys_name_trgm
 --
 -- The credential is stored one of two ways: as files on the Core
 -- host referenced by path (token_path / certificate_path), or
--- inline in the credential envelope, encrypted under a local
--- bootstrap key (Disk or Memory kind). A host disk breach then
--- yields no KMS credential and no master key material. The
--- hierarchy is two levels by construction: bootstrap keys are
--- self-loading local kinds, which never go through a provider.
+-- inline in the credential envelope, encrypted under a bootstrap
+-- key of any kind. With a local (Memory / Disk) bootstrap key a
+-- host disk breach yields no KMS credential and no master key
+-- material; a Database one leaves a database breach enough. An
+-- External bootstrap key chains this provider behind another
+-- (key -> provider -> bootstrap key -> ...), loaded lazily; the
+-- chain must end at a non-External key, so a loop is refused
+-- (ensure_acyclic_key_chain below).
 CREATE TABLE key_providers (
   id              UUID PRIMARY KEY,
   name            TEXT NOT NULL,
@@ -121,8 +137,8 @@ CREATE TABLE key_providers (
   token_path            TEXT,
   certificate_path      TEXT,
   certificate_key_path  TEXT,
-  -- The local (bootstrap) key the inline credential is encrypted
-  -- under, plus the credential envelope. The plaintext is a JSON
+  -- The bootstrap key the inline credential is encrypted under,
+  -- plus the credential envelope. The plaintext is a JSON
   -- object holding the parts the kind uses: {"token": ...} and/or
   -- {"certificate": ...} (the OvhKms mTLS certificate PEM with its
   -- private key appended).
@@ -169,6 +185,95 @@ ALTER TABLE encryption_keys
   FOREIGN KEY (provider) REFERENCES key_providers(id)
   ON DELETE RESTRICT;
 
+-- An External key loads through its provider's credential, which
+-- loads through the provider's bootstrap key, which may itself be
+-- External: key -> provider -> bootstrap key -> ... The chain must
+-- end at a non-External key. A loop would load through itself and
+-- wait on its own load forever, so no write may close one.
+--
+-- Only an update can: a new row has nothing pointing at it yet.
+-- Any loop an update closes passes through the updated row, so the
+-- walk starts there (a key from itself, a provider from its new
+-- bootstrap key) and any repeat is the new loop. Archived rows are
+-- walked too, so a restore can never bring a loop back.
+--
+-- The advisory lock ('KeyChain' in ASCII) serializes the check
+-- against every other edge change until commit. Each statement of
+-- this (volatile) function reads a fresh snapshot, taken after the
+-- lock, so two crossing changes (each closing half of a loop)
+-- can't both pass: the second sees the first's commit.
+-- The load chain from a key, any state: the key and its provider,
+-- then its provider's bootstrap key and that key's provider, and so
+-- on. A repeated key ends the walk as its `is_cycle` row. The one
+-- walk behind both the trigger below and the write handlers'
+-- pre-check (key_chain_reaches_provider).
+CREATE FUNCTION encryption_key_chain(start_key UUID)
+RETURNS TABLE (key_id UUID, provider_id UUID, is_cycle BOOLEAN)
+LANGUAGE sql STABLE AS $$
+  WITH RECURSIVE chain AS (
+    SELECT k.id, k.provider FROM encryption_keys k
+    WHERE k.id = start_key
+    UNION ALL
+    SELECT k.id, k.provider FROM chain c
+    JOIN key_providers p ON p.id = c.provider
+    JOIN encryption_keys k ON k.id = p.encryption_key
+  ) CYCLE id SET is_cycle USING visited
+  SELECT c.id, c.provider, c.is_cycle FROM chain c
+$$;
+
+-- Whether the key loads by itself, without an operator: no key on
+-- its load chain (the key itself included) is a Memory key (entered
+-- after every restart) or archived (never loaded), and the chain
+-- does not loop. The fallback for new app secrets when no app key
+-- is chosen only picks such a key.
+CREATE FUNCTION encryption_key_self_loading(id UUID)
+RETURNS BOOLEAN
+LANGUAGE sql STABLE AS $$
+  SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE encryption_keys.id = $1)
+    AND NOT EXISTS (
+      SELECT 1 FROM encryption_key_chain($1) c
+      JOIN encryption_keys k ON k.id = c.key_id
+      WHERE c.is_cycle OR k.kind = 'Memory' OR k.archived IS NOT NULL
+    )
+$$;
+
+CREATE FUNCTION ensure_acyclic_key_chain() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  start_key UUID;
+  looped TEXT;
+BEGIN
+  PERFORM pg_advisory_xact_lock(5432881855913355630);
+  IF TG_TABLE_NAME = 'encryption_keys' THEN
+    start_key := NEW.id;
+  ELSE
+    start_key := NEW.encryption_key;
+  END IF;
+  SELECT k.name INTO looped FROM encryption_key_chain(start_key) c
+  JOIN encryption_keys k ON k.id = c.key_id
+  WHERE c.is_cycle LIMIT 1;
+  IF looped IS NOT NULL THEN
+    RAISE EXCEPTION 'Encryption key ''%'' would load through itself: '
+      'its key provider chain (key -> key provider -> bootstrap key '
+      '-> ...) must end at a non-External key', looped
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'encryption_key_chain_acyclic';
+  END IF;
+  RETURN NULL;
+END $$;
+
+CREATE TRIGGER encryption_keys_acyclic_chain
+  AFTER UPDATE OF provider ON encryption_keys
+  FOR EACH ROW WHEN (NEW.provider IS DISTINCT FROM OLD.provider)
+  EXECUTE FUNCTION ensure_acyclic_key_chain();
+CREATE TRIGGER key_providers_acyclic_chain
+  AFTER UPDATE OF encryption_key ON key_providers
+  FOR EACH ROW WHEN (
+    NEW.encryption_key IS NOT NULL
+    AND NEW.encryption_key IS DISTINCT FROM OLD.encryption_key
+  )
+  EXECUTE FUNCTION ensure_acyclic_key_chain();
+
 CREATE TABLE users (
   id                 UUID PRIMARY KEY,
   username           TEXT NOT NULL UNIQUE,
@@ -177,8 +282,8 @@ CREATE TABLE users (
   -- Password hash. Empty string means password login is not set up.
   password           TEXT NOT NULL DEFAULT '',
   passkey            JSONB,
-  -- The TOTP secret, envelope encrypted under an encryption key
-  -- (never a Memory kind one, see the Core's TOTP enrollment) with
+  -- The TOTP secret, an app secret: envelope encrypted under the
+  -- app key (see encryption_keys.is_app; it follows the flag) with
   -- the user id as associated data. All NULL: TOTP is not set up.
   totp_encryption_key UUID
     REFERENCES encryption_keys(id) ON DELETE RESTRICT,
@@ -289,9 +394,10 @@ CREATE TABLE external_logins (
 -- the shape of the configuration, so it is stored as it arrives
 -- (config, the kind tagged ExternalLoginProviderConfig json) with
 -- one exception: the client secret is blanked out of the json and
--- stored envelope encrypted under an encryption key, like every
--- other provider credential. A provider without a client secret
--- (a public OIDC client) holds no envelope and no key.
+-- stored envelope encrypted, an app secret: under the app key (see
+-- encryption_keys.is_app; it follows the flag, there is no per
+-- provider key choice). A provider without a client secret (a
+-- public OIDC client) holds no envelope and no key.
 CREATE TABLE login_providers (
   id                     UUID PRIMARY KEY,
   -- The id the auth server generated for the provider: part of its

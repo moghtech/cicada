@@ -261,6 +261,18 @@ function AttentionSection({ isAdmin }: { isAdmin: boolean }) {
           detail: "Data under this key cannot be read until it is initialized.",
         });
       }
+      const unrotated = Number(key.unrotated_app_secrets ?? 0);
+      if (key.app && unrotated > 0) {
+        issues.push({
+          key: key.id + "-app",
+          intent: "Warning",
+          state: "Move incomplete",
+          icon: ICONS.EncryptionKey,
+          name: key.name,
+          path: `/encryption-keys/${key.id}`,
+          detail: `${unrotated.toLocaleString()} app ${unrotated === 1 ? "secret is" : "secrets are"} still encrypted under another key. Set the app key again to finish.`,
+        });
+      }
     }
     for (const fs of filesystems.data ?? []) {
       if (fs.last_error) {

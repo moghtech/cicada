@@ -557,14 +557,6 @@ fn gate(method: WriteRequestMethod) -> Gate {
     }
 
     // ==== LOGIN PROVIDER ====
-    M::UpdateLoginProviderEncryptionKey => {
-      SuperAdmin(R::UpdateLoginProviderEncryptionKey(
-        UpdateLoginProviderEncryptionKey {
-          id: login_provider(),
-          encryption_key: key(),
-        },
-      ))
-    }
     M::RotateLoginProviderEnvelopeKey => {
       SuperAdmin(R::RotateLoginProviderEnvelopeKey(
         RotateLoginProviderEnvelopeKey {
@@ -583,6 +575,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
         provider: None,
         key_id: None,
         default: true,
+        app: false,
         cipher: None,
       }))
     }
@@ -593,6 +586,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
         path: None,
         provider: None,
         default: Some(true),
+        app: None,
         cipher: None,
       }))
     }
@@ -753,7 +747,7 @@ pub(super) async fn admin_gate_suite() {
   // The walk covered the whole admin surface (update the counts
   // along with [gate]).
   assert_eq!(admin_gated, 75);
-  assert_eq!(super_admin_gated, 2);
+  assert_eq!(super_admin_gated, 1);
 
   // Nothing any create body names came into being.
   let found = query::search::search(
@@ -777,6 +771,258 @@ pub(super) async fn admin_gate_suite() {
   assert!(found.secret_mappings.is_empty());
 
   query::policy::delete_policy(policy.id).await.unwrap();
+}
+
+/// The app key's conditional super admin gates: choosing it (create
+/// or update with `app: true`, a re-run on the holder included),
+/// unsetting it on the holder, rotating off it or off a key holding
+/// a login provider's client secret, uninitializing it, and
+/// archiving it. A plain admin still sets the default, sends
+/// `app: false` to a non-holder (a no-op), and rotates and
+/// uninitializes unrelated keys.
+pub(super) async fn app_key_gate_suite() {
+  let admin = user_client("app-gate-admin", true, Vec::new()).await;
+  let super_admin = super_admin_client("app-gate-super").await;
+  let previous_default =
+    query::encryption_key::default_encryption_key()
+      .await
+      .unwrap();
+  let k1 = seeded_memory_key("app-gate-k1", 101).await;
+  let k2 = seeded_memory_key("app-gate-k2", 102).await;
+  let k3 = seeded_memory_key("app-gate-k3", 103).await;
+  fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
+    match result {
+      Ok(_) => panic!("{what} must refuse a plain admin"),
+      Err(e) => assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}"),
+    }
+  }
+  let is_app = |id: EncryptionKeyId| async move {
+    query::encryption_key::get_encryption_key(&id.0)
+      .await
+      .unwrap()
+      .app
+  };
+
+  // Creating a key as the app key.
+  let create = CreateEncryptionKey {
+    name: String::from("app-gate-created"),
+    kind: EncryptionKeyKind::Memory,
+    key: None,
+    path: None,
+    provider: None,
+    key_id: None,
+    default: false,
+    app: true,
+    cipher: None,
+  };
+  forbidden(
+    create.clone().resolve(&write_args(admin.clone())).await,
+    "CreateEncryptionKey app",
+  );
+  let exists: bool = sqlx::query_scalar(
+    "SELECT EXISTS(SELECT 1 FROM encryption_keys \
+    WHERE name = 'app-gate-created')",
+  )
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert!(!exists, "nothing created");
+  let created = create
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(created.app);
+
+  // Choosing it, also as a re-run on the holder, and unsetting it.
+  forbidden(
+    set_app_key(&k1.id, true)
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "UpdateEncryptionKey app: true",
+  );
+  assert!(!is_app(k1.id.clone()).await);
+  let chosen = set_app_key(&k1.id, true)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(chosen.app);
+  assert!(!is_app(created.id.clone()).await);
+  forbidden(
+    set_app_key(&k1.id, true)
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "UpdateEncryptionKey app: true on the holder",
+  );
+  forbidden(
+    set_app_key(&k1.id, false)
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "UpdateEncryptionKey app: false on the holder",
+  );
+  assert!(is_app(k1.id.clone()).await);
+  // `false` on another key changes nothing: any admin.
+  let untouched = set_app_key(&k2.id, false)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert!(!untouched.app);
+  assert!(is_app(k1.id.clone()).await);
+  // The default flag stays an admin's, on the app key too.
+  let default = set_default_key(&k1.id, true)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert!(default.default && default.app);
+
+  // Rotating off the app key; nothing moves when refused.
+  forbidden(
+    RotateEncryptionKey {
+      from: k1.id.clone(),
+      to: k2.id.clone(),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "RotateEncryptionKey from the app key",
+  );
+  assert!(is_app(k1.id.clone()).await);
+  // Rotating off a key holding a login provider's client secret.
+  let provider = crate::auth::login_provider::create_provider(
+    mogh_auth_client::config::ExternalLoginProvider {
+      id: String::from("appGateProvider1"),
+      name: String::from("App gate provider"),
+      slug: String::from("app-gate-provider"),
+      registration_disabled: false,
+      token_exchange: Default::default(),
+      config:
+        mogh_auth_client::config::ExternalLoginProviderConfig::Github(
+          mogh_auth_client::config::NamedOauthConfig {
+            enabled: true,
+            client_id: String::from("client-id"),
+            client_secret: String::from("client-secret"),
+          },
+        ),
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    provider.encryption_key.as_ref().map(|key| key.0.as_str()),
+    Some(k1.id.0.as_str())
+  );
+  crate::encryption::rotate_key_contents(&k1.id, &k3.id, Vec::new())
+    .await
+    .unwrap();
+  forbidden(
+    RotateEncryptionKey {
+      from: k3.id.clone(),
+      to: k2.id.clone(),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "RotateEncryptionKey from a key holding a client secret",
+  );
+  // An unrelated key rotates as before.
+  RotateEncryptionKey {
+    from: k2.id.clone(),
+    to: k3.id.clone(),
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  crate::auth::login_provider::delete_provider(String::from(
+    "appGateProvider1",
+  ))
+  .await
+  .unwrap();
+
+  // Uninitializing the app key (its app secrets go with it, for
+  // everyone): a super admin's; other keys stay any admin's, and
+  // an unknown id still answers `removed: false`.
+  use cicada_client::api::write::UninitializeEncryptionKey;
+  forbidden(
+    UninitializeEncryptionKey { id: k1.id.clone() }
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "UninitializeEncryptionKey of the app key",
+  );
+  assert!(crate::encryption::encryption_keys().contains(&k1.id.0));
+  let other = UninitializeEncryptionKey { id: k2.id.clone() }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert!(other.removed);
+  let unknown = UninitializeEncryptionKey {
+    id: EncryptionKeyId(String::from("not-a-key")),
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert!(!unknown.removed);
+  let app = UninitializeEncryptionKey { id: k1.id.clone() }
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(app.removed);
+  assert!(!crate::encryption::encryption_keys().contains(&k1.id.0));
+
+  // Archiving the app key; archiving clears the flag.
+  forbidden(
+    DeleteEncryptionKey { id: k1.id.clone() }
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "DeleteEncryptionKey of the app key",
+  );
+  forbidden(
+    BatchDeleteEncryptionKeys {
+      ids: vec![k2.id.clone(), k1.id.clone()],
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "BatchDeleteEncryptionKeys with the app key",
+  );
+  assert!(
+    query::encryption_key::get_encryption_key(&k2.id.0)
+      .await
+      .unwrap()
+      .archived
+      .is_none()
+  );
+  // Default back where it was before archiving k1 (the default
+  // can't be left on an archived key either way).
+  query::encryption_key::update_encryption_key(set_default_key(
+    &previous_default.id,
+    true,
+  ))
+  .await
+  .unwrap();
+  let archived = DeleteEncryptionKey { id: k1.id.clone() }
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(archived.archived.is_some() && !archived.app);
+  // Unrelated keys archive as before.
+  DeleteEncryptionKey { id: k2.id.clone() }
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+
+  // k1 and k2 are archived already: one delete purges them.
+  for key in [&k1, &k2] {
+    query::encryption_key::delete_encryption_key(key.id.0.clone())
+      .await
+      .unwrap();
+  }
+  for key in [&k3, &created] {
+    purge_key(&key.id).await;
+  }
+  // No key holds the app flag after the suite.
+  let held: bool = sqlx::query_scalar(
+    "SELECT EXISTS(SELECT 1 FROM encryption_keys WHERE is_app)",
+  )
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert!(!held);
 }
 
 /// UpdateFilesystem's conditional admin gate: filesystem write

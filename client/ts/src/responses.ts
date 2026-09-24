@@ -221,7 +221,6 @@ export type WriteResponses = {
   BatchRestoreKeyProviders: Types.BatchRestoreKeyProvidersResponse;
 
   // ==== LOGIN PROVIDER ====
-  UpdateLoginProviderEncryptionKey: Types.UpdateLoginProviderEncryptionKeyResponse;
   RotateLoginProviderEnvelopeKey: Types.RotateLoginProviderEnvelopeKeyResponse;
 
   // ==== ENCRYPTION KEY ====

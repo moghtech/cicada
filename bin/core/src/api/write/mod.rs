@@ -166,11 +166,12 @@ pub(crate) async fn restore_all_in_tx<I, T>(
   Ok(restored)
 }
 
-/// The encryption key for a provider's inline credential: the
-/// requested key (checked to exist and be active), the provider's
-/// current key, or the instance default key. Shared by the secret
-/// and filesystem provider write handlers (key providers bootstrap
-/// differently — see [key_provider]).
+/// The encryption key for a secret / filesystem provider's inline
+/// credential: the requested key (checked to exist and be active),
+/// the provider's current key, or the instance default key. Key
+/// providers bootstrap differently (see [key_provider]), and login
+/// providers' client secrets are app secrets, always sealed under
+/// the app key ([crate::encryption::seal_app_secret]).
 pub(crate) async fn credential_encryption_key(
   requested: Option<
     cicada_client::entities::encryption_key::EncryptionKeyId,
@@ -348,7 +349,6 @@ pub(crate) enum WriteRequest {
   BatchRestoreKeyProviders(BatchRestoreKeyProviders),
 
   // ==== LOGIN PROVIDER ====
-  UpdateLoginProviderEncryptionKey(UpdateLoginProviderEncryptionKey),
   RotateLoginProviderEnvelopeKey(RotateLoginProviderEnvelopeKey),
 
   // ==== ENCRYPTION KEY ====
@@ -623,9 +623,6 @@ impl WriteRequest {
       }
 
       // ==== LOGIN PROVIDER ====
-      UpdateLoginProviderEncryptionKey(r) => {
-        AuditTarget::id(LoginProvider, &r.id)
-      }
       RotateLoginProviderEnvelopeKey(r) => {
         AuditTarget::id(LoginProvider, &r.id)
       }
@@ -799,7 +796,6 @@ impl WriteRequest {
       | TestKeyProvider
       | RestoreKeyProvider
       | BatchRestoreKeyProviders
-      | UpdateLoginProviderEncryptionKey
       | RotateLoginProviderEnvelopeKey
       | UpdateEncryptionKey
       | InitializeEncryptionKey

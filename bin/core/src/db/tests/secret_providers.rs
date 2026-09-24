@@ -325,6 +325,7 @@ pub(super) async fn secret_providers_suite() {
     query::encryption_key::CreateEncryptionKeyQuery {
       name: String::from("sp-cred-key"),
       default: false,
+      app: false,
       kind:
         cicada_client::entities::encryption_key::EncryptionKeyKind::Database,
       key: Some(String::from("k")),

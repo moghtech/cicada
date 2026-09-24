@@ -4,55 +4,8 @@ use typeshare::typeshare;
 
 use crate::{
   api::write::CicadaWriteRequest,
-  entities::{
-    encryption_key::EncryptionKeyId,
-    login_provider::{LoginProviderId, LoginProviderRecord},
-  },
+  entities::login_provider::{LoginProviderId, LoginProviderRecord},
 };
-
-//
-
-#[cfg(feature = "utoipa")]
-#[utoipa::path(
-  post,
-  path = "/write/UpdateLoginProviderEncryptionKey",
-  description = "Move a login provider's client secret to another encryption key",
-  request_body(content = UpdateLoginProviderEncryptionKey),
-  responses(
-    (status = 200, description = "The updated login provider", body = UpdateLoginProviderEncryptionKeyResponse),
-    (status = 500, description = "Request failed", body = mogh_error::Serror)
-  ),
-)]
-pub fn update_login_provider_encryption_key() {}
-
-/// Move a login provider's stored client secret to another
-/// encryption key, by re-encrypting its envelope key with the new
-/// master key. No-op for providers without a client secret.
-/// Super admin only, like the providers' management over the auth
-/// api.
-///
-/// Compare-and-swap on the secret it read: an update of the
-/// provider storing a fresh client secret in between makes this
-/// fail with 409 rather than reverting it.
-/// Just retry in this case.
-/// Response: [UpdateLoginProviderEncryptionKeyResponse].
-#[typeshare]
-#[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[empty_traits(CicadaWriteRequest)]
-#[response(UpdateLoginProviderEncryptionKeyResponse)]
-#[error(mogh_error::Error)]
-pub struct UpdateLoginProviderEncryptionKey {
-  /// The login provider ID
-  pub id: LoginProviderId,
-  /// The new encryption key ID
-  pub encryption_key: EncryptionKeyId,
-}
-
-/// Response for [UpdateLoginProviderEncryptionKey].
-#[typeshare]
-pub type UpdateLoginProviderEncryptionKeyResponse =
-  LoginProviderRecord;
 
 //
 
@@ -70,8 +23,11 @@ pub type UpdateLoginProviderEncryptionKeyResponse =
 pub fn rotate_login_provider_envelope_key() {}
 
 /// Re-encrypt a login provider's stored client secret with a
-/// freshly generated envelope key. No-op for providers without a
-/// client secret. Super admin only.
+/// freshly generated envelope key, under the key it rests on. No-op
+/// for providers without a client secret. Super admin only. (Which
+/// key a secret rests under is not a per-provider choice: every
+/// client secret follows the app key, see
+/// [UpdateEncryptionKey](crate::api::write::UpdateEncryptionKey).)
 ///
 /// Compare-and-swap on the secret it read: an update of the
 /// provider storing a fresh client secret in between makes this

@@ -493,4 +493,121 @@ pub(super) async fn auth_audit_suite() {
     failed.target.as_ref().unwrap().name.as_deref(),
     Some("audited-key")
   );
+
+  // The auth server's management api as Core serves it (the
+  // super admin's api key from above): issuer and login provider
+  // urls carrying credentials are refused (400) by the auth server
+  // itself, before any hook (its message, not the hooks' backstop,
+  // see the workload identity / login provider suites), and the
+  // refusal never echoes the credential.
+  let served = Router::new()
+    .nest(
+      "/auth",
+      mogh_auth_server::api::router::<CicadaAuthImpl>()
+        .layer(axum::middleware::from_fn(crate::auth::audit::layer)),
+    )
+    .layer(mogh_server::session::memory_session_layer(
+      crate::config::core_config(),
+    ));
+  let manage = |variant: &str, params: serde_json::Value| {
+    let mut request =
+      axum::http::Request::post(format!("/auth/manage/{variant}"))
+        .header("content-type", "application/json")
+        .header("x-api-key", "K_auditkeykey_K")
+        .header("x-api-secret", "audit-key-secret")
+        .body(Body::from(params.to_string()))
+        .unwrap();
+    request
+      .extensions_mut()
+      .insert(ConnectInfo(std::net::SocketAddr::new(TEST_IP, 12345)));
+    request
+  };
+  let issuer = |keys: serde_json::Value| {
+    serde_json::json!({
+      "issuer": {
+        "id": "",
+        "name": "Credentials CI",
+        "enabled": true,
+        "issuer": "https://ci.example.com",
+        "keys": keys,
+        "audiences": ["cicada"],
+        "rules": [],
+      }
+    })
+  };
+  let provider = |url: &str| {
+    serde_json::json!({
+      "name": "Credentials SSO",
+      "config": {
+        "kind": "Oidc",
+        "params": {
+          "enabled": true,
+          "provider": url,
+          "client_id": "client-id",
+        },
+      },
+    })
+  };
+  for (variant, params, field) in [
+    (
+      "CreateTrustedIssuer",
+      issuer(serde_json::json!({
+        "source": "JwksUri",
+        "params": "http://ci:hunter2@ci.example.com/jwks",
+      })),
+      "'keys url'",
+    ),
+    (
+      "CreateTrustedIssuer",
+      serde_json::json!({
+        "issuer": {
+          "id": "",
+          "name": "Credentials CI",
+          "enabled": true,
+          "issuer": "https://ci:hunter2@ci.example.com",
+          "audiences": ["cicada"],
+        }
+      }),
+      "'issuer'",
+    ),
+    (
+      "CreateExternalLoginProvider",
+      provider("https://sso:hunter2@idp.example.com"),
+      "'provider'",
+    ),
+  ] {
+    let response = served
+      .clone()
+      .oneshot(manage(variant, params))
+      .await
+      .unwrap();
+    assert_eq!(response.status(), 400, "{variant} {field}");
+    let body = String::from_utf8(
+      axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec(),
+    )
+    .unwrap();
+    assert!(
+      body.contains(&format!("{field} must not carry credentials"))
+        && body.contains("used without authentication"),
+      "{variant}: {body}"
+    );
+    assert!(!body.contains("hunter2"), "{variant}: {body}");
+  }
+  assert!(
+    crate::auth::trusted_issuer::list_issuers()
+      .await
+      .unwrap()
+      .iter()
+      .all(|issuer| issuer.name != "Credentials CI")
+  );
+  assert!(
+    crate::auth::login_provider::list_providers()
+      .await
+      .unwrap()
+      .iter()
+      .all(|provider| provider.name != "Credentials SSO")
+  );
 }

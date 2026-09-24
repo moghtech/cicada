@@ -503,17 +503,19 @@ type encryptionKeyDataSource struct{ baseDataSource }
 func newEncryptionKeyDataSource() datasource.DataSource { return &encryptionKeyDataSource{} }
 
 type encryptionKeyDataSourceModel struct {
-	Id          types.String `tfsdk:"id"`
-	Name        types.String `tfsdk:"name"`
-	Kind        types.String `tfsdk:"kind"`
-	Cipher      types.String `tfsdk:"cipher"`
-	Path        types.String `tfsdk:"path"`
-	KeyProvider types.String `tfsdk:"key_provider"`
-	KeyId       types.String `tfsdk:"key_id"`
-	Default     types.Bool   `tfsdk:"default"`
-	Initialized types.Bool   `tfsdk:"initialized"`
-	CreatedAt   types.String `tfsdk:"created_at"`
-	UpdatedAt   types.String `tfsdk:"updated_at"`
+	Id                  types.String `tfsdk:"id"`
+	Name                types.String `tfsdk:"name"`
+	Kind                types.String `tfsdk:"kind"`
+	Cipher              types.String `tfsdk:"cipher"`
+	Path                types.String `tfsdk:"path"`
+	KeyProvider         types.String `tfsdk:"key_provider"`
+	KeyId               types.String `tfsdk:"key_id"`
+	Default             types.Bool   `tfsdk:"default"`
+	App                 types.Bool   `tfsdk:"app"`
+	UnrotatedAppSecrets types.Int64  `tfsdk:"unrotated_app_secrets"`
+	Initialized         types.Bool   `tfsdk:"initialized"`
+	CreatedAt           types.String `tfsdk:"created_at"`
+	UpdatedAt           types.String `tfsdk:"updated_at"`
 }
 
 func (d *encryptionKeyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, res *datasource.MetadataResponse) {
@@ -524,17 +526,19 @@ func (d *encryptionKeyDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up an encryption key by `id` or `name`.",
 		Attributes: map[string]schema.Attribute{
-			"id":           lookupString("The encryption key id (`enckey_...`)."),
-			"name":         lookupString("The encryption key name."),
-			"kind":         computedString("`Memory`, `Disk`, `Database` or `External` (a key living in the KMS of a `cicada_key_provider`)."),
-			"cipher":       computedString("The AEAD cipher new data under the key is encrypted with: `XChaCha20Poly1305` or `Aes256Gcm`."),
-			"path":         computedString("`Disk` kind only: path to the key file on the Cicada Core host. Null for `External` keys (the location in the KMS is never returned)."),
-			"key_provider": computedString("`External` kind only: the key provider (`keyprov_...`) holding the KMS connection and credential; its kind (`OvhKms`, `Barbican` or `Vault`) decides where the key lives."),
-			"key_id":       computedString("`External` kind on an `OvhKms` key provider only: the service key id (UUID) wrapping the master key."),
-			"default":      computedBool("Whether the key is the explicit default for newly encrypted data."),
-			"initialized":  computedBool("Whether the key is currently loaded in Core memory (`Memory` keys need initialization after restart; `External` keys load themselves from the KMS on first use). Always true for `Disk` / `Database` keys."),
-			"created_at":   computedString("Creation time (ISO 8601)."),
-			"updated_at":   computedString("Last update time (ISO 8601)."),
+			"id":                    lookupString("The encryption key id (`enckey_...`)."),
+			"name":                  lookupString("The encryption key name."),
+			"kind":                  computedString("`Memory`, `Disk`, `Database` or `External` (a key living in the KMS of a `cicada_key_provider`)."),
+			"cipher":                computedString("The AEAD cipher new data under the key is encrypted with: `XChaCha20Poly1305` or `Aes256Gcm`."),
+			"path":                  computedString("`Disk` kind only: path to the key file on the Cicada Core host. Null for `External` keys (the location in the KMS is never returned)."),
+			"key_provider":          computedString("`External` kind only: the key provider (`keyprov_...`) holding the KMS connection and credential; its kind (`OvhKms`, `Barbican` or `Vault`) decides where the key lives."),
+			"key_id":                computedString("`External` kind on an `OvhKms` key provider only: the service key id (UUID) wrapping the master key."),
+			"default":               computedBool("Whether the key is the explicit default for newly encrypted data."),
+			"app":                   computedBool("Whether the key is the app key, the one every app secret (users' TOTP secrets, login providers' client secrets) rests under."),
+			"unrotated_app_secrets": computedInt64("On the app key: the number of app secrets still resting under another key. Nonzero marks an unfinished / failed move onto it; 0 on every other key."),
+			"initialized":           computedBool("Whether the key is currently loaded in Core memory (`Memory` keys need initialization after restart; `External` keys load themselves from the KMS on first use). Always true for `Disk` / `Database` keys."),
+			"created_at":            computedString("Creation time (ISO 8601)."),
+			"updated_at":            computedString("Last update time (ISO 8601)."),
 		},
 	}
 }
@@ -563,6 +567,8 @@ func (d *encryptionKeyDataSource) Read(ctx context.Context, req datasource.ReadR
 	m.KeyProvider = types.StringPointerValue(key.Provider)
 	m.KeyId = types.StringPointerValue(key.KeyId)
 	m.Default = types.BoolValue(key.Default)
+	m.App = types.BoolValue(key.App)
+	m.UnrotatedAppSecrets = types.Int64Value(key.UnrotatedAppSecrets)
 	m.Initialized = initializedValue(key)
 	m.CreatedAt = types.StringValue(key.CreatedAt)
 	m.UpdatedAt = types.StringValue(key.UpdatedAt)
@@ -609,7 +615,7 @@ func (d *keyProviderDataSource) Schema(_ context.Context, _ datasource.SchemaReq
 			"kms_id":               computedString("`OvhKms` kind only: the KMS (okms) domain id (UUID)."),
 			"credential_id":        computedString("`Barbican` kind: the Keystone application credential id (UUID). `Vault` kind: the AppRole role id (when AppRole auth is used)."),
 			"credential_set":       computedBool("Whether an inline KMS credential is stored (encrypted) on the Cicada database. The credential itself is never returned."),
-			"encryption_key":       computedString("The local bootstrap key the inline credential is encrypted under, when one is stored."),
+			"encryption_key":       computedString("The bootstrap key (any kind) the inline credential is encrypted under, when one is stored."),
 			"token_path":           computedString("Path to the credential file on the Cicada Core host, when no inline credential is stored."),
 			"certificate_path":     computedString("`OvhKms` kind only: path to the mTLS access certificate PEM file on the Cicada Core host."),
 			"certificate_key_path": computedString("`OvhKms` kind only: path to the mTLS access certificate's private key PEM file on the Cicada Core host."),

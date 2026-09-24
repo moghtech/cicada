@@ -82,6 +82,13 @@ pub struct CreateEncryptionKey {
   /// recently created active key is used.
   #[serde(default)]
   pub default: bool,
+  /// Create the key as the **app key** (any kind), taking the flag
+  /// off any key currently holding it and moving every app secret
+  /// (users' TOTP secrets, login providers' client secrets) onto
+  /// it, as [UpdateEncryptionKey] `app: true` does. Super admin
+  /// only.
+  #[serde(default)]
+  pub app: bool,
   /// The AEAD cipher data under the key is encrypted with.
   /// Default: XChaCha20-Poly1305. Changeable later with
   /// [UpdateEncryptionKey].
@@ -137,7 +144,8 @@ pub struct UpdateEncryptionKey {
   /// key's location on the KMS (`key`, `key_id`)
   /// is unchanged; a loaded key stays cached until uninitialized
   /// or the next restart, when it loads through the new provider
-  /// and is verified as usual.
+  /// and is verified as usual. Refused (400) when the new
+  /// provider's credential loads through this key (a loop).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<KeyProviderId>,
   /// `true` makes this key the explicit default for newly
@@ -146,6 +154,31 @@ pub struct UpdateEncryptionKey {
   /// the most-recently-created fallback.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub default: Option<bool>,
+  /// `true` makes this key the **app key**, the one every app
+  /// secret rests under (users' TOTP secrets and login providers'
+  /// client secrets: the secrets a login reads), taking the flag
+  /// off any key currently holding it. Any kind will do; a Memory
+  /// key leaves them unreadable after every restart until it is
+  /// initialized (TOTP then only passes with a recovery code, and
+  /// stored login providers show as disabled).
+  ///
+  /// Every app secret under another key then moves onto it (only
+  /// the wrapped data keys are re-encrypted). The key must be
+  /// loaded first (409 while it awaits initialization). A move
+  /// that fails part way keeps the flag, leaves the remainder on
+  /// their previous keys (counted by the entity's
+  /// `unrotated_app_secrets`) and errors; sending `true` again
+  /// moves the rest.
+  ///
+  /// `false` unsets it and moves nothing: new app secrets then go
+  /// under the default key if it loads by itself (no Memory key on
+  /// its provider chain), else the most recently created key which
+  /// does.
+  ///
+  /// Super admin only whenever it changes the flag or moves
+  /// secrets (`true`, or `false` on the app key).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub app: Option<bool>,
   /// Switch the cipher new data under the key is encrypted with.
   /// Existing data keeps its cipher (recorded on each ciphertext)
   /// and still decrypts; the envelope key rotations re-encrypt
@@ -213,6 +246,9 @@ pub type InitializeEncryptionKeyResponse = NoData;
 pub fn uninitialize_encryption_key() {}
 
 /// Uninitialize an in-memory encryption key after it has been initialized.
+/// Admin only; the app key takes a super admin, as unloading it
+/// takes every app secret with it (TOTP logins, stored login
+/// providers) until it is initialized again.
 /// Response: [UninitializeEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -260,11 +296,15 @@ pub fn rotate_encryption_key() {}
 /// data itself is not re-encrypted, so this is cheap), and
 /// filesystems and environments pointing at `from` as their default
 /// key are re-pointed. Both keys must be usable (initialized).
-/// Moving key provider credentials requires `to` to be a Disk or
-/// Memory kind key. While `from` holds any TOTP secret, `to` must
-/// be a Database, Disk or External kind key, otherwise the rotation
-/// is refused (400) before anything moves. Archived items are
-/// included, so nothing is left pinning the old key.
+/// Moving key provider credentials requires `to` not to load
+/// through any of those providers (an External `to` on one of
+/// them, or on a provider chained behind one, would load through
+/// itself), otherwise the rotation is refused (400) before
+/// anything moves. Archived items are included, so nothing is left
+/// pinning the old key. The default flag stays on `from`; the app
+/// flag moves to `to` with the app secrets (every app secret
+/// follows the app key). Super admin only when `from` is the app
+/// key or holds any login provider's client secret.
 /// Admin only. Response: [RotateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -300,8 +340,7 @@ pub struct RotateEncryptionKeyResponse {
   /// target key.
   pub filesystem_providers: u32,
   /// Number of key provider inline credentials moved to the
-  /// target key. Requires the target to be a Disk or Memory kind
-  /// key when nonzero.
+  /// target key.
   pub key_providers: u32,
   /// Number of login provider client secrets moved to the target
   /// key.

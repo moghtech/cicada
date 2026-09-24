@@ -5,7 +5,7 @@
 
 use axum::http::StatusCode;
 use cicada_client::entities::{
-  encryption_key::{EncryptionKeyKind, EncryptionKeyRecord},
+  encryption_key::EncryptionKeyRecord,
   key_provider::{KeyProviderId, KeyProviderKind, KeyProviderRecord},
 };
 use mogh_encryption::{EnvelopeEncryptedData, Key, Zeroizing, aead};
@@ -22,14 +22,20 @@ use crate::{
   encryption::encryption_keys,
 };
 
-/// The local, self-loading kinds a provider credential may be
-/// encrypted under. `Database` is excluded on purpose: a
-/// credential wrapped by a key stored in the same database would
-/// collapse the separation the inline storage exists for. Remote
-/// kinds are excluded so the hierarchy stays two levels deep (a
-/// provider whose bootstrap key lives on a provider would recurse).
-pub fn ensure_bootstrap_kind(
+/// Vet a bootstrap key for the inline credentials of `providers`
+/// (none on a provider create): it must be active, and its own
+/// load chain must not pass through any of them. Any kind will do:
+/// an External bootstrap key chains the provider behind another
+/// provider, loaded lazily, and a loop would load through itself.
+/// The posture trade-offs (a Database key leaves a database breach
+/// enough, a Memory key needs initializing after every restart)
+/// are the operator's call.
+///
+/// The loop check here is the 400 before any work; the
+/// `ensure_acyclic_key_chain` trigger is the race-free guard.
+pub async fn ensure_bootstrap_key(
   key: &EncryptionKeyRecord,
+  providers: &[KeyProviderId],
 ) -> mogh_error::Result<()> {
   if key.archived.is_some() {
     return Err(
@@ -40,16 +46,19 @@ pub fn ensure_bootstrap_kind(
       .status_code(StatusCode::BAD_REQUEST),
     );
   }
-  if !matches!(
-    key.kind,
-    EncryptionKeyKind::Disk | EncryptionKeyKind::Memory
-  ) {
+  if let Some(provider) =
+    query::key_provider::key_chain_reaches_provider(
+      &key.id, providers,
+    )
+    .await?
+  {
     return Err(
       anyhow!(
-        "Bootstrap key '{}' has kind '{}'. Inline credentials \
-        must be encrypted under a local 'Disk' or 'Memory' kind key.",
+        "Bootstrap key '{}' loads through key provider '{}', so \
+        it can't bootstrap that provider: the key would load \
+        through itself",
         key.name,
-        key.kind
+        provider
       )
       .status_code(StatusCode::BAD_REQUEST),
     );
@@ -96,9 +105,9 @@ pub async fn active_key_provider(
 /// Returns an explicitly boxed `Send` future to break the
 /// `get_or_insert` -> `resolve_provider_credential` ->
 /// `get_or_insert` future cycle (both its size and its auto-trait
-/// computation). The hierarchy is two levels by construction:
-/// bootstrap keys are local kinds, which never resolve a provider
-/// credential themselves.
+/// computation). An External bootstrap key recurses through its
+/// own provider the same way; the chain always ends, since no
+/// write may close a loop (`ensure_acyclic_key_chain`).
 pub fn resolve_provider_credential<'a>(
   provider: &'a KeyProviderRecord,
 ) -> std::pin::Pin<

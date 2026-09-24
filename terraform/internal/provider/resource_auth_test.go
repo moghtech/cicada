@@ -2,9 +2,12 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -109,6 +112,100 @@ func TestLoginProviderBody(t *testing.T) {
 		clearClientSecret(types.StringNull(), types.StringNull()) ||
 		clearClientSecret(types.StringValue("new"), types.StringValue("old")) {
 		t.Fatal("clear_client_secret is only sent when a stored secret is dropped from the config")
+	}
+}
+
+// TestLoginProviderSecretKeyFollowsAppKey checks the client secret's
+// `encryption_key` is the server's pick (the app key), never chosen
+// or moved by the provider: computed only, a create / update sends
+// the auth api's request and reads the record back, nothing else,
+// and the key in state is the record's.
+func TestLoginProviderSecretKeyFollowsAppKey(t *testing.T) {
+	ctx := context.Background()
+	attr := resourceSchemaOf(t, &loginProviderResource{}).Attributes["encryption_key"].(rschema.StringAttribute)
+	if !attr.Computed || attr.Optional || attr.Required {
+		t.Fatal("encryption_key must be computed only")
+	}
+
+	item := client.ExternalLoginProviderListItem{Provider: client.ExternalLoginProvider{Id: "aaaa", Slug: "sso"}}
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/auth/manage/CreateExternalLoginProvider": respond(item),
+		"/auth/manage/UpdateExternalLoginProvider": respond(item),
+		"/read/ListLoginProviders": respond([]client.LoginProvider{{
+			Id: "loginprov_1", ProviderId: "aaaa", Name: "SSO", Slug: "sso", Enabled: true,
+			Config: &client.ProviderConfig{Kind: "Oidc", Params: client.ProviderParams{
+				Enabled: true, ClientId: "client", Provider: "https://sso.example.com",
+				GroupsClaim: "groups", AllowedGroups: []string{"cicada"},
+			}},
+			TokenExchange: client.TokenExchangeConfig{Enabled: true, Audiences: []string{"cli"}, MaxTokenAgeSecs: 300},
+			SecretSet:     true, EncryptionKey: ptr("enckey_app"), CreatedAt: testTime, UpdatedAt: testTime,
+		}}),
+	})
+	r := &loginProviderResource{baseResource{client: c}}
+	planned := loginProviderValue(ctx, t, "Oidc")
+	planned.Id, planned.RecordId, planned.Slug = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
+	planned.EncryptionKey, planned.RedirectUri = types.StringUnknown(), types.StringUnknown()
+	planned.CreatedAt, planned.UpdatedAt = types.StringUnknown(), types.StringUnknown()
+
+	out, stored, diags := runCreate(t, r, planned)
+	if diags.HasError() || !stored {
+		t.Fatalf("create: %v", diags)
+	}
+	if out.EncryptionKey.ValueString() != "enckey_app" {
+		t.Errorf("create state: encryption_key=%v", out.EncryptionKey)
+	}
+	if paths := strings.Join(fake.paths(), ","); paths != "/auth/manage/CreateExternalLoginProvider,/read/ListLoginProviders" {
+		t.Errorf("create requests: %s", paths)
+	}
+
+	// The secret rested under another key: the update leaves the
+	// key to the server.
+	prior := out
+	prior.EncryptionKey = types.StringValue("enckey_old")
+	planned = prior
+	planned.ClientSecret = types.StringValue("rotated")
+	planned.EncryptionKey, planned.UpdatedAt = types.StringUnknown(), types.StringUnknown()
+	fake.reset()
+	out, diags = runUpdate(t, r, prior, planned)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	if out.EncryptionKey.ValueString() != "enckey_app" {
+		t.Errorf("update state: encryption_key=%v", out.EncryptionKey)
+	}
+	if paths := strings.Join(fake.paths(), ","); paths != "/auth/manage/UpdateExternalLoginProvider,/read/ListLoginProviders" {
+		t.Errorf("update requests: %s", paths)
+	}
+}
+
+// TestLoginProviderSecretKeyPlan checks `encryption_key` plans as null
+// without a client secret (none stored, or the stored one cleared),
+// and is otherwise left to the server.
+func TestLoginProviderSecretKeyPlan(t *testing.T) {
+	ctx := context.Background()
+	s := resourceSchemaOf(t, &loginProviderResource{})
+	prior := loginProviderValue(ctx, t, "Oidc")
+	prior.EncryptionKey = types.StringValue("enckey_app")
+	plan := func(secret types.String) types.String {
+		t.Helper()
+		planned := prior
+		planned.ClientSecret = secret
+		planned.EncryptionKey = types.StringUnknown()
+		res := planmodifier.StringResponse{PlanValue: types.StringUnknown()}
+		clientSecretKeyModifier{}.PlanModifyString(ctx, planmodifier.StringRequest{
+			Plan: planOf(t, s, planned), State: stateOf(t, s, prior), ConfigValue: types.StringNull(),
+			PlanValue: types.StringUnknown(), StateValue: prior.EncryptionKey,
+		}, &res)
+		if res.Diagnostics.HasError() {
+			t.Fatal(res.Diagnostics)
+		}
+		return res.PlanValue
+	}
+	if key := plan(types.StringNull()); !key.IsNull() {
+		t.Errorf("secret dropped: planned %v", key)
+	}
+	if key := plan(types.StringValue("rotated")); !key.IsUnknown() {
+		t.Errorf("secret changed: planned %v", key)
 	}
 }
 

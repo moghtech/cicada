@@ -30,7 +30,7 @@ use mogh_auth_server::{
 };
 use mogh_encryption::Zeroizing;
 use mogh_error::{
-  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
+  AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use mogh_pki::RotatableKeyPair;
@@ -54,7 +54,7 @@ use crate::{
     },
     sql::parse_id,
   },
-  encryption::{decrypt_string, encrypt_data},
+  encryption::{decrypt_string, seal_app_secret},
 };
 
 pub mod api_key;
@@ -344,27 +344,23 @@ fn record_sign_up(created: &mogh_error::Result<String>) {
   }
 }
 
-/// Stores a TOTP enrollment: the secret envelope encrypted under
-/// the key [totp_encryption_key] picks (one which loads at startup
-/// without an operator, never a Memory key), with the user id as
-/// associated data, and the recovery codes' hashes. Without such a
-/// key the enrollment is refused (400).
+/// Stores a TOTP enrollment: the secret, an app secret, sealed
+/// under the app key ([seal_app_secret]: the chosen app key, else a
+/// fallback which loads by itself) with the user id as associated
+/// data, and the recovery codes' hashes. Refused (400) without such
+/// a key, 409 while the picked key awaits initialization, 503 while
+/// it is unavailable.
 async fn store_totp(
   user_id: &str,
   secret: &str,
   hashed_recovery_codes: Vec<String>,
 ) -> mogh_error::Result<UserRecord> {
-  let encryption_key = totp_encryption_key()
-    .await?
-    .context("TOTP needs a Database, Disk or External encryption key")
-    .status_code(StatusCode::BAD_REQUEST)?;
   // The id as the row reads back, which decrypting passes as the
   // associated data.
   let user_id =
     UserId::from_u128(parse_id::<UserId>(user_id)?.as_u128());
-  let sealed =
-    encrypt_data(&encryption_key.id.0, secret.as_bytes(), &user_id.0)
-      .await?;
+  let (encryption_key, sealed) =
+    seal_app_secret(secret.as_bytes(), &user_id.0).await?;
   update_user_totp(
     &user_id.0,
     Some((&encryption_key.id, sealed)),

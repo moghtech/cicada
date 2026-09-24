@@ -178,6 +178,36 @@ pub async fn list_key_providers_by_encryption_key(
   .collect()
 }
 
+/// The first of `providers` the key's load chain passes through,
+/// by name: the key's own provider, that provider's bootstrap key's
+/// provider, and so on. Making the key the bootstrap key of such a
+/// provider would close a loop. None when the chain ends without
+/// reaching one (or `providers` is empty).
+///
+/// The read-only pre-check of the handlers doing work before the
+/// write (re-encrypting a credential, a key-wide rotation), for a
+/// 400 before anything moves; the `ensure_acyclic_key_chain`
+/// trigger is the race-free guard.
+pub async fn key_chain_reaches_provider(
+  key: &EncryptionKeyId,
+  providers: &[KeyProviderId],
+) -> mogh_error::Result<Option<String>> {
+  if providers.is_empty() {
+    return Ok(None);
+  }
+  sqlx::query_scalar(
+    "SELECT p.name FROM encryption_key_chain($1) c \
+    JOIN key_providers p ON p.id = c.provider_id \
+    WHERE p.id = ANY($2) LIMIT 1",
+  )
+  .bind(id_uuid(key)?)
+  .bind(ids_uuid(providers)?)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to walk the encryption key's provider chain")
+  .map_err(Into::into)
+}
+
 pub struct CreateKeyProviderQuery {
   /// Caller generated, so the inline credential can be encrypted
   /// (with the id as associated data) before the insert.
@@ -331,8 +361,20 @@ pub async fn update_key_provider(
 pub async fn get_key_provider_credential(
   id: &KeyProviderId,
 ) -> mogh_error::Result<Option<EncryptedData>> {
+  Ok(get_key_provider_credential_with_key(id).await?.1)
+}
+
+/// The key the stored credential rests under with the envelope,
+/// read together (see
+/// [keyed_credential](crate::db::row::keyed_credential)).
+pub async fn get_key_provider_credential_with_key(
+  id: &KeyProviderId,
+) -> mogh_error::Result<(
+  Option<EncryptionKeyId>,
+  Option<EncryptedData>,
+)> {
   let row = sqlx::query(
-    "SELECT credential_key, credential_key_nonce, \
+    "SELECT encryption_key, credential_key, credential_key_nonce, \
     credential_data, credential_data_nonce \
     FROM key_providers WHERE id = $1",
   )
@@ -342,7 +384,7 @@ pub async fn get_key_provider_credential(
   .context("Failed to query key provider credential")?
   .context("No key provider found with given ID")
   .status_code(StatusCode::NOT_FOUND)?;
-  Ok(crate::db::row::opt_envelope(&row, "credential")?)
+  Ok(crate::db::row::keyed_credential(&row)?)
 }
 
 /// Store the (encrypted) inline credential under the bootstrap

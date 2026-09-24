@@ -1,20 +1,24 @@
 use super::*;
 
-/// Stored external login providers: the client secret lives in an
-/// envelope under an encryption key (never in the config json),
-/// joins the key usage / in-use guard / key-wide rotation like
-/// every other provider credential, and a provider whose secret
-/// cannot be decrypted is handed out disabled: off the login page,
-/// but still manageable (deletable, and re-securable under a usable
-/// key).
+/// Stored external login providers: the client secret, an app
+/// secret, lives in an envelope under the app key (never in the
+/// config json) and follows the app flag, joins the key usage /
+/// in-use guard / key-wide rotation like every other provider
+/// credential, and a provider whose secret cannot be decrypted is
+/// handed out disabled: off the login page, but still manageable
+/// (deletable, and re-securable under the app key).
 ///
 /// Then the user side: links are keyed by provider, a provider's
 /// groups / admin groups map onto the user on every login without
 /// touching what was granted inside Cicada, and an unlink or the
 /// provider's deletion takes what the link mapped away again.
 pub(super) async fn login_providers_suite() {
-  use cicada_client::api::write::{
-    RotateLoginProviderEnvelopeKey, UpdateLoginProviderEncryptionKey,
+  use cicada_client::api::{
+    read::GetEncryptionKey,
+    write::{
+      RotateEncryptionKey, RotateLoginProviderEnvelopeKey,
+      UninitializeEncryptionKey,
+    },
   };
   use mogh_auth_client::config::{
     ExternalLoginProvider, ExternalLoginProviderConfig,
@@ -62,7 +66,8 @@ pub(super) async fn login_providers_suite() {
       .map(|credential| credential.key)
   }
 
-  // Provider secrets are created under the instance default key.
+  // Provider secrets are created under the app key (k1, also the
+  // default).
   let previous_default =
     query::encryption_key::default_encryption_key()
       .await
@@ -70,6 +75,11 @@ pub(super) async fn login_providers_suite() {
   let k1 = seeded_memory_key("login-prov-k1", 71).await;
   let k2 = seeded_memory_key("login-prov-k2", 72).await;
   query::encryption_key::update_encryption_key(set_default_key(
+    &k1.id, true,
+  ))
+  .await
+  .unwrap();
+  query::encryption_key::update_encryption_key(set_app_key(
     &k1.id, true,
   ))
   .await
@@ -154,6 +164,74 @@ pub(super) async fn login_providers_suite() {
   let err = lp::create_provider(same_slug).await.unwrap_err();
   assert_eq!(err.status, mogh_error::StatusCode::CONFLICT);
   assert_eq!(lpq::list_login_providers().await.unwrap().len(), 1);
+
+  // Urls carrying credentials (URL userinfo) are refused (400) by
+  // the hooks too, whatever the auth server let through: the OIDC
+  // provider and redirect host, on create and update. Nothing is
+  // stored, the refusal never echoes the credential.
+  let with_credentials = |id: &str, field: &str| {
+    let mut provider = oidc(id, "s3cret");
+    let ExternalLoginProviderConfig::Oidc(config) =
+      &mut provider.config
+    else {
+      unreachable!()
+    };
+    let url = String::from("https://sso:hunter2@idp.example.com");
+    match field {
+      "provider" => config.provider = url,
+      _ => config.redirect_host = url,
+    }
+    provider
+  };
+  for field in ["provider", "redirect_host"] {
+    use mogh_auth_server::AuthImpl as _;
+    for result in [
+      lp::create_provider(with_credentials(
+        "lpOidcCreds00001",
+        field,
+      ))
+      .await
+      .map(|_| ()),
+      crate::auth::CicadaAuthImpl
+        .create_external_provider(with_credentials(
+          "lpOidcCreds00001",
+          field,
+        ))
+        .await,
+      lp::update_provider(with_credentials(
+        "lpOidc0000000001",
+        field,
+      ))
+      .await
+      .map(|_| ()),
+      crate::auth::CicadaAuthImpl
+        .update_external_provider(with_credentials(
+          "lpOidc0000000001",
+          field,
+        ))
+        .await,
+    ] {
+      let err = result.unwrap_err();
+      assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
+      let message = format!("{:#}", err.error);
+      assert!(message.contains(&format!("'{field}'")), "{message}");
+      assert!(!message.contains("hunter2"), "{message}");
+    }
+  }
+  assert!(
+    lpq::find_stored_login_provider("lpOidcCreds00001")
+      .await
+      .unwrap()
+      .is_none()
+  );
+  assert_eq!(
+    lp::get_provider(String::from("lpOidc0000000001"))
+      .await
+      .unwrap()
+      .unwrap()
+      .config,
+    oidc("lpOidc0000000001", "s3cret").config
+  );
 
   // A provider without a client secret holds no envelope, and
   // references no key.
@@ -240,44 +318,171 @@ pub(super) async fn login_providers_suite() {
     .unwrap()
   );
 
-  // Moving the secret is the super admin's, like the providers.
   let admin = user_client("login-prov-admin", true, Vec::new()).await;
-  let err = UpdateLoginProviderEncryptionKey {
-    id: created.id.clone(),
-    encryption_key: k2.id.clone(),
-  }
-  .resolve(&write_args(admin))
-  .await
-  .unwrap_err();
-  assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
-  let super_admin = query::user::create_user(CreateUser {
-    username: String::from("login-prov-super"),
-    password: None,
-    avatar: None,
-    enabled: true,
-    groups: None,
-    admin: Some(true),
-    super_admin: Some(true),
-    cidr_whitelist: None,
-  })
-  .await
-  .unwrap();
-  let super_admin = crate::auth::middleware::Client::User(
-    query::user::get_user_entity(super_admin.id.0)
+  let super_admin = super_admin_client("login-prov-super").await;
+  let key_of =
+    |id: cicada_client::entities::login_provider::LoginProviderId| async move {
+      lpq::get_login_provider(&id.0)
+        .await
+        .unwrap()
+        .encryption_key
+        .map(|key| key.0)
+    };
+  let unrotated =
+    |id: cicada_client::entities::encryption_key::EncryptionKeyId| {
+      let super_admin = super_admin.clone();
+      async move {
+        GetEncryptionKey { id }
+          .resolve(&read_args(super_admin))
+          .await
+          .unwrap()
+          .unrotated_app_secrets
+      }
+    };
+  let set_app = |key: &cicada_client::entities::encryption_key::EncryptionKeyId,
+                 client: &crate::auth::middleware::Client| {
+    let request = set_app_key(key, true);
+    let args = write_args(client.clone());
+    async move { request.resolve(&args).await }
+  };
+
+  // A TOTP secret, the other app secret, moves along with the
+  // provider's.
+  let totp_user = user_client("login-prov-totp", false, Vec::new())
+    .await
+    .into_user()
+    .unwrap();
+  {
+    use mogh_auth_server::AuthImpl as _;
+    crate::auth::CicadaAuthImpl
+      .update_user_stored_totp(
+        totp_user.id.0.clone(),
+        String::from("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"),
+        Vec::new(),
+      )
       .await
-      .unwrap(),
-  );
-  let moved = UpdateLoginProviderEncryptionKey {
-    id: created.id.clone(),
-    encryption_key: k2.id.clone(),
+      .unwrap();
   }
-  .resolve(&write_args(super_admin.clone()))
+  let totp_key = || async {
+    query::user::get_user(&totp_user.id.0)
+      .await
+      .unwrap()
+      .totp_encryption_key
+      .map(|key| key.0)
+  };
+  assert_eq!(totp_key().await, Some(k1.id.0.clone()));
+
+  // Both rest under k1; a key-wide rotation (straight on the
+  // contents, so the flag stays) puts them under k2, and the app
+  // key reports them as unrotated.
+  let moved = crate::encryption::rotate_key_contents(
+    &k1.id,
+    &k2.id,
+    Vec::new(),
+  )
   .await
   .unwrap();
+  assert_eq!((moved.login_providers, moved.users), (1, 1));
+  assert_eq!(unrotated(k1.id.clone()).await, 2);
+  assert_eq!(unrotated(k2.id.clone()).await, 0, "not the app key");
+  // An unchanged secret stays where it rests (no churn)...
+  let kept = lp::update_provider(oidc("lpOidc0000000001", "s3cret"))
+    .await
+    .unwrap();
   assert_eq!(
-    moved.encryption_key.as_ref().map(|key| key.0.as_str()),
+    kept.encryption_key.as_ref().map(|key| key.0.as_str()),
     Some(k2.id.0.as_str())
   );
+  // ...a changed one is sealed under the app key.
+  lp::update_provider(oidc("lpOidc0000000001", "changed"))
+    .await
+    .unwrap();
+  assert_eq!(key_of(created.id.clone()).await, Some(k1.id.0.clone()));
+  assert_eq!(unrotated(k1.id.clone()).await, 1);
+
+  // Choosing the app key is the super admin's, even as a re-run
+  // on the holder, and moves every app secret onto it.
+  let err = set_app(&k2.id, &admin).await.unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
+  let err = set_app(&k1.id, &admin).await.unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
+  let chosen = set_app(&k2.id, &super_admin).await.unwrap();
+  assert!(chosen.app);
+  assert_eq!(chosen.unrotated_app_secrets, 0);
+  assert_eq!(key_of(created.id.clone()).await, Some(k2.id.0.clone()));
+  assert_eq!(totp_key().await, Some(k2.id.0.clone()));
+  assert!(
+    !query::encryption_key::get_encryption_key(&k1.id.0)
+      .await
+      .unwrap()
+      .app
+  );
+  // The cache was dropped with the move: the provider still works.
+  assert_eq!(
+    lp::get_provider(String::from("lpOidc0000000001"))
+      .await
+      .unwrap()
+      .unwrap()
+      .config
+      .client_secret(),
+    "changed"
+  );
+
+  // A source key that can't load: the move errors with the
+  // remainder, keeps the flag, and the app key reports what is
+  // left; setting it again once the cause is fixed finishes it.
+  set_app(&k1.id, &super_admin).await.unwrap();
+  assert_eq!(totp_key().await, Some(k1.id.0.clone()));
+  crate::encryption::encryption_keys().remove(&k1.id.0);
+  let err = set_app(&k2.id, &super_admin).await.unwrap_err();
+  assert!(
+    format!("{:#}", err.error).contains("Moved 0 of 2 app secrets"),
+    "{:#}",
+    err.error
+  );
+  assert!(
+    query::encryption_key::get_encryption_key(&k2.id.0)
+      .await
+      .unwrap()
+      .app
+  );
+  assert_eq!(unrotated(k2.id.clone()).await, 2);
+  crate::encryption::encryption_keys().insert(
+    k1.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [71; 32]),
+    Default::default(),
+  );
+  let finished = set_app(&k2.id, &super_admin).await.unwrap();
+  assert_eq!(finished.unrotated_app_secrets, 0);
+  assert_eq!(key_of(created.id.clone()).await, Some(k2.id.0.clone()));
+  assert_eq!(totp_key().await, Some(k2.id.0.clone()));
+
+  // Setting the flag on a key awaiting initialization is refused
+  // before it is committed (409), nothing moves.
+  let unloaded = query::encryption_key::create_encryption_key(
+    query::encryption_key::CreateEncryptionKeyQuery {
+      kind: cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
+      path: None,
+      ..disk_key_query("login-prov-unloaded")
+    },
+  )
+  .await
+  .unwrap();
+  let err = set_app(&unloaded.id, &super_admin).await.unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::CONFLICT);
+  assert!(
+    format!("{:#}", err.error).contains("initialize it first"),
+    "{:#}",
+    err.error
+  );
+  assert!(
+    !query::encryption_key::get_encryption_key(&unloaded.id.0)
+      .await
+      .unwrap()
+      .app
+  );
+
+  // The envelope rotation stays (a fresh DEK, same key).
   let before = credential_key(&created.id).await;
   RotateLoginProviderEnvelopeKey {
     id: created.id.clone(),
@@ -286,32 +491,51 @@ pub(super) async fn login_providers_suite() {
   .await
   .unwrap();
   assert_ne!(credential_key(&created.id).await, before);
-  // A provider without a secret no-ops.
-  let untouched = UpdateLoginProviderEncryptionKey {
-    id: github.id.clone(),
-    encryption_key: k2.id.clone(),
-  }
-  .resolve(&write_args(super_admin.clone()))
-  .await
-  .unwrap();
-  assert!(untouched.encryption_key.is_none());
+  assert_eq!(key_of(created.id.clone()).await, Some(k2.id.0.clone()));
 
-  // The key-wide rotation takes the secret along.
-  let moved = crate::encryption::rotate_key_contents(
-    &k2.id,
-    &k1.id,
-    Vec::new(),
-  )
+  // The key-wide rotation off the app key is the super admin's; it
+  // carries the app flag to the target along with the secrets, and
+  // only that one: a source holding both flags keeps the default.
+  query::encryption_key::update_encryption_key(set_default_key(
+    &k2.id, true,
+  ))
   .await
   .unwrap();
-  assert_eq!(moved.login_providers, 1);
+  let rotate = RotateEncryptionKey {
+    from: k2.id.clone(),
+    to: k1.id.clone(),
+  };
+  let err = rotate
+    .clone()
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
+  let moved = rotate
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert_eq!((moved.login_providers, moved.users), (1, 1));
+  let k1_now = query::encryption_key::get_encryption_key(&k1.id.0)
+    .await
+    .unwrap();
+  assert!(k1_now.app && !k1_now.default, "to: app, not default");
+  let k2_now = query::encryption_key::get_encryption_key(&k2.id.0)
+    .await
+    .unwrap();
+  assert!(k2_now.default && !k2_now.app, "from: default, not app");
+  // The default back on k1, as the rest of the suite expects.
+  query::encryption_key::update_encryption_key(set_default_key(
+    &k1.id, true,
+  ))
+  .await
+  .unwrap();
   assert!(
     lpq::list_login_providers_by_encryption_key(&k2.id)
       .await
       .unwrap()
       .is_empty()
   );
-  lp::invalidate_cache();
   assert_eq!(
     lp::get_provider(String::from("lpOidc0000000001"))
       .await
@@ -319,23 +543,55 @@ pub(super) async fn login_providers_suite() {
       .unwrap()
       .config
       .client_secret(),
-    "s3cret"
+    "changed"
   );
+
+  // Uninitializing the key a provider's secret rests under drops
+  // the provider cache: the provider is unusable at once. k1 is
+  // the app key, so it takes a super admin.
+  UninitializeEncryptionKey { id: k1.id.clone() }
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(
+    !lp::get_provider(String::from("lpOidc0000000001"))
+      .await
+      .unwrap()
+      .unwrap()
+      .enabled()
+  );
+  // While the app key awaits initialization, new client secrets
+  // are refused (409) rather than sealed under another key.
+  let err = lp::create_provider(oidc("lpOidc0000000009", "fresh"))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::CONFLICT);
+  assert!(
+    format!("{:#}", err.error)
+      .contains("The app key 'login-prov-k1' awaits initialization"),
+    "{:#}",
+    err.error
+  );
+  assert!(
+    lp::get_provider(String::from("lpOidc0000000009"))
+      .await
+      .unwrap()
+      .is_none()
+  );
+  crate::encryption::encryption_keys().insert(
+    k1.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [71; 32]),
+    Default::default(),
+  );
+  lp::invalidate_cache();
 
   // A key awaiting initialization: its providers are handed out
   // disabled and without a secret (off the login page, refused at
   // the login urls), the others untouched.
-  let under_k2 = UpdateLoginProviderEncryptionKey {
-    id: created.id.clone(),
-    encryption_key: k2.id.clone(),
-  }
-  .resolve(&write_args(super_admin))
-  .await
-  .unwrap();
-  assert_eq!(
-    under_k2.encryption_key.as_ref().map(|key| key.0.as_str()),
-    Some(k2.id.0.as_str())
-  );
+  crate::encryption::rotate_key_contents(&k1.id, &k2.id, Vec::new())
+    .await
+    .unwrap();
+  assert_eq!(key_of(created.id.clone()).await, Some(k2.id.0.clone()));
   crate::encryption::encryption_keys().remove(&k2.id.0);
   lp::invalidate_cache();
   let listed = lp::list_providers().await.unwrap();
@@ -371,7 +627,7 @@ pub(super) async fn login_providers_suite() {
   let record = lpq::get_login_provider(&created.id.0).await.unwrap();
   assert!(record.enabled && record.secret_set);
   // Entering the secret again is the way out of a lost key: it is
-  // stored under a key that encrypts (here the default, k1).
+  // sealed under the app key (k1).
   let resecured =
     lp::update_provider(oidc("lpOidc0000000001", "re-entered"))
       .await
@@ -394,6 +650,13 @@ pub(super) async fn login_providers_suite() {
     Default::default(),
   );
   lp::invalidate_cache();
+  // The TOTP secret left on k2 moves home with the flag.
+  set_app(&k1.id, &super_admin).await.unwrap();
+  assert_eq!(totp_key().await, Some(k1.id.0.clone()));
+  query::user::update_user_totp(&totp_user.id.0, None, Vec::new())
+    .await
+    .unwrap();
+  purge_key(&unloaded.id).await;
 
   // A load that started before a write never caches over it.
   let (stale, _) = tokio::join!(lp::list_providers(), async {
@@ -729,4 +992,356 @@ pub(super) async fn login_providers_suite() {
   ))
   .await
   .unwrap();
+  query::encryption_key::update_encryption_key(set_app_key(
+    &k1.id, false,
+  ))
+  .await
+  .unwrap();
+}
+
+/// What a move of the app secrets leaves behind, and how it is
+/// finished:
+/// - CreateEncryptionKey `app: true` while an app secret rests on
+///   a key that cannot load: the create still answers with the
+///   record (and its key material, a Memory key's only copy), the
+///   new key holds the flag, the remainder shows as its
+///   `unrotated_app_secrets`, and UpdateEncryptionKey `app: true`
+///   finishes the move once the source loads.
+/// - RotateEncryptionKey off the app key with an app secret that
+///   cannot move (a corrupt client secret envelope): the flag is on
+///   the target, the remainder counted there, and a super admin's
+///   re-run finishes it.
+///
+/// Runs on an instance holding no other app secret (the suite
+/// before this one clears its own), so the counts are exact.
+pub(super) async fn app_key_remainder_suite() {
+  use cicada_client::{
+    api::{
+      read::GetEncryptionKey,
+      write::{CreateEncryptionKey, RotateEncryptionKey},
+    },
+    entities::encryption_key::{EncryptionKeyId, EncryptionKeyKind},
+  };
+  use mogh_auth_client::config::{
+    ExternalLoginProvider, ExternalLoginProviderConfig,
+    NamedOauthConfig,
+  };
+  use mogh_resolver::Resolve as _;
+
+  use crate::{
+    auth::login_provider as lp, db::query::login_provider as lpq,
+  };
+
+  let admin = user_client("app-rem-admin", true, Vec::new()).await;
+  let super_admin = super_admin_client("app-rem-super").await;
+  let unrotated = |id: EncryptionKeyId| {
+    let super_admin = super_admin.clone();
+    async move {
+      GetEncryptionKey { id }
+        .resolve(&read_args(super_admin))
+        .await
+        .unwrap()
+        .unrotated_app_secrets
+    }
+  };
+  let is_app = |id: EncryptionKeyId| async move {
+    query::encryption_key::get_encryption_key(&id.0)
+      .await
+      .unwrap()
+      .app
+  };
+
+  // ==== create as the app key, a source that cannot load ====
+
+  let source = seeded_memory_key("app-rem-source", 121).await;
+  query::encryption_key::update_encryption_key(set_app_key(
+    &source.id, true,
+  ))
+  .await
+  .unwrap();
+  let totp_user = user_client("app-rem-totp", false, Vec::new())
+    .await
+    .into_user()
+    .unwrap();
+  {
+    use mogh_auth_server::AuthImpl as _;
+    crate::auth::CicadaAuthImpl
+      .update_user_stored_totp(
+        totp_user.id.0.clone(),
+        String::from("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"),
+        Vec::new(),
+      )
+      .await
+      .unwrap();
+  }
+  let totp_key = || async {
+    query::user::get_user(&totp_user.id.0)
+      .await
+      .unwrap()
+      .totp_encryption_key
+      .map(|key| key.0)
+  };
+  assert_eq!(totp_key().await, Some(source.id.0.clone()));
+  crate::encryption::encryption_keys().remove(&source.id.0);
+
+  let created = CreateEncryptionKey {
+    name: String::from("app-rem-created"),
+    kind: EncryptionKeyKind::Memory,
+    key: None,
+    path: None,
+    provider: None,
+    key_id: None,
+    default: false,
+    app: true,
+    cipher: None,
+  }
+  .resolve(&write_args(super_admin.clone()))
+  .await
+  .expect("a failed move only warns: the create answers");
+  assert!(
+    created.key.as_deref().is_some_and(|key| !key.is_empty()),
+    "the response carries the key material"
+  );
+  assert!(created.app);
+  assert!(is_app(created.id.clone()).await);
+  assert!(!is_app(source.id.clone()).await);
+  assert!(unrotated(created.id.clone()).await > 0);
+  assert_eq!(unrotated(created.id.clone()).await, 1);
+  assert_eq!(totp_key().await, Some(source.id.0.clone()));
+
+  // The source loads again: setting the flag again finishes it.
+  crate::encryption::encryption_keys().insert(
+    source.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [121; 32]),
+    Default::default(),
+  );
+  let finished = set_app_key(&created.id, true)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(finished.app);
+  assert_eq!(finished.unrotated_app_secrets, 0);
+  assert_eq!(unrotated(created.id.clone()).await, 0);
+  assert_eq!(totp_key().await, Some(created.id.0.clone()));
+
+  // ==== rotate off the app key, a secret that cannot move ====
+
+  let to = seeded_memory_key("app-rem-to", 122).await;
+  let provider = lp::create_provider(ExternalLoginProvider {
+    id: String::from("appRemProvider01"),
+    name: String::from("App remainder provider"),
+    slug: String::from("app-rem-provider"),
+    registration_disabled: false,
+    token_exchange: Default::default(),
+    config: ExternalLoginProviderConfig::Github(NamedOauthConfig {
+      enabled: true,
+      client_id: String::from("client-id"),
+      client_secret: String::from("remainder-secret"),
+    }),
+  })
+  .await
+  .unwrap();
+  assert_eq!(
+    provider.encryption_key.as_ref().map(|key| key.0.as_str()),
+    Some(created.id.0.as_str())
+  );
+  // Corrupt the wrapped DEK: the envelope can't be unwrapped (so
+  // not rewrapped) until it is put back.
+  let wrapped = lpq::get_login_provider_credential(&provider.id)
+    .await
+    .unwrap()
+    .unwrap()
+    .key;
+  let set_wrapped = |wrapped: String| {
+    let id = provider.id.clone();
+    async move {
+      sqlx::query(
+        "UPDATE login_providers SET credential_key = $2 WHERE id = $1",
+      )
+      .bind(crate::db::sql::id_uuid(&id).unwrap())
+      .bind(wrapped)
+      .execute(crate::db::pool())
+      .await
+      .unwrap();
+    }
+  };
+  set_wrapped(String::from("corrupt")).await;
+
+  let rotate = RotateEncryptionKey {
+    from: created.id.clone(),
+    to: to.id.clone(),
+  };
+  let err = rotate
+    .clone()
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap_err();
+  assert!(
+    format!("{:#}", err.error).contains("1 row(s) failed to rotate"),
+    "{:#}",
+    err.error
+  );
+  // The flag moved first and stays; the TOTP secret followed it,
+  // the provider's is the remainder, counted on the new app key.
+  assert!(is_app(to.id.clone()).await);
+  assert!(!is_app(created.id.clone()).await);
+  assert_eq!(totp_key().await, Some(to.id.0.clone()));
+  assert_eq!(
+    lpq::get_login_provider(&provider.id.0)
+      .await
+      .unwrap()
+      .encryption_key
+      .map(|key| key.0),
+    Some(created.id.0.clone())
+  );
+  assert_eq!(unrotated(to.id.clone()).await, 1);
+  assert_eq!(
+    unrotated(created.id.clone()).await,
+    0,
+    "not the app key"
+  );
+
+  // The cause fixed, the re-run is still a super admin's (the
+  // source holds a client secret) and finishes the move.
+  set_wrapped(wrapped).await;
+  let err = rotate
+    .clone()
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, mogh_error::StatusCode::FORBIDDEN);
+  let moved = rotate
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert_eq!((moved.login_providers, moved.users), (1, 0));
+  assert_eq!(unrotated(to.id.clone()).await, 0);
+  assert!(is_app(to.id.clone()).await);
+  lp::invalidate_cache();
+  assert_eq!(
+    lp::get_provider(String::from("appRemProvider01"))
+      .await
+      .unwrap()
+      .unwrap()
+      .config
+      .client_secret(),
+    "remainder-secret"
+  );
+
+  // ==== a listing gone stale ====
+
+  // The move lists the providers once, then re-reads each one's
+  // envelope: one rewritten under another key in between is never
+  // unwrapped with the listed key (a failure although nothing was
+  // left behind).
+  let key_of = || async {
+    lpq::get_login_provider(&provider.id.0)
+      .await
+      .unwrap()
+      .encryption_key
+      .map(|key| key.0)
+  };
+  crate::encryption::rotate_key_contents(
+    &to.id,
+    &created.id,
+    Vec::new(),
+  )
+  .await
+  .unwrap();
+  let listing =
+    || lpq::list_login_providers_with_secret_off_key(&to.id);
+  // Saved since the listing: sealed under the app key already,
+  // nothing to move.
+  let stale = listing().await.unwrap();
+  assert_eq!(stale.len(), 1);
+  lp::update_provider(ExternalLoginProvider {
+    id: String::from("appRemProvider01"),
+    name: String::from("App remainder provider"),
+    slug: String::from("app-rem-provider"),
+    registration_disabled: false,
+    token_exchange: Default::default(),
+    config: ExternalLoginProviderConfig::Github(NamedOauthConfig {
+      enabled: true,
+      client_id: String::from("client-id"),
+      client_secret: String::from("resaved-secret"),
+    }),
+  })
+  .await
+  .unwrap();
+  assert_eq!(key_of().await, Some(to.id.0.clone()));
+  assert_eq!(
+    crate::encryption::move_listed_app_secrets(
+      Vec::new(),
+      stale,
+      &to.id
+    )
+    .await
+    .unwrap(),
+    0
+  );
+  assert_eq!(key_of().await, Some(to.id.0.clone()));
+  // Moved to a third key since the listing: skipped, not failed;
+  // the next move takes it from there.
+  crate::encryption::rotate_key_contents(
+    &to.id,
+    &created.id,
+    Vec::new(),
+  )
+  .await
+  .unwrap();
+  let stale = listing().await.unwrap();
+  crate::encryption::rotate_key_contents(
+    &created.id,
+    &source.id,
+    Vec::new(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    crate::encryption::move_listed_app_secrets(
+      Vec::new(),
+      stale,
+      &to.id
+    )
+    .await
+    .unwrap(),
+    0
+  );
+  assert_eq!(key_of().await, Some(source.id.0.clone()));
+  // With the TOTP secret, which the key-wide moves took along.
+  assert_eq!(unrotated(to.id.clone()).await, 2);
+  assert_eq!(
+    crate::encryption::rotate_app_secrets_onto_key(&to.id)
+      .await
+      .unwrap(),
+    2
+  );
+  assert_eq!(key_of().await, Some(to.id.0.clone()));
+  assert_eq!(totp_key().await, Some(to.id.0.clone()));
+  lp::invalidate_cache();
+  assert_eq!(
+    lp::get_provider(String::from("appRemProvider01"))
+      .await
+      .unwrap()
+      .unwrap()
+      .config
+      .client_secret(),
+    "resaved-secret"
+  );
+
+  // Leave no app secret, flag or key behind.
+  lp::delete_provider(String::from("appRemProvider01"))
+    .await
+    .unwrap();
+  query::user::update_user_totp(&totp_user.id.0, None, Vec::new())
+    .await
+    .unwrap();
+  query::encryption_key::update_encryption_key(set_app_key(
+    &to.id, false,
+  ))
+  .await
+  .unwrap();
+  for key in [&source, &created, &to] {
+    purge_key(&key.id).await;
+  }
 }

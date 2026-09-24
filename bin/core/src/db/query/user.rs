@@ -2,7 +2,7 @@ use cicada_client::{
   api::write::{CreateUser, UpdateUser},
   entities::{
     EncryptedData,
-    encryption_key::{EncryptionKeyId, EncryptionKeyRecord},
+    encryption_key::EncryptionKeyId,
     external_login::{ExternalLoginKind, ExternalLoginRecord},
     user::{
       UserEntity, UserId, UserListItem, UserRecord, UserSortBy,
@@ -22,10 +22,7 @@ use crate::db::sql::{
 };
 use crate::db::{
   pool,
-  row::{
-    encryption_key_record, external_login_record, user_list_item,
-    user_record,
-  },
+  row::{external_login_record, user_list_item, user_record},
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
     UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
@@ -948,42 +945,6 @@ pub async fn update_user_fields(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// Whether a key of `kind` may hold TOTP secrets: only the kinds
-/// which load at startup without an operator. A Memory key waits
-/// for an admin to initialize it after every restart, and TOTP
-/// logins under it would lock out that very admin.
-pub fn holds_totp_secrets(
-  kind: cicada_client::entities::encryption_key::EncryptionKeyKind,
-) -> bool {
-  use cicada_client::entities::encryption_key::EncryptionKeyKind;
-  match kind {
-    EncryptionKeyKind::Database
-    | EncryptionKeyKind::Disk
-    | EncryptionKeyKind::External => true,
-    EncryptionKeyKind::Memory => false,
-  }
-}
-
-/// The encryption key a new TOTP enrollment is sealed under: the
-/// instance default key when it may hold TOTP secrets
-/// ([holds_totp_secrets]), else the most recently created active
-/// key which may. None when no active key may.
-pub async fn totp_encryption_key()
--> mogh_error::Result<Option<EncryptionKeyRecord>> {
-  sqlx::query(
-    "SELECT * FROM encryption_keys \
-    WHERE archived IS NULL \
-      AND kind IN ('Database', 'Disk', 'External') \
-    ORDER BY is_default DESC, created_at DESC LIMIT 1",
-  )
-  .fetch_optional(pool())
-  .await
-  .context("Failed to query the TOTP encryption key")?
-  .as_ref()
-  .map(encryption_key_record)
-  .transpose()
-}
-
 /// Stores a TOTP enrollment (`Some`: the sealed secret and the key
 /// it rests under) or clears it (`None`), with the recovery codes'
 /// bcrypt hashes in the same statement: an enrollment replaces
@@ -1093,6 +1054,27 @@ pub async fn list_user_records_by_totp_encryption_key(
     .iter()
     .map(user_record)
     .collect()
+}
+
+/// Full user records whose TOTP secret rests under another key
+/// than `key`: the users' part of moving every app secret onto the
+/// app key.
+pub async fn list_user_records_with_totp_off_key(
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<Vec<UserRecord>> {
+  sqlx::query(
+    "SELECT * FROM users \
+    WHERE totp_encryption_key IS NOT NULL \
+      AND totp_encryption_key <> $1 \
+    ORDER BY username ASC",
+  )
+  .bind(id_uuid(key)?)
+  .fetch_all(pool())
+  .await
+  .context("Failed to query users with TOTP under another key")?
+  .iter()
+  .map(user_record)
+  .collect()
 }
 
 /// Consumes one of the user's TOTP recovery codes, named by its

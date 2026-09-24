@@ -90,8 +90,8 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"AppRole login when `credential_id` (the role id) is set.\n\n" +
 			"The credential is supplied exactly one of two ways: `credential` (plus `certificate` / " +
 			"`certificate_key` for `OvhKms` mTLS), stored on the Cicada database envelope encrypted under " +
-			"a local `encryption_key` bootstrap key (`Disk` or `Memory` kind — never an `External` key, keeping " +
-			"the trust hierarchy two levels deep); or the `token_path` / `certificate_path` / " +
+			"an `encryption_key` bootstrap key of any kind (an `External` one chains this provider behind " +
+			"its provider; a chain leading back to this provider is refused); or the `token_path` / `certificate_path` / " +
 			"`certificate_key_path` files on the Cicada Core host, read on use so they can be rotated " +
 			"externally.\n\n" +
 			"Creating a `Vault` / `Barbican` provider verifies the credential against the KMS, so it must be " +
@@ -176,9 +176,10 @@ func (r *keyProviderResource) Schema(_ context.Context, _ resource.SchemaRequest
 				},
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "The local bootstrap key (`Disk` or `Memory` kind, `enckey_...`) the " +
-					"inline credential is encrypted under. Required alongside `credential` / `certificate`; " +
-					"null when credential files are used.",
+				MarkdownDescription: "The bootstrap key (`enckey_...`, any kind) the inline credential is " +
+					"encrypted under. An `External` key chains this provider behind its own provider; one whose " +
+					"chain leads back to this provider is refused. Required alongside `credential` / " +
+					"`certificate`; null when credential files are used.",
 				Optional: true,
 			},
 			"token_path": schema.StringAttribute{
@@ -230,7 +231,7 @@ func validateKeyProvider(m *keyProviderModel, diags *diag.Diagnostics) {
 	}
 	if inline && m.EncryptionKey.IsNull() {
 		diags.AddAttributeError(path.Root("encryption_key"), "Inline credentials require a bootstrap key",
-			"Set `encryption_key` to a local `Disk` or `Memory` kind key to encrypt the credential under.")
+			"Set `encryption_key` to the bootstrap key to encrypt the credential under.")
 	}
 	if !inline && !m.EncryptionKey.IsNull() {
 		diags.AddAttributeError(path.Root("encryption_key"), "Bootstrap key only applies to inline credentials",

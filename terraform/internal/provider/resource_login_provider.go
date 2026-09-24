@@ -120,9 +120,10 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			"requests, which take an api key for these alone): a provider can sign users up and, " +
 			"through `admin_groups`, make them admins. The provider's urls name it by " +
 			"`slug`, derived from the name unless set; `redirect_uri` is the callback URI to register at " +
-			"the provider. The client secret is stored encrypted under `encryption_key` and never read " +
-			"back. Only `kind` forces a replacement. Destroying deletes the provider and every user's " +
-			"link to it, so users whose only login it was can no longer log in.",
+			"the provider. The client secret is stored encrypted under the app key (see " +
+			"`cicada_encryption_key`'s `app`) and never read back. Only `kind` forces a replacement. " +
+			"Destroying deletes the provider and every user's link to it, so users whose only login it " +
+			"was can no longer log in.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The provider id on the auth api (16 characters), the one its login " +
@@ -181,8 +182,8 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"client_secret": schema.StringAttribute{
 				MarkdownDescription: "The client secret, stored on the Cicada database encrypted under " +
-					"`encryption_key`. Write-only: never read back from the API. Optional for `Oidc` " +
-					"providers using PKCE only; removing it from the config clears the stored secret.",
+					"the app key (`encryption_key`). Write-only: never read back from the API. Optional for " +
+					"`Oidc` providers using PKCE only; removing it from the config clears the stored secret.",
 				Optional:  true,
 				Sensitive: true,
 			},
@@ -284,15 +285,13 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"encryption_key": schema.StringAttribute{
-				MarkdownDescription: "The encryption key (`enckey_...`) `client_secret` is encrypted " +
-					"under. Defaults to the instance default key. Only valid with `client_secret`; " +
-					"null while no secret is stored.",
-				Optional: true,
-				Computed: true,
-				Validators: []validator.String{
-					stringvalidator.AlsoRequires(path.MatchRoot("client_secret")),
-				},
-				PlanModifiers: []planmodifier.String{secretEncryptionKeyModifier{attr: "client_secret", what: "client secret"}},
+				MarkdownDescription: "The encryption key (`enckey_...`) the client secret rests under: the " +
+					"app key (see `cicada_encryption_key`'s `app`). A new or changed secret is sealed under " +
+					"the app key (while none is chosen, under the default key if it loads by itself, else the " +
+					"most recently created key which does), and choosing an app key moves the secret onto " +
+					"it. Null while no secret is stored.",
+				Computed:      true,
+				PlanModifiers: []planmodifier.String{clientSecretKeyModifier{}},
 			},
 			"redirect_uri": schema.StringAttribute{
 				MarkdownDescription: "The redirect / callback URI to register at the provider " +
@@ -302,6 +301,31 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
+	}
+}
+
+// clientSecretKeyModifier plans the computed `encryption_key` as null
+// when no client secret is planned (none is stored, or the stored one
+// is cleared). Otherwise the framework's plan stands: the state value
+// while the provider is unchanged, unknown on any update. Every update
+// re-sends the secret, and the server seals a changed one (or one
+// whose stored copy no longer decrypts) under the app key, which may
+// not be the key it rested under.
+type clientSecretKeyModifier struct{}
+
+func (clientSecretKeyModifier) Description(context.Context) string {
+	return "Null without a client secret, else set by the server (the app key)."
+}
+
+func (m clientSecretKeyModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (clientSecretKeyModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	var secret types.String
+	res.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("client_secret"), &secret)...)
+	if !res.Diagnostics.HasError() && secret.IsNull() {
+		res.PlanValue = types.StringNull()
 	}
 }
 
@@ -434,9 +458,8 @@ func findLoginProvider(ctx context.Context, c *client.Client, id string) (*clien
 	return &found[0], nil
 }
 
-// settle re-reads the record after a create / update, moves the
-// client secret to the planned `encryption_key` when it differs, and
-// fills the model.
+// settle re-reads the record after a create / update and fills the
+// model.
 func (r *loginProviderResource) settle(ctx context.Context, plan *loginProviderModel, providerId string, diags *diag.Diagnostics) {
 	record, err := findLoginProvider(ctx, r.client, providerId)
 	if err != nil {
@@ -446,17 +469,6 @@ func (r *loginProviderResource) settle(ctx context.Context, plan *loginProviderM
 	if record == nil {
 		diags.AddError("Login provider missing after write", "The provider "+providerId+" was written but is not stored.")
 		return
-	}
-	wantKey := plan.EncryptionKey
-	if !wantKey.IsNull() && !wantKey.IsUnknown() && record.SecretSet &&
-		(record.EncryptionKey == nil || *record.EncryptionKey != wantKey.ValueString()) {
-		if err := r.client.Write(ctx, "UpdateLoginProviderEncryptionKey", map[string]any{
-			"id":             record.Id,
-			"encryption_key": wantKey.ValueString(),
-		}, record); err != nil {
-			diags.AddError("Failed to move the client secret to the encryption key", err.Error())
-			return
-		}
 	}
 	plan.fromApi(ctx, record, diags)
 }

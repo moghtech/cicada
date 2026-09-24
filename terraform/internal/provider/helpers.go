@@ -143,11 +143,11 @@ func (m useStateUnlessChanged) PlanModifyInt64(ctx context.Context, req planmodi
 
 // secretEncryptionKeyModifier plans the computed `encryption_key` of
 // a resource holding a write-only secret (`attr`: a provider's
-// `credential`, a login provider's `client_secret`) to match what the
-// API will store: null without the secret (eg. `token_path` mode),
-// the key already in state while the secret stays, and unknown when a
-// secret is first stored without an explicit key (the server picks
-// the default). An explicit config value stands as planned.
+// `credential`) to match what the API will store: null without the
+// secret (eg. `token_path` mode), the key already in state while the
+// secret stays, and unknown when a secret is first stored without an
+// explicit key (the server picks the default). An explicit config
+// value stands as planned.
 type secretEncryptionKeyModifier struct {
 	// attr is the secret's attribute, what names it in descriptions.
 	attr, what string

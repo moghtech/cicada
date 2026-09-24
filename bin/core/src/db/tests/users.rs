@@ -152,12 +152,14 @@ pub(super) async fn users_suite() {
 
   // ==== TOTP ====
 
-  // The secret is envelope encrypted under a key which loads at
-  // startup without an operator, never a Memory key. Enrollment
-  // stores the recovery codes' hashes with it (the auth server
-  // shows the codes once), a recovery login finds its code among
-  // them and consumes it, so each works once; re-enrolling
-  // replaces them, unenrolling clears them.
+  // The secret is an app secret: envelope encrypted under the app
+  // key (any kind), else under a fallback which loads by itself,
+  // never a Memory key nobody chose for it. Choosing an app key
+  // moves every app secret onto it. Enrollment stores the recovery
+  // codes' hashes with it (the auth server shows the codes once), a
+  // recovery login finds its code among them and consumes it, so
+  // each works once; re-enrolling replaces them, unenrolling clears
+  // them.
   {
     use cicada_client::api::{
       read::GetEncryptionKeyUsage,
@@ -201,23 +203,62 @@ pub(super) async fn users_suite() {
         .totp_encryption_key
         .map(|key| key.0)
     };
+    // What the UpdateEncryptionKey resolver does with `app: true`
+    // (the super admin gate aside, covered by the gate suite):
+    // commit the flag, then move every app secret onto the key.
+    let choose_app_key =
+      |key: cicada_client::entities::encryption_key::EncryptionKeyId| async move {
+        query::encryption_key::update_encryption_key(set_app_key(
+          &key, true,
+        ))
+        .await
+        .unwrap();
+        crate::encryption::rotate_app_secrets_onto_key(&key).await
+      };
 
     // No key may hold the secret: enrollment is refused (400), and
-    // nothing is stored.
+    // nothing is stored. So is a login provider's client secret,
+    // the other app secret.
     let refused = |err: mogh_error::Error| {
       assert_eq!(err.status, StatusCode::BAD_REQUEST);
       assert!(
-        format!("{:#}", err.error).contains(
-          "TOTP needs a Database, Disk or External encryption key"
-        ),
+        format!("{:#}", err.error)
+          .contains("No encryption key to seal app secrets under"),
         "{:#}",
         err.error
       );
     };
     refused(enroll(SECRET, Vec::new()).await.unwrap_err());
-    // Neither may a Memory key, even an initialized default one:
-    // after a restart its admin would have to pass TOTP to log in
-    // and initialize it.
+    refused(
+      crate::auth::login_provider::create_provider(
+        mogh_auth_client::config::ExternalLoginProvider {
+          id: String::from("usersNoKeyProv01"),
+          name: String::from("No key"),
+          slug: String::from("users-no-key"),
+          registration_disabled: false,
+          token_exchange: Default::default(),
+          config:
+            mogh_auth_client::config::ExternalLoginProviderConfig::Github(
+              mogh_auth_client::config::NamedOauthConfig {
+                enabled: true,
+                client_id: String::from("client-id"),
+                client_secret: String::from("client-secret"),
+              },
+            ),
+        },
+      )
+      .await
+      .unwrap_err(),
+    );
+    assert!(
+      query::login_provider::list_login_providers()
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    // Nor does the fallback pick a Memory key, even an initialized
+    // default one: after a restart its admin would have to pass
+    // TOTP to log in and initialize it. Only choosing it does.
     let memory = seeded_memory_key("totp-memory", 81).await;
     query::encryption_key::update_encryption_key(set_default_key(
       &memory.id, true,
@@ -242,6 +283,84 @@ pub(super) async fn users_suite() {
       .collect::<Vec<_>>();
     enroll(SECRET, hashes.clone()).await.unwrap();
     assert_eq!(totp_key().await, Some(disk.id.0.clone()));
+    // A key chosen as the app key wins whatever its kind, over the
+    // fallback too, and the enrolled secret moves onto it; choosing
+    // another moves it again. Unsetting the choice moves nothing:
+    // new secrets go back to the fallback.
+    let pick = || async {
+      query::encryption_key::app_encryption_key()
+        .await
+        .unwrap()
+        .map(|key| key.id.0)
+    };
+    assert_eq!(pick().await, Some(disk.id.0.clone()));
+    assert_eq!(choose_app_key(memory.id.clone()).await.unwrap(), 1);
+    assert_eq!(pick().await, Some(memory.id.0.clone()));
+    assert_eq!(totp_key().await, Some(memory.id.0.clone()));
+    assert_eq!(stored().await.totp_secret(), Some(SECRET));
+    // Nothing left to move: the app key is healthy.
+    assert_eq!(
+      query::encryption_key::count_unrotated_app_secrets(&memory.id)
+        .await
+        .unwrap(),
+      0
+    );
+    assert_eq!(choose_app_key(disk.id.clone()).await.unwrap(), 1);
+    assert_eq!(totp_key().await, Some(disk.id.0.clone()));
+    assert!(
+      !query::encryption_key::get_encryption_key(&memory.id.0)
+        .await
+        .unwrap()
+        .app
+    );
+    query::encryption_key::update_encryption_key(set_app_key(
+      &disk.id, false,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(pick().await, Some(disk.id.0.clone()));
+    assert_eq!(totp_key().await, Some(disk.id.0.clone()));
+    // A chosen key awaiting initialization is never swapped for
+    // another: enrollment is refused (409) until it is initialized
+    // or another key is chosen, and the enrolled secret stays.
+    let unloaded = query::encryption_key::create_encryption_key(
+      query::encryption_key::CreateEncryptionKeyQuery {
+        kind: cicada_client::entities::encryption_key::EncryptionKeyKind::Memory,
+        path: None,
+        app: true,
+        ..disk_key_query("totp-memory-unloaded")
+      },
+    )
+    .await
+    .unwrap();
+    let err = enroll(SECRET, Vec::new()).await.unwrap_err();
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert!(
+      format!("{:#}", err.error).contains(
+        "The app key 'totp-memory-unloaded' awaits initialization"
+      ),
+      "{:#}",
+      err.error
+    );
+    // Nor can the secret move onto it: the move needs the key
+    // usable, and leaves the secret where it is.
+    assert!(
+      crate::encryption::rotate_app_secrets_onto_key(&unloaded.id)
+        .await
+        .is_err()
+    );
+    assert_eq!(
+      query::encryption_key::count_unrotated_app_secrets(
+        &unloaded.id
+      )
+      .await
+      .unwrap(),
+      1
+    );
+    assert_eq!(totp_key().await, Some(disk.id.0.clone()));
+    assert_eq!(stored().await.totp_secret(), Some(SECRET));
+    purge_key(&unloaded.id).await;
+    assert_eq!(pick().await, Some(disk.id.0.clone()));
     // The row holds the envelope, never the secret.
     let row: String = sqlx::query_scalar(
       "SELECT row_to_json(users)::text FROM users WHERE id = $1",
@@ -486,7 +605,7 @@ pub(super) async fn users_suite() {
     assert_eq!(sanitized.totp_secret.unwrap().data, "redacted");
 
     // The key's usage lists the user, and moving the key's contents
-    // moves the secret, never onto a Memory key.
+    // moves the secret, onto any kind of key.
     let admin = crate::auth::middleware::Client::User(
       query::user::get_user_entity(id.clone()).await.unwrap(),
     );
@@ -518,26 +637,24 @@ pub(super) async fn users_suite() {
       "{:#}",
       err.error
     );
-    let rotate = |to: &cicada_client::entities::encryption_key::EncryptionKeyRecord| {
+    let rotate = |from: &cicada_client::entities::encryption_key::EncryptionKeyRecord,
+                  to: &cicada_client::entities::encryption_key::EncryptionKeyRecord| {
       RotateEncryptionKey {
-        from: disk.id.clone(),
+        from: from.id.clone(),
         to: to.id.clone(),
       }
     };
-    let err = rotate(&memory)
+    // A Memory key too: the operator's call.
+    let moved = rotate(&disk, &memory)
       .resolve(&write_args(admin.clone()))
       .await
-      .unwrap_err();
-    assert_eq!(err.status, StatusCode::BAD_REQUEST);
-    assert!(
-      format!("{:#}", err.error).contains("TOTP secrets need a"),
-      "{:#}",
-      err.error
-    );
-    assert_eq!(totp_key().await, Some(disk.id.0.clone()));
+      .unwrap();
+    assert_eq!(moved.users, 1);
+    assert_eq!(totp_key().await, Some(memory.id.0.clone()));
+    assert_eq!(stored().await.totp_secret(), Some(SECRET));
     let moved_to = disk_key("totp-disk-2").await;
     seed(&moved_to, 83);
-    let moved = rotate(&moved_to)
+    let moved = rotate(&memory, &moved_to)
       .resolve(&write_args(admin.clone()))
       .await
       .unwrap();

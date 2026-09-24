@@ -17,6 +17,9 @@ provider "cicada" {}
 resource "cicada_encryption_key" "dev" {
   name = "tf-dev-key"
   kind = "Database"
+  # The app key: users' TOTP secrets and login providers' client
+  # secrets rest under it. Changing it needs a super-admin key.
+  app = true
 
   # Required for key rotation: create the replacement key and re-point
   # all references before the old key is deleted.
@@ -131,10 +134,11 @@ resource "cicada_environment_env_file" "prod" {
 # `External` key lives in the KMS of its `key_provider`, whose kind
 # (OvhKms / Barbican / Vault) decides the store and what `path`
 # means. The key provider is the connection; its credential is
-# encrypted under a local Disk / Memory bootstrap key (never an
-# External key). Commented out because creating the provider
-# verifies the credential against the KMS, which must be reachable
-# from Cicada Core.
+# encrypted under a bootstrap key of any kind (an External one
+# chains the provider behind that key's own provider; a chain
+# leading back to this provider is refused). Commented out because
+# creating the provider verifies the credential against the KMS,
+# which must be reachable from Cicada Core.
 # resource "cicada_encryption_key" "bootstrap" {
 #   name = "tf-bootstrap"
 #   kind = "Disk"
@@ -245,7 +249,8 @@ resource "cicada_login_provider" "sso" {
   # a Cicada token at POST /auth/token.
   token_exchange_enabled   = true
   token_exchange_audiences = ["cicada-cli"]
-  encryption_key           = cicada_encryption_key.dev.id
+  # The client secret is sealed under the app key.
+  depends_on = [cicada_encryption_key.dev]
 }
 
 resource "cicada_trusted_issuer" "github_actions" {

@@ -203,19 +203,49 @@ pub fn ensure_endpoint_no_userinfo(
   Ok(())
 }
 
+/// A url of a trusted issuer or login provider (issuer, JWKS,
+/// OIDC provider / redirect host) never carries URL userinfo
+/// either: a key set and a discovery document are public by
+/// design, so there is no credential to hold for them, and a
+/// userinfo credential would rest in the configuration as
+/// plaintext, go out as an `Authorization: Basic` header, and ride
+/// along in fetch errors. `field` names the url in the 400; the
+/// url itself is never echoed, it carries the credential.
+pub fn ensure_url_no_userinfo(
+  field: &str,
+  url: &str,
+) -> mogh_error::Result<()> {
+  if endpoint_has_userinfo(url) {
+    return Err(
+      anyhow!(
+        "'{field}' must not carry credentials \
+        (`scheme://user:password@host`)"
+      )
+      .status_code(axum::http::StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
 /// Whether the endpoint's authority carries userinfo. Only the
 /// authority counts: an `@` after it belongs to the path or query
 /// (`https://host/users/me@example.com`), and a string without a
-/// scheme has no authority at all.
+/// scheme has no authority at all. What the http client makes of
+/// it counts too: it reads `http:user:password@host` (no `//`) as
+/// that host with credentials.
 fn endpoint_has_userinfo(endpoint: &str) -> bool {
-  let Some((_, rest)) = endpoint.split_once("://") else {
-    return false;
-  };
-  rest
-    .split(['/', '?', '#'])
-    .next()
-    .unwrap_or_default()
-    .contains('@')
+  let in_authority =
+    endpoint.split_once("://").is_some_and(|(_, rest)| {
+      rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .contains('@')
+    });
+  in_authority
+    || reqwest::Url::parse(endpoint).is_ok_and(|url| {
+      !url.username().is_empty() || url.password().is_some()
+    })
 }
 
 #[cfg(test)]
@@ -243,6 +273,9 @@ mod tests {
       "https://user:password@vault.example.com:8200",
       "https://user@host/path",
       "ssh://git@github.com",
+      "https://:password@host",
+      // No `//`: parsed as the host with credentials all the same.
+      "http:user:password@vault.example.com",
     ] {
       assert!(
         ensure_endpoint_no_userinfo(endpoint).is_err(),
@@ -263,5 +296,33 @@ mod tests {
         "{endpoint}"
       );
     }
+  }
+
+  #[test]
+  fn urls_carrying_userinfo_are_refused_without_echoing_them() {
+    let err = ensure_url_no_userinfo(
+      "keys",
+      "http://user:hunter2@idp.example.com/jwks",
+    )
+    .unwrap_err();
+    assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+    let message = format!("{:#}", err.error);
+    assert!(message.contains("'keys'"), "{message}");
+    assert!(!message.contains("hunter2"), "{message}");
+    assert!(
+      ensure_url_no_userinfo(
+        "issuer",
+        "https://token.actions.githubusercontent.com"
+      )
+      .is_ok()
+    );
+    assert!(ensure_url_no_userinfo("redirect_host", "").is_ok());
+    assert!(
+      ensure_url_no_userinfo(
+        "provider",
+        "https:sso:pw@idp.example.com"
+      )
+      .is_err()
+    );
   }
 }

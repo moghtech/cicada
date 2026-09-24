@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use cicada_client::{
   api::write::UpdateEncryptionKey,
   entities::{
@@ -18,6 +20,7 @@ use mogh_error::{
   anyhow::{Context as _, anyhow},
 };
 use sqlx::{Postgres, Transaction};
+use uuid::Uuid;
 
 use crate::db::sql::{
   archive_or_purge, free_restored_name, id_uuid, ids_uuid, parse_id,
@@ -141,7 +144,8 @@ pub async fn count_encryption_keys() -> mogh_error::Result<i64> {
 /// providers holding an inline credential encrypted with it (key
 /// providers: as their bootstrap key; login providers, which are
 /// never archived: their client secret), and users whose TOTP
-/// secret is sealed under it (users are never archived either).
+/// secret is sealed under it (users are never archived either);
+/// both are the app secrets, see [app_encryption_key].
 ///
 /// Archived items do not count: they keep referencing the key
 /// through its archive (an archived key is not loaded, so their
@@ -316,6 +320,138 @@ pub async fn maybe_default_encryption_key()
   .transpose()
 }
 
+/// The encryption key a new app secret (a TOTP enrollment, a
+/// login provider's client secret) is sealed under: the app key
+/// (any kind: a Memory one is the operator's call), else the
+/// instance default key if it loads by itself, else the most
+/// recently created active key that does. "Loads by itself"
+/// (`encryption_key_self_loading` in the schema) means no Memory
+/// or archived key on its load chain, the key itself included, and
+/// no loop: the fallback skips a key nobody chose for app secrets
+/// that waits for an admin to initialize it after every restart
+/// (TOTP logins under it would lock out that very admin), an
+/// External key whose provider chain ends at one included. None
+/// when no active key qualifies. The record's `app` tells the
+/// chosen key from a fallback.
+pub async fn app_encryption_key()
+-> mogh_error::Result<Option<EncryptionKeyRecord>> {
+  sqlx::query(
+    "SELECT * FROM encryption_keys \
+    WHERE archived IS NULL \
+      AND (is_app OR encryption_key_self_loading(id)) \
+    ORDER BY is_app DESC, is_default DESC, created_at DESC LIMIT 1",
+  )
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query the app encryption key")?
+  .as_ref()
+  .map(encryption_key_record)
+  .transpose()
+}
+
+/// Which of the keys load by themselves after a restart
+/// (`encryption_key_self_loading` in the schema: no Memory or
+/// archived key on the load chain, the key itself included, and no
+/// loop), for the entities' `self_loading`. One query for a whole
+/// listing; ids not found are left out.
+pub async fn self_loading_encryption_keys(
+  keys: &[EncryptionKeyId],
+) -> mogh_error::Result<HashSet<Uuid>> {
+  if keys.is_empty() {
+    return Ok(HashSet::new());
+  }
+  let ids = sqlx::query_scalar::<_, Uuid>(
+    "SELECT id FROM encryption_keys \
+    WHERE id = ANY($1) AND encryption_key_self_loading(id)",
+  )
+  .bind(ids_uuid(keys)?)
+  .fetch_all(pool())
+  .await
+  .context(
+    "Failed to query which encryption keys load by themselves",
+  )?;
+  Ok(ids.into_iter().collect())
+}
+
+/// Whether the key holds the app flag. False for an unknown or
+/// malformed id (neither is ever loaded).
+pub async fn is_app_encryption_key(
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<bool> {
+  let Ok(id) = id_uuid(key) else {
+    return Ok(false);
+  };
+  let app = sqlx::query_scalar::<_, bool>(
+    "SELECT EXISTS \
+    (SELECT 1 FROM encryption_keys WHERE id = $1 AND is_app)",
+  )
+  .bind(id)
+  .fetch_one(pool())
+  .await
+  .context("Failed to query whether the key is the app key")?;
+  Ok(app)
+}
+
+/// The app secrets resting under another key than `key`: users'
+/// TOTP secrets and login providers' client secrets. The app key's
+/// health (`unrotated_app_secrets`): nonzero after a move onto it
+/// that did not finish.
+pub async fn count_unrotated_app_secrets(
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<u32> {
+  let count = sqlx::query_scalar::<_, i64>(
+    "SELECT \
+      (SELECT COUNT(*) FROM users \
+        WHERE totp_encryption_key IS NOT NULL \
+          AND totp_encryption_key <> $1) \
+      + (SELECT COUNT(*) FROM login_providers \
+        WHERE encryption_key IS NOT NULL AND encryption_key <> $1)",
+  )
+  .bind(id_uuid(key)?)
+  .fetch_one(pool())
+  .await
+  .context("Failed to count unrotated app secrets")?;
+  Ok(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+/// Moves the app flag from `from` onto `to`, in one transaction,
+/// if (and only if) `from` holds it. True when it moved. The key
+/// wide rotation off the app key runs it before any secret moves,
+/// so app secrets written meanwhile already land on `to`.
+pub async fn move_app_flag(
+  from: &EncryptionKeyId,
+  to: &EncryptionKeyId,
+) -> mogh_error::Result<bool> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  let held = sqlx::query(
+    "UPDATE encryption_keys SET is_app = FALSE \
+    WHERE id = $1 AND is_app",
+  )
+  .bind(id_uuid(from)?)
+  .execute(&mut *tx)
+  .await
+  .context("Failed to clear the app flag")?
+  .rows_affected()
+    > 0;
+  if !held {
+    return Ok(false);
+  }
+  sqlx::query(
+    "UPDATE encryption_keys SET is_app = TRUE WHERE id = $1",
+  )
+  .bind(id_uuid(to)?)
+  .execute(&mut *tx)
+  .await
+  .context("Failed to set the app flag")?;
+  tx.commit()
+    .await
+    .context("Failed to commit the app flag move")?;
+  Ok(true)
+}
+
 pub async fn get_encryption_key(
   encryption_key_id: &str,
 ) -> mogh_error::Result<EncryptionKeyRecord> {
@@ -344,6 +480,10 @@ pub struct CreateEncryptionKeyQuery {
   pub verification_encrypted: String,
   pub verification_nonce: String,
   pub default: bool,
+  /// Create the key as the app key (taking the flag off the
+  /// current holder). Moving the app secrets onto it is the
+  /// caller's.
+  pub app: bool,
 }
 
 pub async fn create_encryption_key(
@@ -363,14 +503,18 @@ pub async fn create_encryption_key(
     verification_nonce,
   });
   insert.set("is_default", body.default);
+  insert.set("is_app", body.app);
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to start transaction")?;
-  // Only one key can be the default (partial unique index), so
-  // creating the new default takes the flag off the current one.
+  // Only one key can hold each flag (partial unique indexes), so
+  // creating the new holder takes the flag off the current one.
   if body.default {
-    clear_default_encryption_key(&mut tx, None).await?;
+    clear_key_flag(&mut tx, KeyFlag::Default, None).await?;
+  }
+  if body.app {
+    clear_key_flag(&mut tx, KeyFlag::App, None).await?;
   }
   let encryption_key = insert
     .fetch_created(&mut *tx)
@@ -383,20 +527,40 @@ pub async fn create_encryption_key(
   Ok(encryption_key)
 }
 
-/// Take the default flag off whichever key holds it, ahead of
-/// setting it on `keep` (or of just unsetting it).
-async fn clear_default_encryption_key(
+/// The single-holder designations on encryption keys.
+#[derive(Clone, Copy)]
+enum KeyFlag {
+  /// `is_default`: the key for newly encrypted data.
+  Default,
+  /// `is_app`: the app key, which every app secret (users' TOTP
+  /// secrets, login providers' client secrets) rests under.
+  App,
+}
+
+/// Take `flag` off whichever key holds it, ahead of setting it on
+/// `keep` (or of just unsetting it).
+async fn clear_key_flag(
   tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  flag: KeyFlag,
   keep: Option<uuid::Uuid>,
 ) -> mogh_error::Result<()> {
-  sqlx::query(
-    "UPDATE encryption_keys SET is_default = FALSE \
-    WHERE is_default AND id IS DISTINCT FROM $1",
-  )
-  .bind(keep)
-  .execute(&mut **tx)
-  .await
-  .context("Failed to clear previous default encryption key")?;
+  let (query, context) = match flag {
+    KeyFlag::Default => (
+      "UPDATE encryption_keys SET is_default = FALSE \
+      WHERE is_default AND id IS DISTINCT FROM $1",
+      "Failed to clear previous default encryption key",
+    ),
+    KeyFlag::App => (
+      "UPDATE encryption_keys SET is_app = FALSE \
+      WHERE is_app AND id IS DISTINCT FROM $1",
+      "Failed to clear previous app encryption key",
+    ),
+  };
+  sqlx::query(query)
+    .bind(keep)
+    .execute(&mut **tx)
+    .await
+    .context(context)?;
   Ok(())
 }
 
@@ -408,14 +572,18 @@ pub async fn update_encryption_key(
     .begin()
     .await
     .context("Failed to start transaction")?;
-  // Only one key can be the default (partial unique index), so
-  // making this key the default takes the flag off the current one
+  // Only one key can hold each flag (partial unique indexes), so
+  // making this key the holder takes the flag off the current one
   // first.
   if body.default == Some(true) {
-    clear_default_encryption_key(&mut tx, Some(id)).await?;
+    clear_key_flag(&mut tx, KeyFlag::Default, Some(id)).await?;
+  }
+  if body.app == Some(true) {
+    clear_key_flag(&mut tx, KeyFlag::App, Some(id)).await?;
   }
   let mut update = UpdateBuilder::new("encryption_keys");
   update.set_opt("is_default", body.default);
+  update.set_opt("is_app", body.app);
   set_opt_fields!(update, body: {
     name,
     path,
@@ -773,8 +941,8 @@ pub async fn repoint_encryption_key(
 
 /// The delete behind DeleteEncryptionKey /
 /// BatchDeleteEncryptionKeys: archived ids are fully deleted (purged),
-/// active ids are archived (dropping the default flag, so a
-/// restored key comes back non-default). It includes the in-use check
+/// active ids are archived (dropping the default and app flags,
+/// so a restored key comes back without them). It includes the in-use check
 /// ([ENCRYPTION_KEY_IN_USE]: active items only) in the same
 /// transaction and the key rows locked `FOR UPDATE`.
 ///
@@ -790,13 +958,16 @@ pub async fn repoint_encryption_key(
 /// key that startup skips (data reading as uninitialized).
 ///
 /// An active key that active items still reference is a 400, an
-/// unknown id is a 404. Archived items do not hold the archive
+/// unknown id is a 404. Archiving the active app key takes a
+/// super admin (`app_key_allowed`, checked under the lock): a 403
+/// otherwise. Archived items do not hold the archive
 /// back, they keep referencing the archived key. Purging an
 /// archived key needs no check: the database restricts the delete
 /// while anything, archived items included, references it (a 400
 /// through the central constraint mapping) until they are purged.
 pub async fn batch_delete_encryption_keys_checked(
   ids: Vec<EncryptionKeyId>,
+  app_key_allowed: bool,
 ) -> mogh_error::Result<Vec<EncryptionKeyRecord>> {
   let ids = ids_uuid(&ids)?;
   let mut tx = pool()
@@ -826,6 +997,18 @@ pub async fn batch_delete_encryption_keys_checked(
         .status_code(StatusCode::NOT_FOUND),
     );
   }
+  if !app_key_allowed
+    && let Some(key) =
+      locked.iter().find(|key| key.archived.is_none() && key.app)
+  {
+    return Err(
+      anyhow!(
+        "Encryption key '{}' is the app key: only a super admin can archive it",
+        key.name
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    );
+  }
   for key in &locked {
     if key.archived.is_none()
       && encryption_key_in_use(&mut *tx, &key.id).await?
@@ -843,7 +1026,7 @@ pub async fn batch_delete_encryption_keys_checked(
     &mut tx,
     "encryption_keys",
     &ids,
-    ", is_default = FALSE",
+    ", is_default = FALSE, is_app = FALSE",
     "*",
     encryption_key_record,
   )
@@ -856,8 +1039,8 @@ pub async fn batch_delete_encryption_keys_checked(
 
 /// Batch [delete_encryption_key]: archived ids are deleted for
 /// real, active ids are archived, in one transaction. Archived
-/// keys drop the default flag, so a restored key comes back
-/// non-default.
+/// keys drop the default and app flags, so a restored key comes
+/// back without them.
 ///
 /// Test fixtures only, like [delete_encryption_key].
 #[cfg(test)]
@@ -873,7 +1056,7 @@ pub async fn batch_delete_encryption_keys(
     &mut tx,
     "encryption_keys",
     &ids,
-    ", is_default = FALSE",
+    ", is_default = FALSE, is_app = FALSE",
     "*",
     encryption_key_record,
   )

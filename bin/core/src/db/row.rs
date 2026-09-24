@@ -100,6 +100,20 @@ pub fn opt_envelope(
   }))
 }
 
+/// Read a provider row's `encryption_key` column with its
+/// `credential` envelope, both from the same row read: the key
+/// rotations compare the key against the one they listed the row
+/// under, so a credential rewritten since the listing is told
+/// apart from one that fails to move.
+pub fn keyed_credential(
+  r: &PgRow,
+) -> sqlx::Result<(Option<EncryptionKeyId>, Option<EncryptedData>)> {
+  Ok((
+    get_opt_id::<EncryptionKeyId>(r, "encryption_key")?,
+    opt_envelope(r, "credential")?,
+  ))
+}
+
 /// Read the encrypted data envelope columns, if set.
 fn opt_encrypted_data(
   r: &PgRow,
@@ -382,6 +396,7 @@ pub fn encryption_key_record(
     verification_encrypted: r.try_get("verification_encrypted")?,
     verification_nonce: r.try_get("verification_nonce")?,
     default: r.try_get("is_default")?,
+    app: r.try_get("is_app")?,
     archived: get_opt_ts(r, "archived")?,
     created_at: get_ts(r, "created_at")?,
     updated_at: get_ts(r, "updated_at")?,

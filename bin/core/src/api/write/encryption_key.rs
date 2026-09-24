@@ -19,14 +19,64 @@ use crate::{
   api::write::{WriteArgs, restore_all_in_tx, trimmed},
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
-    convert_encryption_key, decode_master_key, encryption_keys,
-    into_plain,
+    convert_encryption_key, decode_master_key,
+    encryption_key_entities, encryption_key_entity, encryption_keys,
+    into_plain, is_not_initialized,
     key_provider::{
-      active_key_provider, ensure_bootstrap_kind,
+      active_key_provider, ensure_bootstrap_key,
       resolve_provider_credential,
     },
+    rotate_app_secrets_onto_key,
   },
 };
+
+/// The app key guards the app secrets (users' TOTP secrets, login
+/// providers' client secrets: what a login reads), so choosing it,
+/// unsetting it, archiving it or rotating app secrets off a key
+/// takes a super admin, like managing the login providers does.
+fn super_admin_for(
+  client: &crate::auth::middleware::Client,
+  action: &str,
+) -> mogh_error::Result<()> {
+  client.admin_only()?;
+  if client.as_user()?.super_admin {
+    Ok(())
+  } else {
+    Err(
+      anyhow!(
+        "Only a super admin can {action}: the app key guards the app \
+        secrets (users' TOTP secrets, login providers' client secrets)"
+      )
+      .status_code(StatusCode::FORBIDDEN),
+    )
+  }
+}
+
+/// Whether the client is a super admin (an api key acts as its
+/// user).
+fn is_super_admin(client: &crate::auth::middleware::Client) -> bool {
+  client.as_user().is_ok_and(|user| user.super_admin)
+}
+
+/// Moves every app secret resting under another key onto the app
+/// key `key`, just made (or confirmed) the holder of the flag, and
+/// drops the login provider cache (their client secrets moved). A
+/// partial failure keeps the flag: the remainder shows as the key's
+/// `unrotated_app_secrets`, and setting the flag again moves it.
+async fn move_app_secrets_onto(
+  key: &EncryptionKeyRecord,
+) -> mogh_error::Result<()> {
+  let moved = rotate_app_secrets_onto_key(&key.id).await;
+  crate::auth::login_provider::invalidate_cache();
+  let moved = moved?;
+  if moved > 0 {
+    info!(
+      "Moved {moved} app secret(s) onto the app key '{}'",
+      key.name
+    );
+  }
+  Ok(())
+}
 
 /// The active key provider an External key is created on: exactly
 /// External keys carry one (400 otherwise), and it must exist and
@@ -196,6 +246,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       provider = super::span::id(&self.provider),
       key_id = self.key_id,
       is_default = self.default,
+      is_app = self.app,
       cipher = ?self.cipher,
     )
   )]
@@ -204,6 +255,9 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
+    if self.app {
+      super_admin_for(client, "choose the app key")?;
+    }
 
     // Parse or generate key
     let provided_key = trimmed(self.key.take());
@@ -335,6 +389,7 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
           verification_encrypted,
           verification_nonce,
           default: self.default,
+          app: self.app,
         },
       )
       .await?;
@@ -344,6 +399,21 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
       key,
       cipher,
     );
+    // Created as the app key: every app secret moves onto it. A
+    // failed move is only logged: the response is the one chance to
+    // back up the key's material (a Memory key's only copy), and
+    // the key is created (and holds the flag) either way. The
+    // remainder shows as its `unrotated_app_secrets`; setting the
+    // app flag again moves it.
+    if encryption_key.app
+      && let Err(e) = move_app_secrets_onto(&encryption_key).await
+    {
+      warn!(
+        "Created app key '{}', but not every app secret moved onto \
+        it | {:#}",
+        encryption_key.name, e.error
+      );
+    }
     // This response always includes the encoded key,
     // if in memory key then this is only time it is made available to user.
     encryption_key.key = Some(into_plain(encoded_key));
@@ -415,6 +485,7 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       path = self.path,
       provider = super::span::id(&self.provider),
       is_default = self.default,
+      is_app = self.app,
       cipher = ?self.cipher,
     )
   )]
@@ -425,10 +496,31 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     client.admin_only()?;
     let encryption_key =
       query::encryption_key::get_encryption_key(&self.id.0).await?;
+    // `true` always takes a super admin (it moves the app secrets,
+    // also as a re-run on the current holder), `false` only on the
+    // holder: on any other key it changes nothing. For anyone else
+    // `false` is dropped, not passed on: the holder check reads
+    // before the write, and the write clears the flag
+    // unconditionally, so a super admin choosing this key in
+    // between would otherwise be undone by a plain admin.
+    match self.app {
+      Some(true) => super_admin_for(client, "choose the app key")?,
+      Some(false) if encryption_key.app => {
+        super_admin_for(client, "unset the app key")?
+      }
+      Some(false) if !is_super_admin(client) => self.app = None,
+      _ => {}
+    }
     if self.default == Some(true) && encryption_key.archived.is_some()
     {
       return Err(
         anyhow!("An archived key cannot be made the default")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    if self.app == Some(true) && encryption_key.archived.is_some() {
+      return Err(
+        anyhow!("An archived key cannot be made the app key")
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
@@ -486,6 +578,26 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
         );
       }
     }
+    // The app key must be usable before it holds the flag: new
+    // app secrets are sealed under it right away, and the existing
+    // ones move onto it.
+    let make_app = self.app == Some(true);
+    if make_app
+      && let Err(e) =
+        encryption_keys().get_or_insert(&encryption_key.id.0).await
+    {
+      return Err(if is_not_initialized(&e) {
+        e.error
+          .context(format!(
+            "Encryption key '{}' awaits initialization: initialize it \
+            first, then make it the app key",
+            encryption_key.name
+          ))
+          .status_code(StatusCode::CONFLICT)
+      } else {
+        e
+      });
+    }
     let cipher = self.cipher;
     // The record carries the key material of Database kind keys:
     // only the create response (the one chance to back it up)
@@ -497,7 +609,12 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
     if let Some(cipher) = cipher {
       encryption_keys().set_cipher(&key.id.0, cipher);
     }
-    Ok(convert_encryption_key(key))
+    // The flag is committed first, so app secrets written from here
+    // on land on the key; then the existing ones move onto it.
+    if make_app {
+      move_app_secrets_onto(&key).await?;
+    }
+    encryption_key_entity(key).await
   }
 }
 
@@ -588,14 +705,30 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    Ok(UninitializeEncryptionKeyResponse {
-      removed: encryption_keys().remove(&self.id.0),
-    })
+    // Unloading the app key takes every app secret with it (TOTP
+    // logins, stored login providers), for everyone: a super
+    // admin's, like the app key's other gates. An unknown id still
+    // answers `removed: false`.
+    if query::encryption_key::is_app_encryption_key(&self.id).await? {
+      super_admin_for(client, "uninitialize the app key")?;
+    }
+    let removed = encryption_keys().remove(&self.id.0);
+    // Login providers whose client secret rests under the key are
+    // unusable from here on (until it loads again).
+    crate::auth::login_provider::invalidate_cache();
+    Ok(UninitializeEncryptionKeyResponse { removed })
   }
 }
 
 //
 
+/// Moves everything under `from` onto `to`: every envelope is
+/// rewrapped ([crate::encryption::rotate_key_contents]), then the
+/// rows only referencing `from` are re-pointed. Rotating off the
+/// app key (or off a key holding a login provider's client secret)
+/// takes a super admin; the app flag then moves to `to` before any
+/// row does, so the app secrets keep following the app key. The
+/// default flag stays on `from`.
 impl Resolve<WriteArgs> for RotateEncryptionKey {
   #[instrument(
     "RotateEncryptionKey",
@@ -617,13 +750,32 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
+    // Moving the app key (and so the app flag), or a login
+    // provider's client secret, is a super admin's: checked before
+    // anything moves.
+    let from_key =
+      query::encryption_key::get_encryption_key(&self.from.0).await?;
+    if from_key.app {
+      super_admin_for(client, "rotate the app key")?;
+    } else if !query::login_provider::list_login_providers_by_encryption_key(
+      &self.from,
+    )
+    .await?
+    .is_empty()
+    {
+      super_admin_for(
+        client,
+        "rotate a key holding login providers' client secrets",
+      )?;
+    }
     // Both keys must be usable before touching any rows.
     encryption_keys().get_or_insert(&self.from.0).await?;
     encryption_keys().get_or_insert(&self.to.0).await?;
 
     // Inline credentials of key providers bootstrapped by `from`
-    // can only move onto another local bootstrap key; check
-    // before any rows move.
+    // move onto `to`, which must not load through any of them (the
+    // move would close a loop); check before any rows move, since
+    // the rotation continues past a refused row.
     let dependent_providers =
       query::key_provider::list_key_providers_by_encryption_key(
         &self.from,
@@ -632,13 +784,34 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     if !dependent_providers.is_empty() {
       let to_key =
         query::encryption_key::get_encryption_key(&self.to.0).await?;
-      ensure_bootstrap_kind(&to_key).map_err(|e| {
-        e.error.context(format!(
-          "Key '{}' bootstraps the credentials of {} key provider(s)",
-          self.from.0,
-          dependent_providers.len()
-        ))
+      let provider_ids = dependent_providers
+        .iter()
+        .map(|provider| provider.id.clone())
+        .collect::<Vec<_>>();
+      // Keeping the status: the refusal is a 400.
+      ensure_bootstrap_key(&to_key, &provider_ids).await.map_err(|e| {
+        e.error
+          .context(format!(
+            "Key '{}' bootstraps the credentials of {} key provider(s)",
+            self.from.0,
+            dependent_providers.len()
+          ))
+          .status_code(e.status)
       })?;
+    }
+
+    // Every app secret follows the app key: rotating off it moves
+    // the flag onto `to` before any row moves, so app secrets
+    // written during the rotation already land there. The default
+    // flag stays on `from`.
+    if from_key.app
+      && query::encryption_key::move_app_flag(&self.from, &self.to)
+        .await?
+    {
+      info!(
+        "The app key moved from '{}' to '{}' with its rotation",
+        self.from.0, self.to.0
+      );
     }
 
     // Envelope-rotate every row holding data under the old key
@@ -649,7 +822,10 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       &self.to,
       dependent_providers,
     )
-    .await?;
+    .await;
+    // Login provider client secrets may have moved.
+    crate::auth::login_provider::invalidate_cache();
+    let moved = moved?;
 
     // Re-point rows that reference the key without holding data:
     // filesystem / environment default keys and empty nodes /
@@ -675,7 +851,8 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
         + repointed.key_providers as u32,
       // Never re-pointed: a login provider only references a key
       // while its client secret rests under it, a user while its
-      // TOTP secret does.
+      // TOTP secret does (both app secrets, moved with the app
+      // flag when `from` held it).
       login_providers: moved.login_providers,
       users: moved.users,
     })
@@ -693,7 +870,8 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
 /// [query::encryption_key::batch_delete_encryption_keys_checked].
 /// Purging an archived key needs no check, the database restricts
 /// the delete while anything (archived items included) references
-/// it.
+/// it. Archiving clears the default and app flags; archiving the app
+/// key takes a super admin (checked under the same lock).
 impl Resolve<WriteArgs> for DeleteEncryptionKey {
   #[instrument(
     "DeleteEncryptionKey",
@@ -711,6 +889,7 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
     let deleted =
       query::encryption_key::batch_delete_encryption_keys_checked(
         vec![self.id],
+        is_super_admin(client),
       )
       .await?
       .pop()
@@ -718,6 +897,8 @@ impl Resolve<WriteArgs> for DeleteEncryptionKey {
       .status_code(StatusCode::NOT_FOUND)?;
     // Drop any cached key material along with the archive / purge.
     encryption_keys().remove(&deleted.id.0);
+    // Archived or gone, so it never loads: `self_loading` stays
+    // false.
     Ok(convert_encryption_key(deleted))
   }
 }
@@ -741,6 +922,7 @@ impl Resolve<WriteArgs> for BatchDeleteEncryptionKeys {
     let deleted =
       query::encryption_key::batch_delete_encryption_keys_checked(
         self.ids,
+        is_super_admin(client),
       )
       .await?
       .into_iter()
@@ -774,7 +956,7 @@ impl Resolve<WriteArgs> for RestoreEncryptionKey {
     let restored =
       query::encryption_key::restore_encryption_key(self.id).await?;
     initialize_restored_key(&restored).await;
-    Ok(convert_encryption_key(restored))
+    encryption_key_entity(restored).await
   }
 }
 
@@ -850,6 +1032,6 @@ impl Resolve<WriteArgs> for BatchRestoreEncryptionKeys {
     for key in &restored {
       initialize_restored_key(key).await;
     }
-    Ok(restored.into_iter().map(convert_encryption_key).collect())
+    encryption_key_entities(restored).await
   }
 }

@@ -49,6 +49,29 @@ pub struct EncryptionKeyEntity {
   /// is used.
   #[serde(default)]
   pub default: bool,
+  /// Whether this key is the **app key**: the one every app secret
+  /// rests under (users' TOTP secrets and login providers' client
+  /// secrets, the secrets a login reads), whatever its kind (a
+  /// Memory key leaves them unreadable after a restart until it is
+  /// initialized). At most one key holds the flag; choosing a key
+  /// moves every app secret onto it. When none holds it, new app
+  /// secrets go under the default key if it loads by itself, else
+  /// the most recently created key which does.
+  #[serde(default)]
+  pub app: bool,
+  /// On the app key: the number of app secrets still resting under
+  /// another key (an unfinished / failed move onto it). Nonzero
+  /// marks an unhealthy app key; setting the app flag on it again
+  /// moves the remainder. 0 on every other key.
+  #[serde(default)]
+  pub unrotated_app_secrets: u32,
+  /// Whether the key loads by itself after a Core restart: false
+  /// for a Memory key, and for an External key whose provider
+  /// chain ends at a Memory key (or runs through an archived
+  /// one), which all wait for an admin to initialize them. The
+  /// app key fallback only picks keys which do.
+  #[serde(default)]
+  pub self_loading: bool,
   /// When the encryption key was archived (moved to the archive
   /// by a delete), as ISO8601 timestamp. Null for active keys.
   /// Archived keys are hidden from listings and not loaded
@@ -66,12 +89,13 @@ pub struct EncryptionKeyEntity {
 impl EncryptionKeyEntity {
   /// Strip the connection config for non-admin readers, keeping
   /// identity and status (id, name, kind, provider linkage,
-  /// initialized / default / archived): everything the UI needs
+  /// initialized / default / app / archived): everything the UI needs
   /// to resolve references and render selectors. Full records are
   /// admin-only. New fields must be classified here deliberately.
   pub fn redact_config(&mut self) {
     self.path = None;
     self.key_id = None;
+    self.unrotated_app_secrets = 0;
   }
 }
 
@@ -128,6 +152,16 @@ pub struct EncryptionKeyRecord {
   /// is used.
   #[serde(default)]
   pub default: bool,
+  /// Whether this key is the **app key**: the one every app secret
+  /// rests under (users' TOTP secrets and login providers' client
+  /// secrets, the secrets a login reads), whatever its kind (a
+  /// Memory key leaves them unreadable after a restart until it is
+  /// initialized). At most one key holds the flag; choosing a key
+  /// moves every app secret onto it. When none holds it, new app
+  /// secrets go under the default key if it loads by itself, else
+  /// the most recently created key which does.
+  #[serde(default)]
+  pub app: bool,
   /// When the encryption key was archived (moved to the archive
   /// by a delete), as ISO8601 timestamp. Null for active keys.
   /// Archived keys are hidden from listings and not loaded

@@ -85,6 +85,7 @@ pub(super) async fn encryption_suite() {
       verification_nonce: String::from("verification-nonce"),
       cipher: Default::default(),
       default: false,
+      app: false,
     },
   )
   .await
@@ -123,6 +124,7 @@ pub(super) async fn encryption_suite() {
       verification_encrypted: String::from("verification-encrypted"),
       verification_nonce: String::from("verification-nonce"),
       default: false,
+      app: false,
     },
   )
   .await
@@ -171,6 +173,7 @@ pub(super) async fn encryption_suite() {
       path: None,
       provider: None,
       default: None,
+      app: None,
     },
   )
   .await

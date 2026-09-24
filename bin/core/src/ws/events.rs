@@ -504,7 +504,6 @@ pub async fn change_events(
     | BatchDeleteKeyProviders(_)
     | RestoreKeyProvider(_)
     | BatchRestoreKeyProviders(_)
-    | UpdateLoginProviderEncryptionKey(_)
     | RotateLoginProviderEnvelopeKey(_)
     | CreateEncryptionKey(_)
     | UpdateEncryptionKey(_)

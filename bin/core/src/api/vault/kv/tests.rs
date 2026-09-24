@@ -262,6 +262,7 @@ pub(crate) async fn vault_kv_suite() {
       verification_nonce: String::from("verification-nonce"),
       cipher: Default::default(),
       default: false,
+      app: false,
     },
   )
   .await

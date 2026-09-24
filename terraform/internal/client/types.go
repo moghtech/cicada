@@ -136,6 +136,13 @@ type EncryptionKey struct {
 	KeyId       *string `json:"key_id"`
 	Initialized *bool   `json:"initialized"`
 	Default     bool    `json:"default"`
+	// The app key: users' TOTP secrets and login providers' client
+	// secrets rest under it.
+	App bool `json:"app"`
+	// On the app key: app secrets still resting under another key,
+	// nonzero marks an unfinished / failed move onto it. 0 on every
+	// other key.
+	UnrotatedAppSecrets int64 `json:"unrotated_app_secrets"`
 	// Archive timestamp: non-nil marks a soft-deleted record
 	// (Cicada archives before delete).
 	Archived  *string `json:"archived"`

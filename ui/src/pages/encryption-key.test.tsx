@@ -1,11 +1,13 @@
 import { installDomShims, renderApp } from "@/test/render";
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { Types } from "cicada_client";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import EncryptionKeyPage from "./encryption-key";
 
 const mocks = vi.hoisted(() => ({
   read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  superAdmin: { value: false },
 }));
 
 // The app entry (mounts the app and imports its styles).
@@ -19,26 +21,76 @@ vi.mock("cicada_client", async (importOriginal) => {
     ...actual,
     CicadaClient: () => ({
       read: mocks.read,
-      getUser: async () => ({ id: "admin", admin: true }),
+      write: mocks.write,
+      getUser: async () => ({
+        id: "admin",
+        admin: true,
+        super_admin: mocks.superAdmin.value,
+      }),
     }),
   };
 });
 // The sections around the header have their own reads and no part
 // in these tests.
 vi.mock("@/components/logs-table", () => ({ default: () => null }));
-vi.mock("@/components/resource-selector", () => ({ default: () => null }));
+// A selector is a button picking OTHER_KEY (the bulk move selectors
+// name themselves by their placeholder).
+vi.mock("@/components/resource-selector", () => ({
+  default: ({
+    onSelect,
+    placeholder,
+  }: {
+    onSelect: (id: string) => void;
+    placeholder?: string;
+  }) => <button onClick={() => onSelect("k2")}>{placeholder}</button>,
+}));
 vi.mock("@/components/initialize-encryption-key", () => ({
   default: () => null,
 }));
 
-const KEY = {
+const KEY: Types.EncryptionKeyEntity = {
   id: "k1",
   name: "key-one",
+  cipher: Types.EncryptionKeyCipher.XChaCha20Poly1305,
   kind: Types.EncryptionKeyKind.Database,
   initialized: true,
   default: false,
+  app: false,
+  unrotated_app_secrets: 0,
+  self_loading: true,
   created_at: "2026-09-23T10:00:00Z",
   updated_at: "2026-09-23T10:00:00Z",
+};
+
+/** The key the mocked selectors pick. */
+const OTHER_KEY: Types.EncryptionKeyEntity = {
+  ...KEY,
+  id: "k2",
+  name: "key-two",
+};
+
+/** The key provider of the External keys. */
+const PROVIDER = {
+  id: "kp1",
+  name: "provider-one",
+  kind: Types.KeyProviderKind.Vault,
+  endpoint: "https://vault.test",
+} as Types.KeyProviderRecord;
+
+/** An External key whose provider's credentials rest under a
+ * Memory key: it waits for that key after a restart. */
+const CHAINED_KEY: Types.EncryptionKeyEntity = {
+  ...KEY,
+  kind: Types.EncryptionKeyKind.External,
+  provider: PROVIDER.id,
+  self_loading: false,
+};
+
+/** A Memory key: it waits for its key material after a restart. */
+const MEMORY_KEY: Types.EncryptionKeyEntity = {
+  ...KEY,
+  kind: Types.EncryptionKeyKind.Memory,
+  self_loading: false,
 };
 
 const ARCHIVED_AT = "2026-09-23T11:00:00Z";
@@ -78,16 +130,31 @@ const archivedUsage = (in_use: boolean) =>
     in_use,
   }) as unknown as Types.GetEncryptionKeyUsageResponse;
 
+/** Usage with nothing under the key. */
+const emptyUsage = () =>
+  ({
+    ...archivedUsage(false),
+    secrets: [],
+    checkpoints: [],
+  }) as Types.GetEncryptionKeyUsageResponse;
+
 function serve(
-  key: typeof KEY & { archived?: string },
+  key: Types.EncryptionKeyEntity,
   usage: Types.GetEncryptionKeyUsageResponse,
+  other: Types.EncryptionKeyEntity = OTHER_KEY,
 ) {
-  mocks.read.mockImplementation(async (type) => {
+  mocks.read.mockImplementation(async (type, params) => {
+    const id = (params as { id?: string }).id;
     switch (type) {
-      case "GetEncryptionKey":
-        return key;
+      case "GetEncryptionKey": {
+        const found = [key, other].find((k) => k.id === id);
+        if (!found) throw new Error(`unexpected key ${id}`);
+        return found;
+      }
       case "GetEncryptionKeyUsage":
         return usage;
+      case "GetKeyProvider":
+        return PROVIDER;
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -129,6 +196,7 @@ function renderKey() {
 beforeAll(installDomShims);
 afterEach(() => {
   vi.clearAllMocks();
+  mocks.superAdmin.value = false;
 });
 
 describe("EncryptionKeyPage delete", () => {
@@ -169,5 +237,192 @@ describe("EncryptionKeyPage delete", () => {
     renderKey();
     const button = await deleteButton();
     await waitFor(() => expect(button).toBeDisabled());
+  });
+});
+
+/** The App Key switch of the config section. */
+async function appKeySwitch() {
+  const label = await screen.findByText("App Key");
+  let input: HTMLInputElement | null = null;
+  let node: HTMLElement | null = label;
+  while (node && !input) {
+    input = node.querySelector("input[type='checkbox']");
+    node = node.parentElement;
+  }
+  expect(input).not.toBeNull();
+  return input as unknown as HTMLInputElement;
+}
+
+describe("EncryptionKeyPage app key", () => {
+  const APP_KEY = { ...KEY, app: true, unrotated_app_secrets: 3 };
+
+  it("finishes an unfinished app secret move for a super admin", async () => {
+    mocks.superAdmin.value = true;
+    mocks.write.mockResolvedValue({ ...APP_KEY, unrotated_app_secrets: 0 });
+    serve(APP_KEY, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText("App secret move unfinished"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("App")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Finish Move" }));
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateEncryptionKey", {
+        id: "k1",
+        app: true,
+      }),
+    );
+    const appKey = await appKeySwitch();
+    await waitFor(() => expect(appKey).toBeEnabled());
+  });
+
+  it("leaves the app key to super admins", async () => {
+    serve(APP_KEY, emptyUsage());
+    renderKey();
+    // The delete button shows once the (admin) user is in: nothing
+    // uses the key, but archiving the app key takes a super admin.
+    const button = await deleteButton();
+    await screen.findByText(/^Nothing uses this key yet/);
+    expect(button).toBeDisabled();
+    expect(screen.getByText("App secret move unfinished")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Finish Move" }),
+    ).not.toBeInTheDocument();
+    expect(await appKeySwitch()).toBeDisabled();
+    // So does a bulk move off it (it carries the flag).
+    expect(
+      screen.getByText("This is the app key: moving it takes a super admin."),
+    ).toBeInTheDocument();
+  });
+
+  it("shows no unfinished move once every app secret is on the key", async () => {
+    serve({ ...APP_KEY, unrotated_app_secrets: 0 }, emptyUsage());
+    renderKey();
+    await deleteButton();
+    expect(
+      screen.queryByText("App secret move unfinished"),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("EncryptionKeyPage restart warnings", () => {
+  it("warns on an External key whose provider chain ends at a Memory key", async () => {
+    serve(CHAINED_KEY, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText(
+        /This key doesn't load by itself after a restart \(a Memory key, or an External key whose provider chain ends at one\)\. .*until it loads again \(initialize it, or the Memory key its provider chain ends at\)\./,
+      ),
+    ).toBeInTheDocument();
+    // The details say so too.
+    expect(screen.getByText("Loads by Itself")).toBeInTheDocument();
+  });
+
+  it("warns on a Memory key", async () => {
+    serve(MEMORY_KEY, emptyUsage());
+    renderKey();
+    expect(
+      await screen.findByText(
+        /This key doesn't load by itself after a restart.*until it is initialized\./,
+      ),
+    ).toBeInTheDocument();
+    // The kind's description already says it.
+    expect(screen.queryByText("Loads by Itself")).not.toBeInTheDocument();
+  });
+
+  it("does not warn on a key which loads by itself", async () => {
+    serve({ ...KEY, kind: Types.EncryptionKeyKind.External }, emptyUsage());
+    renderKey();
+    await appKeySwitch();
+    expect(
+      screen.queryByText(/doesn't load by itself/),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Loads by Itself")).not.toBeInTheDocument();
+  });
+
+  it("warns on moving the app key onto a key which doesn't load by itself", async () => {
+    mocks.superAdmin.value = true;
+    serve({ ...KEY, app: true }, archivedUsage(true), {
+      ...CHAINED_KEY,
+      id: "k2",
+    });
+    renderKey();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select target key" }),
+    );
+    expect(
+      await screen.findByText(
+        "Moving app secrets onto a key which doesn't load by itself",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /The target key doesn't load by itself after a restart.*until the target key loads again/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("only notes the flag when the app key moves onto a key which loads by itself", async () => {
+    mocks.superAdmin.value = true;
+    serve({ ...KEY, app: true }, archivedUsage(true));
+    renderKey();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select target key" }),
+    );
+    expect(
+      await screen.findByText("The App flag moves too"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/doesn't load by itself/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("warns on moving anything onto this key when it doesn't load by itself", async () => {
+    serve(MEMORY_KEY, emptyUsage());
+    renderKey();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select source key" }),
+    );
+    expect(
+      await screen.findByText(
+        /This key doesn't load by itself after a restart.*until this key is initialized\./,
+      ),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("EncryptionKeyPage uninitialize", () => {
+  /** The Uninitialize button of the details. */
+  const uninitializeButton = () =>
+    screen.findByRole("button", { name: "Uninitialize" });
+
+  it("leaves uninitializing the app key to super admins", async () => {
+    serve({ ...MEMORY_KEY, app: true }, emptyUsage());
+    renderKey();
+    await deleteButton();
+    expect(await uninitializeButton()).toBeDisabled();
+    expect(
+      screen.getByText(
+        "This is the app key: uninitializing it takes a super admin.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("lets a super admin uninitialize the app key", async () => {
+    mocks.superAdmin.value = true;
+    serve({ ...MEMORY_KEY, app: true }, emptyUsage());
+    renderKey();
+    await deleteButton();
+    await waitFor(async () => expect(await uninitializeButton()).toBeEnabled());
+    expect(
+      screen.queryByText(/uninitializing it takes a super admin/),
+    ).not.toBeInTheDocument();
+  });
+
+  it("lets an admin uninitialize any other key", async () => {
+    serve(MEMORY_KEY, emptyUsage());
+    renderKey();
+    await deleteButton();
+    expect(await uninitializeButton()).toBeEnabled();
   });
 });

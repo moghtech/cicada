@@ -227,13 +227,13 @@ pub async fn search(
   };
 
   Ok(SearchResponse {
-    encryption_keys: encryption_keys
-      .iter()
-      .map(encryption_key_record)
-      .collect::<mogh_error::Result<Vec<_>>>()?
-      .into_iter()
-      .map(crate::encryption::convert_encryption_key)
-      .collect(),
+    encryption_keys: crate::encryption::encryption_key_entities(
+      encryption_keys
+        .iter()
+        .map(encryption_key_record)
+        .collect::<mogh_error::Result<Vec<_>>>()?,
+    )
+    .await?,
     key_providers: key_providers
       .iter()
       .map(key_provider_record)

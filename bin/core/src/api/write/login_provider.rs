@@ -12,16 +12,16 @@ use mogh_error::anyhow::{Context as _, anyhow};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::WriteArgs,
-  auth::middleware::Client,
-  db::query,
-  encryption::{rotate_encryption_key, rotate_envelope_key},
+  api::write::WriteArgs, auth::middleware::Client, db::query,
+  encryption::rotate_envelope_key,
 };
 
 /// Login providers and trusted issuers are managed by super admins
 /// only, over the auth api (see `AuthUser::is_admin`): a provider
 /// can mint admins, an issuer hands out tokens. Holds the providers'
-/// listing, and where a provider's client secret rests, to that bar.
+/// listing, and the rotation of a provider's client secret, to that
+/// bar (the key it rests under is the app key's, see
+/// `UpdateEncryptionKey`).
 pub(crate) fn super_admin_only(
   client: &Client,
 ) -> mogh_error::Result<()> {
@@ -66,59 +66,6 @@ async fn store_moved_credential(
   }
   query::login_provider::get_login_provider(&id.0).await
 }
-
-impl Resolve<WriteArgs> for UpdateLoginProviderEncryptionKey {
-  #[instrument(
-    "UpdateLoginProviderEncryptionKey",
-    skip_all,
-    fields(
-      operator = %client,
-      login_provider = self.id.0,
-      encryption_key = self.encryption_key.0,
-    )
-  )]
-  async fn resolve(
-    self,
-    WriteArgs { client, .. }: &WriteArgs,
-  ) -> Result<Self::Response, Self::Error> {
-    super_admin_only(client)?;
-    let provider =
-      query::login_provider::get_login_provider(&self.id.0).await?;
-    let Some(data) =
-      query::login_provider::get_login_provider_credential(
-        &provider.id,
-      )
-      .await?
-    else {
-      // Nothing stored to move: providers without a secret no-op.
-      return Ok(provider);
-    };
-    let encryption_key = provider.encryption_key.as_ref().context(
-      "Login provider has a client secret but no encryption key",
-    )?;
-    // An archived key guards no new data.
-    let target = super::credential_encryption_key(
-      Some(self.encryption_key),
-      None,
-    )
-    .await?;
-    let expected_key = data.key.clone();
-
-    // Re encrypt the envelope key with the new master key.
-    let data = rotate_encryption_key(
-      &encryption_key.0,
-      data,
-      &provider.id.0,
-      &target.0,
-    )
-    .await?;
-
-    store_moved_credential(&provider.id, &target, data, &expected_key)
-      .await
-  }
-}
-
-//
 
 impl Resolve<WriteArgs> for RotateLoginProviderEnvelopeKey {
   #[instrument(
