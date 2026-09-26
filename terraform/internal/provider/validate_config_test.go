@@ -272,3 +272,49 @@ func hasValidator[V validator.Describer](ctx context.Context, validators []V, wa
 	}
 	return false
 }
+
+// TestBoundedIntegersAreGuarded runs the schema's own validators of the
+// integer attributes Core bounds, so an out of range value fails at
+// plan time instead of mid-apply (400): the filesystem provider poll
+// interval (0 = manual only, up to 100 years, past which the poller's
+// interval arithmetic overflows) and the values Core stores as signed
+// 64 bit integers (never negative).
+func TestBoundedIntegersAreGuarded(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		r     resource.Resource
+		attr  string
+		value int64
+		ok    bool
+	}{
+		{&filesystemProviderResource{}, "poll_interval_secs", 0, true},
+		{&filesystemProviderResource{}, "poll_interval_secs", 300, true},
+		{&filesystemProviderResource{}, "poll_interval_secs", 3153600000, true},
+		{&filesystemProviderResource{}, "poll_interval_secs", 3153600001, false},
+		{&filesystemProviderResource{}, "poll_interval_secs", 210000000000, false},
+		{&filesystemProviderResource{}, "poll_interval_secs", -1, false},
+		{&secretProviderResource{}, "cache_ttl_secs", 0, true},
+		{&secretProviderResource{}, "cache_ttl_secs", 9223372036854775807, true},
+		{&secretProviderResource{}, "cache_ttl_secs", -1, false},
+		{&secretMappingResource{}, "position", 0, true},
+		{&secretMappingResource{}, "position", 9223372036854775807, true},
+		{&secretMappingResource{}, "position", -1, false},
+	}
+	for _, c := range cases {
+		attr, ok := resourceSchemaOf(t, c.r).Attributes[c.attr]
+		if !ok {
+			t.Fatalf("%T: no attribute %s", c.r, c.attr)
+		}
+		ia, ok := attr.(interface{ Int64Validators() []validator.Int64 })
+		if !ok {
+			t.Fatalf("%T.%s: not an int64 attribute", c.r, c.attr)
+		}
+		var res validator.Int64Response
+		for _, v := range ia.Int64Validators() {
+			v.ValidateInt64(ctx, validator.Int64Request{Path: path.Root(c.attr), ConfigValue: types.Int64Value(c.value)}, &res)
+		}
+		if res.Diagnostics.HasError() == c.ok {
+			t.Errorf("%T.%s = %d: diagnostics = %v, want ok = %v", c.r, c.attr, c.value, res.Diagnostics, c.ok)
+		}
+	}
+}

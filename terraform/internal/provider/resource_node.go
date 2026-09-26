@@ -103,9 +103,9 @@ func (r *nodeResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Validators:          []validator.Int64{int64validator.AtLeast(1)},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The file / folder name. Must be unique within the parent folder.",
+				MarkdownDescription: "The file / folder name. Must be unique within the parent folder. At most 255 bytes.",
 				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace},
+				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
 			},
 			"kind": schema.StringAttribute{
 				MarkdownDescription: "`File` or `Folder`. Defaults to `Folder`.",

@@ -64,7 +64,10 @@ func (r *policyResource) Metadata(_ context.Context, req resource.MetadataReques
 func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res *resource.SchemaResponse) {
 	res.Schema = schema.Schema{
 		MarkdownDescription: "A Cicada access policy. Policies grant groups (of users and devices) access to " +
-			"filesystems and to secret environments.",
+			"filesystems and to secret environments.\n\n" +
+			"~> An environment grant is a read grant on the secrets' **values**, not only their use in " +
+			"interpolation: the groups can read each secret through the secret reads, env file exports and " +
+			"the Vault compatible API. `secret_write` adds create / update / delete.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The policy id (`policy_...`).",
@@ -102,10 +105,11 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:             booldefault.StaticBool(false),
 			},
 			"environments": schema.SetAttribute{
-				MarkdownDescription: "Secret environment ids (`env_...`, not paths) the groups can interpolate " +
-					"into files. Ignored while `all_environments` is set. Grants flow up the environment tree: " +
-					"an environment brings its ancestors' secrets along, but granting a parent grants none of " +
-					"its children (granting `app` does not reach `app/prod`).",
+				MarkdownDescription: "Secret environment ids (`env_...`, not paths) the groups may read secrets " +
+					"in, values included (secret reads, env file exports, Vault API reads, interpolation), and " +
+					"with `secret_write` manage secrets in. Ignored while `all_environments` is set. Grants flow " +
+					"up the environment tree: an environment brings what it inherits from its ancestors along, " +
+					"but granting a parent grants none of its children (granting `app` does not reach `app/prod`).",
 				ElementType: types.StringType,
 				Optional:    true,
 				Computed:    true,
@@ -125,8 +129,9 @@ func (r *policyResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Default:             booldefault.StaticBool(false),
 			},
 			"secret_write": schema.BoolAttribute{
-				MarkdownDescription: "Grant write access (create / update / delete) to secrets in the environments. " +
-					"Otherwise secrets can only be interpolated. Defaults to `false`.",
+				MarkdownDescription: "Let the groups create / update / delete secrets in the granted environments. " +
+					"Otherwise the groups can read the secrets, values included (secret reads, env file exports, " +
+					"Vault API reads, interpolation), but not change them. Defaults to `false`.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),

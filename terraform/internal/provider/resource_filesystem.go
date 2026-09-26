@@ -80,9 +80,9 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the filesystem. Must be unique.",
+				MarkdownDescription: "The name of the filesystem. Must be unique. At most 255 bytes.",
 				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace},
+				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
 			},
 			"checkpointing": schema.StringAttribute{
 				MarkdownDescription: "Default checkpointing mode for files on the filesystem: `Enabled` or `Disabled`.",
@@ -153,8 +153,9 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				},
 			},
 			"subpath": schema.StringAttribute{
-				MarkdownDescription: "The repo subfolder or file this filesystem materializes, without leading / " +
-					"trailing slashes. Defaults to the repo root.",
+				MarkdownDescription: "The repo subfolder this filesystem materializes, or a single file " +
+					"(materialized as the only file at the filesystem root), without leading / trailing " +
+					"slashes. Defaults to the repo root.",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),

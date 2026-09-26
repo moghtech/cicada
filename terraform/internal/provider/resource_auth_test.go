@@ -5,9 +5,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -279,5 +282,162 @@ func TestTrustedIssuerKeys(t *testing.T) {
 	}, &diags)
 	if m.Keys.ValueString() != "https://x/jwks" {
 		t.Fatalf("jwks record: %v", m.Keys)
+	}
+}
+
+// claimsValue is a rule's `claims` list, pairs of claim and pattern
+// (an unknown string for "?").
+func claimsValue(t *testing.T, pairs ...[2]string) types.List {
+	t.Helper()
+	attrTypes := map[string]attr.Type{"claim": types.StringType, "pattern": types.StringType}
+	str := func(s string) types.String {
+		if s == "?" {
+			return types.StringUnknown()
+		}
+		return types.StringValue(s)
+	}
+	elements := make([]attr.Value, 0, len(pairs))
+	for _, pair := range pairs {
+		object, diags := types.ObjectValue(attrTypes, map[string]attr.Value{"claim": str(pair[0]), "pattern": str(pair[1])})
+		if diags.HasError() {
+			t.Fatal(diags)
+		}
+		elements = append(elements, object)
+	}
+	list, diags := types.ListValue(types.ObjectType{AttrTypes: attrTypes}, elements)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	return list
+}
+
+// TestWorkloadClaimsValidator checks the rule claims the auth api
+// refuses are refused at plan time: a rule of only the claims every
+// accepted token has (mogh_auth_server 5), which would accept every
+// token of the issuer, and claims which restrict nothing. The
+// verified claims next to one identifying the workload are fine, and
+// unknown values are left to the API.
+func TestWorkloadClaimsValidator(t *testing.T) {
+	ctx := context.Background()
+	at := path.Root("rules").AtListIndex(0).AtName("claims")
+	cases := []struct {
+		name   string
+		claims types.List
+		ok     bool
+	}{
+		{"workload claims", claimsValue(t, [2]string{"repository", "org/app"}, [2]string{"ref", "refs/heads/*"}), true},
+		{"audience next to the subject", claimsValue(t, [2]string{"aud", "https://cicada.example.com"}, [2]string{"sub", "repo:org/app:*"}), true},
+		{"audience only", claimsValue(t, [2]string{"aud", "https://cicada.example.com"}), false},
+		{"issuer and audience, spaced", claimsValue(t, [2]string{" iss ", "https://token.actions.githubusercontent.com"}, [2]string{"aud", "x"}), false},
+		{"times only", claimsValue(t, [2]string{"exp", "1*"}, [2]string{"iat", "1*"}, [2]string{"nbf", "1*"}, [2]string{"jti", "a*"}), false},
+		{"verified claim names are case sensitive", claimsValue(t, [2]string{"AUD", "x"}), true},
+		{"pattern of only *", claimsValue(t, [2]string{"sub", "**"}), false},
+		{"empty pattern", claimsValue(t, [2]string{"sub", ""}), false},
+		{"blank claim", claimsValue(t, [2]string{" ", "x"}), false},
+		{"unknown claim next to aud", claimsValue(t, [2]string{"aud", "x"}, [2]string{"?", "x"}), true},
+		{"unknown pattern", claimsValue(t, [2]string{"sub", "?"}), true},
+		{"unknown list", types.ListUnknown(types.ObjectType{AttrTypes: map[string]attr.Type{"claim": types.StringType, "pattern": types.StringType}}), true},
+	}
+	for _, c := range cases {
+		var res validator.ListResponse
+		workloadClaimsValidator{}.ValidateList(ctx, validator.ListRequest{Path: at, ConfigValue: c.claims}, &res)
+		if res.Diagnostics.HasError() == c.ok {
+			t.Errorf("%s: diagnostics = %v, want ok = %v", c.name, res.Diagnostics, c.ok)
+		}
+	}
+
+	// Wired to the schema's rule claims.
+	rules := resourceSchemaOf(t, &trustedIssuerResource{}).Attributes["rules"].(rschema.ListNestedAttribute)
+	claims := rules.NestedObject.Attributes["claims"].(rschema.ListNestedAttribute)
+	wired := false
+	for _, v := range claims.Validators {
+		if _, ok := v.(workloadClaimsValidator); ok {
+			wired = true
+		}
+	}
+	if !wired {
+		t.Fatal("the rules' claims must be checked by workloadClaimsValidator")
+	}
+}
+
+// issuerRule is a stored rule of the tests' trusted issuer.
+func issuerRule(id, name string) client.WorkloadRule {
+	return client.WorkloadRule{
+		Id: id, Name: name, Enabled: true,
+		Claims: []client.WorkloadClaim{{Claim: "repository", Pattern: "org/" + name}},
+		Groups: []string{},
+	}
+}
+
+// issuerRecord is the tests' stored trusted issuer with rules.
+func issuerRecord(rules ...client.WorkloadRule) client.TrustedIssuerRecord {
+	return client.TrustedIssuerRecord{
+		Id: "issuer_1", IssuerId: "abc",
+		Issuer: client.TrustedIssuer{
+			Id: "abc", Name: "CI", Enabled: true, Issuer: "https://token.actions.githubusercontent.com",
+			Keys: client.NewTrustedIssuerKeys("Discovery", ""), Audiences: []string{"cicada"}, Rules: rules,
+		},
+		CreatedAt: testTime, UpdatedAt: testTime,
+	}
+}
+
+// TestTrustedIssuerFailedUpdateRecordsStored checks a failed update
+// records what is stored: the auth api stores an update before it
+// syncs the users of the rules, and fails the request when the sync
+// fails, so the update (with the ids of the rules it added) can be in
+// effect. The next apply then keeps those ids, and the rules' users.
+// When the issuer can't be read, the prior state stays.
+func TestTrustedIssuerFailedUpdateRecordsStored(t *testing.T) {
+	ctx := context.Background()
+	stored := []client.TrustedIssuerRecord{issuerRecord(issuerRule("rule_deploy", "deploy"))}
+	unreadable := false
+	fake, c := newFakeCore(t, map[string]fakeHandler{
+		"/auth/manage/UpdateTrustedIssuer": apiError(500, "Failed to sync the users of the issuer's rules"),
+		"/read/ListTrustedIssuers": func(map[string]any) (int, any) {
+			if unreadable {
+				return 500, map[string]any{"error": "database unavailable"}
+			}
+			return 200, stored
+		},
+	})
+	r := &trustedIssuerResource{baseResource{client: c}}
+
+	var diags diag.Diagnostics
+	var prior trustedIssuerModel
+	prior.fromApi(ctx, &stored[0], &diags)
+	if diags.HasError() {
+		t.Fatal(diags)
+	}
+	// Add a rule in front of deploy.
+	planned := prior
+	review := prior.Rules[0]
+	review.Id, review.Name = types.StringUnknown(), types.StringValue("review")
+	deploy := prior.Rules[0]
+	deploy.Id = types.StringUnknown()
+	planned.Rules = []workloadRuleModel{review, deploy}
+	planned.UpdatedAt = types.StringUnknown()
+
+	// The update was stored: the new rule got its id.
+	stored = []client.TrustedIssuerRecord{issuerRecord(issuerRule("rule_review", "review"), issuerRule("rule_deploy", "deploy"))}
+	out, diags := runUpdate(t, r, prior, planned)
+	if !errorsContain(diags, "Failed to update trusted issuer") {
+		t.Fatalf("the failure must be reported: %v", diags)
+	}
+	sent := fake.sent("/auth/manage/UpdateTrustedIssuer")["issuer"].(map[string]any)["rules"].([]any)
+	if sent[0].(map[string]any)["id"] != "" || sent[1].(map[string]any)["id"] != "rule_deploy" {
+		t.Fatalf("rule ids sent: %v", sent)
+	}
+	if len(out.Rules) != 2 || out.Rules[0].Id.ValueString() != "rule_review" || out.Rules[1].Id.ValueString() != "rule_deploy" {
+		t.Fatalf("state after the failed update: %+v", out.Rules)
+	}
+	if ids := ruleIds(planned.Rules, out.Rules); ids[0] != "rule_review" || ids[1] != "rule_deploy" {
+		t.Fatalf("the next apply must keep the stored ids: %v", ids)
+	}
+
+	// Unreadable: the framework keeps the prior state.
+	unreadable = true
+	out, diags = runUpdate(t, r, prior, planned)
+	if !errorsContain(diags, "Failed to update trusted issuer") || !out.Id.IsNull() {
+		t.Fatalf("an unreadable issuer must leave the state alone: %v %v", diags, out.Id)
 	}
 }

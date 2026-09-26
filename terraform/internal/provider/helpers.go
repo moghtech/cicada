@@ -327,6 +327,36 @@ func (v cidrOrIp) ValidateString(ctx context.Context, req validator.StringReques
 	}
 }
 
+// The longest names Core accepts, in bytes (bin/core/src/api/write/names.rs):
+// a filesystem, node or environment name is one path component (most
+// filesystems' NAME_MAX), a secret name may be a Vault style path.
+const (
+	maxNameBytes       = 255
+	maxSecretNameBytes = 1024
+)
+
+// maxBytes checks a name's length in bytes (characters outside ASCII
+// take 2 to 4), which Core otherwise refuses (400) mid-apply.
+type maxBytes int
+
+func (m maxBytes) Description(context.Context) string {
+	return fmt.Sprintf("must be at most %d bytes long (characters outside ASCII take 2 to 4 bytes)", int(m))
+}
+
+func (m maxBytes) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m maxBytes) ValidateString(ctx context.Context, req validator.StringRequest, res *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if n := len(req.ConfigValue.ValueString()); n > int(m) {
+		res.Diagnostics.AddAttributeError(req.Path, "Name too long",
+			fmt.Sprintf("The name is %d bytes long: it %s.", n, m.Description(ctx)))
+	}
+}
+
 // The `key_max_age_secs` / `device_key_max_age_secs` range Core
 // accepts besides 0 (never expires): an hour up to 100 years.
 const (

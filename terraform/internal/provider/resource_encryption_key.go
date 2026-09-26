@@ -98,7 +98,9 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"- `Memory` keys are held in memory only and must be initialized through the API " +
 			"(`InitializeEncryptionKey`) after every Cicada Core restart.\n" +
 			"- `Disk` keys are loaded from a base64 encoded key file on the Cicada Core host, at `path`. " +
-			"If the file does not exist it is created with the (generated or provided) key.\n" +
+			"If the file does not exist it is created with the (generated or provided) key. Setting or " +
+			"changing a `Disk` key's `path` needs a **super-admin** key (403 otherwise), so creating a " +
+			"`Disk` key does too: Core reads and writes the file it names.\n" +
 			"- `Database` keys are stored in the database row itself. This is an **unsafe development option**.\n" +
 			"- `External` keys live in the KMS of a `cicada_key_provider` (`key_provider`, required), which " +
 			"holds the KMS connection and credential. The provider's kind decides the store and what the " +
@@ -168,7 +170,9 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"path": schema.StringAttribute{
 				MarkdownDescription: "`Disk` kind (required): path to the base64 encoded key file " +
 					"on the Cicada Core host's local disk. If the file exists the key is loaded from it, " +
-					"otherwise the key is written to it. `External` kind: the key's location in the " +
+					"otherwise the key is written to it. Setting or changing it needs a **super-admin** key " +
+					"(Core reads the file); the provider only sends it when it changes, so other updates " +
+					"of the key work with an admin key. `External` kind: the key's location in the " +
 					"`key_provider`'s KMS, required on a `Vault` provider and refused on " +
 					"`OvhKms` / `Barbican`. `Vault` provider: the KV v2 location " +
 					"(`mount/sub/path`) to hold the key. If a secret with a `key` field already exists " +
@@ -224,9 +228,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"leaving the remainder on their previous keys (see `unrotated_app_secrets`): a create warns, " +
 					"an update fails. A re-apply does not finish the move (the provider only sends `app` when it " +
 					"changes, and the flag is already set): finish it with the button on the key's page in the UI, " +
-					"or `UpdateEncryptionKey` with `app: true`. Unsetting it moves nothing: new app secrets then " +
+					"or `UpdateEncryptionKey` with `app: true`. Unsetting it moves nothing: new TOTP secrets then " +
 					"go under the default key if it loads by itself, else the most recently created key which " +
-					"does (`Memory` keys, and `External` keys whose chain ends at a `Memory` key, are skipped). " +
+					"does (`Memory` keys, and `External` keys whose chain ends at a `Memory` key, are skipped), " +
+					"while storing a login provider's client secret is refused (409) until an app key is chosen. " +
 					"Changing it needs a **super-admin** key, so other updates leave it out. Any kind will do, " +
 					"but a `Memory` app key leaves the app secrets unreadable after every Core restart until it " +
 					"is initialized: TOTP then only passes with a recovery code and stored login providers " +
@@ -406,8 +411,12 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 		body["app"] = plan.App.ValueBool()
 	}
 	kind := plan.Kind.ValueString()
-	// `path` can only be sent for Disk kind keys.
-	if kind == "Disk" {
+	// `path` can only be sent for Disk kind keys, and only goes out
+	// when it changes: setting or changing a key file path takes a
+	// super admin (Core reads the file), which an unrelated update
+	// should not, and Core verifies the file again whenever it is
+	// sent. Absent, Core keeps it.
+	if kind == "Disk" && !plan.Path.Equal(state.Path) {
 		body["path"] = optString(plan.Path)
 	}
 	// `provider` can only be sent for External kind keys (and only

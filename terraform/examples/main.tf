@@ -4,12 +4,15 @@ terraform {
   }
 }
 
-# Configured through CICADA_ADDRESS / CICADA_API_KEY / CICADA_API_SECRET
+# Configured through CICADA_ADDRESS plus CICADA_API_KEY / CICADA_API_SECRET, or
+# CICADA_SIGNING_KEY (a signing key's private key; Core's public key is fetched).
 provider "cicada" {}
 
 # A fresh Cicada has no encryption key. Database keys are for development only;
 # use a Memory key (initialized after each Core start) in production, or a
 # Disk key (loaded from a file on the Core host) to keep the key off the database.
+# Setting a Disk key's `path` needs a super-admin key, like every
+# attribute naming a file on the Core host (`token_path`, ...).
 #
 # `tofu destroy` archives everything encrypted under the key, then the
 # key itself. The archived records keep referencing it: restore the key
@@ -117,7 +120,8 @@ resource "cicada_environment_env_file" "prod" {
 #   kind     = "Vault" # or OpenBao, identical API
 #   endpoint = "http://127.0.0.1:8200"
 #   # Exactly one of `credential` (stored encrypted on the Cicada
-#   # database) / `token_path` (file on the Cicada Core host):
+#   # database) / `token_path` (file on the Cicada Core host, needs
+#   # a super-admin key):
 #   credential = var.vault_token
 #   # token_path = "/var/lib/cicada/vault-token"
 # }
@@ -142,7 +146,7 @@ resource "cicada_environment_env_file" "prod" {
 # resource "cicada_encryption_key" "bootstrap" {
 #   name = "tf-bootstrap"
 #   kind = "Disk"
-#   path = "/var/lib/cicada/bootstrap.key"
+#   path = "/var/lib/cicada/bootstrap.key" # needs a super-admin key
 #   lifecycle { create_before_destroy = true }
 # }
 #
@@ -174,8 +178,8 @@ resource "cicada_environment_env_file" "prod" {
 #   name     = "tf-github"
 #   endpoint = "https://github.com"
 #   # At most one of `credential` (stored encrypted on the Cicada
-#   # database) / `token_path` (file on the Cicada Core host);
-#   # omit both for public repositories:
+#   # database) / `token_path` (file on the Cicada Core host, needs
+#   # a super-admin key); omit both for public repositories:
 #   credential = var.github_token
 #   # token_path = "/var/lib/cicada/github-token"
 # }
@@ -191,6 +195,9 @@ resource "cicada_environment_env_file" "prod" {
 #   subpath         = "apps/web" # optional, defaults to the repo root
 # }
 
+# The environment grant lets app-servers read the secrets' values
+# (secret reads, env file exports, the Vault API), not only have them
+# interpolated; secret_write would add create / update / delete.
 resource "cicada_policy" "app_readers" {
   name         = "tf-app-readers"
   groups       = ["app-servers"]

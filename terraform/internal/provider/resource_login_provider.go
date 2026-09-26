@@ -116,18 +116,19 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 		MarkdownDescription: "An external login provider users log in with: an OIDC provider, or a GitHub " +
 			"or Google OAuth app, stored on the Cicada database next to the ones from the Core config " +
 			"(which are read only and have no resource).\n\n" +
-			"Managing login providers needs a **super-admin** key (403 otherwise; the auth api's own " +
-			"requests, which take an api key for these alone): a provider can sign users up and, " +
+			"Managing login providers needs a **super-admin** api key or signing key (403 otherwise; " +
+			"the auth api's own requests, which take a key for these alone): a provider can sign users up and, " +
 			"through `admin_groups`, make them admins. The provider's urls name it by " +
 			"`slug`, derived from the name unless set; `redirect_uri` is the callback URI to register at " +
 			"the provider. The client secret is stored encrypted under the app key (see " +
-			"`cicada_encryption_key`'s `app`) and never read back. Only `kind` forces a replacement. " +
+			"`cicada_encryption_key`'s `app`; never a fallback key, so a secret is refused with 409 until " +
+			"an app key is chosen) and never read back. Only `kind` forces a replacement. " +
 			"Destroying deletes the provider and every user's link to it, so users whose only login it " +
 			"was can no longer log in.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "The provider id on the auth api (16 characters), the one its login " +
-					"urls and the users' links carry.",
+				MarkdownDescription: "The provider id the auth api generated (16 characters), stored on the " +
+					"users' links. Never reused, and unlike `slug` (which the login urls carry) never changes.",
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
@@ -189,7 +190,10 @@ func (r *loginProviderResource) Schema(_ context.Context, _ resource.SchemaReque
 			},
 			"provider_url": schema.StringAttribute{
 				MarkdownDescription: "`Oidc` kind (required): the issuer address, as reachable from the " +
-					"Cicada Core server. It must serve `/.well-known/openid-configuration`.",
+					"Cicada Core server. It must serve `/.well-known/openid-configuration`. A change keeps " +
+					"every user's link to the provider (users are matched by their subject at the new " +
+					"issuer): only repoint it at the same identity provider at a new address, and create " +
+					"a new provider for another one.",
 				Optional: true,
 				Computed: true,
 				Default:  stringdefault.StaticString(""),

@@ -91,9 +91,11 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"name": schema.StringAttribute{
 				MarkdownDescription: "The leaf name of the environment: unique among the environments " +
 					"sharing its `parent`, not globally. With the parent's path it makes up `path`, so " +
-					"renaming changes the paths of the environment and its whole subtree, in place.",
+					"renaming changes the paths of the environment and its whole subtree, in place. A single " +
+					"path component (not empty, not `.` / `..`, no `/` or NUL), without the separators of the " +
+					"environment list / spec grammars (`+`, `,`, `&`, `|`, `;`, `?`, `=`, line breaks). At most 255 bytes.",
 				Required:   true,
-				Validators: []validator.String{noSurroundingSpace},
+				Validators: []validator.String{noSurroundingSpace, maxBytes(maxNameBytes)},
 			},
 			"parent": schema.StringAttribute{
 				MarkdownDescription: "The parent environment id (`env_...`), typically " +

@@ -139,12 +139,13 @@ func (d *trustedIssuerDataSource) Schema(_ context.Context, _ datasource.SchemaR
 	res.Schema = schema.Schema{
 		MarkdownDescription: "Look up a stored trusted issuer by `id` (its auth id, or its `issuer_...` " +
 			"record id) or `name`. Names are not unique: a name several issuers share is an error, look " +
-			"those up by `id`. Issuers from the Core config are not stored, and not found here. Admin only.",
+			"those up by `id`. Issuers from the Core config are not stored, and not found here. Super admin only (the " +
+			"listing carries the issuers' configuration).",
 		Attributes: map[string]schema.Attribute{
 			"id":                 lookupString("The issuer id on the auth api, or the Cicada record id (`issuer_...`)."),
 			"record_id":          computedString("The Cicada record id (`issuer_...`)."),
 			"name":               lookupString("The issuer name."),
-			"enabled":            computedBool("Whether the issuer's workloads can exchange tokens."),
+			"enabled":            computedBool("Whether the issuer's workloads can exchange tokens (disabled, the users of its rules are disabled too)."),
 			"issuer_url":         computedString("The issuer url (`iss`)."),
 			"keys_source":        computedString("`Discovery`, `JwksUri` or `Static`."),
 			"keys":               computedString("The JWKS url (`JwksUri`) or JWKS json (`Static`); empty for `Discovery`."),

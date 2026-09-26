@@ -252,8 +252,23 @@ type User struct {
 	Admin         bool     `json:"admin"`
 	SuperAdmin    bool     `json:"super_admin"`
 	CidrWhitelist []string `json:"cidr_whitelist"`
-	CreatedAt     string   `json:"created_at"`
-	UpdatedAt     string   `json:"updated_at"`
+	// Set on the user of a workload identity rule, nil on every
+	// other user.
+	Workload  *UserWorkload `json:"workload"`
+	CreatedAt string        `json:"created_at"`
+	UpdatedAt string        `json:"updated_at"`
+}
+
+// UserWorkload marks the user of a workload identity rule. Such a
+// user is created by the rule's first token exchange and deleted with
+// the rule; its groups, admin flag and enabled state are the rule's
+// (and its issuer's), synced whenever the issuer is saved, and Core
+// refuses edits of them on the user (400).
+type UserWorkload struct {
+	// The auth id of the trusted issuer the rule belongs to.
+	IssuerId string `json:"issuer_id"`
+	// The id of the rule within the issuer.
+	RuleId string `json:"rule_id"`
 }
 
 type Environment struct {

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestNewValidation(t *testing.T) {
@@ -20,6 +22,14 @@ func TestNewValidation(t *testing.T) {
 		{"no creds", Config{Address: "http://x"}, false},
 		{"key without secret", Config{Address: "http://x", ApiKey: "k"}, false},
 		{"key and jwt", Config{Address: "http://x", ApiKey: "k", ApiSecret: "s", Jwt: "j"}, false},
+		{"signing key", Config{Address: "http://x", SigningKey: vectorClientPrivate}, true},
+		{"signing key, pinned core key", Config{Address: "http://x", SigningKey: vectorClientPrivate, CorePublicKey: vectorServerPublic}, true},
+		{"core key without signing key", Config{Address: "http://x", ApiKey: "k", ApiSecret: "s", CorePublicKey: vectorServerPublic}, true},
+		{"signing key and jwt", Config{Address: "http://x", SigningKey: vectorClientPrivate, Jwt: "j"}, false},
+		{"signing key and api key", Config{Address: "http://x", SigningKey: vectorClientPrivate, ApiKey: "k", ApiSecret: "s"}, false},
+		{"invalid signing key", Config{Address: "http://x", SigningKey: "short"}, false},
+		{"invalid core key", Config{Address: "http://x", SigningKey: vectorClientPrivate, CorePublicKey: "nope"}, false},
+		{"whitespace signing key", Config{Address: "http://x", SigningKey: "  "}, false},
 	}
 	for _, c := range cases {
 		_, err := New(c.cfg)
@@ -100,5 +110,51 @@ func TestJwtHeader(t *testing.T) {
 	}
 	if gotAuth != "tok" || gotKey != "" {
 		t.Errorf("auth=%q key=%q", gotAuth, gotKey)
+	}
+}
+
+// TestIdleConnectionsDroppedBeforeCore checks the default http client
+// drops idle connections before Core closes them (its header read
+// timeout closes a kept-alive http/1 connection idle for 30 seconds):
+// a POST written as Core closes the connection fails without a retry.
+func TestIdleConnectionsDroppedBeforeCore(t *testing.T) {
+	c, err := New(Config{Address: "http://x", ApiKey: "k", ApiSecret: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport, ok := c.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("default transport: %T", c.http.Transport)
+	}
+	if transport.IdleConnTimeout <= 0 || transport.IdleConnTimeout >= 30*time.Second {
+		t.Fatalf("idle connections kept %v, Core closes them after 30s", transport.IdleConnTimeout)
+	}
+	// Still the default transport otherwise (proxy from the
+	// environment, http/2).
+	if transport.Proxy == nil || !transport.ForceAttemptHTTP2 {
+		t.Fatal("the default transport's settings must be kept")
+	}
+	// A client of the caller's own is used as is.
+	own := &http.Client{}
+	c, _ = New(Config{Address: "http://x", Jwt: "j", HttpClient: own})
+	if c.http != own {
+		t.Fatal("HttpClient must be used as given")
+	}
+}
+
+// TestForeignErrorBody checks an error body of another shape than
+// Core's (eg. a gateway's `{"error":{...}}`) is reported whole, as a
+// non-JSON body is.
+func TestForeignErrorBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":{"code":403,"message":"denied by gateway"}}`))
+	}))
+	defer srv.Close()
+	c, _ := New(Config{Address: srv.URL, ApiKey: "k", ApiSecret: "s"})
+	err := c.Write(context.Background(), "UpdateUser", nil, nil)
+	apiErr, ok := err.(*Error)
+	if !ok || apiErr.Status != http.StatusForbidden || !strings.Contains(apiErr.Error_, "denied by gateway") {
+		t.Fatalf("foreign error body: %v", err)
 	}
 }

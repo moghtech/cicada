@@ -60,7 +60,9 @@ func filesystemProviderValue(credential, key, tokenPath *string) filesystemProvi
 // TestFilesystemProviderUpdateBody checks the update sends `endpoint`
 // and the credential fields only when they change: Core syncs every
 // sourced filesystem inline whenever one is sent, so a rename or a new
-// poll interval must not carry them.
+// poll interval must not carry them. A new endpoint carries the
+// configured credential along (Core refuses it otherwise while one is
+// stored), and nothing extra for a public repository.
 func TestFilesystemProviderUpdateBody(t *testing.T) {
 	token, key := ptr("ghp_1"), ptr("enckey_1")
 	renamed := filesystemProviderValue(token, key, nil)
@@ -70,10 +72,22 @@ func TestFilesystemProviderUpdateBody(t *testing.T) {
 	moved := filesystemProviderValue(token, key, nil)
 	moved.Endpoint = types.StringValue("https://git.example.com")
 	imported := filesystemProviderValue(nil, key, nil)
+	// moveTo is v on the other endpoint.
+	moveTo := func(v filesystemProviderModel) filesystemProviderModel {
+		v.Endpoint = moved.Endpoint
+		return v
+	}
 	cases := []updateCase[filesystemProviderModel]{
 		{"rename", filesystemProviderValue(token, key, nil), renamed, "id,name,poll_interval_secs"},
 		{"poll interval", filesystemProviderValue(token, key, nil), polled, "id,name,poll_interval_secs"},
-		{"endpoint", filesystemProviderValue(token, key, nil), moved, "endpoint,id,name,poll_interval_secs"},
+		{"endpoint", filesystemProviderValue(token, key, nil), moved, "credential,encryption_key,endpoint,id,name,poll_interval_secs"},
+		{"endpoint and new token", filesystemProviderValue(token, key, nil), moveTo(filesystemProviderValue(ptr("ghp_2"), key, nil)), "credential,encryption_key,endpoint,id,name,poll_interval_secs"},
+		{"endpoint after an import", imported, moved, "credential,encryption_key,endpoint,id,name,poll_interval_secs"},
+		{"endpoint, same file", filesystemProviderValue(nil, nil, ptr("/etc/token")), moveTo(filesystemProviderValue(nil, nil, ptr("/etc/token"))), "endpoint,id,name,poll_interval_secs,token_path"},
+		{"endpoint, token to file", filesystemProviderValue(token, key, nil), moveTo(filesystemProviderValue(nil, nil, ptr("/etc/token"))), "endpoint,id,name,poll_interval_secs,token_path"},
+		{"endpoint, file to token", filesystemProviderValue(nil, nil, ptr("/etc/token")), moved, "credential,encryption_key,endpoint,id,name,poll_interval_secs"},
+		{"endpoint, stays public", filesystemProviderValue(nil, nil, nil), moveTo(filesystemProviderValue(nil, nil, nil)), "endpoint,id,name,poll_interval_secs"},
+		{"endpoint, token dropped", filesystemProviderValue(token, key, nil), moveTo(filesystemProviderValue(nil, nil, nil)), "clear_credential,endpoint,id,name,poll_interval_secs"},
 		{"new token", filesystemProviderValue(token, key, nil), filesystemProviderValue(ptr("ghp_2"), key, nil), "credential,encryption_key,id,name,poll_interval_secs"},
 		{"token to another key", filesystemProviderValue(token, key, nil), filesystemProviderValue(token, ptr("enckey_2"), nil), "credential,encryption_key,id,name,poll_interval_secs"},
 		{"token after an import", imported, filesystemProviderValue(token, key, nil), "credential,encryption_key,id,name,poll_interval_secs"},
@@ -89,6 +103,18 @@ func TestFilesystemProviderUpdateBody(t *testing.T) {
 		body := filesystemProviderUpdateBody(&c.planned, &c.prior)
 		if keys := keysOf(body); keys != c.keys {
 			t.Errorf("%s: body keys %s, want %s (%v)", c.name, keys, c.keys, body)
+		}
+		// What travels is the configured credential, as planned.
+		if v, sent := body["credential"]; sent && v != c.planned.Credential.ValueString() {
+			t.Errorf("%s: credential %v, want the configured one", c.name, v)
+		}
+		if v, sent := body["encryption_key"]; sent {
+			if got := v.(*string); got == nil || *got != c.planned.EncryptionKey.ValueString() {
+				t.Errorf("%s: encryption_key %v, want the planned one", c.name, got)
+			}
+		}
+		if v, sent := body["token_path"]; sent && v != c.planned.TokenPath.ValueString() {
+			t.Errorf("%s: token_path %v, want the configured one", c.name, v)
 		}
 	}
 
@@ -133,8 +159,20 @@ func secretProviderValue(kind string, credentialId *string) secretProviderModel 
 	return m
 }
 
+// secretProviderFileValue is secretProviderValue on a token file.
+func secretProviderFileValue(tokenPath string) secretProviderModel {
+	m := secretProviderValue("Vault", nil)
+	m.Credential, m.EncryptionKey = types.StringNull(), types.StringNull()
+	m.TokenPath = types.StringValue(tokenPath)
+	return m
+}
+
 // TestSecretProviderUpdateBody checks `credential_id` only travels when
-// it changes ("" clears it) and `auth_endpoint` only for Barbican.
+// it changes ("" clears it), `auth_endpoint` only for Barbican, and
+// `token_path` only when it changes, replaces a stored inline
+// credential (setting or changing a file path takes a super admin), or
+// goes along with a new `endpoint` / Barbican `auth_endpoint` as the
+// credential re-entry Core requires for it.
 func TestSecretProviderUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateSecretProvider": respond(client.SecretProvider{
@@ -143,10 +181,29 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 		}),
 	})
 	r := &secretProviderResource{baseResource{client: c}}
+	moved := func(v secretProviderModel) secretProviderModel {
+		v.Endpoint = types.StringValue("https://vault-2.example.com")
+		return v
+	}
+	barbicanFile := secretProviderValue("Barbican", ptr("app"))
+	barbicanFile.Credential, barbicanFile.EncryptionKey = types.StringNull(), types.StringNull()
+	barbicanFile.TokenPath = types.StringValue("/etc/app-secret")
+	barbicanFileReauth := barbicanFile
+	barbicanFileReauth.AuthEndpoint = types.StringValue("https://keystone-2.example.com")
 	cases := []updateCase[secretProviderModel]{
+		{"endpoint moved, token file", secretProviderFileValue("/etc/vault-token"), moved(secretProviderFileValue("/etc/vault-token")), "cache_ttl_secs,endpoint,id,name,token_path"},
+		{"endpoint moved, inline", secretProviderValue("Vault", nil), moved(secretProviderValue("Vault", nil)), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
+		{"endpoint moved, file to inline", secretProviderFileValue("/etc/vault-token"), moved(secretProviderValue("Vault", nil)), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
+		{"barbican file", barbicanFile, barbicanFile, "auth_endpoint,cache_ttl_secs,endpoint,id,name"},
+		{"barbican file, endpoint moved", barbicanFile, moved(barbicanFile), "auth_endpoint,cache_ttl_secs,endpoint,id,name,token_path"},
+		{"barbican file, auth endpoint moved", barbicanFile, barbicanFileReauth, "auth_endpoint,cache_ttl_secs,endpoint,id,name,token_path"},
 		{"unchanged approle", secretProviderValue("Vault", ptr("role")), secretProviderValue("Vault", ptr("role")), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
 		{"approle dropped", secretProviderValue("Vault", ptr("role")), secretProviderValue("Vault", nil), "cache_ttl_secs,credential,credential_id,encryption_key,endpoint,id,name"},
 		{"barbican", secretProviderValue("Barbican", ptr("app")), secretProviderValue("Barbican", ptr("app")), "auth_endpoint,cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
+		{"same token file", secretProviderFileValue("/etc/vault-token"), secretProviderFileValue("/etc/vault-token"), "cache_ttl_secs,endpoint,id,name"},
+		{"other token file", secretProviderFileValue("/etc/vault-token"), secretProviderFileValue("/etc/vault-token2"), "cache_ttl_secs,endpoint,id,name,token_path"},
+		{"inline to file", secretProviderValue("Vault", nil), secretProviderFileValue("/etc/vault-token"), "cache_ttl_secs,endpoint,id,name,token_path"},
+		{"file to inline", secretProviderFileValue("/etc/vault-token"), secretProviderValue("Vault", nil), "cache_ttl_secs,credential,encryption_key,endpoint,id,name"},
 	}
 	for _, uc := range cases {
 		fake.reset()
@@ -158,6 +215,13 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 		if uc.name == "approle dropped" && body["credential_id"] != "" {
 			t.Errorf("a dropped credential_id must be sent as \"\": %v", body)
 		}
+		// What travels is the configured credential, as planned.
+		if v, sent := body["credential"]; sent && v != uc.planned.Credential.ValueString() {
+			t.Errorf("%s: credential %v, want the configured one", uc.name, v)
+		}
+		if v, sent := body["token_path"]; sent && v != uc.planned.TokenPath.ValueString() {
+			t.Errorf("%s: token_path %v, want the configured one", uc.name, v)
+		}
 	}
 }
 
@@ -165,9 +229,14 @@ func TestSecretProviderUpdateBody(t *testing.T) {
 // cicada_key_provider
 
 // TestKeyProviderUpdateBody checks the credential source switch: an
-// inline credential sends its parts and the bootstrap key, files send
-// the paths (the OvhKms certificate paths only for OvhKms), and
-// `credential_id` only travels when it changes, never for OvhKms.
+// inline credential sends its parts and the bootstrap key when they
+// change, files send the paths that change (the OvhKms certificate paths
+// only for OvhKms; setting or changing a path takes a super admin, so
+// unchanged ones stay out), and both go along with a new `endpoint` /
+// Barbican `auth_endpoint` (the credential re-entry Core requires for
+// it). `endpoint`, `auth_endpoint` and `credential_id` only travel when
+// they change (`credential_id` never for OvhKms): Core takes any of them
+// on a provider the app key loads through only from a super admin.
 func TestKeyProviderUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateKeyProvider": respond(client.KeyProvider{
@@ -181,25 +250,148 @@ func TestKeyProviderUpdateBody(t *testing.T) {
 		Endpoint: types.StringValue("https://vault.example.com"), Credential: types.StringValue("token"),
 		EncryptionKey: types.StringValue("enckey_1"), CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
 	}
+	renamed := func(v keyProviderModel) keyProviderModel {
+		v.Name = types.StringValue("kms-2")
+		return v
+	}
+	inlineNewToken := inline
+	inlineNewToken.Credential = types.StringValue("token-2")
+	inlineNewKey := inline
+	inlineNewKey.EncryptionKey = types.StringValue("enckey_2")
+	// State holds no write-only part after an import.
+	imported := inline
+	imported.Credential = types.StringNull()
 	files := inline
 	files.Credential, files.EncryptionKey = types.StringNull(), types.StringNull()
 	files.TokenPath = types.StringValue("/etc/vault-token")
 	ovh := files
 	ovh.Kind, ovh.KmsId, ovh.CertificatePath = types.StringValue("OvhKms"), types.StringValue("kms"), types.StringValue("/etc/cert.pem")
 	ovh.TokenPath = types.StringNull()
+	ovhInline := inline
+	ovhInline.Kind, ovhInline.KmsId, ovhInline.Certificate = types.StringValue("OvhKms"), types.StringValue("kms"), types.StringValue("-----BEGIN CERTIFICATE-----")
+	ovhNewCertificate := ovhInline
+	ovhNewCertificate.Certificate = types.StringValue("-----BEGIN CERTIFICATE----- 2")
 	approle := inline
 	approle.CredentialId = types.StringValue("role")
+	ovhMoved := ovh
+	ovhMoved.CertificatePath = types.StringValue("/etc/cert-2.pem")
+	// repointed is v on another endpoint.
+	repointed := func(v keyProviderModel) keyProviderModel {
+		v.Endpoint = types.StringValue("https://kms-2.example.com")
+		return v
+	}
+	barbican := files
+	barbican.Kind, barbican.CredentialId = types.StringValue("Barbican"), types.StringValue("app")
+	barbican.AuthEndpoint = types.StringValue("https://keystone.example.com")
+	barbicanReauth := barbican
+	barbicanReauth.AuthEndpoint = types.StringValue("https://keystone-2.example.com")
+	barbicanInline := inline
+	barbicanInline.Kind, barbicanInline.CredentialId = types.StringValue("Barbican"), types.StringValue("app")
+	barbicanInline.AuthEndpoint = barbican.AuthEndpoint
+	barbicanInlineReauth := barbicanInline
+	barbicanInlineReauth.AuthEndpoint = barbicanReauth.AuthEndpoint
+	inlineParts := "certificate,certificate_key,credential,encryption_key"
 	cases := []updateCase[keyProviderModel]{
-		{"inline", inline, inline, "certificate,certificate_key,credential,encryption_key,endpoint,id,name"},
-		{"inline to files", inline, files, "endpoint,id,name,token_path"},
-		{"ovh files", ovh, ovh, "certificate_key_path,certificate_path,endpoint,id,name,token_path"},
-		{"approle added", inline, approle, "certificate,certificate_key,credential,credential_id,encryption_key,endpoint,id,name"},
+		// Nothing but the name changes: nothing else travels.
+		{"inline", inline, inline, "id,name"},
+		{"inline renamed", inline, renamed(inline), "id,name"},
+		{"files renamed", files, renamed(files), "id,name"},
+		{"ovh files", ovh, ovh, "id,name"},
+		{"ovh inline renamed", ovhInline, renamed(ovhInline), "id,name"},
+		{"approle renamed", approle, renamed(approle), "id,name"},
+		{"barbican files", barbican, barbican, "id,name"},
+		{"barbican inline renamed", barbicanInline, renamed(barbicanInline), "id,name"},
+		// The inline credential travels whole when it changes.
+		{"inline, new token", inline, inlineNewToken, inlineParts + ",id,name"},
+		{"inline, other bootstrap key", inline, inlineNewKey, inlineParts + ",id,name"},
+		{"inline after an import", imported, inline, inlineParts + ",id,name"},
+		{"ovh inline, new certificate", ovhInline, ovhNewCertificate, inlineParts + ",id,name"},
+		{"inline to files", inline, files, "id,name,token_path"},
+		{"files to inline", files, inline, inlineParts + ",id,name"},
+		{"ovh certificate moved", ovh, ovhMoved, "certificate_path,id,name"},
+		{"approle added", inline, approle, "credential_id,id,name"},
+		// A new endpoint carries the configured credential along, the
+		// unchanged paths included (Core refuses it otherwise).
+		{"inline, endpoint moved", inline, repointed(inline), inlineParts + ",endpoint,id,name"},
+		{"files, endpoint moved", files, repointed(files), "endpoint,id,name,token_path"},
+		{"files, endpoint moved and renamed", files, repointed(renamed(files)), "endpoint,id,name,token_path"},
+		{"ovh files, endpoint moved", ovh, repointed(ovh), "certificate_key_path,certificate_path,endpoint,id,name,token_path"},
+		{"barbican files, endpoint moved", barbican, repointed(barbican), "endpoint,id,name,token_path"},
+		{"barbican files, auth endpoint moved", barbican, barbicanReauth, "auth_endpoint,id,name,token_path"},
+		{"barbican inline, auth endpoint moved", barbicanInline, barbicanInlineReauth, "auth_endpoint," + inlineParts + ",id,name"},
 	}
 	for _, uc := range cases {
 		fake.reset()
 		_, _ = runUpdate(t, r, uc.prior, uc.planned)
-		if keys := keysOf(fake.sent("/write/UpdateKeyProvider")); keys != uc.keys {
+		body := fake.sent("/write/UpdateKeyProvider")
+		if keys := keysOf(body); keys != uc.keys {
 			t.Errorf("%s: body keys %s, want %s", uc.name, keys, uc.keys)
+		}
+		// What travels is the planned value.
+		for field, planned := range map[string]types.String{
+			"endpoint": uc.planned.Endpoint, "auth_endpoint": uc.planned.AuthEndpoint, "encryption_key": uc.planned.EncryptionKey,
+		} {
+			if v, sent := body[field]; sent && v != planned.ValueString() {
+				t.Errorf("%s: %s %v, want the planned one", uc.name, field, v)
+			}
+		}
+		if v, sent := body["credential"]; sent && v != uc.planned.Credential.ValueString() {
+			t.Errorf("%s: credential %v, want the configured one", uc.name, v)
+		}
+	}
+}
+
+// TestKeyProviderRenameNeedsNoSuperAdmin runs updates against a Core
+// that refuses (403) any connection or credential field on the
+// provider, as it does for a plain admin on one the app key loads
+// through: a rename of every kind and credential source goes through,
+// while a new endpoint is refused.
+func TestKeyProviderRenameNeedsNoSuperAdmin(t *testing.T) {
+	guarded := []string{
+		"endpoint", "auth_endpoint", "credential_id", "credential", "certificate", "certificate_key",
+		"encryption_key", "token_path", "certificate_path", "certificate_key_path",
+	}
+	_, c := newFakeCore(t, map[string]fakeHandler{
+		"/write/UpdateKeyProvider": func(params map[string]any) (int, any) {
+			for _, field := range guarded {
+				// Null deserializes as absent.
+				if v, sent := params[field]; sent && v != nil {
+					return http.StatusForbidden, map[string]any{"error": "Only a super admin can update the connection or credential of a key provider the app secrets load through"}
+				}
+			}
+			return http.StatusOK, client.KeyProvider{
+				Id: "keyprov_1", Name: params["name"].(string), Kind: "Vault", Endpoint: "https://vault.example.com",
+				CreatedAt: testTime, UpdatedAt: testTime,
+			}
+		},
+	})
+	r := &keyProviderResource{baseResource{client: c}}
+	token, cert := ptr("token"), ptr("-----BEGIN CERTIFICATE-----")
+	barbican := keyProviderModel{
+		Id: types.StringValue("keyprov_1"), Name: types.StringValue("okms"), Kind: types.StringValue("Barbican"),
+		Endpoint: types.StringValue("https://keymanager.example.com"), AuthEndpoint: types.StringValue("https://keystone.example.com"),
+		CredentialId: types.StringValue("app"), Credential: types.StringValue("secret"), EncryptionKey: types.StringValue("enckey_1"),
+		CreatedAt: types.StringValue(testTime), UpdatedAt: types.StringValue(testTime),
+	}
+	barbicanFiles := barbican
+	barbicanFiles.Credential, barbicanFiles.EncryptionKey = types.StringNull(), types.StringNull()
+	barbicanFiles.TokenPath = types.StringValue("/etc/app-secret")
+	for name, prior := range map[string]keyProviderModel{
+		"ovh inline token":          keyProviderValue(token, nil, nil, nil, nil),
+		"ovh inline token and cert": keyProviderValue(token, cert, nil, nil, nil),
+		"ovh files":                 keyProviderValue(nil, nil, ptr("/run/okms-token"), ptr("/run/okms.pem"), ptr("/run/okms.key")),
+		"barbican inline":           barbican,
+		"barbican files":            barbicanFiles,
+	} {
+		planned := prior
+		planned.Name = types.StringValue("renamed")
+		if _, diags := runUpdate(t, r, prior, planned); diags.HasError() {
+			t.Errorf("%s: rename refused: %v", name, diags)
+		}
+		moved := planned
+		moved.Endpoint = types.StringValue("https://kms-2.example.com")
+		if _, diags := runUpdate(t, r, prior, moved); !diags.HasError() {
+			t.Errorf("%s: a new endpoint went through the guard", name)
 		}
 	}
 }
@@ -419,8 +611,9 @@ func encryptionKeyValue(kind string) encryptionKeyModel {
 }
 
 // TestEncryptionKeyUpdateBody checks `path` only goes out for Disk
-// keys, `provider` only for External ones, and `app` only when it
-// changes (changing it needs a super admin).
+// keys and only when it changes, `provider` only for External ones,
+// and `app` only when it changes (changing either needs a super
+// admin).
 func TestEncryptionKeyUpdateBody(t *testing.T) {
 	fake, c := newFakeCore(t, map[string]fakeHandler{
 		"/write/UpdateEncryptionKey": respond(client.EncryptionKey{Id: "enckey_1", Name: "main", Kind: "Database", Cipher: "XChaCha20Poly1305", CreatedAt: testTime, UpdatedAt: testTime}),
@@ -429,6 +622,8 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	r := &encryptionKeyResource{baseResource{client: c}}
 	disk := encryptionKeyValue("Disk")
 	disk.Path = types.StringValue("/keys/main.key")
+	diskMoved := disk
+	diskMoved.Path = types.StringValue("/keys/main-2.key")
 	external := encryptionKeyValue("External")
 	external.KeyProvider = types.StringValue("keyprov_1")
 	external.Path = types.StringValue("secret/cicada/key")
@@ -438,7 +633,8 @@ func TestEncryptionKeyUpdateBody(t *testing.T) {
 	renamedAppKey.Name = types.StringValue("renamed")
 	cases := []updateCase[encryptionKeyModel]{
 		{"database", encryptionKeyValue("Database"), encryptionKeyValue("Database"), "cipher,default,id,name"},
-		{"disk", disk, disk, "cipher,default,id,name,path"},
+		{"disk", disk, disk, "cipher,default,id,name"},
+		{"disk file moved", disk, diskMoved, "cipher,default,id,name,path"},
 		{"external", external, external, "cipher,default,id,name,provider"},
 		{"app key renamed", appKey, renamedAppKey, "cipher,default,id,name"},
 		{"app set", encryptionKeyValue("Database"), appKey, "app,cipher,default,id,name"},

@@ -5,13 +5,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
 )
@@ -197,5 +202,152 @@ func TestUserCreateElevation(t *testing.T) {
 	}
 	if body["admin"] != true || body["super_admin"] != false {
 		t.Errorf("create must send both elevation flags: %v", body)
+	}
+}
+
+// TestUserPasswordPlan checks the password rule of the auth api
+// (8 characters up to 72 bytes, the byte limit new with
+// mogh_auth_server 5) is applied at plan time whenever the apply
+// sends CreateUser, a replacement included (it would delete the user
+// before failing), and never to a user the plan keeps: a password
+// stored before the limit still logs in.
+func TestUserPasswordPlan(t *testing.T) {
+	ctx := context.Background()
+	s := userSchema(ctx, t)
+	long := strings.Repeat("a", 73)
+	cjk := strings.Repeat("密", 25) // 25 characters, 75 bytes
+
+	existing := userValue(ctx, t, "alice", false, false)
+	withPassword := func(m userModel, password types.String) userModel {
+		m.Password = password
+		return m
+	}
+	creating := func(password types.String) userModel {
+		m := withPassword(existing, password)
+		m.Id, m.CreatedAt, m.UpdatedAt = types.StringUnknown(), types.StringUnknown(), types.StringUnknown()
+		return m
+	}
+	nullState := tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}
+
+	cases := []struct {
+		name  string
+		state tfsdk.State
+		plan  tfsdk.Plan
+		ok    bool
+	}{
+		{"create, 72 bytes", nullState, planOf(t, s, creating(types.StringValue(strings.Repeat("a", 72)))), true},
+		{"create, 73 bytes", nullState, planOf(t, s, creating(types.StringValue(long))), false},
+		{"create, 25 characters of 3 bytes", nullState, planOf(t, s, creating(types.StringValue(cjk))), false},
+		{"create, 7 characters", nullState, planOf(t, s, creating(types.StringValue("short12"))), false},
+		{"create, trailing newline", nullState, planOf(t, s, creating(types.StringValue("abcdefgh\n"))), false},
+		{"create, tab inside", nullState, planOf(t, s, creating(types.StringValue("abc\tdefgh"))), false},
+		{"create, no password", nullState, planOf(t, s, creating(types.StringNull())), true},
+		{"create, empty password (none)", nullState, planOf(t, s, creating(types.StringValue(""))), true},
+		{"create, unknown password", nullState, planOf(t, s, creating(types.StringUnknown())), true},
+		{"kept user, long password stored before the limit", stateOf(t, s, withPassword(existing, types.StringValue(long))),
+			planOf(t, s, withPassword(existing, types.StringValue(long))), true},
+		{"password replaced by a long one", stateOf(t, s, withPassword(existing, types.StringValue("deployerpass123"))),
+			planOf(t, s, withPassword(existing, types.StringValue(long))), false},
+		{"avatar replaces a user with a long password", stateOf(t, s, withPassword(existing, types.StringValue(long))),
+			planOf(t, s, func() userModel {
+				m := withPassword(existing, types.StringValue(long))
+				m.Avatar = types.StringValue("https://example.com/a.png")
+				return m
+			}()), false},
+		{"imported user (no password in state), long password configured", stateOf(t, s, existing),
+			planOf(t, s, withPassword(existing, types.StringValue(long))), false},
+		{"destroy", stateOf(t, s, withPassword(existing, types.StringValue(long))),
+			tfsdk.Plan{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}, true},
+	}
+	for _, c := range cases {
+		res := resource.ModifyPlanResponse{Plan: c.plan}
+		(&userResource{}).ModifyPlan(ctx, resource.ModifyPlanRequest{State: c.state, Plan: c.plan}, &res)
+		if res.Diagnostics.HasError() == c.ok {
+			t.Errorf("%s: diagnostics = %v, want ok = %v", c.name, res.Diagnostics, c.ok)
+		}
+	}
+}
+
+// TestUserReplaceAttributes keeps userCreatePlanned in step with the
+// schema: `password` and `avatar` are the attributes whose change
+// replaces the user.
+func TestUserReplaceAttributes(t *testing.T) {
+	ctx := context.Background()
+	replaces := stringplanmodifier.RequiresReplace().Description(ctx)
+	var found []string
+	for name, attribute := range userSchema(ctx, t).Attributes {
+		var descriptions []string
+		switch a := attribute.(type) {
+		case schema.StringAttribute:
+			for _, m := range a.PlanModifiers {
+				descriptions = append(descriptions, m.Description(ctx))
+			}
+		case schema.BoolAttribute:
+			for _, m := range a.PlanModifiers {
+				descriptions = append(descriptions, m.Description(ctx))
+			}
+		case schema.SetAttribute:
+			for _, m := range a.PlanModifiers {
+				descriptions = append(descriptions, m.Description(ctx))
+			}
+		default:
+			t.Fatalf("attribute %s: add its type here", name)
+		}
+		for _, d := range descriptions {
+			if d == replaces {
+				found = append(found, name)
+			}
+		}
+	}
+	sort.Strings(found)
+	if strings.Join(found, ",") != "avatar,password" {
+		t.Fatalf("attributes replacing a user: %v; update userCreatePlanned", found)
+	}
+}
+
+// TestUserImportRefusesWorkloadUsers checks the user of a workload
+// identity rule can't be imported: its groups, admin flag and enabled
+// state follow the rule (Core refuses edits of them on the user), and
+// the rule creates and deletes it. Other users, and ids the lookup
+// doesn't find, import as before (the refresh reports a missing one).
+func TestUserImportRefusesWorkloadUsers(t *testing.T) {
+	ctx := context.Background()
+	users := map[string]client.User{
+		"user_local": {Id: "user_local", Username: "alice", Enabled: true},
+		"user_ci": {Id: "user_ci", Username: "workload-deploy", Enabled: true,
+			Workload: &client.UserWorkload{IssuerId: "abc", RuleId: "rule_deploy"}},
+	}
+	_, c := newFakeCore(t, map[string]fakeHandler{
+		"/read/GetUser": func(params map[string]any) (int, any) {
+			if user, ok := users[params["id"].(string)]; ok {
+				return http.StatusOK, user
+			}
+			return http.StatusNotFound, map[string]any{"error": "not found"}
+		},
+	})
+	r := &userResource{baseResource{client: c}}
+	s := resourceSchemaOf(t, r)
+	importID := func(id string) (types.String, diag.Diagnostics) {
+		t.Helper()
+		res := resource.ImportStateResponse{State: tfsdk.State{Schema: s, Raw: tftypes.NewValue(s.Type().TerraformType(ctx), nil)}}
+		r.ImportState(ctx, resource.ImportStateRequest{ID: id}, &res)
+		var imported types.String
+		if !res.State.Raw.IsNull() {
+			if diags := res.State.GetAttribute(ctx, path.Root("id"), &imported); diags.HasError() {
+				t.Fatal(diags)
+			}
+		}
+		return imported, res.Diagnostics
+	}
+
+	imported, diags := importID("user_ci")
+	if !errorsContain(diags, "Cannot import a workload user") || !errorsContain(diags, "rule_deploy") || !imported.IsNull() {
+		t.Fatalf("workload user: imported %v, %v", imported, diags)
+	}
+	for _, id := range []string{"user_local", "user_gone"} {
+		imported, diags = importID(id)
+		if diags.HasError() || imported.ValueString() != id {
+			t.Fatalf("%s: imported %v, %v", id, imported, diags)
+		}
 	}
 }

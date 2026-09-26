@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -94,10 +95,11 @@ func (r *secretMappingResource) Schema(_ context.Context, _ resource.SchemaReque
 			"position": schema.Int64Attribute{
 				MarkdownDescription: "The mapping's place in the environment's fallback chain: local " +
 					"secrets resolve first, then mappings by ascending position (creation order breaks " +
-					"ties), first match wins. Defaults to `0`.",
-				Optional: true,
-				Computed: true,
-				Default:  int64default.StaticInt64(0),
+					"ties), first match wins. `0` or more; defaults to `0`.",
+				Optional:   true,
+				Computed:   true,
+				Default:    int64default.StaticInt64(0),
+				Validators: []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"secret_provider": schema.StringAttribute{
 				MarkdownDescription: "The secret provider (`secprov_...`) the mapping resolves through — " +

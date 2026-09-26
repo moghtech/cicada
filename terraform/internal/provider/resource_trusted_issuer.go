@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -18,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
 	"github.com/moghtech/terraform-provider-cicada/internal/client"
@@ -122,11 +124,18 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 			"enabled rule whose claims all match decides; every token matching a rule acts as the " +
 			"rule's own user, with the rule's groups and admin flag. Stored on the Cicada database " +
 			"next to the issuers from the Core config (read only, no resource).\n\n" +
-			"Managing trusted issuers needs a **super-admin** key (403 otherwise; the auth api's own " +
-			"requests, which take an api key for these alone). Rule changes reach " +
-			"the tokens already issued: removing a rule deletes its user, disabling a rule or the " +
-			"issuer leaves its users with nothing. Rules keep their identity (and their user) by " +
-			"`name` across updates; renaming a rule replaces its user.",
+			"Managing, and since the listing carries the issuers' configuration also refreshing, trusted " +
+			"issuers needs a **super-admin** api key or signing key (403 otherwise; the auth api's own " +
+			"requests, which take a key for these alone). Saving the issuer syncs the users of " +
+			"its rules, so rule changes reach the tokens already issued: removing a rule deletes its " +
+			"user, a rule's `groups` and `admin` apply to its user at once, and disabling a rule or the " +
+			"issuer disables its users (their tokens are refused; enabled again, the same users work " +
+			"again). A workload user's groups, admin flag and enabled state are its rule's, and cannot " +
+			"be edited on the user: disable the rule to switch its user off. Narrowing a rule's " +
+			"`claims` only stops new exchanges: tokens already issued to workloads it no longer " +
+			"matches keep acting as its user until they expire, so disable or remove the rule to cut " +
+			"them off. Rules keep their identity (and their user) by `name` across updates; renaming " +
+			"a rule replaces its user.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The issuer id on the auth api (16 characters), the one stored on the " +
@@ -146,10 +155,11 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 				Validators:          []validator.String{noSurroundingSpace},
 			},
 			"enabled": schema.BoolAttribute{
-				MarkdownDescription: "Whether the issuer's workloads can exchange tokens. Defaults to `true`.",
-				Optional:            true,
-				Computed:            true,
-				Default:             booldefault.StaticBool(true),
+				MarkdownDescription: "Whether the issuer's workloads can exchange tokens. Disabled, the users " +
+					"of its rules are disabled too, and the tokens they hold refused. Defaults to `true`.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(true),
 			},
 			"issuer_url": schema.StringAttribute{
 				MarkdownDescription: "The issuer url, as the `iss` claim of its tokens spells it, eg. " +
@@ -208,17 +218,24 @@ func (r *trustedIssuerResource) Schema(_ context.Context, _ resource.SchemaReque
 							Validators: []validator.String{noSurroundingSpace},
 						},
 						"enabled": schema.BoolAttribute{
-							MarkdownDescription: "Whether the rule matches. Disabled, its user keeps nothing. " +
-								"Defaults to `true`.",
+							MarkdownDescription: "Whether the rule matches. Disabled, its user is disabled " +
+								"(the tokens it holds are refused) and keeps no groups or admin flag; enabled " +
+								"again, the same user works again. Defaults to `true`.",
 							Optional: true,
 							Computed: true,
 							Default:  booldefault.StaticBool(true),
 						},
 						"claims": schema.ListNestedAttribute{
 							MarkdownDescription: "The claims a token must carry (at least one), every one " +
-								"matching its pattern (`*` wildcards; a pattern of only `*` is refused).",
+								"matching its pattern (`*` wildcards; a pattern of only `*` is refused). At " +
+								"least one claim must identify the workload (eg. `sub`, `repository` or " +
+								"`repository_id`): claims every accepted token has (`iss`, `aud`, `exp`, " +
+								"`iat`, `nbf`, `jti`) can narrow a rule down, but a rule of only these " +
+								"would accept every token of the issuer and is refused. Narrowing the claims " +
+								"only stops new exchanges: tokens already issued keep acting as the rule's " +
+								"user until they expire.",
 							Required:   true,
-							Validators: []validator.List{listvalidator.SizeAtLeast(1)},
+							Validators: []validator.List{listvalidator.SizeAtLeast(1), workloadClaimsValidator{}},
 							NestedObject: schema.NestedAttributeObject{
 								Attributes: map[string]schema.Attribute{
 									"claim": schema.StringAttribute{
@@ -285,6 +302,75 @@ func validateTrustedIssuer(m *trustedIssuerModel, diags *diag.Diagnostics) {
 	} else if m.Keys.IsNull() || m.Keys.ValueString() == "" {
 		diags.AddAttributeError(path.Root("keys"), "Missing keys",
 			"The `"+source+"` source requires `keys`.")
+	}
+}
+
+// verifiedClaims are the claims token verification fixes for every
+// token it accepts: the issuer, one of the accepted audiences, and
+// times. A rule matching only these identifies no workload, it accepts
+// every token of the issuer, which on a public platform (GitHub
+// Actions, gitlab.com) anyone can get, for any audience. The auth api
+// refuses such rules (400) as of mogh_auth_server 5.
+var verifiedClaims = map[string]bool{"iss": true, "aud": true, "exp": true, "iat": true, "nbf": true, "jti": true}
+
+// workloadClaimsValidator refuses at plan time the rule claims the
+// auth api would refuse: a claim name empty once trimmed, an empty
+// pattern or one of only `*` (matching anything), and a rule whose
+// claims are all verifiedClaims. Unknown claims are left to the API.
+type workloadClaimsValidator struct{}
+
+func (workloadClaimsValidator) Description(context.Context) string {
+	return "Every claim is named and restricts its value, and at least one identifies the workload " +
+		"(not only iss, aud, exp, iat, nbf, jti)."
+}
+
+func (v workloadClaimsValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (workloadClaimsValidator) ValidateList(_ context.Context, req validator.ListRequest, res *validator.ListResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	elements := req.ConfigValue.Elements()
+	onlyVerified := len(elements) > 0
+	for i, element := range elements {
+		object, ok := element.(types.Object)
+		if !ok || object.IsNull() || object.IsUnknown() {
+			onlyVerified = false
+			continue
+		}
+		at := req.Path.AtListIndex(i)
+		attributes := object.Attributes()
+		claim, _ := attributes["claim"].(types.String)
+		pattern, _ := attributes["pattern"].(types.String)
+		if claim.IsNull() || claim.IsUnknown() {
+			onlyVerified = false
+		} else {
+			name := strings.TrimSpace(claim.ValueString())
+			if name == "" {
+				res.Diagnostics.AddAttributeError(at.AtName("claim"), "Empty claim name",
+					"A rule's claims need a name.")
+			}
+			if !verifiedClaims[name] {
+				onlyVerified = false
+			}
+		}
+		if !pattern.IsNull() && !pattern.IsUnknown() {
+			if pattern.ValueString() == "" {
+				res.Diagnostics.AddAttributeError(at.AtName("pattern"), "Empty claim pattern",
+					"A rule's claims need a value to match.")
+			} else if strings.Trim(pattern.ValueString(), "*") == "" {
+				res.Diagnostics.AddAttributeError(at.AtName("pattern"), "Claim pattern matches anything",
+					"A pattern of only `*` matches any value, which doesn't restrict anything.")
+			}
+		}
+	}
+	if onlyVerified {
+		res.Diagnostics.AddAttributeError(req.Path, "Rule does not identify a workload",
+			"The rule only matches claims every accepted token has (issuer, audience, times: `iss`, `aud`, "+
+				"`exp`, `iat`, `nbf`, `jti`), so it would accept every token of the issuer. Add a claim "+
+				"identifying the workload, eg. `sub`, `repository` or `repository_id`.")
 	}
 }
 
@@ -482,6 +568,7 @@ func (r *trustedIssuerResource) Update(ctx context.Context, req resource.UpdateR
 	var item client.TrustedIssuerListItem
 	if err := r.client.Manage(ctx, "UpdateTrustedIssuer", body, &item); err != nil {
 		res.Diagnostics.AddError("Failed to update trusted issuer", err.Error())
+		r.recordStored(ctx, &state, &res.State, &res.Diagnostics)
 		return
 	}
 	r.settle(ctx, &plan, item.Issuer.Id, &res.Diagnostics)
@@ -489,6 +576,26 @@ func (r *trustedIssuerResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+// recordStored puts the stored issuer in state after a failed update.
+// The auth api stores an update before it syncs the users of the
+// issuer's rules, and fails the request when that sync fails (or the
+// response may simply be lost): the update can be in effect, with new
+// ids for the rules it added. Recording it keeps those ids, and with
+// them the rules' users, for the next apply, refreshed or not. When
+// the issuer can't be read, the prior state stays.
+func (r *trustedIssuerResource) recordStored(ctx context.Context, state *trustedIssuerModel, out *tfsdk.State, diags *diag.Diagnostics) {
+	record, err := findTrustedIssuer(ctx, r.client, state.Id.ValueString())
+	if err != nil || record == nil {
+		return
+	}
+	var readDiags diag.Diagnostics
+	state.fromApi(ctx, record, &readDiags)
+	if readDiags.HasError() {
+		return
+	}
+	diags.Append(out.Set(ctx, state)...)
 }
 
 func (r *trustedIssuerResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {

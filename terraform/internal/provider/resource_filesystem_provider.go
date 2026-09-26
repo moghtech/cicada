@@ -4,6 +4,7 @@ import (
 	"context"
 	"regexp"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -47,6 +48,11 @@ var (
 		"must not be empty, have leading / trailing whitespace, or end with `/`",
 	)
 )
+
+// maxPollIntervalSecs is the longest `poll_interval_secs` Core accepts
+// (100 years, its filesystem_providers_poll_interval_range CHECK): the
+// poller's interval arithmetic stays in range below it.
+const maxPollIntervalSecs int64 = 100 * 365 * 24 * 60 * 60
 
 func newFilesystemProviderResource() resource.Resource { return &filesystemProviderResource{} }
 
@@ -95,6 +101,19 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			"database, envelope encrypted under an encryption key; `token_path` reads it from a file on " +
 			"the Cicada Core host on use, so it can be rotated externally. Omit both for public " +
 			"repositories.\n\n" +
+			"~> `token_path` and a local path / `file://` `endpoint` name files on the Cicada Core host, " +
+			"which Core reads (and sends the token to the endpoint): setting or changing either needs a " +
+			"**super-admin** key (403 otherwise). The provider only sends them when they change (and " +
+			"`token_path` with a new endpoint, below), so other updates work with an admin key.\n\n" +
+			"~> Changing `endpoint` on a provider holding a credential needs the credential again in the " +
+			"same request, so the stored one is never sent to a new endpoint (400 otherwise). The provider " +
+			"sends the configured credential along with an `endpoint` change: an inline `credential` works " +
+			"with an admin key, while `token_path` counts only from a **super-admin** key, even unchanged. " +
+			"With a plain-admin key, repoint a `token_path` provider by switching it to an inline " +
+			"`credential` in the same apply. A provider without a credential (public repositories) changes " +
+			"its endpoint freely, and a config dropping its credential in the same apply sends " +
+			"`clear_credential` along, which Core accepts: the stored credential is dropped, never sent to " +
+			"the new endpoint.\n\n" +
 			"The remote is not contacted at provider create; repositories are verified when a " +
 			"filesystem sets its `filesystem_provider` + `repo`. Only `kind` forces a replacement. A destroy archives the " +
 			"provider: syncing stops but the sourced filesystems stay locked with their last synced " +
@@ -119,18 +138,22 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 				Validators:          []validator.String{stringvalidator.OneOf("Git")},
 			},
 			"endpoint": schema.StringAttribute{
-				MarkdownDescription: "The base https URL repository paths are appended to, eg. " +
-					"`https://github.com`, without a trailing slash. Changing it syncs every sourced " +
-					"filesystem again.",
+				MarkdownDescription: "The base URL repository paths are appended to, without a trailing " +
+					"slash: an https URL, eg. `https://github.com`, or a local path / `file://` URL of a " +
+					"directory of repositories on the Cicada Core host (setting or changing a local " +
+					"endpoint needs a **super-admin** key). Changing it syncs every sourced filesystem again, " +
+					"and sends the configured credential along (Core refuses a new endpoint without it while " +
+					"one is stored; a `token_path` counts only from a **super-admin** key).",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpaceOrTrailingSlash},
 			},
 			"poll_interval_secs": schema.Int64Attribute{
-				MarkdownDescription: "Seconds between automatic syncs; `0` syncs only on a manual Refresh " +
-					"from the UI. Defaults to `300`.",
+				MarkdownDescription: "Seconds between automatic syncs, at most `3153600000` (100 years); " +
+					"`0` syncs only on a manual Refresh from the UI. Defaults to `300`.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+				Validators:    []validator.Int64{int64validator.Between(0, maxPollIntervalSecs)},
 			},
 			"credential": schema.StringAttribute{
 				MarkdownDescription: "The https token for a private repository, stored on the Cicada " +
@@ -155,7 +178,10 @@ func (r *filesystemProviderResource) Schema(_ context.Context, _ resource.Schema
 			},
 			"token_path": schema.StringAttribute{
 				MarkdownDescription: "Path to a file on the Cicada Core host holding the https token, read " +
-					"on use so it can be rotated externally. At most one of `credential` / `token_path`.",
+					"on use so it can be rotated externally. At most one of `credential` / `token_path`. " +
+					"Setting or changing it needs a **super-admin** key (Core reads the file and sends it " +
+					"to `endpoint`), and so does changing `endpoint` while keeping it (the path is sent " +
+					"again as the credential re-entry); removing it does not.",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
@@ -225,14 +251,27 @@ func (r *filesystemProviderResource) Update(ctx context.Context, req resource.Up
 // filesystem inline whenever `endpoint` or a credential field is
 // sent, before it answers, so those only travel when they change: a
 // rename or a new poll interval must not refetch every repository
-// (nor risk the client timeout on a large provider).
+// (nor risk the client timeout on a large provider). Setting or
+// changing `token_path` or a local `endpoint` also takes a super
+// admin, so re-sending an unchanged one would refuse a plain admin's
+// unrelated update.
+//
+// A new `endpoint` carries the configured credential along: Core
+// refuses an endpoint change on a provider holding a credential unless
+// the same request supplies it again, so the stored one never reaches
+// the new endpoint (a `token_path` counts only from a super admin,
+// even unchanged). A provider configured without one sends
+// `clear_credential` while state shows a stored credential, as on any
+// update, and Core accepts that as well: nothing stored is left to
+// reach the new endpoint.
 func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[string]any {
 	body := map[string]any{
 		"id":                 state.Id.ValueString(),
 		"name":               plan.Name.ValueString(),
 		"poll_interval_secs": optInt64(plan.PollIntervalSecs),
 	}
-	if !plan.Endpoint.Equal(state.Endpoint) {
+	repointed := !plan.Endpoint.Equal(state.Endpoint)
+	if repointed {
 		body["endpoint"] = plan.Endpoint.ValueString()
 	}
 	// At most one credential source is set (schema validated), and
@@ -243,12 +282,12 @@ func filesystemProviderUpdateBody(plan, state *filesystemProviderModel) map[stri
 		// (`encryption_key` may only accompany `credential`). The
 		// token is never read back, so after an import state holds
 		// none and the configured one is sent once.
-		if !plan.Credential.Equal(state.Credential) || !plan.EncryptionKey.Equal(state.EncryptionKey) {
+		if repointed || !plan.Credential.Equal(state.Credential) || !plan.EncryptionKey.Equal(state.EncryptionKey) {
 			body["credential"] = plan.Credential.ValueString()
 			body["encryption_key"] = optString(plan.EncryptionKey)
 		}
 	case !plan.TokenPath.IsNull():
-		if !plan.TokenPath.Equal(state.TokenPath) {
+		if repointed || !plan.TokenPath.Equal(state.TokenPath) {
 			body["token_path"] = plan.TokenPath.ValueString()
 		}
 	default:

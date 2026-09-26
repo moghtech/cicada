@@ -93,9 +93,9 @@ func (r *secretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"name": schema.StringAttribute{
-				MarkdownDescription: "The name of the secret, as used in interpolation placeholders.",
+				MarkdownDescription: "The name of the secret, as used in interpolation placeholders. At most 1024 bytes.",
 				Required:            true,
-				Validators:          []validator.String{noSurroundingSpace},
+				Validators:          []validator.String{noSurroundingSpace, maxBytes(maxSecretNameBytes)},
 			},
 			"environment": schema.StringAttribute{
 				MarkdownDescription: "The environment id (`env_...`) the secret belongs to. Reference a " +

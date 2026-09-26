@@ -2,8 +2,13 @@ package provider
 
 import (
 	"context"
+	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -21,6 +26,7 @@ var (
 	_ resource.Resource                = &userResource{}
 	_ resource.ResourceWithConfigure   = &userResource{}
 	_ resource.ResourceWithImportState = &userResource{}
+	_ resource.ResourceWithModifyPlan  = &userResource{}
 )
 
 func newUserResource() resource.Resource { return &userResource{} }
@@ -64,7 +70,10 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 		MarkdownDescription: "A local Cicada user. Users get access to filesystems and secrets through " +
 			"the policies of their groups, or through `admin`.\n\n" +
 			"The password can only be set at creation: changing it replaces the user. " +
-			"Users change their own password from the profile page.",
+			"Users change their own password from the profile page.\n\n" +
+			"The user of a workload identity rule (see `cicada_trusted_issuer`) cannot be imported: " +
+			"the rule's first token exchange creates it, removing the rule deletes it, and its groups, " +
+			"admin flag and enabled state follow the rule and its issuer.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				MarkdownDescription: "The user id (`user_...`).",
@@ -76,10 +85,13 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 				Required:            true,
 			},
 			"password": schema.StringAttribute{
-				MarkdownDescription: "Initial password. Without one, the user can only log in through an external provider.",
-				Optional:            true,
-				Sensitive:           true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				MarkdownDescription: "Initial password: 8 characters up to 72 bytes (bcrypt ignores anything " +
+					"past 72 bytes, so Cicada refuses longer passwords; characters outside of ASCII take 2 to 4 " +
+					"bytes each). Checked at plan time whenever the plan creates the user. Without one, the " +
+					"user can only log in through an external provider.",
+				Optional:      true,
+				Sensitive:     true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"avatar": schema.StringAttribute{
 				MarkdownDescription: "Avatar image URL. Cannot be changed after creation.",
@@ -125,6 +137,76 @@ func (r *userResource) Schema(_ context.Context, _ resource.SchemaRequest, res *
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
 		},
+	}
+}
+
+// The password rule of the auth api (mogh_auth_server's
+// validate_password, which CreateUser applies): at least 8
+// characters, and at most 72 bytes of UTF-8, the part bcrypt hashes
+// (the byte limit is new in mogh_auth_server 5; it is also 72
+// characters).
+const (
+	passwordMinChars = 8
+	passwordMaxBytes = 72
+)
+
+// passwordProblem is why the API would refuse password, or "". An
+// empty password is no password (the user logs in externally).
+func passwordProblem(password string) string {
+	switch {
+	case password == "":
+		return ""
+	case utf8.RuneCountInString(password) < passwordMinChars:
+		return fmt.Sprintf("The password must be at least %d characters.", passwordMinChars)
+	case len(password) > passwordMaxBytes:
+		return fmt.Sprintf("The password is %d bytes, the limit is %d: bcrypt ignores anything past it, so "+
+			"Cicada refuses longer passwords. Characters outside of ASCII take 2 to 4 bytes each.",
+			len(password), passwordMaxBytes)
+	case strings.IndexFunc(password, unicode.IsControl) >= 0:
+		// Core refuses control characters (tabs, newlines, ...) like
+		// every other validated string; unicode.IsControl is the Cc
+		// category, the same as Rust's char::is_control.
+		return "The password contains a control character (eg. a tab or newline), which Cicada refuses."
+	}
+	return ""
+}
+
+// userCreatePlanned reports whether applying the plan sends a
+// CreateUser, with the password: a create, or a replacement through
+// the attributes planned with RequiresReplace (`password`, `avatar`;
+// TestUserReplaceAttributes keeps the two lists in step). An unknown
+// value may change, so it counts.
+func userCreatePlanned(plan userModel, state *userModel) bool {
+	return state == nil || !plan.Password.Equal(state.Password) || !plan.Avatar.Equal(state.Avatar)
+}
+
+// ModifyPlan refuses at plan time a password the API would refuse,
+// whenever the apply would send it: a failed replacement would
+// otherwise delete the user first. A user the plan keeps is left
+// alone whatever its password, so a config holding a password stored
+// before the 72 byte limit (which still logs in) keeps planning.
+func (r *userResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, res *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan userModel
+	res.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if res.Diagnostics.HasError() || plan.Password.IsNull() || plan.Password.IsUnknown() {
+		return
+	}
+	var state *userModel
+	if !req.State.Raw.IsNull() {
+		state = &userModel{}
+		res.Diagnostics.Append(req.State.Get(ctx, state)...)
+		if res.Diagnostics.HasError() {
+			return
+		}
+	}
+	if !userCreatePlanned(plan, state) {
+		return
+	}
+	if problem := passwordProblem(plan.Password.ValueString()); problem != "" {
+		res.Diagnostics.AddAttributeError(path.Root("password"), "Invalid password", problem)
 	}
 }
 
@@ -217,6 +299,28 @@ func sendElevation(planned, prior types.Bool) bool {
 		return false
 	}
 	return !planned.Equal(prior)
+}
+
+// ImportState refuses the user of a workload identity rule, which
+// isn't Terraform's to manage: the rule's first token exchange
+// creates it and removing the rule deletes it, and its groups, admin
+// flag and enabled state are the rule's (and its issuer's), synced
+// whenever the issuer is saved, which Core refuses to edit on the
+// user (400) — an update, which always sends `groups` and `enabled`,
+// could never apply. Whatever else the lookup finds (or fails with)
+// is left to the refresh following the import.
+func (r *userResource) ImportState(ctx context.Context, req resource.ImportStateRequest, res *resource.ImportStateResponse) {
+	var user client.User
+	if err := r.client.Read(ctx, "GetUser", map[string]any{"id": req.ID}, &user); err == nil && user.Workload != nil {
+		res.Diagnostics.AddError("Cannot import a workload user", fmt.Sprintf(
+			"User %q (%s) is the user of the workload identity rule %q of the trusted issuer %q. The rule's "+
+				"first token exchange creates it and removing the rule deletes it, and its groups, admin flag "+
+				"and enabled state follow the rule and its issuer, which Cicada refuses to edit on the user. "+
+				"Manage the rule instead (`cicada_trusted_issuer`): disable it to disable the user.",
+			user.Username, user.Id, user.Workload.RuleId, user.Workload.IssuerId))
+		return
+	}
+	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, res)
 }
 
 func (r *userResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {

@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -75,7 +76,16 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"against Keystone with an application credential.\n\n" +
 			"The provider credential is supplied exactly one of two ways: `credential` stores it on the " +
 			"Cicada database, envelope encrypted under an encryption key; `token_path` reads it from a " +
-			"file on the Cicada Core host on use, so it can be rotated externally.\n\n" +
+			"file on the Cicada Core host on use, so it can be rotated externally. Core sends what it reads " +
+			"there to `endpoint`, so setting or changing `token_path` needs a **super-admin** key (403 " +
+			"otherwise); the provider only sends it when it changes, or with a new endpoint (below), so other " +
+			"updates work with an admin key.\n\n" +
+			"~> Changing `endpoint`, or a `Barbican` provider's `auth_endpoint` (the application credential " +
+			"secret is sent to Keystone there), needs the credential again in the same request, so the " +
+			"stored one is never sent to a new endpoint (400 otherwise). The provider sends the configured " +
+			"credential along with such a change: an inline `credential` works with an admin key, while " +
+			"`token_path` counts only from a **super-admin** key, even unchanged. With a plain-admin key, " +
+			"repoint a `token_path` provider by switching it to an inline `credential` in the same apply.\n\n" +
 			"Beyond reading values, Vault credentials should be allowed `list` on `{mount}/metadata/...` " +
 			"of Path mode mappings (name enumeration for env file exports and mounts) and `read` on " +
 			"`{mount}/metadata/...` (change metadata, so periphery mounts only re-read contents when " +
@@ -104,19 +114,25 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 			},
 			"endpoint": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind: the server address, eg. `https://vault.example.com:8200`. " +
-					"`Barbican` kind: the Key Manager endpoint, eg. `https://keymanager.example.com:9311`.",
+					"`Barbican` kind: the Key Manager endpoint, eg. `https://keymanager.example.com:9311`. " +
+					"Changing it sends the configured credential along (Core refuses a new endpoint " +
+					"without it; a `token_path` counts only from a **super-admin** key).",
 				Required:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
 			"auth_endpoint": schema.StringAttribute{
 				MarkdownDescription: "`Barbican` kind only (required): the Keystone identity endpoint " +
-					"used to authenticate, eg. `https://keystone.example.com:5000`.",
+					"used to authenticate, eg. `https://keystone.example.com:5000` (the application " +
+					"credential secret is sent there). Changing it needs the credential again, as a new " +
+					"`endpoint` does (Core refuses it otherwise), so the configured credential is sent " +
+					"along (a `token_path` counts only from a **super-admin** key).",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
 			"credential_id": schema.StringAttribute{
 				MarkdownDescription: "`Vault` kind (optional): the AppRole role id; the provider then logs in " +
-					"through `auth/approle/login` and `token_path` holds the secret id. " +
+					"through `auth/approle/login` and the credential (`credential` / `token_path`) holds the " +
+					"secret id (without it, the credential is a token). " +
 					"`Barbican` kind (required): the Keystone application credential id (UUID).",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
@@ -149,16 +165,20 @@ func (r *secretProviderResource) Schema(_ context.Context, _ resource.SchemaRequ
 					"Vault token, or the AppRole secret id when `credential_id` is set. `Barbican` kind: " +
 					"path to a file on the Cicada Core host containing the application credential secret. " +
 					"The file is read on use, so it can be rotated externally. Exactly one of `credential` " +
-					"/ `token_path` must be set.",
+					"/ `token_path` must be set. Setting or changing it needs a **super-admin** key (Core " +
+					"reads the file and sends it to `endpoint`), and so does changing `endpoint` (or a " +
+					"`Barbican` provider's `auth_endpoint`) while keeping it (the path is sent again as the " +
+					"credential re-entry).",
 				Optional:   true,
 				Validators: []validator.String{noSurroundingSpace},
 			},
 			"cache_ttl_secs": schema.Int64Attribute{
 				MarkdownDescription: "How long fetched values are served from the Cicada Core memory cache " +
-					"before being fetched again, in seconds. Defaults to `120`.",
+					"before being fetched again, in seconds (`0` or more). Defaults to `120`.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+				Validators:    []validator.Int64{int64validator.AtLeast(0)},
 			},
 			"created_at": createdAtAttr(),
 			"updated_at": updatedAtAttr(),
@@ -264,13 +284,19 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 	}
 	// Exactly one credential source is set (schema validated). The
 	// API treats each as a switch to that source, so re-sending the
-	// planned one keeps the stored credential in sync and applies
+	// planned credential keeps the stored one in sync and applies
 	// source / key changes.
 	if !plan.Credential.IsNull() {
 		body["credential"] = plan.Credential.ValueString()
 		// `encryption_key` may only accompany `credential`.
 		body["encryption_key"] = optString(plan.EncryptionKey)
-	} else {
+	} else if secretProviderRepointed(&plan, &state) || !plan.TokenPath.Equal(state.TokenPath) || !state.EncryptionKey.IsNull() {
+		// `token_path` only travels when it changes, to switch off a
+		// stored inline credential (state holds its key), or as the
+		// credential re-entry a new endpoint needs: setting or changing
+		// a file path takes a super admin (Core reads the file), so
+		// re-sending an unchanged one would refuse a plain admin's
+		// unrelated update. Absent, Core keeps the file.
 		body["token_path"] = optString(plan.TokenPath)
 	}
 	// Kind specific fields can only be sent for their kind
@@ -291,6 +317,19 @@ func (r *secretProviderResource) Update(ctx context.Context, req resource.Update
 	}
 	plan.fromApi(&provider)
 	res.Diagnostics.Append(res.State.Set(ctx, &plan)...)
+}
+
+// secretProviderRepointed reports whether an update changes where the
+// credential is sent: `endpoint`, or a `Barbican` provider's Keystone
+// `auth_endpoint` (the application credential secret goes there).
+// Core refuses an endpoint change on a provider holding a credential
+// unless the same request carries the credential again, so the stored
+// one never reaches the new endpoint: the update then re-sends the
+// configured source. An inline `credential` always travels anyway; a
+// `token_path` counts only from a super-admin key, even unchanged.
+func secretProviderRepointed(plan, state *secretProviderModel) bool {
+	return !plan.Endpoint.Equal(state.Endpoint) ||
+		(plan.Kind.ValueString() == "Barbican" && !plan.AuthEndpoint.Equal(state.AuthEndpoint))
 }
 
 func (r *secretProviderResource) Delete(ctx context.Context, req resource.DeleteRequest, res *resource.DeleteResponse) {
