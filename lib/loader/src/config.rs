@@ -141,7 +141,12 @@ pub struct Env {
   /// configuration: `true` exits with code 75 (`EX_TEMPFAIL`,
   /// non-zero so `restart: on-failure` restarts too), a number
   /// exits with that code (`0` too: not a switch), `false`
-  /// (default) never exits. Implies `CICADA_BACKGROUND`.
+  /// (default) never exits. Implies `CICADA_BACKGROUND`. The exit
+  /// is immediate (`std::process::exit`, after the `on_change`
+  /// callbacks): nothing else is flushed, so an app exporting
+  /// traces (eg. `mogh_logger`, whose `shutdown` flushes them) loses
+  /// the spans still queued, unless it flushes from an `on_change`
+  /// callback.
   #[serde(default, deserialize_with = "deserialize_exit_on_change")]
   pub cicada_exit_on_change: ExitOnChange,
   /// How long a burst of change notifications settles before the
