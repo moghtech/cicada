@@ -230,8 +230,11 @@ async fn main() -> anyhow::Result<()> {
 
   let mut app = tokio::spawn(app());
 
-  tokio::select! {
-    res = &mut app => res?,
+  let res = tokio::select! {
+    res = &mut app => match res {
+      Ok(res) => res,
+      Err(e) => Err(e.into()),
+    },
     _ = shutdown => {
       device::SHUTDOWN.trigger();
       // Wake mount threads waiting on their triggers.
@@ -259,11 +262,24 @@ async fn main() -> anyhow::Result<()> {
             "Timed out waiting for filesystems to stop | clearing mount contents and exiting"
           );
           tokio::task::block_in_place(mount::clear_all);
+          tokio::task::block_in_place(flush_traces_blocking);
           std::process::exit(1);
         }
       }
       Ok(())
     },
+  };
+  tokio::task::block_in_place(flush_traces_blocking);
+  res
+}
+
+/// Exports the spans still queued for the OTLP endpoint before the
+/// process exits ([mogh_logger::shutdown], a no-op without one):
+/// the exporter sends in batches, and whatever is queued at exit is
+/// lost otherwise. Blocking.
+fn flush_traces_blocking() {
+  if let Err(e) = mogh_logger::shutdown() {
+    warn!("Failed to flush traces | {e:#}");
   }
 }
 

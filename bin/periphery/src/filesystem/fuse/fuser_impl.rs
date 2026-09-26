@@ -18,10 +18,11 @@ use crate::filesystem::fuse::{
 /// The errno for a failed Core request: ENOTCONN when Core is
 /// unreachable — instant over the websocket (requests fail fast
 /// while the link is down), after the connect timeout over http —
-/// EFBIG when the file is too large for the websocket transport
-/// (Core answers 413 in place of a response over the message
-/// limit, see [crate::api::too_large]), otherwise the operation's
-/// own fallback.
+/// EFBIG when the file is too large for the transport (over the
+/// websocket, Core answers 413 in place of a response over the
+/// message limit; over http, the request body was over Core's 2 MiB
+/// limit or a proxy's, see [crate::api::too_large]), otherwise the
+/// operation's own fallback.
 fn errno_for(e: &anyhow::Error, fallback: Errno) -> Errno {
   if crate::api::core_unreachable(e) {
     Errno::ENOTCONN

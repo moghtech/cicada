@@ -23,10 +23,13 @@ pub use cicada_client::device::core_unreachable;
 /// large for the websocket transport, and only a mount with
 /// `transport=http` can read it. Core handled the request before
 /// refusing its response: for a write over the websocket, the
-/// change went through (see [Api::write_discarding]). Over http, a
-/// 413 comes from a proxy refusing the request body instead.
+/// change went through (see [Api::write_discarding]). Over http it
+/// is the request body refused before any handler ran: over Core's
+/// limit ([MAX_HTTP_BODY_BYTES], read before a signature is
+/// verified) or a proxy's lower one. Nothing was handled.
 ///
 /// [MAX_MESSAGE_BYTES]: cicada_client::ws::MAX_MESSAGE_BYTES
+/// [MAX_HTTP_BODY_BYTES]: cicada_client::MAX_HTTP_BODY_BYTES
 pub fn too_large(e: &anyhow::Error) -> bool {
   e.downcast_ref::<cicada_client::reqwest::StatusCode>()
     == Some(&cicada_client::reqwest::StatusCode::PAYLOAD_TOO_LARGE)
@@ -108,7 +111,8 @@ impl Api {
   /// the response (a node write answers with the node, whole
   /// contents included, which can be over the message limit when
   /// the change itself is not). Over http it stays a failure: the
-  /// 413 is a proxy's, and the request never reached Core.
+  /// body was refused (Core's 2 MiB limit or a proxy's), so the
+  /// request was never handled.
   pub fn write_discarding<T>(&self, request: T) -> anyhow::Result<()>
   where
     T: Serialize + cicada_client::api::write::CicadaWriteRequest,
