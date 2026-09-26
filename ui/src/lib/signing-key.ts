@@ -87,12 +87,12 @@ export function signingKeySnippet(
     ].join("\n");
   }
   return [
-    `export CICADA_ADDRESS="${address}"`,
+    `CICADA_ADDRESS="${address}"`,
     privateKey
-      ? `export CICADA_SIGNING_KEY="${privateKey}"`
-      : `export CICADA_SIGNING_KEY="$(cat cicada.key)"`,
+      ? `CICADA_SIGNING_KEY="${privateKey}"`
+      : `CICADA_SIGNING_KEY="$(cat cicada.key)"`,
     ...(corePublicKey
-      ? [`export CICADA_CORE_PUBLIC_KEY="${corePublicKey}"`]
+      ? [`CICADA_CORE_PUBLIC_KEY="${corePublicKey}"`]
       : []),
   ].join("\n");
 }

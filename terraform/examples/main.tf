@@ -4,8 +4,8 @@ terraform {
   }
 }
 
-# Configured through CICADA_ADDRESS plus CICADA_API_KEY / CICADA_API_SECRET, or
-# CICADA_SIGNING_KEY (a signing key's private key; Core's public key is fetched).
+# Configured through CICADA_ADDRESS plus CICADA_SIGNING_KEY (a signing key's private key; Core's public key is fetched),
+# or with CICADA_API_KEY / CICADA_API_SECRET.
 provider "cicada" {}
 
 # A fresh Cicada has no encryption key. Database keys are for development only;

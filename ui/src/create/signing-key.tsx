@@ -244,10 +244,8 @@ function CreatedSigningKey({
       )}
       <Text size="sm" c="dimmed">
         Clients sign each request for Core's public key (served at{" "}
-        <InlineCode>/public_key</InlineCode>): Terraform and the Rust client
-        take the private key, and fetch Core's key unless it is pinned. Keep the
-        clock in sync: by default Core refuses a signature timestamped more than
-        a second off its own clock.
+        <InlineCode>/public_key</InlineCode>). Terraform and the Rust client
+        take the private key.
       </Text>
       <Group justify="space-between">
         <SegmentedControl
