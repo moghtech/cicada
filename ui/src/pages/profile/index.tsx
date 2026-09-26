@@ -2,10 +2,10 @@ import { useSetTitle, useUser } from "@/lib/hooks";
 import {
   ActionIcon,
   Center,
-  Fieldset,
   Group,
   Loader,
   PasswordInput,
+  Stack,
   Text,
   TextInput,
 } from "@mantine/core";
@@ -20,6 +20,7 @@ import {
   EnrollTotp,
   LinkedLogins,
   Page,
+  Section,
   useLoginOptions,
   useManageAuth,
 } from "mogh_ui";
@@ -74,46 +75,53 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
   );
 
   return (
-    <Page title="Profile" icon={ICONS.User}>
-      <Fieldset legend={<Text size="lg">Login</Text>}>
-        <Group>
-          <Text ff="monospace">Username:</Text>
+    <Page title="Profile" icon={ICONS.User} mb="30vh">
+      <Section
+        title="Login"
+        titleFz="h3"
+        icon={<ICONS.Key size="1.2rem" />}
+        withBorder
+      >
+        <Stack gap="0">
+          <Group>
+            <Text ff="monospace">Username:</Text>
 
-          <TextInput
-            placeholder="Update username"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            w={250}
-          />
-
-          <ActionIcon
-            onClick={() => updateUsername({ username })}
-            disabled={!username || username === user.username}
-          >
-            <Save size="1rem" />
-          </ActionIcon>
-        </Group>
-
-        {options?.local && (
-          <Group mt="sm">
-            <Text ff="monospace">Password:</Text>
-
-            <PasswordInput
-              placeholder="Update password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
+            <TextInput
+              placeholder="Update username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
               w={250}
             />
 
             <ActionIcon
-              onClick={() => updatePassword({ password })}
-              disabled={!password}
+              onClick={() => updateUsername({ username })}
+              disabled={!username || username === user.username}
             >
               <Save size="1rem" />
             </ActionIcon>
           </Group>
-        )}
-      </Fieldset>
+
+          {options?.local && (
+            <Group mt="sm">
+              <Text ff="monospace">Password:</Text>
+
+              <PasswordInput
+                placeholder="Update password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                w={250}
+              />
+
+              <ActionIcon
+                onClick={() => updatePassword({ password })}
+                disabled={!password}
+              >
+                <Save size="1rem" />
+              </ActionIcon>
+            </Group>
+          )}
+        </Stack>
+      </Section>
 
       <LinkedLogins
         refetchUser={refetchUser}
@@ -122,7 +130,12 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
         linkedLogins={user?.external_logins}
       />
 
-      <Fieldset legend={<Text size="lg">2FA</Text>}>
+      <Section
+        title="2FA"
+        titleFz="h3"
+        icon={<ICONS.Lock size="1.2rem" />}
+        withBorder
+      >
         <Group>
           <EnrollPasskey
             userInvalidate={refetchUser}
@@ -144,20 +157,28 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
             />
           )}
         </Group>
-      </Fieldset>
+      </Section>
 
-      <Fieldset legend={<Text size="lg">API Keys</Text>}>
-        <ApiKeyTable />
-      </Fieldset>
+      <Section
+        title="Signing Keys"
+        titleFz="h3"
+        icon={<ICONS.Key size="1.2rem" />}
+        description="Authenticate by signing each request with a private key. Core only holds the public key, and the private key never leaves your machine after creation."
+        withBorder
+      >
+        <SigningKeyTable noBorder />
+      </Section>
 
-      <Fieldset legend={<Text size="lg">Signing Keys</Text>}>
-        <Text c="dimmed" size="sm" mb="md">
-          Key pairs which sign each request (Terraform, the Rust client): Core
-          keeps the public key, and the private key never leaves your machine
-          after creation. Like api keys, they act as you.
-        </Text>
-        <SigningKeyTable />
-      </Fieldset>
+      <Section
+        title="API Keys"
+        titleRight={<Text c="dimmed">(Classic)</Text>}
+        titleFz="h3"
+        icon={<ICONS.Key size="1.2rem" />}
+        description="Authenticate with a key and secret sent in the request headers."
+        withBorder
+      >
+        <ApiKeyTable noBorder />
+      </Section>
     </Page>
   );
 }

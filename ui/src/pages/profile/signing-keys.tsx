@@ -21,7 +21,7 @@ import { CidrWhitelistCell } from "@/components/cidr-whitelist-input";
 
 /** The profile page's signing keys list: the current user's keys,
  * managed like the api keys next to it. */
-export default function SigningKeyTable() {
+export default function SigningKeyTable({ noBorder }: { noBorder?: boolean }) {
   const inv = useInvalidate();
 
   const {
@@ -65,6 +65,7 @@ export default function SigningKeyTable() {
   const Table = useMemo(
     () => (
       <DataTable
+        noBorder={noBorder}
         tableKey="signing-key-table-v1"
         data={data ?? []}
         {...tableSortProps}

@@ -13,7 +13,7 @@ import ExpiresIn from "@/components/expires-in";
 import { CidrWhitelistCell } from "@/components/cidr-whitelist-input";
 
 /** The profile page's api keys list: the current user's keys. */
-export default function ApiKeyTable() {
+export default function ApiKeyTable({ noBorder }: { noBorder?: boolean }) {
   const inv = useInvalidate();
 
   const {
@@ -57,6 +57,7 @@ export default function ApiKeyTable() {
   const Table = useMemo(
     () => (
       <DataTable
+        noBorder={noBorder}
         tableKey="api-key-table-v2"
         data={data ?? []}
         {...tableSortProps}

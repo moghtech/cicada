@@ -50,6 +50,8 @@ export const ICONS = {
   Access: Lock,
   User,
   Device: Server,
+  Lock: Lock,
+  Key: KeyRound,
   OnboardingKey: KeyRound,
   RecoveryKey: LifeBuoy,
   SigningKey: Signature,
