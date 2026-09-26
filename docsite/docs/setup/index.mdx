@@ -4,7 +4,7 @@ To run Cicada Core, you will need Docker. See [the docker install docs](https://
 
 ## Deploy with Docker Compose
 
-Cicada Core is a single container backed by [Postgres](https://www.postgresql.org/). The example compose file runs both.
+Cicada Core is a single container backed by [Postgres](https://www.postgresql.org/), version 15 or newer. The example compose file runs both. To bring your own database instead, see [Database](./advanced.mdx#database) for the privileges Core needs.
 
 1. Copy `cicada/core.compose.yaml` to your host.
 
@@ -12,7 +12,7 @@ Cicada Core is a single container backed by [Postgres](https://www.postgresql.or
 wget -P cicada https://raw.githubusercontent.com/moghtech/cicada/main/compose/core.compose.yaml
 ```
 
-2. Edit the environment. At minimum set `CICADA_HOST` to the URL your users will reach Cicada on, and change the database password (in both services).
+2. Edit the environment. At minimum set `CICADA_HOST` to the URL your users will reach Cicada on, and change the database password (in both services). The compose file publishes Core's port itself, so unless a reverse proxy sits in front of it, also set `CICADA_TRUSTED_PROXIES: none`, which keeps clients from choosing their own IP through Docker's proxy (see [Client IP and trusted proxies](./advanced.mdx#client-ip-and-trusted-proxies)).
 
 3. Deploy the stack.
 

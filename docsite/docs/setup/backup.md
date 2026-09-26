@@ -24,7 +24,7 @@ gunzip -c cicada-backup.sql.gz | docker compose -p cicada -f cicada/core.compose
 
 ## 2. Core's keys and config
 
-The `keys` volume holds Core's X25519 private key (`/config/keys`). Devices pin Core's public key for the Noise handshake, so restoring with a *different* key means every device fails to authenticate until its `core_public_key` is updated or refetched. Back the volume up alongside the database, with your config file if you use one.
+The `keys` volume holds Core's X25519 private key (`/config/keys`). Devices pin Core's public key for the Noise handshake, so restoring with a *different* key means every device fails to authenticate until its `core_public_key` is updated or refetched, as does every [signing key](../ecosystem/api.md#signing-keys) client that pinned the old key. Back the volume up alongside the database, with your config file if you use one.
 
 The same applies to each device's Periphery `keys` volume, since the device's identity *is* its keypair. A device restored without its key cannot onboard again under the same name, since Core reports the name taken. Give it a [recovery key](./connect-devices.mdx#recovery-keys), or delete the device so it onboards anew.
 

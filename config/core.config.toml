@@ -93,6 +93,17 @@ lock_login_credentials_for = []
 ## Default: 900 (15 minutes)
 reauthentication_window_seconds = 900
 
+## How far the X-API-TIMESTAMP of a signed request (a user's signing
+## key, a device, onboarding or recovery key) may be from Core's clock,
+## in milliseconds: the clock skew signing clients may have. The body
+## must then arrive within this plus 30 seconds of the timestamp (408
+## otherwise), which is also how long a captured request stays fresh
+## (Core refuses the same signature twice, per instance). Keep clients
+## on NTP; at most 60000.
+## Env: CICADA_SIGNED_REQUEST_TIMESTAMP_TOLERANCE_MS
+## Default: 1000
+signed_request_timestamp_tolerance_ms = 1000
+
 ## Optionally provide a specific jwt secret.
 ## Passing nothing or an empty string will cause one to be generated on every startup.
 ## This means users will have to log in again if Cicada restarts.
@@ -287,18 +298,29 @@ github_oauth.secret = ""
 ##
 ## The rules of an issuer decide which tokens are accepted: the first
 ## enabled rule whose claims all match. Each rule acts as its own user
-## (`workload-<rule name>`), created on first use with the groups / admin
-## flag of the rule, which are applied again on every exchange. Policies
-## grant those groups access like any other. The user holds no credential
-## of its own and is never a super admin; disable it to stop a rule at once.
+## (`workload-<rule name>`), created on first use. Policies grant the
+## rule's groups access like any other. The user holds no credential of
+## its own and is never a super admin. It takes its groups, admin flag and
+## enabled state from the rule and its issuer; none of them can be edited
+## on the user.
+##
+## - To stop a workload, disable its rule or the whole issuer
+##   (`enabled = false`). A disabled rule disables its user, and the
+##   tokens already issued to it are refused. Enabling the rule again
+##   restores the same user.
+## - Narrowing a rule's `claims` only stops new exchanges: tokens already
+##   issued keep working until they expire.
 ##
 ## Config file only (no environment variables). Every rule needs an `id`
 ## unique within its issuer (a-z A-Z 0-9 - _), which identifies its user:
-## changing it starts a new user. On the next start, users of rules taken
-## out of the config are deleted, and changed rules are applied to their
-## users (a disabled rule leaves its user with nothing), so tokens issued
-## before the restart don't keep what the rule no longer grants. More
-## issuers can be stored on the database by super admins over the auth api.
+## changing it starts a new user. Issuers in this file can't be edited at
+## runtime, so their changes (disabling a rule or the issuer included)
+## take effect when Core restarts: users of rules taken out of the config
+## are deleted, and changed rules are applied to their users, enabled
+## state included, so tokens issued before the restart don't keep what
+## the rule no longer grants. To stop a rule defined here, edit it and
+## restart. More issuers can be stored on the database by super admins
+## over the auth api; their changes apply at once.
 ##
 ## - Use an audience specific to this Cicada, eg. its url, which the
 ##   workload requests its token for. A platform's default audience is
@@ -377,6 +399,19 @@ auth_rate_limit_window_seconds = 15
 ## Env: CICADA_TRUSTED_PROXIES
 ## Default: [] (private ranges)
 trusted_proxies = []
+
+## How many seconds Core waits for a client to send a request's headers
+## before closing the connection (slow / silent clients). On a kept alive
+## http/1 connection it counts from the previous response, so idle kept
+## alive connections are closed after this long too. Behind a reverse
+## proxy or load balancer which keeps its connections to Core open longer
+## (eg. Google Cloud's Application Load Balancer: 600s), set this above
+## the proxy's backend keep alive (eg. 620), or keep the proxy's upstream
+## idle timeout below it: otherwise the proxy may send a request on a
+## connection Core is closing and answer 502. 0 waits without a limit.
+## Env: CICADA_HEADER_READ_TIMEOUT_SECS
+## Default: 30
+header_read_timeout_secs = 30
 
 ##################
 # CORS / SESSION #
@@ -489,8 +524,11 @@ logging.timestamps = true
 ## Optionally specify a opentelemetry otlp endpoint to send traces to.
 ## Requests from a periphery that exports traces carry their trace
 ## context, and Core's spans for them join the periphery's trace.
-## The full OTLP/HTTP traces url, used as given.
-## Example: http://localhost:4318/v1/traces
+## An OTLP/HTTP endpoint: a url without a path gets the standard
+## /v1/traces (http://localhost:4318 -> http://localhost:4318/v1/traces),
+## a url with a path is used as given. Port 4317 (OTLP gRPC) logs a
+## warning, as traces are exported over OTLP/HTTP (usually 4318).
+## Example: http://localhost:4318
 ## Env: CICADA_LOGGING_OTLP_ENDPOINT
 logging.otlp_endpoint = ""
 
@@ -556,8 +594,9 @@ repo_cache_path = "/repo-cache"
 ## Default: /app/ui
 ui_path = "/app/ui"
 
-## Force the index.html to be served with 'Cache-Control: no-cache'
-## header instead of using the content hash as ETag.
+## The index.html is always served with 'Cache-Control: no-cache'
+## and a content hash ETag (revalidated on every load). This drops
+## the ETag, so it is downloaded in full every time.
 ## Env: CICADA_UI_INDEX_FORCE_NO_CACHE
 ## Default: false
 ui_index_force_no_cache = false

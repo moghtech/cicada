@@ -2,7 +2,7 @@
 
 Applications built in Rust can read their configuration out of Cicada **directly**, with no Periphery agent or mount on the host: the [`cicada_loader`](https://crates.io/crates/cicada_loader) crate loads files with their secrets interpolated, and secret environments themselves, over the Cicada API. Applications built on the [`mogh_config`](https://crates.io/crates/mogh_config) configuration library (such as [Komodo](https://komo.do/)) get the same with no code, by listing `cicada://` paths where they accept configuration files (see the [Komodo example](../intro.md#loading-komodo-configuration-from-cicada)). Cicada's own Core and Periphery build `mogh_config` without its `cicada` feature, so they do not take `cicada://` configuration paths.
 
-The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](../access-control.md) through its groups, listed on the device page, cut off by disabling it, recorded in the [audit log](../audit-logs.md), and, with the background running, [rotating its key](./connect-devices.mdx#key-rotation) and receiving change notifications.
+The process authenticates as a Cicada **device**, with an X25519 key pair it generates on first use and an onboarding key it presents until Core knows it. From there it is a device like any other: granted access by [policy](../access-control.md) through its groups, listed on the device page, cut off by disabling it, recorded in the [audit log](../audit-logs.md), and, with the background running, [rotating its key](./connect-devices.mdx#key-rotation) and receiving change notifications. It signs its requests the way Periphery does, so it has to match Core's release like Periphery (see [Upgrading Core and devices](./connect-devices.mdx#upgrading-core-and-devices)): an application loading through `mogh_config` gets the loader from it, and needs a `mogh_config` built on a `cicada_loader` that matches Core.
 
 ## Paths
 
@@ -48,7 +48,7 @@ Everything is configured through environment variables. A variable set but empty
 | Variable | Default | Meaning |
 |---|---|---|
 | `CICADA_CORE_ADDRESS` (alias `CICADA_ADDRESS`) | required | The address of Core. |
-| `CICADA_PRIVATE_KEY` | `file:/config/keys/cperiphery.key` | The device key: a `file:` path (generated when missing, the only kind that can rotate) or an inline key. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`. Mount the key directory as a volume so the device persists across restarts. |
+| `CICADA_PRIVATE_KEY` | `file:/config/keys/cperiphery.key` | The device key: a `file:` path (generated when missing, the only kind that can rotate) or an inline key. `CICADA_PRIVATE_KEY_FILE=<path>` is the same as `file:<path>`. An existing empty key file makes loading fail, rather than standing in for the all-zero key everyone knows. Mount the key directory as a volume so the device persists across restarts. |
 | `CICADA_ONBOARDING_KEY` / `_FILE` | none | The [onboarding key](./connect-devices.mdx#create-an-onboarding-key) to register with when Core does not know the device, or a file holding it (the key wins when both are set). |
 | `CICADA_DEVICE_NAME` | none | The device name to onboard as. |
 | `CICADA_DEVICE_CIDR_WHITELIST` | none | Source ip whitelist to onboard with, comma separated; empty inherits the onboarding key's. |
@@ -81,7 +81,7 @@ The application learns of changes two ways, both firing only when loaded content
 
 Calling `load` again from either returns the new contents from the cache, so a `mogh_config` reload costs no round trips.
 
-Applications that cannot reload at runtime set `CICADA_EXIT_ON_CHANGE=true`: after the callbacks ran, the loader logs the change and exits the process with code `75` (`EX_TEMPFAIL`, non-zero so `restart: on-failure` and `unless-stopped` both restart it), and the container comes back with the new configuration. A number instead of `true` picks the exit code.
+Applications that cannot reload at runtime set `CICADA_EXIT_ON_CHANGE=true`: after the callbacks ran, the loader logs the change and exits the process with code `75` (`EX_TEMPFAIL`, non-zero so `restart: on-failure` and `unless-stopped` both restart it), and the container comes back with the new configuration. A number instead of `true` picks the exit code. The exit is immediate and flushes nothing else, so spans the application's tracing exporter still has queued are lost unless an `on_change` callback flushes them first (with `mogh_logger`, `mogh_logger::shutdown()`).
 
 Applications that cannot embed the loader at all are reloaded or restarted from the outside: Periphery's [change hooks](../mounts.md#reload-and-restart-hooks) restart a container, call a reload endpoint, run a command or send a signal once a mount's contents changed.
 

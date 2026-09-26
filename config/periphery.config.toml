@@ -485,8 +485,11 @@ logging.timestamps = true
 ## Periphery sends the trace context of its sync passes along with
 ## its Core requests, so with an endpoint configured on Core as well,
 ## a pass and Core's handling of its requests form one trace.
-## The full OTLP/HTTP traces url, used as given.
-## Example: http://localhost:4318/v1/traces
+## An OTLP/HTTP endpoint: a url without a path gets the standard
+## /v1/traces (http://localhost:4318 -> http://localhost:4318/v1/traces),
+## a url with a path is used as given. Port 4317 (OTLP gRPC) logs a
+## warning, as traces are exported over OTLP/HTTP (usually 4318).
+## Example: http://localhost:4318
 ## Env: CICADA_LOGGING_OTLP_ENDPOINT
 logging.otlp_endpoint = ""
 

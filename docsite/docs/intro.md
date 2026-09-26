@@ -244,7 +244,7 @@ Anything built on the same config library integrates the same way, taking a `cic
 Access is granted through **policies**, which give groups access to environments and filesystems.
 
 - **Groups** are what users and devices both belong to.
-- **Environments** give the groups access to secrets in those environments.
+- **Environments** let the groups read the secrets in those environments, values included, and optionally manage them.
 - **Filesystems** decide which file trees the groups can access, read-only or read-write.
 
 This keeps duties separated. A production device resolves `prod` secrets without being able to modify them or see any other environment. A developer manages `dev` secrets with no access to `prod`. Disabling a device cuts off all of its file access. See [Access Control](./access-control.md).

@@ -8,7 +8,7 @@ Running Cicada from [source](https://github.com/moghtech/cicada) requires the fo
 
 * Backend (Core / Periphery)
     * [Rust](https://www.rust-lang.org/) stable via [rustup installer](https://rustup.rs/)
-    * [Postgres](https://www.postgresql.org/) available locally.
+    * [Postgres](https://www.postgresql.org/) 15 or newer available locally.
     * On Debian and Ubuntu, `apt install build-essential pkg-config libssl-dev` is required to build the rust source.
 * Web UI
     * [Node](https://nodejs.org/en) >= 18.18 + NPM
@@ -34,7 +34,7 @@ Add `.dev/core.config.toml` with the following contents.
 ```toml
 host = "http://localhost:9220"
 port = 9220
-jwt_secret = "a_random_secret"
+jwt_secret = "dev-only-secret-of-at-least-32-bytes"  # openssl rand -base64 48
 private_key = "file:.dev/keys/core.key"
 
 database.uri = "postgres://localhost:5432/cicada"
@@ -43,7 +43,7 @@ database.password = "cicada"
 
 local_auth = true
 
-cors_allowed_origins = ["http://localhost:5173"]
+cors_allowed_origins = ["http://localhost:3220"]
 cors_allow_credentials = true
 ```
 
@@ -57,6 +57,8 @@ device_name = "local"
 # set once an onboarding key exists (see "Starting the services")
 # onboarding_key = "O_XXXXXXXXXXXXXXXXXXXXXXXXXXXX_O"
 ```
+
+A `jwt_secret` under 32 bytes works, but Core logs a warning about it. The UI dev server (port `3220`) is another origin than Core, hence the CORS options, but the same site (`localhost`), so the login flows' session cookie reaches Core without `session_allow_cross_site` (see [Login sessions](../setup/advanced.mdx#login-sessions)).
 
 Create `ui/.env.development` with the following contents.
 
@@ -97,7 +99,7 @@ run dev-core       # CICADA_CONFIG_PATH=.dev/core.config.toml cargo run -p cicad
 cd ui && npm install && npm run dev  # Start the UI in dev (watch) mode
 ```
 
-Once both are running, open `http://localhost:5173` and create a user account. The first user becomes a super admin.
+Once both are running, open `http://localhost:3220` and create a user account. The first user becomes a super admin.
 
 Periphery registers itself with an [onboarding key](../setup/connect-devices.mdx#create-an-onboarding-key), and without one it retries authentication forever. Create one on the Access page (it is shown once), set `onboarding_key` to it in `.dev/periphery.config.toml`, then run Periphery in another terminal.
 
