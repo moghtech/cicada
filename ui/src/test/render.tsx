@@ -25,6 +25,13 @@ export function installDomShims() {
     disconnect() {}
   };
   Element.prototype.scrollIntoView ??= () => {};
+  // An autosizing Textarea resizes once the web fonts load.
+  if (!document.fonts) {
+    Object.defineProperty(document, "fonts", {
+      configurable: true,
+      value: { addEventListener: () => {}, removeEventListener: () => {} },
+    });
+  }
 }
 
 /**

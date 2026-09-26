@@ -1,5 +1,6 @@
 import { useShiftKeyListener } from "mogh_ui";
-import { useInvalidate, useWrite } from "@/lib/hooks";
+import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
+import { hostFileOption, hostPathDescription } from "@/lib/host-paths";
 import {
   CREDENTIAL_SOURCE_DESCRIPTIONS,
   CreateKeyProviderValues,
@@ -95,6 +96,8 @@ function CreateKeyProviderForm({
   setDraft: (draft: CreateKeyProviderValues) => void;
 }) {
   const inv = useInvalidate();
+  // Credential files on the Core host take a super admin.
+  const superAdmin = useUser().data?.super_admin ?? false;
   const { mutate: createKeyProvider, isPending } = useWrite(
     "CreateKeyProvider",
     {
@@ -148,6 +151,9 @@ function CreateKeyProviderForm({
   };
 
   const KindModule = KIND_MODULES[kind];
+  // A restored draft may still pick the file source: its inputs
+  // stay hidden, and the form cannot be submitted.
+  const fileBlocked = credentialSource === "File" && !superAdmin;
 
   return (
     <Stack
@@ -231,11 +237,14 @@ function CreateKeyProviderForm({
           }
         }}
         label="Credential Storage"
-        description={CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource]}
+        description={hostPathDescription(
+          CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource],
+          superAdmin,
+        )}
         key={form.key("credential_source")}
         data={[
           { value: "Database", label: "Encrypted on Database" },
-          { value: "File", label: "Files on Core Host" },
+          hostFileOption("Files on Core Host", superAdmin),
         ]}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
@@ -250,15 +259,17 @@ function CreateKeyProviderForm({
           withinPortal={false}
         />
       )}
-      <KindModule.CredentialFields
-        form={form}
-        credentialSource={credentialSource}
-      />
+      {!fileBlocked && (
+        <KindModule.CredentialFields
+          form={form}
+          credentialSource={credentialSource}
+        />
+      )}
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"
         loading={isPending}
-        disabled={!form.isValid()}
+        disabled={!form.isValid() || fileBlocked}
       >
         Create Key Provider
       </Button>

@@ -2,7 +2,7 @@ import { ICONS } from "@/lib/icons";
 import { Button, Group, Modal, Stack } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import { languageFromPath, MonacoDiffEditor } from "mogh_ui";
-import { ReactNode } from "react";
+import { ReactNode, useRef } from "react";
 
 export default function ConfirmSave({
   name,
@@ -25,6 +25,19 @@ export default function ConfirmSave({
 }) {
   const [opened, { open, close }] = useDisclosure(false);
   const Icon = restore ? ICONS.Checkpoint : ICONS.Save;
+  // One save at a time: a second press before `loading` shows
+  // would send the update twice (as mogh_ui's confirm dialog).
+  const inFlight = useRef(false);
+  const confirm = () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    onConfirm()
+      .then(close)
+      .catch((err) => console.error(err))
+      .finally(() => {
+        inFlight.current = false;
+      });
+  };
   return (
     <>
       <Modal
@@ -44,15 +57,7 @@ export default function ConfirmSave({
           />
           {extra}
           <Group mt="md" w="100%">
-            <Button
-              onClick={() =>
-                onConfirm()
-                  .then(close)
-                  .catch((err) => console.error(err))
-              }
-              loading={loading}
-              fullWidth
-            >
+            <Button onClick={confirm} loading={loading} fullWidth>
               Save
             </Button>
           </Group>

@@ -1,0 +1,407 @@
+import { installDomShims, renderApp } from "@/test/render";
+import { ENDPOINT_REENTRY_ERROR } from "@/lib/endpoint-reentry";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { notifications } from "@mantine/notifications";
+import { Types } from "cicada_client";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import KeyProviderPage from "./key-provider";
+
+const mocks = vi.hoisted(() => ({
+  read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  superAdmin: { value: false },
+}));
+
+// The app entry (mounts the app and imports its styles).
+vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
+vi.mock("mogh_auth_client", async () => ({
+  LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
+}));
+vi.mock("@mantine/notifications", () => ({
+  notifications: { show: vi.fn() },
+}));
+vi.mock("cicada_client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("cicada_client")>();
+  return {
+    ...actual,
+    CicadaClient: () => ({
+      read: mocks.read,
+      write: mocks.write,
+      getUser: async () => ({
+        id: "admin",
+        admin: true,
+        super_admin: mocks.superAdmin.value,
+      }),
+    }),
+  };
+});
+// The sections around the config have their own reads and no part
+// in these tests.
+vi.mock("@/components/logs-table", () => ({ default: () => null }));
+vi.mock("@/components/resource-selector", () => ({ default: () => null }));
+vi.mock("@/pages/encryption/keys", () => ({
+  EncryptionKeysTable: () => null,
+}));
+
+const ENDPOINT = "https://vault.test";
+
+/** A Vault provider holding an inline credential. */
+const PROVIDER = {
+  id: "kp1",
+  name: "provider-one",
+  kind: Types.KeyProviderKind.Vault,
+  endpoint: ENDPOINT,
+  credential_set: true,
+  encryption_key: "boot",
+  created_at: "2026-09-23T10:00:00Z",
+  updated_at: "2026-09-23T10:00:00Z",
+} as Types.KeyProviderRecord;
+
+/** The same provider reading its token from a file on the host. */
+const FILE_PROVIDER = {
+  ...PROVIDER,
+  credential_set: false,
+  encryption_key: undefined,
+  token_path: "/run/vault-token",
+} as Types.KeyProviderRecord;
+
+const key = (over: Partial<Types.EncryptionKeyEntity>) =>
+  ({
+    id: "k",
+    name: "k",
+    kind: Types.EncryptionKeyKind.Database,
+    ...over,
+  }) as Types.EncryptionKeyEntity;
+
+/** An app key loading through PROVIDER. */
+const APP_ON_PROVIDER = key({
+  id: "app",
+  name: "app-key",
+  app: true,
+  kind: Types.EncryptionKeyKind.External,
+  provider: PROVIDER.id,
+});
+
+function serve(
+  provider: Types.KeyProviderRecord,
+  keys: Types.EncryptionKeyEntity[] = [key({ id: "app", app: true })],
+) {
+  mocks.read.mockImplementation(async (type) => {
+    switch (type) {
+      case "GetCoreInfo":
+        return { title: "Cicada" };
+      case "GetKeyProvider":
+        return provider;
+      case "ListEncryptionKeys":
+        return keys;
+      case "ListKeyProviders":
+        return [provider];
+      default:
+        throw new Error(`unexpected read ${type}`);
+    }
+  });
+}
+
+function renderProvider() {
+  renderApp(<KeyProviderPage />, {
+    path: "/key-providers/:keyProvider",
+    at: "/key-providers/kp1",
+  });
+}
+
+/** The endpoint input of the config, once the user is in (the
+ * config enables for admins). */
+async function endpointInput() {
+  const input = (await screen.findByDisplayValue(ENDPOINT)) as HTMLInputElement;
+  await waitFor(() => expect(input).toBeEnabled());
+  return input;
+}
+
+/** Save the config: its Save button, then the confirm dialog's. */
+async function save() {
+  fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+}
+
+beforeAll(installDomShims);
+afterEach(() => {
+  vi.clearAllMocks();
+  mocks.superAdmin.value = false;
+});
+
+describe("KeyProviderPage endpoint changes", () => {
+  it("asks for the credential again before sending a new endpoint", async () => {
+    serve(PROVIDER);
+    mocks.write.mockResolvedValue(PROVIDER);
+    renderProvider();
+    fireEvent.change(await endpointInput(), {
+      target: { value: "https://vault.other" },
+    });
+    expect(
+      await screen.findByText("Enter the credential again"),
+    ).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({
+        message: ENDPOINT_REENTRY_ERROR,
+        color: "red",
+      }),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    // With the credential entered, the notice goes and the save
+    // carries both.
+    fireEvent.change(
+      screen.getByPlaceholderText("Vault token (or AppRole secret id)"),
+      { target: { value: "new-token" } },
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Enter the credential again"),
+      ).not.toBeInTheDocument(),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "UpdateKeyProvider",
+        expect.objectContaining({
+          id: "kp1",
+          endpoint: "https://vault.other",
+          credential: "new-token",
+        }),
+      ),
+    );
+  });
+
+  it("never shows the credential in the confirm dialog", async () => {
+    serve(PROVIDER);
+    renderProvider();
+    await endpointInput();
+    fireEvent.change(
+      screen.getByPlaceholderText("Vault token (or AppRole secret id)"),
+      { target: { value: "new-token" } },
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Save" })[0]);
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).queryByText(/new-token/)).not.toBeInTheDocument();
+    expect(within(dialog).getByText("••••••••")).toBeInTheDocument();
+  });
+
+  it("tells a plain admin to enter a file credential inline", async () => {
+    serve(FILE_PROVIDER);
+    renderProvider();
+    fireEvent.change(await endpointInput(), {
+      target: { value: "https://vault.other" },
+    });
+    expect(
+      await screen.findByText(
+        /read from a file on the Core host, which only a super admin can point the provider at/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Send the Credential File Path Again"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("lets a super admin send the credential file path again", async () => {
+    mocks.superAdmin.value = true;
+    serve(FILE_PROVIDER);
+    mocks.write.mockResolvedValue(FILE_PROVIDER);
+    renderProvider();
+    fireEvent.change(await endpointInput(), {
+      target: { value: "https://vault.other" },
+    });
+    const label = await screen.findByText(
+      "Send the Credential File Path Again",
+    );
+    let input: HTMLInputElement | null = null;
+    let node: HTMLElement | null = label;
+    while (node && !input) {
+      input = node.querySelector("input[type='checkbox']");
+      node = node.parentElement;
+    }
+    fireEvent.click(input!);
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Enter the credential again"),
+      ).not.toBeInTheDocument(),
+    );
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateKeyProvider", {
+        id: "kp1",
+        endpoint: "https://vault.other",
+        token_path: "/run/vault-token",
+        certificate_path: undefined,
+        certificate_key_path: undefined,
+      }),
+    );
+  });
+
+  it("names the stored file path new ones leave behind", async () => {
+    mocks.superAdmin.value = true;
+    const ovhFiles = {
+      ...FILE_PROVIDER,
+      kind: Types.KeyProviderKind.OvhKms,
+      kms_id: "kms-1",
+      token_path: undefined,
+      certificate_path: "/a.pem",
+      certificate_key_path: "/a.key",
+    } as Types.KeyProviderRecord;
+    serve(ovhFiles);
+    mocks.write.mockResolvedValue(ovhFiles);
+    renderProvider();
+    fireEvent.change(await endpointInput(), {
+      target: { value: "https://kms.other" },
+    });
+    const certificatePath = (await screen.findByDisplayValue(
+      "/a.pem",
+    )) as HTMLInputElement;
+    await waitFor(() => expect(certificatePath).toBeEnabled());
+    fireEvent.change(certificatePath, { target: { value: "/b.pem" } });
+    const missing =
+      /set or clear the Certificate Key File Path \(\/a\.key\) too/;
+    expect(await screen.findByText(missing)).toBeInTheDocument();
+    await save();
+    await waitFor(() =>
+      expect(notifications.show).toHaveBeenCalledWith({
+        message: expect.stringMatching(missing),
+        color: "red",
+      }),
+    );
+    expect(mocks.write).not.toHaveBeenCalled();
+
+    // The key path cleared too: nothing stored reaches the new
+    // endpoint.
+    fireEvent.change(screen.getByDisplayValue("/a.key"), {
+      target: { value: "" },
+    });
+    await waitFor(() =>
+      expect(
+        screen.queryByText("Enter the credential again"),
+      ).not.toBeInTheDocument(),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("dialog")).getByRole("button", {
+        name: "Save",
+      }),
+    );
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateKeyProvider", {
+        id: "kp1",
+        endpoint: "https://kms.other",
+        token_path: undefined,
+        certificate_path: "/b.pem",
+        certificate_key_path: "",
+      }),
+    );
+  });
+
+  it("sends an OVH KMS provider only the parts entered", async () => {
+    const ovh = {
+      ...PROVIDER,
+      kind: Types.KeyProviderKind.OvhKms,
+      kms_id: "kms-1",
+    } as Types.KeyProviderRecord;
+    serve(ovh);
+    mocks.write.mockResolvedValue(ovh);
+    renderProvider();
+    fireEvent.change(await endpointInput(), {
+      target: { value: "https://kms.other" },
+    });
+    expect(
+      await screen.findByText(
+        /^The new endpoint gets only the parts entered below/,
+      ),
+    ).toBeInTheDocument();
+    fireEvent.change(
+      screen.getByPlaceholderText(
+        "Personal Access Token or service account access token",
+      ),
+      { target: { value: "new-token" } },
+    );
+    await save();
+    // The stored certificate is cleared, not kept next to the token.
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith(
+        "UpdateKeyProvider",
+        expect.objectContaining({
+          endpoint: "https://kms.other",
+          credential: "new-token",
+          certificate: "",
+        }),
+      ),
+    );
+  });
+
+  it("lets a provider without a credential move freely", async () => {
+    const bare = { ...PROVIDER, credential_set: false };
+    serve(bare);
+    mocks.write.mockResolvedValue(bare);
+    renderProvider();
+    fireEvent.change(await endpointInput(), {
+      target: { value: "https://vault.other" },
+    });
+    await save();
+    await waitFor(() =>
+      expect(mocks.write).toHaveBeenCalledWith("UpdateKeyProvider", {
+        id: "kp1",
+        endpoint: "https://vault.other",
+      }),
+    );
+    expect(
+      screen.queryByText("Enter the credential again"),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("KeyProviderPage super admin gate", () => {
+  it("locks the config of a provider the app key loads through", async () => {
+    serve(PROVIDER, [APP_ON_PROVIDER]);
+    renderProvider();
+    expect(
+      await screen.findByText(
+        /^The app key 'app-key' loads through this provider: only a super admin/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.getByDisplayValue(ENDPOINT)).toBeDisabled();
+  });
+
+  it("leaves it to a super admin", async () => {
+    mocks.superAdmin.value = true;
+    serve(PROVIDER, [APP_ON_PROVIDER]);
+    renderProvider();
+    await endpointInput();
+    expect(screen.queryByText("Super admin only")).not.toBeInTheDocument();
+    // The chain is not even walked.
+    expect(mocks.read).not.toHaveBeenCalledWith(
+      "ListKeyProviders",
+      expect.anything(),
+    );
+  });
+
+  it("keeps a 403 the lists could not foresee in view", async () => {
+    serve(PROVIDER);
+    const refusal =
+      "Only a super admin can update the connection or credential of a key provider the app secrets load through ('holder' loads through it)";
+    mocks.write.mockRejectedValue({ status: 403, result: { error: refusal } });
+    renderProvider();
+    fireEvent.change(
+      await screen.findByPlaceholderText("Vault token (or AppRole secret id)"),
+      { target: { value: "new-token" } },
+    );
+    await save();
+    expect(await screen.findByText("Super admin only")).toBeInTheDocument();
+    expect(screen.getByText(refusal)).toBeInTheDocument();
+    // The draft is dropped and the config locked.
+    await waitFor(() =>
+      expect(screen.getByDisplayValue(ENDPOINT)).toBeDisabled(),
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});

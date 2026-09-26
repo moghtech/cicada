@@ -3,18 +3,29 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { notifications } from "@mantine/notifications";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeLoginTokens } from "@/test/login-tokens";
 import {
   errorTrace,
+  forbiddenMessage,
   loginTokens,
+  requestErrorBody,
   requestErrorMessage,
+  sendableJwt,
+  useAccounts,
+  useJwt,
+  useRead,
+  useResetOnUserChange,
+  useUser,
   useWriteAny,
 } from "./hooks";
 
 const mocks = vi.hoisted(() => ({
   write: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  read: vi.fn<(type: string, params: unknown) => Promise<unknown>>(),
+  getUser: vi.fn<() => Promise<unknown>>(),
   CicadaClient: vi.fn(),
   /** What the mocked auth client exposes as `LOGIN_TOKENS`. */
-  tokens: { jwt: () => "test-jwt" } as { jwt: () => string } | undefined,
+  tokens: undefined as ReturnType<typeof fakeLoginTokens> | undefined,
 }));
 
 // The app entry (mounts the app and imports its styles).
@@ -29,18 +40,42 @@ vi.mock("mogh_auth_client", () => ({
 }));
 vi.mock("cicada_client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("cicada_client")>();
-  mocks.CicadaClient.mockImplementation(() => ({ write: mocks.write }));
+  mocks.CicadaClient.mockImplementation(() => ({
+    write: mocks.write,
+    read: mocks.read,
+    getUser: mocks.getUser,
+  }));
   return { ...actual, CicadaClient: mocks.CicadaClient };
 });
 
 beforeEach(() => {
   vi.spyOn(console, "log").mockImplementation(() => {});
+  mocks.tokens = fakeLoginTokens();
 });
 afterEach(() => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
-  mocks.tokens = { jwt: () => "test-jwt" };
 });
+
+/** A fresh query client (no retries) and its provider. */
+function queryWrapper() {
+  const client = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+  const wrapper = ({ children }: { children: ReactNode }) => (
+    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+  );
+  return { client, wrapper };
+}
+
+/** The jwt the client of the `n`th request (0 based) was built with. */
+function clientJwt(n: number) {
+  return (mocks.CicadaClient.mock.calls[n][1] as { params: { jwt: string } })
+    .params.jwt;
+}
 
 describe("loginTokens", () => {
   it("returns the auth client's tokens store", () => {
@@ -97,6 +132,44 @@ describe("requestErrorMessage", () => {
     );
     expect(requestErrorMessage(new Error("boom"), "Failed.")).toBe("Failed.");
     expect(requestErrorMessage(undefined, "Failed.")).toBe("Failed.");
+  });
+});
+
+describe("requestErrorBody", () => {
+  it("keeps Core's error body", () => {
+    expect(
+      requestErrorBody({
+        status: 400,
+        result: { error: "Bad", trace: ["cause"] },
+      }),
+    ).toEqual({ error: "Bad", trace: ["cause"] });
+  });
+
+  it("drops what isn't the declared shape", () => {
+    // A gateway's json error, passed on by the client as it is.
+    expect(
+      requestErrorBody({ status: 403, result: { error: { code: 403 } } }),
+    ).toEqual({ error: undefined, trace: [] });
+    expect(
+      requestErrorBody({
+        result: { error: "Bad", trace: ["cause", 7, "", null, "more"] },
+      }),
+    ).toEqual({ error: "Bad", trace: ["cause", "more"] });
+    expect(
+      requestErrorBody({ result: { error: "", trace: "not a list" } }),
+    ).toEqual({ error: undefined, trace: [] });
+    expect(requestErrorBody({ result: "<html>" })).toEqual({ trace: [] });
+    expect(requestErrorBody(null)).toEqual({ trace: [] });
+    expect(requestErrorBody("boom")).toEqual({ trace: [] });
+  });
+
+  it("gives the fallback message for a foreign error body", () => {
+    expect(
+      requestErrorMessage(
+        { status: 502, result: { error: { code: 502 }, trace: {} } },
+        "Failed.",
+      ),
+    ).toBe("Failed.");
   });
 });
 
@@ -177,6 +250,26 @@ describe("useWriteAny", () => {
     expect(console.log).toHaveBeenCalledWith("Write error:", error);
   });
 
+  it("notifies a foreign error body without throwing", async () => {
+    // eg. a proxy's `{ "error": { "code": 403 } }`.
+    const error = { status: 403, result: { error: { code: 403 }, trace: 1 } };
+    mocks.write.mockRejectedValue(error);
+    const onError = vi.fn();
+    const { result } = renderHook(() => useWriteAny({ onError }), { wrapper });
+    await act(async () => {
+      await expect(
+        result.current.write("DeleteSecret", { id: "s" }),
+      ).rejects.toBe(error);
+    });
+    expect(notifications.show).toHaveBeenCalledWith({
+      title: "Write request DeleteSecret failed",
+      message: "Unknown error. See console. | See console for details",
+      color: "red",
+    });
+    // Still reaches the caller's own handler.
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
   it("falls back to a generic message without a server error", async () => {
     mocks.write.mockRejectedValue(new Error("network"));
     const { result } = renderHook(() => useWriteAny(), { wrapper });
@@ -190,5 +283,144 @@ describe("useWriteAny", () => {
       message: "Unknown error. See console. | See console for details",
       color: "red",
     });
+  });
+});
+
+describe("forbiddenMessage", () => {
+  it("keeps the message of a 403", () => {
+    expect(
+      forbiddenMessage({
+        status: 403,
+        result: { error: "Only a super admin can", trace: ["cause"] },
+      }),
+    ).toBe("Only a super admin can | cause");
+  });
+
+  it("ignores any other failure", () => {
+    expect(
+      forbiddenMessage({ status: 400, result: { error: "Bad" } }),
+    ).toBeUndefined();
+    expect(forbiddenMessage(new Error("network"))).toBeUndefined();
+    expect(forbiddenMessage(undefined)).toBeUndefined();
+  });
+});
+
+describe("useJwt", () => {
+  it("follows the store, also a sign out in another tab", () => {
+    const { result } = renderHook(() => useJwt());
+    expect(result.current).toBe("test-jwt");
+    act(() => mocks.tokens!.set(""));
+    expect(result.current).toBe("");
+    act(() => mocks.tokens!.set("next-jwt"));
+    expect(result.current).toBe("next-jwt");
+  });
+});
+
+describe("useAccounts", () => {
+  it("follows sign ins and outs, with a stable list in between", () => {
+    const { result, rerender } = renderHook(() => useAccounts());
+    const first = result.current;
+    expect(first).toEqual([{ user_id: "test-user", jwt: "test-jwt" }]);
+    rerender();
+    expect(result.current).toBe(first);
+    act(() => mocks.tokens!.set("other-jwt", "other-user"));
+    expect(result.current).toEqual([
+      { user_id: "other-user", jwt: "other-jwt" },
+    ]);
+    act(() => mocks.tokens!.set(""));
+    expect(result.current).toEqual([]);
+  });
+});
+
+describe("useUser", () => {
+  it("doesn't send a token Core refused again, but sends the next one", async () => {
+    mocks.tokens = fakeLoginTokens("refused-jwt");
+    mocks.getUser.mockRejectedValueOnce({
+      status: 401,
+      result: { error: "Invalid client credentials" },
+    });
+    const { client, wrapper } = queryWrapper();
+    const { result } = renderHook(() => useUser(), { wrapper });
+
+    await waitFor(() => expect(result.current.error).toBeTruthy());
+    expect(mocks.getUser).toHaveBeenCalledTimes(1);
+    expect(clientJwt(0)).toBe("refused-jwt");
+    expect(sendableJwt("refused-jwt")).toBe(false);
+
+    // Disabled: invalidating (like the 30s refetch) sends nothing.
+    await act(() => client.invalidateQueries({ queryKey: ["GetUser"] }));
+    expect(mocks.getUser).toHaveBeenCalledTimes(1);
+
+    // A login gives a new token, which is sent.
+    mocks.getUser.mockResolvedValueOnce({ id: "u", enabled: true });
+    act(() => mocks.tokens!.set("fresh-jwt"));
+    await waitFor(() => expect(result.current.data).toBeTruthy());
+    expect(mocks.getUser).toHaveBeenCalledTimes(2);
+    expect(clientJwt(1)).toBe("fresh-jwt");
+  });
+
+  it("sends the token again after a failure which isn't auth", async () => {
+    mocks.tokens = fakeLoginTokens("unlucky-jwt");
+    mocks.getUser.mockRejectedValueOnce({ status: 500, result: {} });
+    const { wrapper } = queryWrapper();
+    const { result } = renderHook(() => useUser(), { wrapper });
+    await waitFor(() => expect(result.current.error).toBeTruthy());
+    expect(sendableJwt("unlucky-jwt")).toBe(true);
+  });
+});
+
+describe("useRead", () => {
+  it("stops reading once signed out in another tab", async () => {
+    mocks.read.mockResolvedValue({ title: "Cicada" });
+    const { client, wrapper } = queryWrapper();
+    const { result } = renderHook(() => useRead("GetCoreInfo", {}), {
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.data).toBeTruthy());
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+
+    act(() => mocks.tokens!.set(""));
+    await act(() => client.invalidateQueries({ queryKey: ["GetCoreInfo"] }));
+    expect(mocks.read).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("useResetOnUserChange", () => {
+  function cache(client: QueryClient) {
+    client.setQueryData(["GetSecretData", { id: "s" }], { data: "plain" });
+    client
+      .getMutationCache()
+      .build(client, { mutationKey: ["UpdateSecretData"] });
+  }
+
+  it("drops the cached data and writes when the user signs out", () => {
+    const { client, wrapper } = queryWrapper();
+    cache(client);
+    renderHook(() => useResetOnUserChange(), { wrapper });
+    // Another tab signs the user out.
+    act(() => mocks.tokens!.set(""));
+    expect(client.getQueryData(["GetSecretData", { id: "s" }])).toBeUndefined();
+    expect(client.getMutationCache().getAll()).toEqual([]);
+  });
+
+  it("drops them for another account, not for the same user's new token", () => {
+    const { client, wrapper } = queryWrapper();
+    cache(client);
+    renderHook(() => useResetOnUserChange(), { wrapper });
+    act(() => mocks.tokens!.set("renewed-jwt"));
+    expect(client.getQueryData(["GetSecretData", { id: "s" }])).toEqual({
+      data: "plain",
+    });
+    act(() => mocks.tokens!.set("other-jwt", "other-user"));
+    expect(client.getQueryData(["GetSecretData", { id: "s" }])).toBeUndefined();
+  });
+
+  it("keeps the cache on the first sign in", () => {
+    mocks.tokens = fakeLoginTokens("");
+    const { client, wrapper } = queryWrapper();
+    client.setQueryData(["GetLoginOptions"], { local: true });
+    renderHook(() => useResetOnUserChange(), { wrapper });
+    act(() => mocks.tokens!.set("first-jwt"));
+    expect(client.getQueryData(["GetLoginOptions"])).toEqual({ local: true });
   });
 });

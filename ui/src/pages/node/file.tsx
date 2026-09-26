@@ -1,6 +1,12 @@
 import FilesystemSourceLink from "@/components/filesystem-source-link";
 import { syncFailing } from "@/lib/filesystem";
-import { useInvalidate, useRead, useSetTitle, useWrite } from "@/lib/hooks";
+import {
+  requestErrorMessage,
+  useInvalidate,
+  useRead,
+  useSetTitle,
+  useWrite,
+} from "@/lib/hooks";
 import {
   Alert,
   Badge,
@@ -123,12 +129,9 @@ export default function FilePage({
     },
     { enabled: interpolated && !!node && node.data !== null, retry: false },
   );
-  const interpolatedErrorMessage = (() => {
-    if (!interpolatedError) return undefined;
-    return (
-      interpolatedError as { result?: { error?: string; trace?: string[] } }
-    ).result;
-  })();
+  const interpolatedErrorMessage = interpolatedError
+    ? requestErrorMessage(interpolatedError, "Failed to interpolate the file.")
+    : undefined;
 
   const missingKey = useRead("ListEncryptionKeys", { limit: 0 }).data?.find(
     (key) =>
@@ -329,9 +332,7 @@ export default function FilePage({
             {interpolated && interpolatedErrorMessage && (
               <Alert color="red">
                 <Text style={{ whiteSpace: "pre-wrap" }}>
-                  {interpolatedErrorMessage.error}:{" "}
-                  {interpolatedErrorMessage.trace &&
-                    interpolatedErrorMessage.trace.join(" | ")}
+                  {interpolatedErrorMessage}
                 </Text>
                 <Text c="dimmed" size="sm">
                   Check the selected environments. Showing the raw contents

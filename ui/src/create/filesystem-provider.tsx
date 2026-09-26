@@ -1,5 +1,14 @@
 import { useShiftKeyListener } from "mogh_ui";
-import { useInvalidate, useWrite } from "@/lib/hooks";
+import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
+import {
+  hostFileOption,
+  hostPathDescription,
+  localEndpointError,
+} from "@/lib/host-paths";
+import {
+  MAX_POLL_INTERVAL_SECS,
+  pollIntervalError,
+} from "@/lib/filesystem-provider";
 import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/lib/kind-modules";
 import type { CredentialSource } from "@/lib/kind-modules";
 import ResourceSelector from "@/components/resource-selector";
@@ -100,6 +109,9 @@ function CreateFilesystemProviderForm({
   setDraft: (draft: CreateFilesystemProviderValues) => void;
 }) {
   const inv = useInvalidate();
+  // A token file or a local path endpoint (both on the Core host)
+  // take a super admin.
+  const superAdmin = useUser().data?.super_admin ?? false;
   const { mutate: createFilesystemProvider, isPending } = useWrite(
     "CreateFilesystemProvider",
     {
@@ -123,7 +135,11 @@ function CreateFilesystemProviderForm({
     validate: {
       name: (name) => (name.length ? null : "Name cannot be empty"),
       endpoint: (endpoint) =>
-        endpoint.trim().length ? null : "Endpoint cannot be empty",
+        endpoint.trim().length
+          ? localEndpointError(endpoint, superAdmin)
+          : "Endpoint cannot be empty",
+      poll_interval_secs: (poll_interval_secs) =>
+        pollIntervalError(poll_interval_secs),
       credential: (credential, values) =>
         values.credential_source === "Database" && !credential
           ? "Credential is required"
@@ -133,6 +149,9 @@ function CreateFilesystemProviderForm({
           ? "Credential file path is required"
           : null,
     },
+    // Shown as typed: a local path endpoint (super admin only) or an
+    // out of range interval otherwise only greys out the submit.
+    validateInputOnChange: ["endpoint", "poll_interval_secs"],
     // The plaintext credential never reaches localStorage.
     onValuesChange: (values) => setDraft({ ...values, credential: "" }),
   });
@@ -142,6 +161,9 @@ function CreateFilesystemProviderForm({
     setDraft(EMPTY_DRAFT);
     setCredentialSource(EMPTY_DRAFT.credential_source);
   };
+  // A restored draft may still pick the file source: its input
+  // stays hidden, and the form cannot be submitted.
+  const fileBlocked = credentialSource === "File" && !superAdmin;
 
   return (
     <Stack
@@ -202,15 +224,21 @@ function CreateFilesystemProviderForm({
         {...form.getInputProps("endpoint")}
         withAsterisk
         label="Endpoint"
-        description="The base https URL of the git host. Filesystems name their repository (appended to this URL) on their own page."
+        description={`The base https URL of the git host. Filesystems name their repository (appended to this URL) on their own page.${
+          superAdmin
+            ? ""
+            : " Only a super admin can use a local path on the Core host instead."
+        }`}
         placeholder="https://github.com"
         key={form.key("endpoint")}
       />
       <NumberInput
         {...form.getInputProps("poll_interval_secs")}
         label="Poll Interval (seconds)"
-        description="How often the sourced filesystems sync from their repositories. 0 syncs only on manual Refresh."
+        description="How often the sourced filesystems sync from their repositories. 0 syncs only on manual Refresh. At most 3153600000 (100 years)."
         min={0}
+        max={MAX_POLL_INTERVAL_SECS}
+        allowDecimal={false}
         key={form.key("poll_interval_secs")}
       />
       <Select
@@ -225,12 +253,15 @@ function CreateFilesystemProviderForm({
           }
         }}
         label="Credential Storage"
-        description={FS_CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource]}
+        description={hostPathDescription(
+          FS_CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource],
+          superAdmin,
+        )}
         key={form.key("credential_source")}
         data={[
           { value: "None", label: "None (Public Repository)" },
           { value: "Database", label: "Encrypted on Database" },
-          { value: "File", label: "File on Core Host" },
+          hostFileOption("File on Core Host", superAdmin),
         ]}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
@@ -254,7 +285,7 @@ function CreateFilesystemProviderForm({
           />
         </>
       )}
-      {credentialSource === "File" && (
+      {credentialSource === "File" && !fileBlocked && (
         <TextInput
           {...form.getInputProps("token_path")}
           withAsterisk
@@ -267,7 +298,7 @@ function CreateFilesystemProviderForm({
         leftSection={<Plus size="1rem" />}
         type="submit"
         loading={isPending}
-        disabled={!form.isValid()}
+        disabled={!form.isValid() || fileBlocked}
       >
         Create Filesystem Provider
       </Button>

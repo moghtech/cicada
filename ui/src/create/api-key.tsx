@@ -42,6 +42,9 @@ export default function CreateApiKey() {
   );
 }
 
+/** The longest api key name the server takes. */
+const MAX_API_KEY_NAME_LENGTH = 200;
+
 const EXPIRES_OPTIONS = [
   "90 days",
   "180 days",
@@ -74,8 +77,14 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
       expires: "90 days",
       cidr_whitelist: [],
     },
+    // The server refuses an empty name, or one over 200 characters.
     validate: {
-      name: (name) => (name.length ? null : "Name cannot be empty"),
+      name: (name) =>
+        !name.trim().length
+          ? "Name cannot be empty"
+          : name.length > MAX_API_KEY_NAME_LENGTH
+            ? `Name can be at most ${MAX_API_KEY_NAME_LENGTH} characters`
+            : null,
     },
   });
 
@@ -125,6 +134,7 @@ function CreateApiKeyForm({ close }: { close: () => void }) {
     >
       <TextInput
         {...form.getInputProps("name")}
+        withAsterisk
         autoFocus
         label="Name"
         placeholder="Enter name"

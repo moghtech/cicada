@@ -10,8 +10,8 @@ const mocks = vi.hoisted(() => ({
 
 // The app entry (mounts the app and imports its styles).
 vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
-vi.mock("mogh_auth_client", () => ({
-  LOGIN_TOKENS: { jwt: () => "test-jwt" },
+vi.mock("mogh_auth_client", async () => ({
+  LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("cicada_client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("cicada_client")>();

@@ -91,9 +91,8 @@ export default function SecretsTable({
         {...tableSortProps}
         selectOptions={{
           ...selectOptions,
-          // Despite the name, this is tanstack's `enableRowSelection`:
-          // only rows the user can write (delete) are selectable.
-          disableRow: (row) => canWrite(row.original.environment),
+          // Only rows the user can write (delete) are selectable.
+          canSelectRow: (row) => canWrite(row.original.environment),
         }}
         columns={[
           {

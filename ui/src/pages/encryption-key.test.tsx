@@ -12,8 +12,8 @@ const mocks = vi.hoisted(() => ({
 
 // The app entry (mounts the app and imports its styles).
 vi.mock("@/main", () => ({ CICADA_BASE_URL: "http://cicada.test" }));
-vi.mock("mogh_auth_client", () => ({
-  LOGIN_TOKENS: { jwt: () => "test-jwt" },
+vi.mock("mogh_auth_client", async () => ({
+  LOGIN_TOKENS: (await import("@/test/login-tokens")).fakeLoginTokens(),
 }));
 vi.mock("cicada_client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("cicada_client")>();
@@ -142,6 +142,11 @@ function serve(
   key: Types.EncryptionKeyEntity,
   usage: Types.GetEncryptionKeyUsageResponse,
   other: Types.EncryptionKeyEntity = OTHER_KEY,
+  /** The listed keys and providers (the app key's chain). */
+  lists: {
+    keys?: Types.EncryptionKeyEntity[];
+    providers?: Types.KeyProviderRecord[];
+  } = {},
 ) {
   mocks.read.mockImplementation(async (type, params) => {
     const id = (params as { id?: string }).id;
@@ -155,6 +160,10 @@ function serve(
         return usage;
       case "GetKeyProvider":
         return PROVIDER;
+      case "ListEncryptionKeys":
+        return lists.keys ?? [key, other];
+      case "ListKeyProviders":
+        return lists.providers ?? [PROVIDER];
       default:
         throw new Error(`unexpected read ${type}`);
     }
@@ -424,5 +433,91 @@ describe("EncryptionKeyPage uninitialize", () => {
     renderKey();
     await deleteButton();
     expect(await uninitializeButton()).toBeEnabled();
+  });
+});
+
+describe("EncryptionKeyPage Disk key file", () => {
+  /** A Disk key: its file is a path on the Core host. */
+  const DISK_KEY: Types.EncryptionKeyEntity = {
+    ...KEY,
+    kind: Types.EncryptionKeyKind.Disk,
+    path: "/var/lib/cicada/disk.key",
+  };
+
+  it("leaves the key file path to super admins", async () => {
+    serve(DISK_KEY, emptyUsage());
+    renderKey();
+    // The delete button shows once the (admin) user is in.
+    await deleteButton();
+    expect(
+      await screen.findByDisplayValue("/var/lib/cicada/disk.key"),
+    ).toBeDisabled();
+    expect(
+      screen.getByText(/Only a super admin can set a Disk key's file/),
+    ).toBeInTheDocument();
+  });
+
+  it("lets a super admin move the key file", async () => {
+    mocks.superAdmin.value = true;
+    serve(DISK_KEY, emptyUsage());
+    renderKey();
+    await deleteButton();
+    const path = await screen.findByDisplayValue("/var/lib/cicada/disk.key");
+    await waitFor(() => expect(path).toBeEnabled());
+    expect(
+      screen.queryByText(/Only a super admin can set a Disk key's file/),
+    ).not.toBeInTheDocument();
+  });
+});
+
+describe("EncryptionKeyPage key provider move", () => {
+  const LOCKED =
+    /The app secrets \(TOTP, login provider client secrets\) load through this key: only a super admin can move it\./;
+  /** An External key on PROVIDER which loads by itself. */
+  const EXTERNAL_KEY = { ...CHAINED_KEY, self_loading: true };
+
+  it("leaves moving the app key to super admins", async () => {
+    serve({ ...EXTERNAL_KEY, app: true }, emptyUsage());
+    renderKey();
+    expect(await screen.findByText(LOCKED)).toBeInTheDocument();
+  });
+
+  it("leaves moving a key the app key loads through to super admins", async () => {
+    // app -> provider kp0 -> bootstrap key k1 (this key).
+    const appKey = {
+      ...EXTERNAL_KEY,
+      id: "app",
+      name: "app-key",
+      app: true,
+      provider: "kp0",
+    };
+    serve(EXTERNAL_KEY, emptyUsage(), OTHER_KEY, {
+      keys: [appKey, EXTERNAL_KEY],
+      providers: [{ ...PROVIDER, id: "kp0", encryption_key: "k1" }, PROVIDER],
+    });
+    renderKey();
+    expect(await screen.findByText(LOCKED)).toBeInTheDocument();
+  });
+
+  it("lets an admin move any other key", async () => {
+    serve(EXTERNAL_KEY, emptyUsage());
+    renderKey();
+    await screen.findByText(/Move key initialization to another/);
+    await waitFor(() =>
+      expect(mocks.read).toHaveBeenCalledWith(
+        "ListKeyProviders",
+        expect.anything(),
+      ),
+    );
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
+  });
+
+  it("lets a super admin move the app key", async () => {
+    mocks.superAdmin.value = true;
+    serve({ ...EXTERNAL_KEY, app: true }, emptyUsage());
+    renderKey();
+    await appKeySwitch();
+    await waitFor(async () => expect(await appKeySwitch()).toBeEnabled());
+    expect(screen.queryByText(LOCKED)).not.toBeInTheDocument();
   });
 });

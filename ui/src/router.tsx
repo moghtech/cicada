@@ -9,7 +9,13 @@ import {
   useLocation,
 } from "react-router-dom";
 import { App } from "@/app";
-import { loginTokens, useUser } from "./lib/hooks";
+import {
+  sendableJwt,
+  useJwt,
+  useResetOnUserChange,
+  useUser,
+  type RequestError,
+} from "./lib/hooks";
 import { Anchor, Center, Loader, Stack, Text } from "@mantine/core";
 import { useAuthState } from "mogh_ui";
 
@@ -41,6 +47,9 @@ const UserDisabled = lazy(() => import("@/pages/user-disabled"));
 const Archive = lazy(() => import("@/pages/archive"));
 
 export const Router = () => {
+  // Drop the signed out user's cached data (also on a sign out in
+  // another tab).
+  useResetOnUserChange();
   // Handle exchange token loop to avoid showing login flash
   const { jwt_redeem_ready, passkey_pending, totp } = useAuthState();
 
@@ -131,11 +140,13 @@ const NotFound = () => (
 
 const RequireAuth = () => {
   const { data: user, error } = useUser();
+  // Reactive: a sign out in another tab leaves at once.
+  const jwt = useJwt();
   const location = useLocation();
 
   // Transport failures are marked status 1 by the client (the
   // browser's fetch error message is not portable).
-  if ((error as { status?: number } | undefined)?.status === 1) {
+  if ((error as RequestError | null)?.status === 1) {
     // Will just show the spinner without navigate to login,
     // which won't help because its not a login issue.
     return (
@@ -145,11 +156,16 @@ const RequireAuth = () => {
     );
   }
 
-  if (!loginTokens().jwt() || error) {
+  // A token Core refused isn't sent again (see `useUser`).
+  if (!sendableJwt(jwt) || error) {
     if (location.pathname === "/") {
       return <Navigate to="/login" replace />;
     }
-    const backto = encodeURIComponent(location.pathname + location.search);
+    // Whole, fragment included, like mogh_ui keeps it through the
+    // external login and second factor.
+    const backto = encodeURIComponent(
+      location.pathname + location.search + location.hash,
+    );
     return <Navigate to={`/login?backto=${backto}`} replace />;
   }
 

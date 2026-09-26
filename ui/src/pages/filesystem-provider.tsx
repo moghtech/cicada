@@ -37,22 +37,23 @@ import {
 import ResourceSelector from "@/components/resource-selector";
 import LogsSection from "@/components/logs-table";
 import { FilesystemsTable } from "@/pages/filesystems/filesystems";
-
-/** The record plus the write-only fields UpdateFilesystemProvider
- * takes, so the Config can edit them next to the stored ones. */
-type ProviderConfig = Types.FilesystemProviderRecord & {
-  /** A new inline https token to store (never returned by the API). */
-  credential: string;
-  /** Drop the credential entirely (public repositories). */
-  clear_credential: boolean;
-};
+import { hostPathDescription } from "@/lib/host-paths";
+import {
+  planFilesystemProviderSave,
+  type FilesystemProviderConfig as ProviderConfig,
+} from "@/lib/filesystem-provider";
+import EndpointReentryNotice from "@/components/endpoint-reentry";
 
 export default function FilesystemProviderPage() {
   const { filesystemProvider: _filesystemProvider } = useParams() as {
     filesystemProvider: string;
   };
 
-  const isAdmin = useUser().data?.admin ?? false;
+  const user = useUser().data;
+  const isAdmin = user?.admin ?? false;
+  // The token file path and a local path endpoint are locations on
+  // the Core host: only a super admin sets them.
+  const superAdmin = user?.super_admin ?? false;
 
   const inv = useInvalidate();
   const nav = useNavigate();
@@ -148,51 +149,16 @@ export default function FilesystemProviderPage() {
     },
   );
 
-  /** Translate the config draft into the update requests: a new
-   * token (with its key), a new token path, or clearing the
-   * credential, only one of them. An encryption key change without
-   * a new token moves the stored token to that key, its own
-   * request. */
+  /** See [planFilesystemProviderSave]. */
   const save = async () => {
     if (!provider) return;
-    const {
-      credential,
-      encryption_key,
-      token_path,
-      clear_credential,
-      ...rest
-    } = update;
-    if ([credential, token_path, clear_credential].filter(Boolean).length > 1) {
-      notifications.show({
-        message:
-          "Set a new token, a token file path, or clear the credential, not more than one.",
-        color: "red",
-      });
-      throw new Error("Conflicting credential update");
+    const plan = planFilesystemProviderSave(provider, update, superAdmin);
+    if (plan.error) {
+      notifications.show({ message: plan.error, color: "red" });
+      throw new Error(plan.error);
     }
-    const moveKey =
-      !credential &&
-      !token_path &&
-      !clear_credential &&
-      provider.credential_set &&
-      encryption_key !== undefined;
-    if (
-      Object.keys(rest).length ||
-      credential ||
-      token_path ||
-      clear_credential
-    ) {
-      await updateProvider({
-        id: provider.id,
-        ...rest,
-        ...(credential ? { credential, encryption_key } : {}),
-        ...(token_path ? { token_path } : {}),
-        ...(clear_credential ? { clear_credential } : {}),
-      });
-    }
-    if (moveKey) {
-      await updateProviderEncryptionKey({ id: provider.id, encryption_key });
-    }
+    if (plan.update) await updateProvider(plan.update);
+    if (plan.moveKey) await updateProviderEncryptionKey(plan.moveKey);
     setUpdate({});
   };
 
@@ -286,6 +252,7 @@ export default function FilesystemProviderPage() {
             update={update}
             setUpdate={setUpdate}
             disabled={!isAdmin || archived}
+            superAdmin={superAdmin}
             onSave={save}
           />
 
@@ -302,12 +269,16 @@ function ProviderConfig({
   update,
   setUpdate,
   disabled,
+  superAdmin,
   onSave,
 }: {
   provider: Types.FilesystemProviderRecord;
   update: Partial<ProviderConfig>;
   setUpdate: React.Dispatch<React.SetStateAction<Partial<ProviderConfig>>>;
   disabled: boolean;
+  /** Only a super admin sets the token file path or a local path
+   * endpoint. */
+  superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
   const original: ProviderConfig = {
@@ -315,7 +286,12 @@ function ProviderConfig({
     token_path: provider.token_path ?? "",
     credential: "",
     clear_credential: false,
+    resend_credential_files: false,
   };
+  // An endpoint change needs the credential again: the notice says
+  // so, and resending the stored token path greys out the rest.
+  const { reentry } = planFilesystemProviderSave(provider, update, superAdmin);
+  const resend = reentry.required && !!update.resend_credential_files;
   // The credential inputs are exclusive: setting one greys the
   // others out.
   const clearing = !!update.clear_credential;
@@ -328,6 +304,7 @@ function ProviderConfig({
       setUpdate={setUpdate}
       onSave={onSave}
       disabled={disabled}
+      secretKeys={["credential"]}
       groups={{
         "": [
           {
@@ -336,8 +313,11 @@ function ProviderConfig({
               endpoint: {
                 label: "Endpoint",
                 placeholder: "https://github.com",
-                description:
-                  "The base https URL of the git host. Filesystems name their repository (appended to this URL) on their own page.",
+                description: `The base https URL of the git host. Filesystems name their repository (appended to this URL) on their own page.${
+                  superAdmin
+                    ? ""
+                    : " Only a super admin can use a local path on the Core host instead."
+                }`,
               },
             },
           },
@@ -346,6 +326,27 @@ function ProviderConfig({
             description:
               "The https token is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, point the provider at a token file on the Core host, or clear the credential for public repositories. Setting one clears the others.",
             fields: {
+              resend_credential_files: (_, set) => (
+                <EndpointReentryNotice
+                  reentry={reentry}
+                  credential="https token"
+                  storedFiles={
+                    !provider.credential_set && !!provider.token_path
+                  }
+                  superAdmin={superAdmin}
+                  resend={resend}
+                  onResend={(resend_credential_files) =>
+                    set({ resend_credential_files })
+                  }
+                  resendDisabled={
+                    disabled ||
+                    clearing ||
+                    !!update.credential ||
+                    !!update.token_path
+                  }
+                  hint="Or clear the credential, if the repositories there are public."
+                />
+              ),
               encryption_key: (_, set) => (
                 <ConfigItem
                   label="Encryption Key"
@@ -363,7 +364,9 @@ function ProviderConfig({
                       undefined
                     }
                     onSelect={(encryption_key) => set({ encryption_key })}
-                    disabled={disabled || clearing || !!update.token_path}
+                    disabled={
+                      disabled || clearing || !!update.token_path || resend
+                    }
                     targetProps={{ w: { base: "100%", sm: 400 } }}
                   />
                 </ConfigItem>
@@ -377,7 +380,9 @@ function ProviderConfig({
                     value={update.credential ?? ""}
                     onChange={(e) => set({ credential: e.currentTarget.value })}
                     placeholder="github_pat_..."
-                    disabled={disabled || clearing || !!update.token_path}
+                    disabled={
+                      disabled || clearing || !!update.token_path || resend
+                    }
                     w={{ base: "100%", sm: 400 }}
                   />
                 </ConfigItem>
@@ -385,17 +390,20 @@ function ProviderConfig({
               token_path: {
                 label: "Token File Path",
                 placeholder: "/path/to/token",
-                description:
+                description: hostPathDescription(
                   "Read the token from this file on the Core host instead of the database.",
+                  superAdmin,
+                ),
                 type: "string",
-                disabled: clearing || !!update.credential,
+                disabled:
+                  clearing || !!update.credential || !superAdmin || resend,
               },
               clear_credential: {
                 label: "Clear Credential",
                 description:
                   "Drop the stored token and the token file path: the repositories are public.",
                 hidden: !provider.credential_set && !provider.token_path,
-                disabled: !!update.credential || !!update.token_path,
+                disabled: !!update.credential || !!update.token_path || resend,
               },
             },
           },
@@ -405,7 +413,7 @@ function ProviderConfig({
               poll_interval_secs: {
                 label: "Poll Interval (seconds)",
                 description:
-                  "How often the sourced filesystems sync from their repositories. 0 syncs only on manual Refresh.",
+                  "How often the sourced filesystems sync from their repositories. 0 syncs only on manual Refresh. At most 3153600000 (100 years).",
               },
             },
           },

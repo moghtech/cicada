@@ -6,7 +6,7 @@ The browser UI for [Cicada](https://mogh.tech/cicada) Core — a React + [Mantin
 
 ```sh
 npm install   # install dependencies (links ../client/ts via file:)
-npm run dev   # dev server on http://localhost:5173, proxied to Core
+npm run dev   # dev server on http://localhost:3220, calling Core at VITE_CICADA_HOST (CORS: docsite/docs/ecosystem/development.md)
 npm run build # typecheck + production build to dist/
 ```
 

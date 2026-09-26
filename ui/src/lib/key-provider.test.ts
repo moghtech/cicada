@@ -1,6 +1,12 @@
 import { Types } from "cicada_client";
 import { describe, expect, it } from "vitest";
-import { planKeyProviderSave } from "./key-provider";
+import { ENDPOINT_REENTRY_ERROR } from "./endpoint-reentry";
+import {
+  appKeyLoadChain,
+  KEY_PROVIDER_CREDENTIAL_CONFLICT,
+  missingPathsMessage,
+  planKeyProviderSave,
+} from "./key-provider";
 
 const provider = (
   over: Partial<Types.KeyProviderRecord> = {},
@@ -15,6 +21,9 @@ const provider = (
     ...over,
   }) as unknown as Types.KeyProviderRecord;
 
+/** Nothing refused, nothing to re-enter. */
+const NO_REENTRY = { required: false, satisfied: true };
+
 describe("planKeyProviderSave", () => {
   it("sends an emptied stored path as the api's clear", () => {
     const plan = planKeyProviderSave(provider(), {
@@ -23,7 +32,7 @@ describe("planKeyProviderSave", () => {
       certificate_key_path: "/run/cert.key",
     });
     expect(plan).toEqual({
-      conflict: false,
+      reentry: NO_REENTRY,
       update: {
         id: "keyprov-1",
         token_path: "",
@@ -39,7 +48,7 @@ describe("planKeyProviderSave", () => {
       certificate_path: "",
     });
     expect(plan).toEqual({
-      conflict: false,
+      reentry: NO_REENTRY,
       update: undefined,
       moveKey: undefined,
     });
@@ -50,18 +59,17 @@ describe("planKeyProviderSave", () => {
       provider({ certificate_path: "/run/cert.pem" }),
       { certificate_path: "" },
     );
-    expect(plan.conflict).toBe(false);
-    if (plan.conflict) return;
+    expect(plan.error).toBeUndefined();
     expect(plan.update).toEqual({ id: "keyprov-1", certificate_path: "" });
   });
 
   it("refuses inline material together with new file paths", () => {
-    expect(
-      planKeyProviderSave(provider(), {
-        credential: "secret",
-        token_path: "/run/other",
-      }),
-    ).toEqual({ conflict: true });
+    const plan = planKeyProviderSave(provider(), {
+      credential: "secret",
+      token_path: "/run/other",
+    });
+    expect(plan.error).toBe(KEY_PROVIDER_CREDENTIAL_CONFLICT);
+    expect(plan.update).toBeUndefined();
   });
 
   it("sends inline material without touching the paths", () => {
@@ -70,8 +78,7 @@ describe("planKeyProviderSave", () => {
       token_path: "",
       encryption_key: "enckey-1",
     });
-    expect(plan.conflict).toBe(false);
-    if (plan.conflict) return;
+    expect(plan.error).toBeUndefined();
     expect(plan.update).toEqual({
       id: "keyprov-1",
       credential: "secret",
@@ -87,7 +94,7 @@ describe("planKeyProviderSave", () => {
       { encryption_key: "enckey-2" },
     );
     expect(plan).toEqual({
-      conflict: false,
+      reentry: NO_REENTRY,
       update: undefined,
       moveKey: { id: "keyprov-1", encryption_key: "enckey-2" },
     });
@@ -95,8 +102,315 @@ describe("planKeyProviderSave", () => {
 
   it("sends other field changes on their own", () => {
     const plan = planKeyProviderSave(provider(), { name: "renamed" });
-    expect(plan.conflict).toBe(false);
-    if (plan.conflict) return;
+    expect(plan.error).toBeUndefined();
     expect(plan.update).toEqual({ id: "keyprov-1", name: "renamed" });
+  });
+});
+
+describe("planKeyProviderSave endpoint changes", () => {
+  const INLINE = provider({ token_path: undefined, credential_set: true });
+
+  it("refuses a new endpoint without the credential", () => {
+    const plan = planKeyProviderSave(INLINE, {
+      endpoint: "https://kms.other",
+    });
+    expect(plan.error).toBe(ENDPOINT_REENTRY_ERROR);
+    expect(plan.reentry).toEqual({ required: true, satisfied: false });
+    expect(plan.update).toBeUndefined();
+  });
+
+  it("refuses a new endpoint on a provider reading credential files", () => {
+    const plan = planKeyProviderSave(provider(), {
+      endpoint: "https://kms.other",
+    });
+    expect(plan.error).toBe(ENDPOINT_REENTRY_ERROR);
+  });
+
+  it("compares the endpoint as the server does", () => {
+    // Whitespace around the stored value, or an emptied input, is
+    // no change.
+    for (const endpoint of ["  https://kms.example ", "", "   "]) {
+      const plan = planKeyProviderSave(INLINE, { endpoint });
+      expect(plan.error).toBeUndefined();
+      expect(plan.reentry.required).toBe(false);
+    }
+  });
+
+  it("lets a provider without a credential move freely", () => {
+    const plan = planKeyProviderSave(
+      provider({ token_path: undefined, credential_set: false }),
+      { endpoint: "https://kms.other" },
+    );
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toEqual({
+      id: "keyprov-1",
+      endpoint: "https://kms.other",
+    });
+  });
+
+  it("sends only the OVH KMS parts entered with a new endpoint", () => {
+    const plan = planKeyProviderSave(INLINE, {
+      endpoint: "https://kms.other",
+      credential: "new-token",
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.reentry).toEqual({ required: true, satisfied: true });
+    // The stored certificate is cleared, not merged and sent on.
+    expect(plan.update).toEqual({
+      id: "keyprov-1",
+      endpoint: "https://kms.other",
+      credential: "new-token",
+      certificate: "",
+      certificate_key: undefined,
+      encryption_key: undefined,
+    });
+  });
+
+  it("takes a certificate alone as the OVH KMS credential", () => {
+    const plan = planKeyProviderSave(INLINE, {
+      endpoint: "https://kms.other",
+      certificate: "PEM",
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toMatchObject({ credential: "", certificate: "PEM" });
+  });
+
+  it("does not take a certificate key alone", () => {
+    const plan = planKeyProviderSave(INLINE, {
+      endpoint: "https://kms.other",
+      certificate_key: "KEY",
+    });
+    expect(plan.error).toBe(ENDPOINT_REENTRY_ERROR);
+  });
+
+  it("resends the stored credential file paths", () => {
+    const plan = planKeyProviderSave(
+      provider({
+        certificate_path: "/run/cert.pem",
+        certificate_key_path: "/run/cert.key",
+      }),
+      { endpoint: "https://kms.other", resend_credential_files: true },
+    );
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toEqual({
+      id: "keyprov-1",
+      endpoint: "https://kms.other",
+      token_path: "/run/token",
+      certificate_path: "/run/cert.pem",
+      certificate_key_path: "/run/cert.key",
+    });
+  });
+
+  it("takes new credential file paths", () => {
+    const plan = planKeyProviderSave(INLINE, {
+      endpoint: "https://kms.other",
+      token_path: "/run/new-token",
+    });
+    expect(plan.error).toBeUndefined();
+    expect(plan.update).toMatchObject({ token_path: "/run/new-token" });
+  });
+
+  describe("new file paths leaving a stored path behind", () => {
+    // Core's rule: a file re-entry sets or clears every stored path,
+    // or a path left out would still be read for the new endpoint.
+    const CERT_FILES = provider({
+      token_path: undefined,
+      certificate_path: "/a.pem",
+      certificate_key_path: "/a.key",
+    });
+
+    it("refuses a new certificate path next to the stored key path", () => {
+      const plan = planKeyProviderSave(CERT_FILES, {
+        endpoint: "https://kms.other",
+        certificate_path: "/b.pem",
+      });
+      expect(plan.reentry).toEqual({ required: true, satisfied: false });
+      expect(plan.missingPaths).toEqual(["certificate_key_path"]);
+      expect(plan.error).toBe(
+        missingPathsMessage(CERT_FILES, ["certificate_key_path"]),
+      );
+      expect(plan.error).toMatch(
+        /set or clear the Certificate Key File Path \(\/a\.key\) too/,
+      );
+      expect(plan.update).toBeUndefined();
+    });
+
+    it("refuses a new token path next to a stored certificate path", () => {
+      const both = provider({ certificate_path: "/a.pem" });
+      const plan = planKeyProviderSave(both, {
+        endpoint: "https://kms.other",
+        token_path: "/run/new-token",
+      });
+      expect(plan.missingPaths).toEqual(["certificate_path"]);
+      expect(plan.error).toMatch(/the Certificate File Path \(\/a\.pem\)/);
+    });
+
+    it("names every path left behind", () => {
+      const all = provider({
+        certificate_path: "/a.pem",
+        certificate_key_path: "/a.key",
+      });
+      const plan = planKeyProviderSave(all, {
+        endpoint: "https://kms.other",
+        token_path: "/run/new-token",
+      });
+      expect(plan.missingPaths).toEqual([
+        "certificate_path",
+        "certificate_key_path",
+      ]);
+      expect(plan.error).toMatch(
+        /the Certificate File Path \(\/a\.pem\) and the Certificate Key File Path \(\/a\.key\) too/,
+      );
+    });
+
+    it("takes the stored key path cleared", () => {
+      const plan = planKeyProviderSave(CERT_FILES, {
+        endpoint: "https://kms.other",
+        certificate_path: "/b.pem",
+        certificate_key_path: "",
+      });
+      expect(plan.error).toBeUndefined();
+      expect(plan.missingPaths).toBeUndefined();
+      expect(plan.update).toEqual({
+        id: "keyprov-1",
+        endpoint: "https://kms.other",
+        token_path: undefined,
+        certificate_path: "/b.pem",
+        certificate_key_path: "",
+      });
+    });
+
+    it("takes the stored key path set again", () => {
+      const plan = planKeyProviderSave(CERT_FILES, {
+        endpoint: "https://kms.other",
+        certificate_path: "/b.pem",
+        certificate_key_path: "/b.key",
+      });
+      expect(plan.error).toBeUndefined();
+      expect(plan.update).toMatchObject({
+        certificate_path: "/b.pem",
+        certificate_key_path: "/b.key",
+      });
+    });
+
+    it("does not take a blank path as a new one", () => {
+      // The server trims a blank path to the clear: not a re-entry.
+      const plan = planKeyProviderSave(provider(), {
+        endpoint: "https://kms.other",
+        token_path: "   ",
+      });
+      expect(plan.error).toBe(ENDPOINT_REENTRY_ERROR);
+    });
+
+    it("leaves nothing behind without an endpoint change", () => {
+      const plan = planKeyProviderSave(CERT_FILES, {
+        certificate_path: "/b.pem",
+      });
+      expect(plan.error).toBeUndefined();
+      expect(plan.missingPaths).toBeUndefined();
+      expect(plan.update).toMatchObject({ certificate_path: "/b.pem" });
+    });
+  });
+
+  it("ignores a leftover resend without an endpoint change", () => {
+    const plan = planKeyProviderSave(provider(), {
+      name: "renamed",
+      resend_credential_files: true,
+    });
+    expect(plan.update).toEqual({ id: "keyprov-1", name: "renamed" });
+  });
+
+  it("refuses resending files next to inline material", () => {
+    const plan = planKeyProviderSave(provider(), {
+      endpoint: "https://kms.other",
+      resend_credential_files: true,
+      credential: "secret",
+    });
+    expect(plan.error).toBe(KEY_PROVIDER_CREDENTIAL_CONFLICT);
+  });
+
+  it("guards a Barbican provider's Keystone auth endpoint too", () => {
+    const barbican = provider({
+      kind: Types.KeyProviderKind.Barbican,
+      token_path: undefined,
+      credential_set: true,
+      auth_endpoint: "https://keystone.example",
+    });
+    expect(
+      planKeyProviderSave(barbican, {
+        auth_endpoint: "https://keystone.other",
+      }).error,
+    ).toBe(ENDPOINT_REENTRY_ERROR);
+    const plan = planKeyProviderSave(barbican, {
+      auth_endpoint: "https://keystone.other",
+      credential: "app-secret",
+    });
+    expect(plan.error).toBeUndefined();
+    // Not OVH KMS: no certificate to clear.
+    expect(plan.update).toEqual({
+      id: "keyprov-1",
+      auth_endpoint: "https://keystone.other",
+      credential: "app-secret",
+      certificate: undefined,
+      certificate_key: undefined,
+      encryption_key: undefined,
+    });
+  });
+});
+
+describe("appKeyLoadChain", () => {
+  const key = (
+    id: string,
+    over: Partial<Types.EncryptionKeyEntity> = {},
+  ): Types.EncryptionKeyEntity =>
+    ({
+      id,
+      name: id,
+      kind: Types.EncryptionKeyKind.External,
+      ...over,
+    }) as Types.EncryptionKeyEntity;
+  const keyProvider = (id: string, encryption_key?: string) =>
+    ({ id, encryption_key }) as Types.KeyProviderRecord;
+
+  it("walks the app key through its providers' bootstrap keys", () => {
+    const chain = appKeyLoadChain(
+      [
+        key("app", { app: true, provider: "p1" }),
+        key("boot", { provider: "p2" }),
+        key("root", { kind: Types.EncryptionKeyKind.Disk }),
+        key("other", { provider: "p3" }),
+      ],
+      [
+        keyProvider("p1", "boot"),
+        keyProvider("p2", "root"),
+        keyProvider("p3", "root"),
+      ],
+    );
+    expect(chain.appKey?.id).toBe("app");
+    expect([...chain.keys]).toEqual(["app", "boot", "root"]);
+    expect([...chain.providers]).toEqual(["p1", "p2"]);
+  });
+
+  it("is empty without an app key", () => {
+    const chain = appKeyLoadChain(
+      [key("k", { provider: "p1" })],
+      [keyProvider("p1")],
+    );
+    expect(chain.appKey).toBeUndefined();
+    expect(chain.providers.size).toBe(0);
+  });
+
+  it("stops at a row the lists leave out, and on a loop", () => {
+    expect([
+      ...appKeyLoadChain(
+        [key("app", { app: true, provider: "p1" })],
+        [keyProvider("p1", "archived")],
+      ).providers,
+    ]).toEqual(["p1"]);
+    const looped = appKeyLoadChain(
+      [key("app", { app: true, provider: "p1" }), key("b", { provider: "p2" })],
+      [keyProvider("p1", "b"), keyProvider("p2", "app")],
+    );
+    expect([...looped.providers]).toEqual(["p1", "p2"]);
   });
 });

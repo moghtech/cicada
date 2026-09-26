@@ -1,5 +1,6 @@
 import { CopyButton, fmtUpperCamelcase, useShiftKeyListener } from "mogh_ui";
-import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
+import { useInvalidate, useRead, useUser, useWrite } from "@/lib/hooks";
+import { DISK_PATH_SUPER_ADMIN } from "@/lib/host-paths";
 import {
   CIPHER_OPTIONS,
   CreateEncryptionKeyValues,
@@ -121,12 +122,18 @@ function CreateEncryptionKeyForm({
     ...lockedValues(lock),
   };
   const inv = useInvalidate();
+  // A Disk key's file is a path on the Core host: only a super admin
+  // creates one.
+  const superAdmin = useUser().data?.super_admin ?? false;
   const [created, setCreated] = useState<Types.EncryptionKeyRecord | null>(
     null,
   );
   const [kind, setKind] = useState(lock ? empty.kind : draft.kind);
   const [provider, setProvider] = useState(lock?.provider ?? draft.provider);
   const external = kind === Types.EncryptionKeyKind.External;
+  // A restored draft may still pick Disk: its path input stays
+  // hidden, and the form cannot be submitted.
+  const diskBlocked = kind === Types.EncryptionKeyKind.Disk && !superAdmin;
   // The selected provider's kind picks the module (fields,
   // validators, what is sent). The selector issues the same read
   // for its label, so this is served from the query cache; a lock
@@ -289,12 +296,20 @@ function CreateEncryptionKeyForm({
             }
           }}
           label="Kind"
+          description={superAdmin ? undefined : DISK_PATH_SUPER_ADMIN}
           placeholder="Choose key kind"
           key={form.key("kind")}
-          data={Object.values(Types.EncryptionKeyKind).map((value) => ({
-            value,
-            label: fmtUpperCamelcase(value),
-          }))}
+          data={Object.values(Types.EncryptionKeyKind).map((value) => {
+            const disk = value === Types.EncryptionKeyKind.Disk;
+            return {
+              value,
+              label:
+                disk && !superAdmin
+                  ? `${fmtUpperCamelcase(value)} (super admin only)`
+                  : fmtUpperCamelcase(value),
+              disabled: disk && !superAdmin,
+            };
+          })}
           allowDeselect={false}
           comboboxProps={{ withinPortal: false }}
         />
@@ -308,7 +323,7 @@ function CreateEncryptionKeyForm({
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
       />
-      {kind === Types.EncryptionKeyKind.Disk && (
+      {kind === Types.EncryptionKeyKind.Disk && !diskBlocked && (
         <TextInput
           {...form.getInputProps("path")}
           withAsterisk
@@ -346,7 +361,7 @@ function CreateEncryptionKeyForm({
         leftSection={<Plus size="1rem" />}
         type="submit"
         loading={isPending}
-        disabled={!form.isValid()}
+        disabled={!form.isValid() || diskBlocked}
       >
         Create Encryption Key
       </Button>

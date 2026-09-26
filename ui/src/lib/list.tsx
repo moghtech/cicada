@@ -87,7 +87,7 @@ export interface PagedList<S extends string> {
   /** The selected row ids (rows of the current listing only). */
   selectedIds: string[];
   /** The `DataTable`'s `selectOptions` for rows keyed by `id`;
-   * extend it (eg. `disableRow`) by spreading. */
+   * extend it (eg. `canSelectRow`) by spreading. */
   selectOptions: {
     selectKey: (row: { id: string }) => string;
     state: SelectionState;

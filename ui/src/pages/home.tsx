@@ -127,6 +127,7 @@ function ResourceTiles({
         <>
           <Detail value={access?.enabled_users} label="enabled" />
           <Detail value={access?.api_keys} label="api keys" />
+          <Detail value={access?.signing_keys} label="signing keys" />
         </>
       ),
     },
@@ -429,15 +430,18 @@ const ACTOR_ICONS: Record<Types.ClientType, LucideIcon> = {
   Device: ICONS.Device,
   OnboardingKey: ICONS.OnboardingKey,
   RecoveryKey: ICONS.RecoveryKey,
+  System: ICONS.Core,
 };
 
 /** The actor pages. Recovery keys have none: their actor is named
- * after the device they recovered, the id is the key's. */
+ * after the device they recovered, the id is the key's. Nor does
+ * Core's own work (System). */
 const ACTOR_PATHS: Record<Types.ClientType, string | undefined> = {
   User: "/users",
   Device: "/devices",
   OnboardingKey: "/onboarding-keys",
   RecoveryKey: undefined,
+  System: undefined,
 };
 
 function ActivitySection() {

@@ -1,5 +1,5 @@
 import { useShiftKeyListener } from "mogh_ui";
-import { useInvalidate, useWrite } from "@/lib/hooks";
+import { useInvalidate, useUser, useWrite } from "@/lib/hooks";
 import {
   CreateSecretProviderValues,
   CredentialSource,
@@ -28,6 +28,7 @@ import { Types } from "cicada_client";
 import { Plus, X } from "lucide-react";
 import { useState } from "react";
 import { CREDENTIAL_SOURCE_DESCRIPTIONS } from "@/lib/kind-modules";
+import { hostFileOption, hostPathDescription } from "@/lib/host-paths";
 
 const EMPTY_DRAFT: CreateSecretProviderValues = {
   name: "",
@@ -92,6 +93,8 @@ function CreateSecretProviderForm({
   setDraft: (draft: CreateSecretProviderValues) => void;
 }) {
   const inv = useInvalidate();
+  // A credential file on the Core host takes a super admin.
+  const superAdmin = useUser().data?.super_admin ?? false;
   const { mutate: createSecretProvider, isPending } = useWrite(
     "CreateSecretProvider",
     {
@@ -143,6 +146,9 @@ function CreateSecretProviderForm({
   };
 
   const KindModule = KIND_MODULES[kind];
+  // A restored draft may still pick the file source: its input
+  // stays hidden, and the form cannot be submitted.
+  const fileBlocked = credentialSource === "File" && !superAdmin;
 
   return (
     <Stack
@@ -230,11 +236,14 @@ function CreateSecretProviderForm({
           }
         }}
         label="Credential Storage"
-        description={CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource]}
+        description={hostPathDescription(
+          CREDENTIAL_SOURCE_DESCRIPTIONS[credentialSource],
+          superAdmin,
+        )}
         key={form.key("credential_source")}
         data={[
           { value: "Database", label: "Encrypted on Database" },
-          { value: "File", label: "File on Core Host" },
+          hostFileOption("File on Core Host", superAdmin),
         ]}
         allowDeselect={false}
         comboboxProps={{ withinPortal: false }}
@@ -258,26 +267,29 @@ function CreateSecretProviderForm({
           />
         </>
       ) : (
-        <TextInput
-          {...form.getInputProps("token_path")}
-          withAsterisk
-          label={KindModule.labels.tokenPath}
-          placeholder={KindModule.labels.tokenPathPlaceholder}
-          key={form.key("token_path")}
-        />
+        !fileBlocked && (
+          <TextInput
+            {...form.getInputProps("token_path")}
+            withAsterisk
+            label={KindModule.labels.tokenPath}
+            placeholder={KindModule.labels.tokenPathPlaceholder}
+            key={form.key("token_path")}
+          />
+        )
       )}
       <NumberInput
         {...form.getInputProps("cache_ttl_secs")}
         label="Cache TTL (seconds)"
         description="How long values fetched by the provider's mappings are served from the Core memory cache"
         min={0}
+        max={Number.MAX_SAFE_INTEGER}
         key={form.key("cache_ttl_secs")}
       />
       <Button
         leftSection={<Plus size="1rem" />}
         type="submit"
         loading={isPending}
-        disabled={!form.isValid()}
+        disabled={!form.isValid() || fileBlocked}
       >
         Create Secret Provider
       </Button>

@@ -24,6 +24,12 @@ import {
 } from "mogh_ui";
 import { useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
+import { hostPathDescription } from "@/lib/host-paths";
+import {
+  planSecretProviderSave,
+  type SecretProviderConfig as ProviderConfig,
+} from "@/lib/secret-provider";
+import EndpointReentryNotice from "@/components/endpoint-reentry";
 import ConfirmDelete from "@/components/confirm-delete";
 import {
   ArchiveStatusRow,
@@ -34,19 +40,16 @@ import ResourceSelector from "@/components/resource-selector";
 import LogsSection from "@/components/logs-table";
 import SecretMappingsTable from "@/pages/environments/mappings";
 
-/** The record plus the write-only fields UpdateSecretProvider
- * takes, so the Config can edit them next to the stored ones. */
-type ProviderConfig = Types.SecretProviderRecord & {
-  /** A new inline credential to store (never returned by the API). */
-  credential: string;
-};
-
 export default function SecretProviderPage() {
   const { secretProvider: _secretProvider } = useParams() as {
     secretProvider: string;
   };
 
-  const isAdmin = useUser().data?.admin ?? false;
+  const user = useUser().data;
+  const isAdmin = user?.admin ?? false;
+  // The credential file path is a path on the Core host: only a
+  // super admin sets it.
+  const superAdmin = user?.super_admin ?? false;
 
   const inv = useInvalidate();
   const nav = useNavigate();
@@ -140,37 +143,16 @@ export default function SecretProviderPage() {
     },
   );
 
-  /** Translate the config draft into the update requests: a new
-   * credential (with its key) or a new token path, never both. An
-   * encryption key change without a new credential moves the
-   * stored credential to that key, its own request. */
+  /** See [planSecretProviderSave]. */
   const save = async () => {
     if (!provider) return;
-    const { credential, encryption_key, token_path, ...rest } = update;
-    if (credential && token_path) {
-      notifications.show({
-        message:
-          "Set either a new credential or a credential file path, not both.",
-        color: "red",
-      });
-      throw new Error("Conflicting credential update");
+    const plan = planSecretProviderSave(provider, update);
+    if (plan.error) {
+      notifications.show({ message: plan.error, color: "red" });
+      throw new Error(plan.error);
     }
-    const moveKey =
-      !credential &&
-      !token_path &&
-      provider.credential_set &&
-      encryption_key !== undefined;
-    if (Object.keys(rest).length || credential || token_path) {
-      await updateProvider({
-        id: provider.id,
-        ...rest,
-        ...(credential ? { credential, encryption_key } : {}),
-        ...(token_path ? { token_path } : {}),
-      });
-    }
-    if (moveKey) {
-      await updateProviderEncryptionKey({ id: provider.id, encryption_key });
-    }
+    if (plan.update) await updateProvider(plan.update);
+    if (plan.moveKey) await updateProviderEncryptionKey(plan.moveKey);
     setUpdate({});
   };
 
@@ -259,6 +241,7 @@ export default function SecretProviderPage() {
             update={update}
             setUpdate={setUpdate}
             disabled={!isAdmin || archived}
+            superAdmin={superAdmin}
             onSave={save}
           />
 
@@ -276,12 +259,15 @@ function ProviderConfig({
   update,
   setUpdate,
   disabled,
+  superAdmin,
   onSave,
 }: {
   provider: Types.SecretProviderRecord;
   update: Partial<ProviderConfig>;
   setUpdate: React.Dispatch<React.SetStateAction<Partial<ProviderConfig>>>;
   disabled: boolean;
+  /** Only a super admin sets the credential file path. */
+  superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
   const vault = provider.kind === Types.SecretProviderKind.Vault;
@@ -293,7 +279,12 @@ function ProviderConfig({
     credential_id: provider.credential_id ?? "",
     token_path: provider.token_path ?? "",
     credential: "",
+    resend_credential_files: false,
   };
+  // An endpoint change needs the credential again: the notice says
+  // so, and the resend switch greys out the other inputs.
+  const { reentry } = planSecretProviderSave(provider, update);
+  const resend = reentry.required && !!update.resend_credential_files;
   return (
     <Config
       title="Config"
@@ -303,6 +294,7 @@ function ProviderConfig({
       setUpdate={setUpdate}
       onSave={onSave}
       disabled={disabled}
+      secretKeys={["credential"]}
       groups={{
         "": [
           {
@@ -335,6 +327,23 @@ function ProviderConfig({
             description:
               "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other.",
             fields: {
+              resend_credential_files: (_, set) => (
+                <EndpointReentryNotice
+                  reentry={reentry}
+                  credential={labels.credential}
+                  storedFiles={
+                    !provider.credential_set && !!provider.token_path
+                  }
+                  superAdmin={superAdmin}
+                  resend={resend}
+                  onResend={(resend_credential_files) =>
+                    set({ resend_credential_files })
+                  }
+                  resendDisabled={
+                    disabled || !!update.credential || !!update.token_path
+                  }
+                />
+              ),
               encryption_key: (_, set) =>
                 update.credential || provider.credential_set ? (
                   <ConfigItem
@@ -353,7 +362,7 @@ function ProviderConfig({
                         undefined
                       }
                       onSelect={(encryption_key) => set({ encryption_key })}
-                      disabled={disabled || !!update.token_path}
+                      disabled={disabled || !!update.token_path || resend}
                       targetProps={{ w: { base: "100%", sm: 400 } }}
                     />
                   </ConfigItem>
@@ -367,7 +376,7 @@ function ProviderConfig({
                     value={update.credential ?? ""}
                     onChange={(e) => set({ credential: e.currentTarget.value })}
                     placeholder={labels.credentialPlaceholder}
-                    disabled={disabled}
+                    disabled={disabled || resend}
                     w={{ base: "100%", sm: 400 }}
                   />
                 </ConfigItem>
@@ -375,9 +384,12 @@ function ProviderConfig({
               token_path: {
                 label: labels.tokenPath,
                 placeholder: labels.tokenPathPlaceholder,
-                description:
+                description: hostPathDescription(
                   "Read the credential from this file on the Core host instead of the database.",
+                  superAdmin,
+                ),
                 type: "string",
+                disabled: !superAdmin || resend,
               },
             },
           },

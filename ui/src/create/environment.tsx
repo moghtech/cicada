@@ -1,7 +1,8 @@
+import InlineCode from "@/components/inline-code";
 import ResourceSelector from "@/components/resource-selector";
 import { validateEnvironmentName } from "@/lib/environment";
 import { useInvalidate, useRead, useWrite } from "@/lib/hooks";
-import { Button, Code, Popover, Stack, TextInput } from "@mantine/core";
+import { Button, Popover, Stack, TextInput } from "@mantine/core";
 import { useForm } from "@mantine/form";
 import { useDisclosure } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -99,7 +100,7 @@ function CreateEnvironmentForm({ close }: { close: () => void }) {
         description={
           <>
             The name is one path segment; the environment lives at{" "}
-            <Code>{location}</Code>.
+            <InlineCode>{location}</InlineCode>.
           </>
         }
         key={form.key("name")}

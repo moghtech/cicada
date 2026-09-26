@@ -13,7 +13,7 @@ import {
   type ReadResponses,
   type WriteResponses,
 } from "cicada_client";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useDebouncedValue } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
 
@@ -30,22 +30,105 @@ export function loginTokens() {
   return tokens;
 }
 
-export function cicada_client() {
+/** A client sending `jwt`, by default this tab's current token. */
+export function cicada_client(jwt = loginTokens().jwt()) {
   return CicadaClient(CICADA_BASE_URL, {
     type: "jwt",
-    params: { jwt: loginTokens().jwt() },
+    params: { jwt },
   });
+}
+
+/**
+ * This tab's session token, `""` when signed out. Re-renders on
+ * every change of the login tokens, in this tab or in another one:
+ * the tokens are shared by the tabs, and a sign out in another tab
+ * signs this tab out too.
+ */
+export function useJwt() {
+  const tokens = loginTokens();
+  return useSyncExternalStore(tokens.subscribe, tokens.jwt);
+}
+
+/** The signed in users, this tab's current one first. Re-renders
+ * on sign ins / outs, in this tab or in another one. */
+export function useAccounts() {
+  const tokens = loginTokens();
+  // `accounts()` gives a new array per call, which can't be a
+  // `useSyncExternalStore` snapshot: its content can.
+  const snapshot = useSyncExternalStore(tokens.subscribe, () =>
+    JSON.stringify(tokens.accounts()),
+  );
+  return useMemo(
+    () => JSON.parse(snapshot) as MoghAuth.LoginToken[],
+    [snapshot],
+  );
+}
+
+/** The user id of this tab's current token, if signed in. */
+function useCurrentUserId() {
+  const tokens = loginTokens();
+  return useSyncExternalStore(tokens.subscribe, () => {
+    const jwt = tokens.jwt();
+    return jwt
+      ? tokens.accounts().find((account) => account.jwt === jwt)?.user_id
+      : undefined;
+  });
+}
+
+/**
+ * Drops the cached queries (and the variables of past writes) when
+ * this tab's user changes: signed out, here or in another tab, or
+ * another account. They hold the user's data, decrypted secrets
+ * included, which must neither outlive the session nor show for
+ * the next user until the refetch. Call it once, at the top of the
+ * app (inside the query client provider).
+ */
+export function useResetOnUserChange() {
+  const qc = useQueryClient();
+  const userId = useCurrentUserId();
+  const previous = useRef(userId);
+  useEffect(() => {
+    if (previous.current === userId) return;
+    const signedIn = previous.current !== undefined;
+    previous.current = userId;
+    // Nothing is cached for a user while signed out.
+    if (!signedIn) return;
+    qc.getMutationCache().clear();
+    // Refetches what is still mounted, with the new token.
+    qc.resetQueries();
+  }, [qc, userId]);
+}
+
+// The token `GetUser` was refused with (401 / 403). Every request
+// which fails auth counts against Core's per ip auth rate limit,
+// which logging in shares, so a refused token isn't sent again
+// (mogh_ui does the same for its auth queries). A new token (a
+// login, another account) is.
+let rejectedJwt: string | undefined;
+
+/** Whether there is a token, and Core hasn't refused it yet. */
+export function sendableJwt(jwt: string): boolean {
+  return !!jwt && jwt !== rejectedJwt;
 }
 
 export function useUser() {
   const userReset = useUserReset();
-  const hasJwt = !!loginTokens().jwt();
+  const jwt = useJwt();
 
   const query = useQuery({
     queryKey: ["GetUser"],
-    queryFn: () => cicada_client().getUser(),
+    queryFn: async () => {
+      const jwt = loginTokens().jwt();
+      try {
+        return await cicada_client(jwt).getUser();
+      } catch (e) {
+        const status = (e as RequestError | undefined)?.status;
+        if (status === 401 || status === 403) rejectedJwt = jwt;
+        throw e;
+      }
+    },
     refetchInterval: 30_000,
-    enabled: hasJwt,
+    enabled: sendableJwt(jwt),
   });
 
   useEffect(() => {
@@ -87,14 +170,14 @@ export function useRead<
     "queryFn" | "queryKey"
   >,
 >(type: T, params: P, config?: C) {
-  const hasJwt = !!loginTokens().jwt();
+  const jwt = useJwt();
   return useQuery({
     queryKey: [type, params],
     queryFn: () => cicada_client().read<T, R>(type, params),
     ...config,
     // Composed after the spread so a caller's `enabled` cannot
     // clobber the JWT gate.
-    enabled: hasJwt && (config?.enabled ?? true),
+    enabled: sendableJwt(jwt) && (config?.enabled ?? true),
   });
 }
 
@@ -109,6 +192,12 @@ export function useInvalidate() {
 }
 
 //
+
+/**
+ * A failed request, as the clients reject: the http status (`1`
+ * when Core wasn't reached) and the error body `{ error, trace }`.
+ */
+export type RequestError = Partial<MoghAuth.RequestError>;
 
 export function useWrite<
   T extends Types.WriteRequest["type"],
@@ -125,12 +214,7 @@ export function useWrite<
     ...config,
     // Composed after the spread so a caller's `onError` extends
     // (not clobbers) the notification.
-    onError: (
-      e: { result?: { error?: string; trace?: string[] } },
-      v,
-      r,
-      c,
-    ) => {
+    onError: (e: RequestError, v, r, c) => {
       notifyWriteError(type, e);
       config?.onError && config.onError(e, v, r, c);
     },
@@ -173,12 +257,7 @@ export function useWriteAny<
     mutationFn: ({ type, params }: Types.WriteRequest) =>
       cicada_client().write(type, params),
     ...config,
-    onError: (
-      e: { result?: { error?: string; trace?: string[] } },
-      v,
-      r,
-      c,
-    ) => {
+    onError: (e: RequestError, v, r, c) => {
       notifyWriteError(v.type, e);
       config?.onError && config.onError(e, v, r, c);
     },
@@ -204,11 +283,43 @@ export function useWriteAny<
  * being unreachable). `fallback` stands in for a missing error.
  */
 export function requestErrorMessage(e: unknown, fallback: string): string {
-  const result = (
-    e as { result?: { error?: string; trace?: string[] } } | undefined
-  )?.result;
-  const error = result?.error || fallback;
-  return [error, ...errorTrace(error, result?.trace)].join(" | ");
+  const { error = fallback, trace } = requestErrorBody(e);
+  return [error, ...errorTrace(error, trace)].join(" | ");
+}
+
+/**
+ * The error body of a failed request, kept to its declared shape:
+ * `error` only when a non empty string, `trace` only its non empty
+ * strings. Core always answers so, and the Cicada client now
+ * normalizes a foreign body (a proxy's or gateway's, eg.
+ * `{ "error": { "code": 403 } }`) into that shape too, like the auth
+ * client does; this stays as a guard, since a body rendered raw
+ * would crash the page or the notification showing it.
+ */
+export function requestErrorBody(e: unknown): {
+  error?: string;
+  trace: string[];
+} {
+  const result: unknown = (e as { result?: unknown } | null | undefined)
+    ?.result;
+  if (!result || typeof result !== "object") return { trace: [] };
+  const { error, trace } = result as { error?: unknown; trace?: unknown };
+  return {
+    error: typeof error === "string" && error ? error : undefined,
+    trace: Array.isArray(trace)
+      ? trace.filter(
+          (entry): entry is string => typeof entry === "string" && !!entry,
+        )
+      : [],
+  };
+}
+
+/** The message of a request refused as FORBIDDEN (403), for a page
+ * to keep showing why; `undefined` for any other failure. */
+export function forbiddenMessage(e: unknown): string | undefined {
+  return (e as RequestError | undefined)?.status === 403
+    ? requestErrorMessage(e, "Forbidden.")
+    : undefined;
 }
 
 /**
@@ -222,22 +333,15 @@ export function errorTrace(error: string, trace?: string[]): string[] {
 }
 
 /** The failure notification of a write request. */
-function notifyWriteError(
-  type: WriteType,
-  e: { result?: { error?: string; trace?: string[] } },
-) {
+function notifyWriteError(type: WriteType, e: RequestError) {
   console.log("Write error:", e);
-  const msg = e.result?.error || "Unknown error. See console.";
-  const detail = errorTrace(msg, e.result?.trace)
+  const { error = "Unknown error. See console.", trace } = requestErrorBody(e);
+  const message = [error, ...errorTrace(error, trace)]
     .map((msg) => msg[0].toUpperCase() + msg.slice(1))
     .join(" | ");
-  let msg_log = msg[0].toUpperCase() + msg.slice(1) + " | ";
-  if (detail) {
-    msg_log += detail + " | ";
-  }
   notifications.show({
     title: `Write request ${type} failed`,
-    message: `${msg_log}See console for details`,
+    message: `${message} | See console for details`,
     color: "red",
   });
 }

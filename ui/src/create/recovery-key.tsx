@@ -1,8 +1,8 @@
+import InlineCode from "@/components/inline-code";
 import { useInvalidate, useWrite } from "@/lib/hooks";
 import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
 import {
   Button,
-  Code,
   Group,
   Modal,
   Select,
@@ -94,8 +94,8 @@ function CreateRecoveryKeyForm({
           <CopyButton content={privateKey} />
         </Group>
         <Text c="dimmed" fz="sm">
-          Set it as <Code>CICADA_RECOVERY_KEY</Code> on the device's Periphery
-          and restart it. It works once.
+          Set it as <InlineCode>CICADA_RECOVERY_KEY</InlineCode> on the device's
+          Periphery and restart it. It works once.
         </Text>
         <Button
           leftSection={<CircleCheckBig size="1rem" />}

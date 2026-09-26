@@ -262,6 +262,7 @@ function Config({
               label="Position"
               description="The mapping's place in the environment's fallback chain: lower positions resolve first."
               min={0}
+              max={Number.MAX_SAFE_INTEGER}
               value={position}
               onChange={(value) =>
                 setEdit({ ...edit, position: Number(value) || 0 })

@@ -17,6 +17,8 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
+import { DISK_PATH_SUPER_ADMIN, hostPathDescription } from "@/lib/host-paths";
+import { appKeyLoadChain } from "@/lib/key-provider";
 import { Alert, Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { useLocalStorage } from "@mantine/hooks";
 import { notifications } from "@mantine/notifications";
@@ -50,8 +52,9 @@ export default function EncryptionKeyPage() {
 
   const user = useUser().data;
   const isAdmin = user?.admin ?? false;
-  // Only super admins choose or move the app key: the secrets
-  // under it decide who can log in.
+  // Only super admins choose or move the app key (the secrets
+  // under it decide who can log in), and set a Disk key's file (a
+  // path on the Core host).
   const superAdmin = user?.super_admin ?? false;
 
   const inv = useInvalidate();
@@ -158,8 +161,33 @@ export default function EncryptionKeyPage() {
   const unrotatedApp = Number(encryptionKey?.unrotated_app_secrets ?? 0);
   // Uninitializing the app key takes a super admin: it leaves TOTP
   // (recovery codes aside) and every stored login provider unusable
-  // for everyone until it loads again.
-  const uninitLocked = !!encryptionKey?.app && !superAdmin;
+  // for everyone until it loads again. So does a key a login
+  // provider's client secret still rests under (and a key either
+  // loads through, which only the server knows: it answers 403).
+  const holdsClientSecrets = (usage?.login_providers.length ?? 0) > 0;
+  const uninitLocked =
+    (!!encryptionKey?.app || holdsClientSecrets) && !superAdmin;
+  // Moving an External key onto another provider takes a super
+  // admin too when the app secrets load through the key: the app
+  // key, a key holding client secrets, or a key on the app key's
+  // load chain (the holders' chains only the server knows: 403).
+  const walkChain = isAdmin && !superAdmin && external;
+  const { data: allKeys } = useRead(
+    "ListEncryptionKeys",
+    { limit: 0 },
+    { enabled: walkChain },
+  );
+  const { data: allProviders } = useRead(
+    "ListKeyProviders",
+    { limit: 0 },
+    { enabled: walkChain },
+  );
+  const providerLocked =
+    !superAdmin &&
+    (uninitLocked ||
+      (walkChain &&
+        !!encryptionKey &&
+        appKeyLoadChain(allKeys, allProviders).keys.has(encryptionKey.id)));
 
   return (
     <PageGuard
@@ -281,7 +309,9 @@ export default function EncryptionKeyPage() {
                 encryptionKey.initialized &&
                 uninitLocked && (
                   <Text size="sm" c="dimmed">
-                    This is the app key: uninitializing it takes a super admin.
+                    {encryptionKey.app
+                      ? "This is the app key: uninitializing it takes a super admin."
+                      : "Login provider client secrets rest under this key: uninitializing it takes a super admin."}
                   </Text>
                 )}
               <EncryptionKeyKindInfo
@@ -328,6 +358,7 @@ export default function EncryptionKeyPage() {
             setUpdate={setUpdate}
             disabled={!isAdmin || archived}
             superAdmin={superAdmin}
+            providerLocked={providerLocked}
             onSave={() =>
               updateEncryptionKey({ id: encryptionKey.id, ...update })
             }
@@ -356,18 +387,23 @@ function EncryptionKeyConfig({
   setUpdate,
   disabled,
   superAdmin,
+  providerLocked,
   onSave,
 }: {
   encryptionKey: Types.EncryptionKeyEntity;
   /** The current provider's kind (External keys), once loaded:
    * the server only moves a key between providers of one kind. */
   providerKind: Types.KeyProviderKind | undefined;
+  /** The app secrets load through the key: only a super admin
+   * moves it onto another provider. */
+  providerLocked: boolean;
   update: Partial<Types.EncryptionKeyEntity>;
   setUpdate: React.Dispatch<
     React.SetStateAction<Partial<Types.EncryptionKeyEntity>>
   >;
   disabled: boolean;
-  /** Only a super admin changes the app flag. */
+  /** Only a super admin changes the app flag or a Disk key's file
+   * path. */
   superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
@@ -434,10 +470,14 @@ function EncryptionKeyConfig({
               path: {
                 label: "Key File",
                 placeholder: "/path/to/key",
-                description:
-                  "Path to the key file on the Core host's local disk.",
+                description: hostPathDescription(
+                  "Path to the key file on the Core host's local disk. It must already hold this key.",
+                  superAdmin,
+                  DISK_PATH_SUPER_ADMIN,
+                ),
                 type: "string",
                 hidden: !disk,
+                disabled: !superAdmin,
               },
             },
           },
@@ -450,11 +490,15 @@ function EncryptionKeyConfig({
                 external ? (
                   <ConfigItem
                     label="Key Provider"
-                    description={
+                    description={`${
                       providerLabel
                         ? `Move key initialization to another ${providerLabel} provider's credentials.`
                         : "Move key initialization to another provider of the same kind's credentials."
-                    }
+                    }${
+                      providerLocked
+                        ? " The app secrets (TOTP, login provider client secrets) load through this key: only a super admin can move it."
+                        : ""
+                    }`}
                   >
                     <ResourceSelector
                       type="KeyProvider"
@@ -464,7 +508,7 @@ function EncryptionKeyConfig({
                       emptyText={`No ${providerLabel} providers.`}
                       // Unfiltered until the current provider's
                       // kind is known.
-                      disabled={disabled || !providerKind}
+                      disabled={disabled || !providerKind || providerLocked}
                       targetProps={{ w: { base: "100%", sm: 400 } }}
                     />
                   </ConfigItem>

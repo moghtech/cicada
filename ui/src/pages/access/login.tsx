@@ -14,7 +14,9 @@ import { useRead } from "@/lib/hooks";
 export default function LoginPage() {
   return (
     <>
-      <SuperAdminOnly what="login providers">
+      {/* The auth api's listings (and Cicada's ListLoginProviders /
+          ListTrustedIssuers behind their pages) are super admin only. */}
+      <SuperAdminOnly what="login providers and trusted issuers">
         <LoginProvidersTable
           link={(id) => `/login-providers/${id}`}
           withBorder

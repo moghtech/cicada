@@ -112,7 +112,7 @@ export default function UserPage() {
                 ? "This is the user of a workload identity rule. Workloads whose platform token matches the rule act as it through short lived tokens, it has no login of its own." +
                   (user.enabled
                     ? ""
-                    : " It is disabled: the rule's workloads have no API access.")
+                    : " It is disabled, as its rule or trusted issuer is: the rule's workloads have no API access, and the tokens they were issued are refused.")
                 : user.enabled
                   ? "The login methods and two factor enrollment of this user. Users manage these on their profile page."
                   : "This user is disabled: they cannot log in and have no API access."
@@ -206,10 +206,13 @@ export default function UserPage() {
                   labelHidden: true,
                   fields: {
                     enabled: {
-                      description:
-                        "Disabled users cannot log in and have no API access." +
-                        (isSelf ? " You cannot disable yourself." : ""),
-                      disabled: isSelf,
+                      // Core refuses it for a workload user: the next
+                      // save of its issuer would set it back.
+                      description: user.workload
+                        ? "A workload user is enabled and disabled with its workload identity rule and trusted issuer. Disable the rule to stop its workloads."
+                        : "Disabled users cannot log in and have no API access." +
+                          (isSelf ? " You cannot disable yourself." : ""),
+                      disabled: isSelf || !!user.workload,
                     },
                   },
                 },

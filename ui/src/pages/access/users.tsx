@@ -64,8 +64,16 @@ export default function UsersPage() {
   // Memoized on the (debounced) query result: search keystrokes
   // re-render the page, but the table only re-renders when its
   // rows or selection change.
-  const Table = useMemo(
-    () => (
+  const Table = useMemo(() => {
+    // The server side rules, mirrored so the switches read as they
+    // behave (as on the user page): users cannot disable or demote
+    // themselves, only a super admin changes admin flags or edits
+    // a super admin at all, and the groups, admin flag and enabled
+    // state of a workload user are its rule's.
+    const isSelf = (user: Types.UserListItem) => user.id === client?.id;
+    const locked = (user: Types.UserListItem) =>
+      user.super_admin && !client?.super_admin && !isSelf(user);
+    return (
       <DataTable
         tableKey="users-table-v2"
         data={data ?? []}
@@ -99,6 +107,11 @@ export default function UsersPage() {
                 onCheckedChange={(enabled) =>
                   updateUser({ id: row.original.id, enabled })
                 }
+                disabled={
+                  isSelf(row.original) ||
+                  locked(row.original) ||
+                  !!row.original.workload
+                }
                 redDisabled={false}
               />
             ),
@@ -115,6 +128,11 @@ export default function UsersPage() {
                 checked={row.original.admin}
                 onCheckedChange={(admin) =>
                   updateUser({ id: row.original.id, admin })
+                }
+                disabled={
+                  !client?.super_admin ||
+                  isSelf(row.original) ||
+                  !!row.original.workload
                 }
                 redDisabled={false}
               />
@@ -137,7 +155,11 @@ export default function UsersPage() {
                 onCheckedChange={(super_admin) =>
                   updateUser({ id: row.original.id, super_admin })
                 }
-                disabled={!client?.super_admin}
+                disabled={
+                  !client?.super_admin ||
+                  isSelf(row.original) ||
+                  !!row.original.workload
+                }
                 redDisabled={false}
               />
             ),
@@ -152,6 +174,7 @@ export default function UsersPage() {
                   updateUser({ id: row.original.id, groups })
                 }
                 onClick={(e) => e.stopPropagation()}
+                disabled={locked(row.original) || !!row.original.workload}
               />
             ),
           },
@@ -167,15 +190,15 @@ export default function UsersPage() {
                   updateUser({ id: row.original.id, cidr_whitelist })
                 }
                 onClick={(e) => e.stopPropagation()}
+                disabled={locked(row.original)}
               />
             ),
           },
           ...timestampColumns<Types.UserListItem>(Types.UserSortBy),
         ]}
       />
-    ),
-    [data, selectOptions, client?.super_admin, tableSortProps],
-  );
+    );
+  }, [data, selectOptions, client?.id, client?.super_admin, tableSortProps]);
   return (
     <>
       <Group>

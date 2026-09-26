@@ -24,7 +24,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import IdMultiSelector from "@/components/id-multi-selector";
 import { TablePagination } from "@/components/pagination";
-import { useRead, useUser } from "@/lib/hooks";
+import { requestErrorBody, useRead, useUser } from "@/lib/hooks";
 import { useListPage } from "@/lib/list";
 import { ICONS } from "@/lib/icons";
 
@@ -42,15 +42,23 @@ const ACTOR_ICONS: Record<Types.ClientType, typeof ICONS.User> = {
   Device: ICONS.Device,
   OnboardingKey: ICONS.OnboardingKey,
   RecoveryKey: ICONS.RecoveryKey,
+  System: ICONS.Core,
 };
 
-/** What kind of client an actor is, for display. */
+/** What kind of client an actor is, for display. System is Core's
+ * own work outside any request (the startup sync of the workload
+ * users), never a client. */
 export const ACTOR_LABELS: Record<Types.ClientType, string> = {
   User: "User",
   Device: "Device",
   OnboardingKey: "Onboarding key",
   RecoveryKey: "Recovery key",
+  System: "Core",
 };
+
+/** The System actor's tooltip, in place of a client id. */
+const SYSTEM_ACTOR_LABEL =
+  "Core's own work outside any request (the startup sync of the workload users)";
 
 const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   Filesystem: ICONS.Filesystem,
@@ -71,6 +79,7 @@ const TARGET_ICONS: Record<Types.LogTargetKind, typeof ICONS.User> = {
   OnboardingKey: ICONS.OnboardingKey,
   RecoveryKey: ICONS.RecoveryKey,
   ApiKey: ICONS.Access,
+  SigningKey: ICONS.SigningKey,
 };
 
 /** Where a target links: the resource's own page. Targets without
@@ -127,10 +136,11 @@ function targetLink(target: Types.LogTarget): string | undefined {
       return id ? `/login-providers/${id}` : "/access?tab=login";
     case Types.LogTargetKind.TrustedIssuer:
       return id ? `/trusted-issuers/${id}` : "/access?tab=login";
-    // Api keys only appear on their owner's profile, and recovery
-    // keys have no page of their own (the target is named after
-    // their device).
+    // Api and signing keys only appear on their owner's profile,
+    // and recovery keys have no page of their own (the target is
+    // named after their device).
     case Types.LogTargetKind.ApiKey:
+    case Types.LogTargetKind.SigningKey:
     case Types.LogTargetKind.RecoveryKey:
       return undefined;
   }
@@ -186,7 +196,8 @@ function EnvironmentBadges({
 
 /** Where an actor links: the user / device / onboarding key page.
  * A recovery key has no page (its actor is named after the device
- * it recovered, the id is the key's), so it doesn't link. */
+ * it recovered, the id is the key's), so it doesn't link, nor does
+ * Core's own work (System). */
 function actorLink(actor: Types.LogActor): string | undefined {
   switch (actor.kind) {
     case Types.ClientType.User:
@@ -196,6 +207,7 @@ function actorLink(actor: Types.LogActor): string | undefined {
     case Types.ClientType.OnboardingKey:
       return `/onboarding-keys/${actor.id}`;
     case Types.ClientType.RecoveryKey:
+    case Types.ClientType.System:
       return undefined;
   }
 }
@@ -520,7 +532,11 @@ export function LogsTable({
                     const link = actorLink(row.original.actor);
                     return (
                       <Tooltip
-                        label={`${ACTOR_LABELS[kind]} (${id})`}
+                        label={
+                          kind === Types.ClientType.System
+                            ? SYSTEM_ACTOR_LABEL
+                            : `${ACTOR_LABELS[kind]} (${id})`
+                        }
                         openDelay={500}
                       >
                         <Group
@@ -548,11 +564,20 @@ export function LogsTable({
             id: "ip",
             header: "IP",
             accessorKey: "ip",
-            cell: ({ row }) => (
-              <Text ff="monospace" fz="sm">
-                {row.original.ip}
-              </Text>
-            ),
+            cell: ({ row }) =>
+              // Core's own work has no client: its rows carry
+              // 0.0.0.0, which no request can.
+              row.original.actor.kind === Types.ClientType.System ? (
+                <Tooltip label={SYSTEM_ACTOR_LABEL} openDelay={500}>
+                  <Text ff="monospace" fz="sm" c="dimmed">
+                    -
+                  </Text>
+                </Tooltip>
+              ) : (
+                <Text ff="monospace" fz="sm">
+                  {row.original.ip}
+                </Text>
+              ),
           },
           {
             id: "status",
@@ -672,8 +697,7 @@ export function LogsTable({
       {error ? (
         <Text c="red" fz="sm">
           {/* A 400 says why, eg. a malformed ip filter entry. */}
-          {(error as { result?: { error?: string } }).result?.error ??
-            "Failed to load logs."}
+          {requestErrorBody(error).error ?? "Failed to load logs."}
         </Text>
       ) : null}
       {Table}

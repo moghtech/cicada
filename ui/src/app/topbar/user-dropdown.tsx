@@ -20,12 +20,16 @@ import {
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { MoghAuth } from "cicada_client";
-import { loginTokens, useRead, useUser, useUserInvalidate } from "@/lib/hooks";
+import {
+  loginTokens,
+  useAccounts,
+  useRead,
+  useUser,
+  useUserInvalidate,
+} from "@/lib/hooks";
 import { hexColorByIntention } from "mogh_ui";
 
 export default function UserDropdown() {
-  const [_, setRerender] = useState(false);
-  const rerender = () => setRerender((r) => !r);
   const [viewLogout, setViewLogout] = useState(false);
   const [open, _setOpen] = useState(false);
   const setOpen = (open: boolean) => {
@@ -37,7 +41,8 @@ export default function UserDropdown() {
   const user = useUser().data;
   const avatar = undefined;
   const userInvalidate = useUserInvalidate();
-  const accounts = loginTokens().accounts();
+  // Kept up to date with sign ins / outs in any tab.
+  const accounts = useAccounts();
   const nav = useNavigate();
   return (
     <Menu offset={13} opened={open} onChange={setOpen}>
@@ -89,7 +94,6 @@ export default function UserDropdown() {
               login={login}
               current_id={user?.id}
               setOpen={setOpen}
-              rerender={rerender}
               viewLogout={viewLogout}
             />
           ))}
@@ -104,7 +108,7 @@ export default function UserDropdown() {
               onClick={() => {
                 setOpen(false);
                 nav(
-                  `/login?${new URLSearchParams({ backto: `${location.pathname}${location.search}` })}`,
+                  `/login?${new URLSearchParams({ backto: `${location.pathname}${location.search}${location.hash}` })}`,
                 );
               }}
             >
@@ -158,13 +162,11 @@ function Account({
   login,
   current_id: currentId,
   setOpen,
-  rerender,
   viewLogout,
 }: {
   login: MoghAuth.Types.JwtResponse;
   current_id?: string;
   setOpen: (open: boolean) => void;
-  rerender: () => void;
   viewLogout: boolean;
 }) {
   const userId = useMemo(
@@ -219,11 +221,11 @@ function Account({
         <ActionIcon
           color="red"
           onClick={() => {
+            // Another account leaves the list on its own
+            // (`useAccounts`).
             loginTokens().remove(userId);
             if (selected) {
               location.reload();
-            } else {
-              rerender();
             }
           }}
         >

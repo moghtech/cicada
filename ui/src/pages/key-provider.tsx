@@ -8,8 +8,13 @@ import {
   useWrite,
 } from "@/lib/hooks";
 import { ICONS } from "@/lib/icons";
-import { planKeyProviderSave, type ProviderConfig } from "@/lib/key-provider";
-import { Button, PasswordInput, Stack, Textarea } from "@mantine/core";
+import { hostPathDescription } from "@/lib/host-paths";
+import {
+  appKeyLoadChain,
+  planKeyProviderSave,
+  type ProviderConfig,
+} from "@/lib/key-provider";
+import { Alert, Button, PasswordInput, Stack, Textarea } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
 import { Types } from "cicada_client";
 import {
@@ -21,7 +26,7 @@ import {
   PageGuard,
   Section,
 } from "mogh_ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import ConfirmDelete from "@/components/confirm-delete";
 import {
@@ -31,17 +36,20 @@ import {
 } from "@/components/record-details";
 import ResourceSelector from "@/components/resource-selector";
 import LogsSection from "@/components/logs-table";
+import EndpointReentryNotice from "@/components/endpoint-reentry";
 import { EncryptionKeysTable } from "@/pages/encryption/keys";
-
-/** The record plus the write-only fields UpdateKeyProvider takes,
- * so the Config can edit them next to the stored ones. */
+import { forbiddenMessage } from "@/lib/hooks";
 
 export default function KeyProviderPage() {
   const { keyProvider: _keyProvider } = useParams() as {
     keyProvider: string;
   };
 
-  const isAdmin = useUser().data?.admin ?? false;
+  const user = useUser().data;
+  const isAdmin = user?.admin ?? false;
+  // The credential file paths are paths on the Core host: only a
+  // super admin sets them.
+  const superAdmin = user?.super_admin ?? false;
 
   const inv = useInvalidate();
   const nav = useNavigate();
@@ -66,10 +74,46 @@ export default function KeyProviderPage() {
   // may hold a credential, which must not land in localStorage.
   const [update, setUpdate] = useState<Partial<ProviderConfig>>({});
 
+  // Only a super admin changes the connection or credential of a
+  // provider the app secrets (TOTP, login provider client secrets)
+  // load through. The app key's chain shows in the lists; the rest
+  // (keys a client secret still rests under, archived rows) only
+  // in the server's 403, kept here to say so until the page reloads.
+  const walkChain = isAdmin && !superAdmin;
+  const { data: allKeys } = useRead(
+    "ListEncryptionKeys",
+    { limit: 0 },
+    { enabled: walkChain },
+  );
+  const { data: allProviders } = useRead(
+    "ListKeyProviders",
+    { limit: 0 },
+    { enabled: walkChain },
+  );
+  const chain = appKeyLoadChain(allKeys, allProviders);
+  const guardedBy =
+    walkChain && provider && chain.providers.has(provider.id)
+      ? chain.appKey?.name
+      : undefined;
+  const [forbidden, setForbidden] = useState<string>();
+  useEffect(() => setForbidden(undefined), [_keyProvider]);
+  const superAdminOnly = guardedBy
+    ? `The app key '${guardedBy}' loads through this provider: only a super admin can change its connection or credential, or move its credential to another bootstrap key. Renaming and testing it stay any admin's.`
+    : forbidden;
+  /** A 403 on the connection / credential: say why, drop the draft
+   * (it cannot be saved) and lock the config. */
+  const onForbidden = (e: unknown) => {
+    const message = forbiddenMessage(e);
+    if (!message) return;
+    setForbidden(message);
+    setUpdate({});
+  };
+
   const invalidate = () =>
     inv(["ListKeyProviders"], ["GetKeyProvider"], ["ListEncryptionKeys"]);
 
   const { mutateAsync: updateProvider } = useWrite("UpdateKeyProvider", {
+    onError: onForbidden,
     onSuccess: () => {
       invalidate();
       inv(["GetEncryptionKeyUsage"]);
@@ -83,6 +127,7 @@ export default function KeyProviderPage() {
   const { mutateAsync: updateProviderEncryptionKey } = useWrite(
     "UpdateKeyProviderEncryptionKey",
     {
+      onError: onForbidden,
       onSuccess: () => {
         invalidate();
         inv(["GetEncryptionKeyUsage"]);
@@ -138,13 +183,9 @@ export default function KeyProviderPage() {
   const save = async () => {
     if (!provider) return;
     const plan = planKeyProviderSave(provider, update);
-    if (plan.conflict) {
-      notifications.show({
-        message:
-          "Set either a new inline credential or credential file paths, not both.",
-        color: "red",
-      });
-      throw new Error("Conflicting credential update");
+    if (plan.error) {
+      notifications.show({ message: plan.error, color: "red" });
+      throw new Error(plan.error);
     }
     if (plan.update) await updateProvider(plan.update);
     if (plan.moveKey) await updateProviderEncryptionKey(plan.moveKey);
@@ -199,6 +240,11 @@ export default function KeyProviderPage() {
             description={kindDescription(provider.kind)}
           >
             <Stack gap="xs">
+              {isAdmin && !archived && superAdminOnly && (
+                <Alert color="yellow" title="Super admin only">
+                  {superAdminOnly}
+                </Alert>
+              )}
               <ArchiveStatusRow
                 archived={archived}
                 isAdmin={isAdmin}
@@ -244,7 +290,8 @@ export default function KeyProviderPage() {
             provider={provider}
             update={update}
             setUpdate={setUpdate}
-            disabled={!isAdmin || archived}
+            disabled={!isAdmin || archived || !!superAdminOnly}
+            superAdmin={superAdmin}
             onSave={save}
           />
 
@@ -262,12 +309,15 @@ function ProviderConfig({
   update,
   setUpdate,
   disabled,
+  superAdmin,
   onSave,
 }: {
   provider: Types.KeyProviderRecord;
   update: Partial<ProviderConfig>;
   setUpdate: React.Dispatch<React.SetStateAction<Partial<ProviderConfig>>>;
   disabled: boolean;
+  /** Only a super admin sets the credential file paths. */
+  superAdmin: boolean;
   onSave: () => Promise<unknown>;
 }) {
   const kind = provider.kind;
@@ -285,7 +335,14 @@ function ProviderConfig({
     credential: "",
     certificate: "",
     certificate_key: "",
+    resend_credential_files: false,
   };
+  // An endpoint change needs the credential again: the notice says
+  // so (and which stored file paths new ones leave behind), and
+  // resending the stored file paths counts as files below.
+  const plan = planKeyProviderSave(provider, update);
+  const { reentry } = plan;
+  const resend = reentry.required && !!update.resend_credential_files;
   // The inline and file credential inputs are exclusive: typing
   // into one side greys the other out.
   const inline = !!(
@@ -296,7 +353,8 @@ function ProviderConfig({
   const files = !!(
     update.token_path ||
     update.certificate_path ||
-    update.certificate_key_path
+    update.certificate_key_path ||
+    resend
   );
   const pem = (
     key: "certificate" | "certificate_key",
@@ -327,6 +385,7 @@ function ProviderConfig({
       setUpdate={setUpdate}
       onSave={onSave}
       disabled={disabled}
+      secretKeys={["credential", "certificate", "certificate_key"]}
       groups={{
         "": [
           {
@@ -359,6 +418,44 @@ function ProviderConfig({
               ? "The credential is write-only: it is never returned by the API. Store a bearer token and / or an mTLS certificate encrypted on the database, or point the provider at files on the Core host. Setting one side clears the other."
               : "The credential is write-only: it is never returned by the API. Set a new one to store it encrypted on the database, or point the provider at a file on the Core host. Setting one clears the other.",
             fields: {
+              resend_credential_files: (_, set) => (
+                <EndpointReentryNotice
+                  reentry={reentry}
+                  credential={
+                    ovh
+                      ? "bearer token and / or certificate"
+                      : labels.credential
+                  }
+                  storedFiles={
+                    !provider.credential_set &&
+                    !!(
+                      provider.token_path ||
+                      provider.certificate_path ||
+                      provider.certificate_key_path
+                    )
+                  }
+                  superAdmin={superAdmin}
+                  resend={resend}
+                  onResend={(resend_credential_files) =>
+                    set({ resend_credential_files })
+                  }
+                  resendDisabled={
+                    disabled ||
+                    inline ||
+                    !!(
+                      update.token_path ||
+                      update.certificate_path ||
+                      update.certificate_key_path
+                    )
+                  }
+                  hint={plan.missingPaths ? plan.error : undefined}
+                  note={
+                    ovh && !resend
+                      ? "The new endpoint gets only the parts entered below: a stored token or certificate left empty is dropped, not sent on."
+                      : undefined
+                  }
+                />
+              ),
               encryption_key: (_, set) =>
                 inline || provider.credential_set ? (
                   <ConfigItem
@@ -419,29 +516,35 @@ function ProviderConfig({
               token_path: {
                 label: labels.tokenPath,
                 placeholder: labels.tokenPathPlaceholder,
-                description:
+                description: hostPathDescription(
                   "Read the credential from this file on the Core host instead of the database.",
+                  superAdmin,
+                ),
                 type: "string",
-                disabled: inline,
+                disabled: inline || !superAdmin || resend,
               },
               certificate_path: {
                 label: "Certificate File Path",
                 placeholder: "Path to certificate PEM on the Core host",
-                description:
+                description: hostPathDescription(
                   "The mTLS access certificate PEM on the Core host. May include the private key.",
+                  superAdmin,
+                ),
                 type: "string",
                 hidden: !ovh,
-                disabled: inline,
+                disabled: inline || !superAdmin || resend,
               },
               certificate_key_path: {
                 label: "Certificate Key File Path",
                 placeholder:
                   "Path to private key PEM, if not combined into certificate",
-                description:
+                description: hostPathDescription(
                   "The private key PEM for the certificate on the Core host.",
+                  superAdmin,
+                ),
                 type: "string",
                 hidden: !ovh,
-                disabled: inline,
+                disabled: inline || !superAdmin || resend,
               },
             },
           },

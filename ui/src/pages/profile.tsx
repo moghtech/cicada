@@ -24,6 +24,7 @@ import {
   useManageAuth,
 } from "mogh_ui";
 import ApiKeyTable from "@/pages/profile/api-keys";
+import SigningKeyTable from "@/pages/profile/signing-keys";
 
 export default function ProfilePage() {
   useSetTitle("Profile");
@@ -147,6 +148,15 @@ function ProfileInner({ user }: { user: Types.UserEntity }) {
 
       <Fieldset legend={<Text size="lg">API Keys</Text>}>
         <ApiKeyTable />
+      </Fieldset>
+
+      <Fieldset legend={<Text size="lg">Signing Keys</Text>}>
+        <Text c="dimmed" size="sm" mb="md">
+          Key pairs which sign each request (Terraform, the Rust client): Core
+          keeps the public key, and the private key never leaves your machine
+          after creation. Like api keys, they act as you.
+        </Text>
+        <SigningKeyTable />
       </Fieldset>
     </Page>
   );

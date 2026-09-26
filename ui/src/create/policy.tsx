@@ -192,7 +192,7 @@ function CreatePolicyForm({
         type="Environment"
         {...form.getInputProps("environments")}
         label="Environments"
-        description="Select secret environments which groups can interpolate. A grant brings what an environment inherits from its ancestors, never its child environments."
+        description="Select secret environments whose secrets the groups can read, values included (secret reads, env file exports, Vault API reads, interpolation). A grant brings what an environment inherits from its ancestors, never its child environments."
         placeholder={
           draft.all_environments ? "All environments" : "Select environments"
         }

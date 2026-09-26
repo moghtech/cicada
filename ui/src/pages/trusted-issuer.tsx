@@ -25,8 +25,11 @@ export default function TrustedIssuer() {
  * issuer by (`issuer_…`, the log targets link with it), which its
  * record translates. */
 function IssuerPage({ id }: { id: string }) {
-  // Admin only, like the page: never requested for anyone else.
+  // Admin only: the page is super admin only, so never requested
+  // for anyone else.
   const { data: groups } = useRead("ListGroups", { limit: 0 });
+  // Super admin only, like the page (and ListLoginProviders): the
+  // records carry the issuers' configuration.
   const { data: records } = useRead("ListTrustedIssuers", {});
   const record = records?.find(
     (record) => record.id === id || record.issuer_id === id,

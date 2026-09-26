@@ -39,6 +39,8 @@ import {
   LifeBuoy,
   LogIn,
   Fingerprint,
+  Signature,
+  Cpu,
 } from "lucide-react";
 
 export const ICONS = {
@@ -50,6 +52,10 @@ export const ICONS = {
   Device: Server,
   OnboardingKey: KeyRound,
   RecoveryKey: LifeBuoy,
+  SigningKey: Signature,
+  /** Core itself, the audit actor of its own work (the startup
+   * sync of the workload users). */
+  Core: Cpu,
   Policy: FileLock,
   Filesystem: HardDrive,
   Archive,

@@ -217,6 +217,7 @@ function CreateSecretMappingForm({
         label="Position"
         description="The mapping's place in the environment's fallback chain: lower positions resolve first."
         min={0}
+        max={Number.MAX_SAFE_INTEGER}
         key={form.key("position")}
       />
       <ResourceSelector

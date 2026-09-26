@@ -138,7 +138,7 @@ export default function PolicyPage() {
                     environments: (environments, set) => (
                       <ConfigItem
                         label="Environments"
-                        description="The specific environments the groups can interpolate. A granted environment brings what it inherits from its ancestors, but not its child environments: grant each child to be read, or use All Environments."
+                        description="The specific environments the groups can read secrets in, values included (secret reads, env file exports, Vault API reads, interpolation). A granted environment brings what it inherits from its ancestors, but not its child environments: grant each child to be read, or use All Environments."
                       >
                         <IdMultiSelector
                           type="Environment"
@@ -157,7 +157,7 @@ export default function PolicyPage() {
                     secret_write: {
                       label: "Environment Write",
                       description:
-                        "Let the groups create, update and delete secrets in the environments. Otherwise secrets can only be interpolated.",
+                        "Let the groups create, update and delete secrets in the environments. Otherwise the groups can read the secrets, values included, but not change them.",
                     },
                   },
                 },
