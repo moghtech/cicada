@@ -47,11 +47,12 @@ fn provider_endpoint_col(table: &str) -> String {
 /// `unrotated_nodes`), so records carry the derived rotation
 /// health (see row::filesystem_record). `table` names / aliases
 /// the filesystems table in the surrounding query. Served by the
-/// partial `nodes_fs_key` index.
+/// partial `nodes_fs_key` index, whose predicate names the key (a
+/// node holds data exactly when it names one: `nodes_data_keyed`).
 fn unrotated_nodes_col(table: &str) -> String {
   format!(
     "(SELECT COUNT(*) FROM nodes n \
-    WHERE n.filesystem = {table}.id AND n.data_data IS NOT NULL \
+    WHERE n.filesystem = {table}.id AND n.encryption_key IS NOT NULL \
     AND n.encryption_key IS DISTINCT FROM {table}.encryption_key) \
     AS unrotated_nodes"
   )
@@ -224,12 +225,18 @@ pub async fn count_filesystems(
   )
 }
 
+/// The active filesystem with the id or name. Names are free text,
+/// so one can spell another filesystem's id: the id match wins, so
+/// a reference always resolves to the same filesystem (like
+/// environment references).
 pub async fn get_filesystem(
   id_or_name: String,
 ) -> mogh_error::Result<FilesystemRecord> {
   query_dyn(format!(
     "SELECT {} FROM filesystems
-     WHERE (id = $1 OR name = $2) AND archived IS NULL",
+     WHERE (id = $1 OR name = $2) AND archived IS NULL
+     ORDER BY (id = $1) IS TRUE DESC
+     LIMIT 1",
     record_cols("filesystems"),
   ))
   .bind(maybe_id::<FilesystemId>(&id_or_name))
@@ -292,22 +299,49 @@ pub async fn fetch_any(
 
 /// Adopt `key` as the filesystem's key only if it has none yet (a
 /// filesystem created before any encryption key existed): the
-/// first file write pins the filesystem-wide key, so every later
-/// file lands on the same one.
+/// first file write (by the api, or a git sync) pins the
+/// filesystem-wide key, so every later file lands on the same one.
+///
+/// Returns the filesystem's key after the pin: `key`, or the one a
+/// concurrent pin (or an update) set first, which the caller then
+/// encrypts under instead. Read in its own statement after the
+/// update, so under READ COMMITTED it sees a concurrent pin the
+/// update waited for.
 pub async fn pin_encryption_key(
   id: &FilesystemId,
   key: &cicada_client::entities::encryption_key::EncryptionKeyId,
-) -> mogh_error::Result<()> {
+) -> mogh_error::Result<
+  cicada_client::entities::encryption_key::EncryptionKeyId,
+> {
+  use cicada_client::entities::typeid::ResourceId as _;
+  let id = id_uuid(id)?;
   sqlx::query(
     "UPDATE filesystems SET encryption_key = $2
      WHERE id = $1 AND encryption_key IS NULL",
   )
-  .bind(id_uuid(id)?)
+  .bind(id)
   .bind(id_uuid(key)?)
   .execute(pool())
   .await
   .context("Failed to pin filesystem encryption key")?;
-  Ok(())
+  let pinned: Option<uuid::Uuid> = sqlx::query_scalar(
+    "SELECT encryption_key FROM filesystems WHERE id = $1",
+  )
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query filesystem encryption key")?
+  .context("Failed to find filesystem with given parameters.")
+  .status_code(StatusCode::NOT_FOUND)?;
+  Ok(match pinned {
+    Some(pinned) => {
+      cicada_client::entities::encryption_key::EncryptionKeyId::from_u128(
+        pinned.as_u128(),
+      )
+    }
+    // Cleared again in between: write under the requested key.
+    None => key.clone(),
+  })
 }
 
 /// How an update changes the filesystem's source, resolved by the

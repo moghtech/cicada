@@ -15,7 +15,11 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, restore_all_in_tx, trimmed},
+  api::write::{
+    WriteArgs, encryption_key::is_super_admin, endpoint_moved,
+    ensure_credential_reentered, ensure_host_path_allowed,
+    restore_all_in_tx, trimmed,
+  },
   clients::ensure_endpoint_no_userinfo,
   db::{
     query::{
@@ -57,6 +61,52 @@ fn ensure_endpoint_not_http(
   Ok(())
 }
 
+/// A filesystem provider endpoint that is not an https url (http is
+/// refused outright): a local path or a `file://` url (git clones
+/// from the Core host's own filesystem), or another transport
+/// (`ssh://`, which authenticates with the Core host's own keys).
+/// Either reaches what the Core host holds rather than a remote
+/// the admin names, so it is a super admin's to set, like the
+/// credential file paths ([ensure_host_path_allowed]).
+fn ensure_endpoint_allowed(
+  client: &crate::auth::middleware::Client,
+  endpoint: &str,
+  current: Option<&str>,
+) -> mogh_error::Result<()> {
+  if endpoint.to_ascii_lowercase().starts_with("https://")
+    || current == Some(endpoint)
+    || client.as_user().is_ok_and(|user| user.super_admin)
+  {
+    return Ok(());
+  }
+  Err(
+    anyhow!(
+      "Only a super admin can set a filesystem provider 'endpoint' \
+      that is not an https:// url: a local path or file:// url \
+      clones from the Core host's own filesystem"
+    )
+    .status_code(StatusCode::FORBIDDEN),
+  )
+}
+
+/// The endpoint re-entry rule ([ensure_credential_reentered]) for
+/// an update of `stored` moving `endpoint` (the normalized request
+/// value, None = left out). `reentered`: the request carries an
+/// inline credential or a super admin's `token_path`, or drops the
+/// credential (`clear_credential`: nothing stored reaches the new
+/// endpoint either).
+fn ensure_repoint_allowed(
+  stored: &FilesystemProviderRecord,
+  endpoint: Option<&str>,
+  reentered: bool,
+) -> mogh_error::Result<()> {
+  ensure_credential_reentered(
+    endpoint_moved(endpoint, Some(&stored.endpoint)),
+    stored.credential_set || stored.token_path.is_some(),
+    reentered,
+  )
+}
+
 impl Resolve<WriteArgs> for CreateFilesystemProvider {
   #[instrument(
     "CreateFilesystemProvider",
@@ -87,8 +137,15 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
     let endpoint = endpoint.trim_end_matches('/').to_string();
     ensure_endpoint_not_http(&endpoint)?;
     ensure_endpoint_no_userinfo(&endpoint)?;
+    ensure_endpoint_allowed(client, &endpoint, None)?;
     let credential = self.credential.filter(|c| !c.is_empty());
     let token_path = trimmed(self.token_path);
+    ensure_host_path_allowed(
+      client,
+      "token_path",
+      token_path.as_deref(),
+      None,
+    )?;
     if credential.is_some() && token_path.is_some() {
       return Err(
         anyhow!("Provide only one of 'credential' / 'token_path'")
@@ -103,9 +160,12 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    let poll_interval_secs = self
-      .poll_interval_secs
-      .unwrap_or(DEFAULT_POLL_INTERVAL_SECS);
+    let poll_interval_secs =
+      query::filesystem_provider::validate_poll_interval(
+        self
+          .poll_interval_secs
+          .unwrap_or(DEFAULT_POLL_INTERVAL_SECS),
+      )?;
 
     // The provider names no repository, so there is nothing to
     // probe yet: the endpoint / credential are verified when a
@@ -140,7 +200,7 @@ impl Resolve<WriteArgs> for CreateFilesystemProvider {
         name: self.name,
         kind,
         endpoint,
-        poll_interval_secs: poll_interval_secs as i64,
+        poll_interval_secs,
         token_path,
         encryption_key,
         credential,
@@ -176,10 +236,20 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
     let provider =
       query::filesystem_provider::get_filesystem_provider(&self.id.0)
         .await?;
+    let poll_interval_secs = self
+      .poll_interval_secs
+      .map(query::filesystem_provider::validate_poll_interval)
+      .transpose()?;
     let credential = self.credential.take().filter(|c| !c.is_empty());
     self.endpoint = trimmed(self.endpoint)
       .map(|endpoint| endpoint.trim_end_matches('/').to_string());
     self.token_path = trimmed(self.token_path);
+    ensure_host_path_allowed(
+      client,
+      "token_path",
+      self.token_path.as_deref(),
+      provider.token_path.as_deref(),
+    )?;
     let clear_credential =
       self.clear_credential.take().unwrap_or_default();
     if credential.is_some() && self.token_path.is_some() {
@@ -198,6 +268,25 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
         .status_code(StatusCode::BAD_REQUEST),
       );
     }
+    if let Some(endpoint) = &self.endpoint {
+      ensure_endpoint_not_http(endpoint)?;
+      ensure_endpoint_no_userinfo(endpoint)?;
+      ensure_endpoint_allowed(
+        client,
+        endpoint,
+        Some(provider.endpoint.as_str()),
+      )?;
+    }
+    // A plain admin's `token_path` can only be the stored one (the
+    // host path gate above): that does not enter the credential.
+    let reentered = credential.is_some()
+      || clear_credential
+      || (is_super_admin(client) && self.token_path.is_some());
+    ensure_repoint_allowed(
+      &provider,
+      self.endpoint.as_deref(),
+      reentered,
+    )?;
     let encryption_key = self.encryption_key.take();
     if encryption_key.is_some() && credential.is_none() {
       return Err(
@@ -227,10 +316,6 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       None if self.token_path.is_some() => UpdateCredential::File,
       None => UpdateCredential::Keep,
     };
-    if let Some(endpoint) = &self.endpoint {
-      ensure_endpoint_not_http(endpoint)?;
-      ensure_endpoint_no_userinfo(endpoint)?;
-    }
     // Anything that changes how the repositories are reached
     // warrants an immediate sync of the sourced filesystems, and
     // nothing else does: a rename (or an update resending the
@@ -243,18 +328,40 @@ impl Resolve<WriteArgs> for UpdateFilesystemProvider {
       self.token_path.as_deref(),
       &credential,
     );
+    let (endpoint, token_path) =
+      (self.endpoint.clone(), self.token_path.clone());
     let updated =
       query::filesystem_provider::update_filesystem_provider(
         UpdateFilesystemProviderQuery {
           id: self.id,
           name: self.name,
           endpoint: self.endpoint,
-          poll_interval_secs: self
-            .poll_interval_secs
-            .map(|secs| secs as i64),
+          poll_interval_secs,
           token_path: self.token_path,
         },
         credential,
+        // Decisive: the gates comparing with the stored values,
+        // again on the locked row.
+        |stored| {
+          ensure_host_path_allowed(
+            client,
+            "token_path",
+            token_path.as_deref(),
+            stored.token_path.as_deref(),
+          )?;
+          if let Some(endpoint) = &endpoint {
+            ensure_endpoint_allowed(
+              client,
+              endpoint,
+              Some(stored.endpoint.as_str()),
+            )?;
+          }
+          ensure_repoint_allowed(
+            stored,
+            endpoint.as_deref(),
+            reentered,
+          )
+        },
       )
       .await?;
     if resync && updated.archived.is_none() {

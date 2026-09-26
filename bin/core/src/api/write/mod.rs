@@ -2,7 +2,10 @@ use axum::{Extension, Router, extract::Path, routing::post};
 use cicada_client::api::write::*;
 use futures_util::future::BoxFuture;
 use mogh_error::anyhow::Context as _;
-use mogh_error::{AddStatusCode as _, Json, Response, StatusCode};
+use mogh_error::{
+  AddStatusCode as _, AddStatusCodeError as _, Json, Response,
+  StatusCode,
+};
 use mogh_resolver::Resolve;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -37,7 +40,7 @@ pub mod filesystem;
 pub mod filesystem_provider;
 pub mod key_provider;
 pub mod login_provider;
-mod names;
+pub(crate) mod names;
 pub mod node;
 pub mod onboarding_key;
 pub mod policy;
@@ -45,6 +48,7 @@ pub mod recovery_key;
 pub mod secret;
 pub mod secret_mapping;
 pub mod secret_provider;
+pub mod signing_key;
 pub mod user;
 
 pub struct WriteArgs {
@@ -128,6 +132,90 @@ pub(crate) fn trimmed(field: Option<String>) -> Option<String> {
       Some(trimmed.to_string())
     }
   })
+}
+
+/// Paths on the Core host are a super admin's to set: the fields
+/// naming a file Core reads (a provider's `token_path`,
+/// `certificate_path` / `certificate_key_path`, a Disk key's `path`)
+/// or a local repository it clones (a filesystem provider endpoint
+/// that is not an https url). Core sends a credential file's
+/// contents to the provider's endpoint (a Vault token header, a
+/// Barbican / KMS request, git basic auth), which the admin also
+/// picks: any readable file (the JWT secret, enough to forge a super
+/// admin session; the database password; Disk key files) would
+/// leave the host. A Disk key reads (and adopts) an existing key
+/// file, or writes a new one.
+///
+/// 403 for anyone else when `new` (the trimmed request value) is set
+/// and differs from `current` (the stored value; None on a create).
+/// Leaving it out, re-sending the stored value, or clearing it (a
+/// blank value, which the handlers pass as None) is open to every
+/// admin: none of those points Core at a new file.
+pub(crate) fn ensure_host_path_allowed(
+  client: &Client,
+  field: &str,
+  new: Option<&str>,
+  current: Option<&str>,
+) -> mogh_error::Result<()> {
+  let Some(new) = new.filter(|new| !new.is_empty()) else {
+    return Ok(());
+  };
+  if current == Some(new)
+    || client.as_user().is_ok_and(|user| user.super_admin)
+  {
+    return Ok(());
+  }
+  Err(
+    mogh_error::anyhow::anyhow!(
+      "Only a super admin can set '{field}': it names a file on the \
+      Core host for Core to read (a provider's credential file is \
+      sent on to the provider's endpoint)"
+    )
+    .status_code(StatusCode::FORBIDDEN),
+  )
+}
+
+/// Whether an update moves an endpoint field: the request's
+/// normalized value (None = left out) is set and differs from the
+/// stored one.
+pub(crate) fn endpoint_moved(
+  new: Option<&str>,
+  stored: Option<&str>,
+) -> bool {
+  new.is_some_and(|new| Some(new) != stored)
+}
+
+/// The endpoint re-entry rule of the secret, key and filesystem
+/// providers: Core sends a provider's credential (the inline one or
+/// the credential files' contents) to the endpoints it names, so an
+/// update moving one of them (`endpoint`, a Barbican provider's
+/// `auth_endpoint`) on a provider holding a credential is refused
+/// (400) unless the same request enters the credential again
+/// (`reentered`): an inline credential, or, from a super admin
+/// only, the credential file path(s). The stored credential is
+/// never sent to an endpoint the admin who sets it could not read
+/// it from. A provider holding no credential moves freely.
+///
+/// The handlers run it twice: on their early read, for a fast 400
+/// before anything is encrypted, and on the row locked by the
+/// update's transaction (the decisive check: an update committed in
+/// between, storing a credential or moving the endpoint, is seen).
+pub(crate) fn ensure_credential_reentered(
+  moved: bool,
+  holds_credential: bool,
+  reentered: bool,
+) -> mogh_error::Result<()> {
+  if !moved || !holds_credential || reentered {
+    return Ok(());
+  }
+  Err(
+    mogh_error::anyhow::anyhow!(
+      "Changing the endpoint needs the credential again in the same \
+      request (the stored one is never sent to a new endpoint): send \
+      'credential', or as a super admin the credential file path"
+    )
+    .status_code(StatusCode::BAD_REQUEST),
+  )
 }
 
 /// The batch restore loop shared by the BatchRestore* handlers,
@@ -371,6 +459,10 @@ pub(crate) enum WriteRequest {
   // ==== API KEY ====
   UpdateApiKey(UpdateApiKey),
   BatchDeleteApiKeys(BatchDeleteApiKeys),
+
+  // ==== SIGNING KEY ====
+  UpdateSigningKey(UpdateSigningKey),
+  BatchDeleteSigningKeys(BatchDeleteSigningKeys),
 
   // ==== API TOKEN ====
   CreateApiToken(CreateApiToken),
@@ -672,6 +764,12 @@ impl WriteRequest {
         return AuditTarget::ids(ApiKey, &r.ids);
       }
 
+      // ==== SIGNING KEY ====
+      UpdateSigningKey(r) => AuditTarget::id(SigningKey, &r.id),
+      BatchDeleteSigningKeys(r) => {
+        return AuditTarget::ids(SigningKey, &r.ids);
+      }
+
       // ==== API TOKEN ====
       // Token requests address no persisted named resource: the
       // record carries the actor and method alone.
@@ -741,6 +839,7 @@ impl WriteRequest {
       | DeletePolicy
       | BatchDeletePolicies
       | BatchDeleteApiKeys
+      | BatchDeleteSigningKeys
       | RevokeApiToken => LogOperation::Delete,
 
       // Everything else acts on an existing resource: updates,
@@ -805,6 +904,7 @@ impl WriteRequest {
       | BatchRestoreEncryptionKeys
       | UpdatePolicy
       | UpdateApiKey
+      | UpdateSigningKey
       | RenewApiToken => LogOperation::Update,
     }
   }
@@ -854,7 +954,7 @@ async fn handler(
   // A request carrying its caller's trace context runs under a
   // span joined to it, see [crate::api::request_span].
   let span = crate::api::request_span(
-    crate::api::traceparent(&headers),
+    crate::api::traceparent(&client, &headers),
     || {
       let method: WriteRequestMethod = (&request).into();
       info_span!(

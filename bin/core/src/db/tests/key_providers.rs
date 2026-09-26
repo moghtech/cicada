@@ -158,6 +158,7 @@ pub(super) async fn key_providers_suite() {
     kp::UpdateCredential::Clear,
     kp::ClearFields::default(),
     |_| Ok(()),
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -189,6 +190,7 @@ pub(super) async fn key_providers_suite() {
     ),
     kp::ClearFields::default(),
     |_| Ok(()),
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -213,6 +215,7 @@ pub(super) async fn key_providers_suite() {
     ),
     kp::ClearFields::default(),
     |_| Ok(()),
+    |_| Ok(()),
   )
   .await
   .expect_err("a stale envelope");
@@ -236,6 +239,7 @@ pub(super) async fn key_providers_suite() {
     ),
     kp::ClearFields::default(),
     |_| Ok(()),
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -250,8 +254,9 @@ pub(super) async fn key_providers_suite() {
   );
 
   // A remote key on the provider pins it: an active key blocks the
-  // archive (handler, in_use), an archived one only the purge
-  // (handler + database FK).
+  // archive, an archived one only the purge (both checked in the
+  // delete's transaction, under the provider's lock), and the
+  // database FK backs the purge refusal.
   assert!(
     !kp::key_provider_in_use(&provider.id, true).await.unwrap()
   );
@@ -265,16 +270,46 @@ pub(super) async fn key_providers_suite() {
   assert!(
     kp::key_provider_in_use(&provider.id, false).await.unwrap()
   );
-  kp::delete_key_provider(provider.id.0.clone())
+  let err = kp::delete_key_provider(provider.id.0.clone())
     .await
-    .unwrap();
+    .expect_err("archive blocked while an active key lives on it");
+  assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", err.error).contains("still has encryption keys"),
+    "{:#}",
+    err.error
+  );
+  assert!(
+    kp::get_key_provider(&provider.id.0)
+      .await
+      .unwrap()
+      .archived
+      .is_none()
+  );
+  // Archived under the key anyway (a raw write, nothing the api
+  // does), the purge is refused by the same check, naming the key
+  // as archived or not.
+  sqlx::query(
+    "UPDATE key_providers SET archived = now() WHERE id = $1",
+  )
+  .bind(id_uuid(&provider.id).unwrap())
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
   let err = kp::delete_key_provider(provider.id.0.clone())
     .await
     .expect_err("purge blocked while a key references the provider");
-  // Refused by the key's ON DELETE RESTRICT reference (23001), not
-  // by some other failure. The handler refuses first (400, see
-  // `batch_delete_suite`); a purge that races past it maps to the
-  // same 400 centrally.
+  assert_eq!(err.status, axum::http::StatusCode::BAD_REQUEST);
+  // And past every check, the key's ON DELETE RESTRICT reference
+  // refuses it (23001), which maps to the same 400 centrally.
+  let err: mogh_error::Error = mogh_error::anyhow::Error::from(
+    sqlx::query("DELETE FROM key_providers WHERE id = $1")
+      .bind(id_uuid(&provider.id).unwrap())
+      .execute(crate::db::pool())
+      .await
+      .unwrap_err(),
+  )
+  .into();
   assert_eq!(
     db_refusal(&err),
     Some((
@@ -542,9 +577,8 @@ pub(super) async fn key_providers_suite() {
   // any connection is attempted.
   use cicada_client::api::write::CreateKeyProvider;
   use mogh_resolver::Resolve as _;
-  let args = write_args(
-    user_client("kp-endpoint-admin", true, Vec::new()).await,
-  );
+  let args =
+    write_args(super_admin_client("kp-endpoint-admin").await);
   let create_with_userinfo = |endpoint: &str| CreateKeyProvider {
     name: String::from("vault-userinfo"),
     kind: KeyProviderKind::Vault,
@@ -784,6 +818,7 @@ async fn key_provider_clears_suite(
       token_path: true,
       ..Default::default()
     },
+    |_| Ok(()),
     crate::api::write::key_provider::validate_updated_provider,
   )
   .await

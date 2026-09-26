@@ -22,21 +22,25 @@
 use std::time::Duration;
 
 use cicada_client::entities::{
-  log::LogTargetKind, trusted_issuer::TrustedIssuerId,
+  log::{LogOperation, LogTargetKind},
+  trusted_issuer::TrustedIssuerId,
   user::UserRecord,
 };
 use mogh_auth_client::config::{TrustedIssuer, TrustedIssuerKeys};
-use mogh_auth_server::provider::workload::WorkloadIdentity;
+use mogh_auth_server::provider::workload::{
+  WorkloadAccess, WorkloadIdentity, sync_all_workload_users,
+};
 
 use crate::{
   api::audit::AuditTarget,
-  auth::load_cache::LoadCache,
+  auth::{audit, load_cache::LoadCache},
   clients::ensure_url_no_userinfo,
   config::core_config,
   db::query::{
     trusted_issuer as query,
     user::{
-      WorkloadUser, apply_workload_rules,
+      WorkloadRuleGrant, WorkloadSync, WorkloadUser,
+      WorkloadUserChange,
       get_or_create_workload_user as get_or_create,
       prune_workload_users,
     },
@@ -131,40 +135,89 @@ pub async fn create_issuer(
 }
 
 /// Replaces the stored issuer. The write takes the users of its
-/// rules along: deleted with a removed rule, stripped with a
-/// disabled one, see
-/// [update_trusted_issuer](query::update_trusted_issuer).
+/// rules along, in its transaction: deleted with a removed rule,
+/// disabled with a disabled one, see
+/// [update_trusted_issuer](query::update_trusted_issuer). Each user
+/// it disabled, enabled again or deleted is a record of the save
+/// ([record_workload_sync]). The auth server then calls
+/// [sync_workload_users] (under the same in-process issuer lock),
+/// which finds them in line already.
 pub async fn update_issuer(
   issuer: TrustedIssuer,
 ) -> mogh_error::Result<TrustedIssuerId> {
   ensure_issuer_urls(&issuer)?;
   let updated = query::update_trusted_issuer(&issuer).await;
   CACHE.invalidate();
-  let (id, deleted) = updated?;
-  if deleted > 0 {
-    info!(
-      "Deleted {deleted} user(s) of rules removed from trusted \
-      issuer '{}' ({})",
-      issuer.name, issuer.id
-    );
-  }
+  let (id, sync) = updated?;
+  record_workload_sync(&sync);
+  log_workload_sync(
+    &format!("'{}' ({})", issuer.name, issuer.id),
+    &sync,
+  );
   Ok(id)
 }
 
-/// Deletes the stored issuer and the users of its rules.
-/// Returns the deleted row's id and name (for its record).
+/// Deletes the stored issuer and the users of its rules, each a
+/// record of the delete. Returns the deleted row's id and name (for
+/// its record).
 pub async fn delete_issuer(
   issuer_id: String,
 ) -> mogh_error::Result<(TrustedIssuerId, String)> {
   let deleted = query::delete_trusted_issuer(&issuer_id).await;
   CACHE.invalidate();
   let (id, name, deleted) = deleted?;
-  if deleted > 0 {
+  if !deleted.is_empty() {
     info!(
-      "Deleted {deleted} user(s) of trusted issuer '{issuer_id}'"
+      "Deleted {} user(s) of trusted issuer '{issuer_id}'",
+      deleted.len()
     );
   }
+  audit::record_targets(LogOperation::Delete, user_targets(&deleted));
   Ok((id, name))
+}
+
+/// The users as records' targets, named as they were (a deleted
+/// one is gone by the time its record is written).
+fn user_targets(users: &[WorkloadUserChange]) -> Vec<AuditTarget> {
+  users
+    .iter()
+    .filter_map(|user| {
+      AuditTarget::id(LogTargetKind::User, &user.id)
+        .map(|target| target.named(&user.username))
+    })
+    .collect()
+}
+
+/// One record per workload user a sync disabled or enabled again
+/// (`Update`) or deleted (`Delete`), for the request (the issuer's
+/// save, by its caller) or Core's startup sync (the `System`
+/// actor) it runs in. A change of groups or admin flag alone is
+/// not recorded. Each change is reported only by the statement
+/// which made it (see [WorkloadSync]), after its commit: the
+/// re-sync following a save, or a second Core instance's startup
+/// sync, finds nothing left to record.
+pub fn record_workload_sync(sync: &WorkloadSync) {
+  let mut updated = user_targets(&sync.disabled);
+  updated.extend(user_targets(&sync.enabled));
+  audit::record_targets(LogOperation::Update, updated);
+  audit::record_targets(
+    LogOperation::Delete,
+    user_targets(&sync.deleted),
+  );
+}
+
+fn log_workload_sync(issuer: &str, sync: &WorkloadSync) {
+  if sync.is_empty() {
+    return;
+  }
+  info!(
+    "Synced the users of trusted issuer {issuer} with its rules | \
+    deleted {}, disabled {}, enabled {}, regranted {}",
+    sync.deleted.len(),
+    sync.disabled.len(),
+    sync.enabled.len(),
+    sync.regranted
+  );
 }
 
 /// The user a verified workload acts as (and whether this exchange
@@ -179,7 +232,13 @@ pub async fn get_or_create_workload_user(
     .and_then(|subject| subject.as_str())
     .unwrap_or_default()
     .to_string();
+  // The Core config's issuers win over a stored one of the same id
+  // (the auth server merges them static first).
+  let stored_issuer = !static_issuers()
+    .iter()
+    .any(|issuer| issuer.id == identity.issuer_id);
   get_or_create(WorkloadUser {
+    stored_issuer,
     issuer_id: identity.issuer_id,
     rule_id: identity.rule_id,
     rule_name: identity.rule_name,
@@ -190,52 +249,86 @@ pub async fn get_or_create_workload_user(
   .await
 }
 
-/// Brings the workload users in line with the Core config, whose
-/// changes are only seen at startup (stored issuers do this with
-/// their own writes): the users of rules taken out of it are
-/// deleted, and the ones of the rules still there get the rule's
-/// groups and admin flag as they are now, or nothing while the
-/// rule is disabled. With a fixed `jwt_secret` the tokens issued
-/// before the restart are still valid, and must not keep what the
-/// rule no longer grants. Spawned once at Core startup; a failure
-/// is logged, and the next exchange applies the rule either way.
-pub async fn sync_static_workload_users() {
-  for issuer in static_issuers() {
-    match apply_workload_rules(
-      crate::db::pool(),
-      &issuer.id,
-      &query::rule_grants(&issuer),
-    )
-    .await
+/// The auth server's `sync_workload_users`: brings the users of
+/// the issuer's rules in line with them, see
+/// [sync_workload_users](query::sync_workload_users). Called after
+/// an update of a stored issuer (which already synced in its own
+/// transaction, see [update_issuer]: nothing is left to do), and
+/// for every issuer at startup ([sync_workload_users_on_startup]).
+/// The rules of the Core config's issuers are applied as given, a
+/// stored issuer's as it is stored.
+pub async fn sync_workload_users(
+  issuer_id: String,
+  rules: Vec<WorkloadAccess>,
+) -> mogh_error::Result<()> {
+  // The Core config's issuers win over a stored one of the same id
+  // (the auth server merges them static first).
+  let static_grants = static_issuers()
+    .iter()
+    .any(|issuer| issuer.id == issuer_id)
+    .then(|| rules.iter().map(WorkloadRuleGrant::from).collect());
+  let sync =
+    query::sync_workload_users(&issuer_id, static_grants).await?;
+  record_workload_sync(&sync);
+  log_workload_sync(&format!("'{issuer_id}'"), &sync);
+  Ok(())
+}
+
+/// Brings the workload users in line with the trusted issuers when
+/// Core starts. The Core config's issuers change only with it: the
+/// users of rules taken out of it are deleted, and the ones of the
+/// rules still there get the rule's groups, admin flag and enabled
+/// state as they are now (disabled while the rule is). With a fixed
+/// `jwt_secret` the tokens issued before the restart are still
+/// valid, and must not keep what the rule no longer grants. Stored
+/// issuers sync with their own writes, and are included to bring
+/// users in line which were written before (by an earlier version).
+/// Last, the users whose issuer or rule exists nowhere anymore are
+/// deleted. Spawned once at Core startup; a failure is logged: the
+/// next exchange of a rule still applies its groups and admin flag,
+/// but its user's enabled state waits for the next start (or, for a
+/// stored issuer, its next save).
+///
+/// ⚠️ It enables the users of every enabled rule of an enabled
+/// issuer, including any disabled on the user itself before
+/// `enabled` became the rule's: disable their rules instead.
+pub async fn sync_workload_users_on_startup() {
+  // Core's own work: each user it changes is a record of the
+  // `System` actor (method `SyncWorkloadUsers`).
+  audit::system_scoped("SyncWorkloadUsers", async {
+    if let Err(e) =
+      sync_all_workload_users(&super::CicadaAuthImpl).await
     {
-      Ok(0) => {}
-      Ok(changed) => info!(
-        "Applied the rules of trusted issuer '{}' ({}) to {changed} \
-        user(s)",
-        issuer.name, issuer.id
-      ),
-      Err(e) => warn!(
-        "Failed to apply the rules of trusted issuer '{}' ({}) | {:#}",
-        issuer.name, issuer.id, e.error
-      ),
+      warn!(
+        "Failed to sync the users of the trusted issuers | {:#}",
+        e.error
+      );
     }
-  }
-  let static_rules = static_issuers()
-    .into_iter()
-    .flat_map(|issuer| {
-      issuer
-        .rules
-        .into_iter()
-        .map(move |rule| (issuer.id.clone(), rule.id))
-    })
-    .collect::<Vec<_>>();
-  match prune_workload_users(&static_rules).await {
-    Ok(0) => {}
-    Ok(pruned) => info!(
-      "Deleted {pruned} workload user(s) whose rule no longer exists"
-    ),
-    Err(e) => {
-      warn!("Failed to prune stale workload users | {:#}", e.error)
+    let static_rules = static_issuers()
+      .into_iter()
+      .flat_map(|issuer| {
+        issuer
+          .rules
+          .into_iter()
+          .map(move |rule| (issuer.id.clone(), rule.id))
+      })
+      .collect::<Vec<_>>();
+    match prune_workload_users(&static_rules).await {
+      Ok(pruned) if pruned.is_empty() => {}
+      Ok(pruned) => {
+        info!(
+          "Deleted {} workload user(s) whose rule no longer exists",
+          pruned.len()
+        );
+        audit::record_targets(
+          LogOperation::Delete,
+          user_targets(&pruned),
+        );
+      }
+      Err(e) => {
+        warn!("Failed to prune stale workload users | {:#}", e.error)
+      }
     }
-  }
+  })
+  .await
 }

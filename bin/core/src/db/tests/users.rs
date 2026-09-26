@@ -72,6 +72,7 @@ pub(super) async fn users_suite() {
       kind: ExternalLoginKind::Github,
       external_id: String::from("github-id-1"),
       report: Default::default(),
+      stored_provider: false,
     }),
   )
   .await
@@ -124,6 +125,7 @@ pub(super) async fn users_suite() {
       kind: ExternalLoginKind::Github,
       external_id: String::from("github-id-1"),
       report: Default::default(),
+      stored_provider: false,
     }),
   )
   .await
@@ -218,7 +220,8 @@ pub(super) async fn users_suite() {
 
     // No key may hold the secret: enrollment is refused (400), and
     // nothing is stored. So is a login provider's client secret,
-    // the other app secret.
+    // the other app secret, which never takes a fallback key: 409
+    // until an app key is chosen (a super admin's choice).
     let refused = |err: mogh_error::Error| {
       assert_eq!(err.status, StatusCode::BAD_REQUEST);
       assert!(
@@ -228,25 +231,38 @@ pub(super) async fn users_suite() {
         err.error
       );
     };
+    let provider = |id: &str, slug: &str| {
+      mogh_auth_client::config::ExternalLoginProvider {
+        id: String::from(id),
+        name: String::from(slug),
+        slug: String::from(slug),
+        registration_disabled: false,
+        token_exchange: Default::default(),
+        config:
+          mogh_auth_client::config::ExternalLoginProviderConfig::Github(
+            mogh_auth_client::config::NamedOauthConfig {
+              enabled: true,
+              client_id: String::from("client-id"),
+              client_secret: String::from("client-secret"),
+            },
+          ),
+      }
+    };
+    let no_app_key = |err: mogh_error::Error| {
+      assert_eq!(err.status, StatusCode::CONFLICT);
+      assert!(
+        format!("{:#}", err.error)
+          .contains("choose an app key first"),
+        "{:#}",
+        err.error
+      );
+    };
     refused(enroll(SECRET, Vec::new()).await.unwrap_err());
-    refused(
-      crate::auth::login_provider::create_provider(
-        mogh_auth_client::config::ExternalLoginProvider {
-          id: String::from("usersNoKeyProv01"),
-          name: String::from("No key"),
-          slug: String::from("users-no-key"),
-          registration_disabled: false,
-          token_exchange: Default::default(),
-          config:
-            mogh_auth_client::config::ExternalLoginProviderConfig::Github(
-              mogh_auth_client::config::NamedOauthConfig {
-                enabled: true,
-                client_id: String::from("client-id"),
-                client_secret: String::from("client-secret"),
-              },
-            ),
-        },
-      )
+    no_app_key(
+      crate::auth::login_provider::create_provider(provider(
+        "usersNoKeyProv01",
+        "users-no-key",
+      ))
       .await
       .unwrap_err(),
     );
@@ -283,6 +299,23 @@ pub(super) async fn users_suite() {
       .collect::<Vec<_>>();
     enroll(SECRET, hashes.clone()).await.unwrap();
     assert_eq!(totp_key().await, Some(disk.id.0.clone()));
+    // The fallback an admin's default flag (or newest key) picks
+    // never takes a login provider's client secret: still 409, and
+    // nothing stored.
+    no_app_key(
+      crate::auth::login_provider::create_provider(provider(
+        "usersFallbackPr1",
+        "users-fallback",
+      ))
+      .await
+      .unwrap_err(),
+    );
+    assert!(
+      query::login_provider::list_login_providers()
+        .await
+        .unwrap()
+        .is_empty()
+    );
     // A key chosen as the app key wins whatever its kind, over the
     // fallback too, and the enrolled secret moves onto it; choosing
     // another moves it again. Unsetting the choice moves nothing:
@@ -449,9 +482,18 @@ pub(super) async fn users_suite() {
           .route(
             "/first-factor",
             post(move |session: mogh_server::session::Session| async move {
-              // The pinned auth server's session key for a pending
-              // TOTP login (`insert_totp_login_user_id`).
-              session.insert("totp-login", user_id).await.unwrap();
+              // The pinned auth server's session value for a
+              // pending TOTP login (`insert_totp_login_user_id`):
+              // the user id, and when its first factor passed (unix
+              // seconds), since pending logins expire.
+              let begun_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+              session
+                .insert("totp-login-begun", (user_id, begun_at))
+                .await
+                .unwrap();
             }),
           )
           .nest(

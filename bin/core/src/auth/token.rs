@@ -127,7 +127,6 @@ pub async fn mint_api_token_for_key(
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
       api_key,
-      user: user.id.clone(),
       name,
       token_hash: hash_token(&token),
       expires_at: expires,

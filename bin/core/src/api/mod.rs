@@ -64,11 +64,17 @@ struct Variant {
 /// The W3C `traceparent` an HTTP request carries, when the caller
 /// propagates its trace (a device exporting traces sends the span
 /// it issued the request under, see
-/// [mogh_logger::current_traceparent]). Nothing from the UI and
-/// api key callers.
-pub(crate) fn traceparent(
-  headers: &axum::http::HeaderMap,
-) -> Option<&str> {
+/// [mogh_logger::current_traceparent]). Honoured from devices only
+/// (as over the device websocket): a caller supplied trace context
+/// decides which trace Core's spans join, so users and api key
+/// callers (the UI, scripts) don't get to pick one.
+pub(crate) fn traceparent<'a>(
+  client: &Client,
+  headers: &'a axum::http::HeaderMap,
+) -> Option<&'a str> {
+  if !matches!(client, Client::Device(_)) {
+    return None;
+  }
   headers
     .get(cicada_client::TRACEPARENT_HEADER)
     .and_then(|value| value.to_str().ok())
@@ -120,10 +126,18 @@ pub fn app() -> Router {
     )
     // The auth surface records its writes to the audit trail from
     // its hooks, against the request context the layer provides.
+    // Its credential hook sees no headers either: the replay layer
+    // keeps a signed request's signature at hand for it.
     .nest(
       "/auth",
       mogh_auth_server::api::router::<CicadaAuthImpl>()
-        .layer(axum::middleware::from_fn(crate::auth::audit::layer)),
+        .layer(axum::middleware::from_fn(crate::auth::audit::layer))
+        .layer(axum::middleware::from_fn(crate::auth::replay::layer))
+        // What the audit layer and the auth server read of a body:
+        // Core's limit (axum's 2 MiB default, stated).
+        .layer(axum::extract::DefaultBodyLimit::max(
+          cicada_client::MAX_HTTP_BODY_BYTES,
+        )),
     )
     .nest("/user", user_router())
     .nest("/read", read::router())
@@ -134,6 +148,12 @@ pub fn app() -> Router {
     // plus server-pushed change events and commands.
     .nest("/ws", crate::ws::router())
     // .nest("/client", ts_client::router())
+    // A signed request's body must arrive within the timestamp
+    // tolerance plus a bounded wait of its timestamp (408 after),
+    // on every api reading one: the replay check relies on it.
+    .layer(axum::middleware::from_fn(
+      crate::auth::replay::body_deadline,
+    ))
     .layer(memory_session_layer(config))
     .fallback_service(serve_static_ui(
       &config.ui_path,
@@ -153,4 +173,66 @@ fn user_router() -> Router {
     .layer(axum::middleware::from_fn(
       authenticate_request_with_tokens::<false>,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+  use cicada_client::entities::{
+    device::{DeviceId, DeviceRecord},
+    typeid::ResourceId as _,
+    user::UserEntity,
+  };
+
+  use super::*;
+
+  /// A caller's `traceparent` is honoured from devices only: users
+  /// and api key callers can't choose the trace Core's spans join.
+  #[test]
+  fn traceparent_is_honoured_from_devices_only() {
+    let parent =
+      "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+      cicada_client::TRACEPARENT_HEADER,
+      parent.parse().unwrap(),
+    );
+    let now = chrono::Utc::now();
+    let device = Client::Device(DeviceRecord {
+      id: DeviceId::from_u128(1),
+      name: String::from("traceparent-device"),
+      public_keys: Vec::new(),
+      enabled: true,
+      groups: Vec::new(),
+      connected: false,
+      periphery_version: None,
+      agent: None,
+      mounts: Vec::new(),
+      last_seen_at: None,
+      cidr_whitelist: Vec::new(),
+      created_at: now,
+      updated_at: now,
+      key_max_age_secs: 0,
+    });
+    assert_eq!(traceparent(&device, &headers), Some(parent));
+    let user: UserEntity =
+      serde_json::from_value(serde_json::json!({
+        "id": "user_01m3av7p9cebnayfcrnr07s47g",
+        "username": "traceparent-user",
+        "avatar": "",
+        "enabled": true,
+        "password": true,
+        "external_logins": [],
+        "passkey": false,
+        "totp": false,
+        "external_skip_2fa": false,
+        "groups": [],
+        "admin": true,
+        "super_admin": true,
+        "workload": null,
+        "created_at": now,
+        "updated_at": now,
+      }))
+      .unwrap();
+    assert_eq!(traceparent(&Client::User(user), &headers), None);
+  }
 }

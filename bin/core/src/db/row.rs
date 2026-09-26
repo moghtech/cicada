@@ -37,6 +37,7 @@ use cicada_client::entities::{
   secret::{SecretId, SecretListItem, SecretRecord},
   secret_mapping::{SecretMappingId, SecretMappingRecord},
   secret_provider::{SecretProviderId, SecretProviderRecord},
+  signing_key::{SigningKeyId, SigningKeyRecord},
   user::{UserId, UserListItem, UserRecord, UserWorkload},
 };
 use mogh_auth_client::config::{
@@ -296,6 +297,22 @@ pub fn api_key_record(r: &PgRow) -> mogh_error::Result<ApiKeyRecord> {
     name: r.try_get("name")?,
     key: r.try_get("key")?,
     secret: r.try_get("secret")?,
+    enabled: r.try_get("enabled")?,
+    expires_at: get_opt_ts(r, "expires_at")?,
+    cidr_whitelist: r.try_get("cidr_whitelist")?,
+    created_at: get_ts(r, "created_at")?,
+    updated_at: get_ts(r, "updated_at")?,
+  })
+}
+
+pub fn signing_key_record(
+  r: &PgRow,
+) -> mogh_error::Result<SigningKeyRecord> {
+  Ok(SigningKeyRecord {
+    id: get_id::<SigningKeyId>(r, "id")?,
+    user: get_id::<UserId>(r, "user_id")?,
+    name: r.try_get("name")?,
+    public_key: r.try_get("public_key")?,
     enabled: r.try_get("enabled")?,
     expires_at: get_opt_ts(r, "expires_at")?,
     cidr_whitelist: r.try_get("cidr_whitelist")?,

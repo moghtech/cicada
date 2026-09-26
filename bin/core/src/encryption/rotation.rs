@@ -30,7 +30,10 @@ use cicada_client::entities::{
   secret_provider::SecretProviderRecord,
   user::UserRecord,
 };
-use mogh_error::anyhow::{Context as _, anyhow};
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode,
+  anyhow::{Context as _, anyhow},
+};
 
 use crate::db::query;
 
@@ -696,7 +699,7 @@ async fn move_app_secrets<R: RotationRow>(
 /// ([RotateEncryptionKey](cicada_client::api::write::RotateEncryptionKey));
 /// reference-only rows (no data under the key) are re-pointed
 /// separately by the resolver.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct KeyContentsMoved {
   pub nodes: u32,
   pub secrets: u32,
@@ -718,11 +721,17 @@ pub struct KeyContentsMoved {
 /// moves it (or finds nothing left). A provider credential
 /// rewritten under `to` since the listing is not skipped: nothing
 /// of it is left under `from` ([take_listed_envelope]).
+///
+/// A set the caller may not move ([RotationTally::refuse]) moves
+/// nothing and fails the rotation with a 403 once every other set
+/// has been attempted.
 #[derive(Default)]
 struct RotationTally {
   failed: u32,
   skipped: u32,
   first_error: Option<mogh_error::Error>,
+  /// The sets refused to the caller, with their row counts.
+  refused: Vec<(&'static str, usize)>,
 }
 
 impl RotationTally {
@@ -757,10 +766,43 @@ impl RotationTally {
     }
   }
 
+  /// A whole set left in place: the caller may not move it.
+  fn refuse(&mut self, noun: &'static str, rows: usize) {
+    warn!(
+      "Refused rotating {rows} {noun}(s): moving them takes a super \
+      admin"
+    );
+    self.refused.push((noun, rows));
+  }
+
   fn finish(
     self,
     moved: KeyContentsMoved,
   ) -> mogh_error::Result<KeyContentsMoved> {
+    if !self.refused.is_empty() {
+      let refused = self
+        .refused
+        .iter()
+        .map(|(noun, rows)| format!("{rows} {noun}(s)"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+      let mut message = format!(
+        "Only a super admin can rotate the app secrets off the key: \
+        {refused} under it guard logins (the key became the app key, \
+        or took a login provider's client secret, after the rotation \
+        was checked) and keep their key. Everything else moved"
+      );
+      if self.failed > 0 || self.skipped > 0 {
+        message.push_str(&format!(
+          ", except {} row(s) that failed or were written meanwhile \
+          (each is logged)",
+          self.failed + self.skipped
+        ));
+      }
+      return Err(
+        anyhow!(message).status_code(StatusCode::FORBIDDEN),
+      );
+    }
     let mut causes = Vec::new();
     if self.failed > 0 {
       causes.push(format!("{} row(s) failed to rotate", self.failed));
@@ -793,6 +835,18 @@ impl RotationTally {
 /// `from`. Both keys must already be loaded and usable. See
 /// [RotationTally] for the failure posture.
 ///
+/// The resolver's super admin check reads before anything moves,
+/// so the app secrets are checked again here, at the write, for a
+/// caller who is not a `super_admin`: the login providers' client
+/// secrets under `from` are never theirs to move (the resolver
+/// only let them through while there were none), nor the users'
+/// TOTP secrets once `from` is the app key. Either set, when found
+/// at its listing, moves nothing and fails the rotation with a 403
+/// ([RotationTally::refuse]); a row landing under `from` after the
+/// listing is never moved (only listed rows move). So a key a super
+/// admin makes the app key, or seals a client secret under, while a
+/// plain admin's rotation off it runs keeps those secrets.
+///
 /// Unlike the filesystem / environment wide rotations this moves
 /// checkpoints by their own key, not per owning entity: a
 /// key-wide rotation must touch exactly the rows under `from`,
@@ -801,6 +855,7 @@ pub async fn rotate_key_contents(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,
   dependent_key_providers: Vec<KeyProviderRecord>,
+  super_admin: bool,
 ) -> mogh_error::Result<KeyContentsMoved> {
   let mut moved = KeyContentsMoved::default();
   let mut tally = RotationTally::default();
@@ -866,26 +921,36 @@ pub async fn rotate_key_contents(
     &mut moved.filesystem_providers,
   )
   .await;
-  rotate_set(
+  let login_providers =
     query::login_provider::list_login_providers_by_encryption_key(
       from,
     )
-    .await?,
-    from,
-    to,
-    &mut tally,
-    &mut moved.login_providers,
-  )
-  .await;
-  rotate_set(
+    .await?;
+  if !super_admin && !login_providers.is_empty() {
+    tally.refuse(LoginProviderRecord::NOUN, login_providers.len());
+  } else {
+    rotate_set(
+      login_providers,
+      from,
+      to,
+      &mut tally,
+      &mut moved.login_providers,
+    )
+    .await;
+  }
+  // Listed first, then checked: a key made the app key after the
+  // check only brings TOTP secrets under it that are not listed.
+  let users =
     query::user::list_user_records_by_totp_encryption_key(from)
-      .await?,
-    from,
-    to,
-    &mut tally,
-    &mut moved.users,
-  )
-  .await;
+      .await?;
+  if !super_admin
+    && !users.is_empty()
+    && query::encryption_key::is_app_encryption_key(from).await?
+  {
+    tally.refuse(UserRecord::NOUN, users.len());
+  } else {
+    rotate_set(users, from, to, &mut tally, &mut moved.users).await;
+  }
 
   tally.finish(moved)
 }

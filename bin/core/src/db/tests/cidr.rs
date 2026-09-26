@@ -598,6 +598,23 @@ pub(super) async fn cidr_whitelist_suite() {
       &format!("CreateOnboardingKey {invalid:?}"),
     );
   }
+  // A chosen onboarding private key mogh_pki refuses (one that
+  // clamps to the all-zero scalar, a key everyone knows) is the
+  // caller's to fix: 400, not 500.
+  bad_request(
+    CreateOnboardingKey {
+      name: String::from("cidr-onboarding-key-zero"),
+      private_key: Some(String::from("\u{1}")),
+      enabled: true,
+      expires: 0,
+      groups: None,
+      cidr_whitelist: None,
+      device_key_max_age_secs: 0,
+    }
+    .resolve(&wargs)
+    .await,
+    "CreateOnboardingKey with an all-zero private key",
+  );
   // A trimmed, valid onboarding key whitelist lands on create.
   let created = CreateOnboardingKey {
     name: String::from("cidr-onboarding-key-2"),

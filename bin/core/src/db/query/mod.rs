@@ -20,5 +20,6 @@ pub mod search;
 pub mod secret;
 pub mod secret_mapping;
 pub mod secret_provider;
+pub mod signing_key;
 pub mod trusted_issuer;
 pub mod user;

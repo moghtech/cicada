@@ -22,15 +22,17 @@ use mogh_auth_server::{
   api_key::{AuthApiKey, BoxAuthApiKey},
   middleware::{check_cidr_whitelist, get_jwt_user_id},
   provider::{
-    external::ExternalLoginInfo, jwt::JwtProvider,
-    passkey::PasskeyProvider, workload::WorkloadIdentity,
+    external::ExternalLoginInfo,
+    jwt::JwtProvider,
+    passkey::PasskeyProvider,
+    workload::{WorkloadAccess, WorkloadIdentity},
   },
   rand::random_string,
   user::{AuthUserImpl, BoxAuthUser},
 };
 use mogh_encryption::Zeroizing;
 use mogh_error::{
-  AddStatusCodeError as _, StatusCode,
+  AddStatusCode as _, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use mogh_pki::RotatableKeyPair;
@@ -50,6 +52,11 @@ use crate::{
         CreateApiKeyQuery, create_api_key, delete_api_key_with_key,
         find_api_key,
       },
+      signing_key::{
+        CreateSigningKeyQuery, create_signing_key,
+        delete_signing_key_with_public_key,
+        find_credential_public_key_kind, find_signing_key,
+      },
       user::*,
     },
     sql::parse_id,
@@ -62,6 +69,10 @@ pub mod audit;
 mod load_cache;
 pub mod login_provider;
 pub mod middleware;
+pub mod replay;
+#[cfg(test)]
+mod signed_requests;
+pub mod signing_key;
 pub mod token;
 pub mod trusted_issuer;
 
@@ -258,6 +269,15 @@ impl AuthUserImpl for AuthUser {
     self.record.external_skip_2fa
   }
 
+  /// The auth server refuses a disabled user its whole management
+  /// api (`GetUserId` aside) on this. Cicada's credential override
+  /// ([CicadaAuthImpl]'s `get_user_id_from_request_authentication`)
+  /// already refuses them every request, `GetUserId` included, so
+  /// this backs it up.
+  fn is_enabled(&self) -> bool {
+    self.record.enabled
+  }
+
   /// Who may manage the stored external login providers over the
   /// auth api: acting super admins only. A provider under someone's
   /// control can sign up users and, through its admin groups, make
@@ -369,10 +389,21 @@ async fn store_totp(
   .await
 }
 
+/// Whether the login provider is a stored one (a `login_providers`
+/// row, locked while a login writes or follows a link to it). The
+/// Core config's providers have no row to hold; they win over a
+/// stored one of the same id, like the auth server merges them.
+fn is_stored_provider(provider_id: &str) -> bool {
+  !login_provider::static_providers()
+    .iter()
+    .any(|provider| provider.id == provider_id)
+}
+
 /// The `external_logins` row for a user authenticated by an
 /// external login provider.
 fn external_login_link(info: ExternalLoginInfo) -> ExternalLoginLink {
   ExternalLoginLink {
+    stored_provider: is_stored_provider(&info.provider_id),
     provider_id: info.provider_id,
     kind: login_provider::login_kind(info.kind),
     external_id: info.external_id,
@@ -409,22 +440,32 @@ impl AuthImpl for CicadaAuthImpl {
 
   /// A failed external login (registration disabled, not in an
   /// allowed group, denied at the provider) sends the browser back
-  /// to the login page with the reason, which the UI shows, rather
-  /// than leaving the user on a page of JSON.
+  /// to the login page with the reason (the auth server appends
+  /// `login_error`), which the UI shows, rather than leaving the
+  /// user on a page of JSON.
   ///
-  /// `disableAutoLogin` keeps the login page from sending them
-  /// straight back to a provider with `auto_redirect`: the provider
-  /// would sign them in again silently, the callback fail again,
-  /// and the browser loop between the two forever.
+  /// The login page doesn't send them straight back to a provider
+  /// with `auto_redirect` (where the provider would sign them in
+  /// again silently, the callback fail again, and the browser loop
+  /// between the two): mogh_ui skips the auto redirect while
+  /// `login_error` is in the url, and after consuming it for the
+  /// rest of the page's life.
   fn external_login_error_redirect(&self) -> Option<&str> {
-    static LOGIN_PAGE: LazyLock<String> = LazyLock::new(|| {
-      format!("{}/login?disableAutoLogin=true", core_config().host)
-    });
+    static LOGIN_PAGE: LazyLock<String> =
+      LazyLock::new(|| format!("{}/login", core_config().host));
     Some(&LOGIN_PAGE)
   }
 
-  /// Measured from a session jwt's `iat` (its login), on the
-  /// requests which change how someone can log in. An api key has
+  /// Measured from the login behind a session jwt, on the requests
+  /// which change how someone can log in: its `iat` for a password /
+  /// second factor login, the time the provider's callback completed
+  /// a browser external login (its `auth_time`: redeemed later, it is
+  /// no fresher), the provider's `auth_time`
+  /// (else the provider token's `iat`) for a jwt issued by token
+  /// exchange (`/auth/token`, `ExchangeExternalForJwt`, the Vault
+  /// api's `auth/jwt/login`), with the jwt validation's clock skew
+  /// allowed. An old provider token exchanged again is not a fresh
+  /// login. An api key or signing key has
   /// no login to measure: the auth server passes it the provider /
   /// issuer requests and the ones needing no login, and refuses it
   /// the account requests whatever the window (`0` included), so
@@ -522,6 +563,27 @@ impl AuthImpl for CicadaAuthImpl {
     core_config().disable_user_registration
   }
 
+  /// A name, then the auth server's own rule
+  /// ([validate_api_key_name](mogh_auth_server::validations::validate_api_key_name):
+  /// at most 200 characters, no control characters). An empty (or
+  /// whitespace only) name is refused: keys are listed and told
+  /// apart by name, and each owner's names are unique, so `''`
+  /// would only ever fit one key. UpdateApiKey applies the same
+  /// rule to a rename. 400 on either.
+  fn validate_api_key_name(
+    &self,
+    api_key_name: &str,
+  ) -> mogh_error::Result<()> {
+    if api_key_name.trim().is_empty() {
+      return Err(
+        anyhow!("Api key name cannot be empty")
+          .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+    mogh_auth_server::validations::validate_api_key_name(api_key_name)
+      .status_code(StatusCode::BAD_REQUEST)
+  }
+
   fn handle_request_authentication(
     &self,
     auth: mogh_auth_server::RequestAuthentication,
@@ -532,6 +594,11 @@ impl AuthImpl for CicadaAuthImpl {
     mogh_error::Result<axum::extract::Request>,
   > {
     Box::pin(async move {
+      // The signature verified: a second request with it is a
+      // replay (see [replay]). Before any database work.
+      if matches!(auth, RequestAuthentication::PublicKey(_)) {
+        replay::check_headers(req.headers())?;
+      }
       let Authenticated {
         mut client,
         api_key,
@@ -563,24 +630,31 @@ impl AuthImpl for CicadaAuthImpl {
   /// onboarding keys are credentials as well).
   ///
   /// Managing a profile — password, 2FA enrollment, minting api
-  /// keys, linked logins — is for interactive sessions: a leaked
-  /// api key must not be able to unenroll 2FA or mint replacement
-  /// credentials. An api key is accepted here, and the auth server
-  /// lets it do what needs no login: chiefly the login provider
-  /// and trusted issuer management (super admins, for Terraform and
-  /// scripts), plus the caller's id, the provider / issuer
-  /// listings and deleting an api key. It refuses the key every
-  /// account request (403), whatever
-  /// `reauthentication_window_seconds` says. Device keys are
-  /// refused (403). A disabled user's still valid credential is
-  /// refused as well (401); the auth server's manage middleware
-  /// loads the user without checking `enabled` itself.
+  /// keys or signing keys, linked logins — is for interactive
+  /// sessions: a leaked api key or signing key must not be able to
+  /// unenroll 2FA or mint replacement credentials. Both are
+  /// accepted here, and the auth server lets them do what needs no
+  /// login: chiefly the login provider and trusted issuer
+  /// management (super admins, for Terraform and scripts), plus the
+  /// caller's id, the provider / issuer listings and deleting an
+  /// api key or signing key. It refuses them every account request
+  /// (403), whatever `reauthentication_window_seconds` says. A
+  /// signing key is checked like an api key (usable, its own
+  /// whitelist; the user's whitelist is the caller's check), and
+  /// its signature is refused a second time ([replay]). Device,
+  /// onboarding and recovery keys are refused (403). A disabled
+  /// user's still valid credential is refused as well (401), every
+  /// request `GetUserId` included, before the auth server's own
+  /// check ([AuthUser]'s `is_enabled`, which would let `GetUserId`
+  /// through and answer the rest 403), and so is a workload user's
+  /// signing key (they hold none).
   fn get_user_id_from_request_authentication(
     &self,
     auth: RequestAuthentication,
     ip: IpAddr,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
     Box::pin(async move {
+      let mut signed = false;
       let user_id = match auth {
         RequestAuthentication::Jwt(jwt) => {
           get_jwt_user_id(&CicadaAuthImpl, &jwt)?
@@ -594,17 +668,41 @@ impl AuthImpl for CicadaAuthImpl {
           check_cidr_whitelist(ip, &key.cidr_whitelist)?;
           key.user.0
         }
-        RequestAuthentication::PublicKey(_) => {
-          return Err(
-            anyhow!("Device keys can't use the auth management api")
-              .status_code(StatusCode::FORBIDDEN),
-          );
+        RequestAuthentication::PublicKey(public_key) => {
+          replay::check_manage_signature()?;
+          match signing_key::find_verify_signing_key(&public_key)
+            .await
+          {
+            Ok(key) => {
+              check_cidr_whitelist(ip, &key.cidr_whitelist)?;
+              signed = true;
+              key.user.0
+            }
+            // A device's own key: a credential, but not for this.
+            Err(e)
+              if e.status == StatusCode::UNAUTHORIZED
+                && matches!(
+                  find_credential_public_key_kind(&public_key)
+                    .await?
+                    .as_deref(),
+                  Some("Device" | "OnboardingKey" | "RecoveryKey")
+                ) =>
+            {
+              return Err(
+                anyhow!(
+                  "Device keys can't use the auth management api"
+                )
+                .status_code(StatusCode::FORBIDDEN),
+              );
+            }
+            Err(e) => return Err(e),
+          }
         }
       };
       let user = get_user(&user_id)
         .await
         .map_err(deleted_user_unauthorized)?;
-      if !user.enabled {
+      if !user.enabled || (signed && user.workload.is_some()) {
         return Err(
           anyhow!("Invalid client credentials")
             .status_code(StatusCode::UNAUTHORIZED),
@@ -892,9 +990,11 @@ impl AuthImpl for CicadaAuthImpl {
     info: ExternalLoginInfo,
   ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
     Box::pin(async move {
+      let stored_provider = is_stored_provider(&info.provider_id);
       let synced = sync_external_user(
         user_id.clone(),
         info.provider_id,
+        stored_provider,
         ExternalUserReport {
           groups: info.groups,
           admin: info.admin,
@@ -1010,6 +1110,17 @@ impl AuthImpl for CicadaAuthImpl {
       )
       .map(|_| ())
     })
+  }
+
+  /// After [Self::update_trusted_issuer] stored an update (which
+  /// synced the users in its own transaction already), and for
+  /// every issuer at startup.
+  fn sync_workload_users(
+    &self,
+    issuer_id: String,
+    rules: Vec<WorkloadAccess>,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(trusted_issuer::sync_workload_users(issuer_id, rules))
   }
 
   fn delete_trusted_issuer(
@@ -1194,8 +1305,152 @@ impl AuthImpl for CicadaAuthImpl {
     })
   }
 
+  // ================
+  // = SIGNING KEYS =
+  // ================
+
+  /// Core's key, which users' signing keys, devices, onboarding
+  /// keys and recovery keys sign their requests for (mogh_auth's
+  /// signed requests; Core's own
+  /// [middleware::get_client_from_auth] matches the signer).
+  ///
+  /// ⚠️ With it anyone can make a signature any public key
+  /// verifies as (the Noise responder's key compromise
+  /// impersonation): it guards every signing credential, a super
+  /// admin's signing keys included, like the jwt secret guards the
+  /// sessions.
   fn server_private_key(&self) -> Option<&RotatableKeyPair> {
     Some(core_keys())
+  }
+
+  /// `signed_request_timestamp_tolerance_ms` (default 1 second).
+  fn signing_key_timestamp_tolerance_ms(&self) -> u64 {
+    core_config().signed_request_timestamp_tolerance_ms
+  }
+
+  /// [MAX_HTTP_BODY_BYTES](cicada_client::MAX_HTTP_BODY_BYTES) (the
+  /// auth server's 2 MB default, which axum's body extractors apply
+  /// to the request apis as well): Periphery's http transport
+  /// leaves larger files local against it.
+  fn signed_request_body_limit(&self) -> usize {
+    cicada_client::MAX_HTTP_BODY_BYTES
+  }
+
+  /// A new signing key of the user (the auth server validated the
+  /// name and whitelist, and normalized the public key or generated
+  /// the pair). Unique among every credential's public key (the
+  /// `credential_public_keys` registry: 409), and never Core's own
+  /// (400). Workload users are refused (403) here as well as by the
+  /// auth server: they only act through the short lived tokens of
+  /// their exchanges.
+  fn create_signing_key(
+    &self,
+    user_id: String,
+    body: mogh_auth_client::api::manage::CreateApiKey,
+    public_key: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    // 0 means "never expires", as for api keys.
+    let expires = expires_at_from_millis(body.expires);
+    Box::pin(async move {
+      let expires = expires?;
+      if public_key == core_keys().load().public.as_str() {
+        return Err(
+          anyhow!("Core's own public key can't be a signing key")
+            .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
+      let user = get_user(&user_id)
+        .await
+        .map_err(deleted_user_unauthorized)?;
+      if user.workload.is_some() {
+        return Err(
+          anyhow!("Workload users can't create credentials")
+            .status_code(StatusCode::FORBIDDEN),
+        );
+      }
+      let name = body.name.clone();
+      recorded(
+        LogOperation::Create,
+        Some(&user_id),
+        |created| match created {
+          Ok(created) => {
+            AuditTarget::id(LogTargetKind::SigningKey, &created.id)
+          }
+          Err(_) => {
+            AuditTarget::name(LogTargetKind::SigningKey, name)
+          }
+        },
+        create_signing_key(CreateSigningKeyQuery {
+          user: UserId(user_id.clone()),
+          name: body.name,
+          public_key,
+          enabled: true,
+          expires_at: expires,
+          // Already trimmed + validated by the auth server.
+          cidr_whitelist: body.cidr_whitelist,
+        })
+        .await,
+      )
+      .map(|_| ())
+    })
+  }
+
+  /// The usable key (401 otherwise). Only reached by the auth
+  /// server's own request authentication, which Cicada overrides
+  /// (the same check, [signing_key::find_verify_signing_key]).
+  fn get_signing_key(
+    &self,
+    public_key: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<BoxAuthApiKey>>
+  {
+    Box::pin(async move {
+      signing_key::find_verify_signing_key(&public_key).await.map(
+        |key| {
+          AuthApiKey {
+            user_id: key.user.0,
+            cidr_whitelist: key.cidr_whitelist,
+          }
+          .into()
+        },
+      )
+    })
+  }
+
+  /// The owner of any key with the public key, disabled and
+  /// expired ones included (`DeleteSigningKey`, and the create's
+  /// pre-check): 404 when there is none.
+  fn get_signing_key_owner_id(
+    &self,
+    public_key: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<String>> {
+    Box::pin(async move {
+      find_signing_key(&public_key)
+        .await?
+        .map(|key| key.user.0)
+        .context("No signing key found")
+        .status_code(StatusCode::NOT_FOUND)
+    })
+  }
+
+  fn delete_signing_key(
+    &self,
+    public_key: String,
+  ) -> mogh_auth_server::DynFuture<mogh_error::Result<()>> {
+    Box::pin(async move {
+      recorded(
+        LogOperation::Delete,
+        None,
+        |deleted| match deleted {
+          Ok(deleted) => {
+            AuditTarget::id(LogTargetKind::SigningKey, &deleted.id)
+              .map(|target| target.named(&deleted.name))
+          }
+          Err(_) => None,
+        },
+        delete_signing_key_with_public_key(&public_key).await,
+      )
+      .map(|_| ())
+    })
   }
 
   // ============

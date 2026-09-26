@@ -37,7 +37,6 @@ pub(super) async fn api_tokens_suite() {
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
       api_key: key.id.clone(),
-      user: user.id.clone(),
       name: String::from("test"),
       token_hash: String::from("hash-1"),
       expires_at: expires,
@@ -78,7 +77,6 @@ pub(super) async fn api_tokens_suite() {
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
       api_key: key.id.clone(),
-      user: user.id.clone(),
       name: String::new(),
       token_hash: String::from("hash-expired"),
       expires_at: now - chrono::Duration::hours(1),
@@ -119,7 +117,6 @@ pub(super) async fn api_tokens_suite() {
   query::api_token::create_api_token(
     query::api_token::CreateApiTokenQuery {
       api_key: key.id.clone(),
-      user: user.id.clone(),
       name: String::new(),
       token_hash: String::from("hash-2"),
       expires_at: expires,

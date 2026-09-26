@@ -379,6 +379,19 @@ pub struct AuditActor {
   pub name: Option<String>,
 }
 
+impl AuditActor {
+  /// Core itself, for its own work outside any request (the
+  /// startup sync of the workload users): the nil id and the name
+  /// `Core`.
+  pub fn system() -> AuditActor {
+    AuditActor {
+      kind: ClientType::System,
+      id: Uuid::nil(),
+      name: Some(String::from("Core")),
+    }
+  }
+}
+
 /// Records one audit log per target (one target-less log for
 /// requests that address no particular resource), on a spawned
 /// task so the response is never delayed. `ip` is the client ip

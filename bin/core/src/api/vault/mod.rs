@@ -304,8 +304,8 @@ async fn client_for_request(
     .context("X-Vault-Token is not valid UTF-8")?
     .trim();
 
-  // A short lived token from AppRole login (or the native
-  // `POST /token`): resolved from the token store, no bcrypt, so
+  // A short lived token from AppRole login (or the write api's
+  // CreateApiToken): resolved from the token store, no bcrypt, so
   // it is not rate limited (one indexed lookup, like the native
   // token paths).
   if token.starts_with(TOKEN_PREFIX) && !token.contains(':') {
@@ -1293,6 +1293,7 @@ mod test_suite {
         groups: vec![String::from("readers")],
         admin: false,
         subject: String::from("repo:org/app"),
+        stored_issuer: false,
       },
     )
     .await

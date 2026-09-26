@@ -130,16 +130,18 @@ pub(super) async fn nodes_suite()
   );
 
   // Cross-filesystem move re-homes the whole subtree with new inodes
-  let moved =
-    query::node::move_node(cicada_client::api::write::MoveNode {
+  let moved = query::node::move_node(
+    cicada_client::api::write::MoveNode {
       id: folder.id.clone(),
       filesystem: Some(fs2.id.clone()),
       parent: None,
       interpolated: None,
       environments: Vec::new(),
-    })
-    .await
-    .unwrap();
+    },
+    &fs.id,
+  )
+  .await
+  .unwrap();
   assert_eq!(moved.filesystem.0, fs2.id.0);
   assert_eq!(moved.parent, 1);
   // The move UPDATE sets no updated_at itself; the database
@@ -177,65 +179,76 @@ pub(super) async fn nodes_suite()
 
   // Move validation: a folder cannot move into its own subtree
   // (would detach it from the root as an unreachable cycle).
-  let err =
-    query::node::move_node(cicada_client::api::write::MoveNode {
+  let err = query::node::move_node(
+    cicada_client::api::write::MoveNode {
       id: moved.id.clone(),
       filesystem: Some(fs2.id.clone()),
       parent: Some(moved_sub.inode),
       interpolated: None,
       environments: Vec::new(),
-    })
-    .await
-    .unwrap_err();
+    },
+    &fs2.id,
+  )
+  .await
+  .unwrap_err();
   assert!(format!("{err:?}").contains("own subtree"), "{err:?}");
 
   // The destination must be a folder...
-  let err =
-    query::node::move_node(cicada_client::api::write::MoveNode {
+  let err = query::node::move_node(
+    cicada_client::api::write::MoveNode {
       id: moved_sub.id.clone(),
       filesystem: None,
       parent: Some(moved_file.inode),
       interpolated: None,
       environments: Vec::new(),
-    })
-    .await
-    .unwrap_err();
+    },
+    &fs2.id,
+  )
+  .await
+  .unwrap_err();
   assert!(format!("{err:?}").contains("not a folder"), "{err:?}");
 
   // ...and must exist.
-  let err =
-    query::node::move_node(cicada_client::api::write::MoveNode {
+  let err = query::node::move_node(
+    cicada_client::api::write::MoveNode {
       id: moved_sub.id.clone(),
       filesystem: None,
       parent: Some(999_999),
       interpolated: None,
       environments: Vec::new(),
-    })
-    .await
-    .unwrap_err();
+    },
+    &fs2.id,
+  )
+  .await
+  .unwrap_err();
   assert!(format!("{err:?}").contains("not found"), "{err:?}");
 
   // Passing the node's own filesystem is normalized to a simple
   // reparent: the subtree keeps its inodes.
-  let refiled =
-    query::node::move_node(cicada_client::api::write::MoveNode {
+  let refiled = query::node::move_node(
+    cicada_client::api::write::MoveNode {
       id: moved_file.id.clone(),
       filesystem: Some(fs2.id.clone()),
       parent: Some(moved_sub.inode),
       interpolated: None,
       environments: Vec::new(),
-    })
-    .await
-    .unwrap();
+    },
+    &fs2.id,
+  )
+  .await
+  .unwrap();
   assert_eq!(refiled.inode, moved_file.inode, "inode preserved");
   assert_eq!(refiled.parent, moved_sub.inode);
 
   // A first recursive delete archives the subtree (rows stay,
   // hidden from listings)
-  let archived =
-    query::node::delete_node(NodeId(moved.id.0.clone()), None)
-      .await
-      .unwrap();
+  let archived = query::node::delete_node(
+    NodeId(moved.id.0.clone()),
+    &moved.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
   assert_eq!(archived.len(), 3);
   assert!(archived.iter().all(|n| n.archived.is_some()));
   assert_eq!(
@@ -261,10 +274,13 @@ pub(super) async fn nodes_suite()
   assert_eq!(roots[0].folders, 1);
   assert_eq!(roots[0].files, 1);
   // A second delete removes the subtree for real, with no orphans
-  let deleted =
-    query::node::delete_node(NodeId(moved.id.0.clone()), None)
-      .await
-      .unwrap();
+  let deleted = query::node::delete_node(
+    NodeId(moved.id.0.clone()),
+    &moved.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
   assert_eq!(deleted.len(), 3);
   let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nodes")
     .fetch_one(crate::db::pool())
@@ -313,12 +329,20 @@ pub(super) async fn inode_allocation_suite() {
 
   // Purge (archive + delete) the highest inode: it stays allocated.
   let highest = created.iter().max_by_key(|node| node.inode).unwrap();
-  query::node::delete_node(highest.id.clone(), None)
-    .await
-    .unwrap();
-  query::node::delete_node(highest.id.clone(), None)
-    .await
-    .unwrap();
+  query::node::delete_node(
+    highest.id.clone(),
+    &highest.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
+  query::node::delete_node(
+    highest.id.clone(),
+    &highest.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
   let next = query::node::create_node(query::node::CreateNodeQuery {
     filesystem: fs.id.clone(),
     parent: 1,

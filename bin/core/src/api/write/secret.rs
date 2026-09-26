@@ -60,9 +60,7 @@ async fn environment_write_key(
     return Ok(id);
   }
   let id = query::encryption_key::default_encryption_key().await?.id;
-  query::environment::pin_encryption_key(&environment.id, &id)
-    .await?;
-  Ok(id)
+  query::environment::pin_encryption_key(&environment.id, &id).await
 }
 
 impl Resolve<WriteArgs> for CreateSecret {
@@ -581,15 +579,19 @@ impl Resolve<WriteArgs> for RotateSecretEnvelopeKey {
       .encryption_key
       .context("Secret has data but no encryption key")?;
 
-    // Re encrypt data with new envelope key
+    // Re encrypt data with new envelope key, written back guarded
+    // on the envelope read: a write in between is a 409, never
+    // reverted.
+    let expected_key = data.key.clone();
     let data =
       rotate_envelope_key(&encryption_key.0, data, &secret.id.0)
         .await?;
 
-    let secret = query::secret::update_secret_data(
+    let secret = query::secret::update_secret_envelope(
       self.id,
       encryption_key,
       data,
+      &expected_key,
     )
     .await?;
 

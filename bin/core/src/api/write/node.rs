@@ -74,8 +74,7 @@ async fn filesystem_write_key(
     return Ok(id);
   }
   let id = query::encryption_key::default_encryption_key().await?.id;
-  query::filesystem::pin_encryption_key(&filesystem.id, &id).await?;
-  Ok(id)
+  query::filesystem::pin_encryption_key(&filesystem.id, &id).await
 }
 
 impl Resolve<WriteArgs> for CreateNode {
@@ -246,7 +245,8 @@ impl Resolve<WriteArgs> for UpdateNode {
       std::mem::take(&mut self.environments),
     )
     .await?;
-    let node = query::node::update_node(self, &node).await?;
+    let node =
+      query::node::update_node(self, &node.filesystem).await?;
     decrypt_node(node, &interpolation).await
   }
 }
@@ -327,8 +327,12 @@ impl Resolve<WriteArgs> for UpdateNodeData {
         data: data.clone(),
       });
 
+    // Written only while the node is still where this read found
+    // it, under the key chosen here (409 otherwise, see
+    // update_node_data_checkpointed).
     let node = query::node::update_node_data_checkpointed(
       self.id,
+      &filesystem.id,
       encryption_key,
       data,
       size,
@@ -434,8 +438,10 @@ impl Resolve<WriteArgs> for UpdateNodeDataBytes {
         data: data.clone(),
       });
 
+    // See UpdateNodeData.
     let node = query::node::update_node_data_checkpointed(
       node_id,
+      &filesystem.id,
       encryption_key,
       data,
       size,
@@ -538,6 +544,9 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
       .context("Node has data but no encryption key")?;
     // Re encrypt data with new envelope key. The plaintext is
     // unchanged: the envelope-only write keeps the stored size.
+    // Guarded on the envelope read: a write in between is a 409,
+    // never reverted.
+    let expected_key = data.key.clone();
     let data =
       rotate_envelope_key(&encryption_key.0, data, &node.id.0)
         .await?;
@@ -545,6 +554,7 @@ impl Resolve<WriteArgs> for RotateNodeEnvelopeKey {
       self.id,
       encryption_key,
       data,
+      &expected_key,
     )
     .await?;
     decrypt_node(node, &interpolation).await
@@ -598,8 +608,10 @@ impl Resolve<WriteArgs> for MoveNode {
     )
     .await?;
 
+    // The move re-reads the node under its lock, and refuses (409)
+    // if it left the filesystem authorized here in the meantime.
     let source = node.filesystem;
-    let node = query::node::move_node(self).await?;
+    let node = query::node::move_node(self, &source).await?;
     if node.filesystem.0 != source.0 {
       rekey_moved_subtree(&node).await?;
     }
@@ -684,8 +696,14 @@ impl Resolve<WriteArgs> for DeleteNode {
       self.environments,
     )
     .await?;
-    let deleted =
-      query::node::delete_node(self.id, self.move_children).await?;
+    // The delete re-reads the node under its lock, and refuses
+    // (409) if it left the filesystem checked here in the meantime.
+    let deleted = query::node::delete_node(
+      self.id,
+      &node.filesystem,
+      self.move_children,
+    )
+    .await?;
     Ok(decrypt_nodes_lossy(deleted, &interpolation).await)
   }
 }
@@ -731,7 +749,8 @@ impl Resolve<WriteArgs> for BatchDeleteNodes {
       if node.archived.is_none() {
         ensure_filesystem_not_managed(&node.filesystem).await?;
       }
-      Ok(id)
+      // Re-checked under the delete's lock (409 if it moved).
+      Ok((id, node.filesystem))
     })
     .await?;
     if ids.is_empty() {
@@ -777,7 +796,10 @@ impl Resolve<WriteArgs> for RestoreNode {
       self.environments,
     )
     .await?;
-    let restored = query::node::restore_node(self.id).await?;
+    // The restore re-reads the node under its lock, and refuses
+    // (409) if it left the filesystem checked here in the meantime.
+    let restored =
+      query::node::restore_node(self.id, &node.filesystem).await?;
     Ok(decrypt_nodes_lossy(restored, &interpolation).await)
   }
 }
@@ -820,7 +842,7 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
       )
       .await?;
       ensure_filesystem_not_managed(&node.filesystem).await?;
-      Ok((id, node.archived.is_some()))
+      Ok((id, node.archived.is_some(), node.filesystem))
     })
     .await?;
     // Unlike RestoreNode, an id that is not archived is skipped
@@ -835,24 +857,27 @@ impl Resolve<WriteArgs> for BatchRestoreNodes {
     let already_restored = std::sync::Arc::new(
       std::sync::Mutex::new(std::collections::HashSet::new()),
     );
-    let restored = restore_all_in_tx(nodes, |tx, (id, archived)| {
-      let already_restored = already_restored.clone();
-      Box::pin(async move {
-        let lock = || {
-          already_restored.lock().unwrap_or_else(|e| e.into_inner())
-        };
-        if !archived || lock().contains(&id.0) {
-          return Ok(Vec::new());
-        }
-        let restored = query::node::restore_node_on(tx, id).await?;
-        lock().extend(restored.iter().map(|node| node.id.0.clone()));
-        Ok(restored)
+    let restored =
+      restore_all_in_tx(nodes, |tx, (id, archived, filesystem)| {
+        let already_restored = already_restored.clone();
+        Box::pin(async move {
+          let lock = || {
+            already_restored.lock().unwrap_or_else(|e| e.into_inner())
+          };
+          if !archived || lock().contains(&id.0) {
+            return Ok(Vec::new());
+          }
+          let restored =
+            query::node::restore_node_on(tx, id, &filesystem).await?;
+          lock()
+            .extend(restored.iter().map(|node| node.id.0.clone()));
+          Ok(restored)
+        })
       })
-    })
-    .await?
-    .into_iter()
-    .flatten()
-    .collect();
+      .await?
+      .into_iter()
+      .flatten()
+      .collect();
     Ok(decrypt_nodes_lossy(restored, &interpolation).await)
   }
 }

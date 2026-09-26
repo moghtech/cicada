@@ -22,6 +22,10 @@
 --   pg_trgm is a trusted contrib extension, bundled in
 --   the standard postgres images and available on managed
 --   providers.
+--
+-- This migration needs PostgreSQL 15+ (NULLS NOT DISTINCT on
+-- logs_read_dedupe; the key-chain walk's CYCLE clause needs 14).
+-- Installing pg_trgm needs CREATE on the database (its owner has it).
 
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
@@ -84,6 +88,11 @@ CREATE TABLE encryption_keys (
   -- hold its purge until they are purged) and cannot be restored
   -- before it is.
   archived                TIMESTAMPTZ,
+  -- Archiving clears both flags in the same statement; this keeps a
+  -- flag write that raced the archive off the archived row.
+  CONSTRAINT encryption_keys_flags_active CHECK (
+    archived IS NULL OR NOT (is_default OR is_app)
+  ),
   created_at              TIMESTAMPTZ NOT NULL,
   updated_at              TIMESTAMPTZ NOT NULL
 );
@@ -150,7 +159,8 @@ CREATE TABLE key_providers (
   credential_data_nonce  TEXT,
   CONSTRAINT key_providers_credential_envelope CHECK (
     (
-      credential_key IS NULL
+      encryption_key IS NULL
+      AND credential_key IS NULL
       AND credential_key_nonce IS NULL
       AND credential_data IS NULL
       AND credential_data_nonce IS NULL
@@ -185,28 +195,12 @@ ALTER TABLE encryption_keys
   FOREIGN KEY (provider) REFERENCES key_providers(id)
   ON DELETE RESTRICT;
 
--- An External key loads through its provider's credential, which
--- loads through the provider's bootstrap key, which may itself be
--- External: key -> provider -> bootstrap key -> ... The chain must
--- end at a non-External key. A loop would load through itself and
--- wait on its own load forever, so no write may close one.
---
--- Only an update can: a new row has nothing pointing at it yet.
--- Any loop an update closes passes through the updated row, so the
--- walk starts there (a key from itself, a provider from its new
--- bootstrap key) and any repeat is the new loop. Archived rows are
--- walked too, so a restore can never bring a loop back.
---
--- The advisory lock ('KeyChain' in ASCII) serializes the check
--- against every other edge change until commit. Each statement of
--- this (volatile) function reads a fresh snapshot, taken after the
--- lock, so two crossing changes (each closing half of a loop)
--- can't both pass: the second sees the first's commit.
 -- The load chain from a key, any state: the key and its provider,
 -- then its provider's bootstrap key and that key's provider, and so
 -- on. A repeated key ends the walk as its `is_cycle` row. The one
--- walk behind both the trigger below and the write handlers'
--- pre-check (key_chain_reaches_provider).
+-- walk behind the loop trigger (ensure_acyclic_key_chain below),
+-- encryption_key_self_loading, and the write handlers' pre-check
+-- (key_chain_reaches_provider).
 CREATE FUNCTION encryption_key_chain(start_key UUID)
 RETURNS TABLE (key_id UUID, provider_id UUID, is_cycle BOOLEAN)
 LANGUAGE sql STABLE AS $$
@@ -237,6 +231,24 @@ LANGUAGE sql STABLE AS $$
     )
 $$;
 
+-- An External key loads through its provider's credential, which
+-- loads through the provider's bootstrap key, which may itself be
+-- External: key -> provider -> bootstrap key -> ... The chain must
+-- end at a non-External key. A loop would load through itself and
+-- wait on its own load forever, so no write may close one.
+--
+-- Only an update can: a new row has nothing pointing at it yet.
+-- Any loop an update closes passes through the updated row, so the
+-- walk starts there (a key from itself, a provider from its new
+-- bootstrap key) and any repeat is the new loop. Archived rows are
+-- walked too, so a restore can never bring a loop back.
+--
+-- The advisory lock ('KeyChain' in ASCII) serializes the check
+-- against every other edge change until commit. Under READ
+-- COMMITTED (the isolation Core runs at) each statement of this
+-- (volatile) function reads a fresh snapshot, taken after the lock,
+-- so two crossing changes (each closing half of a loop) can't both
+-- pass: the second sees the first's commit.
 CREATE FUNCTION ensure_acyclic_key_chain() RETURNS trigger
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -295,6 +307,12 @@ CREATE TABLE users (
   -- by every enrollment (which shows the codes once), one removed
   -- per recovery login, emptied on unenrollment.
   totp_recovery_codes TEXT[] NOT NULL DEFAULT '{}',
+  -- Whether an external login (OIDC / GitHub / Google, token
+  -- exchange, the Vault api's jwt login) skips the second factor the
+  -- user enrolled, leaving it to the provider. On by default. A user
+  -- who turns it off in their profile completes the second factor
+  -- after a provider login, and token exchange refuses them (it
+  -- cannot ask for the second factor).
   external_skip_2fa  BOOLEAN NOT NULL DEFAULT TRUE,
   groups             TEXT[] NOT NULL DEFAULT '{}',
   admin              BOOLEAN NOT NULL DEFAULT FALSE,
@@ -400,9 +418,9 @@ CREATE TABLE external_logins (
 -- public OIDC client) holds no envelope and no key.
 CREATE TABLE login_providers (
   id                     UUID PRIMARY KEY,
-  -- The id the auth server generated for the provider: part of its
-  -- login / callback urls and stored on the users' links
-  -- (external_logins.provider_id). Never reused.
+  -- The id the auth server generated for the provider, stored on
+  -- the users' links (external_logins.provider_id). Never reused,
+  -- and unlike the slug never changes.
   provider_id            TEXT NOT NULL UNIQUE,
   name                   TEXT NOT NULL,
   -- The part of the provider's login / callback urls naming it
@@ -474,6 +492,8 @@ CREATE TABLE api_keys (
   user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   name        TEXT NOT NULL DEFAULT '',
   key         TEXT NOT NULL UNIQUE,
+  -- The bcrypt hash of the key's secret (the secret itself is
+  -- never stored).
   secret      TEXT NOT NULL,
   enabled     BOOLEAN NOT NULL DEFAULT TRUE,
   expires_at  TIMESTAMPTZ,
@@ -488,16 +508,16 @@ CREATE TABLE api_keys (
 CREATE INDEX api_keys_name_trgm
   ON api_keys USING GIN (name gin_trgm_ops);
 
--- Short lived tokens minted from api keys (native `POST /token`,
--- and the Vault compatible API's AppRole login). A token carries
--- the key holder's permissions until `expires_at`, is renewable up
--- to `max_expires_at`, and is revoked by deleting the row (also
+-- Short lived tokens minted from api keys (the write api's
+-- CreateApiToken, and the Vault compatible API's AppRole login). A
+-- token acts as its key's user (api_keys.user_id): it carries the
+-- key holder's permissions until `expires_at`, is renewable up to
+-- `max_expires_at`, and is revoked by deleting the row (also
 -- covered by the parent key / user cascades). Only the sha256 hash
 -- of the token string is stored.
 CREATE TABLE api_tokens (
   id              UUID PRIMARY KEY,
   api_key_id      UUID NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
-  user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   name            TEXT NOT NULL DEFAULT '',
   token_hash      TEXT NOT NULL UNIQUE,
   expires_at      TIMESTAMPTZ NOT NULL,
@@ -510,15 +530,45 @@ CREATE INDEX api_tokens_api_key ON api_tokens(api_key_id);
 -- Serves the lazy purge of expired rows on mint.
 CREATE INDEX api_tokens_expires ON api_tokens(expires_at);
 
+-- Key pairs users authenticate requests with (mogh_auth signing
+-- keys): the user keeps the private key and signs each request
+-- (X-API-SIGNATURE / X-API-TIMESTAMP, a Noise IK message for Core's
+-- key over the method, path and query, timestamp and body hash);
+-- Core stores the public key and recognizes the signer by it. The
+-- same rules as api_keys: the owner's names unique, enabled,
+-- expiry, a source ip whitelist on top of the user's. No secret is
+-- stored.
+CREATE TABLE signing_keys (
+  id          UUID PRIMARY KEY,
+  user_id     UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name        TEXT NOT NULL,
+  -- Base64 spki der, canonical (the form the request handshake
+  -- produces). Unique here and, through credential_public_keys,
+  -- across every credential kind.
+  public_key  TEXT NOT NULL UNIQUE,
+  enabled     BOOLEAN NOT NULL DEFAULT TRUE,
+  expires_at  TIMESTAMPTZ,
+  -- Source ip whitelist for requests signed with this key (on top
+  -- of the owning user's). Empty means all ips allowed.
+  cidr_whitelist TEXT[] NOT NULL DEFAULT '{}',
+  created_at  TIMESTAMPTZ NOT NULL,
+  updated_at  TIMESTAMPTZ NOT NULL,
+  UNIQUE (user_id, name)
+);
+
+CREATE INDEX signing_keys_name_trgm
+  ON signing_keys USING GIN (name gin_trgm_ops);
+
 CREATE TABLE devices (
   id          UUID PRIMARY KEY,
   name        TEXT NOT NULL UNIQUE,
   enabled     BOOLEAN NOT NULL DEFAULT FALSE,
   groups      TEXT[] NOT NULL DEFAULT '{}',
-  -- Liveness for the websocket api: when the device last had a
-  -- live connection (last inbound frame, flushed periodically while
-  -- connected and at connect / disconnect). Telemetry, not config:
-  -- see the devices_updated_at trigger.
+  -- Liveness: when the device was last seen. With a websocket, its
+  -- last inbound frame (flushed periodically while connected and at
+  -- connect / disconnect); without one, its latest signed http
+  -- request (throttled). Telemetry, not config: see the
+  -- devices_updated_at trigger.
   last_seen_at TIMESTAMPTZ,
   -- Source ip whitelist (CIDR ranges / bare ips) enforced on every
   -- request of the device. Empty means all ips allowed.
@@ -596,6 +646,58 @@ CREATE TABLE recovery_keys (
 
 CREATE INDEX recovery_keys_device_id ON recovery_keys (device_id);
 
+-- Every public key a credential signs requests with, whatever its
+-- table (device_public_keys, onboarding_keys, recovery_keys,
+-- signing_keys). A signed request names its signer by public key
+-- alone, and its X-API-TYPE (which picks the table) is not covered
+-- by the signature: one key must never belong to two credentials,
+-- or a captured request could be replayed as the other one within
+-- the timestamp tolerance. Kept by the triggers below; the primary
+-- key refuses a second holder (409 in db/sql.rs). Row triggers do
+-- not fire on TRUNCATE: truncate this table with the others.
+CREATE TABLE credential_public_keys (
+  public_key  TEXT PRIMARY KEY,
+  kind        TEXT NOT NULL CONSTRAINT credential_public_keys_kind
+    CHECK (kind IN
+      ('Device', 'OnboardingKey', 'RecoveryKey', 'SigningKey'))
+);
+
+-- Registers NEW.public_key for the credential kind TG_ARGV[0], and
+-- releases OLD.public_key. An AFTER row trigger: a statement's own
+-- conflict (a key held by another row of the same table) fails on
+-- that table's constraint first.
+CREATE FUNCTION register_credential_public_key() RETURNS trigger
+LANGUAGE plpgsql AS
+$$
+BEGIN
+  IF TG_OP IN ('UPDATE', 'DELETE') THEN
+    DELETE FROM credential_public_keys
+      WHERE public_key = OLD.public_key AND kind = TG_ARGV[0];
+  END IF;
+  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+    INSERT INTO credential_public_keys (public_key, kind)
+      VALUES (NEW.public_key, TG_ARGV[0]);
+  END IF;
+  RETURN NULL;
+END
+$$;
+
+CREATE TRIGGER device_public_keys_registry
+  AFTER INSERT OR DELETE OR UPDATE OF public_key ON device_public_keys
+  FOR EACH ROW EXECUTE FUNCTION register_credential_public_key('Device');
+CREATE TRIGGER onboarding_keys_registry
+  AFTER INSERT OR DELETE OR UPDATE OF public_key ON onboarding_keys
+  FOR EACH ROW
+  EXECUTE FUNCTION register_credential_public_key('OnboardingKey');
+CREATE TRIGGER recovery_keys_registry
+  AFTER INSERT OR DELETE OR UPDATE OF public_key ON recovery_keys
+  FOR EACH ROW
+  EXECUTE FUNCTION register_credential_public_key('RecoveryKey');
+CREATE TRIGGER signing_keys_registry
+  AFTER INSERT OR DELETE OR UPDATE OF public_key ON signing_keys
+  FOR EACH ROW
+  EXECUTE FUNCTION register_credential_public_key('SigningKey');
+
 -- Filesystem providers: git hosts (base endpoint + credential)
 -- that populate filesystems by materialized sync. Each sourced
 -- filesystem names its own repository (plus ref / subfolder) in
@@ -613,8 +715,11 @@ CREATE TABLE filesystem_providers (
   -- The base https URL repositories are appended to (or a local
   -- path prefix, for tests).
   endpoint            TEXT NOT NULL,
-  -- Seconds between automatic syncs. 0 = manual Refresh only.
-  poll_interval_secs  BIGINT NOT NULL DEFAULT 300,
+  -- Seconds between automatic syncs. 0 = manual Refresh only. At
+  -- most 100 years, keeping the poller's interval arithmetic in range.
+  poll_interval_secs  BIGINT NOT NULL DEFAULT 300
+    CONSTRAINT filesystem_providers_poll_interval_range
+    CHECK (poll_interval_secs BETWEEN 0 AND 3153600000),
   -- The credential (an https token) is optional — public
   -- repositories need none — and stored one of two ways, see
   -- secret_providers: a file on the Core host (token_path), or
@@ -628,7 +733,8 @@ CREATE TABLE filesystem_providers (
   credential_data_nonce  TEXT,
   CONSTRAINT filesystem_providers_credential_envelope CHECK (
     (
-      credential_key IS NULL
+      encryption_key IS NULL
+      AND credential_key IS NULL
       AND credential_key_nonce IS NULL
       AND credential_data IS NULL
       AND credential_data_nonce IS NULL
@@ -677,14 +783,15 @@ CREATE TABLE filesystems (
   -- provider: `provider IS NOT NULL` means sourced; provider and
   -- repo are set together (checked below); the sync status
   -- columns are read-only through the API.
-  provider        UUID REFERENCES filesystem_providers(id),
+  provider        UUID REFERENCES filesystem_providers(id) ON DELETE RESTRICT,
   -- The repository path on the provider, appended to its endpoint
   -- to form the clone URL. Eg. 'org/configs' on
   -- 'https://github.com'.
   repo            TEXT,
   -- The branch / tag synced from. NULL = the remote HEAD.
   git_ref         TEXT,
-  -- The repo subfolder this filesystem materializes.
+  -- The repo subfolder this filesystem materializes, or a single
+  -- file (materialized as the only file at the filesystem root).
   -- '' = the repo root.
   subpath         TEXT NOT NULL DEFAULT '',
   -- The commit of the last successful sync, for change detection.
@@ -767,7 +874,14 @@ CREATE TABLE nodes (
   UNIQUE (filesystem, inode),
   CHECK ((data_key IS NULL) = (data_data IS NULL)
      AND (data_key IS NULL) = (data_key_nonce IS NULL)
-     AND (data_key IS NULL) = (data_data_nonce IS NULL))
+     AND (data_key IS NULL) = (data_data_nonce IS NULL)),
+  -- A data envelope always names the key that decrypts it, and a
+  -- key is only ever pinned together with one. Only files hold
+  -- data.
+  CONSTRAINT nodes_data_keyed CHECK (
+    (encryption_key IS NULL) = (data_key IS NULL)
+  ),
+  CONSTRAINT nodes_data_on_files CHECK (data_key IS NULL OR kind = 'File')
 );
 
 CREATE INDEX nodes_fs_parent ON nodes(filesystem, parent);
@@ -791,14 +905,20 @@ CREATE INDEX nodes_encryption_key
 -- under a key other than the filesystem's) and the
 -- filesystem-wide rotation listing: index-only over the
 -- envelope-holding nodes of a filesystem, instead of a heap fetch
--- per node for every listed filesystem.
+-- per node for every listed filesystem. The predicate names the key,
+-- not the envelope (the same rows, by nodes_data_keyed): data_data
+-- changes on every content write, and a predicate column would make
+-- all of them non-HOT updates touching every index on the table.
 CREATE INDEX nodes_fs_key
   ON nodes(filesystem, encryption_key)
-  WHERE data_data IS NOT NULL;
+  WHERE encryption_key IS NOT NULL;
 
--- The node archive listing orders by archive time.
+-- The node archive listing orders by archive time, newest first:
+-- a backward scan here (ascending, every archive lands on the
+-- rightmost leaf, which splits by fillfactor instead of 50/50, cf.
+-- logs_created_at).
 CREATE INDEX nodes_archived
-  ON nodes(archived DESC)
+  ON nodes(archived)
   WHERE archived IS NOT NULL;
 
 -- The dashboard file count (GetCounts.files): active files per
@@ -838,8 +958,9 @@ CREATE TABLE inode_counters (
 CREATE TABLE environments (
   id              UUID PRIMARY KEY,
   -- The leaf name, unique among active siblings (through `path`).
-  -- Validated at the api boundary like filesystem names: not
-  -- empty, not `.` / `..`, no `/` or NUL.
+  -- Validated at the api boundary (api/write/names.rs): a single
+  -- path component (not empty, not `.` / `..`, no `/` or NUL),
+  -- without the separators of the environment list / spec grammars.
   name            TEXT NOT NULL,
   -- The parent environment, NULL for a root. RESTRICT: a parent
   -- is purged only once its children are gone (the api refuses
@@ -910,10 +1031,19 @@ CREATE TABLE secrets (
   updated_at      TIMESTAMPTZ NOT NULL,
   CHECK ((data_key IS NULL) = (data_data IS NULL)
      AND (data_key IS NULL) = (data_key_nonce IS NULL)
-     AND (data_key IS NULL) = (data_data_nonce IS NULL))
+     AND (data_key IS NULL) = (data_data_nonce IS NULL)),
+  -- A data envelope always names the key that decrypts it, and a
+  -- key is only ever pinned together with one.
+  CONSTRAINT secrets_data_keyed CHECK (
+    (encryption_key IS NULL) = (data_key IS NULL)
+  )
 );
 
-CREATE INDEX secrets_environment ON secrets(environment);
+-- Environment-scoped listings, the FK cascade, and the lookups by
+-- name that cover archived secrets too (versioned Vault reads,
+-- metadata reads, undelete / destroy), which the partial unique
+-- index below cannot serve.
+CREATE INDEX secrets_environment_name ON secrets(environment, name);
 
 -- (name, environment) only unique among active secrets, so archived
 -- secrets never block creating (or restoring) one with their name.
@@ -930,14 +1060,16 @@ CREATE INDEX secrets_encryption_key
   WHERE encryption_key IS NOT NULL;
 
 -- The per-environment `unrotated_secrets` count and the
--- environment-wide rotation listing, cf. nodes_fs_key.
+-- environment-wide rotation listing, cf. nodes_fs_key (the
+-- predicate names the key, keeping value writes HOT).
 CREATE INDEX secrets_env_key
   ON secrets(environment, encryption_key)
-  WHERE data_data IS NOT NULL;
+  WHERE encryption_key IS NOT NULL;
 
--- The secret archive listing orders by archive time.
+-- The secret archive listing orders by archive time, cf.
+-- nodes_archived.
 CREATE INDEX secrets_archived
-  ON secrets(archived DESC)
+  ON secrets(archived)
   WHERE archived IS NOT NULL;
 
 CREATE TABLE checkpoints (
@@ -948,11 +1080,13 @@ CREATE TABLE checkpoints (
   name            TEXT NOT NULL DEFAULT '',
   description     TEXT NOT NULL DEFAULT '',
   -- Monotonic version number within the target's chain, allocated
-  -- by the assign_checkpoint_version trigger below. A target's
-  -- checkpoint chain is its complete value history (a checkpoint
-  -- is written with the new value on every create / data update),
-  -- so the numbering gives each secret KV v2 style versions,
-  -- served by the Vault compatible API (`/vault/v1`).
+  -- by the assign_checkpoint_version trigger below. A secret's chain
+  -- is its complete value history (every create / value update
+  -- writes one), so the numbering gives each secret KV v2 style
+  -- versions, served by the Vault compatible API (`/vault/v1`). A
+  -- node's chain holds only the writes its checkpointing mode (or
+  -- the request's `checkpoint` override) kept; sourced filesystems
+  -- write none.
   version         INTEGER NOT NULL,
   encryption_key  UUID NOT NULL REFERENCES encryption_keys(id) ON DELETE RESTRICT,
   data_key         TEXT NOT NULL,
@@ -964,8 +1098,9 @@ CREATE TABLE checkpoints (
   CHECK ((node_id IS NULL) <> (secret_id IS NULL))
 );
 
--- list_checkpoints orders by created_at DESC within a target (with
--- LIMIT/OFFSET pagination), so the target indexes carry the sort.
+-- list_checkpoints orders by created_at DESC within a target by
+-- default (with LIMIT/OFFSET pagination), so the target indexes
+-- carry the sort.
 -- The checkpoint history of a node / secret reads in index order.
 CREATE INDEX checkpoints_node
   ON checkpoints(node_id, created_at DESC);
@@ -1035,7 +1170,9 @@ CREATE TABLE policies (
   all_environments  BOOLEAN NOT NULL DEFAULT FALSE,
   -- Let the groups create / update / delete secrets in the granted
   -- environments (policy_environments below, or all_environments).
-  -- Otherwise the secrets can only be interpolated.
+  -- Otherwise the groups can read the secrets, values included
+  -- (secret reads, env file exports, Vault API reads,
+  -- interpolation), but not change them.
   secret_write      BOOLEAN NOT NULL DEFAULT FALSE,
   created_at        TIMESTAMPTZ NOT NULL,
   updated_at        TIMESTAMPTZ NOT NULL
@@ -1059,9 +1196,11 @@ CREATE TABLE policy_filesystems (
 CREATE INDEX policy_filesystems_filesystem
   ON policy_filesystems (filesystem_id);
 
--- Secret environments the groups may interpolate into files (and,
--- with secret_write, manage secrets in). Referencing by id, a
--- renamed environment keeps every policy granting it.
+-- Secret environments the groups may read secrets in (values
+-- included) and, with secret_write, manage secrets in. A grant also
+-- covers what the environment inherits from its ancestors, never
+-- its descendants. Referencing by id, a renamed or moved
+-- environment keeps every policy granting it.
 CREATE TABLE policy_environments (
   policy_id       UUID NOT NULL REFERENCES policies(id) ON DELETE CASCADE,
   environment_id  UUID NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
@@ -1090,14 +1229,14 @@ CREATE TABLE secret_providers (
   -- Barbican: the Keystone identity endpoint.
   auth_endpoint   TEXT,
   -- Barbican: the Keystone application credential id (UUID).
+  -- Vault: the AppRole role id (optional; the credential then
+  -- holds the secret id, else it is a token).
   credential_id   TEXT,
   -- The credential (Vault token / AppRole secret id, Barbican
   -- application credential secret) is stored one of two ways:
   -- as a file on the Core host (token_path), or inline, envelope
   -- encrypted under an encryption key. Exactly one of the two
-  -- sources is set per provider. Encryption keys themselves keep
-  -- their credentials on disk or under bootstrap keys: they are
-  -- the root of trust the inline credentials are encrypted under.
+  -- sources is set per provider (enforced by the write api).
   token_path      TEXT,
   encryption_key  UUID
     REFERENCES encryption_keys(id) ON DELETE RESTRICT,
@@ -1107,7 +1246,8 @@ CREATE TABLE secret_providers (
   credential_data_nonce  TEXT,
   CONSTRAINT secret_providers_credential_envelope CHECK (
     (
-      credential_key IS NULL
+      encryption_key IS NULL
+      AND credential_key IS NULL
       AND credential_key_nonce IS NULL
       AND credential_data IS NULL
       AND credential_data_nonce IS NULL
@@ -1121,7 +1261,9 @@ CREATE TABLE secret_providers (
   ),
   -- How long fetched values are served from the Core memory cache
   -- before being fetched again, in seconds.
-  cache_ttl_secs  BIGINT NOT NULL DEFAULT 120,
+  cache_ttl_secs  BIGINT NOT NULL DEFAULT 120
+    CONSTRAINT secret_providers_cache_ttl_nonneg
+    CHECK (cache_ttl_secs >= 0),
   -- Archive-before-delete, see filesystems.archived. Archiving
   -- suspends the mappings' resolution but keeps their claims.
   archived        TIMESTAMPTZ,
@@ -1155,7 +1297,9 @@ CREATE TABLE secret_mappings (
   -- The mapping's place in the environment's fallback chain:
   -- local secrets first, then mappings by ascending position
   -- (created_at breaks ties), first match wins.
-  position        BIGINT NOT NULL DEFAULT 0,
+  position        BIGINT NOT NULL DEFAULT 0
+    CONSTRAINT secret_mappings_position_nonneg
+    CHECK (position >= 0),
   -- How variable names map onto the remote store: one remote
   -- secret holding all names as a map, or a remote secret per
   -- name under 'path'.
@@ -1202,16 +1346,20 @@ CREATE TABLE logs (
     ('Read', 'Create', 'Update', 'Archive', 'Delete', 'Login')),
   -- The request method, eg. 'CreateSecret'.
   method       TEXT NOT NULL,
+  -- 'System' is Core's own work outside any request (the startup
+  -- sync of the workload users): the nil actor_id, the actor_name
+  -- 'Core', the ip 0.0.0.0. It is no credential.
   actor_type   TEXT NOT NULL
     CHECK (actor_type IN
-      ('User', 'Device', 'OnboardingKey', 'RecoveryKey')),
+      ('User', 'Device', 'OnboardingKey', 'RecoveryKey', 'System')),
   actor_id     UUID NOT NULL,
   -- The username / device name at request time.
   actor_name   TEXT NOT NULL,
   -- The client ip the request came from: the socket peer, or the
   -- forwarded client address when the peer is a trusted proxy
   -- (the same ip the source ip whitelists check). Device websocket
-  -- requests carry the ip the connection was opened from.
+  -- requests carry the ip the connection was opened from. 0.0.0.0
+  -- for the 'System' actor.
   ip           INET NOT NULL,
   -- The resource the request addressed, if any: kind, plus id
   -- and/or name depending on how the request referenced it.
@@ -1245,9 +1393,10 @@ CREATE TABLE logs (
   -- Windowed read dedupe: repeated successful reads of the same
   -- resource by the same client collapse into one row whose count
   -- increments (updated_at tracks the latest read) instead of one
-  -- row per request. Rows are keyed by read_window: the request
-  -- time truncated to the dedupe window in Rust (db/query/log.rs),
-  -- so a burst of reads produces at most one row per window.
+  -- row per request. Rows are keyed by read_window: the record
+  -- time (create_log's now(), after the request resolved) truncated
+  -- to the dedupe window in Rust (db/query/log.rs), so a burst of
+  -- reads produces at most one row per window.
   -- Writes and failed reads keep one row per request (read_window
   -- stays NULL): every failure is worth its own record.
   count        BIGINT NOT NULL DEFAULT 1,
@@ -1262,9 +1411,12 @@ CREATE TABLE logs (
   updated_at   TIMESTAMPTZ NOT NULL
 );
 
--- The list orders by created_at DESC; the actor / target filters
--- narrow it, so those indexes carry the sort too.
-CREATE INDEX logs_created_at ON logs(created_at DESC);
+-- The list orders by created_at DESC: a backward scan here (a DESC
+-- single column index takes every insert on its leftmost leaf and
+-- splits it 50/50). Also serves the retention prune and the
+-- dashboard activity windows. The actor / target filters narrow the
+-- list, so those indexes carry the sort too.
+CREATE INDEX logs_created_at ON logs(created_at);
 CREATE INDEX logs_actor ON logs(actor_id, created_at DESC);
 CREATE INDEX logs_target ON logs(target_id, created_at DESC)
   WHERE target_id IS NOT NULL;
@@ -1287,39 +1439,81 @@ CREATE INDEX logs_target_environments
 -- a bitmap scan (one index search per range).
 CREATE INDEX logs_ip ON logs USING GIST (ip inet_ops);
 -- Serves the server-side Method sort (method, then created_at DESC
--- / id DESC within a method). Logs is the one table that grows
--- without bound, so without this every Method-sorted page is a full
--- scan + top-N sort. Matches the ascending sort exactly. The
--- descending direction walks the index backwards, which orders the
--- methods right but reverses created_at within each method, so the
--- first page reads (and sorts) that method's whole group. Cheap
--- while one method does not dominate the table, and the price of
--- keeping a single index here.
+-- / id DESC within a method). Logs is the busiest table (kept for
+-- audit_log_retention_days, forever at 0), so without this every
+-- Method-sorted page is a full scan + top-N sort. Matches the
+-- ascending sort exactly. The descending direction walks the index
+-- backwards, which orders the methods right but reverses
+-- created_at within each method, so the first page reads (and
+-- sorts) that method's whole group. Cheap while one method does
+-- not dominate the table, and the price of keeping a single index
+-- here.
 CREATE INDEX logs_method ON logs (method, created_at DESC);
+-- The Logins tab (ListLogs locked to operation = 'Login'): logins can
+-- be a sliver of the trail, which a created_at walk reads past in
+-- full. Ascending, like logs_created_at.
+CREATE INDEX logs_login ON logs(created_at) WHERE operation = 'Login';
 
 -- Serves the terms filter, see the trigram indexes note up top.
 CREATE INDEX logs_search_trgm
   ON logs USING GIN (search_text gin_trgm_ops);
 
+-- A fixed-size stand-in for target_environments in the read
+-- dedupe key: the md5 (32 hex chars) of the ids in order, joined
+-- by ',', with 'null' for a NULL element (an unresolved reference:
+-- never a uuid's text, so it stays distinct from any id, and from
+-- an absent element). An empty array digests '', a NULL array is
+-- NULL (so NULLS NOT DISTINCT groups the rows concerning no
+-- environment). The raw array cannot be the key: an interpolated
+-- read may name any number of environments (expanded to their
+-- ancestors), and a btree entry is capped at about 2.7 kB, past
+-- which the insert fails (54000) and the read's audit row with it.
+--
+-- IMMUTABLE, as an index expression must be. array_to_string and
+-- convert_to are only STABLE in general, because an element type's
+-- output can depend on settings (a timestamp's on DateStyle /
+-- TimeZone) and a conversion on the database encoding; a uuid's
+-- text (uuid_out) is fixed ASCII, and sha256 / encode are
+-- IMMUTABLE, so for UUID[] the result depends on the argument
+-- alone. sha256 rather than md5, which Postgres builds in FIPS mode
+-- refuse (every deduped read's audit insert would fail). (Declared
+-- IMMUTABLE over a STABLE body, the planner never inlines it, so
+-- the index and create_log's ON CONFLICT arbiter both match the
+-- call itself.) create_log names this exact expression. A
+-- standard SQL body, so its functions are bound at creation and
+-- no search_path at call time (index maintenance runs under a
+-- restricted one) can change them.
+CREATE FUNCTION log_environments_digest(ids UUID[]) RETURNS TEXT
+LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE
+RETURN encode(sha256(convert_to(array_to_string(ids, ',', 'null'), 'UTF8')), 'hex');
+
 -- The arbiter for create_log's INSERT .. ON CONFLICT upsert.
 -- NULLS NOT DISTINCT makes NULL target columns compare equal
 -- (target-less reads, id-only / name-only references), so those
 -- rows dedupe too instead of always inserting. The interpolated
--- environments are part of the key. Reading the same file with a
+-- environments are part of the key, as their digest
+-- (log_environments_digest above, which keeps the entry bounded
+-- however many a read names). Reading the same file with a
 -- different environment set reveals different secrets, so it gets
--- its own row (array comparison treats NULL elements as equal, so
--- unresolved names dedupe among themselves too). So is the client
--- ip: the same client reading from a second address gets a second
--- row, so a new source address never hides in another row's count.
+-- its own row (unresolved names digest as 'null' elements, so
+-- they dedupe among themselves too). So is the client ip: the
+-- same client reading from a second address gets a second row, so
+-- a new source address never hides in another row's count. The
+-- rest of the key is bounded too: create_log caps target_name at
+-- 1 kB (db/query/log.rs, MAX_LOG_TARGET_NAME_BYTES), the method is
+-- one of the api's request names.
 CREATE UNIQUE INDEX logs_read_dedupe ON logs (
   actor_id, method, target_type, target_id, target_name,
-  target_environments, ip, read_window
+  log_environments_digest(target_environments), ip, read_window
 ) NULLS NOT DISTINCT
 WHERE read_window IS NOT NULL;
 
 -- updated_at is enforced database-side on every UPDATE, so
 -- application queries cannot forget to bump it (it is user-visible,
--- periphery surfaces node updated_at as file mtime).
+-- periphery surfaces node updated_at as file mtime). Node / secret
+-- updated_at is also periphery's content cache key and a
+-- GetEnvironmentsFingerprint input, so every content write must
+-- move it.
 
 CREATE FUNCTION bump_updated_at() RETURNS trigger
 LANGUAGE plpgsql AS $$
@@ -1372,9 +1566,12 @@ CREATE TRIGGER api_keys_updated_at
 CREATE TRIGGER api_tokens_updated_at
   BEFORE UPDATE ON api_tokens
   FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
+CREATE TRIGGER signing_keys_updated_at
+  BEFORE UPDATE ON signing_keys
+  FOR EACH ROW EXECUTE FUNCTION bump_updated_at();
 -- devices.last_seen_at is liveness telemetry, not a config change.
 -- Writes touching only it must not bump updated_at (which the UI
--- and audit trail read as "when the device was last modified").
+-- reads as "when the device was last modified").
 -- Compares the row minus the telemetry column, like the
 -- filesystem / filesystem provider triggers below, so a future
 -- config column bumps updated_at by default.

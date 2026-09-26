@@ -516,6 +516,8 @@ pub async fn change_events(
     | BatchRestoreEncryptionKeys(_)
     | UpdateApiKey(_)
     | BatchDeleteApiKeys(_)
+    | UpdateSigningKey(_)
+    | BatchDeleteSigningKeys(_)
     | CreateApiToken(_)
     | RenewApiToken(_)
     | RevokeApiToken(_) => Vec::new(),

@@ -10,7 +10,8 @@
 //! request carrying an api key instead (the provider and issuer
 //! management, for automation) is named by the credential override
 //! once it has verified the key ([set_actor]). Hooks called outside
-//! a request (tests, startup) record nothing.
+//! a request (tests) record nothing; Core's own work at startup runs
+//! in a [system_scoped] context, recorded as the `System` actor.
 //!
 //! Only successful writes and the hooks' own failures are
 //! recorded: a request the auth server refuses before its hook
@@ -28,15 +29,20 @@ use std::{
 };
 
 use axum::{
-  body::Body, extract::Request, middleware::Next, response::Response,
+  body::{Body, Bytes},
+  extract::{FromRequest as _, Request},
+  middleware::Next,
+  response::{IntoResponse as _, Response},
 };
 use cicada_client::entities::{
   ClientType, log::LogOperation, typeid::ResourceId as _,
   user::UserId,
 };
 use mogh_auth_server::{
-  middleware::get_jwt_user_id, request_ip::RequestIp,
+  middleware::{extract_request_jwt, get_jwt_user_id},
+  request_ip::RequestIp,
 };
+use mogh_error::{AddStatusCodeError as _, anyhow::anyhow};
 use uuid::Uuid;
 
 use crate::api::audit::{AuditActor, AuditTarget, record_actor};
@@ -51,15 +57,14 @@ struct RequestContext {
   /// The caller: the user of the session jwt the request carries,
   /// or of its api key once verified ([set_actor]).
   actor: Arc<OnceLock<Uuid>>,
+  /// Core's own work outside any request ([system_scoped]): records
+  /// name the `System` actor.
+  system: bool,
 }
 
 tokio::task_local! {
   static CONTEXT: RequestContext;
 }
-
-/// Requests to the untyped roots (`POST /manage`, `POST /login`)
-/// name the request in the body; larger ones keep the root's name.
-const MAX_INSPECTED_BODY: usize = 256 * 1024;
 
 /// The middleware on the `/auth` router: derives the context and
 /// runs the request inside it. The jwt is only decoded, never
@@ -70,17 +75,20 @@ pub async fn layer(
   req: Request,
   next: Next,
 ) -> Response {
-  // As the auth server reads it: `Bearer <jwt>` or the bare jwt.
-  let actor = req
-    .headers()
-    .get(axum::http::header::AUTHORIZATION)
-    .and_then(|value| value.to_str().ok())
-    .map(|value| value.trim())
-    .map(|value| value.strip_prefix("Bearer ").unwrap_or(value))
-    .and_then(|jwt| get_jwt_user_id(&super::CicadaAuthImpl, jwt).ok())
+  // As the auth server reads it: `Bearer <jwt>` (the scheme in any
+  // case) or the bare jwt.
+  let actor = extract_request_jwt(req.headers())
+    .ok()
+    .flatten()
+    .and_then(|jwt| {
+      get_jwt_user_id(&super::CicadaAuthImpl, &jwt).ok()
+    })
     .and_then(|user_id| UserId(user_id).to_u128().ok())
     .map(Uuid::from_u128);
-  let (req, method) = method_of_request(req).await;
+  let (req, method) = match method_of_request(req).await {
+    Ok(named) => named,
+    Err(refused) => return refused.into_response(),
+  };
   scoped(ip, method, actor, next.run(req)).await
 }
 
@@ -98,6 +106,23 @@ pub async fn scoped<T>(
     ip,
     method: method.into(),
     actor: Arc::new(actor.map(OnceLock::from).unwrap_or_default()),
+    system: false,
+  };
+  CONTEXT.scope(context, fut).await
+}
+
+/// Runs `fut` as Core's own work, outside any request (the startup
+/// sync of the workload users): its records name the `System`
+/// actor ([AuditActor::system]), with the ip `0.0.0.0` and `method`.
+pub async fn system_scoped<T>(
+  method: impl Into<String>,
+  fut: impl Future<Output = T>,
+) -> T {
+  let context = RequestContext {
+    ip: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+    method: method.into(),
+    actor: Arc::default(),
+    system: true,
   };
   CONTEXT.scope(context, fut).await
 }
@@ -129,20 +154,31 @@ pub fn current_method() -> Option<String> {
 }
 
 /// The request name, from the path, or for the untyped roots from
-/// the body's `type` (read and put back).
-async fn method_of_request(req: Request) -> (Request, String) {
+/// the body's `type` (read whole and put back as it came: a signed
+/// request's signature covers those exact bytes). The root's own
+/// name when the body is no typed request. A body the auth server
+/// wouldn't read either (over the router's limit,
+/// [MAX_HTTP_BODY_BYTES](cicada_client::MAX_HTTP_BODY_BYTES), 413)
+/// or which failed to arrive is refused here, as the auth server
+/// would.
+async fn method_of_request(
+  req: Request,
+) -> mogh_error::Result<(Request, String)> {
   let path = req.uri().path().trim_matches('/').to_string();
   if path != "manage" && path != "login" {
-    return (req, method_of(&path));
+    return Ok((req, method_of(&path)));
   }
   let (parts, body) = req.into_parts();
-  let Ok(bytes) =
-    axum::body::to_bytes(body, MAX_INSPECTED_BODY).await
-  else {
-    // Over the limit (the auth server refuses it anyway): the body
-    // is consumed, an empty one takes its place.
-    return (Request::from_parts(parts, Body::empty()), path);
-  };
+  // As the auth server reads it: limited by the router's
+  // DefaultBodyLimit (2 MiB).
+  let bytes = Bytes::from_request(
+    Request::from_parts(parts.clone(), body),
+    &(),
+  )
+  .await
+  .map_err(|rejection| {
+    anyhow!(rejection.body_text()).status_code(rejection.status())
+  })?;
   #[derive(serde::Deserialize)]
   struct Typed {
     r#type: String,
@@ -150,7 +186,7 @@ async fn method_of_request(req: Request) -> (Request, String) {
   let method = serde_json::from_slice::<Typed>(&bytes)
     .map(|typed| typed.r#type)
     .unwrap_or(path);
-  (Request::from_parts(parts, Body::from(bytes)), method)
+  Ok((Request::from_parts(parts, Body::from(bytes)), method))
 }
 
 /// The request name behind a path of the auth router (the nested
@@ -192,23 +228,64 @@ pub fn record(
   let Ok(context) = CONTEXT.try_with(Clone::clone) else {
     return;
   };
-  let subject = subject
-    .and_then(|id| UserId(id.to_string()).to_u128().ok())
-    .map(Uuid::from_u128);
-  let Some(actor) = context.actor.get().copied().or(subject) else {
+  let Some(actor) = actor_of(&context, subject) else {
     return;
   };
   record_actor(
     operation,
     context.method,
-    AuditActor {
-      kind: ClientType::User,
-      id: actor,
-      name: None,
-    },
+    actor,
     context.ip,
     target.into_iter().collect(),
     error,
+  );
+}
+
+/// Who the records of the context are made by: Core in a
+/// [system_scoped] context, else the caller (see [record]).
+fn actor_of(
+  context: &RequestContext,
+  subject: Option<&str>,
+) -> Option<AuditActor> {
+  if context.system {
+    return Some(AuditActor::system());
+  }
+  let subject = subject
+    .and_then(|id| UserId(id.to_string()).to_u128().ok())
+    .map(Uuid::from_u128);
+  let actor = context.actor.get().copied().or(subject)?;
+  Some(AuditActor {
+    kind: ClientType::User,
+    id: actor,
+    name: None,
+  })
+}
+
+/// Records one row per target, for the request (or [system_scoped]
+/// work) in progress: what a hook did to several resources at
+/// once (the workload users an issuer's save changed). Nothing
+/// without targets (unlike [record], no target-less row), outside a
+/// request, or without anyone to attribute it to.
+pub fn record_targets(
+  operation: LogOperation,
+  targets: Vec<AuditTarget>,
+) {
+  if targets.is_empty() {
+    return;
+  }
+  let Ok(context) = CONTEXT.try_with(Clone::clone) else {
+    return;
+  };
+  let Some(actor) = actor_of(&context, None) else {
+    return;
+  };
+  record_actor(
+    operation,
+    context.method,
+    actor,
+    context.ip,
+    targets,
+    None,
   );
 }
 
@@ -248,7 +325,8 @@ mod tests {
       "/manage",
       r#"{"type":"DeleteExternalLoginProvider","params":{"id":"x"}}"#,
     ))
-    .await;
+    .await
+    .unwrap();
     assert_eq!(method, "DeleteExternalLoginProvider");
     // The body is put back for the auth server.
     let body = axum::body::to_bytes(req.into_body(), 1 << 16)
@@ -256,11 +334,73 @@ mod tests {
       .unwrap();
     assert!(body.starts_with(b"{\"type\""));
     let (_, method) =
-      method_of_request(post("/login", "not json")).await;
+      method_of_request(post("/login", "not json")).await.unwrap();
     assert_eq!(method, "login");
     let (_, method) =
-      method_of_request(post("/manage/CreateApiKey", "{}")).await;
+      method_of_request(post("/manage/CreateApiKey", "{}"))
+        .await
+        .unwrap();
     assert_eq!(method, "CreateApiKey");
+  }
+
+  /// A root request's body is kept whole up to Core's body limit
+  /// (a signed one's signature covers the exact bytes: the audit
+  /// layer used to drop bodies over 256 KiB, failing the signature
+  /// with 401), and refused above it (413) as the auth server
+  /// would.
+  #[tokio::test]
+  async fn large_root_bodies_are_passed_on_whole() {
+    let post = |body: Vec<u8>| {
+      axum::http::Request::post("/manage")
+        .body(Body::from(body))
+        .unwrap()
+    };
+    let padding = "x".repeat(300 * 1024);
+    let typed = format!(
+      r#"{{"type":"UpdateTrustedIssuer","params":{{"pad":"{padding}"}}}}"#
+    )
+    .into_bytes();
+    let (req, method) =
+      method_of_request(post(typed.clone())).await.unwrap();
+    assert_eq!(method, "UpdateTrustedIssuer");
+    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+      .await
+      .unwrap();
+    assert_eq!(&body[..], &typed[..]);
+    // Not a typed request: the root's name, the bytes as they came.
+    let untyped = format!("not json {padding}").into_bytes();
+    let (req, method) =
+      method_of_request(post(untyped.clone())).await.unwrap();
+    assert_eq!(method, "manage");
+    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+      .await
+      .unwrap();
+    assert_eq!(&body[..], &untyped[..]);
+    // Right at the limit: passed on.
+    let (req, _) = method_of_request(post(vec![
+      b' ';
+      cicada_client::MAX_HTTP_BODY_BYTES
+    ]))
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(req.into_body(), usize::MAX)
+      .await
+      .unwrap();
+    assert_eq!(body.len(), cicada_client::MAX_HTTP_BODY_BYTES);
+    // Over it: 413.
+    let Err(refused) = method_of_request(post(vec![
+      b' ';
+      cicada_client::MAX_HTTP_BODY_BYTES
+        + 1
+    ]))
+    .await
+    else {
+      panic!("a body over the limit must be refused");
+    };
+    assert_eq!(
+      refused.status,
+      axum::http::StatusCode::PAYLOAD_TOO_LARGE
+    );
   }
 
   #[test]

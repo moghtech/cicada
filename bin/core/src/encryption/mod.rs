@@ -13,7 +13,7 @@ pub mod key_provider;
 mod keys;
 mod rotation;
 
-pub use app::seal_app_secret;
+pub use app::{seal_app_secret, seal_login_provider_secret};
 pub use entities::decrypt_secret_value;
 pub use entities::{
   Interpolation, decrypt_checkpoint, decrypt_checkpoints_lossy,

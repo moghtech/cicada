@@ -437,6 +437,13 @@ pub async fn update_secret(
   get_secret(&body.id.0).await
 }
 
+/// Writes a secret's value outside any transaction and without a
+/// checkpoint, which no api does any more (writes go through
+/// [update_secret_data_checkpointed], rotations through the
+/// compare-and-swap [update_secret_data_if] /
+/// [update_secret_envelope]): the fixture for tests that plant a
+/// value directly.
+#[cfg(test)]
 pub async fn update_secret_data(
   id: SecretId,
   encryption_key: EncryptionKeyId,
@@ -445,7 +452,7 @@ pub async fn update_secret_data(
   update_secret_data_on(pool(), id, encryption_key, data).await
 }
 
-/// [update_secret_data] and the checkpoint insert in one
+/// [update_secret_data_on] and the checkpoint insert in one
 /// transaction: a failure between the two can't leave a value
 /// change missing from the checkpoint version chain.
 pub async fn update_secret_data_checkpointed(
@@ -468,8 +475,8 @@ pub async fn update_secret_data_checkpointed(
   Ok(secret)
 }
 
-/// [update_secret_data] on the given executor, so callers can pair
-/// the update with the checkpoint insert in one transaction.
+/// Writes a secret's value on the given executor, so callers can
+/// pair the update with the checkpoint insert in one transaction.
 pub async fn update_secret_data_on<'e>(
   executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
   id: SecretId,
@@ -489,7 +496,44 @@ pub async fn update_secret_data_on<'e>(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
-/// [update_secret_data] guarded on the envelope it replaces: the
+/// Writes a re-wrapped data envelope (RotateSecretEnvelopeKey),
+/// compare-and-swap on the envelope it replaces like
+/// [update_secret_data_if]: lands only while the row still holds
+/// the wrapped DEK `expected_data_key` the caller read and
+/// re-wrapped outside any transaction. A secret written (or moved
+/// onto another key) in between is a conflict (409, retry):
+/// written anyway, the rotation would revert the newer value to
+/// the re-wrapped old one.
+pub async fn update_secret_envelope(
+  id: SecretId,
+  encryption_key: EncryptionKeyId,
+  data: EncryptedData,
+  expected_data_key: &str,
+) -> mogh_error::Result<SecretRecord> {
+  let mut update =
+    encrypted_data_update("secrets", id_uuid(&encryption_key)?, data);
+  update.returning(record_cols());
+  let row = update
+    .fetch_updated_if(
+      id_uuid(&id)?,
+      "data_key",
+      expected_data_key.to_string(),
+      pool(),
+    )
+    .await
+    .context("Failed to update Secret on database")?;
+  match row {
+    Some(row) => secret_record(&row),
+    None => Err(
+      mogh_error::Error::from(anyhow!(
+        "Secret value changed concurrently, retry"
+      ))
+      .status_code(StatusCode::CONFLICT),
+    ),
+  }
+}
+
+/// [update_secret_data_on] guarded on the envelope it replaces: the
 /// write lands only while the row still holds the wrapped DEK
 /// `expected_data_key` the caller read (the key rotations read,
 /// re-encrypt and write back outside any transaction). Returns
@@ -526,7 +570,7 @@ pub async fn list_unrotated_secrets(
 ) -> mogh_error::Result<Vec<SecretRecord>> {
   query_dyn(format!(
     "SELECT {} FROM secrets
-     WHERE environment = $1 AND data_data IS NOT NULL
+     WHERE environment = $1 AND encryption_key IS NOT NULL
        AND encryption_key IS DISTINCT FROM $2",
     record_cols(),
   ))

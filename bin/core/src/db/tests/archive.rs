@@ -38,12 +38,20 @@ pub(super) async fn batch_restore_suite() {
     .await
     .unwrap();
   let stray = create(1, "stray.txt", NodeKind::File).await.unwrap();
-  query::node::delete_node(NodeId(folder.id.0.clone()), None)
-    .await
-    .unwrap();
-  query::node::delete_node(NodeId(stray.id.0.clone()), None)
-    .await
-    .unwrap();
+  query::node::delete_node(
+    NodeId(folder.id.0.clone()),
+    &folder.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
+  query::node::delete_node(
+    NodeId(stray.id.0.clone()),
+    &stray.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
 
   // The unified archive listing: one request, sorted most
   // recently archived first, per-kind permissions intact.
@@ -264,10 +272,13 @@ pub(super) async fn archive_suite() {
 
   // Archiving a folder takes its subtree along, hiding it from
   // listings and path walks
-  let archived =
-    query::node::delete_node(NodeId(docs.id.0.clone()), None)
-      .await
-      .unwrap();
+  let archived = query::node::delete_node(
+    NodeId(docs.id.0.clone()),
+    &docs.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
   assert_eq!(archived.len(), 2);
   let children = query::node::list_child_nodes(
     fs.id.clone(),
@@ -311,9 +322,12 @@ pub(super) async fn archive_suite() {
     .unwrap();
   // ...so the restored folder gets the ` (restored)` suffix, with
   // its subtree intact under the new name
-  let restored = query::node::restore_node(NodeId(docs.id.0.clone()))
-    .await
-    .unwrap();
+  let restored = query::node::restore_node(
+    NodeId(docs.id.0.clone()),
+    &docs.filesystem,
+  )
+  .await
+  .unwrap();
   assert_eq!(restored.len(), 2);
   assert!(restored.iter().all(|n| n.archived.is_none()));
   let restored_root =
@@ -332,16 +346,22 @@ pub(super) async fn archive_suite() {
   assert_eq!(by_path.id.0, notes.id.0);
 
   // For files the ` (restored)` marker goes before the extension
-  query::node::delete_node(NodeId(root_file.id.0.clone()), None)
-    .await
-    .unwrap();
+  query::node::delete_node(
+    NodeId(root_file.id.0.clone()),
+    &root_file.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
   create_node(fs.id.clone(), 1, "root.txt", NodeKind::File)
     .await
     .unwrap();
-  let restored =
-    query::node::restore_node(NodeId(root_file.id.0.clone()))
-      .await
-      .unwrap();
+  let restored = query::node::restore_node(
+    NodeId(root_file.id.0.clone()),
+    &root_file.filesystem,
+  )
+  .await
+  .unwrap();
   assert_eq!(restored.len(), 1);
   assert_eq!(restored[0].name, "root (restored).txt");
   assert_eq!(restored[0].parent, 1);
@@ -360,13 +380,20 @@ pub(super) async fn archive_suite() {
   )
   .await
   .unwrap();
-  query::node::delete_node(NodeId(inner.id.0.clone()), None)
-    .await
-    .unwrap();
-  let archived =
-    query::node::delete_node(NodeId(sub.id.0.clone()), None)
-      .await
-      .unwrap();
+  query::node::delete_node(
+    NodeId(inner.id.0.clone()),
+    &inner.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
+  let archived = query::node::delete_node(
+    NodeId(sub.id.0.clone()),
+    &sub.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
   assert_eq!(archived.len(), 2, "re-stamps the archived file");
   let roots = query::node::list_archived_nodes(
     Some(vec![fs.id.clone()]),
@@ -379,21 +406,28 @@ pub(super) async fn archive_suite() {
   assert_eq!(roots[0].node.id.0, sub.id.0);
   assert_eq!(roots[0].folders, 0);
   assert_eq!(roots[0].files, 1);
-  let restored =
-    query::node::restore_node(NodeId(inner.id.0.clone()))
-      .await
-      .unwrap();
+  let restored = query::node::restore_node(
+    NodeId(inner.id.0.clone()),
+    &inner.filesystem,
+  )
+  .await
+  .unwrap();
   assert_eq!(restored.len(), 1);
   assert_eq!(restored[0].parent, 1, "restored to filesystem root");
   // Restoring the folder does not touch the already restored file
-  let restored = query::node::restore_node(NodeId(sub.id.0.clone()))
-    .await
-    .unwrap();
+  let restored = query::node::restore_node(
+    NodeId(sub.id.0.clone()),
+    &sub.filesystem,
+  )
+  .await
+  .unwrap();
   assert_eq!(restored.len(), 1);
 
   // Batch delete: first call archives, second call purges
-  let ids =
-    vec![NodeId(sub.id.0.clone()), NodeId(inner.id.0.clone())];
+  let ids = vec![
+    (NodeId(sub.id.0.clone()), sub.filesystem.clone()),
+    (NodeId(inner.id.0.clone()), inner.filesystem.clone()),
+  ];
   let affected =
     query::node::batch_delete_nodes(ids.clone()).await.unwrap();
   assert_eq!(affected.len(), 2);
@@ -567,9 +601,13 @@ pub(super) async fn archive_suite() {
 
   // Leave an archived subtree on the filesystem to check archived
   // node listings track the filesystem's state.
-  query::node::delete_node(NodeId(docs.id.0.clone()), None)
-    .await
-    .unwrap();
+  query::node::delete_node(
+    NodeId(docs.id.0.clone()),
+    &docs.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
 
   let archived_fs =
     query::filesystem::delete_filesystem(fs.id.clone())
@@ -2340,7 +2378,9 @@ pub(super) async fn archive_visibility_suite() {
 
   // Archive everything (first stage deletes).
   for n in [&n_g, &n_d] {
-    query::node::delete_node(n.id.clone(), None).await.unwrap();
+    query::node::delete_node(n.id.clone(), &n.filesystem, None)
+      .await
+      .unwrap();
   }
   for f in [&fs_xg, &fs_xd] {
     query::filesystem::delete_filesystem(f.id.clone())

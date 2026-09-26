@@ -2,6 +2,7 @@ use cicada_client::entities::trusted_issuer::{
   TrustedIssuerId, TrustedIssuerRecord,
 };
 use mogh_auth_client::config::TrustedIssuer;
+use mogh_auth_server::provider::workload::WorkloadAccess;
 use mogh_error::{
   AddStatusCode, StatusCode,
   anyhow::{Context as _, anyhow},
@@ -10,7 +11,10 @@ use sqlx::{Row as _, postgres::PgRow};
 
 use crate::db::{
   pool,
-  query::user::WorkloadRuleGrant,
+  query::user::{
+    WorkloadRuleGrant, WorkloadSync, WorkloadUserChange,
+    apply_workload_rules, delete_workload_users,
+  },
   row::{get_id, get_ts},
   sql::{InsertBuilder, conflict_on_unique_violation},
 };
@@ -131,26 +135,114 @@ pub async fn create_trusted_issuer(
   Ok(get_id::<TrustedIssuerId>(&row, "id")?)
 }
 
-/// What each rule of the issuer currently grants its user: the
-/// rule's groups and admin flag, or nothing while the rule or the
-/// whole issuer is disabled.
+/// The current grant of a stored issuer's rule, with the issuer's
+/// row locked `FOR SHARE` in the caller's transaction (the token
+/// exchange's, see
+/// [get_or_create_workload_user](crate::db::query::user::get_or_create_workload_user)):
+/// [update_trusted_issuer] / [delete_trusted_issuer] wait for it.
+/// None when the issuer is gone, no longer has the rule, or either
+/// is disabled: the token no longer earns a user.
+pub async fn lock_rule_grant(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  issuer_id: &str,
+  rule_id: &str,
+) -> mogh_error::Result<Option<WorkloadRuleGrant>> {
+  let Some(row) = sqlx::query(
+    "SELECT * FROM trusted_issuers WHERE issuer_id = $1 FOR SHARE",
+  )
+  .bind(issuer_id)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to lock trusted issuer")?
+  else {
+    return Ok(None);
+  };
+  Ok(
+    rule_grants(&trusted_issuer(&row)?)
+      .into_iter()
+      .find(|grant| grant.rule_id == rule_id)
+      .filter(|grant| grant.enabled),
+  )
+}
+
+/// What each rule of the issuer currently grants its user, from
+/// the auth server's [WorkloadAccess::of_issuer] (what it hands
+/// `sync_workload_users`), so Cicada's own syncs can't diverge from
+/// the library's: the rule's groups and admin flag while the rule
+/// and the whole issuer are enabled, else a disabled user granted
+/// nothing. A rule without a valid id is left out (its user is
+/// removed), and rules sharing an id get one disabled grant.
 pub fn rule_grants(issuer: &TrustedIssuer) -> Vec<WorkloadRuleGrant> {
-  issuer
-    .rules
+  WorkloadAccess::of_issuer(issuer)
     .iter()
-    .map(|rule| {
-      let granted = issuer.enabled && rule.enabled;
-      WorkloadRuleGrant {
-        rule_id: rule.id.clone(),
-        groups: if granted {
-          rule.groups.clone()
-        } else {
-          Vec::new()
-        },
-        admin: granted && rule.admin,
-      }
-    })
+    .map(WorkloadRuleGrant::from)
     .collect()
+}
+
+/// Brings the users of the issuer's rules in line with `grants`,
+/// in the caller's transaction: the users of rules not among them
+/// are deleted, the others get their rule's groups, admin flag and
+/// enabled state ([apply_workload_rules]). No user is created.
+/// Returns what changed.
+async fn sync_rule_users(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  issuer_id: &str,
+  grants: &[WorkloadRuleGrant],
+) -> mogh_error::Result<WorkloadSync> {
+  let rules = grants
+    .iter()
+    .map(|grant| grant.rule_id.clone())
+    .collect::<Vec<_>>();
+  // Disjoint from the apply below, which only reaches kept rules.
+  let deleted = delete_workload_users(tx, issuer_id, &rules).await?;
+  let mut sync =
+    apply_workload_rules(&mut **tx, issuer_id, grants).await?;
+  sync.deleted = deleted;
+  Ok(sync)
+}
+
+/// The auth server's `sync_workload_users` for the issuer with the
+/// auth id, in one transaction. Returns what changed.
+///
+/// - `static_grants`: the issuer is one of the Core config's, whose
+///   rules only change with a restart: applied as given.
+/// - None: a stored issuer. Its row is locked `FOR UPDATE` and its
+///   rules applied as stored, not as the caller saw them: the
+///   caller's may be stale by now (another Core instance saved the
+///   issuer since), and applying them would revert that save's
+///   users. Exchanges ([lock_rule_grant]) and updates
+///   ([update_trusted_issuer]) wait meanwhile. A stored issuer's
+///   own writes already sync in their transaction, so after an
+///   update this is an idempotent re-apply which writes nothing.
+///   An issuer gone meanwhile takes its users along.
+pub async fn sync_workload_users(
+  issuer_id: &str,
+  static_grants: Option<Vec<WorkloadRuleGrant>>,
+) -> mogh_error::Result<WorkloadSync> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to start transaction")?;
+  let grants = match static_grants {
+    Some(grants) => grants,
+    None => sqlx::query(
+      "SELECT * FROM trusted_issuers WHERE issuer_id = $1 FOR UPDATE",
+    )
+    .bind(issuer_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to lock trusted issuer")?
+    .map(|row| trusted_issuer(&row))
+    .transpose()?
+    .as_ref()
+    .map(rule_grants)
+    .unwrap_or_default(),
+  };
+  let synced = sync_rule_users(&mut tx, issuer_id, &grants).await?;
+  tx.commit()
+    .await
+    .context("Failed to commit workload user sync")?;
+  Ok(synced)
 }
 
 /// Replaces the stored issuer, in one transaction with what the
@@ -159,14 +251,18 @@ pub fn rule_grants(issuer: &TrustedIssuer) -> Vec<WorkloadRuleGrant> {
 /// to `jwt_ttl`) and not just their next exchange:
 ///
 /// - the users of rules it no longer has are deleted,
-/// - the users of the rules it keeps get the rule's groups and
-///   admin flag as they are now, or nothing while the rule (or the
-///   issuer) is disabled: the way to stop a compromised workload.
+/// - the users of the rules it keeps get the rule's groups, admin
+///   flag and enabled state as they are now: disabled (and granted
+///   nothing) while the rule or the issuer is disabled, the way to
+///   stop a compromised workload.
 ///
-/// Returns the id of the stored row and the number of users deleted.
+/// The auth server then calls `sync_workload_users`
+/// ([sync_workload_users]), which finds nothing left to do.
+///
+/// Returns the id of the stored row and what changed for the users.
 pub async fn update_trusted_issuer(
   issuer: &TrustedIssuer,
-) -> mogh_error::Result<(TrustedIssuerId, u64)> {
+) -> mogh_error::Result<(TrustedIssuerId, WorkloadSync)> {
   let mut tx = pool()
     .begin()
     .await
@@ -184,33 +280,25 @@ pub async fn update_trusted_issuer(
   .transpose()?
   .ok_or_else(|| anyhow!("No trusted issuer found with given ID"))
   .status_code(StatusCode::NOT_FOUND)?;
-  let rules = issuer
-    .rules
-    .iter()
-    .map(|rule| rule.id.clone())
-    .collect::<Vec<_>>();
-  let deleted = crate::db::query::user::delete_workload_users(
-    &mut tx, &issuer.id, &rules,
-  )
-  .await?;
-  crate::db::query::user::apply_workload_rules(
-    &mut *tx,
-    &issuer.id,
-    &rule_grants(issuer),
-  )
-  .await?;
+  let sync =
+    sync_rule_users(&mut tx, &issuer.id, &rule_grants(issuer))
+      .await?;
   tx.commit()
     .await
     .context("Failed to commit trusted issuer update")?;
-  Ok((id, deleted))
+  Ok((id, sync))
 }
 
 /// Deletes the stored issuer with the auth id and the users of its
 /// rules. Returns the row's id and name (the record's, once the
-/// row is gone) and how many users went with it.
+/// row is gone) and the users which went with it.
 pub async fn delete_trusted_issuer(
   issuer_id: &str,
-) -> mogh_error::Result<(TrustedIssuerId, String, u64)> {
+) -> mogh_error::Result<(
+  TrustedIssuerId,
+  String,
+  Vec<WorkloadUserChange>,
+)> {
   let mut tx = pool()
     .begin()
     .await
@@ -235,12 +323,8 @@ pub async fn delete_trusted_issuer(
   .transpose()?
   .ok_or_else(|| anyhow!("No trusted issuer found with given ID"))
   .status_code(StatusCode::NOT_FOUND)?;
-  let deleted = crate::db::query::user::delete_workload_users(
-    &mut tx,
-    issuer_id,
-    &[],
-  )
-  .await?;
+  let deleted =
+    delete_workload_users(&mut tx, issuer_id, &[]).await?;
   tx.commit()
     .await
     .context("Failed to commit trusted issuer delete")?;

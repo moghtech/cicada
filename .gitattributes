@@ -1,0 +1,2 @@
+# sqlx checksums each migration's raw bytes. a CRLF checkout (eg. Git for Windows' autocrlf) would change them and break startup against existing databases.
+bin/core/src/db/migrations/*.sql -text

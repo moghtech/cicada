@@ -89,6 +89,7 @@ pub(super) async fn auth_audit_suite() {
   // the path without `/auth`, and the handler plays the auth
   // server calling a hook for the session's user.
   let alice_id = alice.id.0.clone();
+  let alice_lower_id = alice.id.0.clone();
   let app = Router::new()
     .route(
       "/login/LoginLocalUser",
@@ -126,6 +127,24 @@ pub(super) async fn auth_audit_suite() {
               cidr_whitelist: Vec::new(),
             },
             String::from("K_auditedkey_K"),
+            String::from("hashed"),
+          )
+          .await
+          .map(|_| "ok")
+      }),
+    )
+    .route(
+      "/manage/CreateApiKeyLowercaseBearer",
+      post(move || async move {
+        CicadaAuthImpl
+          .create_api_key(
+            alice_lower_id,
+            mogh_auth_client::api::manage::CreateApiKey {
+              name: String::from("audited-key-lowercase"),
+              expires: 0,
+              cidr_whitelist: Vec::new(),
+            },
+            String::from("K_auditedkeylower_K"),
             String::from("hashed"),
           )
           .await
@@ -176,6 +195,19 @@ pub(super) async fn auth_audit_suite() {
   assert_eq!(target.kind, LogTargetKind::ApiKey);
   assert_eq!(target.name.as_deref(), Some("audited-key"));
   assert!(target.id.is_some());
+
+  // The `Bearer` scheme in any case, as the auth server reads it:
+  // the session still names the actor.
+  let mut lowercase =
+    request("/manage/CreateApiKeyLowercaseBearer", None);
+  lowercase.headers_mut().insert(
+    "authorization",
+    format!("bearer  {jwt}").parse().unwrap(),
+  );
+  let response = app.clone().oneshot(lowercase).await.unwrap();
+  assert_eq!(response.status(), 200);
+  let logs = wait_logs("CreateApiKeyLowercaseBearer", 1).await;
+  assert_eq!(logs[0].actor.id, alice.id.0);
 
   // A sign up carries no session: the created user is its own
   // actor and target.
@@ -332,6 +364,8 @@ pub(super) async fn auth_audit_suite() {
       .await
       .is_err()
   );
+  // A public key no signing key has: no credential (a device's
+  // own key is 403, see the auth suite).
   assert_eq!(
     CicadaAuthImpl
       .get_user_id_from_request_authentication(
@@ -341,7 +375,7 @@ pub(super) async fn auth_audit_suite() {
       .await
       .unwrap_err()
       .status,
-    403
+    401
   );
   // Through the layer, as the auth server serves a key request:
   // the override names the caller, the hook records the row.
@@ -596,6 +630,48 @@ pub(super) async fn auth_audit_suite() {
     );
     assert!(!body.contains("hunter2"), "{variant}: {body}");
   }
+  // The auth server's signing keys (enabled by Core's server key):
+  // a session creates one (a generated pair, the private key
+  // returned once), and deleting a key nobody has is 404.
+  let session = |variant: &str, params: serde_json::Value| {
+    let mut request =
+      axum::http::Request::post(format!("/auth/manage/{variant}"))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {jwt}"))
+        .body(Body::from(params.to_string()))
+        .unwrap();
+    request
+      .extensions_mut()
+      .insert(ConnectInfo(std::net::SocketAddr::new(TEST_IP, 12345)));
+    request
+  };
+  for (variant, params, status) in [
+    (
+      "CreateSigningKey",
+      serde_json::json!({ "name": "signing" }),
+      200,
+    ),
+    (
+      "DeleteSigningKey",
+      serde_json::json!({
+        "public_key": mogh_pki::EncodedKeyPair::generate(
+          mogh_pki::PkiKind::OneWay
+        )
+        .unwrap()
+        .public
+        .as_str()
+      }),
+      404,
+    ),
+  ] {
+    let response = served
+      .clone()
+      .oneshot(session(variant, params))
+      .await
+      .unwrap();
+    assert_eq!(response.status(), status, "{variant}");
+  }
+
   assert!(
     crate::auth::trusted_issuer::list_issuers()
       .await

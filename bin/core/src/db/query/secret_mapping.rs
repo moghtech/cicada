@@ -26,8 +26,8 @@ use crate::db::{
   row::{secret_mapping_record, secret_provider_record},
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
-    UpdateBuilder, bind_terms, id_uuid, ids_uuid, parse_id,
-    query_dyn, set_fields, set_opt_fields, terms_clause,
+    UpdateBuilder, bind_terms, i64_field, id_uuid, ids_uuid,
+    parse_id, query_dyn, set_fields, set_opt_fields, terms_clause,
   },
 };
 
@@ -285,7 +285,10 @@ pub async fn update_secret_mapping(
       body.environment.as_ref().map(id_uuid).transpose()?,
     provider_id =>
       body.provider.as_ref().map(id_uuid).transpose()?,
-    position => body.position.map(|position| position as i64),
+    position => body
+      .position
+      .map(|position| i64_field(position, "position"))
+      .transpose()?,
     mode => body.mode.map(|mode| mode.as_ref().to_string()),
     path => body.path.clone(),
   });

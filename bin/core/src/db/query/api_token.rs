@@ -21,8 +21,9 @@ use crate::db::{
 };
 
 pub struct CreateApiTokenQuery {
+  /// The parent key. The token acts as the key's user
+  /// (`api_keys.user_id`); the row does not repeat it.
   pub api_key: ApiKeyId,
-  pub user: UserId,
   pub name: String,
   pub token_hash: String,
   pub expires_at: Iso8601Timestamp,
@@ -36,7 +37,6 @@ pub async fn create_api_token(
   let mut insert = InsertBuilder::new("api_tokens");
   set_fields!(insert, q: {
     api_key_id => id_uuid(&q.api_key)?,
-    user_id => id_uuid(&q.user)?,
     name,
     token_hash,
     expires_at => q.expires_at,
@@ -52,8 +52,8 @@ pub async fn create_api_token(
 }
 
 /// Everything token authentication needs in one row: the token's
-/// expiries and the parent key's status (the user's own status is
-/// checked by the caller via the user row).
+/// expiries and the parent key's status and user (the user's own
+/// status is checked by the caller via the user row).
 pub struct ApiTokenAuth {
   pub id: Uuid,
   pub user: UserId,
@@ -82,7 +82,7 @@ pub async fn find_api_token(
         Vec<String>,
       ),
     >(
-      "SELECT t.id, t.user_id, t.expires_at, t.max_expires_at,
+      "SELECT t.id, k.user_id, t.expires_at, t.max_expires_at,
               k.enabled, k.expires_at, k.cidr_whitelist
        FROM api_tokens t
        JOIN api_keys k ON k.id = t.api_key_id

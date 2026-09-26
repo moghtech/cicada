@@ -15,7 +15,12 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, restore_all_in_tx, trimmed},
+  api::write::{
+    WriteArgs,
+    encryption_key::{is_super_admin, super_admin_for},
+    endpoint_moved, ensure_credential_reentered,
+    ensure_host_path_allowed, restore_all_in_tx, trimmed,
+  },
   clients::{KeyCredential, ensure_endpoint_no_userinfo},
   db::{
     query::{
@@ -322,6 +327,172 @@ async fn encrypt_credential(
     })
 }
 
+/// A super admin's (403 for any other admin) when the app key, or a
+/// key holding a login provider's client secret, loads through the
+/// key provider ([query::encryption_key::key_provider_login_secret_guard]):
+/// its connection and credential decide whether the login
+/// providers' client secrets can be read after the next load, and
+/// the KMS it points at is handed the credential and the key's
+/// location. `verb` names the change ("update").
+async fn ensure_may_change_login_secret_provider(
+  client: &crate::auth::middleware::Client,
+  provider: &KeyProviderId,
+  verb: &str,
+) -> mogh_error::Result<()> {
+  if is_super_admin(client) {
+    return Ok(());
+  }
+  match query::encryption_key::key_provider_login_secret_guard(
+    provider,
+  )
+  .await?
+  {
+    None => Ok(()),
+    Some(of) => super_admin_for(
+      client,
+      &format!(
+        "{verb} a key provider the app secrets load through ('{of}' \
+        loads through it)"
+      ),
+    ),
+  }
+}
+
+/// What an update sends of the credential, for the endpoint
+/// re-entry rule ([ensure_repoint_allowed]).
+#[derive(Debug, Clone, Copy)]
+struct Reentry {
+  /// An inline credential in the request itself (a token, or an
+  /// OvhKms certificate), not counting stored parts merged in.
+  inline: bool,
+  /// A super admin's credential file paths: `token_path` /
+  /// `certificate_path` set. A plain admin can only re-send the
+  /// stored paths (the host path gate), which enters nothing.
+  files: bool,
+  /// Per path column, whether the request sets or clears it: a
+  /// file re-entry must leave no stored path behind for the new
+  /// endpoint.
+  token_path: bool,
+  certificate_path: bool,
+  certificate_key_path: bool,
+}
+
+/// Whether the update moves an endpoint the credential is sent to:
+/// `endpoint`, or a Barbican provider's `auth_endpoint` (Keystone,
+/// which is sent the application credential secret). The request
+/// values are the normalized ones (None = left out).
+fn repointed(
+  stored: &KeyProviderRecord,
+  endpoint: Option<&str>,
+  auth_endpoint: Option<&str>,
+) -> bool {
+  endpoint_moved(endpoint, Some(&stored.endpoint))
+    || endpoint_moved(auth_endpoint, stored.auth_endpoint.as_deref())
+}
+
+/// The endpoint re-entry rule ([ensure_credential_reentered]) for
+/// an update of `stored`: the credential is entered again by an
+/// inline one in the request, or by a super admin's file paths
+/// covering every path `stored` holds (each set or cleared by the
+/// request).
+fn ensure_repoint_allowed(
+  stored: &KeyProviderRecord,
+  endpoint: Option<&str>,
+  auth_endpoint: Option<&str>,
+  reentry: Reentry,
+) -> mogh_error::Result<()> {
+  let files_covered = [
+    (&stored.token_path, reentry.token_path),
+    (&stored.certificate_path, reentry.certificate_path),
+    (&stored.certificate_key_path, reentry.certificate_key_path),
+  ]
+  .into_iter()
+  .all(|(path, sent)| path.is_none() || sent);
+  ensure_credential_reentered(
+    repointed(stored, endpoint, auth_endpoint),
+    stored.credential_set
+      || stored.token_path.is_some()
+      || stored.certificate_path.is_some()
+      || stored.certificate_key_path.is_some(),
+    reentry.inline || (reentry.files && files_covered),
+  )
+}
+
+/// What an UpdateKeyProvider sends of the provider's connection
+/// and credential, for the super-admin gate on providers the app
+/// secrets load through ([ensure_may_change_login_secret_provider]).
+/// Captured from the raw request, so it can be compared with the
+/// early read and again with the locked row.
+struct ConnectionUpdate {
+  endpoint: Option<String>,
+  auth_endpoint: Option<String>,
+  /// Raw: "" clears.
+  credential_id: Option<String>,
+  token_path: Option<String>,
+  certificate_path: Option<String>,
+  certificate_key_path: Option<String>,
+  encryption_key: Option<EncryptionKeyId>,
+  /// Any inline credential part sent (set or cleared): write-only,
+  /// so always a change.
+  inline: bool,
+}
+
+impl ConnectionUpdate {
+  fn of(update: &UpdateKeyProvider) -> ConnectionUpdate {
+    ConnectionUpdate {
+      endpoint: trimmed(update.endpoint.clone()),
+      auth_endpoint: trimmed(update.auth_endpoint.clone()),
+      credential_id: update.credential_id.clone(),
+      token_path: update.token_path.clone(),
+      certificate_path: update.certificate_path.clone(),
+      certificate_key_path: update.certificate_key_path.clone(),
+      encryption_key: update.encryption_key.clone(),
+      inline: update.credential.is_some()
+        || update.certificate.is_some()
+        || update.certificate_key.is_some(),
+    }
+  }
+
+  /// Whether the update changes anything but the name of `stored`:
+  /// a field counts only when it differs from the stored value
+  /// (normalized: trimmed, "" clearing an optional one), so
+  /// re-sending unchanged values (Terraform sends `endpoint` on
+  /// every update) is not a change. An inline credential part
+  /// always is.
+  fn changes(&self, stored: &KeyProviderRecord) -> bool {
+    /// An optional text field: None = left out, "" = clear.
+    fn changed(
+      sent: &Option<String>,
+      stored: &Option<String>,
+    ) -> bool {
+      match sent.as_deref().map(str::trim) {
+        None => false,
+        Some("") => stored.is_some(),
+        Some(sent) => Some(sent) != stored.as_deref(),
+      }
+    }
+    self.inline
+      || endpoint_moved(
+        self.endpoint.as_deref(),
+        Some(&stored.endpoint),
+      )
+      || endpoint_moved(
+        self.auth_endpoint.as_deref(),
+        stored.auth_endpoint.as_deref(),
+      )
+      || changed(&self.credential_id, &stored.credential_id)
+      || changed(&self.token_path, &stored.token_path)
+      || changed(&self.certificate_path, &stored.certificate_path)
+      || changed(
+        &self.certificate_key_path,
+        &stored.certificate_key_path,
+      )
+      || self.encryption_key.as_ref().is_some_and(|key| {
+        stored.encryption_key.as_ref().is_none_or(|s| s.0 != key.0)
+      })
+  }
+}
+
 impl Resolve<WriteArgs> for CreateKeyProvider {
   #[instrument(
     "CreateKeyProvider",
@@ -365,6 +536,14 @@ impl Resolve<WriteArgs> for CreateKeyProvider {
     let has_file_paths = token_path.is_some()
       || certificate_path.is_some()
       || certificate_key_path.is_some();
+    // Before the probe below reads the files.
+    for (field, path) in [
+      ("token_path", &token_path),
+      ("certificate_path", &certificate_path),
+      ("certificate_key_path", &certificate_key_path),
+    ] {
+      ensure_host_path_allowed(client, field, path.as_deref(), None)?;
+    }
 
     match self.kind {
       KeyProviderKind::OvhKms => auth_endpoint = None,
@@ -522,6 +701,22 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     client.admin_only()?;
     let provider =
       query::key_provider::get_key_provider(&self.id.0).await?;
+    // Anything but the name changes how the keys on the provider
+    // load. Only what differs from the stored values counts: a
+    // rename re-sending the unchanged connection (as Terraform
+    // does) stays open to admins.
+    let connection = ConnectionUpdate::of(&self);
+    // Whether the gate was passed over because nothing changed: the
+    // locked row must then still show nothing changing (below).
+    let unchanged_connection = !connection.changes(&provider);
+    if !unchanged_connection {
+      ensure_may_change_login_secret_provider(
+        client,
+        &provider.id,
+        "update the connection or credential of",
+      )
+      .await?;
+    }
     if self.auth_endpoint.is_some()
       && !matches!(provider.kind, KeyProviderKind::Barbican)
     {
@@ -566,6 +761,26 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
     self.token_path = trimmed(self.token_path);
     self.certificate_path = trimmed(self.certificate_path);
     self.certificate_key_path = trimmed(self.certificate_key_path);
+    for (field, path, current) in [
+      ("token_path", &self.token_path, &provider.token_path),
+      (
+        "certificate_path",
+        &self.certificate_path,
+        &provider.certificate_path,
+      ),
+      (
+        "certificate_key_path",
+        &self.certificate_key_path,
+        &provider.certificate_key_path,
+      ),
+    ] {
+      ensure_host_path_allowed(
+        client,
+        field,
+        path.as_deref(),
+        current.as_deref(),
+      )?;
+    }
     // Only a path being set switches the credential source to
     // files: clearing one alone does not.
     let file_field = self.token_path.is_some()
@@ -609,6 +824,31 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       self.certificate.take(),
       self.certificate_key.take(),
     )?;
+    let reentry = Reentry {
+      inline: inline.is_some(),
+      files: is_super_admin(client)
+        && (self.token_path.is_some()
+          || self.certificate_path.is_some()),
+      token_path: self.token_path.is_some() || clears.token_path,
+      certificate_path: self.certificate_path.is_some()
+        || clears.certificate_path,
+      certificate_key_path: self.certificate_key_path.is_some()
+        || clears.certificate_key_path,
+    };
+    ensure_repoint_allowed(
+      &provider,
+      self.endpoint.as_deref(),
+      self.auth_endpoint.as_deref(),
+      reentry,
+    )?;
+    // A new endpoint is sent only what the request carries: the
+    // stored parts are not merged into its inline credential (an
+    // OvhKms token sent alone replaces a stored certificate too).
+    let repoint = repointed(
+      &provider,
+      self.endpoint.as_deref(),
+      self.auth_endpoint.as_deref(),
+    );
     let ovh = matches!(provider.kind, KeyProviderKind::OvhKms);
     // The stored envelope the new inline credential keeps parts
     // of, which guards its store.
@@ -620,9 +860,11 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       // update merges with the stored parts, so supplying a fresh
       // token does not wipe the stored certificate. A part the
       // request clears (empty string) is not merged back.
-      let keep_token = inline.token.is_none() && !clear_token;
-      let keep_certificate =
-        inline.certificate.is_none() && !clear_certificate;
+      let keep_token =
+        inline.token.is_none() && !clear_token && !repoint;
+      let keep_certificate = inline.certificate.is_none()
+        && !clear_certificate
+        && !repoint;
       if ovh
         && provider.credential_set
         && (keep_token || keep_certificate)
@@ -708,10 +950,25 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
         encrypt_credential(&bootstrap.id, &inline, &provider.id.0)
           .await?;
       UpdateCredential::Inline(bootstrap.id, encrypted, expected)
-    } else if file_field && provider.credential_set {
+    } else if file_field {
       // Providing credential file paths switches the provider off
       // (and clears) its stored inline credential — otherwise the
-      // stored credential would silently keep winning.
+      // stored credential would silently keep winning. Cleared
+      // whatever the early read saw: the clear lands on the locked
+      // row, so an inline credential stored in between (for the
+      // endpoint it was entered for) never stays behind next to the
+      // new paths, and is never sent on to a new endpoint. With
+      // nothing stored the clear changes nothing.
+      if bootstrap_id.is_some() && !provider.credential_set {
+        return Err(
+          anyhow!(
+            "'encryption_key' only applies alongside an inline \
+            'credential' / 'certificate'; use UpdateKeyProviderEncryptionKey \
+            to move a stored credential to another bootstrap key"
+          )
+          .status_code(StatusCode::BAD_REQUEST),
+        );
+      }
       UpdateCredential::Clear
     } else {
       if bootstrap_id.is_some() {
@@ -726,10 +983,78 @@ impl Resolve<WriteArgs> for UpdateKeyProvider {
       }
       UpdateCredential::Keep
     };
+    // Whether the credential to store keeps stored parts: only when
+    // the early read saw no endpoint move.
+    let merged =
+      matches!(credential, UpdateCredential::Inline(_, _, Some(_)));
+    let (endpoint, auth_endpoint) =
+      (self.endpoint.clone(), self.auth_endpoint.clone());
+    let paths = [
+      self.token_path.clone(),
+      self.certificate_path.clone(),
+      self.certificate_key_path.clone(),
+    ];
     query::key_provider::update_key_provider(
       self,
       credential,
       clears,
+      // Decisive: the gates comparing with the stored values, again
+      // on the locked row.
+      |stored| {
+        if unchanged_connection
+          && !is_super_admin(client)
+          && connection.changes(stored)
+        {
+          // The super-admin gate was passed over on the early
+          // read, where every connection field sent matched the
+          // stored one; an update committed since changed one, and
+          // re-sending the old value now would change it back.
+          return Err(
+            anyhow!(
+              "Key provider connection changed concurrently, retry"
+            )
+            .status_code(StatusCode::CONFLICT),
+          );
+        }
+        for ((field, current), path) in [
+          ("token_path", &stored.token_path),
+          ("certificate_path", &stored.certificate_path),
+          ("certificate_key_path", &stored.certificate_key_path),
+        ]
+        .into_iter()
+        .zip(&paths)
+        {
+          ensure_host_path_allowed(
+            client,
+            field,
+            path.as_deref(),
+            current.as_deref(),
+          )?;
+        }
+        ensure_repoint_allowed(
+          stored,
+          endpoint.as_deref(),
+          auth_endpoint.as_deref(),
+          reentry,
+        )?;
+        if merged
+          && repointed(
+            stored,
+            endpoint.as_deref(),
+            auth_endpoint.as_deref(),
+          )
+        {
+          // The endpoint moved since the early read: the stored
+          // parts merged in would reach the new one.
+          return Err(
+            anyhow!(
+              "Key provider endpoint changed concurrently, retry"
+            )
+            .status_code(StatusCode::CONFLICT),
+          );
+        }
+        Ok(())
+      },
       validate_updated_provider,
     )
     .await
@@ -786,6 +1111,12 @@ impl Resolve<WriteArgs> for UpdateKeyProviderEncryptionKey {
     client.admin_only()?;
     let provider =
       query::key_provider::get_key_provider(&self.id.0).await?;
+    ensure_may_change_login_secret_provider(
+      client,
+      &provider.id,
+      "move the credential of",
+    )
+    .await?;
     let Some(data) =
       query::key_provider::get_key_provider_credential(&provider.id)
         .await?
@@ -837,6 +1168,12 @@ impl Resolve<WriteArgs> for RotateKeyProviderEnvelopeKey {
     client.admin_only()?;
     let provider =
       query::key_provider::get_key_provider(&self.id.0).await?;
+    ensure_may_change_login_secret_provider(
+      client,
+      &provider.id,
+      "rewrap the credential of",
+    )
+    .await?;
     let Some(data) =
       query::key_provider::get_key_provider_credential(&provider.id)
         .await?
@@ -897,25 +1234,9 @@ impl Resolve<WriteArgs> for TestKeyProvider {
 /// encryption key lives on it (an archived provider would leave
 /// them unloadable); archived keys keep pinning it, so the purge
 /// is refused while any key (archived included) references it,
-/// and restoring such a key requires the provider back first.
-async fn ensure_not_in_use(
-  id: &KeyProviderId,
-) -> mogh_error::Result<()> {
-  let provider = query::key_provider::get_key_provider(&id.0).await?;
-  let purging = provider.archived.is_some();
-  if query::key_provider::key_provider_in_use(id, purging).await? {
-    return Err(
-      anyhow!(
-        "Key provider '{}' still has {}encryption keys on it. Delete them first.",
-        provider.name,
-        if purging { "(archived) " } else { "" }
-      )
-      .status_code(StatusCode::BAD_REQUEST),
-    );
-  }
-  Ok(())
-}
-
+/// and restoring such a key requires the provider back first. The
+/// check runs in the archive's transaction with the provider rows
+/// locked, see [query::key_provider::batch_delete_key_providers].
 impl Resolve<WriteArgs> for DeleteKeyProvider {
   #[instrument(
     "DeleteKeyProvider",
@@ -930,7 +1251,6 @@ impl Resolve<WriteArgs> for DeleteKeyProvider {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    ensure_not_in_use(&self.id).await?;
     query::key_provider::delete_key_provider(self.id.0).await
   }
 }
@@ -951,9 +1271,6 @@ impl Resolve<WriteArgs> for BatchDeleteKeyProviders {
     WriteArgs { client, .. }: &WriteArgs,
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
-    for id in &self.ids {
-      ensure_not_in_use(id).await?;
-    }
     query::key_provider::batch_delete_key_providers(self.ids).await
   }
 }

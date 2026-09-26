@@ -45,6 +45,7 @@ pub mod search;
 pub mod secret;
 pub mod secret_mapping;
 pub mod secret_provider;
+pub mod signing_key;
 pub mod trusted_issuer;
 pub mod user;
 
@@ -180,6 +181,9 @@ pub(crate) enum ReadRequest {
   // ==== API KEY ====
   ListApiKeys(ListApiKeys),
 
+  // ==== SIGNING KEY ====
+  ListSigningKeys(ListSigningKeys),
+
   // ==== API TOKEN ====
   GetApiTokenInfo(GetApiTokenInfo),
 
@@ -260,6 +264,7 @@ impl ReadRequest {
       | GetEncryptionKey(_)
       | GetEncryptionKeyUsage(_)
       | ListApiKeys(_)
+      | ListSigningKeys(_)
       | GetApiTokenInfo(_)
       | GetEnvironmentsFingerprint(_)
       | ListLogs(_)
@@ -372,7 +377,7 @@ async fn handler(
   // A request carrying its caller's trace context runs under a
   // span joined to it, see [crate::api::request_span].
   let span = crate::api::request_span(
-    crate::api::traceparent(&headers),
+    crate::api::traceparent(&client, &headers),
     || {
       let method: ReadRequestMethod = (&request).into();
       info_span!(

@@ -1023,13 +1023,19 @@ pub(crate) async fn resolve_interest_checked(
 }
 
 /// The archived filesystems a mount's filesystem reference (id or
-/// name) names: several can share a name once archived.
+/// name) names: several can share a name once archived. A reference
+/// that is some filesystem's id names that one only, whatever
+/// other names spell it (the id wins, as in `get_filesystem`).
 async fn archived_filesystem_ids(
   id_or_name: &str,
 ) -> mogh_error::Result<Vec<FilesystemId>> {
   let ids = sqlx::query_scalar::<_, uuid::Uuid>(
     "SELECT id FROM filesystems
-     WHERE (id = $1 OR name = $2) AND archived IS NOT NULL",
+     WHERE archived IS NOT NULL
+       AND (id = $1 OR (
+         name = $2
+         AND NOT EXISTS(SELECT 1 FROM filesystems WHERE id = $1)
+       ))",
   )
   .bind(maybe_id::<FilesystemId>(id_or_name))
   .bind(id_or_name)

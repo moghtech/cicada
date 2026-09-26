@@ -34,11 +34,13 @@ use crate::db::{
 /// `unrotated_secrets`), so records carry the derived rotation
 /// health (see row::environment_record). `table` names / aliases
 /// the environments table in the surrounding query. Served by the
-/// partial `secrets_env_key` index.
+/// partial `secrets_env_key` index, whose predicate names the key
+/// (a secret holds data exactly when it names one:
+/// `secrets_data_keyed`).
 fn unrotated_secrets_col(table: &str) -> String {
   format!(
     "(SELECT COUNT(*) FROM secrets s \
-    WHERE s.environment = {table}.id AND s.data_data IS NOT NULL \
+    WHERE s.environment = {table}.id AND s.encryption_key IS NOT NULL \
     AND s.encryption_key IS DISTINCT FROM {table}.encryption_key) \
     AS unrotated_secrets"
   )
@@ -978,21 +980,37 @@ pub async fn update_environment(
 /// Adopt `key` as the environment's key only if it has none yet
 /// (an environment created before any encryption key existed): the
 /// first secret write pins the environment-wide key, so every
-/// later secret lands on the same one.
+/// later secret lands on the same one. Returns the environment's
+/// key after the pin, which a concurrent pin may have set first
+/// (see `query::filesystem::pin_encryption_key`).
 pub async fn pin_encryption_key(
   id: &EnvironmentId,
   key: &EncryptionKeyId,
-) -> mogh_error::Result<()> {
+) -> mogh_error::Result<EncryptionKeyId> {
+  use cicada_client::entities::typeid::ResourceId as _;
+  let id = id_uuid(id)?;
   sqlx::query(
     "UPDATE environments SET encryption_key = $2
      WHERE id = $1 AND encryption_key IS NULL",
   )
-  .bind(id_uuid(id)?)
+  .bind(id)
   .bind(id_uuid(key)?)
   .execute(pool())
   .await
   .context("Failed to pin environment encryption key")?;
-  Ok(())
+  let pinned: Option<uuid::Uuid> = sqlx::query_scalar(
+    "SELECT encryption_key FROM environments WHERE id = $1",
+  )
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query environment encryption key")?
+  .context("No environment found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?;
+  Ok(match pinned {
+    Some(pinned) => EncryptionKeyId::from_u128(pinned.as_u128()),
+    None => key.clone(),
+  })
 }
 
 /// Archive-before-delete: an already archived environment is

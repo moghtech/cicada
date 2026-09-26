@@ -17,7 +17,8 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::db::sql::{
-  archive_or_purge, free_restored_name, id_uuid, ids_uuid, parse_id,
+  archive_or_purge, free_restored_name, i64_field, id_uuid, ids_uuid,
+  parse_id,
 };
 use crate::db::{
   pool,
@@ -191,16 +192,34 @@ pub enum UpdateCredential {
   File,
 }
 
+/// Apply the update in one transaction. `guard` runs first, on the
+/// provider row locked (`FOR UPDATE`) for the transaction: checks
+/// comparing the request with the stored values (the endpoint
+/// re-entry rule) decide on what the update then changes, not on an
+/// earlier read a concurrent update may have outdated.
 pub async fn update_secret_provider(
   body: UpdateSecretProvider,
   credential: UpdateCredential,
   clear_credential_id: bool,
+  guard: impl FnOnce(&SecretProviderRecord) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<SecretProviderRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to start transaction")?;
+  let locked = sqlx::query(
+    "SELECT * FROM secret_providers WHERE id = $1 FOR UPDATE",
+  )
+  .bind(id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to lock secret provider")?
+  .as_ref()
+  .map(secret_provider_record)
+  .context("No secret provider found with given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
+  guard(&locked)?;
   let mut update = UpdateBuilder::new("secret_providers");
   set_opt_fields!(update, body: {
     name,
@@ -208,7 +227,10 @@ pub async fn update_secret_provider(
     auth_endpoint,
     credential_id,
     token_path,
-    cache_ttl_secs => body.cache_ttl_secs.map(|ttl| ttl as i64),
+    cache_ttl_secs => body
+      .cache_ttl_secs
+      .map(|ttl| i64_field(ttl, "cache_ttl_secs"))
+      .transpose()?,
   });
   if clear_credential_id {
     update.set("credential_id", Option::<String>::None);

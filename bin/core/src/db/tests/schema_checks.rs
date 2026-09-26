@@ -1,0 +1,759 @@
+//! The schema's CHECK constraints and the write-side guards /
+//! validations that front them: each rule is refused with a 400 by
+//! its handler before the database sees it, and a write that slips
+//! past (or races) the handler maps to a client error through
+//! [conflict_on_unique_violation], never a 500.
+
+use cicada_client::{
+  api::write::{
+    CreateFilesystemProvider, CreateSecretMapping,
+    CreateSecretProvider, UpdateFilesystemProvider,
+    UpdateSecretMapping, UpdateSecretProvider,
+  },
+  entities::{
+    encryption_key::EncryptionKeyId,
+    filesystem_provider::FilesystemProviderKind,
+    key_provider::KeyProviderKind, secret_mapping::SecretMappingMode,
+    secret_provider::SecretProviderKind,
+  },
+};
+use mogh_error::StatusCode;
+use mogh_resolver::Resolve as _;
+
+use super::*;
+use crate::db::{
+  query::{
+    encryption_key as ek, filesystem_provider as fp,
+    key_provider as kp, secret_mapping as sm, secret_provider as sp,
+  },
+  sql::{conflict_on_unique_violation, id_uuid, new_id},
+};
+
+/// The client error a raw statement's failure maps to, and its
+/// message.
+fn mapped(e: sqlx::Error) -> (StatusCode, String) {
+  let e = conflict_on_unique_violation(
+    mogh_error::anyhow::Error::from(e).into(),
+  );
+  (e.status, format!("{:#}", e.error))
+}
+
+/// A raw statement expected to violate `constraint`: 400 naming it.
+async fn refused_check(
+  sql: &'static str,
+  id: uuid::Uuid,
+  constraint: &str,
+) {
+  let e = sqlx::query(sql)
+    .bind(id)
+    .execute(crate::db::pool())
+    .await
+    .expect_err(constraint);
+  let db = e.as_database_error().expect("a database error");
+  assert_eq!(db.code().as_deref(), Some("23514"), "{sql}");
+  assert_eq!(db.constraint(), Some(constraint), "{sql}");
+  let (status, message) = mapped(e);
+  assert_eq!(status, StatusCode::BAD_REQUEST, "{message}");
+  assert!(message.contains(constraint), "{message}");
+}
+
+pub(super) async fn schema_checks_suite() {
+  let admin = write_args(super_admin_client("sc-super-admin").await);
+
+  // 1.1: filesystem provider poll intervals stay within 100 years,
+  // so the poller's interval arithmetic stays in range.
+  let refused = CreateFilesystemProvider {
+    name: String::from("sc-fp-poll"),
+    kind: Some(FilesystemProviderKind::Git),
+    endpoint: String::from("https://sc-fp.example.com"),
+    poll_interval_secs: Some(fp::MAX_POLL_INTERVAL_SECS + 1),
+    credential: None,
+    encryption_key: None,
+    token_path: None,
+  }
+  .resolve(&admin)
+  .await
+  .expect_err("a poll interval past 100 years is refused");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", refused.error).contains("poll interval"),
+    "{:#}",
+    refused.error
+  );
+  let refused = CreateFilesystemProvider {
+    name: String::from("sc-fp-poll"),
+    kind: Some(FilesystemProviderKind::Git),
+    endpoint: String::from("https://sc-fp.example.com"),
+    // Would wrap negative through an `as i64` cast.
+    poll_interval_secs: Some(u64::MAX),
+    credential: None,
+    encryption_key: None,
+    token_path: None,
+  }
+  .resolve(&admin)
+  .await
+  .expect_err("u64::MAX is refused");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  let provider = CreateFilesystemProvider {
+    name: String::from("sc-fp-poll"),
+    kind: Some(FilesystemProviderKind::Git),
+    endpoint: String::from("https://sc-fp.example.com"),
+    poll_interval_secs: Some(fp::MAX_POLL_INTERVAL_SECS),
+    credential: None,
+    encryption_key: None,
+    token_path: None,
+  }
+  .resolve(&admin)
+  .await
+  .unwrap();
+  assert_eq!(provider.poll_interval_secs, fp::MAX_POLL_INTERVAL_SECS);
+  let refused = UpdateFilesystemProvider {
+    id: provider.id.clone(),
+    name: None,
+    endpoint: None,
+    poll_interval_secs: Some(u64::MAX),
+    credential: None,
+    encryption_key: None,
+    token_path: None,
+    clear_credential: None,
+  }
+  .resolve(&admin)
+  .await
+  .expect_err("the update validates too");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  // The longest interval keeps the poll query in range, with a
+  // sync stamp to subtract from.
+  sqlx::query(
+    "UPDATE filesystem_providers SET last_sync = now() WHERE id = $1",
+  )
+  .bind(id_uuid(&provider.id).unwrap())
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let due = fp::list_filesystem_providers_to_sync().await.unwrap();
+  assert!(!due.iter().any(|p| p.id == provider.id));
+  refused_check(
+    "UPDATE filesystem_providers SET poll_interval_secs = -1 \
+    WHERE id = $1",
+    id_uuid(&provider.id).unwrap(),
+    "filesystem_providers_poll_interval_range",
+  )
+  .await;
+  refused_check(
+    "UPDATE filesystem_providers \
+    SET poll_interval_secs = 3153600001 WHERE id = $1",
+    id_uuid(&provider.id).unwrap(),
+    "filesystem_providers_poll_interval_range",
+  )
+  .await;
+
+  // 1.4: a provider still sourcing a filesystem cannot be purged
+  // under it (RESTRICT, 23001: "still referenced", a 400).
+  let sourced = query::filesystem::create_filesystem(
+    cicada_client::api::write::CreateFilesystem {
+      provider: Some(provider.id.clone()),
+      repo: Some(String::from("org/sc")),
+      ..filesystem_body("sc-sourced")
+    },
+  )
+  .await
+  .unwrap();
+  let e =
+    sqlx::query("DELETE FROM filesystem_providers WHERE id = $1")
+      .bind(id_uuid(&provider.id).unwrap())
+      .execute(crate::db::pool())
+      .await
+      .expect_err("the sourced filesystem pins its provider");
+  assert_eq!(
+    e.as_database_error().unwrap().code().as_deref(),
+    Some("23001")
+  );
+  let (status, message) = mapped(e);
+  assert_eq!(status, StatusCode::BAD_REQUEST);
+  assert!(message.contains("still referenced"), "{message}");
+  purge_fs(&sourced.id).await;
+  fp::delete_filesystem_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+  fp::delete_filesystem_provider(provider.id.0.clone())
+    .await
+    .unwrap();
+
+  // 1.2: secret provider cache ttls and mapping positions must fit
+  // the BIGINT columns (an `as i64` cast wrapped them negative, and
+  // a wrapped position resolved first).
+  let refused = CreateSecretProvider {
+    name: String::from("sc-sp-ttl"),
+    kind: SecretProviderKind::Vault,
+    endpoint: String::from("https://sc-sp.invalid"),
+    auth_endpoint: None,
+    credential_id: None,
+    credential: None,
+    encryption_key: None,
+    token_path: Some(String::from("/run/secrets/sc-sp")),
+    cache_ttl_secs: Some(u64::MAX),
+  }
+  .resolve(&admin)
+  .await
+  .expect_err("a ttl past i64::MAX is refused before any probe");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", refused.error).contains("cache_ttl_secs"),
+    "{:#}",
+    refused.error
+  );
+  let secret_provider =
+    sp::create_secret_provider(sp::CreateSecretProviderQuery {
+      id: new_id(),
+      name: String::from("sc-sp"),
+      kind: SecretProviderKind::Vault,
+      endpoint: String::from("https://sc-sp.invalid"),
+      auth_endpoint: None,
+      credential_id: None,
+      token_path: Some(String::from("/run/secrets/sc-sp")),
+      encryption_key: None,
+      credential: None,
+      cache_ttl_secs: 60,
+    })
+    .await
+    .unwrap();
+  let refused = UpdateSecretProvider {
+    id: secret_provider.id.clone(),
+    name: None,
+    endpoint: None,
+    auth_endpoint: None,
+    credential_id: None,
+    credential: None,
+    encryption_key: None,
+    token_path: None,
+    cache_ttl_secs: Some(i64::MAX as u64 + 1),
+  }
+  .resolve(&admin)
+  .await
+  .expect_err("the update validates too");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  assert_eq!(
+    sp::get_secret_provider(&secret_provider.id.0)
+      .await
+      .unwrap()
+      .cache_ttl_secs,
+    60
+  );
+  refused_check(
+    "UPDATE secret_providers SET cache_ttl_secs = -1 WHERE id = $1",
+    id_uuid(&secret_provider.id).unwrap(),
+    "secret_providers_cache_ttl_nonneg",
+  )
+  .await;
+
+  let env = environment("sc-env").await;
+  let refused = CreateSecretMapping {
+    name: String::from("sc-mapping"),
+    environment: env.clone(),
+    provider: secret_provider.id.clone(),
+    position: Some(u64::MAX),
+    mode: Some(SecretMappingMode::Map),
+    path: Some(String::from("secret/sc")),
+    field: None,
+  }
+  .resolve(&admin)
+  .await
+  .expect_err("u64::MAX ('last') is refused, not wrapped to first");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", refused.error).contains("position"),
+    "{:#}",
+    refused.error
+  );
+  let mapping =
+    sm::create_secret_mapping(sm::CreateSecretMappingQuery {
+      id: new_id(),
+      name: String::from("sc-mapping"),
+      environment: id_uuid(&env).unwrap(),
+      provider: id_uuid(&secret_provider.id).unwrap(),
+      position: 0,
+      mode: SecretMappingMode::Map,
+      path: String::from("secret/sc"),
+      field: None,
+    })
+    .await
+    .unwrap();
+  let update_position = |position| UpdateSecretMapping {
+    id: mapping.id.clone(),
+    name: None,
+    environment: None,
+    provider: None,
+    position: Some(position),
+    mode: None,
+    path: None,
+    field: None,
+  };
+  let refused = update_position(u64::MAX)
+    .resolve(&admin)
+    .await
+    .expect_err("the update validates too");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  // So does the query layer.
+  let refused = sm::update_secret_mapping(&update_position(u64::MAX))
+    .await
+    .expect_err("the query layer never casts");
+  assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+  let moved = update_position(i64::MAX as u64)
+    .resolve(&admin)
+    .await
+    .unwrap();
+  assert_eq!(moved.position, i64::MAX as u64);
+  refused_check(
+    "UPDATE secret_mappings SET position = -1 WHERE id = $1",
+    id_uuid(&mapping.id).unwrap(),
+    "secret_mappings_position_nonneg",
+  )
+  .await;
+  sm::delete_secret_mapping(mapping.id.0.clone())
+    .await
+    .unwrap();
+
+  // 2.5: a provider names a key exactly when it holds an inline
+  // credential envelope under it.
+  let key = disk_key("sc-key").await;
+  let key_uuid = id_uuid(&key.id).unwrap();
+  let e = sp::create_secret_provider(sp::CreateSecretProviderQuery {
+    id: new_id(),
+    name: String::from("sc-sp-stray-key"),
+    kind: SecretProviderKind::Vault,
+    endpoint: String::from("https://sc-sp.invalid"),
+    auth_endpoint: None,
+    credential_id: None,
+    token_path: Some(String::from("/run/secrets/sc-sp")),
+    encryption_key: Some(key_uuid),
+    credential: None,
+    cache_ttl_secs: 60,
+  })
+  .await
+  .expect_err("a key without a credential envelope is refused");
+  let e = conflict_on_unique_violation(e);
+  assert_eq!(e.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", e.error)
+      .contains("secret_providers_credential_envelope"),
+    "{:#}",
+    e.error
+  );
+  let e = fp::create_filesystem_provider(
+    fp::CreateFilesystemProviderQuery {
+      id: new_id(),
+      name: String::from("sc-fp-stray-key"),
+      kind: FilesystemProviderKind::Git,
+      endpoint: String::from("https://sc-fp.example.com"),
+      poll_interval_secs: 0,
+      token_path: None,
+      encryption_key: Some(key_uuid),
+      credential: None,
+    },
+  )
+  .await
+  .expect_err("a key without a credential envelope is refused");
+  let e = conflict_on_unique_violation(e);
+  assert_eq!(e.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", e.error)
+      .contains("filesystem_providers_credential_envelope"),
+    "{:#}",
+    e.error
+  );
+  let e = kp::create_key_provider(kp::CreateKeyProviderQuery {
+    id: new_id(),
+    name: String::from("sc-kp-stray-key"),
+    kind: KeyProviderKind::Vault,
+    endpoint: String::from("https://sc-kp.invalid"),
+    auth_endpoint: None,
+    kms_id: None,
+    credential_id: None,
+    token_path: Some(String::from("/run/secrets/sc-kp")),
+    certificate_path: None,
+    certificate_key_path: None,
+    encryption_key: Some(key_uuid),
+    credential: None,
+  })
+  .await
+  .expect_err("a stray bootstrap key pointer is refused");
+  let e = conflict_on_unique_violation(e);
+  assert_eq!(e.status, StatusCode::BAD_REQUEST);
+  assert!(
+    format!("{:#}", e.error)
+      .contains("key_providers_credential_envelope"),
+    "{:#}",
+    e.error
+  );
+  sp::delete_secret_provider(secret_provider.id.0.clone())
+    .await
+    .unwrap();
+  sp::delete_secret_provider(secret_provider.id.0.clone())
+    .await
+    .unwrap();
+
+  // 2.6: node / secret data always names its key, and only files
+  // hold data.
+  let fs = keyed_filesystem("sc-fs", &key.id).await;
+  let file = node(&fs.id, 1, "sc-file", NodeKind::File).await;
+  let folder = node(&fs.id, 1, "sc-folder", NodeKind::Folder).await;
+  query::node::update_node_data_checkpointed(
+    file.id.clone(),
+    &fs.id,
+    key.id.clone(),
+    encrypted_data("sc-file"),
+    7,
+    None,
+  )
+  .await
+  .unwrap();
+  refused_check(
+    "UPDATE nodes SET encryption_key = NULL WHERE id = $1",
+    id_uuid(&file.id).unwrap(),
+    "nodes_data_keyed",
+  )
+  .await;
+  refused_check(
+    "UPDATE nodes SET kind = 'Folder' WHERE id = $1",
+    id_uuid(&file.id).unwrap(),
+    "nodes_data_on_files",
+  )
+  .await;
+  refused_check(
+    "UPDATE nodes SET encryption_key = (SELECT encryption_key \
+    FROM filesystems WHERE id = nodes.filesystem) WHERE id = $1",
+    id_uuid(&folder.id).unwrap(),
+    "nodes_data_keyed",
+  )
+  .await;
+  let secret = query::secret::create_secret_without_data(
+    query::secret::CreateSecretQuery {
+      name: String::from("sc-secret"),
+      environment: env.clone(),
+      description: String::new(),
+    },
+  )
+  .await
+  .unwrap();
+  refused_check(
+    "UPDATE secrets SET encryption_key = (SELECT id FROM \
+    encryption_keys WHERE name = 'sc-key') WHERE id = $1",
+    id_uuid(&secret.id).unwrap(),
+    "secrets_data_keyed",
+  )
+  .await;
+  query::secret::update_secret_data(
+    secret.id.clone(),
+    key.id.clone(),
+    encrypted_data("sc-secret"),
+  )
+  .await
+  .unwrap();
+  refused_check(
+    "UPDATE secrets SET encryption_key = NULL WHERE id = $1",
+    id_uuid(&secret.id).unwrap(),
+    "secrets_data_keyed",
+  )
+  .await;
+  // The rotation indexes name the key in their predicate (keeping
+  // content writes HOT), and the unrotated counts still find the
+  // envelope rows through it.
+  for index in ["nodes_fs_key", "secrets_env_key"] {
+    let def: String = sqlx::query_scalar(
+      "SELECT indexdef FROM pg_indexes WHERE indexname = $1",
+    )
+    .bind(index)
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap();
+    assert!(
+      def.ends_with("WHERE (encryption_key IS NOT NULL)"),
+      "{def}"
+    );
+  }
+  let other = disk_key("sc-key-other").await;
+  assert_eq!(
+    query::node::list_unrotated_nodes(&fs.id, &other.id)
+      .await
+      .unwrap()
+      .len(),
+    1,
+    "the file holds data under another key; the folder holds none"
+  );
+  assert_eq!(
+    query::secret::list_unrotated_secrets(&env, &other.id)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+  assert_eq!(
+    query::filesystem::get_filesystem(fs.id.0.clone())
+      .await
+      .unwrap()
+      .unrotated_nodes,
+    0
+  );
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  query::secret::delete_secret(secret.id.0.clone())
+    .await
+    .unwrap();
+  purge_fs(&fs.id).await;
+
+  // 1.3: an archived key never holds the default / app flag.
+  archived_key_flags(&key.id, &other.id).await;
+
+  // Archived by the flag checks: one more delete purges it.
+  ek::delete_encryption_key(other.id.0.clone()).await.unwrap();
+  crate::encryption::encryption_keys().remove(&other.id.0);
+  purge_key(&key.id).await;
+
+  // 2.2: a token's user is its key's user; the table no longer
+  // repeats it.
+  let user_id: Option<String> = sqlx::query_scalar(
+    "SELECT column_name::text FROM information_schema.columns \
+    WHERE table_name = 'api_tokens' AND column_name = 'user_id'",
+  )
+  .fetch_optional(crate::db::pool())
+  .await
+  .unwrap();
+  assert!(user_id.is_none());
+
+  // 2.1 / 2.3 / 2.4: the index shapes.
+  for (index, def) in [
+    ("logs_created_at", "(created_at)"),
+    (
+      "logs_login",
+      "(created_at) WHERE (operation = 'Login'::text)",
+    ),
+    ("nodes_archived", "(archived) WHERE (archived IS NOT NULL)"),
+    (
+      "secrets_archived",
+      "(archived) WHERE (archived IS NOT NULL)",
+    ),
+    ("secrets_environment_name", "(environment, name)"),
+  ] {
+    let found: String = sqlx::query_scalar(
+      "SELECT indexdef FROM pg_indexes WHERE indexname = $1",
+    )
+    .bind(index)
+    .fetch_one(crate::db::pool())
+    .await
+    .unwrap();
+    assert!(found.ends_with(def), "{index}: {found}");
+  }
+}
+
+/// The flag writes on a key archived after the handler's check:
+/// the guarded UPDATE matches no row (409, or 404 for a key that
+/// is gone), the move of the app flag rolls back leaving it on its
+/// holder, and the CHECK refuses a raw write (409 through the
+/// mapping, which says to retry).
+async fn archived_key_flags(
+  active: &EncryptionKeyId,
+  archived: &EncryptionKeyId,
+) {
+  let archived_uuid = id_uuid(archived).unwrap();
+  let active_uuid = id_uuid(active).unwrap();
+  // Archive the second key straight on the table, as a concurrent
+  // archive committing after the handler's read would.
+  sqlx::query(
+    "UPDATE encryption_keys SET archived = now() WHERE id = $1",
+  )
+  .bind(archived_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let default_holder = async || -> Option<uuid::Uuid> {
+    sqlx::query_scalar(
+      "SELECT id FROM encryption_keys WHERE is_default",
+    )
+    .fetch_optional(crate::db::pool())
+    .await
+    .unwrap()
+  };
+  let app_holder = async || -> Option<uuid::Uuid> {
+    sqlx::query_scalar("SELECT id FROM encryption_keys WHERE is_app")
+      .fetch_optional(crate::db::pool())
+      .await
+      .unwrap()
+  };
+  let default_before = default_holder().await;
+  let app_before = app_holder().await;
+
+  let refused =
+    ek::update_encryption_key(set_default_key(archived, true))
+      .await
+      .expect_err("an archived key cannot take the default flag");
+  assert_eq!(refused.status, StatusCode::CONFLICT);
+  let refused =
+    ek::update_encryption_key(set_app_key(archived, true))
+      .await
+      .expect_err("an archived key cannot take the app flag");
+  assert_eq!(refused.status, StatusCode::CONFLICT);
+  // Rolled back: the flags' holders did not lose them.
+  assert_eq!(default_holder().await, default_before);
+  assert_eq!(app_holder().await, app_before);
+  let refused = ek::update_encryption_key(set_default_key(
+    &EncryptionKeyId::from_u128(new_id().as_u128()),
+    true,
+  ))
+  .await
+  .expect_err("an unknown key");
+  assert_eq!(refused.status, StatusCode::NOT_FOUND);
+  // Clearing a flag, or a plain update, on an archived key is not
+  // guarded (the key holds no flag to begin with).
+  ek::update_encryption_key(set_default_key(archived, false))
+    .await
+    .unwrap();
+
+  // The app flag move onto an archived key: 409, and the flag stays
+  // on its holder. Lend the flag to the active fixture key for it
+  // (straight on the table, moving no app secret), then hand it
+  // back.
+  sqlx::query(
+    "UPDATE encryption_keys SET is_app = FALSE WHERE is_app",
+  )
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  sqlx::query(
+    "UPDATE encryption_keys SET is_app = TRUE WHERE id = $1",
+  )
+  .bind(active_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  let refused = ek::move_app_flag(active, archived)
+    .await
+    .expect_err("the flag never moves onto an archived key");
+  assert_eq!(refused.status, StatusCode::CONFLICT);
+  assert_eq!(app_holder().await, Some(active_uuid));
+
+  // The CHECK itself, for a writer without the guard: 409 (retry).
+  let e = sqlx::query(
+    "UPDATE encryption_keys SET is_default = TRUE WHERE id = $1",
+  )
+  .bind(archived_uuid)
+  .execute(crate::db::pool())
+  .await
+  .expect_err("encryption_keys_flags_active");
+  assert_eq!(
+    e.as_database_error().unwrap().constraint(),
+    Some("encryption_keys_flags_active")
+  );
+  let (status, message) = mapped(e);
+  assert_eq!(status, StatusCode::CONFLICT, "{message}");
+  assert!(message.contains("retry"), "{message}");
+
+  sqlx::query(
+    "UPDATE encryption_keys SET is_app = FALSE WHERE id = $1",
+  )
+  .bind(active_uuid)
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  if let Some(holder) = app_before {
+    sqlx::query(
+      "UPDATE encryption_keys SET is_app = TRUE WHERE id = $1",
+    )
+    .bind(holder)
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  }
+  assert_eq!(app_holder().await, app_before);
+
+  credential_registry_checks().await;
+}
+
+/// The credential_public_keys registry the row triggers keep: every
+/// credential table's public key lands in it on insert, moves with
+/// an update of the key, and leaves with a delete (a cascade
+/// included), and a second holder of any kind is refused (23505 on
+/// the registry, 409 "already in use").
+async fn credential_registry_checks() {
+  let kind = |public_key: &'static str| async move {
+    query::signing_key::find_credential_public_key_kind(public_key)
+      .await
+      .unwrap()
+  };
+  let device = query::device::create_device(
+    cicada_client::api::write::CreateDevice {
+      name: String::from("registry-device"),
+      public_keys: vec![String::from("registry-device-pk")],
+      enabled: true,
+      groups: Vec::new(),
+      cidr_whitelist: Vec::new(),
+      key_max_age_secs: 0,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    kind("registry-device-pk").await.as_deref(),
+    Some("Device")
+  );
+  let onboarding = query::onboarding_key::create_onboarding_key(
+    query::onboarding_key::CreateOnboardingKeyQuery {
+      name: String::from("registry-onboarding"),
+      public_key: String::from("registry-onboarding-pk"),
+      enabled: true,
+      expires_at: None,
+      groups: None,
+      cidr_whitelist: Vec::new(),
+      device_key_max_age_secs: 0,
+    },
+  )
+  .await
+  .unwrap();
+  assert_eq!(
+    kind("registry-onboarding-pk").await.as_deref(),
+    Some("OnboardingKey")
+  );
+  // An update of the key moves its entry.
+  sqlx::query(
+    "UPDATE onboarding_keys SET public_key = 'registry-onboarding-pk2' \
+    WHERE id = $1",
+  )
+  .bind(id_uuid(&onboarding.id).unwrap())
+  .execute(crate::db::pool())
+  .await
+  .unwrap();
+  assert_eq!(kind("registry-onboarding-pk").await, None);
+  assert_eq!(
+    kind("registry-onboarding-pk2").await.as_deref(),
+    Some("OnboardingKey")
+  );
+  // A second holder, of another kind: refused by the registry.
+  let e = sqlx::query(
+    "INSERT INTO signing_keys (id, user_id, name, public_key, \
+    created_at, updated_at) \
+    SELECT $1, id, 'registry-signing', 'registry-device-pk', now(), \
+    now() FROM users LIMIT 1",
+  )
+  .bind(new_id())
+  .execute(crate::db::pool())
+  .await
+  .expect_err("credential_public_keys_pkey");
+  assert_eq!(
+    e.as_database_error().unwrap().constraint(),
+    Some("credential_public_keys_pkey")
+  );
+  let (status, message) = mapped(e);
+  assert_eq!(status, StatusCode::CONFLICT, "{message}");
+  assert!(message.contains("already in use"), "{message}");
+  // A device's delete cascades to its keys, and their entries go.
+  query::device::delete_device(device.id.0.clone())
+    .await
+    .unwrap();
+  assert_eq!(kind("registry-device-pk").await, None);
+  query::onboarding_key::delete_onboarding_key(
+    onboarding.id.0.clone(),
+  )
+  .await
+  .unwrap();
+  assert_eq!(kind("registry-onboarding-pk2").await, None);
+}

@@ -379,6 +379,7 @@ pub(super) async fn login_providers_suite() {
     &k1.id,
     &k2.id,
     Vec::new(),
+    true,
   )
   .await
   .unwrap();
@@ -588,9 +589,14 @@ pub(super) async fn login_providers_suite() {
   // A key awaiting initialization: its providers are handed out
   // disabled and without a secret (off the login page, refused at
   // the login urls), the others untouched.
-  crate::encryption::rotate_key_contents(&k1.id, &k2.id, Vec::new())
-    .await
-    .unwrap();
+  crate::encryption::rotate_key_contents(
+    &k1.id,
+    &k2.id,
+    Vec::new(),
+    true,
+  )
+  .await
+  .unwrap();
   assert_eq!(key_of(created.id.clone()).await, Some(k2.id.0.clone()));
   crate::encryption::encryption_keys().remove(&k2.id.0);
   lp::invalidate_cache();
@@ -699,6 +705,7 @@ pub(super) async fn login_providers_suite() {
       kind: ExternalLoginKind::Oidc,
       external_id: String::from("carol-sub"),
       report: sync(Some(groups(&["devs", "ops"])), Some(false)),
+      stored_provider: false,
     }),
   )
   .await
@@ -728,6 +735,7 @@ pub(super) async fn login_providers_suite() {
   query::user::sync_external_user(
     carol.clone(),
     provider_id.clone(),
+    true,
     sync(Some(groups(&["ops", "sec", "sec", "local"])), Some(true)),
   )
   .await
@@ -753,6 +761,7 @@ pub(super) async fn login_providers_suite() {
     query::user::sync_external_user(
       carol.clone(),
       provider_id.clone(),
+      true,
       report,
     )
     .await
@@ -769,6 +778,7 @@ pub(super) async fn login_providers_suite() {
   query::user::sync_external_user(
     carol.clone(),
     provider_id.clone(),
+    true,
     sync(Some(Vec::new()), Some(false)),
   )
   .await
@@ -792,6 +802,7 @@ pub(super) async fn login_providers_suite() {
   query::user::sync_external_user(
     carol.clone(),
     provider_id.clone(),
+    true,
     sync(None, Some(false)),
   )
   .await
@@ -821,6 +832,7 @@ pub(super) async fn login_providers_suite() {
       kind: ExternalLoginKind::Oidc,
       external_id: String::from("carol-sub"),
       report: Default::default(),
+      stored_provider: false,
     },
   )
   .await
@@ -828,6 +840,7 @@ pub(super) async fn login_providers_suite() {
   query::user::sync_external_user(
     carol.clone(),
     String::from("oidc"),
+    false,
     sync(Some(groups(&["shared", "static-only"])), None),
   )
   .await
@@ -835,6 +848,7 @@ pub(super) async fn login_providers_suite() {
   query::user::sync_external_user(
     carol.clone(),
     provider_id.clone(),
+    true,
     sync(Some(groups(&["shared", "stored-only"])), None),
   )
   .await
@@ -851,6 +865,7 @@ pub(super) async fn login_providers_suite() {
       kind: ExternalLoginKind::Oidc,
       external_id: String::from("carol-other-sub"),
       report: Default::default(),
+      stored_provider: false,
     },
   )
   .await
@@ -896,6 +911,7 @@ pub(super) async fn login_providers_suite() {
       kind: ExternalLoginKind::Oidc,
       external_id: String::from("dave-sub"),
       report: sync(None, Some(true)),
+      stored_provider: false,
     }),
   )
   .await
@@ -907,6 +923,7 @@ pub(super) async fn login_providers_suite() {
       kind: ExternalLoginKind::Oidc,
       external_id: String::from("dave-sub"),
       report: Default::default(),
+      stored_provider: false,
     },
   )
   .await
@@ -914,6 +931,7 @@ pub(super) async fn login_providers_suite() {
   query::user::sync_external_user(
     dave.clone(),
     String::from("oidc"),
+    false,
     sync(None, Some(true)),
   )
   .await
@@ -1245,6 +1263,7 @@ pub(super) async fn app_key_remainder_suite() {
     &to.id,
     &created.id,
     Vec::new(),
+    true,
   )
   .await
   .unwrap();
@@ -1286,6 +1305,7 @@ pub(super) async fn app_key_remainder_suite() {
     &to.id,
     &created.id,
     Vec::new(),
+    true,
   )
   .await
   .unwrap();
@@ -1294,6 +1314,7 @@ pub(super) async fn app_key_remainder_suite() {
     &created.id,
     &source.id,
     Vec::new(),
+    true,
   )
   .await
   .unwrap();

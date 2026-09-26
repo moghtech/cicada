@@ -16,7 +16,9 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, restore_all_in_tx, trimmed},
+  api::write::{
+    WriteArgs, ensure_host_path_allowed, restore_all_in_tx, trimmed,
+  },
   db::query::{self, encryption_key::CreateEncryptionKeyQuery},
   encryption::{
     convert_encryption_key, decode_master_key,
@@ -34,7 +36,9 @@ use crate::{
 /// providers' client secrets: what a login reads), so choosing it,
 /// unsetting it, archiving it or rotating app secrets off a key
 /// takes a super admin, like managing the login providers does.
-fn super_admin_for(
+/// So does anything deciding whether the login providers' client
+/// secrets can be read (see [ensure_may_change_login_secret_key]).
+pub(super) fn super_admin_for(
   client: &crate::auth::middleware::Client,
   action: &str,
 ) -> mogh_error::Result<()> {
@@ -44,8 +48,10 @@ fn super_admin_for(
   } else {
     Err(
       anyhow!(
-        "Only a super admin can {action}: the app key guards the app \
-        secrets (users' TOTP secrets, login providers' client secrets)"
+        "Only a super admin can {action}: the app key and the keys \
+        its secrets load through guard the app secrets (users' TOTP \
+        secrets, login providers' client secrets), like managing the \
+        login providers does"
       )
       .status_code(StatusCode::FORBIDDEN),
     )
@@ -54,8 +60,42 @@ fn super_admin_for(
 
 /// Whether the client is a super admin (an api key acts as its
 /// user).
-fn is_super_admin(client: &crate::auth::middleware::Client) -> bool {
+pub(super) fn is_super_admin(
+  client: &crate::auth::middleware::Client,
+) -> bool {
   client.as_user().is_ok_and(|user| user.super_admin)
+}
+
+/// A super admin's (403 for any other admin) when the key guards
+/// the login providers' client secrets: the app key, a key a client
+/// secret rests under, or a key on either's load chain
+/// ([query::encryption_key::login_secret_guard]). Unloading such a
+/// key, moving what rests under it or changing how it loads decides
+/// whether the stored login providers work, which is the super
+/// admin's like managing them. `verb` names the change ("rotate").
+pub(super) async fn ensure_may_change_login_secret_key(
+  client: &crate::auth::middleware::Client,
+  key: &EncryptionKeyId,
+  verb: &str,
+) -> mogh_error::Result<()> {
+  client.admin_only()?;
+  if is_super_admin(client) {
+    return Ok(());
+  }
+  use query::encryption_key::LoginSecretGuard;
+  let action =
+    match query::encryption_key::login_secret_guard(key).await? {
+      None => return Ok(()),
+      Some(LoginSecretGuard::AppKey) => format!("{verb} the app key"),
+      Some(LoginSecretGuard::HoldsSecrets) => format!(
+        "{verb} a key holding login providers' client secrets"
+      ),
+      Some(LoginSecretGuard::LoadChain(of)) => format!(
+        "{verb} a key the app secrets load through (on the load \
+      chain of '{of}')"
+      ),
+    };
+  super_admin_for(client, &action)
 }
 
 /// Moves every app secret resting under another key onto the app
@@ -271,6 +311,17 @@ impl Resolve<WriteArgs> for CreateEncryptionKey {
     let mut encoded_key = key.to_base64url();
 
     let mut path = trimmed(self.path.take());
+    // A Disk key's path is a file on the Core host, read (and its
+    // key adopted, returned below) or created: a super admin's. A
+    // Vault key's path is a KV location, not a host path.
+    if matches!(self.kind, EncryptionKeyKind::Disk) {
+      ensure_host_path_allowed(
+        client,
+        "path",
+        path.as_deref(),
+        None,
+      )?;
+    }
     let key_id = trimmed(self.key_id.take());
     let provider =
       external_key_provider(self.kind, self.provider.take()).await?;
@@ -532,6 +583,13 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
             .status_code(StatusCode::BAD_REQUEST),
         );
       }
+      // Before the file is read (see CreateEncryptionKey).
+      ensure_host_path_allowed(
+        client,
+        "path",
+        Some(path),
+        encryption_key.path.as_deref(),
+      )?;
       // The loaded key keeps serving from memory, so a typo here
       // would only surface at the next restart (or
       // UninitializeEncryptionKey), as a key that no longer
@@ -556,6 +614,16 @@ impl Resolve<WriteArgs> for UpdateEncryptionKey {
       let (current, target) = if target.0 == current.0 {
         (None, None)
       } else {
+        // Where the key loads from decides whether what rests under
+        // it can be read after the next load (and the new provider
+        // is handed its location on the KMS): a super admin's for
+        // a key guarding the login providers' client secrets.
+        ensure_may_change_login_secret_key(
+          client,
+          &encryption_key.id,
+          "move to another key provider",
+        )
+        .await?;
         tokio::try_join!(
           query::key_provider::get_key_provider(&current.0),
           active_key_provider(target)
@@ -707,11 +775,17 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
     client.admin_only()?;
     // Unloading the app key takes every app secret with it (TOTP
     // logins, stored login providers), for everyone: a super
-    // admin's, like the app key's other gates. An unknown id still
-    // answers `removed: false`.
-    if query::encryption_key::is_app_encryption_key(&self.id).await? {
-      super_admin_for(client, "uninitialize the app key")?;
-    }
+    // admin's, like the app key's other gates. So is unloading a
+    // key a login provider's client secret still rests under, or
+    // one on either's load chain: those providers are handed out
+    // disabled until it loads again. An unknown id still answers
+    // `removed: false`.
+    ensure_may_change_login_secret_key(
+      client,
+      &self.id,
+      "uninitialize",
+    )
+    .await?;
     let removed = encryption_keys().remove(&self.id.0);
     // Login providers whose client secret rests under the key are
     // unusable from here on (until it loads again).
@@ -725,10 +799,11 @@ impl Resolve<WriteArgs> for UninitializeEncryptionKey {
 /// Moves everything under `from` onto `to`: every envelope is
 /// rewrapped ([crate::encryption::rotate_key_contents]), then the
 /// rows only referencing `from` are re-pointed. Rotating off the
-/// app key (or off a key holding a login provider's client secret)
-/// takes a super admin; the app flag then moves to `to` before any
-/// row does, so the app secrets keep following the app key. The
-/// default flag stays on `from`.
+/// app key, off a key holding a login provider's client secret, or
+/// off a key on either's load chain takes a super admin (checked
+/// again at the write for the app secrets); the app flag then
+/// moves to `to` before any row does, so the app secrets keep
+/// following the app key. The default flag stays on `from`.
 impl Resolve<WriteArgs> for RotateEncryptionKey {
   #[instrument(
     "RotateEncryptionKey",
@@ -750,24 +825,17 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
-    // Moving the app key (and so the app flag), or a login
-    // provider's client secret, is a super admin's: checked before
-    // anything moves.
-    let from_key =
-      query::encryption_key::get_encryption_key(&self.from.0).await?;
-    if from_key.app {
-      super_admin_for(client, "rotate the app key")?;
-    } else if !query::login_provider::list_login_providers_by_encryption_key(
-      &self.from,
-    )
-    .await?
-    .is_empty()
-    {
-      super_admin_for(
-        client,
-        "rotate a key holding login providers' client secrets",
-      )?;
-    }
+    // Moving the app key (and so the app flag), a login provider's
+    // client secret, or the credential of a key provider the app
+    // secrets load through is a super admin's: a fast 403 before
+    // anything moves. Read outside any lock, so the rotation checks
+    // again at the write: a plain admin's never moves a client
+    // secret, nor a TOTP secret off what became the app key
+    // meanwhile ([crate::encryption::rotate_key_contents]).
+    query::encryption_key::get_encryption_key(&self.from.0).await?;
+    ensure_may_change_login_secret_key(client, &self.from, "rotate")
+      .await?;
+    let super_admin = is_super_admin(client);
     // Both keys must be usable before touching any rows.
     encryption_keys().get_or_insert(&self.from.0).await?;
     encryption_keys().get_or_insert(&self.to.0).await?;
@@ -803,8 +871,11 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     // Every app secret follows the app key: rotating off it moves
     // the flag onto `to` before any row moves, so app secrets
     // written during the rotation already land there. The default
-    // flag stays on `from`.
-    if from_key.app
+    // flag stays on `from`. Only a super admin's rotation moves it
+    // (a plain admin's passed the check above only while `from` was
+    // not the app key); decided at the write, not by the read
+    // above, so a key made the app key since takes its flag along.
+    if super_admin
       && query::encryption_key::move_app_flag(&self.from, &self.to)
         .await?
     {
@@ -821,17 +892,17 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
       &self.from,
       &self.to,
       dependent_providers,
+      super_admin,
     )
     .await;
     // Login provider client secrets may have moved.
     crate::auth::login_provider::invalidate_cache();
     let moved = moved?;
 
-    // Re-point rows that reference the key without holding data:
-    // filesystem / environment default keys and empty nodes /
-    // secrets / provider credentials. Only after every envelope
-    // moved, so a partial rotation keeps the references (and the
-    // re-run) on the old key.
+    // Re-point the rows that reference the key without holding
+    // data: filesystem / environment default keys. Only after every
+    // envelope moved, so a partial rotation keeps the references
+    // (and the re-run) on the old key.
     let repointed = query::encryption_key::repoint_encryption_key(
       &self.from, &self.to,
     )
@@ -840,15 +911,12 @@ impl Resolve<WriteArgs> for RotateEncryptionKey {
     Ok(RotateEncryptionKeyResponse {
       filesystems: repointed.filesystems as u32,
       environments: repointed.environments as u32,
-      nodes: moved.nodes + repointed.nodes as u32,
-      secrets: moved.secrets + repointed.secrets as u32,
+      nodes: moved.nodes,
+      secrets: moved.secrets,
       checkpoints: moved.checkpoints,
-      secret_providers: moved.secret_providers
-        + repointed.secret_providers as u32,
-      filesystem_providers: moved.filesystem_providers
-        + repointed.filesystem_providers as u32,
-      key_providers: moved.key_providers
-        + repointed.key_providers as u32,
+      secret_providers: moved.secret_providers,
+      filesystem_providers: moved.filesystem_providers,
+      key_providers: moved.key_providers,
       // Never re-pointed: a login provider only references a key
       // while its client secret rests under it, a user while its
       // TOTP secret does (both app secrets, moved with the app

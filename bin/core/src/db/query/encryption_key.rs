@@ -392,6 +392,96 @@ pub async fn is_app_encryption_key(
   Ok(app)
 }
 
+/// Why a key guards the login providers' client secrets: changing
+/// how it loads, unloading it or moving what rests under it takes
+/// a super admin, like managing the providers does. See
+/// [login_secret_guard].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginSecretGuard {
+  /// It is the app key: every new client secret is sealed under it.
+  AppKey,
+  /// A login provider's client secret rests under it (a leftover
+  /// of an app flag change, or a move onto the app key that did
+  /// not finish).
+  HoldsSecrets,
+  /// It is on the load chain of the (named) app key or key holding
+  /// a client secret: that key loads through a key provider whose
+  /// credential this key bootstraps, directly or further down.
+  LoadChain(String),
+}
+
+/// The keys guarding login providers' client secrets, as a SQL
+/// condition on the `encryption_keys` alias `g`: the app key and
+/// every key a client secret rests under.
+macro_rules! guarding_key {
+  () => {
+    "(g.is_app OR EXISTS (SELECT 1 FROM login_providers lp \
+    WHERE lp.encryption_key = g.id))"
+  };
+}
+
+/// Whether (and why) the key guards the login providers' client
+/// secrets: the app key, a key holding one, or a key on the load
+/// chain (`encryption_key_chain`) of either. None for any other,
+/// unknown or malformed key.
+///
+/// A read outside any lock: the keys it names only change by a
+/// super admin's write (the app flag, a rotation off a guarding
+/// key), so a plain admin's write racing one is the residual
+/// window. The key-wide rotation re-checks per set at the write
+/// ([rotate_key_contents](crate::encryption::rotate_key_contents)).
+pub async fn login_secret_guard(
+  key: &EncryptionKeyId,
+) -> mogh_error::Result<Option<LoginSecretGuard>> {
+  let Ok(id) = id_uuid(key) else {
+    return Ok(None);
+  };
+  let found = sqlx::query_as::<_, (String, bool, bool)>(concat!(
+    "SELECT g.name, g.is_app, c.key_id = g.id FROM encryption_keys g \
+    CROSS JOIN LATERAL encryption_key_chain(g.id) c WHERE ",
+    guarding_key!(),
+    " AND c.key_id = $1 \
+    ORDER BY c.key_id = g.id DESC, g.is_app DESC, g.name ASC LIMIT 1"
+  ))
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context(
+    "Failed to query whether the key guards login providers' client secrets",
+  )?;
+  Ok(found.map(|(name, app, own)| match (own, app) {
+    (true, true) => LoginSecretGuard::AppKey,
+    (true, false) => LoginSecretGuard::HoldsSecrets,
+    (false, _) => LoginSecretGuard::LoadChain(name),
+  }))
+}
+
+/// The name of the app key, or of a key holding a login provider's
+/// client secret, that loads through the key provider (it is on
+/// that key's load chain); None when no such key does. Same
+/// posture as [login_secret_guard].
+pub async fn key_provider_login_secret_guard(
+  provider: &KeyProviderId,
+) -> mogh_error::Result<Option<String>> {
+  let Ok(id) = id_uuid(provider) else {
+    return Ok(None);
+  };
+  sqlx::query_scalar::<_, String>(concat!(
+    "SELECT g.name FROM encryption_keys g \
+    CROSS JOIN LATERAL encryption_key_chain(g.id) c WHERE ",
+    guarding_key!(),
+    " AND c.provider_id = $1 \
+    ORDER BY g.is_app DESC, g.name ASC LIMIT 1"
+  ))
+  .bind(id)
+  .fetch_optional(pool())
+  .await
+  .context(
+    "Failed to query whether the key provider guards login providers' client secrets",
+  )
+  .map_err(Into::into)
+}
+
 /// The app secrets resting under another key than `key`: users'
 /// TOTP secrets and login providers' client secrets. The app key's
 /// health (`unrotated_app_secrets`): nonzero after a move onto it
@@ -439,13 +529,22 @@ pub async fn move_app_flag(
   if !held {
     return Ok(false);
   }
-  sqlx::query(
-    "UPDATE encryption_keys SET is_app = TRUE WHERE id = $1",
+  // Never onto an archived key (encryption_keys_flags_active): an
+  // archive of `to` that committed meanwhile wins, and the flag
+  // stays on `from` (the transaction rolls back).
+  let set = sqlx::query(
+    "UPDATE encryption_keys SET is_app = TRUE \
+    WHERE id = $1 AND archived IS NULL",
   )
   .bind(id_uuid(to)?)
   .execute(&mut *tx)
   .await
-  .context("Failed to set the app flag")?;
+  .context("Failed to set the app flag")?
+  .rows_affected()
+    > 0;
+  if !set {
+    return Err(flag_target_gone(&mut tx, id_uuid(to)?).await);
+  }
   tx.commit()
     .await
     .context("Failed to commit the app flag move")?;
@@ -504,10 +603,17 @@ pub async fn create_encryption_key(
   });
   insert.set("is_default", body.default);
   insert.set("is_app", body.app);
+  let provider = body.provider;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to start transaction")?;
+  // An External key's provider stays active until the key commits
+  // (a concurrent archive of it waits, then sees the key).
+  if let Some(provider) = provider {
+    super::key_provider::lock_active_key_provider(&mut tx, provider)
+      .await?;
+  }
   // Only one key can hold each flag (partial unique indexes), so
   // creating the new holder takes the flag off the current one.
   if body.default {
@@ -572,6 +678,35 @@ pub async fn update_encryption_key(
     .begin()
     .await
     .context("Failed to start transaction")?;
+  // A key moving onto another provider: the target stays active
+  // until the move commits (see create_encryption_key). Re-sending
+  // the key's current provider is no move (the handler treats it
+  // as a no-op, and the provider may be archived along with an
+  // archived key), so it is neither locked, checked nor written:
+  // were the key moved in between, the other move stands.
+  let provider =
+    match body.provider.as_ref().map(id_uuid).transpose()? {
+      Some(target) => {
+        let current = sqlx::query_scalar::<_, Option<Uuid>>(
+          "SELECT provider FROM encryption_keys WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("Failed to query encryption key provider")?
+        .flatten();
+        if current == Some(target) {
+          None
+        } else {
+          super::key_provider::lock_active_key_provider(
+            &mut tx, target,
+          )
+          .await?;
+          Some(target)
+        }
+      }
+      None => None,
+    };
   // Only one key can hold each flag (partial unique indexes), so
   // making this key the holder takes the flag off the current one
   // first.
@@ -584,24 +719,66 @@ pub async fn update_encryption_key(
   let mut update = UpdateBuilder::new("encryption_keys");
   update.set_opt("is_default", body.default);
   update.set_opt("is_app", body.app);
+  // The handler refuses flags on an archived key, but from a read
+  // taken before this transaction: an archive committing in
+  // between must not end up holding the flag (see
+  // encryption_keys_flags_active).
+  let sets_flag =
+    body.default == Some(true) || body.app == Some(true);
+  if sets_flag {
+    update.condition("archived IS NULL");
+  }
   set_opt_fields!(update, body: {
     name,
     path,
-    provider => body.provider.as_ref().map(id_uuid).transpose()?,
+    provider => provider,
     cipher => body.cipher.map(|cipher| cipher.as_ref().to_string()),
   });
-  let encryption_key = update
+  let Some(row) = update
     .fetch_updated(id, &mut *tx)
     .await
     .context("Failed to update encryption key")?
-    .as_ref()
-    .map(encryption_key_record)
-    .context("Failed to find encryption key with given parameters.")
-    .status_code(StatusCode::NOT_FOUND)??;
+  else {
+    return Err(if sets_flag {
+      flag_target_gone(&mut tx, id).await
+    } else {
+      anyhow!("Failed to find encryption key with given parameters.")
+        .status_code(StatusCode::NOT_FOUND)
+    });
+  };
+  let encryption_key = encryption_key_record(&row)?;
   tx.commit()
     .await
     .context("Failed to commit encryption key update")?;
   Ok(encryption_key)
+}
+
+/// Why a flag-setting update matched no row: 409 when the key
+/// exists (an archive committed after the handler's check, and
+/// the flag must not land on the archived key), 404 when it is
+/// gone.
+async fn flag_target_gone(
+  tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+  id: uuid::Uuid,
+) -> mogh_error::Error {
+  let exists = sqlx::query_scalar::<_, bool>(
+    "SELECT EXISTS (SELECT 1 FROM encryption_keys WHERE id = $1)",
+  )
+  .bind(id)
+  .fetch_one(&mut **tx)
+  .await;
+  match exists {
+    Ok(true) => anyhow!(
+      "The encryption key was archived by a concurrent request; \
+      an archived key cannot hold the default / app flag"
+    )
+    .status_code(StatusCode::CONFLICT),
+    Ok(false) => anyhow!("No encryption key found with given ID")
+      .status_code(StatusCode::NOT_FOUND),
+    Err(e) => mogh_error::anyhow::Error::from(e)
+      .context("Failed to query encryption key")
+      .into(),
+  }
 }
 
 /// Archive-before-delete: an already archived encryption key is
@@ -639,7 +816,8 @@ pub async fn restore_encryption_key(
 }
 
 /// [restore_encryption_key] on a caller-owned transaction: the
-/// row is locked (`FOR UPDATE`), checked to be archived, renamed
+/// row is locked (`FOR UPDATE`), checked to be archived and its
+/// key provider (if any) to be active, renamed
 /// if an active row took its name, and un-archived — nothing
 /// commits here. The batch restore runs every id on one
 /// transaction so a failure rolls back the whole batch.
@@ -666,6 +844,18 @@ pub async fn restore_encryption_key_on(
       ))
       .status_code(StatusCode::BAD_REQUEST),
     );
+  }
+  // A remote key loads through its provider: restoring it while the
+  // provider sits in the archive would only yield an unloadable
+  // key. The handler checks first (for its message); this is the
+  // race-free check, the provider locked until the restore commits
+  // (see create_encryption_key).
+  if let Some(provider) = &encryption_key.provider {
+    super::key_provider::lock_active_key_provider(
+      tx,
+      id_uuid(provider)?,
+    )
+    .await?;
   }
 
   let name = free_restored_name(
@@ -835,18 +1025,18 @@ pub async fn list_checkpoint_records_by_encryption_key(
 pub struct RepointedCounts {
   pub filesystems: u64,
   pub environments: u64,
-  pub nodes: u64,
-  pub secrets: u64,
-  pub secret_providers: u64,
-  pub filesystem_providers: u64,
-  pub key_providers: u64,
 }
 
-/// Re-points rows that reference the key without holding encrypted
-/// data: all filesystems / environments (default key pointers),
-/// plus nodes / secrets with no data envelope. Runs in one
-/// transaction so a failure can't leave references split between
-/// the two keys.
+/// Re-points the filesystems / environments whose default key
+/// pointer names the key (they hold no data themselves). Runs in
+/// one transaction so a failure can't leave references split
+/// between the two keys.
+///
+/// Nothing else references a key without data under it: a node /
+/// secret names a key exactly when it holds an envelope
+/// (`nodes_data_keyed` / `secrets_data_keyed`), a provider exactly
+/// when it holds an inline credential (the credential envelope
+/// CHECKs), so those rows all move with their envelopes.
 pub async fn repoint_encryption_key(
   from: &EncryptionKeyId,
   to: &EncryptionKeyId,
@@ -875,67 +1065,12 @@ pub async fn repoint_encryption_key(
   .await
   .context("Failed to re-point environment encryption keys")?
   .rows_affected();
-  let nodes = sqlx::query(
-    "UPDATE nodes SET encryption_key = $2 \
-    WHERE encryption_key = $1 AND data_key IS NULL",
-  )
-  .bind(from)
-  .bind(to)
-  .execute(&mut *tx)
-  .await
-  .context("Failed to re-point node encryption keys")?
-  .rows_affected();
-  let secrets = sqlx::query(
-    "UPDATE secrets SET encryption_key = $2 \
-    WHERE encryption_key = $1 AND data_key IS NULL",
-  )
-  .bind(from)
-  .bind(to)
-  .execute(&mut *tx)
-  .await
-  .context("Failed to re-point secret encryption keys")?
-  .rows_affected();
-  let secret_providers = sqlx::query(
-    "UPDATE secret_providers SET encryption_key = $2 \
-    WHERE encryption_key = $1 AND credential_data IS NULL",
-  )
-  .bind(from)
-  .bind(to)
-  .execute(&mut *tx)
-  .await
-  .context("Failed to re-point secret provider encryption keys")?
-  .rows_affected();
-  let filesystem_providers = sqlx::query(
-    "UPDATE filesystem_providers SET encryption_key = $2 \
-    WHERE encryption_key = $1 AND credential_data IS NULL",
-  )
-  .bind(from)
-  .bind(to)
-  .execute(&mut *tx)
-  .await
-  .context("Failed to re-point filesystem provider encryption keys")?
-  .rows_affected();
-  let key_providers = sqlx::query(
-    "UPDATE key_providers SET encryption_key = $2 \
-    WHERE encryption_key = $1 AND credential_data IS NULL",
-  )
-  .bind(from)
-  .bind(to)
-  .execute(&mut *tx)
-  .await
-  .context("Failed to re-point key provider bootstrap keys")?
-  .rows_affected();
   tx.commit()
     .await
     .context("Failed to commit encryption key re-point")?;
   Ok(RepointedCounts {
     filesystems,
     environments,
-    nodes,
-    secrets,
-    secret_providers,
-    filesystem_providers,
-    key_providers,
   })
 }
 

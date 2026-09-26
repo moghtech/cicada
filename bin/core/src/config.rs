@@ -19,9 +19,20 @@ use mogh_secret_file::{
 pub fn core_keys() -> &'static RotatableKeyPair {
   static CORE_KEYS: OnceLock<RotatableKeyPair> = OnceLock::new();
   CORE_KEYS.get_or_init(|| {
+    // The tests run without a config (the default key file is
+    // outside their reach): a key pair of their own, in memory.
+    #[cfg(test)]
+    let private_key =
+      mogh_pki::EncodedKeyPair::generate(mogh_pki::PkiKind::OneWay)
+        .unwrap()
+        .private
+        .as_str()
+        .to_string();
+    #[cfg(not(test))]
+    let private_key = core_config().private_key.clone();
     RotatableKeyPair::from_private_key_spec(
       mogh_pki::PkiKind::OneWay,
-      &core_config().private_key,
+      &private_key,
     )
     .unwrap()
   })
@@ -230,6 +241,9 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
     reauthentication_window_seconds: env
       .cicada_reauthentication_window_seconds
       .unwrap_or(config.reauthentication_window_seconds),
+    signed_request_timestamp_tolerance_ms: env
+      .cicada_signed_request_timestamp_tolerance_ms
+      .unwrap_or(config.signed_request_timestamp_tolerance_ms),
     auth_rate_limit_disabled: env
       .cicada_auth_rate_limit_disabled
       .unwrap_or(config.auth_rate_limit_disabled),
@@ -242,6 +256,9 @@ fn apply_env_overrides(env: Env, config: CoreConfig) -> CoreConfig {
     trusted_proxies: env
       .cicada_trusted_proxies
       .unwrap_or(config.trusted_proxies),
+    header_read_timeout_secs: env
+      .cicada_header_read_timeout_secs
+      .unwrap_or(config.header_read_timeout_secs),
     cors_allowed_origins: env
       .cicada_cors_allowed_origins
       .unwrap_or(config.cors_allowed_origins),

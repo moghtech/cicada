@@ -6,7 +6,7 @@ use cicada_client::{
     RestoreFilesystem, UpdateFilesystem,
   },
   entities::{
-    filesystem::FilesystemId,
+    CheckpointingMode, InterpolationMode, filesystem::FilesystemId,
     filesystem_provider::FilesystemProviderId,
   },
 };
@@ -84,6 +84,30 @@ async fn verify_source(
   Ok(())
 }
 
+/// A filesystem's modes are the defaults its nodes' `Inherit`
+/// resolves to, so the filesystem itself cannot inherit: 400 (the
+/// `filesystems` CHECKs refuse it too, as a generic 400 without
+/// this reason).
+fn ensure_concrete_modes(
+  checkpointing: Option<CheckpointingMode>,
+  interpolation: Option<InterpolationMode>,
+) -> mogh_error::Result<()> {
+  let field = if checkpointing == Some(CheckpointingMode::Inherit) {
+    "checkpointing"
+  } else if interpolation == Some(InterpolationMode::Inherit) {
+    "interpolation"
+  } else {
+    return Ok(());
+  };
+  Err(
+    anyhow!(
+      "A filesystem's '{field}' cannot be 'Inherit': it is the \
+      default its nodes inherit. Pick a concrete mode."
+    )
+    .status_code(StatusCode::BAD_REQUEST),
+  )
+}
+
 /// Take the sync locks of the providers involved in a source
 /// change (the previous and the new one, when they differ), in
 /// id order so concurrent updates cannot deadlock. While held,
@@ -124,6 +148,7 @@ impl Resolve<WriteArgs> for CreateFilesystem {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
     self.name = validate_filesystem_name(&self.name)?;
+    ensure_concrete_modes(self.checkpointing, self.interpolation)?;
     // The in-use encryption key is filesystem-wide: resolve the
     // default at creation so every filesystem carries a concrete
     // key. A filesystem created before any key exists stays
@@ -234,6 +259,7 @@ impl Resolve<WriteArgs> for UpdateFilesystem {
     if let Some(name) = &self.name {
       self.name = Some(validate_filesystem_name(name)?);
     }
+    ensure_concrete_modes(self.checkpointing, self.interpolation)?;
 
     // The filesystem-wide key must be usable before it is
     // adopted: every node rotates onto it below.

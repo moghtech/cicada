@@ -7,7 +7,7 @@ use cicada_client::entities::{
   },
 };
 use mogh_error::{
-  AddStatusCode, StatusCode,
+  AddStatusCode, AddStatusCodeError as _, StatusCode,
   anyhow::{Context as _, anyhow},
 };
 use sqlx::{Postgres, Transaction};
@@ -23,6 +23,27 @@ use crate::db::{
     set_fields, set_opt_fields, terms_clause,
   },
 };
+
+/// The longest `poll_interval_secs` (100 years), keeping the
+/// poller's `now() - poll_interval_secs * interval '1 second'` in
+/// the timestamp range (the
+/// `filesystem_providers_poll_interval_range` CHECK).
+pub const MAX_POLL_INTERVAL_SECS: u64 = 100 * 365 * 24 * 60 * 60;
+
+/// Validates a `poll_interval_secs`: 0 (manual Refresh only) up to
+/// [MAX_POLL_INTERVAL_SECS], 400 otherwise.
+pub fn validate_poll_interval(secs: u64) -> mogh_error::Result<i64> {
+  if secs > MAX_POLL_INTERVAL_SECS {
+    return Err(
+      anyhow!(
+        "Invalid poll interval {secs}s: 0 (manual Refresh only) up \
+        to {MAX_POLL_INTERVAL_SECS}s (100 years)"
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(secs as i64)
+}
 
 impl SortWhitelist for FilesystemProviderSortBy {
   fn sort_keys(self) -> SortKeys {
@@ -207,15 +228,33 @@ pub struct UpdateFilesystemProviderQuery {
   pub token_path: Option<String>,
 }
 
+/// Apply the update in one transaction. `guard` runs first, on the
+/// provider row locked (`FOR UPDATE`) for the transaction: checks
+/// comparing the request with the stored values (the endpoint
+/// re-entry rule) decide on what the update then changes, not on an
+/// earlier read a concurrent update may have outdated.
 pub async fn update_filesystem_provider(
   body: UpdateFilesystemProviderQuery,
   credential: UpdateCredential,
+  guard: impl FnOnce(&FilesystemProviderRecord) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<FilesystemProviderRecord> {
   let id = id_uuid(&body.id)?;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to start transaction")?;
+  let locked = sqlx::query(
+    "SELECT * FROM filesystem_providers WHERE id = $1 FOR UPDATE",
+  )
+  .bind(id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to lock filesystem provider")?
+  .as_ref()
+  .map(filesystem_provider_record)
+  .context("No filesystem provider found with given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
+  guard(&locked)?;
   let mut update = UpdateBuilder::new("filesystem_providers");
   set_opt_fields!(update, body: {
     name,

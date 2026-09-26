@@ -20,7 +20,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use cicada_client::entities::{
   encryption_key::EncryptionKeyId,
-  filesystem::FilesystemId,
+  filesystem::{FilesystemId, FilesystemRecord},
   filesystem_provider::{
     FilesystemProviderId, FilesystemProviderRecord,
   },
@@ -541,6 +541,24 @@ async fn fail_source(
     .await
 }
 
+/// The key a sync writes the filesystem's files under: the
+/// filesystem-wide key. A keyless filesystem (created before any
+/// key existed) is pinned to the default key first, like the api's
+/// first file write pins it (`filesystem_write_key`): without the
+/// pin its synced files each named some key, but never "the
+/// filesystem's", and its `unrotated_nodes` never reached 0.
+pub(crate) async fn sync_write_key(
+  filesystem: &FilesystemRecord,
+) -> mogh_error::Result<EncryptionKeyId> {
+  if let Some(id) = &filesystem.encryption_key {
+    return Ok(id.clone());
+  }
+  let default =
+    query::encryption_key::default_encryption_key().await?.id;
+  query::filesystem::pin_encryption_key(&filesystem.id, &default)
+    .await
+}
+
 /// Reconcile one sourced filesystem against the git tree at
 /// `commit`.
 async fn sync_source(
@@ -564,10 +582,7 @@ async fn sync_source(
 
   // The key every synced file encrypts under; loaded up front so
   // an unusable key fails the source before any changes.
-  let encryption_key = match &filesystem.encryption_key {
-    Some(id) => id.clone(),
-    None => query::encryption_key::default_encryption_key().await?.id,
-  };
+  let encryption_key = sync_write_key(&filesystem).await?;
   encryption_keys()
     .get_or_insert(&encryption_key.0)
     .await
@@ -601,7 +616,7 @@ async fn sync_source(
   // Archives first (freeing conflicting names), then folders
   // shallow-first, then files.
   for id in plan.archive {
-    query::node::delete_node(id, None).await?;
+    query::node::delete_node(id, filesystem_id, None).await?;
   }
 
   // Folder path -> inode, for parent resolution. Seeded from the

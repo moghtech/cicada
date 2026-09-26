@@ -662,6 +662,7 @@ fn gate(method: WriteRequestMethod) -> Gate {
 
     // ==== API KEY ==== (the owner or an admin, see auth.rs)
     M::UpdateApiKey | M::BatchDeleteApiKeys => Other,
+    M::UpdateSigningKey | M::BatchDeleteSigningKeys => Other,
 
     // ==== API TOKEN ==== (the api key / token session itself)
     M::CreateApiToken | M::RenewApiToken | M::RevokeApiToken => Other,
@@ -909,9 +910,14 @@ pub(super) async fn app_key_gate_suite() {
     provider.encryption_key.as_ref().map(|key| key.0.as_str()),
     Some(k1.id.0.as_str())
   );
-  crate::encryption::rotate_key_contents(&k1.id, &k3.id, Vec::new())
-    .await
-    .unwrap();
+  crate::encryption::rotate_key_contents(
+    &k1.id,
+    &k3.id,
+    Vec::new(),
+    true,
+  )
+  .await
+  .unwrap();
   forbidden(
     RotateEncryptionKey {
       from: k3.id.clone(),
@@ -1286,4 +1292,645 @@ pub(super) async fn filesystem_update_gate_suite() {
   purge_fs(&fs.id).await;
   purge_key(&k1.id).await;
   purge_key(&k2.id).await;
+}
+
+/// What guards the login providers' client secrets beyond the app
+/// flag itself: every change deciding whether they can be read, or
+/// where they rest, is a super admin's (403 for a plain admin),
+/// like managing the providers.
+///
+/// - The keys: unloading, rotating off, or moving to another key
+///   provider the app key, a key a client secret still rests under,
+///   and every key on either's load chain (a bootstrap key of a
+///   provider they load through).
+/// - The key providers on those chains: connection / credential
+///   updates, credential moves and rewraps (a rename stays any
+///   admin's, and so does everything off the chains).
+/// - Client secrets rest only under a chosen app key, never a
+///   fallback an admin's default flag picks (409).
+/// - The key-wide rotation checks again at the write: a plain
+///   admin's never moves a client secret, nor a TOTP secret off
+///   the app key, even when the key turned into one after the
+///   resolver's check.
+/// - A super admin's api keys (the `/auth/manage` credential) are
+///   a super admin's to update; a plain admin may only disable or
+///   delete one.
+pub(super) async fn login_secret_gate_suite() {
+  use cicada_client::{
+    api::write::UninitializeEncryptionKey,
+    entities::{
+      encryption_key::EncryptionKeyRecord,
+      key_provider::KeyProviderRecord,
+    },
+  };
+  use mogh_auth_server::AuthImpl as _;
+
+  use crate::{
+    auth::{CicadaAuthImpl, login_provider as lp},
+    db::{
+      query::{encryption_key as ek, key_provider as kp},
+      sql::{id_uuid, new_id},
+    },
+    encryption::encryption_keys,
+  };
+
+  let admin = user_client("lsg-admin", true, Vec::new()).await;
+  let super_admin = super_admin_client("lsg-super").await;
+  fn forbidden<T>(result: mogh_error::Result<T>, what: &str) {
+    match result {
+      Ok(_) => panic!("{what} must refuse a plain admin"),
+      Err(e) => assert_eq!(e.status, StatusCode::FORBIDDEN, "{what}"),
+    }
+  }
+  async fn provider(
+    name: &str,
+    bootstrap: &EncryptionKeyRecord,
+  ) -> KeyProviderRecord {
+    kp::create_key_provider(kp::CreateKeyProviderQuery {
+      id: new_id(),
+      name: String::from(name),
+      kind: KeyProviderKind::Vault,
+      endpoint: String::from("http://127.0.0.1:8200"),
+      auth_endpoint: None,
+      kms_id: None,
+      credential_id: None,
+      token_path: None,
+      certificate_path: None,
+      certificate_key_path: None,
+      encryption_key: Some(id_uuid(&bootstrap.id).unwrap()),
+      credential: Some(encrypted_data(name)),
+    })
+    .await
+    .unwrap()
+  }
+  let update_provider = |id: &KeyProviderId| UpdateKeyProvider {
+    id: id.clone(),
+    name: None,
+    endpoint: None,
+    auth_endpoint: None,
+    credential_id: None,
+    credential: None,
+    certificate: None,
+    certificate_key: None,
+    encryption_key: None,
+    token_path: None,
+    certificate_path: None,
+    certificate_key_path: None,
+  };
+  let endpoint_of = |id: KeyProviderId| async move {
+    kp::get_key_provider(&id.0).await.unwrap().endpoint
+  };
+  let github = |id: &str, secret: &str| {
+    mogh_auth_client::config::ExternalLoginProvider {
+      id: String::from(id),
+      name: format!("LSG {id}"),
+      slug: format!("lsg-{}", id.to_lowercase()),
+      registration_disabled: false,
+      token_exchange: Default::default(),
+      config:
+        mogh_auth_client::config::ExternalLoginProviderConfig::Github(
+          mogh_auth_client::config::NamedOauthConfig {
+            enabled: true,
+            client_id: String::from("client-id"),
+            client_secret: String::from(secret),
+          },
+        ),
+    }
+  };
+  let provider_key = |id: &str| {
+    let id = String::from(id);
+    async move {
+      crate::db::query::login_provider::find_stored_login_provider(
+        &id,
+      )
+      .await
+      .unwrap()
+      .unwrap()
+      .record
+      .encryption_key
+      .map(|key| key.0)
+    }
+  };
+
+  // The app key is an External key on `chain`, whose credential
+  // `root` bootstraps: root -> chain -> app. `spare` is a provider
+  // no guarding key loads through.
+  let root = seeded_memory_key("lsg-root", 131).await;
+  let chain = provider("lsg-chain", &root).await;
+  let spare = provider("lsg-spare", &root).await;
+  let app = ek::create_encryption_key(ek::CreateEncryptionKeyQuery {
+    kind: EncryptionKeyKind::External,
+    path: None,
+    key: Some(String::from("secret/cicada/lsg-app")),
+    provider: Some(id_uuid(&chain.id).unwrap()),
+    ..disk_key_query("lsg-app")
+  })
+  .await
+  .unwrap();
+  encryption_keys().insert(
+    app.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [132; 32]),
+    Default::default(),
+  );
+  let other = seeded_memory_key("lsg-other", 133).await;
+  let to = seeded_memory_key("lsg-to", 134).await;
+
+  // ==== client secrets only under a chosen app key ====
+
+  // An admin's default flag picks the fallback for TOTP, never
+  // for a client secret: 409, nothing stored.
+  let previous_default = ek::default_encryption_key().await.unwrap();
+  set_default_key(&other.id, true)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  let err = lp::create_provider(github("lsgProvider00001", "s1"))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  assert!(
+    format!("{:#}", err.error).contains("choose an app key first"),
+    "{:#}",
+    err.error
+  );
+  assert!(
+    crate::db::query::login_provider::find_stored_login_provider(
+      "lsgProvider00001"
+    )
+    .await
+    .unwrap()
+    .is_none()
+  );
+  set_app_key(&app.id, true)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  lp::create_provider(github("lsgProvider00001", "s1"))
+    .await
+    .unwrap();
+  assert_eq!(
+    provider_key("lsgProvider00001").await,
+    Some(app.id.0.clone())
+  );
+
+  // ==== the app key and its load chain ====
+
+  for (id, what) in [
+    (&app.id, "UninitializeEncryptionKey of the app key"),
+    (&root.id, "UninitializeEncryptionKey on the app key's chain"),
+  ] {
+    forbidden(
+      UninitializeEncryptionKey { id: id.clone() }
+        .resolve(&write_args(admin.clone()))
+        .await,
+      what,
+    );
+    assert!(encryption_keys().contains(&id.0), "{what}");
+  }
+  forbidden(
+    RotateEncryptionKey {
+      from: root.id.clone(),
+      to: to.id.clone(),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "RotateEncryptionKey off the app key's bootstrap key",
+  );
+  assert_eq!(
+    kp::get_key_provider(&chain.id.0)
+      .await
+      .unwrap()
+      .encryption_key
+      .map(|key| key.0),
+    Some(root.id.0.clone())
+  );
+  forbidden(
+    UpdateEncryptionKey {
+      provider: Some(spare.id.clone()),
+      ..set_default_key(&app.id, false)
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "UpdateEncryptionKey provider of the app key",
+  );
+  // Re-sending its current provider moves nothing: any admin.
+  UpdateEncryptionKey {
+    provider: Some(chain.id.clone()),
+    default: None,
+    ..set_default_key(&app.id, false)
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  // The provider it loads through.
+  forbidden(
+    UpdateKeyProvider {
+      endpoint: Some(String::from("http://attacker.example.com")),
+      // Re-entered, so the endpoint rule passes: G5 refuses.
+      credential: Some(String::from("lsg-attacker-token")),
+      ..update_provider(&chain.id)
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "UpdateKeyProvider endpoint on the app key's chain",
+  );
+  assert_eq!(
+    endpoint_of(chain.id.clone()).await,
+    "http://127.0.0.1:8200"
+  );
+  forbidden(
+    UpdateKeyProvider {
+      credential_id: Some(String::from("role")),
+      ..update_provider(&chain.id)
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "UpdateKeyProvider credential id on the app key's chain",
+  );
+  forbidden(
+    UpdateKeyProviderEncryptionKey {
+      id: chain.id.clone(),
+      encryption_key: other.id.clone(),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "UpdateKeyProviderEncryptionKey on the app key's chain",
+  );
+  forbidden(
+    RotateKeyProviderEnvelopeKey {
+      id: chain.id.clone(),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "RotateKeyProviderEnvelopeKey on the app key's chain",
+  );
+  assert_eq!(
+    kp::get_key_provider_credential(&chain.id)
+      .await
+      .unwrap()
+      .map(|credential| credential.key),
+    Some(String::from("lsg-chain-key"))
+  );
+  // A rename stays any admin's, and so does a provider off the
+  // chains; a super admin passes.
+  let renamed = UpdateKeyProvider {
+    name: Some(String::from("lsg-chain-renamed")),
+    ..update_provider(&chain.id)
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(renamed.name, "lsg-chain-renamed");
+  // Only a change counts: re-sending the stored connection (as
+  // Terraform sends `endpoint` on every update), normalized, or
+  // clearing what is not stored, is still a rename.
+  let renamed = UpdateKeyProvider {
+    name: Some(String::from("lsg-chain-renamed-2")),
+    endpoint: Some(String::from(" http://127.0.0.1:8200 ")),
+    credential_id: Some(String::new()),
+    token_path: Some(String::new()),
+    ..update_provider(&chain.id)
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(renamed.name, "lsg-chain-renamed-2");
+  assert_eq!(renamed.endpoint, "http://127.0.0.1:8200");
+  assert!(renamed.credential_set);
+  // Checked again on the locked row: an endpoint moved while the
+  // rename waits would be moved back by the re-sent old value
+  // (409, nothing written).
+  {
+    let chain_uuid = id_uuid(&chain.id).unwrap();
+    let mut holder = crate::db::pool().begin().await.unwrap();
+    sqlx::query(
+      "UPDATE key_providers SET endpoint = $2 WHERE id = $1",
+    )
+    .bind(chain_uuid)
+    .bind("http://127.0.0.9:8200")
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    let task = {
+      let args = write_args(admin.clone());
+      let update = UpdateKeyProvider {
+        name: Some(String::from("lsg-chain-renamed-3")),
+        endpoint: Some(String::from("http://127.0.0.1:8200")),
+        ..update_provider(&chain.id)
+      };
+      tokio::spawn(async move { update.resolve(&args).await })
+    };
+    assert_blocked(&task, "the unchanged-endpoint rename").await;
+    holder.commit().await.unwrap();
+    let err = task.await.unwrap().unwrap_err();
+    assert_eq!(err.status, StatusCode::CONFLICT, "{:#}", err.error);
+    let stored = kp::get_key_provider(&chain.id.0).await.unwrap();
+    assert_eq!(stored.endpoint, "http://127.0.0.9:8200");
+    assert_eq!(stored.name, "lsg-chain-renamed-2");
+    sqlx::query(
+      "UPDATE key_providers SET endpoint = $2 WHERE id = $1",
+    )
+    .bind(chain_uuid)
+    .bind("http://127.0.0.1:8200")
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  }
+  UpdateKeyProvider {
+    endpoint: Some(String::from("http://127.0.0.2:8200")),
+    // The endpoint re-entry rule: the credential comes along.
+    credential: Some(String::from("lsg-spare-token")),
+    ..update_provider(&spare.id)
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  UpdateKeyProvider {
+    endpoint: Some(String::from("http://127.0.0.3:8200")),
+    // The endpoint re-entry rule: the credential comes along.
+    credential: Some(String::from("lsg-chain-token")),
+    ..update_provider(&chain.id)
+  }
+  .resolve(&write_args(super_admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(
+    endpoint_of(chain.id.clone()).await,
+    "http://127.0.0.3:8200"
+  );
+  // Unrelated keys stay any admin's.
+  assert!(
+    UninitializeEncryptionKey { id: to.id.clone() }
+      .resolve(&write_args(admin.clone()))
+      .await
+      .unwrap()
+      .removed
+  );
+  encryption_keys().insert(
+    to.id.0.clone(),
+    mogh_encryption::Key::from_bytes(&mut [134; 32]),
+    Default::default(),
+  );
+
+  // ==== a key still holding a client secret ====
+
+  // Unsetting the flag moves nothing: the secret stays on `app`,
+  // which (and its chain) still guards it.
+  set_app_key(&app.id, false)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert_eq!(
+    ek::login_secret_guard(&app.id).await.unwrap(),
+    Some(ek::LoginSecretGuard::HoldsSecrets)
+  );
+  assert_eq!(
+    ek::login_secret_guard(&root.id).await.unwrap(),
+    Some(ek::LoginSecretGuard::LoadChain(String::from("lsg-app")))
+  );
+  assert_eq!(ek::login_secret_guard(&to.id).await.unwrap(), None);
+  forbidden(
+    UninitializeEncryptionKey { id: app.id.clone() }
+      .resolve(&write_args(admin.clone()))
+      .await,
+    "UninitializeEncryptionKey of a key holding a client secret",
+  );
+  assert!(encryption_keys().contains(&app.id.0));
+  forbidden(
+    RotateEncryptionKey {
+      from: app.id.clone(),
+      to: to.id.clone(),
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "RotateEncryptionKey off a key holding a client secret",
+  );
+  forbidden(
+    UpdateKeyProvider {
+      endpoint: Some(String::from("http://attacker.example.com")),
+      // Re-entered, so the endpoint rule passes: G5 refuses.
+      credential: Some(String::from("lsg-attacker-token")),
+      ..update_provider(&chain.id)
+    }
+    .resolve(&write_args(admin.clone()))
+    .await,
+    "UpdateKeyProvider endpoint on a holder's chain",
+  );
+  // No app key chosen: a changed client secret is refused (409)
+  // rather than sealed under the fallback, and the old one stays.
+  let err = lp::update_provider(github("lsgProvider00001", "s2"))
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::CONFLICT);
+  assert_eq!(
+    lp::get_provider(String::from("lsgProvider00001"))
+      .await
+      .unwrap()
+      .unwrap()
+      .config
+      .client_secret(),
+    "s1"
+  );
+
+  // ==== the key-wide rotation checks again at the write ====
+
+  // A plain admin's rotation that passed its check before the key
+  // took a client secret (here: the resolver's check skipped, as
+  // if read before) leaves the secret in place: 403.
+  let err = crate::encryption::rotate_key_contents(
+    &app.id,
+    &to.id,
+    Vec::new(),
+    false,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  assert_eq!(
+    provider_key("lsgProvider00001").await,
+    Some(app.id.0.clone())
+  );
+  // A user's TOTP secret under what became the app key stays too;
+  // under a key that is not the app key, any admin's rotation
+  // moves it as before.
+  let totp_user =
+    user_client("lsg-totp-user", false, Vec::new()).await;
+  let totp_user_uid = totp_user.as_user().unwrap().id.clone();
+  let totp_user_id = totp_user_uid.0.clone();
+  let totp_key = || {
+    let id = totp_user_id.clone();
+    async move {
+      crate::db::query::user::get_user(&id)
+        .await
+        .unwrap()
+        .totp_encryption_key
+        .map(|key| key.0)
+    }
+  };
+  set_app_key(&other.id, true)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  // Choosing `other` moved the client secret onto it as well.
+  assert_eq!(
+    provider_key("lsgProvider00001").await,
+    Some(other.id.0.clone())
+  );
+  CicadaAuthImpl
+    .update_user_stored_totp(
+      totp_user_id.clone(),
+      String::from("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"),
+      Vec::new(),
+    )
+    .await
+    .unwrap();
+  assert_eq!(totp_key().await, Some(other.id.0.clone()));
+  let err = crate::encryption::rotate_key_contents(
+    &other.id,
+    &to.id,
+    Vec::new(),
+    false,
+  )
+  .await
+  .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  let message = format!("{:#}", err.error);
+  assert!(
+    message.contains("1 login provider client secret(s)")
+      && message.contains("1 user TOTP secret(s)"),
+    "{message}"
+  );
+  assert_eq!(totp_key().await, Some(other.id.0.clone()));
+  assert_eq!(
+    provider_key("lsgProvider00001").await,
+    Some(other.id.0.clone())
+  );
+  // A super admin's moves both.
+  let moved = crate::encryption::rotate_key_contents(
+    &other.id,
+    &to.id,
+    Vec::new(),
+    true,
+  )
+  .await
+  .unwrap();
+  assert_eq!((moved.login_providers, moved.users), (1, 1));
+  assert_eq!(totp_key().await, Some(to.id.0.clone()));
+  // `to` holds the client secret now; the TOTP leg alone (off a
+  // key that is not the app key) stays any admin's.
+  lp::delete_provider(String::from("lsgProvider00001"))
+    .await
+    .unwrap();
+  let moved = crate::encryption::rotate_key_contents(
+    &to.id,
+    &other.id,
+    Vec::new(),
+    false,
+  )
+  .await
+  .unwrap();
+  assert_eq!(moved.users, 1);
+  assert_eq!(totp_key().await, Some(other.id.0.clone()));
+  CicadaAuthImpl
+    .remove_user_stored_totp(totp_user_id.clone())
+    .await
+    .unwrap();
+
+  // ==== a super admin's api keys ====
+
+  let super_id = super_admin.as_user().unwrap().id.clone();
+  let key = query::api_key::create_api_key(
+    query::api_key::CreateApiKeyQuery {
+      user: super_id,
+      name: String::from("lsg-super-key"),
+      key: String::from("K_lsg_super_K"),
+      secret: bcrypt::hash("lsg-secret", 4).unwrap(),
+      enabled: false,
+      expires_at: None,
+      cidr_whitelist: vec![String::from("10.0.0.0/8")],
+    },
+  )
+  .await
+  .unwrap();
+  let update =
+    |enabled: Option<bool>,
+     name: Option<&str>,
+     cidr_whitelist: Option<Vec<String>>| UpdateApiKey {
+      id: key.id.clone(),
+      name: name.map(String::from),
+      enabled,
+      cidr_whitelist,
+    };
+  for (request, what) in [
+    (update(Some(true), None, None), "re-enabling"),
+    (
+      update(None, None, Some(Vec::new())),
+      "clearing the whitelist",
+    ),
+    (update(None, Some("lsg-renamed"), None), "renaming"),
+    (
+      update(Some(false), Some("lsg-renamed"), None),
+      "disabling with a rename",
+    ),
+  ] {
+    forbidden(
+      request.resolve(&write_args(admin.clone())).await,
+      &format!("UpdateApiKey {what} a super admin's key"),
+    );
+  }
+  let stored =
+    query::api_key::find_api_key(key.key.clone()).await.unwrap();
+  assert!(!stored.enabled);
+  assert_eq!(stored.name, "lsg-super-key");
+  assert_eq!(stored.cidr_whitelist, ["10.0.0.0/8"]);
+  // The super admins (the owner included) manage it.
+  let enabled = update(Some(true), None, None)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  assert!(enabled.enabled);
+  // Revoking stays any admin's.
+  let disabled = update(Some(false), None, None)
+    .resolve(&write_args(admin.clone()))
+    .await
+    .unwrap();
+  assert!(!disabled.enabled);
+  let deleted = BatchDeleteApiKeys {
+    ids: vec![key.id.clone()],
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert_eq!(deleted.len(), 1);
+
+  // ==== cleanup ====
+
+  set_app_key(&other.id, false)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  set_default_key(&previous_default.id, true)
+    .resolve(&write_args(super_admin.clone()))
+    .await
+    .unwrap();
+  purge_key(&app.id).await;
+  for provider in [&chain, &spare] {
+    kp::delete_key_provider(provider.id.0.clone())
+      .await
+      .unwrap();
+    kp::delete_key_provider(provider.id.0.clone())
+      .await
+      .unwrap();
+  }
+  for key in [&root, &other, &to] {
+    purge_key(&key.id).await;
+  }
+  query::user::delete_user(totp_user_uid).await.unwrap();
+  let held: bool = sqlx::query_scalar(
+    "SELECT EXISTS(SELECT 1 FROM encryption_keys WHERE is_app)",
+  )
+  .fetch_one(crate::db::pool())
+  .await
+  .unwrap();
+  assert!(!held);
 }

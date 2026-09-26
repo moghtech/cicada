@@ -357,6 +357,7 @@ pub(super) async fn secret_providers_suite() {
       encrypted_data("sp"),
     ),
     false,
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -394,6 +395,7 @@ pub(super) async fn secret_providers_suite() {
     },
     sp::UpdateCredential::File,
     false,
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -421,6 +423,7 @@ pub(super) async fn secret_providers_suite() {
     },
     sp::UpdateCredential::Keep,
     false,
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -442,6 +445,7 @@ pub(super) async fn secret_providers_suite() {
     },
     sp::UpdateCredential::Keep,
     false,
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -460,6 +464,7 @@ pub(super) async fn secret_providers_suite() {
     },
     sp::UpdateCredential::Keep,
     true,
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -640,9 +645,8 @@ pub(super) async fn secret_providers_suite() {
   // (`http://` stays allowed here, in-cluster OpenBao is common).
   use cicada_client::api::write::CreateSecretProvider;
   use mogh_resolver::Resolve as _;
-  let args = write_args(
-    user_client("sp-endpoint-admin", true, Vec::new()).await,
-  );
+  let args =
+    write_args(super_admin_client("sp-endpoint-admin").await);
   let refused = CreateSecretProvider {
     name: String::from("vault-userinfo"),
     kind: SecretProviderKind::Vault,

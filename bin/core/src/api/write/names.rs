@@ -7,6 +7,40 @@ use mogh_error::{
   AddStatusCodeError as _, StatusCode, anyhow::anyhow,
 };
 
+/// The longest name a path component may have, in bytes: node,
+/// filesystem and environment names. Most filesystems cap a file
+/// name at 255 bytes (`NAME_MAX`), so a longer node or filesystem
+/// name could never materialize on a device; environments follow
+/// the same rule (a name is one segment of the environment's path).
+/// It also keeps the names well inside the btree index entry limit
+/// (about 2.7 kB), which failed longer names with a 500 (54000),
+/// and their audit rows with them.
+pub(crate) const MAX_NAME_BYTES: usize = 255;
+
+/// The longest secret name, in bytes: secrets may be addressed by
+/// Vault style paths (`app/db/password`), so more than one path
+/// component's worth, still well inside the btree index entry limit
+/// of the `(environment, name)` indexes.
+pub(crate) const MAX_SECRET_NAME_BYTES: usize = 1024;
+
+/// A 400 when `name` is longer than `max` bytes.
+fn ensure_name_length(
+  kind: &str,
+  name: &str,
+  max: usize,
+) -> mogh_error::Result<()> {
+  if name.len() > max {
+    return Err(
+      anyhow!(
+        "Invalid {kind} name: {} bytes long, at most {max} allowed.",
+        name.len()
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
+}
+
 /// Validates a node name, returning it trimmed: the single path
 /// component rule filesystems ([validate_filesystem_name]) and
 /// environments ([validate_environment_name]) build on.
@@ -17,13 +51,14 @@ use mogh_error::{
 /// a NUL, or means "this directory" / "the parent directory"
 /// either escapes the mount or addresses something else entirely.
 /// An empty name is unaddressable (`find_node_with_path` walks
-/// path components, which are never empty). `kind` names the
-/// resource in the error.
+/// path components, which are never empty). At most
+/// [MAX_NAME_BYTES] long. `kind` names the resource in the error.
 pub(crate) fn validate_name(
   kind: &str,
   name: &str,
 ) -> mogh_error::Result<String> {
   let name = name.trim();
+  ensure_name_length(kind, name, MAX_NAME_BYTES)?;
   if name.is_empty()
     || name == "."
     || name == ".."
@@ -136,11 +171,13 @@ fn refuse_reserved(
 /// could never be referenced. That one stays out of
 /// [crate::env_file::representable_name]: an env file serves a
 /// `:` name fine, and a secret named before the rule keeps
-/// exporting (renaming it is the way out).
+/// exporting (renaming it is the way out). At most
+/// [MAX_SECRET_NAME_BYTES] long.
 pub(crate) fn validate_secret_name(
   name: &str,
 ) -> mogh_error::Result<String> {
   let name = name.trim();
+  ensure_name_length("secret", name, MAX_SECRET_NAME_BYTES)?;
   if !crate::env_file::representable_name(name) {
     return Err(
       anyhow!(
@@ -233,6 +270,35 @@ mod tests {
     for name in ["a+b", "a,b", "a|b", "a;b", "a?b", "a&b", "a=b"] {
       assert_eq!(validate_name("node", name).unwrap(), name);
     }
+  }
+
+  #[test]
+  fn names_are_length_capped() {
+    // Bytes, not chars: 'é' is two.
+    let at_cap = "a".repeat(MAX_NAME_BYTES);
+    let validators: [fn(&str) -> mogh_error::Result<String>; 3] = [
+      |name| validate_name("node", name),
+      validate_filesystem_name,
+      validate_environment_name,
+    ];
+    for validate in validators {
+      assert_eq!(validate(&at_cap).unwrap(), at_cap);
+      // Surrounding whitespace is trimmed before the cap applies.
+      assert_eq!(validate(&format!(" {at_cap} ")).unwrap(), at_cap);
+      let err = validate(&format!("{at_cap}a")).unwrap_err();
+      assert_eq!(err.status, StatusCode::BAD_REQUEST);
+      assert!(format!("{:#}", err.error).contains("at most 255"));
+      assert_eq!(
+        status(validate(&"é".repeat(MAX_NAME_BYTES / 2 + 1))),
+        StatusCode::BAD_REQUEST
+      );
+    }
+    let secret = "S".repeat(MAX_SECRET_NAME_BYTES);
+    assert_eq!(validate_secret_name(&secret).unwrap(), secret);
+    assert_eq!(
+      status(validate_secret_name(&format!("{secret}S"))),
+      StatusCode::BAD_REQUEST
+    );
   }
 
   #[test]

@@ -143,21 +143,72 @@ pub async fn get_key_provider(
 /// (`archived_keys = false`, gating the archive — an archived key
 /// is not loaded, so it does not need its provider until restored)
 /// or archived ones too (`archived_keys = true`, gating the purge,
-/// which the database restricts anyway).
-pub async fn key_provider_in_use(
-  id: &KeyProviderId,
+/// which the database restricts anyway). The delete asks inside its
+/// own transaction, with the provider row locked (see
+/// [batch_delete_key_providers]).
+async fn provider_keys_exist<'e, E>(
+  executor: E,
+  id: Uuid,
   archived_keys: bool,
-) -> mogh_error::Result<bool> {
+) -> mogh_error::Result<bool>
+where
+  E: sqlx::Executor<'e, Database = Postgres>,
+{
   sqlx::query_scalar(
     "SELECT EXISTS(SELECT 1 FROM encryption_keys \
     WHERE provider = $1 AND ($2 OR archived IS NULL))",
   )
-  .bind(id_uuid(id)?)
+  .bind(id)
   .bind(archived_keys)
-  .fetch_one(pool())
+  .fetch_one(executor)
   .await
   .context("Failed to query key provider usage")
   .map_err(Into::into)
+}
+
+/// [provider_keys_exist] on the pool, for the suites.
+#[cfg(test)]
+pub async fn key_provider_in_use(
+  id: &KeyProviderId,
+  archived_keys: bool,
+) -> mogh_error::Result<bool> {
+  provider_keys_exist(pool(), id_uuid(id)?, archived_keys).await
+}
+
+/// The write side of the key provider archive's in-use check: an
+/// encryption key created on, moved onto or restored onto the
+/// provider locks its row `FOR SHARE` in the key write's own
+/// transaction, and refuses one that is archived (400) or gone
+/// (404). That conflicts with the `FOR UPDATE` the provider's
+/// archive takes ([batch_delete_key_providers]), so an archive
+/// either commits first (seen here as archived) or waits and then
+/// sees the key as an active one on the provider. Without it an
+/// archive checking between the key write's pre-check and its
+/// commit left an active key on an archived provider (unloadable
+/// after the next restart).
+pub async fn lock_active_key_provider(
+  tx: &mut Transaction<'_, Postgres>,
+  id: Uuid,
+) -> mogh_error::Result<()> {
+  let (name, archived) = sqlx::query_as::<_, (String, bool)>(
+    "SELECT name, archived IS NOT NULL FROM key_providers \
+    WHERE id = $1 FOR SHARE",
+  )
+  .bind(id)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to lock key provider")?
+  .context("No key provider found with given ID")
+  .status_code(StatusCode::NOT_FOUND)?;
+  if archived {
+    return Err(
+      anyhow!(
+        "Key provider '{name}' is archived. Restore it before use."
+      )
+      .status_code(StatusCode::BAD_REQUEST),
+    );
+  }
+  Ok(())
 }
 
 /// Key providers whose inline credential is encrypted with the
@@ -284,11 +335,15 @@ pub struct ClearFields {
 /// it also sees what concurrent updates committed since the
 /// caller's own read (two updates each clearing one credential
 /// file pass against their own read, not together); an error
-/// rolls the update back.
+/// rolls the update back. `guard` runs before the update, on the
+/// row locked (`FOR UPDATE`) for the transaction: the checks
+/// comparing the request with the stored values (the endpoint
+/// re-entry rule) decide on what the update then changes.
 pub async fn update_key_provider(
   body: UpdateKeyProvider,
   credential: UpdateCredential,
   clears: ClearFields,
+  guard: impl FnOnce(&KeyProviderRecord) -> mogh_error::Result<()>,
   check: impl FnOnce(&KeyProviderRecord) -> mogh_error::Result<()>,
 ) -> mogh_error::Result<KeyProviderRecord> {
   let id = id_uuid(&body.id)?;
@@ -296,6 +351,18 @@ pub async fn update_key_provider(
     .begin()
     .await
     .context("Failed to start transaction")?;
+  let locked = sqlx::query(
+    "SELECT * FROM key_providers WHERE id = $1 FOR UPDATE",
+  )
+  .bind(id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to lock key provider")?
+  .as_ref()
+  .map(key_provider_record)
+  .context("No key provider found with given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
+  guard(&locked)?;
   let mut update = UpdateBuilder::new("key_providers");
   set_opt_fields!(update, body: {
     name,
@@ -470,7 +537,7 @@ where
 
 /// Archive-before-delete: an already archived key provider is
 /// deleted for real (database-restricted while a key references
-/// it), an active one is archived. The handler refuses the archive
+/// it), an active one is archived. The archive is refused (400)
 /// while active keys live on the provider, and the purge while any
 /// (archived included) do.
 pub async fn delete_key_provider(
@@ -485,6 +552,13 @@ pub async fn delete_key_provider(
 
 /// Batch [delete_key_provider]: archived ids are deleted for
 /// real, active ids are archived, in one transaction.
+///
+/// The providers are locked `FOR UPDATE` (in id order) and their
+/// usage checked under the lock, in the transaction that archives
+/// them: a key write pinning a provider holds it `FOR SHARE` until
+/// it commits ([lock_active_key_provider]), so it either lands
+/// before the check (and is seen by it) or finds the provider
+/// archived.
 pub async fn batch_delete_key_providers(
   ids: Vec<KeyProviderId>,
 ) -> mogh_error::Result<Vec<KeyProviderRecord>> {
@@ -493,6 +567,26 @@ pub async fn batch_delete_key_providers(
     .begin()
     .await
     .context("Failed to start transaction")?;
+  let locked = sqlx::query_as::<_, (Uuid, String, bool)>(
+    "SELECT id, name, archived IS NOT NULL FROM key_providers \
+    WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+  )
+  .bind(&ids)
+  .fetch_all(&mut *tx)
+  .await
+  .context("Failed to lock key providers")?;
+  for (id, name, purging) in locked {
+    if provider_keys_exist(&mut *tx, id, purging).await? {
+      return Err(
+        anyhow!(
+          "Key provider '{name}' still has {}encryption keys on it. \
+          Delete them first.",
+          if purging { "(archived) " } else { "" }
+        )
+        .status_code(StatusCode::BAD_REQUEST),
+      );
+    }
+  }
   let affected = archive_or_purge(
     &mut tx,
     "key_providers",

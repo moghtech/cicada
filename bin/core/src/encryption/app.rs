@@ -21,10 +21,11 @@ use super::{
   keys::{encryption_keys, is_not_initialized},
 };
 
-/// Seals a new app secret (a TOTP enrollment, a login provider's
-/// client secret) under the app key, or the fallback when none is
-/// chosen (see
+/// Seals a new app secret (a TOTP enrollment) under the app key,
+/// or the fallback when none is chosen (see
 /// [app_encryption_key](query::encryption_key::app_encryption_key)).
+/// A login provider's client secret takes the chosen app key only,
+/// see [seal_login_provider_secret].
 /// Returns the key it rests under with the envelope.
 ///
 /// Never silently uses another key than the one picked:
@@ -45,6 +46,38 @@ pub async fn seal_app_secret<A: AssociatedData>(
       key, or add a Database, Disk or External key to fall back on",
     )
     .status_code(StatusCode::BAD_REQUEST)?;
+  seal_under(encryption_key, plaintext, associated_data).await
+}
+
+/// [seal_app_secret] for a login provider's client secret, which
+/// rests only under an explicitly chosen app key, never the
+/// fallback: choosing the app key takes a super admin, like
+/// managing the providers, while the fallback (the default key, or
+/// the newest self-loading one) is any admin's choice. 409 while no
+/// app key is chosen, with the other refusals of [seal_app_secret].
+pub async fn seal_login_provider_secret<A: AssociatedData>(
+  plaintext: &[u8],
+  associated_data: &A,
+) -> mogh_error::Result<(EncryptionKeyRecord, EncryptedData)> {
+  let encryption_key = query::encryption_key::app_encryption_key()
+    .await?
+    .filter(|key| key.app)
+    .context(
+      "No app key is chosen: choose an app key first. A login \
+      provider's client secret rests only under the app key \
+      (choosing it takes a super admin), never under a fallback key",
+    )
+    .status_code(StatusCode::CONFLICT)?;
+  seal_under(encryption_key, plaintext, associated_data).await
+}
+
+/// Loads the picked key (see [seal_app_secret] for the refusals)
+/// and seals the secret under it.
+async fn seal_under<A: AssociatedData>(
+  encryption_key: EncryptionKeyRecord,
+  plaintext: &[u8],
+  associated_data: &A,
+) -> mogh_error::Result<(EncryptionKeyRecord, EncryptedData)> {
   let which = if encryption_key.app {
     format!("The app key '{}'", encryption_key.name)
   } else {

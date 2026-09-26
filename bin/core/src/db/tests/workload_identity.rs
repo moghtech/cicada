@@ -3,15 +3,19 @@ use super::*;
 /// Workload identity: stored trusted issuers round trip as the auth
 /// server sent them, and each of their rules keeps one user, whom
 /// the rule alone defines — created enabled and never a super
-/// admin, groups / admin flag applied on every exchange and not
-/// editable, without any credential of its own (by CHECK), and
-/// gone with the rule, the issuer, or (for the Core config's) the
-/// next start.
+/// admin, groups / admin flag applied on every exchange, all three
+/// applied whenever the rule is saved (also through the auth
+/// server's `sync_workload_users`) and not editable, without any
+/// credential of its own (by CHECK), and gone with the rule, the
+/// issuer, or (for the Core config's) the next start.
 pub(super) async fn workload_identity_suite() {
   use mogh_auth_client::config::{
     TrustedIssuer, TrustedIssuerKeys, WorkloadClaim, WorkloadRule,
   };
-  use mogh_auth_server::{AuthImpl as _, user::AuthUserImpl as _};
+  use mogh_auth_server::{
+    AuthImpl as _, provider::workload::WorkloadAccess,
+    user::AuthUserImpl as _,
+  };
   use mogh_resolver::Resolve as _;
 
   use crate::{
@@ -64,6 +68,9 @@ pub(super) async fn workload_identity_suite() {
       groups: rule.groups.clone(),
       admin: rule.admin,
       subject: String::from(subject),
+      // As the Core config's issuers are: the lock and re-check of
+      // a stored issuer's rule has its own section below.
+      stored_issuer: false,
     }
   }
 
@@ -238,9 +245,9 @@ pub(super) async fn workload_identity_suite() {
   );
   assert_eq!(moved_on.updated_at, user.updated_at);
 
-  // `enabled` is the admin's switch: a disabled user is refused
-  // (rather than handed a token every request rejects), and left
-  // exactly as it is.
+  // A disabled user (its rule or issuer disabled, see below) is
+  // refused (rather than handed a token every request rejects), and
+  // left exactly as it is.
   let disable = |enabled| UpdateUser {
     id: user.id.clone(),
     username: None,
@@ -308,20 +315,24 @@ pub(super) async fn workload_identity_suite() {
   let reached = query::user::get_user(&user.id.0).await.unwrap();
   assert!(!reached.admin);
   assert_eq!(reached.groups, ["readers"]);
-  // ...and a disabled rule (or issuer) grants nothing at all: the
-  // way to stop a compromised workload, whose user would never
-  // come back for another exchange to be stripped by.
+  // ...and a disabled rule (or issuer) disables its user, whose
+  // tokens are then refused, and grants nothing at all: the way to
+  // stop a compromised workload, whose user would never come back
+  // for another exchange to be stripped by.
   edited.rules[0].admin = true;
   edited.rules[0].enabled = false;
   ti::update_issuer(edited.clone()).await.unwrap();
   let stripped = query::user::get_user(&user.id.0).await.unwrap();
+  assert!(!stripped.enabled);
   assert!(!stripped.admin && stripped.groups.is_empty());
   edited.rules[0].enabled = true;
   edited.enabled = false;
   ti::update_issuer(edited).await.unwrap();
   let stripped = query::user::get_user(&user.id.0).await.unwrap();
+  assert!(!stripped.enabled);
   assert!(!stripped.admin && stripped.groups.is_empty());
-  // The Core config's rules are applied the same way at startup.
+  // The Core config's rules are applied the same way at startup,
+  // the same user working again with its rule.
   let changed = crate::db::query::user::apply_workload_rules(
     crate::db::pool(),
     &github.id,
@@ -329,11 +340,14 @@ pub(super) async fn workload_identity_suite() {
   )
   .await
   .unwrap();
-  assert_eq!(changed, 1);
-  assert_eq!(
-    query::user::get_user(&user.id.0).await.unwrap().groups,
-    ["deployers"]
-  );
+  // Enabled again: reported as such (its grants came back too).
+  assert!(changed.disabled.is_empty() && changed.deleted.is_empty());
+  assert_eq!(changed.enabled.len(), 1);
+  assert_eq!(changed.enabled[0].id.0, user.id.0);
+  assert_eq!(changed.regranted, 0);
+  let restored = query::user::get_user(&user.id.0).await.unwrap();
+  assert_eq!(restored.groups, ["deployers"]);
+  assert!(restored.enabled);
   ti::update_issuer(github.clone()).await.unwrap();
 
   // Another issuer's rule of the same name is another user.
@@ -414,6 +428,9 @@ pub(super) async fn workload_identity_suite() {
   })
   .await
   .unwrap();
+  let super_admin_user = crate::auth::AuthUser::from(
+    query::user::get_user(&super_admin.id.0).await.unwrap(),
+  );
   let super_admin = crate::auth::middleware::Client::User(
     query::user::get_user_entity(super_admin.id.0)
       .await
@@ -432,13 +449,62 @@ pub(super) async fn workload_identity_suite() {
       .unwrap_err();
     assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
   }
-  // ...while enabling / disabling it is.
-  let enabled = update(None, None, Some(true))
-    .resolve(&write_args(admin.clone()))
+  // Nor is enabling / disabling it: that is the rule's (and its
+  // issuer's) state, and the next save of the issuer would undo it.
+  for caller in [&admin, &super_admin] {
+    for enabled in [false, true] {
+      let err = update(None, None, Some(enabled))
+        .resolve(&write_args(caller.clone()))
+        .await
+        .unwrap_err();
+      assert_eq!(err.status, mogh_error::StatusCode::BAD_REQUEST);
+    }
+  }
+  // Its ip whitelist stays the admin's.
+  let whitelisted = UpdateUser {
+    cidr_whitelist: Some(vec![String::from("10.0.0.0/8")]),
+    ..update(None, None, None)
+  }
+  .resolve(&write_args(admin.clone()))
+  .await
+  .unwrap();
+  assert!(whitelisted.enabled);
+  assert_eq!(whitelisted.workload.unwrap().rule_id, deploy.id);
+
+  // ==== through the auth server ====
+
+  // The auth api's UpdateTrustedIssuer stores the issuer with the
+  // update hook, then calls `sync_workload_users`: the update goes
+  // through end to end, the rule's user disabled with its rule...
+  let manage = mogh_auth_server::api::manage::issuer::update_issuer;
+  let mut disabled = github.clone();
+  disabled.rules[0].enabled = false;
+  manage(&crate::auth::CicadaAuthImpl, &super_admin_user, disabled)
     .await
     .unwrap();
-  assert!(enabled.enabled);
-  assert_eq!(enabled.workload.unwrap().rule_id, deploy.id);
+  let off = query::user::get_user(&user.id.0).await.unwrap();
+  assert!(!off.enabled && !off.admin && off.groups.is_empty());
+  // ...where the sync applies a stored issuer as it is stored, not
+  // the (possibly stale) rules it is handed...
+  crate::auth::CicadaAuthImpl
+    .sync_workload_users(
+      github.id.clone(),
+      WorkloadAccess::of_issuer(&github),
+    )
+    .await
+    .unwrap();
+  assert!(!query::user::get_user(&user.id.0).await.unwrap().enabled);
+  // ...and enabled again with it.
+  manage(
+    &crate::auth::CicadaAuthImpl,
+    &super_admin_user,
+    github.clone(),
+  )
+  .await
+  .unwrap();
+  let on = query::user::get_user(&user.id.0).await.unwrap();
+  assert!(on.enabled && !on.admin);
+  assert_eq!(on.groups, ["deployers"]);
   // It never holds a credential or the super admin flag, whoever
   // writes the row.
   for forbidden in [
@@ -491,13 +557,13 @@ pub(super) async fn workload_identity_suite() {
   // The startup prune only takes users whose rule exists nowhere:
   // not on a stored issuer, not in the Core config.
   let static_rule = (String::from("static-ci"), odd.id.clone());
-  assert_eq!(
+  assert!(
     prune_workload_users(std::slice::from_ref(&static_rule))
       .await
-      .unwrap(),
-    0
+      .unwrap()
+      .is_empty()
   );
-  assert_eq!(prune_workload_users(&[]).await.unwrap(), 1);
+  assert_eq!(prune_workload_users(&[]).await.unwrap().len(), 1);
   assert!(
     find_workload_user("static-ci", &odd.id)
       .await
@@ -516,4 +582,287 @@ pub(super) async fn workload_identity_suite() {
   .await
   .unwrap();
   assert_eq!(left, 0);
+}
+
+/// Every workload user an issuer's save or the startup sync
+/// disables, enables again or deletes is a record of its own (the
+/// save's caller, or the `System` actor), once: the auth server's
+/// re-sync after a save, and a sync finding the users in line,
+/// record nothing more. A change of groups alone is not recorded.
+pub(super) async fn workload_sync_audit_suite() {
+  use cicada_client::entities::{
+    ClientType,
+    log::{LogOperation, LogRecord, LogTargetKind},
+  };
+  use mogh_auth_client::config::{
+    TrustedIssuer, TrustedIssuerKeys, WorkloadClaim, WorkloadRule,
+  };
+  use mogh_auth_server::{
+    AuthImpl as _, provider::workload::WorkloadAccess,
+  };
+
+  use crate::{
+    auth::{CicadaAuthImpl, audit, trusted_issuer as ti},
+    db::query::{log::LogFilters, user::WorkloadUser},
+  };
+
+  let rule =
+    |id: &str, enabled: bool, groups: &[&str]| WorkloadRule {
+      id: String::from(id),
+      name: format!("Rule {id}"),
+      enabled,
+      claims: vec![WorkloadClaim {
+        claim: String::from("repository_id"),
+        pattern: String::from("4321"),
+      }],
+      groups: groups.iter().map(|group| group.to_string()).collect(),
+      admin: false,
+      token_ttl_secs: 900,
+    };
+  let issuer = |rules: Vec<WorkloadRule>| TrustedIssuer {
+    id: String::from("wlIssuerSyncAud1"),
+    name: String::from("Sync Audit CI"),
+    enabled: true,
+    issuer: String::from("https://sync-audit.example.com"),
+    keys: TrustedIssuerKeys::Discovery {},
+    audiences: vec![String::from("cicada")],
+    max_token_age_secs: 0,
+    rules,
+  };
+  let deploy = |enabled: bool, groups: &[&str]| {
+    rule("wlRuleSyncAud001", enabled, groups)
+  };
+  let plan = rule("wlRuleSyncAud002", true, &["readers"]);
+  ti::create_issuer(issuer(vec![
+    deploy(true, &["deployers"]),
+    plan.clone(),
+  ]))
+  .await
+  .unwrap();
+  let user_of = |rule: &WorkloadRule| {
+    query::user::get_or_create_workload_user(WorkloadUser {
+      issuer_id: String::from("wlIssuerSyncAud1"),
+      rule_id: rule.id.clone(),
+      rule_name: rule.name.clone(),
+      groups: rule.groups.clone(),
+      admin: false,
+      subject: String::from("repo:sync-audit"),
+      stored_issuer: true,
+    })
+  };
+  let (deploy_user, _) =
+    user_of(&deploy(true, &["deployers"])).await.unwrap();
+  let (plan_user, _) = user_of(&plan).await.unwrap();
+
+  let saver = query::user::create_user(CreateUser {
+    username: String::from("sync-audit-super"),
+    password: None,
+    avatar: None,
+    enabled: true,
+    groups: None,
+    admin: Some(true),
+    super_admin: Some(true),
+    cidr_whitelist: None,
+  })
+  .await
+  .unwrap();
+  let saver_uuid = crate::db::sql::id_uuid(&saver.id).unwrap();
+  let saver_auth = crate::auth::AuthUser::from(
+    query::user::get_user(&saver.id.0).await.unwrap(),
+  );
+  // A save as the auth api makes it (the update hook, then
+  // `sync_workload_users`), in a request of the saver.
+  let save = |issuer: TrustedIssuer| {
+    audit::scoped(
+      TEST_IP,
+      "UpdateTrustedIssuer",
+      Some(saver_uuid),
+      mogh_auth_server::api::manage::issuer::update_issuer(
+        &CicadaAuthImpl,
+        &saver_auth,
+        issuer,
+      ),
+    )
+  };
+  let user_rows =
+    |user: &cicada_client::entities::user::UserRecord| {
+      let target = crate::db::sql::id_uuid(&user.id).unwrap();
+      async move {
+        query::log::list_logs(
+          LogFilters {
+            targets: vec![target],
+            target_kinds: vec![LogTargetKind::User],
+            ..Default::default()
+          },
+          &[],
+          Page::ALL,
+          Default::default(),
+        )
+        .await
+        .unwrap()
+      }
+    };
+  // Recording runs on spawned tasks: wait for `count`, then a
+  // moment more to see nothing else lands.
+  let settled = |user: cicada_client::entities::user::UserRecord,
+                 count: usize| async move {
+    for _ in 0..250 {
+      if user_rows(&user).await.len() >= count {
+        break;
+      }
+      tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let rows: Vec<LogRecord> = user_rows(&user).await;
+    assert_eq!(rows.len(), count, "{} rows: {rows:?}", user.username);
+    rows
+  };
+  let as_saver = |row: &LogRecord, operation: LogOperation| {
+    assert_eq!(row.operation, operation, "{row:?}");
+    assert_eq!(row.method, "UpdateTrustedIssuer", "{row:?}");
+    assert_eq!(row.actor.kind, ClientType::User, "{row:?}");
+    assert_eq!(row.actor.id, saver.id.0, "{row:?}");
+    assert_eq!(row.ip, TEST_IP.to_string(), "{row:?}");
+  };
+
+  // Disabling the deploy rule disables its user: one Update row,
+  // named, by the saver. The plan rule's user is untouched.
+  save(issuer(vec![deploy(false, &["deployers"]), plan.clone()]))
+    .await
+    .unwrap();
+  let rows = settled(deploy_user.clone(), 1).await;
+  as_saver(&rows[0], LogOperation::Update);
+  assert_eq!(
+    rows[0].target.as_ref().unwrap().name.as_deref(),
+    Some(deploy_user.username.as_str())
+  );
+  settled(plan_user.clone(), 0).await;
+
+  // Its groups changing while disabled: nothing (the user already
+  // holds no groups), and a groups-only change of an enabled rule
+  // is not recorded either.
+  save(issuer(vec![
+    deploy(false, &["deployers", "ops"]),
+    rule("wlRuleSyncAud002", true, &["readers", "writers"]),
+  ]))
+  .await
+  .unwrap();
+  settled(deploy_user.clone(), 1).await;
+  settled(plan_user.clone(), 0).await;
+
+  // Enabled again: a second Update row.
+  save(issuer(vec![deploy(true, &["deployers"]), plan.clone()]))
+    .await
+    .unwrap();
+  let rows = settled(deploy_user.clone(), 2).await;
+  for row in &rows {
+    as_saver(row, LogOperation::Update);
+  }
+
+  // The startup sync, as Core's own work: a user drifted out of
+  // line behind the api is brought back, recorded as `System`.
+  sqlx::query("UPDATE users SET enabled = FALSE WHERE id = $1")
+    .bind(crate::db::sql::id_uuid(&deploy_user.id).unwrap())
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  let stored =
+    issuer(vec![deploy(true, &["deployers"]), plan.clone()]);
+  audit::system_scoped(
+    "SyncWorkloadUsers",
+    CicadaAuthImpl.sync_workload_users(
+      stored.id.clone(),
+      WorkloadAccess::of_issuer(&stored),
+    ),
+  )
+  .await
+  .unwrap();
+  let rows = settled(deploy_user.clone(), 3).await;
+  let system = rows
+    .iter()
+    .find(|row| row.method == "SyncWorkloadUsers")
+    .unwrap();
+  assert_eq!(system.operation, LogOperation::Update);
+  assert_eq!(system.actor.kind, ClientType::System);
+  assert_eq!(system.actor.name, "Core");
+  assert_eq!(system.ip, "0.0.0.0");
+  // Outside any scope (tests, direct calls) a sync records nothing.
+  sqlx::query("UPDATE users SET enabled = FALSE WHERE id = $1")
+    .bind(crate::db::sql::id_uuid(&deploy_user.id).unwrap())
+    .execute(crate::db::pool())
+    .await
+    .unwrap();
+  CicadaAuthImpl
+    .sync_workload_users(
+      stored.id.clone(),
+      WorkloadAccess::of_issuer(&stored),
+    )
+    .await
+    .unwrap();
+  assert!(
+    query::user::get_user(&deploy_user.id.0)
+      .await
+      .unwrap()
+      .enabled
+  );
+  settled(deploy_user.clone(), 3).await;
+
+  // A rule removed: its user deleted, one Delete row which keeps
+  // the name.
+  save(issuer(vec![deploy(true, &["deployers"])]))
+    .await
+    .unwrap();
+  let rows = settled(plan_user.clone(), 1).await;
+  as_saver(&rows[0], LogOperation::Delete);
+  assert_eq!(
+    rows[0].target.as_ref().unwrap().name.as_deref(),
+    Some(plan_user.username.as_str())
+  );
+
+  // The issuer deleted: its remaining user goes with it, a Delete
+  // row of the delete.
+  audit::scoped(
+    TEST_IP,
+    "DeleteTrustedIssuer",
+    Some(saver_uuid),
+    CicadaAuthImpl
+      .delete_trusted_issuer(String::from("wlIssuerSyncAud1")),
+  )
+  .await
+  .unwrap();
+  let rows = settled(deploy_user.clone(), 4).await;
+  let deleted = rows
+    .iter()
+    .find(|row| row.method == "DeleteTrustedIssuer")
+    .unwrap();
+  assert_eq!(deleted.operation, LogOperation::Delete);
+  assert_eq!(deleted.actor.id, saver.id.0);
+
+  // The startup prune: a user whose rule exists nowhere, deleted
+  // and recorded as `System`.
+  let (stray, _) =
+    query::user::get_or_create_workload_user(WorkloadUser {
+      issuer_id: String::from("wlIssuerSyncGone"),
+      rule_id: String::from("wlRuleSyncGone01"),
+      rule_name: String::from("Gone"),
+      groups: Vec::new(),
+      admin: false,
+      subject: String::from("repo:gone"),
+      stored_issuer: false,
+    })
+    .await
+    .unwrap();
+  audit::system_scoped("SyncWorkloadUsers", async {
+    let pruned =
+      query::user::prune_workload_users(&[]).await.unwrap();
+    assert!(pruned.iter().any(|user| user.id.0 == stray.id.0));
+    ti::record_workload_sync(&query::user::WorkloadSync {
+      deleted: pruned,
+      ..Default::default()
+    });
+  })
+  .await;
+  let rows = settled(stray.clone(), 1).await;
+  assert_eq!(rows[0].operation, LogOperation::Delete);
+  assert_eq!(rows[0].actor.kind, ClientType::System);
 }

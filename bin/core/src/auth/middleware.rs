@@ -11,7 +11,10 @@ use cicada_client::entities::{
 };
 use mogh_auth_server::{
   RequestAuthentication,
-  middleware::{check_cidr_whitelist, get_jwt_user_id},
+  middleware::{
+    check_cidr_whitelist, extract_request_jwt, get_jwt_user_id,
+    verify_api_key_secret_async,
+  },
 };
 use mogh_error::{
   AddStatusCode as _, AddStatusCodeError as _,
@@ -27,6 +30,8 @@ use crate::{
 /// request extension by the auth path so the write api can mint
 /// short lived tokens from it
 /// ([CreateApiToken](cicada_client::api::write::CreateApiToken)).
+/// A request signed with a signing key carries none: signing keys
+/// don't mint api tokens.
 #[derive(Clone)]
 pub struct ApiKeySession {
   pub id: ApiKeyId,
@@ -222,13 +227,16 @@ impl std::fmt::Display for Client {
 
 /// The [Client] for the request's authentication, plus the
 /// [ApiKeySession] when it authenticated with api key credentials
-/// and the [DeviceSession] when a device signed it.
+/// and the [DeviceSession] when a device signed it. A request
+/// signed with a user's signing key is that user (`X-API-TYPE:
+/// User`, or no type).
 ///
 /// `ip` is the client request ip (the `RequestIp` extractor, which
 /// believes forwarding headers only from the configured trusted
 /// proxies), checked against the `cidr_whitelist` of the api key,
 /// the user and the device: a request from outside the whitelist
-/// is refused with 403, before the enabled checks.
+/// is refused with 403, before the enabled checks. The signing
+/// key's whitelist applies like an api key's.
 pub async fn get_client_from_auth(
   auth: RequestAuthentication,
   ip: IpAddr,
@@ -270,26 +278,58 @@ pub async fn get_client_from_auth(
       }
     }
     RequestAuthentication::PublicKey(public_key) => {
-      let client_type = headers
-        .get("x-api-type")
-        .context(
-          "Missing X-API-TYPE: User, Device, OnboardingKey, or RecoveryKey",
-        )?
-        .to_str()
-        .context("X-API-TYPE is not valid UTF-8")?
-        .parse::<ClientType>()
-        .context("X-API-TYPE is invalid")?;
-      match client_type {
-        // Signature authentication proves possession of a private
-        // key, which is a device / onboarding credential. Users
-        // authenticate with a jwt or their api key.
-        ClientType::User => Err(
-          anyhow!(
-            "X-API-TYPE: User is not supported for signature \
-             authentication: users authenticate with a jwt or api \
-             key credentials"
+      // A routing hint, not covered by the signature: which table
+      // the verified signer is looked up in. A public key belongs to
+      // one credential of any kind (the credential_public_keys
+      // registry), so a request relabelled as another type finds
+      // nothing (401). None is a user: generic mogh clients sign
+      // without the header.
+      let client_type = match headers.get("x-api-type") {
+        None => ClientType::User,
+        Some(value) => value
+          .to_str()
+          .ok()
+          .and_then(|value| value.trim().parse::<ClientType>().ok())
+          .filter(|client_type| *client_type != ClientType::System)
+          .context(
+            "X-API-TYPE is invalid: User, Device, OnboardingKey or \
+            RecoveryKey",
           )
-          .status_code(StatusCode::BAD_REQUEST),
+          .status_code(StatusCode::UNAUTHORIZED)?,
+      };
+      match client_type {
+        // A user's signing key: checked like an api key (the key's
+        // status, its whitelist, the user's whitelist, the user
+        // enabled). Workload users hold no signing keys (the auth
+        // server refuses them CreateSigningKey): one found anyway is
+        // refused too.
+        ClientType::User => {
+          let key =
+            super::signing_key::find_verify_signing_key(&public_key)
+              .await?;
+          check_cidr_whitelist(ip, &key.cidr_whitelist)?;
+          let user = query::user::get_user_entity(key.user.0)
+            .await
+            .map_err(deleted_user_unauthorized)?;
+          check_cidr_whitelist(ip, &user.cidr_whitelist)?;
+          if user.workload.is_some()
+            || (require_user_enabled && !user.enabled)
+          {
+            return Err(
+              anyhow!("Invalid client credentials")
+                .status_code(StatusCode::UNAUTHORIZED),
+            );
+          }
+          Ok(Authenticated {
+            client: Client::User(user),
+            api_key: None,
+            device_key: None,
+          })
+        }
+        // Filtered out above: Core's own audit actor, no client.
+        ClientType::System => Err(
+          anyhow!("Invalid client credentials")
+            .status_code(StatusCode::UNAUTHORIZED),
         ),
         ClientType::Device => {
           // UNAUTHORIZED so a not yet onboarded periphery knows to
@@ -434,15 +474,37 @@ pub fn deleted_user_unauthorized(
 
 /// Api key credential verification shared by request
 /// authentication ([get_client_from_auth]) and the Vault
-/// compatible API's AppRole login: key existence, enabled,
-/// expiry, and the bcrypt secret match.
+/// compatible API's AppRole login: key existence, the bcrypt
+/// secret match, enabled and expiry.
+///
+/// The bcrypt compare runs on the auth server's bounded bcrypt
+/// pool, on its own api key budget ([verify_api_key_secret_async]),
+/// so a flood of made up keys queues there instead of stalling the
+/// async runtime or the logins, and runs for an unknown key too
+/// (against no hash), so the timing doesn't tell whether a key
+/// exists. Every refusal is the same `401 Invalid client
+/// credentials`.
 pub async fn find_verify_api_key(
   key: String,
   secret: &str,
 ) -> mogh_error::Result<cicada_client::entities::api_key::ApiKeyRecord>
 {
-  let key = find_api_key(key).await?;
-  super::api_key::verify(&key, secret)?;
+  let key = match find_api_key(key).await {
+    Ok(key) => Some(key),
+    // Not found: still hashed below.
+    Err(e) if e.status == StatusCode::UNAUTHORIZED => None,
+    Err(e) => return Err(e),
+  };
+  verify_api_key_secret_async(
+    &CicadaAuthImpl,
+    secret.to_string(),
+    key.as_ref().and_then(|key| key.secret.clone()),
+  )
+  .await?;
+  let key = key
+    .context("Invalid client credentials")
+    .status_code(StatusCode::UNAUTHORIZED)?;
+  super::api_key::verify_status(&key)?;
   Ok(key)
 }
 
@@ -490,14 +552,53 @@ pub fn api_token_from_headers(
       .trim();
     return Ok(Some(token.to_string()));
   }
-  if let Some(authorization) = headers.get("authorization")
-    && let Ok(bearer) = authorization.to_str()
+  // As the auth server reads the header: the `Bearer` scheme in
+  // any case, or none.
+  if let Ok(Some(bearer)) = extract_request_jwt(headers)
+    && bearer.starts_with(crate::auth::token::TOKEN_PREFIX)
   {
-    let bearer =
-      bearer.strip_prefix("Bearer ").unwrap_or(bearer).trim();
-    if bearer.starts_with(crate::auth::token::TOKEN_PREFIX) {
-      return Ok(Some(bearer.to_string()));
-    }
+    return Ok(Some(bearer));
   }
   Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+  use axum::http::HeaderValue;
+
+  use super::*;
+
+  /// A `T_..` api token is recognized in X-API-TOKEN, and as the
+  /// Authorization bearer with the scheme in any case (as the auth
+  /// server reads it) or none. A jwt bearer is not a token.
+  #[test]
+  fn api_tokens_are_found_in_either_header() {
+    let token = format!("{}abc_T", crate::auth::token::TOKEN_PREFIX);
+    let found = |name: &'static str, value: &str| {
+      let mut headers = HeaderMap::new();
+      headers.insert(name, HeaderValue::from_str(value).unwrap());
+      api_token_from_headers(&headers).unwrap()
+    };
+    for authorization in [
+      format!("Bearer {token}"),
+      format!("bearer {token}"),
+      format!("BEARER\t{token}"),
+      token.clone(),
+    ] {
+      assert_eq!(
+        found("authorization", &authorization).as_deref(),
+        Some(token.as_str()),
+        "{authorization:?}"
+      );
+    }
+    assert_eq!(
+      found("x-api-token", &format!(" {token} ")).as_deref(),
+      Some(token.as_str())
+    );
+    assert_eq!(found("authorization", "Bearer eyJ.a.b"), None);
+    assert_eq!(
+      api_token_from_headers(&HeaderMap::new()).unwrap(),
+      None
+    );
+  }
 }

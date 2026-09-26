@@ -5,6 +5,28 @@ binary by `sqlx::migrate!` (see `db/mod.rs`) and applied in order at
 startup. Applied versions are tracked in the `_sqlx_migrations`
 table, each file checksummed.
 
+## Requirements
+
+- **PostgreSQL 15+** (`NULLS NOT DISTINCT` in `0001_init.sql`).
+  `db::init` checks `server_version_num` before migrating and
+  refuses older servers with a clear error.
+- **READ COMMITTED.** The key chain trigger, the super admin
+  guard and the `FOR SHARE` checks rely on each statement reading
+  a fresh snapshot after its locks. Core pins
+  `default_transaction_isolation` on its connections with a
+  startup option (`db::pin_read_committed`), so a database / role
+  default of REPEATABLE READ does not reach it, and `db::init`
+  verifies the level on a pooled connection before migrating,
+  refusing to start at any other. The option only reaches the
+  server directly: PgBouncer refuses the connection unless its
+  `ignore_startup_parameters` lists `options`, and then drops the
+  option, so behind it the server's own default must be READ
+  COMMITTED (the startup check says so).
+- **Byte-exact files.** sqlx checksums the raw bytes; the repo's
+  `.gitattributes` keeps these files out of line ending
+  conversion (a CRLF checkout would fail `VersionMismatch`
+  against every existing database).
+
 ## Rules
 
 1. **Never edit a migration that has shipped.** sqlx checksums
@@ -45,9 +67,10 @@ table, each file checksummed.
   UPDATE — queries cannot forget it (it is user-visible: periphery
   surfaces node `updated_at` as file mtime). New tables with
   timestamps must add the trigger in their migration. Tables that
-  carry telemetry columns (`devices.last_seen_at`, the filesystem /
-  filesystem provider sync stamps) use a per-table variant that
-  skips the bump when only those columns change.
+  carry telemetry columns (`users.workload_subject`,
+  `devices.last_seen_at`, the filesystem / filesystem provider
+  sync stamps) use a per-table variant that skips the bump when
+  only those columns change.
 - **Data envelopes stay out of list queries**: tables with encrypted
   envelopes (nodes, secrets, checkpoints) have `*_LIST_COLS` column
   lists in `db/row.rs` — list/search selects must use them instead
@@ -72,7 +95,26 @@ table, each file checksummed.
   `ON DELETE CASCADE` on both foreign keys, composite primary key.
 - **Encrypted envelopes**: four columns `data_key`,
   `data_key_nonce`, `data_data`, `data_data_nonce` plus an
-  all-or-none CHECK where the envelope is optional.
+  all-or-none CHECK where the envelope is optional. The column
+  naming the key the envelope rests under is set exactly when the
+  envelope is (a two-way CHECK: `nodes_data_keyed`, the provider
+  `*_credential_envelope` checks, ...), so a key reference always
+  means data under it. Partial indexes over envelope rows use the
+  key column in their predicate, never a data column (which every
+  content write changes, making those writes non-HOT).
+- **CHECK constraints** are named explicitly (`<table>_<rule>`),
+  and the write handlers validate the same rules up front with a
+  400; `db::sql::conflict_on_unique_violation` maps a violation
+  that slips past them (SQLSTATE 23514) to a 400 naming the
+  constraint (a few named ones map differently, eg. 409).
+- **Credential public keys** (`device_public_keys`,
+  `onboarding_keys`, `recovery_keys`, `signing_keys`) are
+  registered in `credential_public_keys` by row triggers, whose
+  primary key keeps one public key to one credential of any kind
+  (a signed request's `X-API-TYPE` is not signed). A new table of
+  signing credentials adds its trigger and `kind`; tooling that
+  `TRUNCATE`s a credential table (row triggers don't fire) must
+  truncate the registry with it.
 - **References**: `ON DELETE CASCADE` for owned children,
   `ON DELETE RESTRICT` for encryption keys.
 - Table and column names are snake_case; avoid reserved words
@@ -93,7 +135,8 @@ table, each file checksummed.
   indexable) and the Search endpoint's substring + similarity
   matching in SQL. Deployments therefore need the extension
   available (bundled in the standard postgres images; trusted, so
-  no superuser needed).
+  no superuser needed, but installing it needs CREATE on the
+  database, which its owner has).
 
 ## Changing row shapes
 
@@ -102,7 +145,7 @@ A schema change usually pairs with Rust changes in the same commit:
 - `db/row.rs` — the row → entity mapping for the affected table.
 - `client/rs/src/entities/` — the entity type, if the API shape
   changes (client crate version bump + typeshare regen for TS).
-- `db/tests.rs` — extend the integration suite to cover the change.
+- `db/tests/` — extend the integration suite to cover the change.
 
 ## Testing
 

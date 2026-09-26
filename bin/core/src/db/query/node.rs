@@ -377,10 +377,19 @@ async fn insert_node(
   Ok(created)
 }
 
+/// `filesystem` is the one the caller authorized the update on
+/// (its read of the node, see [lock_node_on]). The node is read
+/// under its lock in the update's transaction; a reparent takes
+/// the locks a move does, in the same order ([move_node], see
+/// [lock_trees]): the cycle check and the "moving an archived
+/// node" refusal decide on where the node is now, not where the
+/// caller's earlier read saw it.
 pub async fn update_node(
   body: UpdateNode,
-  node: &NodeListItem,
+  filesystem: &FilesystemId,
 ) -> mogh_error::Result<NodeRecord> {
+  let id = id_uuid(&body.id)?;
+  let filesystem = id_uuid(filesystem)?;
   // Reparenting through UpdateNode gets the same destination
   // validation as MoveNode, in the update's own transaction: an
   // unchecked parent write can cycle or orphan the subtree, making
@@ -389,14 +398,26 @@ pub async fn update_node(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
-  if let Some(parent) = body.parent {
-    let filesystem = id_uuid(&node.filesystem)?;
-    ensure_active_folder_destination(
-      &mut tx,
-      filesystem,
-      parent as i64,
-    )
-    .await?;
+  let destination = match body.parent {
+    Some(parent) => {
+      lock_trees(&mut tx, [filesystem]).await?;
+      Some(
+        lock_destination(&mut tx, filesystem, parent as i64).await?,
+      )
+    }
+    None => None,
+  };
+  let node = lock_node_on(&mut tx, id, filesystem, false).await?;
+  if let Some(parent) = body.parent
+    && parent != node.parent
+  {
+    // Re-sending the node's own parent is no move (an archived
+    // node's edit form may carry it, its folder archived along):
+    // only a real move checks the destination.
+    if let Some(destination) = destination {
+      destination.ensure()?;
+    }
+    ensure_not_archived(&node)?;
     if matches!(node.kind, NodeKind::Folder) {
       ensure_no_reparent_cycle(
         &mut tx,
@@ -416,7 +437,7 @@ pub async fn update_node(
     interpolation => body.interpolation.map(|i| i.as_ref().to_string()),
   });
   let updated = update
-    .fetch_updated(id_uuid(&body.id)?, &mut *tx)
+    .fetch_updated(id, &mut *tx)
     .await
     .context("Failed to update node")?
     .as_ref()
@@ -458,7 +479,7 @@ pub async fn list_unrotated_nodes(
 ) -> mogh_error::Result<Vec<NodeRecord>> {
   sqlx::query(
     "SELECT * FROM nodes
-     WHERE filesystem = $1 AND data_data IS NOT NULL
+     WHERE filesystem = $1 AND encryption_key IS NOT NULL
        AND encryption_key IS DISTINCT FROM $2",
   )
   .bind(id_uuid(filesystem)?)
@@ -493,7 +514,7 @@ pub async fn list_unrotated_subtree_nodes(
        WHERE s.inode <> s.parent
      )
      SELECT * FROM subtree
-     WHERE data_data IS NOT NULL
+     WHERE encryption_key IS NOT NULL
        AND encryption_key IS DISTINCT FROM $3::uuid",
   )
   .bind(id_uuid(filesystem)?)
@@ -546,28 +567,62 @@ fn node_data_update(
   Ok(update)
 }
 
-/// Writes a re-wrapped data envelope (a key rotation): the
-/// plaintext is unchanged, so `size` stays as it is.
+/// Writes a re-wrapped data envelope (RotateNodeEnvelopeKey): the
+/// plaintext is unchanged, so `size` (and `synced_oid`) stay as
+/// they are. Compare-and-swap on the envelope it replaces, like
+/// [update_node_data_if]: the write lands only while the row still
+/// holds the wrapped DEK `expected_data_key` the caller read and
+/// re-wrapped outside any transaction. A row written (or re-keyed,
+/// or moved and re-keyed) in between is a conflict (409, retry):
+/// written anyway, the rotation would revert the newer contents to
+/// the re-wrapped old ones and leave `size` / `synced_oid`
+/// describing contents the row no longer holds.
 pub async fn update_node_envelope(
   id: NodeId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
+  expected_data_key: &str,
 ) -> mogh_error::Result<NodeRecord> {
-  encrypted_data_update("nodes", id_uuid(&encryption_key)?, data)
-    .fetch_updated(id_uuid(&id)?, pool())
-    .await
-    .context("Failed to update Node on database")?
-    .as_ref()
-    .map(node_record)
-    .context("Failed to update Node on database: No update result")
-    .status_code(StatusCode::NOT_FOUND)?
+  let row =
+    encrypted_data_update("nodes", id_uuid(&encryption_key)?, data)
+      .fetch_updated_if(
+        id_uuid(&id)?,
+        "data_key",
+        expected_data_key.to_string(),
+        pool(),
+      )
+      .await
+      .context("Failed to update Node on database")?;
+  match row {
+    Some(row) => node_record(&row),
+    None => Err(
+      mogh_error::Error::from(anyhow!(
+        "Node data changed concurrently, retry"
+      ))
+      .status_code(StatusCode::CONFLICT),
+    ),
+  }
 }
 
 /// [update_node_data_on] and the (optional) checkpoint insert in
 /// one transaction: a failure between the two can't leave a value
 /// change missing from the checkpoint version chain.
+///
+/// `filesystem` is the one the caller authorized the write on, and
+/// `encryption_key` the key it encrypted `data` under, both decided
+/// from its read of the node before this transaction (the data is
+/// encrypted outside it). The node is locked first and the decision
+/// checked against it as it is now: still on `filesystem` (else it
+/// moved in between, onto a filesystem the caller never checked,
+/// and under another filesystem's key), and `encryption_key` still
+/// the key a write to it takes (the node's own, or the filesystem's
+/// for a node without one). Either changed is a conflict (409,
+/// retry); written anyway, the node kept the key it was just moved
+/// or rotated off, left unrotated on its filesystem until the next
+/// key rotation.
 pub async fn update_node_data_checkpointed(
   id: NodeId,
+  filesystem: &FilesystemId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
   size: u64,
@@ -577,6 +632,49 @@ pub async fn update_node_data_checkpointed(
     .begin()
     .await
     .context("Failed to start transaction")?;
+  // The node alone: locked in a join, a row that moved while the
+  // lock waited would be re-checked against the filesystem row the
+  // statement joined before the wait, and drop out (404).
+  let (name, on, node_key): (String, Uuid, Option<Uuid>) =
+    sqlx::query_as(
+      "SELECT name, filesystem, encryption_key FROM nodes
+       WHERE id = $1
+       FOR NO KEY UPDATE",
+    )
+    .bind(id_uuid(&id)?)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to query database for node")?
+    .context("No node found with given ID")
+    .status_code(StatusCode::NOT_FOUND)?;
+  let filesystem = id_uuid(filesystem)?;
+  if on != filesystem {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Node '{name}' moved to another filesystem concurrently, try again"
+      ))
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
+  let current = match node_key {
+    Some(key) => Some(key),
+    None => sqlx::query_scalar(
+      "SELECT encryption_key FROM filesystems WHERE id = $1",
+    )
+    .bind(filesystem)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to query database for filesystem")?
+    .flatten(),
+  };
+  if current != Some(id_uuid(&encryption_key)?) {
+    return Err(
+      mogh_error::Error::from(anyhow!(
+        "Node '{name}' changed encryption key concurrently, try again"
+      ))
+      .status_code(StatusCode::CONFLICT),
+    );
+  }
   let node =
     update_node_data_on(&mut *tx, id, encryption_key, data, size)
       .await?;
@@ -639,6 +737,88 @@ pub async fn update_node_data_if(
   )
 }
 
+/// # Node tree lock order
+///
+/// Every node write takes its locks in this order, each step only
+/// when the write needs it:
+///
+/// 1. The tree locks of the filesystems it changes the shape of
+///    ([lock_trees]), ascending key, before any row lock.
+/// 2. The destination filesystem row, then the destination folder
+///    row, FOR SHARE ([lock_destination]). Creates start here.
+/// 3. The node(s) it acts on: FOR UPDATE for a cross filesystem
+///    move (which rewrites the key `(filesystem, inode)`), FOR NO
+///    KEY UPDATE otherwise, several in id order ([lock_nodes]); a
+///    restore takes its node FOR UPDATE.
+/// 4. Their subtrees, top down, a layer at a time, each layer in id
+///    order ([collect_subtree_layers]).
+/// 5. The target filesystem's inode counter ([allocate_inode]).
+///
+/// The tree lock is a transaction scoped advisory lock per
+/// filesystem, held until commit by every write that changes which
+/// folder a node hangs under or removes nodes from the active tree:
+/// a reparent (MoveNode, UpdateNode `parent`, DeleteNode
+/// `move_children`), a cross filesystem move (on both
+/// filesystems), and every archive / purge (DeleteNode,
+/// BatchDeleteNodes, the source sync's archives). Creates, renames,
+/// data writes and restores do not take it: they never make a
+/// cycle (a restore only re-parents its root to the filesystem
+/// root) and their row locks order them against the rest.
+///
+/// It is what makes a reparent's cycle check
+/// ([ensure_no_reparent_cycle]) sound: no other write changes a
+/// parent on the filesystem until commit, and the check (a fresh
+/// snapshot under READ COMMITTED, taken after the lock) sees every
+/// earlier holder's commit. Row locks on the destination's ancestry
+/// could not do this: that chain is only known from a read taken
+/// before its lock, so any write re-parenting a chain member in
+/// between left the new ancestors unlocked (three or more
+/// concurrent moves could commit a cycle), and a folder moving to
+/// another filesystem still matched the chain (orphaning the moved
+/// node under an inode that no longer exists there).
+///
+/// Archives take it for the order: on one filesystem they no
+/// longer interleave with a reparent at all, so a batch archive
+/// (roots in id order) cannot deadlock with a reparent (destination
+/// before node), whichever rows the two share.
+///
+/// Its key is the (int4, int4) form: a class for node trees, then
+/// the filesystem id folded to 32 bits. That key space is separate
+/// from the single bigint one Core's other advisory locks use (the
+/// super admin guard, the key chain trigger, sqlx's migration lock),
+/// so it cannot collide with them; two filesystems folding to the
+/// same key only share a lock.
+pub(crate) async fn lock_trees(
+  tx: &mut Transaction<'_, Postgres>,
+  filesystems: impl IntoIterator<Item = Uuid>,
+) -> mogh_error::Result<()> {
+  let mut keys = filesystems
+    .into_iter()
+    .map(tree_lock_key)
+    .collect::<Vec<_>>();
+  keys.sort_unstable();
+  keys.dedup();
+  for key in keys {
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+      .bind(TREE_LOCK_CLASS)
+      .bind(key)
+      .execute(&mut **tx)
+      .await
+      .context("Failed to lock filesystem tree")?;
+  }
+  Ok(())
+}
+
+/// 'Node' in ASCII: the first key of every [lock_trees] lock.
+const TREE_LOCK_CLASS: i32 = 0x4E6F_6465;
+
+/// The filesystem id folded to the second key of its [lock_trees]
+/// lock.
+fn tree_lock_key(filesystem: Uuid) -> i32 {
+  let id = filesystem.as_u128();
+  ((id ^ (id >> 32) ^ (id >> 64) ^ (id >> 96)) as u32) as i32
+}
+
 /// The destination of a reparent (or the parent of a new node)
 /// must be an active folder on an active target filesystem. Inode
 /// 1 is the root, which has no row and is always valid — but even
@@ -649,12 +829,73 @@ pub async fn update_node_data_if(
 /// locked FOR SHARE: an archive running concurrently (a filesystem
 /// delete, or `archive_subtrees` on the destination folder) waits
 /// for the write instead of leaving an active node under an
-/// archived parent.
+/// archived parent. For a create; a reparent (holding the tree lock
+/// first, see [lock_trees]) calls [lock_destination] itself.
 async fn ensure_active_folder_destination(
   tx: &mut Transaction<'_, Postgres>,
-  filesystem: sqlx::types::Uuid,
+  filesystem: Uuid,
   new_parent: i64,
 ) -> mogh_error::Result<()> {
+  lock_destination(tx, filesystem, new_parent).await?.ensure()
+}
+
+/// A reparent / create destination as found under its locks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Destination {
+  /// An active folder (or the root) on an active filesystem.
+  Active,
+  /// The filesystem is gone or archived (404).
+  FilesystemMissing,
+  /// No node with the inode on the filesystem (404).
+  FolderMissing,
+  /// The inode is a file (400).
+  File,
+  /// The folder is archived (400).
+  Archived,
+}
+
+impl Destination {
+  fn ensure(self) -> mogh_error::Result<()> {
+    let (message, status) = match self {
+      Destination::Active => return Ok(()),
+      Destination::FilesystemMissing => (
+        "Destination filesystem not found (or archived)",
+        StatusCode::NOT_FOUND,
+      ),
+      Destination::FolderMissing => (
+        "Move destination folder not found on filesystem",
+        StatusCode::NOT_FOUND,
+      ),
+      Destination::File => (
+        "Move destination is a file, not a folder",
+        StatusCode::BAD_REQUEST,
+      ),
+      Destination::Archived => (
+        "Move destination folder is archived",
+        StatusCode::BAD_REQUEST,
+      ),
+    };
+    Err(mogh_error::Error::from(anyhow!(message)).status_code(status))
+  }
+}
+
+/// See [ensure_active_folder_destination]. The state is handed
+/// back rather than checked, so a caller that branches on its node
+/// first (a delete purging an archived folder ignores
+/// `move_children`, an update re-sending the node's own parent is
+/// no move) can take the locks in order and still skip the check:
+/// see [Destination::ensure].
+///
+/// The folder is matched by `(filesystem, inode)` on the locked row
+/// itself: when the lock waits on a write that moves the folder
+/// (to another filesystem, onto a fresh inode), Postgres re-checks
+/// those quals on the committed row, and the folder is then
+/// missing (404) rather than a destination that no longer exists.
+async fn lock_destination(
+  tx: &mut Transaction<'_, Postgres>,
+  filesystem: Uuid,
+  new_parent: i64,
+) -> mogh_error::Result<Destination> {
   let active: Option<Uuid> = sqlx::query_scalar(
     "SELECT id FROM filesystems
      WHERE id = $1 AND archived IS NULL
@@ -664,11 +905,11 @@ async fn ensure_active_folder_destination(
   .fetch_optional(&mut **tx)
   .await
   .context("Failed to query database for destination filesystem")?;
-  active
-    .context("Destination filesystem not found (or archived)")
-    .status_code(StatusCode::NOT_FOUND)?;
+  if active.is_none() {
+    return Ok(Destination::FilesystemMissing);
+  }
   if new_parent == 1 {
-    return Ok(());
+    return Ok(Destination::Active);
   }
   let dest: Option<(String, bool)> = sqlx::query_as(
     "SELECT kind, archived IS NOT NULL FROM nodes
@@ -680,21 +921,87 @@ async fn ensure_active_folder_destination(
   .fetch_optional(&mut **tx)
   .await
   .context("Failed to query database for move destination")?;
-  let (kind, archived) = dest
-    .context("Move destination folder not found on filesystem")
-    .status_code(StatusCode::NOT_FOUND)?;
-  if kind != "Folder" {
+  Ok(match dest {
+    None => Destination::FolderMissing,
+    Some((kind, _)) if kind != "Folder" => Destination::File,
+    Some((_, true)) => Destination::Archived,
+    Some((_, false)) => Destination::Active,
+  })
+}
+
+/// A node the caller authorized a write on `filesystem` for (its
+/// own read of the node, before the write's transaction) was found
+/// on another one under its lock: it moved in between. A conflict
+/// (409, retry), not a write on a filesystem the client may not
+/// hold, or one the managed-filesystem rule was not checked on.
+fn ensure_still_on(
+  name: &str,
+  on: &FilesystemId,
+  filesystem: Uuid,
+) -> mogh_error::Result<()> {
+  if id_uuid(on)? != filesystem {
     return Err(
       mogh_error::Error::from(anyhow!(
-        "Move destination is a file, not a folder"
+        "Node '{name}' moved to another filesystem concurrently, try again"
       ))
-      .status_code(StatusCode::BAD_REQUEST),
+      .status_code(StatusCode::CONFLICT),
     );
   }
-  if archived {
+  Ok(())
+}
+
+/// The node a reparent / update acts on, read under its lock in
+/// the caller's transaction (after the destination's, see
+/// [lock_trees]), never from a read taken before it: a concurrent
+/// move is waited for, and the write then decides on where the
+/// node is now. `filesystem` is the one the caller authorized the
+/// write on (its own read of the node): a node moved to another
+/// filesystem since is a conflict (409, retry, see
+/// [ensure_still_on]), not a write on a filesystem the client may
+/// not hold, with a destination inode that was meant for the other
+/// one.
+///
+/// `key_update` takes FOR UPDATE, for a cross filesystem move
+/// (which rewrites the key `(filesystem, inode)`); otherwise FOR
+/// NO KEY UPDATE, like an archive ([lock_nodes]).
+async fn lock_node_on(
+  tx: &mut Transaction<'_, Postgres>,
+  id: Uuid,
+  filesystem: Uuid,
+  key_update: bool,
+) -> mogh_error::Result<NodeListItem> {
+  let lock = if key_update {
+    "FOR UPDATE"
+  } else {
+    "FOR NO KEY UPDATE"
+  };
+  let node = query_dyn(format!(
+    "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = $1 {lock}"
+  ))
+  .bind(id)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to query database for node")?
+  .as_ref()
+  .map(node_list_item)
+  .context("No node found with given ID")
+  .status_code(StatusCode::NOT_FOUND)??;
+  ensure_still_on(&node.name, &node.filesystem, filesystem)?;
+  Ok(node)
+}
+
+/// An archived node stays where it was archived until it is
+/// restored (which re-validates its parent): moving it would park
+/// it under a folder it was never in, or, raced against the
+/// archive, silently apply the move to the node just archived.
+fn ensure_not_archived(
+  node: &NodeListItem,
+) -> mogh_error::Result<()> {
+  if node.archived.is_some() {
     return Err(
       mogh_error::Error::from(anyhow!(
-        "Move destination folder is archived"
+        "Node '{}' is archived: restore it before moving it",
+        node.name
       ))
       .status_code(StatusCode::BAD_REQUEST),
     );
@@ -705,6 +1012,9 @@ async fn ensure_active_folder_destination(
 /// Reparenting a folder under itself or one of its own descendants
 /// would detach the subtree from the root as an unreachable cycle
 /// (and send the cross filesystem re-home walk into a loop).
+///
+/// The caller holds the filesystem's tree lock ([lock_trees]): the
+/// ancestry read here then stays the ancestry until commit.
 async fn ensure_no_reparent_cycle(
   tx: &mut Transaction<'_, Postgres>,
   filesystem: sqlx::types::Uuid,
@@ -743,61 +1053,78 @@ async fn ensure_no_reparent_cycle(
   Ok(())
 }
 
+/// Moves a node under `body.parent` (the root when unset) of
+/// `body.filesystem` (the node's own when unset or equal: a plain
+/// reparent keeping every inode in the subtree, and any links to
+/// them, stable). `source` is the filesystem the caller authorized
+/// the move on (see [lock_node_on]).
+///
+/// Everything the move decides on is read under its lock, in the
+/// move's transaction, in the order the tree's other writers take
+/// them (see [lock_trees]): the tree locks of both filesystems,
+/// the destination, then the node, then (across filesystems) its
+/// subtree top down. A concurrent archive of the node, its folder
+/// or the destination, or another move of any of them, is waited
+/// for and then seen: an archived node is refused (400), a node
+/// moved to another filesystem meanwhile is a conflict (409), a
+/// destination moved away is missing (404), a destination now
+/// inside the node's subtree is a cycle (400), and a child moved
+/// out of (or into) the subtree meanwhile is left behind (or taken
+/// along). From the read taken before the transaction, a same
+/// filesystem reparent of a node another move had just taken
+/// across filesystems wrote the destination inode of the old
+/// filesystem onto the node in the new one, orphaning it, and an
+/// archived node was moved as if active.
 pub async fn move_node(
   body: MoveNode,
+  source: &FilesystemId,
 ) -> mogh_error::Result<NodeRecord> {
   let new_parent = body.parent.unwrap_or(1) as i64;
-
-  let node = get_node_list_item(body.id.clone()).await?;
-  let node_fs = id_uuid(&node.filesystem)?;
+  let id = id_uuid(&body.id)?;
+  let source = id_uuid(source)?;
 
   // Normalize: a target filesystem equal to the node's own is a
-  // simple reparent, keeping every inode in the subtree (and any
-  // links to them) stable.
-  let cross_fs = match &body.filesystem {
-    Some(filesystem) => {
-      let target = id_uuid(filesystem)?;
-      (target != node_fs).then_some(target)
-    }
-    None => None,
-  };
-  let dest_fs = cross_fs.unwrap_or(node_fs);
+  // simple reparent.
+  let cross_fs = body
+    .filesystem
+    .as_ref()
+    .map(id_uuid)
+    .transpose()?
+    .filter(|target| *target != source);
+  let dest_fs = cross_fs.unwrap_or(source);
 
-  // Destination validation and the move itself share one
-  // transaction, so a concurrent archive of the destination (or
-  // its filesystem) cannot slip in between.
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin database transaction")?;
 
+  lock_trees(&mut tx, [source, dest_fs]).await?;
   ensure_active_folder_destination(&mut tx, dest_fs, new_parent)
     .await?;
-
-  if cross_fs.is_none() && matches!(node.kind, NodeKind::Folder) {
-    ensure_no_reparent_cycle(
-      &mut tx,
-      node_fs,
-      node.inode as i64,
-      new_parent,
-    )
-    .await?;
-  }
+  let node =
+    lock_node_on(&mut tx, id, source, cross_fs.is_some()).await?;
+  ensure_not_archived(&node)?;
 
   // Simple reparent within the same filesystem.
   let Some(filesystem) = cross_fs else {
+    if matches!(node.kind, NodeKind::Folder) {
+      ensure_no_reparent_cycle(
+        &mut tx,
+        source,
+        node.inode as i64,
+        new_parent,
+      )
+      .await?;
+    }
     let moved = sqlx::query(
       "UPDATE nodes SET parent = $1 WHERE id = $2 RETURNING *",
     )
     .bind(new_parent)
-    .bind(id_uuid(&body.id)?)
-    .fetch_optional(&mut *tx)
+    .bind(id)
+    .fetch_one(&mut *tx)
     .await
-    .context("Failed to move node")?
-    .as_ref()
-    .map(node_record)
-    .context("No node found at given id")
-    .status_code(StatusCode::NOT_FOUND)??;
+    .context("Failed to move node")?;
+    let moved = node_record(&moved)?;
     tx.commit()
       .await
       .context("Failed to commit node move transaction")?;
@@ -805,70 +1132,46 @@ pub async fn move_node(
   };
 
   // Move into a different filesystem: the node and all of its
-  // descendants get fresh inodes in the target filesystem,
-  // allocated within the same transaction.
-  let id = id_uuid(&body.id)?;
+  // descendants (archived ones included) get fresh inodes in the
+  // target filesystem, allocated within the same transaction.
+  // The subtree is locked top down before anything is rewritten
+  // (see [collect_subtree_layers]), each layer read under the
+  // locks of the one above.
+  let layers =
+    collect_subtree_layers(&mut tx, vec![node], "FOR UPDATE").await?;
 
-  let orig = query_dyn(format!(
-    "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = $1 FOR UPDATE"
-  ))
-  .bind(id)
-  .fetch_optional(&mut *tx)
-  .await
-  .context("Failed to query database for node")?
-  .as_ref()
-  .map(node_list_item)
-  .context("No node found at given id")
-  .status_code(StatusCode::NOT_FOUND)??;
-
-  // Allocating inside the transaction locks the target
-  // filesystem's counter row, so concurrent creates cannot race
-  // the move's inode allocations.
-  let root_inode = allocate_inode(filesystem, &mut *tx).await?;
-  let root_row = sqlx::query(
-    "UPDATE nodes
-     SET filesystem = $1, parent = $2, inode = $3
-     WHERE id = $4 RETURNING *",
-  )
-  .bind(filesystem)
-  .bind(new_parent)
-  .bind(root_inode)
-  .bind(id)
-  .fetch_one(&mut *tx)
-  .await
-  .context("Failed to move node")?;
-  let moved = node_record(&root_row)?;
-
-  // Breadth-first re-home of all descendants, keyed by their
-  // pre-move (filesystem, parent inode).
-  let mut queue =
-    vec![(id_uuid(&orig.filesystem)?, orig.inode as i64, root_inode)];
-  while let Some((old_fs, old_parent, new_parent_inode)) = queue.pop()
-  {
-    let children: Vec<(Uuid, i64)> = sqlx::query_as(
-      "SELECT id, inode FROM nodes
-       WHERE filesystem = $1 AND parent = $2",
-    )
-    .bind(old_fs)
-    .bind(old_parent)
-    .fetch_all(&mut *tx)
-    .await
-    .context("Failed to query database for child nodes")?;
-    for (child_id, child_old_inode) in children {
-      let child_inode = allocate_inode(filesystem, &mut *tx).await?;
-      sqlx::query(
+  // Source inode -> the inode it gets in the target filesystem.
+  let mut rehomed = std::collections::HashMap::new();
+  let mut moved = None;
+  for layer in layers {
+    for node in layer {
+      let parent = match &moved {
+        // The moved node itself.
+        None => new_parent,
+        Some(_) => *rehomed
+          .get(&node.parent)
+          .context("Move walk missed a parent folder")?,
+      };
+      // Allocating inside the transaction locks the target
+      // filesystem's counter row, so concurrent creates cannot
+      // race the move's inode allocations.
+      let inode = allocate_inode(filesystem, &mut *tx).await?;
+      let row = sqlx::query(
         "UPDATE nodes
          SET filesystem = $1, parent = $2, inode = $3
-         WHERE id = $4",
+         WHERE id = $4 RETURNING *",
       )
       .bind(filesystem)
-      .bind(new_parent_inode)
-      .bind(child_inode)
-      .bind(child_id)
-      .execute(&mut *tx)
+      .bind(parent)
+      .bind(inode)
+      .bind(id_uuid(&node.id)?)
+      .fetch_one(&mut *tx)
       .await
-      .context("Failed to move child node")?;
-      queue.push((old_fs, child_old_inode, child_inode));
+      .context("Failed to move node")?;
+      rehomed.insert(node.inode, inode);
+      if moved.is_none() {
+        moved = Some(node_record(&row)?);
+      }
     }
   }
 
@@ -876,23 +1179,52 @@ pub async fn move_node(
     .await
     .context("Failed to commit node move transaction")?;
 
-  Ok(moved)
+  moved
+    .context("No node found with given ID")
+    .status_code(StatusCode::NOT_FOUND)
 }
 
 /// Archive-before-delete: an already archived node is deleted for
 /// real (with its whole subtree), an active one is archived
 /// (folders take their whole subtree along, unless `move_children`
 /// relocates the children first).
+///
+/// `filesystem` is the one the caller authorized the delete on
+/// (its read of the node, before this transaction): the delete
+/// holds its tree lock ([lock_trees]), reads the node under its
+/// lock, and refuses (409, retry) a node that moved to another
+/// filesystem in between, whose permissions and managed-filesystem
+/// rule the caller never checked.
 pub async fn delete_node(
   id: NodeId,
+  filesystem: &FilesystemId,
   move_children: Option<u64>,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
-  let node = get_node_list_item(id).await?;
-
+  let id = id_uuid(&id)?;
+  let filesystem = id_uuid(filesystem)?;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin database transaction")?;
+  lock_trees(&mut tx, [filesystem]).await?;
+  // Relocating a folder's children is a reparent: its destination
+  // is locked before the folder, in the order a move takes them.
+  // Only checked below: an archived folder is purged, a file
+  // archived, `move_children` ignored for both.
+  let relocation = match move_children {
+    Some(parent) => Some((
+      parent as i64,
+      lock_destination(&mut tx, filesystem, parent as i64).await?,
+    )),
+    None => None,
+  };
+  // Read under its lock, see [lock_nodes].
+  let node = lock_nodes(&mut tx, vec![id])
+    .await?
+    .pop()
+    .context("No node found with given ID")
+    .status_code(StatusCode::NOT_FOUND)?;
+  ensure_still_on(&node.name, &node.filesystem, filesystem)?;
 
   if node.archived.is_some() {
     // Second delete: remove the archived subtree for real.
@@ -905,23 +1237,17 @@ pub async fn delete_node(
   }
 
   if matches!(node.kind, NodeKind::Folder) {
-    if let Some(parent) = move_children {
+    if let Some((parent, destination)) = relocation {
       // The relocation target gets the same validation as a move:
       // an unchecked parent write can cycle or orphan the children.
       // The cycle check also rejects a destination inside the
       // subtree being archived (including the node itself).
-      let filesystem = id_uuid(&node.filesystem)?;
-      ensure_active_folder_destination(
-        &mut tx,
-        filesystem,
-        parent as i64,
-      )
-      .await?;
+      destination.ensure()?;
       ensure_no_reparent_cycle(
         &mut tx,
         filesystem,
         node.inode as i64,
-        parent as i64,
+        parent,
       )
       .await?;
       // Moves children of this node to the new parent
@@ -929,8 +1255,8 @@ pub async fn delete_node(
         "UPDATE nodes SET parent = $1
          WHERE filesystem = $2 AND parent = $3",
       )
-      .bind(parent as i64)
-      .bind(id_uuid(&node.filesystem)?)
+      .bind(parent)
+      .bind(filesystem)
       .bind(node.inode as i64)
       .execute(&mut *tx)
       .await
@@ -968,30 +1294,38 @@ pub async fn delete_node(
 }
 
 /// See [delete_node]: already archived nodes are deleted for real,
-/// active nodes are archived, each with their whole subtree.
+/// active nodes are archived, each with their whole subtree. Each
+/// node comes with the filesystem the caller authorized its delete
+/// on: the tree locks of all of them are taken first, and a node
+/// found on another one under its lock fails the batch (409,
+/// retry).
 pub async fn batch_delete_nodes(
-  ids: Vec<NodeId>,
+  nodes: Vec<(NodeId, FilesystemId)>,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
-  if ids.is_empty() {
+  if nodes.is_empty() {
     return Ok(Vec::new());
   }
 
-  let ids = ids_uuid(&ids)?;
+  let authorized = nodes
+    .iter()
+    .map(|(id, filesystem)| Ok((id_uuid(id)?, id_uuid(filesystem)?)))
+    .collect::<mogh_error::Result<std::collections::HashMap<_, _>>>(
+    )?;
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin database transaction")?;
+  lock_trees(&mut tx, authorized.values().copied()).await?;
 
-  let nodes = query_dyn(format!(
-    "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = ANY($1)"
-  ))
-  .bind(ids)
-  .fetch_all(&mut *tx)
-  .await
-  .context("Failed to select nodes")?
-  .iter()
-  .map(node_list_item)
-  .collect::<mogh_error::Result<Vec<_>>>()?;
+  // Read under their locks, see [lock_nodes].
+  let nodes =
+    lock_nodes(&mut tx, authorized.keys().copied().collect()).await?;
+  for node in &nodes {
+    let filesystem = authorized
+      .get(&id_uuid(&node.id)?)
+      .context("Locked a node the batch did not name")?;
+    ensure_still_on(&node.name, &node.filesystem, *filesystem)?;
+  }
 
   let (purge, archive): (Vec<_>, Vec<_>) =
     nodes.into_iter().partition(|node| node.archived.is_some());
@@ -1004,14 +1338,70 @@ pub async fn batch_delete_nodes(
     .await
     .context("Failed to commit node delete transaction")?;
 
+  // A root inside another root's subtree (an overlapping
+  // selection) is walked twice: listed once.
+  let mut seen = std::collections::HashSet::new();
+  affected.retain(|node| seen.insert(node.id.0.clone()));
   Ok(affected)
+}
+
+/// The nodes, locked FOR NO KEY UPDATE (in id order, so two
+/// deletes over the same rows do not deadlock on their order) in
+/// the caller's transaction, as they are under the lock. A delete
+/// reads the roots it archives / purges here rather than before its
+/// transaction: a write holding a root (a move, which rewrites a
+/// cross-filesystem node's `(filesystem, inode)` and re-homes its
+/// children) is waited for, and the delete then branches on the
+/// root's archived state and walks its subtree from where it is
+/// now. From a read taken before the lock, a root moved in between
+/// was archived at its new place while the walk looked for its
+/// children at the old one, leaving them active under the archived
+/// folder (and a later purge of the folder deleted them). Missing
+/// ids are left out.
+async fn lock_nodes(
+  tx: &mut Transaction<'_, Postgres>,
+  ids: Vec<Uuid>,
+) -> mogh_error::Result<Vec<NodeListItem>> {
+  query_dyn(format!(
+    "SELECT {NODE_LIST_COLS} FROM nodes WHERE id = ANY($1)
+     ORDER BY id
+     FOR NO KEY UPDATE"
+  ))
+  .bind(ids)
+  .fetch_all(&mut **tx)
+  .await
+  .context("Failed to lock nodes")?
+  .iter()
+  .map(node_list_item)
+  .collect()
 }
 
 /// The given nodes and all their descendants (archived or not),
 /// collected top-down as layers, within the caller's transaction.
+/// `nodes` must come from [lock_nodes] (or [lock_node_on]) in the
+/// same transaction: they are layer 0 as they are, so their
+/// `(filesystem, inode)` has to be the locked, current one.
+///
+/// Every collected row is locked with `lock`: FOR NO KEY UPDATE
+/// for an archive / purge, FOR UPDATE for a cross filesystem move,
+/// which rewrites their `(filesystem, inode)` (the roots by the
+/// caller, then each layer before its children are read),
+/// which conflicts with the FOR SHARE a create or move takes on its
+/// destination folder ([ensure_active_folder_destination]). A child
+/// write already holding its folder is waited for, and its node is
+/// then seen by the next layer's read (a fresh snapshot under READ
+/// COMMITTED); a later one waits for this transaction, and finds
+/// the folder archived / gone. Without the locks a child created
+/// mid-archive stayed active under an archived folder, and a later
+/// purge deleted it with the folder. A child moved out of a
+/// collected folder by a write holding it is left out once that
+/// commits (the lock re-checks the row's parent), one moved in is
+/// seen. Locked in id order, so two walks over the same rows do
+/// not deadlock on their order.
 async fn collect_subtree_layers(
   tx: &mut Transaction<'_, Postgres>,
   nodes: Vec<NodeListItem>,
+  lock: &str,
 ) -> mogh_error::Result<Vec<Vec<NodeListItem>>> {
   let mut layers: Vec<Vec<NodeListItem>> = vec![nodes];
 
@@ -1033,6 +1423,7 @@ async fn collect_subtree_layers(
     query.push_tuples(folder_inodes, |mut b, (filesystem, inode)| {
       b.push_bind(filesystem).push_bind(inode);
     });
+    query.push(" ORDER BY id ").push(lock);
     let children = query
       .build()
       .fetch_all(&mut **tx)
@@ -1065,7 +1456,8 @@ async fn delete_subtrees(
     return Ok(());
   }
 
-  let layers = collect_subtree_layers(tx, nodes).await?;
+  let layers =
+    collect_subtree_layers(tx, nodes, "FOR NO KEY UPDATE").await?;
 
   // Delete deepest layers first.
   for layer in layers.into_iter().rev() {
@@ -1100,7 +1492,8 @@ async fn archive_subtrees(
     return Ok(());
   }
 
-  let layers = collect_subtree_layers(tx, nodes).await?;
+  let layers =
+    collect_subtree_layers(tx, nodes, "FOR NO KEY UPDATE").await?;
   let now = chrono::Utc::now();
 
   for layer in layers {
@@ -1214,14 +1607,20 @@ pub async fn list_archived_nodes(
 /// archived), the node is restored to the filesystem root. Restored
 /// nodes colliding with an active sibling's name are renamed with a
 /// ` (restored)` suffix (before the file extension).
+///
+/// `filesystem` is the one the caller authorized the restore on
+/// (its read of the node): a node found on another one under its
+/// lock moved in between (a cross filesystem move takes archived
+/// descendants along), and is refused (409, retry).
 pub async fn restore_node(
   id: NodeId,
+  filesystem: &FilesystemId,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
   let mut tx = pool()
     .begin()
     .await
     .context("Failed to begin node restore transaction")?;
-  let restored = restore_node_on(&mut tx, id).await?;
+  let restored = restore_node_on(&mut tx, id, filesystem).await?;
   tx.commit()
     .await
     .context("Failed to commit node restore transaction")?;
@@ -1240,6 +1639,7 @@ pub async fn restore_node(
 pub async fn restore_node_on(
   tx: &mut Transaction<'_, Postgres>,
   id: NodeId,
+  filesystem: &FilesystemId,
 ) -> mogh_error::Result<Vec<NodeRecord>> {
   let node =
     sqlx::query("SELECT * FROM nodes WHERE id = $1 FOR UPDATE")
@@ -1251,14 +1651,14 @@ pub async fn restore_node_on(
       .map(node_record)
       .context("No node found with given ID")
       .status_code(StatusCode::NOT_FOUND)??;
+  let filesystem = id_uuid(filesystem)?;
+  ensure_still_on(&node.name, &node.filesystem, filesystem)?;
   if node.archived.is_none() {
     return Err(
       mogh_error::Error::from(anyhow!("Node is not archived"))
         .status_code(StatusCode::BAD_REQUEST),
     );
   }
-
-  let filesystem = id_uuid(&node.filesystem)?;
 
   // The parent must still exist as an active node (or be the root
   // inode), else the node is restored to the filesystem root.
@@ -1344,6 +1744,12 @@ pub async fn restore_node_on(
 
 /// Un-archives a single node under the given parent, renaming it if
 /// an active sibling took the name in the meantime.
+///
+/// Only the restore's root is locked up front; a descendant the
+/// walk listed can be purged (DeleteNode / BatchDeleteNodes on its
+/// id) by a transaction committing before this UPDATE lands. The
+/// UPDATE then matches no row, a lost race like the others here:
+/// 409 (retry, the purged node is no longer walked), never a 500.
 async fn restore_one(
   tx: &mut Transaction<'_, Postgres>,
   filesystem: Uuid,
@@ -1367,8 +1773,13 @@ async fn restore_one(
   .bind(id_uuid(id)?)
   .bind(parent)
   .bind(&free_name)
-  .fetch_one(&mut **tx)
+  .fetch_optional(&mut **tx)
   .await
-  .context("Failed to restore node")
-  .map(|row| node_record(&row))?
+  .context("Failed to restore node")?
+  .as_ref()
+  .map(node_record)
+  .with_context(|| {
+    format!("Node '{name}' was deleted concurrently, retry")
+  })
+  .status_code(StatusCode::CONFLICT)?
 }

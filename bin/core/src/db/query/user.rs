@@ -10,11 +10,12 @@ use cicada_client::{
   },
 };
 use mogh_auth_client::passkey::Passkey;
+use mogh_auth_server::provider::workload::WorkloadAccess;
 use mogh_error::{
   AddStatusCode, AddStatusCodeError, StatusCode,
   anyhow::{Context as _, anyhow},
 };
-use sqlx::{Postgres, Transaction};
+use sqlx::{Postgres, Row as _, Transaction};
 
 use crate::db::sql::{
   conflict_on_unique_violation, id_uuid, ids_uuid, maybe_id, new_id,
@@ -22,7 +23,7 @@ use crate::db::sql::{
 };
 use crate::db::{
   pool,
-  row::{external_login_record, user_list_item, user_record},
+  row::{external_login_record, get_id, user_list_item, user_record},
   sql::{
     InsertBuilder, Page, Sort, SortKeys, SortWhitelist,
     UpdateBuilder, bind_terms, query_dyn, set_fields, set_opt_fields,
@@ -102,21 +103,26 @@ pub async fn get_user_entity(
 }
 
 /// Find a user entity by id or username (API lookups only,
-/// authentication must go through [get_user_entity]).
+/// authentication must go through [get_user_entity]). A username
+/// can spell another user's id: the id match wins, so the lookup
+/// never resolves to the other user.
 pub async fn find_user_entity(
   id_or_username: String,
 ) -> mogh_error::Result<UserEntity> {
-  let user =
-    sqlx::query("SELECT * FROM users WHERE id = $1 OR username = $2")
-      .bind(maybe_id::<UserId>(&id_or_username))
-      .bind(&id_or_username)
-      .fetch_optional(pool())
-      .await
-      .context("Failed to query database for user")?
-      .as_ref()
-      .map(user_record)
-      .context("Failed to find User with given parameters.")
-      .status_code(StatusCode::NOT_FOUND)??;
+  let user = sqlx::query(
+    "SELECT * FROM users WHERE id = $1 OR username = $2
+       ORDER BY (id = $1) IS TRUE DESC
+       LIMIT 1",
+  )
+  .bind(maybe_id::<UserId>(&id_or_username))
+  .bind(&id_or_username)
+  .fetch_optional(pool())
+  .await
+  .context("Failed to query database for user")?
+  .as_ref()
+  .map(user_record)
+  .context("Failed to find User with given parameters.")
+  .status_code(StatusCode::NOT_FOUND)??;
   user_entity(user).await
 }
 
@@ -239,6 +245,44 @@ pub struct ExternalLoginLink {
   /// link's. [link_external_login] ignores it, the auth server
   /// follows a link with [sync_external_user].
   pub report: ExternalUserReport,
+  /// Whether the provider is a stored one (a `login_providers` row)
+  /// rather than one of the Core config's: its row is locked while
+  /// the link is written, see [lock_login_provider].
+  pub stored_provider: bool,
+}
+
+/// Holds a stored login provider's row `FOR KEY SHARE` in the
+/// caller's transaction while a link to it is written (a sign up,
+/// a link) or followed ([sync_external_user]): 401 when it is gone. The provider's delete
+/// (`delete_login_provider`) deletes the row first, which waits for
+/// the lock, and only then takes the links (and what they granted)
+/// away, so it sees the new link. Without the lock a sign up or
+/// link racing the delete left an orphan link to the deleted
+/// provider, whose grants were never revoked. A provider update
+/// (no key change) does not conflict with it.
+async fn lock_login_provider(
+  tx: &mut Transaction<'_, Postgres>,
+  provider_id: &str,
+  stored_provider: bool,
+) -> mogh_error::Result<()> {
+  if !stored_provider {
+    return Ok(());
+  }
+  let found = sqlx::query_scalar::<_, i32>(
+    "SELECT 1 FROM login_providers WHERE provider_id = $1
+     FOR KEY SHARE",
+  )
+  .bind(provider_id)
+  .fetch_optional(&mut **tx)
+  .await
+  .context("Failed to lock login provider")?;
+  if found.is_none() {
+    return Err(
+      anyhow!("The login provider was deleted during the login")
+        .status_code(StatusCode::UNAUTHORIZED),
+    );
+  }
+  Ok(())
 }
 
 /// What an external login provider reported about a user on a
@@ -291,6 +335,14 @@ pub async fn sign_up_user(
   external_login: Option<ExternalLoginLink>,
 ) -> mogh_error::Result<String> {
   let mut guard = SuperAdminGuard::begin().await?;
+  if let Some(link) = &external_login {
+    lock_login_provider(
+      &mut guard.tx,
+      &link.provider_id,
+      link.stored_provider,
+    )
+    .await?;
+  }
   let users: i64 = sqlx::query_scalar(COUNT_SIGN_IN_USERS)
     .fetch_one(&mut *guard.tx)
     .await
@@ -340,23 +392,39 @@ pub async fn sign_up_user(
 /// Links the login to the user. The link starts out having mapped
 /// nothing: the auth server follows a link with
 /// [sync_external_user], which maps the provider's report onto
-/// the user and records on the link what that changed.
+/// the user and records on the link what that changed. A stored
+/// provider is held while the link is written
+/// ([lock_login_provider]).
 pub async fn link_external_login(
   user: UserId,
   link: ExternalLoginLink,
 ) -> mogh_error::Result<ExternalLoginRecord> {
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
+  lock_login_provider(
+    &mut tx,
+    &link.provider_id,
+    link.stored_provider,
+  )
+  .await?;
   let mut insert = InsertBuilder::new("external_logins");
   insert
     .set("user_id", id_uuid(&user)?)
     .set("provider_id", link.provider_id)
     .set("kind", link.kind.as_ref().to_string())
     .set("external_id", link.external_id);
-  insert
-    .fetch_created(pool())
+  let login = insert
+    .fetch_created(&mut *tx)
     .await
     .context("Failed to create external login")
     .map_err(|e| conflict_on_unique_violation(e.into()))
-    .map(|row| external_login_record(&row))?
+    .map(|row| external_login_record(&row))??;
+  tx.commit()
+    .await
+    .context("Failed to commit external login")?;
+  Ok(login)
 }
 
 /// Removes the user's link to the provider, taking what it mapped
@@ -370,6 +438,16 @@ pub async fn unlink_external_login(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
+  // The user first, as a login's sync locks it (before the link):
+  // a sync in flight commits its grants before they are counted
+  // here, and a later one waits and finds the link gone. The grant
+  // removal alone only waits on the users its WHERE already
+  // matches, which misses what the sync is about to grant.
+  sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE")
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await
+    .context("Failed to lock user")?;
   remove_link_grants(&mut tx, Some(user_id), &provider_id).await?;
   let login = sqlx::query(
     "DELETE FROM external_logins
@@ -474,9 +552,20 @@ pub async fn remove_link_grants(
 /// The user row is locked for the duration, so two logins of the
 /// same user can not interleave their group math. Returns whether
 /// the user changed (the audit log records the logins that did).
+///
+/// A stored provider (`stored_provider`, see
+/// [ExternalLoginLink::stored_provider]) is held first
+/// ([lock_login_provider]), 401 when gone: its delete deletes the
+/// row first, so it waits for this sync, and its grant removal then
+/// sees what the sync granted. Holding the link alone was not
+/// enough: the delete's grant removal only waits on the users its
+/// WHERE already matches, which misses a link recording nothing
+/// yet, or groups the sync is adding, so those outlived the
+/// provider.
 pub async fn sync_external_user(
   user_id: String,
   provider_id: String,
+  stored_provider: bool,
   report: ExternalUserReport,
 ) -> mogh_error::Result<bool> {
   if report.groups.is_none() && report.admin.is_none() {
@@ -488,6 +577,7 @@ pub async fn sync_external_user(
     .begin()
     .await
     .context("Failed to begin database transaction")?;
+  lock_login_provider(&mut tx, &provider_id, stored_provider).await?;
   let current: Vec<String> = sqlx::query_scalar(
     "SELECT groups FROM users WHERE id = $1 FOR UPDATE",
   )
@@ -497,6 +587,31 @@ pub async fn sync_external_user(
   .context("Failed to query database for user")?
   .context("No user found with given ID")
   .status_code(StatusCode::NOT_FOUND)?;
+  // The link this login came through, locked: an unlink (or a
+  // provider delete) committing since the auth server found the
+  // user by it removed it with what it granted, and this sync must
+  // not grant it all back without a link to ever revoke it again.
+  // An unlink locks the user first too, so the two serialize; a
+  // stored provider's delete waits on the provider lock above.
+  let linked = sqlx::query_scalar::<_, i32>(
+    "SELECT 1 FROM external_logins
+     WHERE user_id = $1 AND provider_id = $2
+     FOR UPDATE",
+  )
+  .bind(user_id)
+  .bind(&provider_id)
+  .fetch_optional(&mut *tx)
+  .await
+  .context("Failed to query database for external login")?;
+  if linked.is_none() {
+    return Err(
+      anyhow!(
+        "The external login was removed (its provider deleted, or \
+        unlinked) during the login"
+      )
+      .status_code(StatusCode::UNAUTHORIZED),
+    );
+  }
 
   if let Some(reported) = report.groups {
     let reported = dedupe(reported);
@@ -629,22 +744,43 @@ pub struct WorkloadUser {
   pub admin: bool,
   /// The subject of the exchanged token.
   pub subject: String,
+  /// Whether the issuer is a stored one (a `trusted_issuers` row)
+  /// rather than one of the Core config's. A stored issuer can be
+  /// updated or deleted while the exchange is in flight, so its row
+  /// is locked and the rule read again (see
+  /// [get_or_create_workload_user]); the config's only change with
+  /// a restart.
+  pub stored_issuer: bool,
 }
 
 /// Subjects are as long as the issuer likes.
 const MAX_WORKLOAD_SUBJECT_LENGTH: usize = 512;
 
+/// The workload user of an issuer's rule, if any. The tests' read:
+/// production goes through [get_or_create_workload_user].
+#[cfg(test)]
 pub async fn find_workload_user(
   issuer_id: &str,
   rule_id: &str,
 ) -> mogh_error::Result<Option<UserRecord>> {
+  fetch_workload_user(pool(), issuer_id, rule_id).await
+}
+
+async fn fetch_workload_user<'e, E>(
+  executor: E,
+  issuer_id: &str,
+  rule_id: &str,
+) -> mogh_error::Result<Option<UserRecord>>
+where
+  E: sqlx::Executor<'e, Database = Postgres>,
+{
   sqlx::query(
     "SELECT * FROM users
      WHERE workload_issuer = $1 AND workload_rule = $2",
   )
   .bind(issuer_id)
   .bind(rule_id)
-  .fetch_optional(pool())
+  .fetch_optional(executor)
   .await
   .context("Failed to query database for workload user")?
   .as_ref()
@@ -658,11 +794,13 @@ pub async fn find_workload_user(
 /// before. Unchanged rows are not written.
 ///
 /// None of the sign up logic applies: the user is created enabled
-/// (the rule is the approval `enable_new_users` stands for), never
-/// takes the first user's super admin flag, and `enabled` is the
-/// admin's switch afterwards: a disabled user is refused here (403,
-/// untouched), rather than handed a token every request would then
-/// reject as bad credentials. The user never holds the super admin
+/// (the rule is the approval `enable_new_users` stands for) and
+/// never takes the first user's super admin flag. `enabled` is
+/// never written here: it follows the rule and its issuer, set
+/// whenever the rule is saved ([apply_workload_rules]), so a
+/// disabled user is refused here (403, untouched), rather than
+/// handed a token every request would then reject as bad
+/// credentials. The user never holds the super admin
 /// flag (by CHECK), so none of these writes can stand a super admin
 /// down and they need no [SuperAdminGuard].
 pub async fn get_or_create_workload_user(
@@ -673,10 +811,43 @@ pub async fn get_or_create_workload_user(
     .chars()
     .take(MAX_WORKLOAD_SUBJECT_LENGTH)
     .collect::<String>();
-  let groups = dedupe(workload.groups);
+  let mut tx = pool()
+    .begin()
+    .await
+    .context("Failed to begin database transaction")?;
 
-  if let Some(user) =
-    find_workload_user(&workload.issuer_id, &workload.rule_id).await?
+  // A stored issuer's row is locked FOR SHARE until the user is
+  // written, and the rule applied as the locked row has it, not as
+  // the auth server matched it a moment ago. An issuer update or
+  // delete (which rewrites or deletes the row, applying the change
+  // to the rule's users in the same transaction) either commits
+  // first, and is seen here, or waits for this write and then
+  // applies to the user it made. Without the lock an exchange in
+  // flight wrote the old rule's groups and admin flag back over the
+  // update, or re-created a deleted rule's user.
+  let (groups, admin) = if workload.stored_issuer {
+    let grant = super::trusted_issuer::lock_rule_grant(
+      &mut tx,
+      &workload.issuer_id,
+      &workload.rule_id,
+    )
+    .await?
+    .context(
+      "The trusted issuer or its rule was removed or disabled during \
+      the token exchange",
+    )
+    .status_code(StatusCode::UNAUTHORIZED)?;
+    (dedupe(grant.groups), grant.admin)
+  } else {
+    (dedupe(workload.groups), workload.admin)
+  };
+
+  if let Some(user) = fetch_workload_user(
+    &mut *tx,
+    &workload.issuer_id,
+    &workload.rule_id,
+  )
+  .await?
   {
     if !user.enabled {
       return Err(
@@ -692,14 +863,14 @@ pub async fn get_or_create_workload_user(
       .as_ref()
       .map(|workload| workload.last_subject.as_str());
     if user.groups == groups
-      && user.admin == workload.admin
+      && user.admin == admin
       && last_subject == Some(subject.as_str())
     {
       return Ok((user, false));
     }
     // Still guarded on `enabled`: disabling the user in between
     // wins (the refusal then comes with the next exchange).
-    return sqlx::query(
+    let user = sqlx::query(
       "UPDATE users
        SET groups = $2, admin = $3, workload_subject = $4
        WHERE id = $1 AND enabled
@@ -707,15 +878,18 @@ pub async fn get_or_create_workload_user(
     )
     .bind(id_uuid(&user.id)?)
     .bind(groups)
-    .bind(workload.admin)
+    .bind(admin)
     .bind(subject)
-    .fetch_optional(pool())
+    .fetch_optional(&mut *tx)
     .await
     .context("Failed to apply workload rule to its user")?
     .as_ref()
     .map(user_record)
-    .unwrap_or(Ok(user))
-    .map(|user| (user, false));
+    .unwrap_or(Ok(user))?;
+    tx.commit()
+      .await
+      .context("Failed to commit workload user update")?;
+    return Ok((user, false));
   }
 
   // `workload-{rule name}`, made unique with the rule id if it is
@@ -738,12 +912,27 @@ pub async fn get_or_create_workload_user(
       .set("username", username)
       .set("enabled", true)
       .set("groups", groups.clone())
-      .set("admin", workload.admin)
+      .set("admin", admin)
       .set("workload_issuer", workload.issuer_id.clone())
       .set("workload_rule", workload.rule_id.clone())
       .set("workload_subject", subject.clone());
-    let e = match insert.fetch_created(pool()).await {
-      Ok(row) => return user_record(&row).map(|user| (user, true)),
+    // Each attempt in its own savepoint: a unique violation rolls
+    // back the attempt, not the transaction holding the issuer.
+    let mut attempt = sqlx::Acquire::begin(&mut *tx)
+      .await
+      .context("Failed to begin workload user insert")?;
+    let e = match insert.fetch_created(&mut *attempt).await {
+      Ok(row) => {
+        let user = user_record(&row)?;
+        attempt
+          .commit()
+          .await
+          .context("Failed to release workload user insert")?;
+        tx.commit()
+          .await
+          .context("Failed to commit workload user create")?;
+        return Ok((user, true));
+      }
       Err(e) => conflict_on_unique_violation(
         mogh_error::Error::from(e)
           .error
@@ -751,16 +940,26 @@ pub async fn get_or_create_workload_user(
           .into(),
       ),
     };
+    attempt
+      .rollback()
+      .await
+      .context("Failed to roll back workload user insert")?;
     if e.status != StatusCode::CONFLICT {
       return Err(e);
     }
     // Which unique index? Another first exchange of the rule won
     // (issuer, rule): its user is ours. Otherwise the username is
     // taken: on to the next one.
-    if let Some(user) =
-      find_workload_user(&workload.issuer_id, &workload.rule_id)
-        .await?
+    if let Some(user) = fetch_workload_user(
+      &mut *tx,
+      &workload.issuer_id,
+      &workload.rule_id,
+    )
+    .await?
     {
+      tx.commit()
+        .await
+        .context("Failed to commit workload user lookup")?;
       return Ok((user, false));
     }
     conflict = Some(e);
@@ -789,12 +988,74 @@ fn workload_username(rule_name: &str, suffix: &str) -> String {
 }
 
 /// What a rule currently grants its user: its groups and admin
-/// flag, or nothing at all while the rule (or its issuer) is
-/// disabled.
+/// flag while the rule and its issuer are enabled. Disabled, the
+/// user is disabled (its tokens are refused) and, belt and braces,
+/// granted nothing: re-enabling the rule gives both back.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkloadRuleGrant {
   pub rule_id: String,
   pub groups: Vec<String>,
   pub admin: bool,
+  pub enabled: bool,
+}
+
+impl From<&WorkloadAccess> for WorkloadRuleGrant {
+  fn from(access: &WorkloadAccess) -> Self {
+    WorkloadRuleGrant {
+      rule_id: access.rule_id.clone(),
+      groups: if access.enabled {
+        access.groups.clone()
+      } else {
+        Vec::new()
+      },
+      admin: access.enabled && access.admin,
+      enabled: access.enabled,
+    }
+  }
+}
+
+/// A workload user a sync changed or deleted, for its audit
+/// record: the username is taken from the statement, since a
+/// deleted row is gone by the time the record is written.
+#[derive(Debug, Clone)]
+pub struct WorkloadUserChange {
+  pub id: UserId,
+  pub username: String,
+}
+
+/// What a sync of workload users with their rules did (see
+/// [apply_workload_rules], [delete_workload_users]): each list from
+/// the statement which made the change, so a user is only ever
+/// reported by the sync which changed it.
+#[derive(Debug, Default)]
+pub struct WorkloadSync {
+  /// Deleted with a rule (or issuer) that no longer exists.
+  pub deleted: Vec<WorkloadUserChange>,
+  /// Disabled with their rule or issuer.
+  pub disabled: Vec<WorkloadUserChange>,
+  /// Enabled again with their rule and issuer.
+  pub enabled: Vec<WorkloadUserChange>,
+  /// Only their groups or admin flag changed: counted, not recorded
+  /// (exchanges apply those too, unrecorded).
+  pub regranted: u64,
+}
+
+impl WorkloadSync {
+  pub fn is_empty(&self) -> bool {
+    self.deleted.is_empty()
+      && self.disabled.is_empty()
+      && self.enabled.is_empty()
+      && self.regranted == 0
+  }
+}
+
+fn workload_user_change(
+  row: &sqlx::postgres::PgRow,
+) -> mogh_error::Result<WorkloadUserChange> {
+  Ok(WorkloadUserChange {
+    id: get_id::<UserId>(row, "id")?,
+    username: row.try_get("username")?,
+  })
 }
 
 /// Applies the issuer's rules to the users they already have, when
@@ -803,17 +1064,32 @@ pub struct WorkloadRuleGrant {
 /// lost its admin flag or a group, or was disabled, must take
 /// effect on the tokens its user already holds, and a disabled
 /// rule's user never comes back for another exchange at all.
-/// Returns the number of users changed.
+/// `enabled` is the rule's too: a disabled rule's user is disabled
+/// (its tokens refused at once), and enabled again with the rule.
+/// No workload user is a super admin (by CHECK), so disabling one
+/// needs no [SuperAdminGuard]. Returns the users it disabled and
+/// enabled, and how many only had their grants changed
+/// ([WorkloadSync::deleted] stays empty).
+///
+/// Whether a user was enabled before is read from the row as the
+/// statement found it (a self join: RETURNING has no OLD before
+/// Postgres 18). Every writer of a workload user's `enabled` is
+/// serialized with it (the syncs of a stored issuer hold its row
+/// lock, UpdateUser refuses `enabled` on workload users, and a
+/// concurrent sync's update is re-checked by Postgres and skips a
+/// row already in line), so that is the state the change was made
+/// from.
 pub async fn apply_workload_rules<'e, E>(
   executor: E,
   issuer_id: &str,
   grants: &[WorkloadRuleGrant],
-) -> mogh_error::Result<u64>
+) -> mogh_error::Result<WorkloadSync>
 where
   E: sqlx::Executor<'e, Database = Postgres>,
 {
+  let mut sync = WorkloadSync::default();
   if grants.is_empty() {
-    return Ok(0);
+    return Ok(sync);
   }
   let rules = grants
     .iter()
@@ -826,54 +1102,69 @@ where
     .collect::<Vec<_>>();
   let admins =
     grants.iter().map(|grant| grant.admin).collect::<Vec<_>>();
-  Ok(
-    sqlx::query(
-      "UPDATE users u
-       SET groups = g.groups, admin = g.admin
-       FROM (
-         SELECT rule, admin, ARRAY(
-           SELECT jsonb_array_elements_text(groups)
-         ) AS groups
-         FROM UNNEST($2::text[], $3::jsonb[], $4::bool[])
-           AS t(rule, groups, admin)
-       ) g
-       WHERE u.workload_issuer = $1
-         AND u.workload_rule = g.rule
-         AND (u.groups, u.admin) IS DISTINCT FROM (g.groups, g.admin)",
-    )
-    .bind(issuer_id)
-    .bind(rules)
-    .bind(groups)
-    .bind(admins)
-    .execute(executor)
-    .await
-    .context("Failed to apply workload rules to their users")?
-    .rows_affected(),
+  let enabled =
+    grants.iter().map(|grant| grant.enabled).collect::<Vec<_>>();
+  let rows = sqlx::query(
+    "UPDATE users u
+     SET groups = g.groups, admin = g.admin, enabled = g.enabled
+     FROM (
+       SELECT rule, admin, enabled, ARRAY(
+         SELECT jsonb_array_elements_text(groups)
+       ) AS groups
+       FROM UNNEST($2::text[], $3::jsonb[], $4::bool[], $5::bool[])
+         AS t(rule, groups, admin, enabled)
+     ) g, users was
+     WHERE was.id = u.id
+       AND u.workload_issuer = $1
+       AND u.workload_rule = g.rule
+       AND (u.groups, u.admin, u.enabled)
+         IS DISTINCT FROM (g.groups, g.admin, g.enabled)
+     RETURNING u.id, u.username, was.enabled AS was_enabled,
+       u.enabled",
   )
+  .bind(issuer_id)
+  .bind(rules)
+  .bind(groups)
+  .bind(admins)
+  .bind(enabled)
+  .fetch_all(executor)
+  .await
+  .context("Failed to apply workload rules to their users")?;
+  for row in &rows {
+    let was_enabled: bool = row.try_get("was_enabled")?;
+    let enabled: bool = row.try_get("enabled")?;
+    match (was_enabled, enabled) {
+      (true, false) => sync.disabled.push(workload_user_change(row)?),
+      (false, true) => sync.enabled.push(workload_user_change(row)?),
+      _ => sync.regranted += 1,
+    }
+  }
+  Ok(sync)
 }
 
 /// Deletes the users of the issuer's rules which are not among
 /// `keep_rules` (none: every user of the issuer), when the rules
 /// (or the issuer) are removed. Api keys and logins cascade, though
 /// a workload user never has any. Audit records keep the actor's
-/// name. Returns the number of users deleted.
+/// name. Returns the users deleted.
 pub async fn delete_workload_users(
   tx: &mut Transaction<'_, Postgres>,
   issuer_id: &str,
   keep_rules: &[String],
-) -> mogh_error::Result<u64> {
-  Ok(
-    sqlx::query(
-      "DELETE FROM users
-       WHERE workload_issuer = $1 AND workload_rule <> ALL($2)",
-    )
-    .bind(issuer_id)
-    .bind(keep_rules)
-    .execute(&mut **tx)
-    .await
-    .context("Failed to delete workload users")?
-    .rows_affected(),
+) -> mogh_error::Result<Vec<WorkloadUserChange>> {
+  sqlx::query(
+    "DELETE FROM users
+     WHERE workload_issuer = $1 AND workload_rule <> ALL($2)
+     RETURNING id, username",
   )
+  .bind(issuer_id)
+  .bind(keep_rules)
+  .fetch_all(&mut **tx)
+  .await
+  .context("Failed to delete workload users")?
+  .iter()
+  .map(workload_user_change)
+  .collect()
 }
 
 /// Deletes the workload users whose rule exists nowhere anymore:
@@ -882,37 +1173,39 @@ pub async fn delete_workload_users(
 /// among `static_rules`, the (issuer id, rule id) pairs of the
 /// Core config, which can only be compared at startup. Such a user
 /// can do nothing (no rule issues it tokens), it is only clutter.
+/// Returns the users deleted.
 pub async fn prune_workload_users(
   static_rules: &[(String, String)],
-) -> mogh_error::Result<u64> {
+) -> mogh_error::Result<Vec<WorkloadUserChange>> {
   let (issuers, rules): (Vec<_>, Vec<_>) =
     static_rules.iter().cloned().unzip();
-  Ok(
-    sqlx::query(
-      "DELETE FROM users u
-       WHERE u.workload_issuer IS NOT NULL
-         AND NOT EXISTS(
-           SELECT 1 FROM UNNEST($1::text[], $2::text[]) AS s(issuer, rule)
-           WHERE s.issuer = u.workload_issuer
-             AND s.rule = u.workload_rule
-         )
-         AND NOT EXISTS(
-           SELECT 1 FROM trusted_issuers t,
-             jsonb_array_elements(
-               CASE WHEN jsonb_typeof(t.config->'rules') = 'array'
-                 THEN t.config->'rules' ELSE '[]'::jsonb END
-             ) AS r
-           WHERE t.issuer_id = u.workload_issuer
-             AND r->>'id' = u.workload_rule
-         )",
-    )
-    .bind(issuers)
-    .bind(rules)
-    .execute(pool())
-    .await
-    .context("Failed to prune workload users")?
-    .rows_affected(),
+  sqlx::query(
+    "DELETE FROM users u
+     WHERE u.workload_issuer IS NOT NULL
+       AND NOT EXISTS(
+         SELECT 1 FROM UNNEST($1::text[], $2::text[]) AS s(issuer, rule)
+         WHERE s.issuer = u.workload_issuer
+           AND s.rule = u.workload_rule
+       )
+       AND NOT EXISTS(
+         SELECT 1 FROM trusted_issuers t,
+           jsonb_array_elements(
+             CASE WHEN jsonb_typeof(t.config->'rules') = 'array'
+               THEN t.config->'rules' ELSE '[]'::jsonb END
+           ) AS r
+         WHERE t.issuer_id = u.workload_issuer
+           AND r->>'id' = u.workload_rule
+       )
+     RETURNING u.id, u.username",
   )
+  .bind(issuers)
+  .bind(rules)
+  .fetch_all(pool())
+  .await
+  .context("Failed to prune workload users")?
+  .iter()
+  .map(workload_user_change)
+  .collect()
 }
 
 #[derive(Default)]

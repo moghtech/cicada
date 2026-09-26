@@ -614,23 +614,12 @@ pub(super) async fn encryption_key_usage_suite(
       .is_empty()
   );
 
-  // Repoint moves only rows without a data envelope
+  // Repoint moves only the default key pointers
   let repointed =
     ek::repoint_encryption_key(&encryption_key.id, &other.id)
       .await
       .unwrap();
-  assert_eq!(
-    (
-      repointed.filesystems,
-      repointed.environments,
-      repointed.nodes,
-      repointed.secrets,
-      repointed.secret_providers,
-      repointed.filesystem_providers,
-      repointed.key_providers,
-    ),
-    (1, 0, 0, 0, 0, 0, 0)
-  );
+  assert_eq!((repointed.filesystems, repointed.environments), (1, 0));
   assert_eq!(
     ek::list_filesystems_by_encryption_key(&other.id)
       .await
@@ -777,9 +766,13 @@ pub(super) async fn filesystem_key_rotation_suite(
 
   // Archived nodes still count (and still list): nothing may keep
   // pinning the old key invisibly.
-  query::node::delete_node(NodeId(stray.id.0.clone()), None)
-    .await
-    .unwrap();
+  query::node::delete_node(
+    NodeId(stray.id.0.clone()),
+    &stray.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
   let fs = query::filesystem::get_filesystem(fs.id.0.clone())
     .await
     .unwrap();
@@ -812,9 +805,12 @@ pub(super) async fn filesystem_key_rotation_suite(
   );
 
   // Leave the archive empty for the suites that follow.
-  query::node::restore_node(NodeId(stray.id.0.clone()))
-    .await
-    .unwrap();
+  query::node::restore_node(
+    NodeId(stray.id.0.clone()),
+    &stray.filesystem,
+  )
+  .await
+  .unwrap();
 }
 
 /// Initialize / Uninitialize: a Memory key created through the
@@ -1134,6 +1130,32 @@ pub(super) async fn encryption_key_delete_suite() {
   };
   let (key_file, other_file, missing) =
     (path("key"), path("other"), path("missing"));
+  // A Disk key's path is a file on the Core host, which the create
+  // reads (adopting and returning the key it holds) or creates: a
+  // super admin's (403 for a plain admin, before the file is
+  // touched).
+  let super_admin =
+    write_args(super_admin_client("delete-key-super").await);
+  let disk_create = |name: &str, path: &str| CreateEncryptionKey {
+    cipher: None,
+    name: String::from(name),
+    kind: EncryptionKeyKind::Disk,
+    key: None,
+    path: Some(String::from(path)),
+    provider: None,
+    key_id: None,
+    default: false,
+    app: false,
+  };
+  let err = disk_create("delete-key-disk-refused", &key_file)
+    .resolve(&admin)
+    .await
+    .unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  assert!(
+    !std::path::Path::new(&key_file).exists(),
+    "the refused create wrote no key file"
+  );
   let created = CreateEncryptionKey {
     cipher: None,
     name: String::from("delete-key-disk"),
@@ -1145,7 +1167,7 @@ pub(super) async fn encryption_key_delete_suite() {
     default: false,
     app: false,
   }
-  .resolve(&admin)
+  .resolve(&super_admin)
   .await
   .unwrap();
   let material =
@@ -1162,7 +1184,7 @@ pub(super) async fn encryption_key_delete_suite() {
     default: false,
     app: false,
   }
-  .resolve(&admin)
+  .resolve(&super_admin)
   .await
   .unwrap();
   let update = |path: &str| UpdateEncryptionKey {
@@ -1174,10 +1196,17 @@ pub(super) async fn encryption_key_delete_suite() {
     default: None,
     app: None,
   };
+  // A plain admin can't point the key at another file (403 before
+  // the file is read), but re-sending the key's own path, or leaving
+  // it out, changes nothing and stays open.
   let err = update(&other_file).resolve(&admin).await.unwrap_err();
+  assert_eq!(err.status, StatusCode::FORBIDDEN, "{:#}", err.error);
+  update(&key_file).resolve(&admin).await.unwrap();
+  let err =
+    update(&other_file).resolve(&super_admin).await.unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
   // ...as is a path with no file at all.
-  let err = update(&missing).resolve(&admin).await.unwrap_err();
+  let err = update(&missing).resolve(&super_admin).await.unwrap_err();
   assert_eq!(err.status, StatusCode::BAD_REQUEST);
   assert_eq!(
     query::encryption_key::get_encryption_key(&created.id.0)
@@ -1191,7 +1220,7 @@ pub(super) async fn encryption_key_delete_suite() {
   // A copy of the key's own file is accepted.
   let copy = path("copy");
   tokio::fs::write(&copy, material.as_bytes()).await.unwrap();
-  let updated = update(&copy).resolve(&admin).await.unwrap();
+  let updated = update(&copy).resolve(&super_admin).await.unwrap();
   assert_eq!(updated.path.as_deref(), Some(copy.as_str()));
 
   for key in [&created.id, &other.id] {
@@ -1381,10 +1410,10 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
   // Archive every item (the order a destroy would), except the
   // file on the other key: its checkpoint under the key still
   // holds the archive back.
-  query::node::delete_node(file.id.clone(), None)
+  query::node::delete_node(file.id.clone(), &file.filesystem, None)
     .await
     .unwrap();
-  query::node::delete_node(dir.id.clone(), None)
+  query::node::delete_node(dir.id.clone(), &dir.filesystem, None)
     .await
     .unwrap();
   query::filesystem::delete_filesystem(fs.id.clone())
@@ -1417,7 +1446,7 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
 
   // Archiving that file too frees the key: it archives, though
   // every archived item still references it.
-  query::node::delete_node(stray.id.clone(), None)
+  query::node::delete_node(stray.id.clone(), &stray.filesystem, None)
     .await
     .unwrap();
   assert!(
@@ -1570,7 +1599,9 @@ async fn archived_references(admin: &crate::api::write::WriteArgs) {
     .await
     .unwrap();
   for node in [&file, &dir, &stray] {
-    query::node::restore_node(node.id.clone()).await.unwrap();
+    query::node::restore_node(node.id.clone(), &node.filesystem)
+      .await
+      .unwrap();
   }
   assert!(
     query::node::get_node(&child.id.0)

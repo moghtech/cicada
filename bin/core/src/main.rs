@@ -52,6 +52,18 @@ async fn app() -> mogh_error::Result<()> {
       ));
     }
 
+    // The tolerance is also the replay window of a captured signed
+    // request: a minute is plenty for any clock NTP keeps.
+    if config.signed_request_timestamp_tolerance_ms
+      > crate::auth::replay::MAX_TIMESTAMP_TOLERANCE_MS
+    {
+      return Err(mogh_error::Error::msg(format!(
+        "[FATAL] Invalid 'signed_request_timestamp_tolerance_ms' \
+        config: at most {} (a minute)",
+        crate::auth::replay::MAX_TIMESTAMP_TOLERANCE_MS
+      )));
+    }
+
     // Init + log public key. Will crash if invalid private key here.
     info!("Public Key: {}", core_keys().load().public);
 
@@ -83,11 +95,11 @@ async fn app() -> mogh_error::Result<()> {
         .instrument(info_span!("InitializeEncryptionKeys")),
     );
 
-    // Bring the users of the config's workload identity rules in
-    // line with it (rules removed, changed or disabled since the
-    // last start). Never blocks startup.
+    // Bring the users of the workload identity rules in line with
+    // them (the config's rules removed, changed or disabled since
+    // the last start). Never blocks startup.
     tokio::spawn(
-      crate::auth::trusted_issuer::sync_static_workload_users()
+      crate::auth::trusted_issuer::sync_workload_users_on_startup()
         .instrument(info_span!("SyncWorkloadUsers")),
     );
 
@@ -151,13 +163,30 @@ async fn main() -> mogh_error::Result<()> {
     tokio::signal::unix::SignalKind::terminate(),
   )?;
 
-  tokio::select! {
-    res = tokio::spawn(app()) => res?,
+  let res = tokio::select! {
+    res = tokio::spawn(app()) => match res {
+      Ok(res) => res,
+      Err(e) => Err(e.into()),
+    },
     _ = term_signal.recv() => {
       // Tell connected devices Core is going away (they reconnect
       // with backoff) and flush their liveness before exiting.
       crate::ws::registry::shutdown_all().await;
       Ok(())
     }
+  };
+  flush_traces().await;
+  res
+}
+
+/// Exports the spans still queued for the OTLP endpoint before the
+/// process exits ([mogh_logger::shutdown], a no-op without one):
+/// the exporter sends in batches, and whatever is queued at exit is
+/// lost otherwise. It blocks, so off the async runtime threads.
+async fn flush_traces() {
+  match tokio::task::spawn_blocking(mogh_logger::shutdown).await {
+    Ok(Ok(())) => {}
+    Ok(Err(e)) => warn!("Failed to flush traces | {e:#}"),
+    Err(e) => warn!("Failed to flush traces | {e:?}"),
   }
 }

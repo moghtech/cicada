@@ -63,7 +63,8 @@ pub async fn access_counts(
       (SELECT COUNT(*) FROM policies) AS policies,
       (SELECT COUNT(*) FROM policies WHERE enabled)
         AS enabled_policies,
-      (SELECT COUNT(*) FROM api_keys) AS api_keys",
+      (SELECT COUNT(*) FROM api_keys) AS api_keys,
+      (SELECT COUNT(*) FROM signing_keys) AS signing_keys",
   )
   .bind(connected)
   .fetch_one(pool())
@@ -82,6 +83,7 @@ pub async fn access_counts(
     policies: count("policies")?,
     enabled_policies: count("enabled_policies")?,
     api_keys: count("api_keys")?,
+    signing_keys: count("signing_keys")?,
   })
 }
 

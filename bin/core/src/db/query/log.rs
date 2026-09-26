@@ -204,9 +204,53 @@ pub struct AuditEnvironment {
 const READ_DEDUPE_WINDOW: chrono::TimeDelta =
   chrono::TimeDelta::hours(1);
 
+/// The longest `target_name` a log row stores, in bytes: the
+/// longest name the api accepts (secret names,
+/// api/write/names.rs), so a valid name is always stored whole. The
+/// column is in two btree indexes (`logs_target_name`,
+/// `logs_read_dedupe`), whose entries Postgres caps at about
+/// 2.7 kB: a longer name failed the insert (54000), and with it the
+/// audit row. A target name can also be a request's reference or a
+/// snapshot of an older row, so the record truncates rather than
+/// drops (see [truncate_log_name]). With the rest of the dedupe
+/// key bounded (the environments go in as a fixed-size digest,
+/// `log_environments_digest`), the entry stays well under the cap.
+pub const MAX_LOG_TARGET_NAME_BYTES: usize = 1024;
+const _: () = assert!(
+  MAX_LOG_TARGET_NAME_BYTES
+    >= crate::api::write::names::MAX_SECRET_NAME_BYTES
+);
+
+/// `name` cut to at most `max` bytes (on a char boundary), when
+/// longer: the kept prefix, `…`, then 16 hex chars of the full
+/// name's sha256. The name is in the read dedupe key (and the only
+/// thing telling apart name-addressed targets), so two long names
+/// sharing the kept prefix must not truncate to the same value and
+/// merge into one row.
+pub fn truncate_log_name(name: String, max: usize) -> String {
+  if name.len() <= max {
+    return name;
+  }
+  use sha2::Digest as _;
+  let hash = sha2::Sha256::digest(name.as_bytes())
+    .iter()
+    .take(8)
+    .map(|byte| format!("{byte:02x}"))
+    .collect::<String>();
+  let suffix = format!("…{hash}");
+  let mut end = max.saturating_sub(suffix.len());
+  while !name.is_char_boundary(end) {
+    end -= 1;
+  }
+  format!("{}{suffix}", &name[..end])
+}
+
 pub async fn create_log(
   body: CreateLogQuery,
 ) -> mogh_error::Result<LogRecord> {
+  let target_name = body
+    .target_name
+    .map(|name| truncate_log_name(name, MAX_LOG_TARGET_NAME_BYTES));
   // Successful reads carry the dedupe window start; writes and
   // failed requests always insert a fresh row (read_window NULL,
   // so the partial unique index never matches them).
@@ -226,8 +270,11 @@ pub async fn create_log(
   let mut insert = InsertBuilder::new("logs");
   if read_window.is_some() {
     insert.on_conflict(
+      // Exactly the logs_read_dedupe key, the environments by
+      // their digest (see the migration).
       "ON CONFLICT (actor_id, method, target_type, target_id, \
-      target_name, target_environments, ip, read_window) \
+      target_name, log_environments_digest(target_environments), \
+      ip, read_window) \
       WHERE read_window IS NOT NULL \
       DO UPDATE SET count = logs.count + 1",
     );
@@ -258,7 +305,7 @@ pub async fn create_log(
       body.target_type.map(|kind| kind.as_ref().to_string()),
     )
     .set("target_id", body.target_id)
-    .set("target_name", body.target_name)
+    .set("target_name", target_name)
     .set("target_filesystem", body.target_filesystem)
     .set("target_environments", environment_ids)
     .set("target_environment_names", environment_names)
@@ -332,6 +379,7 @@ pub async fn target_name(
       "(SELECT d.name FROM devices d WHERE d.id = recovery_keys.device_id)",
     ),
     LogTargetKind::ApiKey => ("api_keys", "name"),
+    LogTargetKind::SigningKey => ("signing_keys", "name"),
   };
   Ok(
     sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(format!(
@@ -414,4 +462,42 @@ pub async fn node_audit_info(
     .await
     .context("Failed to query node for audit info")?,
   )
+}
+
+#[cfg(test)]
+mod tests {
+  use super::truncate_log_name;
+
+  #[test]
+  fn log_names_truncate_on_char_boundaries() {
+    // The kept prefix, then '…' and 16 hex chars: 19 bytes.
+    const SUFFIX: usize = "…".len() + 16;
+    assert_eq!(truncate_log_name("short".into(), 32), "short");
+    let exact = "a".repeat(32);
+    assert_eq!(truncate_log_name(exact.clone(), 32), exact);
+    let cut = truncate_log_name("a".repeat(80), 32);
+    assert_eq!(cut.len(), 32);
+    assert!(cut.starts_with(&"a".repeat(32 - SUFFIX)), "{cut}");
+    let (prefix, hash) = cut.rsplit_once('…').unwrap();
+    assert_eq!(prefix, "a".repeat(32 - SUFFIX));
+    assert!(
+      hash.len() == 16 && hash.chars().all(|c| c.is_ascii_hexdigit())
+    );
+    // Never splits a multi-byte char: 'é' is 2 bytes, 13 bytes of
+    // room keep 6 of them.
+    let cut = truncate_log_name("é".repeat(80), 32);
+    assert!(cut.len() <= 32, "{cut}");
+    assert!(cut.starts_with(&format!("{}…", "é".repeat(6))), "{cut}");
+    // Deterministic, and names sharing the kept prefix stay
+    // distinct.
+    let long = |tail: &str| format!("{}{tail}", "p".repeat(100));
+    assert_eq!(
+      truncate_log_name(long("/password"), 32),
+      truncate_log_name(long("/password"), 32)
+    );
+    assert_ne!(
+      truncate_log_name(long("/password"), 32),
+      truncate_log_name(long("/api_token"), 32)
+    );
+  }
 }

@@ -36,6 +36,13 @@ use uuid::Uuid;
 ///   External key load through itself. The handlers doing work
 ///   before the write check first; this is the one guard every
 ///   writer passes, race free.
+/// - the archived key flags check (23514 on
+///   `encryption_keys_flags_active`) to 409 CONFLICT: a default /
+///   app flag write that raced the key's archive, which won.
+/// - any other CHECK violation (23514) to 400 BAD REQUEST naming the
+///   constraint: the handlers validate the same rules up front
+///   (value ranges, envelope shapes), so what reaches the database
+///   is a bad request that slipped past them, not a server fault.
 /// - a deadlock (40P01) or serialization failure (40001) to 409
 ///   CONFLICT: two concurrent writes locked the same rows in
 ///   opposite orders (eg. crossing environment reparents, each
@@ -64,6 +71,23 @@ pub fn conflict_on_unique_violation(
             String::from(
               "The public key is already registered to a device",
             ),
+          ))
+        }
+        // Every credential's public key is one credential's (the
+        // registry kept by triggers, and the signing keys' own
+        // unique column): not a name. Whose it is stays unsaid.
+        Some("23505")
+          if matches!(
+            db.constraint(),
+            Some(
+              "credential_public_keys_pkey"
+                | "signing_keys_public_key_key"
+            )
+          ) =>
+        {
+          Some((
+            StatusCode::CONFLICT,
+            String::from("This public key is already in use"),
           ))
         }
         // The single-holder key flags: a concurrent write gave the
@@ -115,6 +139,38 @@ pub fn conflict_on_unique_violation(
         {
           Some((StatusCode::BAD_REQUEST, db.message().to_string()))
         }
+        // A flag write that raced the key's archive: the archive
+        // committed first (and cleared the flags).
+        Some("23514")
+          if db.constraint() == Some("encryption_keys_flags_active") =>
+        {
+          Some((
+            StatusCode::CONFLICT,
+            String::from(
+              "A concurrent archive of the key won; retry the request",
+            ),
+          ))
+        }
+        // Any other CHECK: the handlers validate the same rules up
+        // front, so this is a request that slipped past them (or
+        // raced a concurrent change), never a server fault.
+        Some("23514") => Some((
+          StatusCode::BAD_REQUEST,
+          format!(
+            "The request violates a database constraint ({})",
+            db.constraint().unwrap_or("check constraint")
+          ),
+        )),
+        // A value too large for an index entry (a btree caps them
+        // at about 2.7 kB) or a column: an over-long name or path
+        // the handlers' caps did not cover. The client's to fix.
+        Some("54000" | "22001") => Some((
+          StatusCode::BAD_REQUEST,
+          String::from(
+            "A value in the request is too long to store (an \
+            over-long name, say); shorten it",
+          ),
+        )),
         Some("40P01" | "40001") => Some((
           StatusCode::CONFLICT,
           String::from(
@@ -131,6 +187,17 @@ pub fn conflict_on_unique_violation(
     }
     None => e,
   }
+}
+
+/// An unsigned api field stored in a BIGINT column: 400 when it does
+/// not fit an i64 (an `as` cast would wrap it negative, which the
+/// column's non-negative CHECK then refuses, or worse, stores).
+pub fn i64_field(value: u64, field: &str) -> mogh_error::Result<i64> {
+  i64::try_from(value)
+    .map_err(|_| {
+      anyhow!("Invalid '{field}' {value}: at most {}", i64::MAX)
+    })
+    .status_code(StatusCode::BAD_REQUEST)
 }
 
 /// A new resource id: UUIDv7, so ids sort by creation time and
@@ -176,6 +243,8 @@ pub struct UpdateBuilder {
   qb: QueryBuilder<Postgres>,
   any_set: bool,
   returning: String,
+  /// Extra static predicates ANDed onto `WHERE id = $id`.
+  conditions: Vec<&'static str>,
 }
 
 impl UpdateBuilder {
@@ -186,7 +255,18 @@ impl UpdateBuilder {
       qb,
       any_set: false,
       returning: String::from("*"),
+      conditions: Vec::new(),
     }
+  }
+
+  /// Also require a static predicate on the row (eg.
+  /// `archived IS NULL`), so the update only lands while it holds,
+  /// re-checked by Postgres against the latest committed row
+  /// version after any lock wait. A row it excludes fetches as
+  /// `Ok(None)`, like a missing one.
+  pub fn condition(&mut self, predicate: &'static str) -> &mut Self {
+    self.conditions.push(predicate);
+    self
   }
 
   /// The `RETURNING` column list (default `*`), for tables whose
@@ -282,13 +362,16 @@ impl UpdateBuilder {
     // updated_at is enforced by a database trigger on every UPDATE;
     // setting it here just guarantees valid SQL when no other field
     // was set (the trigger overwrites the value — except on the
-    // tables with telemetry columns: devices, filesystems and
-    // filesystem providers, whose triggers only bump for
-    // config-column changes so liveness / sync-stamp writes stay
-    // invisible; this explicit now() keeps their Update* apis
-    // bumping updated_at like every other update).
+    // tables with telemetry columns: users (workload_subject),
+    // devices, filesystems and filesystem providers, whose triggers
+    // only bump for config-column changes so liveness / sync-stamp
+    // writes stay invisible; this explicit now() keeps their
+    // Update* apis bumping updated_at like every other update).
     self.set("updated_at", chrono::Utc::now());
     self.qb.push(" WHERE id = ").push_bind(id);
+    for predicate in &self.conditions {
+      self.qb.push(" AND (").push(*predicate).push(")");
+    }
     if let Some((col, val)) = guard {
       self.qb.push(" AND ").push(col).push(" = ").push_bind(val);
     }

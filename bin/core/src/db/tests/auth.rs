@@ -28,6 +28,7 @@ pub(super) async fn bootstrap_race_suite() {
       groups: vec![String::from("deployers")],
       admin: true,
       subject: String::from("repo:org/repo:ref:refs/heads/main"),
+      stored_issuer: false,
     },
   )
   .await
@@ -1396,11 +1397,15 @@ pub(super) async fn metadata_read_suite() {
     node(&granted.id, notes.inode, "inner.txt", NodeKind::File).await;
     let stale =
       node(&granted.id, 1, "stale.txt", NodeKind::File).await;
-    query::node::delete_node(stale.id, None).await.unwrap();
+    query::node::delete_node(stale.id, &stale.filesystem, None)
+      .await
+      .unwrap();
     let attic = node(&granted.id, 1, "attic", NodeKind::Folder).await;
     node(&granted.id, attic.inode, "hidden.txt", NodeKind::File)
       .await;
-    query::node::delete_node(attic.id, None).await.unwrap();
+    query::node::delete_node(attic.id, &attic.filesystem, None)
+      .await
+      .unwrap();
     node(&other.id, 1, "other.txt", NodeKind::File).await;
     node(&archived.id, 1, "in-archived.txt", NodeKind::File).await;
     query::filesystem::delete_filesystem(archived.id.clone())
@@ -1700,7 +1705,21 @@ pub(super) async fn api_key_auth_suite() {
     assert_eq!(err.status, StatusCode::UNAUTHORIZED, "wrong secret");
     let err = manage(auth(&valid.key, "wrong")).await.err().unwrap();
     assert_eq!(err.status, StatusCode::UNAUTHORIZED, "wrong secret");
-    // Device keys never reach the management api.
+    // Device keys never reach the management api (403, the key is
+    // a credential, not for this); a public key nobody holds is
+    // no signing key either (401).
+    let device = query::device::create_device(
+      cicada_client::api::write::CreateDevice {
+        name: String::from("api-key-auth-device"),
+        public_keys: vec![String::from("api-key-auth-device-pk")],
+        enabled: true,
+        groups: Vec::new(),
+        cidr_whitelist: Vec::new(),
+        key_max_age_secs: 0,
+      },
+    )
+    .await
+    .unwrap();
     let err = manage(RequestAuthentication::PublicKey(String::from(
       "api-key-auth-device-pk",
     )))
@@ -1708,6 +1727,16 @@ pub(super) async fn api_key_auth_suite() {
     .err()
     .unwrap();
     assert_eq!(err.status, StatusCode::FORBIDDEN, "device key");
+    query::device::delete_device(device.id.0.clone())
+      .await
+      .unwrap();
+    let err = manage(RequestAuthentication::PublicKey(String::from(
+      "api-key-auth-device-pk",
+    )))
+    .await
+    .err()
+    .unwrap();
+    assert_eq!(err.status, StatusCode::UNAUTHORIZED, "unknown key");
     // A disabled user: the auth server's manage middleware loads
     // the user without checking `enabled`, so this is where it is
     // refused, whatever the credential.

@@ -57,7 +57,9 @@ impl Resolve<WriteArgs> for UpdateCheckpointEncryptionKey {
     client.admin_only()?;
     let checkpoint =
       query::checkpoint::get_checkpoint(&self.id.0).await?;
-    // Re encrypt the envelope keys with new master key
+    // Re encrypt the envelope keys with new master key, written
+    // back guarded on the envelope read (409 on a write between).
+    let expected_key = checkpoint.data.key.clone();
     let data = rotate_encryption_key(
       &checkpoint.encryption_key.0,
       checkpoint.data,
@@ -69,6 +71,7 @@ impl Resolve<WriteArgs> for UpdateCheckpointEncryptionKey {
       self.id,
       self.encryption_key,
       data,
+      &expected_key,
     )
     .await?;
     decrypt_checkpoint(checkpoint).await
@@ -93,7 +96,9 @@ impl Resolve<WriteArgs> for RotateCheckpointEnvelopeKey {
     client.admin_only()?;
     let checkpoint =
       query::checkpoint::get_checkpoint(&self.id.0).await?;
-    // Re encrypt data with new envelope key
+    // Re encrypt data with new envelope key, written back guarded
+    // on the envelope read (409 on a write between).
+    let expected_key = checkpoint.data.key.clone();
     let data = rotate_envelope_key(
       &checkpoint.encryption_key.0,
       checkpoint.data,
@@ -104,6 +109,7 @@ impl Resolve<WriteArgs> for RotateCheckpointEnvelopeKey {
       self.id,
       checkpoint.encryption_key,
       data,
+      &expected_key,
     )
     .await?;
     decrypt_checkpoint(checkpoint).await

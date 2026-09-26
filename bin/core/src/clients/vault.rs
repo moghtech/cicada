@@ -32,18 +32,35 @@ struct CachedToken {
   expires_at: Option<Instant>,
 }
 
-/// Cached AppRole tokens by secret provider id. Each slot is
-/// locked around the login, so N concurrent cache misses of one
-/// provider mint one token instead of N.
+/// Where a cached AppRole token was minted: the secret provider
+/// id, the (normalized) endpoint it logged in at and the role id.
+/// A token is only ever reused by a client of the same provider
+/// pointing at the same Vault with the same role: after an
+/// endpoint move, a client built from the old record (an
+/// interpolation in flight across the update) can still log in at
+/// the old endpoint and cache that token after [forget_token] ran,
+/// and keyed by the provider id alone the next client of the moved
+/// provider would send the old Vault's token to the new endpoint.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TokenKey {
+  provider: String,
+  endpoint: String,
+  role_id: String,
+}
+
+/// Cached AppRole tokens by [TokenKey]. Each slot is locked around
+/// the login, so N concurrent cache misses of one provider mint
+/// one token instead of N.
 type TokenSlot = Arc<tokio::sync::Mutex<Option<CachedToken>>>;
-static APPROLE_TOKENS: LazyLock<DashMap<String, TokenSlot>> =
+static APPROLE_TOKENS: LazyLock<DashMap<TokenKey, TokenSlot>> =
   LazyLock::new(Default::default);
 
-/// Drop the secret provider's cached AppRole token, so the next
-/// call logs in afresh. Call on provider-level writes (the
-/// endpoint / credential may have changed) and delete.
+/// Drop every cached AppRole token of the secret provider (any
+/// endpoint / role), so the next call logs in afresh. Call on
+/// provider-level writes (the endpoint / credential may have
+/// changed) and delete.
 pub fn forget_token(provider_id: &str) {
-  APPROLE_TOKENS.remove(provider_id);
+  APPROLE_TOKENS.retain(|key, _| key.provider != provider_id);
 }
 
 /// When a leased token stops being reused: at 90% of its lease,
@@ -448,17 +465,22 @@ impl Vault {
     Ok(response)
   }
 
-  /// The shared AppRole token slot of this client's provider, when
-  /// its logins are shared.
+  /// The shared AppRole token slot of this client's provider,
+  /// endpoint and role (see [TokenKey]), when its logins are
+  /// shared.
   fn token_slot(&self) -> Option<TokenSlot> {
-    let key = self.token_cache_key.as_ref()?;
-    self.role_id.as_ref()?;
-    Some(APPROLE_TOKENS.entry(key.clone()).or_default().clone())
+    let key = TokenKey {
+      provider: self.token_cache_key.clone()?,
+      endpoint: self.endpoint.clone(),
+      role_id: self.role_id.clone()?,
+    };
+    Some(APPROLE_TOKENS.entry(key).or_default().clone())
   }
 
   /// The call token. AppRole clients of a secret provider share
-  /// one login (cached under the provider id until 90% of its
-  /// lease has passed); other clients acquire theirs once.
+  /// one login (cached under the provider id, endpoint and role id
+  /// until 90% of its lease has passed); other clients acquire
+  /// theirs once.
   ///
   /// A client built from a provider record read just before a
   /// credential update can log in with the previous secret id
@@ -466,7 +488,9 @@ impl Vault {
   /// guarded against: the token is as valid as one minted a
   /// moment earlier (Vault does not revoke issued tokens when a
   /// secret id is rotated), and a destroyed secret id fails the
-  /// login instead.
+  /// login instead. Such a token only goes back to the Vault that
+  /// minted it: an endpoint (or role) change puts the updated
+  /// provider's clients on another slot.
   async fn token(&self) -> mogh_error::anyhow::Result<SecretString> {
     let Some(slot) = self.token_slot() else {
       return self
@@ -770,6 +794,57 @@ mod tests {
     assert!(slot.lock().await.is_none());
     // Provider writes drop the slot itself.
     forget_token("test-provider");
-    assert!(!APPROLE_TOKENS.contains_key("test-provider"));
+    assert!(
+      !APPROLE_TOKENS
+        .iter()
+        .any(|e| e.key().provider == "test-provider")
+    );
+  }
+
+  /// A token is bound to where it was minted: a client of the same
+  /// provider at another endpoint (the provider moved, while a
+  /// client built from the old record kept logging in at the old
+  /// one) or with another role id never gets it, and a provider
+  /// write drops the tokens of every endpoint.
+  #[tokio::test]
+  async fn token_reuse_is_bound_to_endpoint_and_role() {
+    let vault = |endpoint: &str, role_id: &str| {
+      Vault::new(
+        endpoint,
+        "secret",
+        ProviderCredential::Inline("secret-id".into()),
+        Some(role_id.to_string()),
+      )
+      .map(|mut vault| {
+        vault.token_cache_key = Some(String::from("moved-provider"));
+        vault
+      })
+      .unwrap()
+    };
+    let old = vault("https://old.example", "r");
+    *old.token_slot().unwrap().lock().await = Some(CachedToken {
+      token: SecretString::from(String::from("old-token")),
+      expires_at: None,
+    });
+    // Same endpoint (normalized) and role: shared.
+    let same = vault("https://old.example/", "r");
+    assert_eq!(
+      same.token().await.unwrap().expose_secret(),
+      "old-token"
+    );
+    // The moved provider's client has its own, empty slot: it
+    // would log in at its own endpoint, never reuse the old token.
+    for other in [
+      vault("https://new.example", "r"),
+      vault("https://old.example", "r2"),
+    ] {
+      assert!(other.token_slot().unwrap().lock().await.is_none());
+    }
+    forget_token("moved-provider");
+    assert!(
+      !APPROLE_TOKENS
+        .iter()
+        .any(|e| e.key().provider == "moved-provider")
+    );
   }
 }

@@ -15,7 +15,7 @@ use crate::{
   api::write::{WriteArgs, trimmed},
   db::{
     query::{self, secret_mapping::CreateSecretMappingQuery},
-    sql::{id_uuid, new_id},
+    sql::{i64_field, id_uuid, new_id},
   },
   secret_providers::{provider_cache, test_mapping},
 };
@@ -111,6 +111,8 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
         .await
         .map_err(|e| e.error.context("Environment not found"))
         .status_code(StatusCode::BAD_REQUEST)?;
+    let position =
+      i64_field(self.position.unwrap_or_default(), "position")?;
     let provider = active_provider(&self.provider).await?;
     let mode = self.mode.unwrap_or_default();
     let path = trimmed(self.path).unwrap_or_default();
@@ -154,7 +156,7 @@ impl Resolve<WriteArgs> for CreateSecretMapping {
         name: self.name,
         environment: id_uuid(&environment.id)?,
         provider: id_uuid(&provider.id)?,
-        position: self.position.unwrap_or_default() as i64,
+        position,
         mode,
         path,
         field,
@@ -189,6 +191,9 @@ impl Resolve<WriteArgs> for UpdateSecretMapping {
     client.admin_only()?;
     let mapping =
       query::secret_mapping::get_secret_mapping(&self.id.0).await?;
+    if let Some(position) = self.position {
+      i64_field(position, "position")?;
+    }
     // A destination environment must exist and be active.
     if let Some(environment) = &self.environment
       && *environment != mapping.environment

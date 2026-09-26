@@ -4,6 +4,9 @@ use cicada_client::api::write::{
   UpdateOnboardingKey,
 };
 use mogh_auth_server::rand::random_string;
+use mogh_error::{
+  AddStatusCodeError as _, StatusCode, anyhow::Context as _,
+};
 use mogh_pki::EncodedKeyPair;
 use mogh_resolver::Resolve;
 
@@ -32,18 +35,30 @@ impl Resolve<WriteArgs> for CreateOnboardingKey {
   ) -> Result<Self::Response, Self::Error> {
     client.admin_only()?;
 
-    let private_key = if let Some(private_key) = self.private_key
+    let (private_key, chosen) = if let Some(private_key) =
+      self.private_key
       && !private_key.trim().is_empty()
     {
-      private_key
+      (private_key, true)
     } else {
-      format!("O_{}_O", random_string(28))
+      (format!("O_{}_O", random_string(28)), false)
     };
 
+    // A chosen key mogh_pki refuses (eg. one that clamps to the
+    // all-zero scalar, whose public key is known to everyone) is the
+    // caller's to fix: 400.
     let public_key = EncodedKeyPair::from_private_key(
       mogh_pki::PkiKind::OneWay,
       &private_key,
-    )?
+    )
+    .context("Invalid onboarding private key")
+    .map_err(|e| {
+      if chosen {
+        e.status_code(StatusCode::BAD_REQUEST)
+      } else {
+        e.into()
+      }
+    })?
     .public
     .into_inner();
 

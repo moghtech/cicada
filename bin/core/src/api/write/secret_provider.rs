@@ -15,7 +15,11 @@ use mogh_error::{AddStatusCode, AddStatusCodeError};
 use mogh_resolver::Resolve;
 
 use crate::{
-  api::write::{WriteArgs, restore_all_in_tx, trimmed},
+  api::write::{
+    WriteArgs, encryption_key::is_super_admin, endpoint_moved,
+    ensure_credential_reentered, ensure_host_path_allowed,
+    restore_all_in_tx, trimmed,
+  },
   clients::ensure_endpoint_no_userinfo,
   db::{
     query::{
@@ -24,7 +28,7 @@ use crate::{
         CreateSecretProviderQuery, UpdateCredential,
       },
     },
-    sql::{id_uuid, new_id},
+    sql::{i64_field, id_uuid, new_id},
   },
   encryption::{
     encrypt_data, rotate_encryption_key, rotate_envelope_key,
@@ -66,6 +70,30 @@ fn validate_kind_config(
 
 use super::credential_encryption_key;
 
+/// The endpoint re-entry rule ([ensure_credential_reentered]) for
+/// an update of `stored` moving `endpoint` / `auth_endpoint` (the
+/// normalized request values, None = left out). The Barbican
+/// `auth_endpoint` counts like `endpoint`: the application
+/// credential secret is sent to Keystone there. `reentered`: the
+/// request carries an inline credential, or a super admin's
+/// `token_path`.
+fn ensure_repoint_allowed(
+  stored: &SecretProviderRecord,
+  endpoint: Option<&str>,
+  auth_endpoint: Option<&str>,
+  reentered: bool,
+) -> mogh_error::Result<()> {
+  ensure_credential_reentered(
+    endpoint_moved(endpoint, Some(&stored.endpoint))
+      || endpoint_moved(
+        auth_endpoint,
+        stored.auth_endpoint.as_deref(),
+      ),
+    stored.credential_set || stored.token_path.is_some(),
+    reentered,
+  )
+}
+
 impl Resolve<WriteArgs> for CreateSecretProvider {
   #[instrument(
     "CreateSecretProvider",
@@ -96,6 +124,13 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
     ensure_endpoint_no_userinfo(&endpoint)?;
     let credential = self.credential.filter(|c| !c.is_empty());
     let token_path = trimmed(self.token_path);
+    // Before the probe below reads the file.
+    ensure_host_path_allowed(
+      client,
+      "token_path",
+      token_path.as_deref(),
+      None,
+    )?;
     match (&credential, &token_path) {
       (None, None) => {
         return Err(
@@ -139,6 +174,8 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
 
     let cache_ttl_secs =
       self.cache_ttl_secs.unwrap_or(DEFAULT_CACHE_TTL_SECS);
+    let cache_ttl_secs_db =
+      i64_field(cache_ttl_secs, "cache_ttl_secs")?;
 
     // Prove the connection / credentials against the remote store
     // before the provider is created.
@@ -198,7 +235,7 @@ impl Resolve<WriteArgs> for CreateSecretProvider {
         token_path,
         encryption_key,
         credential,
-        cache_ttl_secs: cache_ttl_secs as i64,
+        cache_ttl_secs: cache_ttl_secs_db,
       },
     )
     .await
@@ -230,6 +267,9 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
     client.admin_only()?;
     let provider =
       query::secret_provider::get_secret_provider(&self.id.0).await?;
+    if let Some(ttl) = self.cache_ttl_secs {
+      i64_field(ttl, "cache_ttl_secs")?;
+    }
     if self.auth_endpoint.is_some()
       && !matches!(provider.kind, SecretProviderKind::Barbican)
     {
@@ -258,12 +298,28 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       .is_some_and(|id| id.trim().is_empty());
     self.credential_id = trimmed(self.credential_id);
     self.token_path = trimmed(self.token_path);
+    ensure_host_path_allowed(
+      client,
+      "token_path",
+      self.token_path.as_deref(),
+      provider.token_path.as_deref(),
+    )?;
     if credential.is_some() && self.token_path.is_some() {
       return Err(
         anyhow!("Provide only one of 'credential' / 'token_path'")
           .status_code(StatusCode::BAD_REQUEST),
       );
     }
+    // A plain admin's `token_path` can only be the stored one (the
+    // host path gate above): that does not enter the credential.
+    let reentered = credential.is_some()
+      || (is_super_admin(client) && self.token_path.is_some());
+    ensure_repoint_allowed(
+      &provider,
+      self.endpoint.as_deref(),
+      self.auth_endpoint.as_deref(),
+      reentered,
+    )?;
     // Validate the merged config, so the update cannot blank
     // fields into a combination create would reject (clearing the
     // credential id on Barbican, which requires one, fails here).
@@ -310,10 +366,31 @@ impl Resolve<WriteArgs> for UpdateSecretProvider {
       None if self.token_path.is_some() => UpdateCredential::File,
       None => UpdateCredential::Keep,
     };
+    let (endpoint, auth_endpoint, token_path) = (
+      self.endpoint.clone(),
+      self.auth_endpoint.clone(),
+      self.token_path.clone(),
+    );
     let updated = query::secret_provider::update_secret_provider(
       self,
       credential,
       clear_credential_id,
+      // Decisive: the gates comparing with the stored values, again
+      // on the locked row.
+      |stored| {
+        ensure_host_path_allowed(
+          client,
+          "token_path",
+          token_path.as_deref(),
+          stored.token_path.as_deref(),
+        )?;
+        ensure_repoint_allowed(
+          stored,
+          endpoint.as_deref(),
+          auth_endpoint.as_deref(),
+          reentered,
+        )
+      },
     )
     .await?;
     // Drop the mappings' cached values so connection changes

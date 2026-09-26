@@ -12,8 +12,10 @@
 //!   client secret: that is blanked out of the json and stored
 //!   envelope encrypted (the provider's TypeID as associated data).
 //!   It is an app secret, so it rests under the app key (see
-//!   [seal_app_secret]) and follows the flag when another key is
-//!   chosen; there is no per provider key choice.
+//!   [seal_login_provider_secret]; never a fallback key, so a new
+//!   secret is refused until a super admin chooses one) and follows
+//!   the flag when another key is chosen; there is no per provider
+//!   key choice.
 //!
 //! The auth server asks for the stored providers on every
 //! (unauthenticated) `GetLoginOptions`, so the decrypted list is
@@ -54,7 +56,7 @@ use crate::{
     },
     sql::{id_uuid, new_id},
   },
-  encryption::{decrypt_string, seal_app_secret},
+  encryption::{decrypt_string, seal_login_provider_secret},
 };
 
 /// How long the decrypted stored providers are served from memory.
@@ -366,8 +368,9 @@ pub fn ensure_static_provider_urls() -> mogh_error::Result<()> {
 
 /// Stores a provider created over the auth api, under the id the
 /// auth server generated for it. Its client secret, if any, is
-/// sealed under the app key ([seal_app_secret]); a provider without
-/// one holds no envelope and no key.
+/// sealed under the app key ([seal_login_provider_secret]: 409
+/// while none is chosen); a provider without one holds no
+/// envelope and no key.
 pub async fn create_provider(
   provider: ExternalLoginProvider,
 ) -> mogh_error::Result<LoginProviderRecord> {
@@ -380,7 +383,7 @@ pub async fn create_provider(
   let secret = if secret.is_empty() {
     None
   } else {
-    let (encryption_key, encrypted) = seal_app_secret(
+    let (encryption_key, encrypted) = seal_login_provider_secret(
       secret.as_bytes(),
       &LoginProviderId::from_u128(id.as_u128()).0,
     )
@@ -407,9 +410,10 @@ pub async fn create_provider(
 /// (it always carries the final client secret: a new one, or the
 /// existing one carried over). The envelope is only rewritten when
 /// the secret really changed, then sealed under the app key
-/// ([seal_app_secret]); an unchanged secret keeps its envelope (no
-/// churn, even while it rests under another key: moving the app
-/// secrets onto the app key is the app flag's job).
+/// ([seal_login_provider_secret]: 409 while none is chosen); an
+/// unchanged secret keeps its envelope (no churn, even while it
+/// rests under another key: moving the app secrets onto the app
+/// key is the app flag's job).
 ///
 /// While the stored secret cannot be decrypted the provider was
 /// handed out [unusable](unusable_provider), and what comes back
@@ -480,7 +484,7 @@ async fn seal_secret(
   associated_data: &String,
 ) -> mogh_error::Result<UpdateSecret> {
   let (encryption_key, encrypted) =
-    seal_app_secret(secret, associated_data).await?;
+    seal_login_provider_secret(secret, associated_data).await?;
   Ok(UpdateSecret::Set(encryption_key.id, encrypted))
 }
 

@@ -207,6 +207,49 @@ impl Git {
   }
 }
 
+/// Render a gix error as an anyhow error without gix's call-site
+/// locations. With gix's default `auto-chain-error` feature every
+/// frame's plain Display appends `, at <cargo registry path>:<line>`,
+/// which would otherwise reach source sync statuses and API errors
+/// (build paths and crate versions); the alternate form omits the
+/// location. The whole cause chain is kept, down to OS errors.
+///
+/// gix walks native sources including I/O payloads, so an
+/// `io::Error` carrying a custom error shows up twice in a row: once
+/// as the `io::Error` (whose Display is its payload's) and again as
+/// the payload itself. Other wrappers repeat their source the same
+/// way, so a segment whose text equals the one before it is dropped.
+fn gix_error(
+  error: impl Into<gix::Error>,
+) -> mogh_error::anyhow::Error {
+  let error: gix::Error = error.into();
+  let mut segments = error
+    .iter_errors_with_locations()
+    .map(|source| format!("{source:#}"))
+    .collect::<Vec<_>>();
+  segments.dedup();
+  mogh_error::anyhow::Error::msg(segments.join(": "))
+}
+
+/// `.context(..)` for gix results: gix 0.88 errors (`gix::Exn`) are
+/// not `std::error::Error`, and `gix::Error`'s Display carries
+/// call-site locations, so both go through [gix_error] first.
+trait GixContext<T> {
+  fn gix_context(
+    self,
+    context: &'static str,
+  ) -> mogh_error::anyhow::Result<T>;
+}
+
+impl<T, E: Into<gix::Error>> GixContext<T> for Result<T, E> {
+  fn gix_context(
+    self,
+    context: &'static str,
+  ) -> mogh_error::anyhow::Result<T> {
+    self.map_err(gix_error).context(context)
+  }
+}
+
 /// Open the bare cache repository, initializing it on first use.
 /// Opened isolated: the Core host's git configuration must not
 /// influence syncs.
@@ -215,7 +258,7 @@ fn open_cache(
 ) -> mogh_error::anyhow::Result<gix::Repository> {
   let open = |dir: &Path| {
     gix::open_opts(dir, gix::open::Options::isolated())
-      .context("Failed to open the repository cache")
+      .gix_context("Failed to open the repository cache")
   };
   if cache_dir.join("HEAD").exists() {
     return open(cache_dir);
@@ -225,15 +268,12 @@ fn open_cache(
       .context("Failed to create the repository cache directory")?;
   }
   gix::init_bare(cache_dir)
-    .context("Failed to initialize the repository cache")?;
+    .gix_context("Failed to initialize the repository cache")?;
   open(cache_dir)
 }
 
 /// The credentials callback: answer every `Get` with the token as
 /// the basic-auth password (any username works for forge tokens).
-// The Err variant's size is gix's: the connection API requires
-// this exact `protocol::Result` signature.
-#[allow(clippy::result_large_err)]
 fn credentials(
   token: Option<SecretString>,
 ) -> impl FnMut(
@@ -265,10 +305,10 @@ fn ls_remote_blocking(
   let repo = open_cache(cache_dir)?;
   let remote = repo
     .remote_at(endpoint)
-    .context("Invalid git endpoint URL")?;
+    .gix_context("Invalid git endpoint URL")?;
   let connection = remote
     .connect(gix::remote::Direction::Fetch)
-    .context("Failed to connect to the git remote")?
+    .gix_context("Failed to connect to the git remote")?
     .with_credentials(credentials(token));
   let (ref_map, _) = connection
     .ref_map(
@@ -279,7 +319,7 @@ fn ls_remote_blocking(
         ..Default::default()
       },
     )
-    .context("Failed to list the git remote's refs")?;
+    .gix_context("Failed to list the git remote's refs")?;
   Ok(
     ref_map
       .remote_refs
@@ -341,27 +381,27 @@ fn fetch_blocking(
   }
   let remote = repo
     .remote_at(endpoint)
-    .context("Invalid git endpoint URL")?
+    .gix_context("Invalid git endpoint URL")?
     .with_fetch_tags(gix::remote::fetch::Tags::None)
     .with_refspecs(
       specs.iter().map(String::as_str),
       gix::remote::Direction::Fetch,
     )
-    .context("Invalid git refspec")?;
+    .gix_context("Invalid git refspec")?;
   let connection = remote
     .connect(gix::remote::Direction::Fetch)
-    .context("Failed to connect to the git remote")?
+    .gix_context("Failed to connect to the git remote")?
     .with_credentials(credentials(token));
   let outcome = connection
     .prepare_fetch(gix::progress::Discard, Default::default())
-    .context("Failed to negotiate the git fetch")?
+    .gix_context("Failed to negotiate the git fetch")?
     // History is never read: one commit per ref suffices, and
     // keeps the cache small for large repositories.
     .with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(
       1.try_into().expect("nonzero"),
     ))
     .receive(gix::progress::Discard, interrupt)
-    .context("Failed to fetch from the git remote")?;
+    .gix_context("Failed to fetch from the git remote")?;
 
   // Resolve each requested ref against the handshake's ref
   // listing (peeled ids so annotated tags resolve to commits).
@@ -403,20 +443,21 @@ fn tree_blocking(
 ) -> mogh_error::anyhow::Result<Vec<GitFile>> {
   let repo = open_cache(cache_dir)?;
   let id = gix::ObjectId::from_hex(commit.as_bytes())
-    .context("Invalid commit id")?;
+    .gix_context("Invalid commit id")?;
   let commit = repo
     .find_object(id)
-    .context("Synced commit missing from the repository cache")?
+    .gix_context("Synced commit missing from the repository cache")?
     .peel_to_kind(gix::object::Kind::Commit)
-    .context("Synced ref does not point at a commit")?
+    .gix_context("Synced ref does not point at a commit")?
     .into_commit();
-  let mut tree =
-    commit.tree().context("Failed to read the commit tree")?;
+  let mut tree = commit
+    .tree()
+    .gix_context("Failed to read the commit tree")?;
   let subpath = subpath.trim_matches('/');
   if !subpath.is_empty() {
     let entry = tree
       .peel_to_entry_by_path(subpath)
-      .context("Failed to look up the subpath")?
+      .gix_context("Failed to look up the subpath")?
       .with_context(|| {
         format!("The repository has no '{subpath}' at the synced ref")
       })?;
@@ -449,7 +490,7 @@ fn tree_blocking(
       EntryKind::Tree => {
         tree = entry
           .object()
-          .context("Failed to read the subpath object")?
+          .gix_context("Failed to read the subpath object")?
           .try_into_tree()
           .map_err(|_| {
             anyhow!("The subpath '{subpath}' is not a folder")
@@ -469,7 +510,7 @@ fn walk_tree(
   files: &mut Vec<GitFile>,
 ) -> mogh_error::anyhow::Result<()> {
   for entry in tree.iter() {
-    let entry = entry.context("Failed to read a tree entry")?;
+    let entry = entry.gix_context("Failed to read a tree entry")?;
     let Ok(name) = std::str::from_utf8(entry.filename()) else {
       warn!(
         "Skipping git entry with non UTF-8 name under '{prefix}'"
@@ -499,7 +540,7 @@ fn walk_tree(
       EntryKind::Tree => {
         let subtree = repo
           .find_object(entry.oid())
-          .context("Failed to read a subtree")?
+          .gix_context("Failed to read a subtree")?
           .try_into_tree()
           .map_err(|_| anyhow!("Tree entry is not a tree"))?;
         walk_tree(repo, &subtree, path, files)?;
@@ -531,19 +572,19 @@ fn blob_blocking(
 ) -> mogh_error::anyhow::Result<Option<String>> {
   let repo = open_cache(cache_dir)?;
   let id = gix::ObjectId::from_hex(oid.as_bytes())
-    .context("Invalid blob id")?;
+    .gix_context("Invalid blob id")?;
   // Size from the object header, so an oversized blob is skipped
   // without decompressing it into memory first.
   let header = repo
     .find_header(id)
-    .context("Blob missing from the repository cache")?;
+    .gix_context("Blob missing from the repository cache")?;
   if header.size() > MAX_BLOB_BYTES {
     warn!("Skipping git blob {oid}: exceeds {MAX_BLOB_BYTES} bytes");
     return Ok(None);
   }
   let data = repo
     .find_object(id)
-    .context("Blob missing from the repository cache")?
+    .gix_context("Blob missing from the repository cache")?
     .detach()
     .data;
   Ok(String::from_utf8(data).ok())
@@ -704,6 +745,54 @@ mod tests {
       Some("A=3\n")
     );
 
+    let _ = std::fs::remove_dir_all(&base);
+  }
+
+  /// gix 0.88 appends each frame's call site (a cargo registry
+  /// path) to its plain Display: rendered errors must keep the
+  /// message and the full cause chain but no location.
+  #[tokio::test]
+  async fn gix_errors_render_without_locations() {
+    let base = std::env::temp_dir()
+      .join(format!("cicada-git-errors-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let git = Git::new(
+      base.join("no-such-remote").to_str().unwrap(),
+      None,
+      base.join("cache"),
+    );
+    let bad_id = format!(
+      "{:#}",
+      git.tree("zz".into(), String::new()).await.unwrap_err()
+    );
+    assert!(bad_id.starts_with("Invalid commit id: "), "{bad_id}");
+    let connect = format!("{:#}", git.ls_remote().await.unwrap_err());
+    assert!(
+      connect.starts_with("Failed to connect to the git remote: "),
+      "{connect}"
+    );
+    // A transport error: the io::Error and its payload must not
+    // both be rendered.
+    let http =
+      Git::new("http://127.0.0.1:1/x.git", None, base.join("http"));
+    let refused =
+      format!("{:#}", http.ls_remote().await.unwrap_err());
+    assert!(
+      refused.starts_with("Failed to list the git remote's refs: ")
+        && refused.contains("Connection refused"),
+      "{refused}"
+    );
+    let segments = refused.split(": ").collect::<Vec<_>>();
+    for (i, segment) in segments.iter().enumerate() {
+      assert!(
+        !segments[i + 1..].contains(segment),
+        "segment {segment:?} repeats in {refused}"
+      );
+    }
+    for text in [&bad_id, &connect, &refused] {
+      assert!(!text.contains(", at "), "{text}");
+      assert!(!text.contains(".rs:"), "{text}");
+    }
     let _ = std::fs::remove_dir_all(&base);
   }
 }

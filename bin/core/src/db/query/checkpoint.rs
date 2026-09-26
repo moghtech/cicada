@@ -193,24 +193,42 @@ pub async fn update_checkpoint(
     .status_code(StatusCode::NOT_FOUND)?
 }
 
+/// Writes a re-wrapped checkpoint envelope
+/// (UpdateCheckpointEncryptionKey / RotateCheckpointEnvelopeKey),
+/// compare-and-swap on the envelope it replaces like
+/// [update_checkpoint_data_if]: lands only while the row still
+/// holds the wrapped DEK `expected_data_key` the caller read and
+/// re-wrapped outside any transaction. A checkpoint moved onto
+/// another key in between (a key rotation, or a concurrent call)
+/// is a conflict (409, retry): written anyway, it would be put
+/// back under the key the other write moved it off, which may be
+/// deleted next.
 pub async fn update_checkpoint_data(
   id: CheckpointId,
   encryption_key: EncryptionKeyId,
   data: EncryptedData,
+  expected_data_key: &str,
 ) -> mogh_error::Result<CheckpointRecord> {
-  encrypted_data_update(
+  let row = encrypted_data_update(
     "checkpoints",
     id_uuid(&encryption_key)?,
     data,
   )
-  .fetch_updated(id_uuid(&id)?, pool())
+  .fetch_updated_if(
+    id_uuid(&id)?,
+    "data_key",
+    expected_data_key.to_string(),
+    pool(),
+  )
   .await
-  .context("Failed to update Checkpoint on database")?
-  .as_ref()
-  .map(checkpoint_record)
-  .context(
-    "Failed to update Checkpoint on database: No update result",
-  )?
+  .context("Failed to update Checkpoint on database")?;
+  match row {
+    Some(row) => checkpoint_record(&row),
+    None => Err(
+      anyhow!("Checkpoint changed concurrently, retry")
+        .status_code(StatusCode::CONFLICT),
+    ),
+  }
 }
 
 /// [update_checkpoint_data] guarded on the envelope it replaces

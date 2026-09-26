@@ -125,7 +125,7 @@ async fn replace_filesystems(
   }
   sqlx::query(
     "INSERT INTO policy_filesystems (policy_id, filesystem_id)
-     SELECT $1, unnest($2::uuid[])",
+     SELECT DISTINCT $1::uuid, unnest($2::uuid[])",
   )
   .bind(policy_id)
   .bind(filesystem_ids)
@@ -152,7 +152,7 @@ async fn replace_environments(
   }
   sqlx::query(
     "INSERT INTO policy_environments (policy_id, environment_id)
-     SELECT $1, unnest($2::uuid[])",
+     SELECT DISTINCT $1::uuid, unnest($2::uuid[])",
   )
   .bind(policy_id)
   .bind(environment_ids)
@@ -265,6 +265,8 @@ pub async fn list_policies_for_client(
   hydrate_policies(&mut conn, rows).await
 }
 
+/// The policy with the id or name; the id match wins over a name
+/// spelling another policy's id.
 pub async fn get_policy(
   id_or_name: String,
 ) -> mogh_error::Result<PolicyRecord> {
@@ -272,15 +274,18 @@ pub async fn get_policy(
     .acquire()
     .await
     .context("Failed to acquire database connection")?;
-  let row =
-    sqlx::query("SELECT * FROM policies WHERE id = $1 OR name = $2")
-      .bind(maybe_id::<PolicyId>(&id_or_name))
-      .bind(&id_or_name)
-      .fetch_optional(&mut *conn)
-      .await
-      .context("Failed to query database")?
-      .context("Failed to find Policy with given parameters.")
-      .status_code(StatusCode::NOT_FOUND)?;
+  let row = sqlx::query(
+    "SELECT * FROM policies WHERE id = $1 OR name = $2
+       ORDER BY (id = $1) IS TRUE DESC
+       LIMIT 1",
+  )
+  .bind(maybe_id::<PolicyId>(&id_or_name))
+  .bind(&id_or_name)
+  .fetch_optional(&mut *conn)
+  .await
+  .context("Failed to query database")?
+  .context("Failed to find Policy with given parameters.")
+  .status_code(StatusCode::NOT_FOUND)?;
   hydrate_policies(&mut conn, vec![row])
     .await?
     .pop()

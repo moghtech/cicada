@@ -181,19 +181,24 @@ impl Resolve<WriteArgs> for UpdateUser {
       }
     }
     // What a workload user can do is defined by its rule alone,
-    // applied again on every token exchange: an edit here would
-    // silently last until the next one. The super admin flag is
-    // never a workload's. Disabling it, renaming it and its ip
-    // whitelist stay the admin's.
+    // applied again on every token exchange and whenever the rule
+    // is saved: an edit here would silently last until the next
+    // one. That includes `enabled`, the state of the rule and its
+    // issuer (disable the rule to stop its workloads): a user
+    // disabled here would be enabled again by the next save of any
+    // rule of its issuer. The super admin flag is never a
+    // workload's. Renaming it and its ip whitelist stay the
+    // admin's.
     if target.workload.is_some()
-      && (self.groups.is_some()
+      && (self.enabled.is_some()
+        || self.groups.is_some()
         || self.admin.is_some()
         || self.super_admin.is_some())
     {
       return Err(
         anyhow!(
-          "The groups and admin flag of a workload user are set by \
-          its trusted issuer rule"
+          "The groups, admin flag and enabled state of a workload \
+          user are set by its trusted issuer rule"
         )
         .status_code(StatusCode::BAD_REQUEST),
       );

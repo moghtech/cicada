@@ -282,6 +282,7 @@ pub(super) async fn filesystem_providers_suite() {
       token_path: None,
     },
     fp::UpdateCredential::Keep,
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -300,6 +301,7 @@ pub(super) async fn filesystem_providers_suite() {
       token_path: None,
     },
     fp::UpdateCredential::Keep,
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -358,6 +360,7 @@ pub(super) async fn filesystem_providers_suite() {
       key_id.clone(),
       encrypted_data("fp"),
     ),
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -384,6 +387,7 @@ pub(super) async fn filesystem_providers_suite() {
       token_path: None,
     },
     fp::UpdateCredential::Clear,
+    |_| Ok(()),
   )
   .await
   .unwrap();
@@ -598,9 +602,8 @@ pub(super) async fn filesystem_providers_suite() {
     CreateFilesystemProvider, UpdateFilesystemProvider,
   };
   use mogh_resolver::Resolve as _;
-  let args = write_args(
-    user_client("fp-endpoint-admin", true, Vec::new()).await,
-  );
+  let args =
+    write_args(super_admin_client("fp-endpoint-admin").await);
   let refused = CreateFilesystemProvider {
     name: String::from("host-userinfo"),
     kind: Some(FilesystemProviderKind::Git),
@@ -698,11 +701,17 @@ pub(super) async fn filesystem_providers_suite() {
   .unwrap();
   assert_eq!(renamed.name, "fp-resync-renamed");
   assert!(last_sync().await.is_none(), "a rename does not sync");
-  // A new endpoint does.
-  update(None, Some("https://resync-2.example.com"), None, None)
-    .resolve(&args)
-    .await
-    .unwrap();
+  // A new endpoint does (with the token file re-sent: the endpoint
+  // re-entry rule).
+  update(
+    None,
+    Some("https://resync-2.example.com"),
+    Some("/var/lib/cicada/resync-token"),
+    None,
+  )
+  .resolve(&args)
+  .await
+  .unwrap();
   let after_endpoint = last_sync().await;
   assert!(after_endpoint.is_some(), "a new endpoint syncs");
   // So does a new token file...
@@ -804,15 +813,27 @@ pub(super) async fn managed_archive_purge_suite() {
 
   // The conversion's reconcile archives them (query layer, as the
   // reconciler writes underneath the guard).
-  query::node::delete_node(NodeId(folder.id.0.clone()), None)
-    .await
-    .unwrap();
-  query::node::delete_node(NodeId(stray.id.0.clone()), None)
-    .await
-    .unwrap();
-  query::node::delete_node(NodeId(stray2.id.0.clone()), None)
-    .await
-    .unwrap();
+  query::node::delete_node(
+    NodeId(folder.id.0.clone()),
+    &folder.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
+  query::node::delete_node(
+    NodeId(stray.id.0.clone()),
+    &stray.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
+  query::node::delete_node(
+    NodeId(stray2.id.0.clone()),
+    &stray2.filesystem,
+    None,
+  )
+  .await
+  .unwrap();
 
   // Convert to a provider source: the filesystem is now managed.
   let provider = fp::create_filesystem_provider(
