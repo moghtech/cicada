@@ -44,7 +44,8 @@ pub struct SecretProviderRecord {
   /// For Vault providers (optional):
   /// The AppRole role id. When set, the provider logs in through
   /// `auth/approle/login` instead of using a static token, and
-  /// `token_path` holds the secret id.
+  /// the credential (inline, or the file at `token_path`) holds
+  /// the secret id.
   /// For Barbican providers:
   /// The Keystone application credential id (UUID).
   pub credential_id: Option<String>,
@@ -61,10 +62,12 @@ pub struct SecretProviderRecord {
   /// `credential_id` is set.
   /// For Barbican providers, path to a file on the Core host
   /// containing the application credential secret.
-  /// Null when an inline credential is stored instead.
+  /// Null when an inline credential is stored instead. Only a
+  /// super admin sets it.
   pub token_path: Option<String>,
   /// How long fetched values are served from the Core memory
-  /// cache before being fetched again, in seconds.
+  /// cache before being fetched again, in seconds. At most
+  /// `9223372036854775807` (the largest signed 64 bit integer).
   pub cache_ttl_secs: U64,
   /// When the secret provider was archived (moved to the archive
   /// by a delete), as ISO8601 timestamp. Null for active

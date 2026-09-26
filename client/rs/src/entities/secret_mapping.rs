@@ -43,7 +43,8 @@ pub struct SecretMappingRecord {
   pub provider: SecretProviderId,
   /// The mapping's place in the environment's fallback chain:
   /// local secrets first, then mappings by ascending position
-  /// (creation order breaks ties), first match wins.
+  /// (creation order breaks ties), first match wins. At most
+  /// `9223372036854775807` (the largest signed 64 bit integer).
   #[serde(default)]
   pub position: U64,
   /// How variable names map onto the remote store.

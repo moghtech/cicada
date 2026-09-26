@@ -34,7 +34,9 @@ pub fn create_filesystem_provider() {}
 /// Point filesystems at its repositories afterwards with
 /// [crate::api::write::CreateFilesystem] /
 /// [crate::api::write::UpdateFilesystem] `source`.
-/// Admin only. Response: [CreateFilesystemProviderResponse].
+/// Admin only; the fields naming a path on the Core host
+/// (`token_path`, an endpoint that is not an https URL) take a
+/// super admin. Response: [CreateFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -55,11 +57,17 @@ pub struct CreateFilesystemProvider {
   /// endpoint is served on to every client that can read a
   /// filesystem sourced from the provider (as its `link`). Put
   /// the token in `credential` / `token_path` instead.
+  ///
+  /// An endpoint that is not an https URL (a local path or a
+  /// `file://` URL, which git clones straight off the Core host)
+  /// is super admin only (403 for other admins): it names a
+  /// location on the Core host.
   pub endpoint: String,
   /// Seconds between automatic syncs of the filesystems sourced
   /// from this provider; `0` syncs only on
   /// [RefreshFilesystemProvider] /
   /// [crate::api::write::RefreshFilesystem]. Default: `300`.
+  /// At most `3153600000` (100 years), else 400.
   pub poll_interval_secs: Option<U64>,
   /// The https token, stored on the database encrypted under
   /// `encryption_key`. Write-only: never returned by reads. At
@@ -72,6 +80,12 @@ pub struct CreateFilesystemProvider {
   /// Path to a file on the Core host holding the https token,
   /// read on use (so the file can be rotated externally). At most
   /// one of `credential` / `token_path`.
+  ///
+  /// Super admin only (403 for other admins): Core reads the file
+  /// and sends its contents to `endpoint` (as the git basic auth
+  /// password), so the path could otherwise pass on any file Core
+  /// can read, such as its own JWT secret, database password or
+  /// Disk key files.
   pub token_path: Option<String>,
 }
 
@@ -97,7 +111,23 @@ pub fn update_filesystem_provider() {}
 /// Update a filesystem provider. Fields left null are unchanged.
 /// Changes affecting how the repositories are reached (endpoint,
 /// credential) trigger an immediate sync of the sourced
-/// filesystems. Admin only.
+/// filesystems. Admin only; setting or changing a field that
+/// names a path on the Core host (`token_path`, an endpoint that
+/// is not an https URL) takes a super admin, clearing one does
+/// not.
+///
+/// Changing `endpoint` on a provider holding a credential needs
+/// it again in the same request, since the stored one is never
+/// sent to a new endpoint (it could otherwise be pointed at a
+/// server that collects it): a non-empty `credential`, or from a
+/// super admin `token_path`, even unchanged, or dropping it with
+/// `clear_credential: true` (nothing stored then reaches the new
+/// endpoint). Otherwise the update is refused (400). A plain admin
+/// cannot send a path (the stored one sent back is no change, but
+/// does not count), so re-enters the token inline. Sending the
+/// stored endpoint back is no change and needs nothing. A provider
+/// holding no credential (public repositories) changes its
+/// endpoint freely.
 /// Response: [UpdateFilesystemProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -114,10 +144,20 @@ pub struct UpdateFilesystemProvider {
   /// Update the base URL. Cleartext `http://` and URL userinfo
   /// (`https://<token>@github.com`) are refused with 400, like at
   /// create: the token belongs in `credential` / `token_path`.
+  /// An endpoint that is not an https URL (a local path or a
+  /// `file://` URL) is super admin only (403), like at create.
+  ///
+  /// A new value (compared trimmed, without a trailing `/`; the
+  /// stored value sent back is no change) on a provider holding a
+  /// credential needs `credential`, from a super admin
+  /// `token_path` (even unchanged), or `clear_credential: true` in
+  /// the same request, else 400: the stored credential is never
+  /// sent to a new endpoint.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
   /// Update the automatic sync interval, in seconds
-  /// (`0` = manual Refresh only).
+  /// (`0` = manual Refresh only). At most `3153600000`
+  /// (100 years), else 400.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub poll_interval_secs: Option<U64>,
   /// Store an inline https token on the database (encrypted under
@@ -134,11 +174,15 @@ pub struct UpdateFilesystemProvider {
   pub encryption_key: Option<EncryptionKeyId>,
   /// Update the path to the token file on the Core host,
   /// switching the provider off (and clearing) any stored inline
-  /// credential. Cannot be combined with `credential`.
+  /// credential. Cannot be combined with `credential`. Super
+  /// admin only (403 for other admins), like at create.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
   /// Clear the credential entirely (public repositories): drops
-  /// any stored inline credential and `token_path`.
+  /// any stored inline credential and `token_path` (any admin).
+  /// Accepted alongside a new `endpoint` in place of the
+  /// credential, since nothing stored is left to reach it. Cannot
+  /// be combined with `credential` / `token_path` (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub clear_credential: Option<bool>,
 }

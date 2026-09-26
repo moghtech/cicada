@@ -39,7 +39,8 @@ pub struct CreateEnvironment {
   /// / `..`, no `/` or NUL, and none of `+ , & | ; ? =` or a line
   /// break: the separators of the environment lists and specs of
   /// mount specs (`env=`), `CICADA_ENVIRONMENTS` and
-  /// `cicada://…?env=` paths, which have no escape (400).
+  /// `cicada://…?env=` paths, which have no escape (400). At most
+  /// 255 bytes (400).
   pub name: String,
   /// The parent environment (id or path). The new environment
   /// inherits it, and lives at `<parent path>/<name>`. Omitted: a

@@ -38,7 +38,7 @@ pub struct CreateSecret {
   /// `export ` (400). No `:` either: it separates the name from the
   /// missing value behaviour in interpolation references
   /// (`[[NAME:-default]]`), so such a secret could never be
-  /// interpolated (400).
+  /// interpolated (400). At most 1024 bytes (400).
   pub name: String,
   /// The environment the secret belongs to, by id (the
   /// environment name is not accepted here). A secret name must
@@ -88,7 +88,8 @@ pub struct UpdateSecret {
   /// file syntax: not empty, no `=` or line breaks, and not
   /// starting with `#` or `export ` (400). No `:` either: it
   /// separates the name from the missing value behaviour in
-  /// interpolation references (`[[NAME:-default]]`) (400).
+  /// interpolation references (`[[NAME:-default]]`) (400). At
+  /// most 1024 bytes (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Move the secret into this environment, by id (the
@@ -165,8 +166,9 @@ pub fn update_environment_env_file() {}
 /// Each `NAME=value` line is one secret; `#` comment lines directly
 /// above it are its description (one comment line per description
 /// line, reset by blank lines). Secrets new to the environment are
-/// created, existing ones only written — and audited — when their
-/// value or description actually changed. Secrets missing from the
+/// created, held to the [CreateSecret] name rule (400), existing
+/// ones only written — and audited — when their value or
+/// description actually changed. Secrets missing from the
 /// file are left alone unless `delete_unlisted` is set, which
 /// deletes them with the usual archive-before-delete semantics.
 #[typeshare]
@@ -218,7 +220,10 @@ pub struct UpdateEnvironmentEnvFileResponse {
 )]
 pub fn rotate_secret_envelope_key() {}
 
-/// Rotate a secret's envelope encryption key. Response: [RotateSecretEnvelopeKeyResponse].
+/// Rotate a secret's envelope encryption key. Compare-and-swap on
+/// the envelope it read: a value write (or re-key) committed in
+/// between makes this fail with 409 rather than reverting it; retry.
+/// Response: [RotateSecretEnvelopeKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -88,4 +88,7 @@ pub struct AccessCounts {
   pub enabled_policies: u32,
   /// Api keys across all users.
   pub api_keys: u32,
+  /// Signing keys across all users.
+  #[serde(default)]
+  pub signing_keys: u32,
 }

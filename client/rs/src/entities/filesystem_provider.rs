@@ -43,7 +43,8 @@ pub struct FilesystemProviderRecord {
   /// eg. `https://github.com`.
   pub endpoint: String,
   /// Seconds between automatic syncs of the filesystems sourced
-  /// from this provider. 0 = manual Refresh only.
+  /// from this provider. 0 = manual Refresh only. At most
+  /// `3153600000` (100 years).
   pub poll_interval_secs: U64,
   /// Whether an inline credential is stored (encrypted) on the
   /// database. The credential itself is write-only and never
@@ -56,7 +57,8 @@ pub struct FilesystemProviderRecord {
   pub encryption_key: Option<EncryptionKeyId>,
   /// Path to a file on the Core host containing the https token,
   /// read on use so it can be rotated externally. Null when an
-  /// inline credential is stored (or none is needed).
+  /// inline credential is stored (or none is needed). Only a super
+  /// admin sets it.
   pub token_path: Option<String>,
   /// When the provider's sourced filesystems last synced, as
   /// ISO8601 timestamp. Drives the automatic sync schedule;

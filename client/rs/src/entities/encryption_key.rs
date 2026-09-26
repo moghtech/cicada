@@ -29,7 +29,8 @@ pub struct EncryptionKeyEntity {
   /// - External
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
-  /// Path to the key file on the Core host's local disk.
+  /// Path to the key file on the Core host's local disk. Only a
+  /// super admin sets it.
   pub path: Option<String>,
   /// For External keys:
   /// The key provider holding the connection and credential the
@@ -120,7 +121,8 @@ pub struct EncryptionKeyRecord {
   /// - External
   pub kind: EncryptionKeyKind,
   /// For Disk keys:
-  /// Path to the key file on the Core host's local disk.
+  /// Path to the key file on the Core host's local disk. Only a
+  /// super admin sets it.
   pub path: Option<String>,
   /// For Database keys (unsafe),
   /// store the base64url encoded key.

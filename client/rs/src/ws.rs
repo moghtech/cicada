@@ -213,10 +213,12 @@ impl CicadaClient {
     ))
   }
 
-  /// The signed upgrade request for `GET /ws`.
+  /// The signed upgrade request for `GET /ws`, which has no body:
+  /// the signature covers the empty one.
   fn ws_request(&self) -> anyhow::Result<http::Request<()>> {
     let url = ws_url(&self.address)?;
-    let (timestamp, signature) = self.sign(&Method::GET, "/ws")?;
+    let (timestamp, signature) =
+      self.sign(&Method::GET, "/ws", &[])?;
     let mut request = url
       .into_client_request()
       .context("Invalid Core websocket url")?;
@@ -647,6 +649,75 @@ fn insecure_connector() -> tokio_tungstenite::Connector {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  use mogh_pki::{
+    EncodedKeyPair, Pkcs8PrivateKey, PkiKind,
+    one_way::OneWayNoiseHandshake,
+  };
+
+  fn device_client_builder<'a>(
+    device: &'a EncodedKeyPair,
+    core: &'a EncodedKeyPair,
+  ) -> crate::CicadaClientBuilder<'a> {
+    CicadaClient::builder(
+      "http://localhost:9120",
+      crate::entities::ClientType::Device,
+      &device.private,
+    )
+    .core_public_key(&core.public)
+  }
+
+  /// The upgrade request carries the signature headers over
+  /// `GET /ws` with the empty body (the upgrade has none), as
+  /// mogh_auth_server verifies it.
+  #[cfg(feature = "blocking")]
+  #[test]
+  fn ws_request_signs_the_empty_body() {
+    let device = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+    let core = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+    let client =
+      device_client_builder(&device, &core).build().unwrap();
+    assert_ws_request_signs_the_empty_body(&client, &device, &core);
+  }
+
+  /// The same check against the async client (`build` is async
+  /// without the `blocking` feature).
+  #[cfg(not(feature = "blocking"))]
+  #[tokio::test]
+  async fn ws_request_signs_the_empty_body() {
+    let device = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+    let core = EncodedKeyPair::generate(PkiKind::OneWay).unwrap();
+    let client =
+      device_client_builder(&device, &core).build().await.unwrap();
+    assert_ws_request_signs_the_empty_body(&client, &device, &core);
+  }
+
+  fn assert_ws_request_signs_the_empty_body(
+    client: &CicadaClient,
+    device: &EncodedKeyPair,
+    core: &EncodedKeyPair,
+  ) {
+    let request = client.ws_request().unwrap();
+    assert_eq!(request.uri().path(), "/ws");
+    let header = |name: &str| {
+      request.headers().get(name).unwrap().to_str().unwrap()
+    };
+    assert_eq!(header(API_TYPE_HEADER), "Device");
+    let timestamp: i64 =
+      header(API_TIMESTAMP_HEADER).parse().unwrap();
+    let prologue = mogh_auth_client::signature::pki_auth_prologue(
+      "GET", "/ws", timestamp, b"",
+    );
+    let signer = OneWayNoiseHandshake::new_responder(
+      &Pkcs8PrivateKey::maybe_raw_bytes(core.private.as_str())
+        .unwrap(),
+      prologue.as_bytes(),
+    )
+    .unwrap()
+    .validate_signature(header(API_SIGNATURE_HEADER))
+    .unwrap();
+    assert_eq!(signer.as_str(), device.public.as_str());
+  }
 
   #[test]
   fn ws_url_derives_scheme_and_path() {

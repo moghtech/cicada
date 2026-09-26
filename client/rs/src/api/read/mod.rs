@@ -27,6 +27,7 @@ mod search;
 mod secret;
 mod secret_mapping;
 mod secret_provider;
+mod signing_key;
 mod trusted_issuer;
 mod user;
 
@@ -52,6 +53,7 @@ pub use search::*;
 pub use secret::*;
 pub use secret_mapping::*;
 pub use secret_provider::*;
+pub use signing_key::*;
 pub use trusted_issuer::*;
 pub use user::*;
 

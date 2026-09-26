@@ -100,10 +100,13 @@ pub struct UpdateUser {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub username: Option<String>,
   /// Whether user is enabled. Disabling the last enabled super
-  /// admin is refused (409 Conflict).
+  /// admin is refused (409 Conflict). Refused for a workload user
+  /// (400 Bad Request): its rule sets it, see
+  /// [UserWorkload](crate::entities::user::UserWorkload).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub enabled: Option<bool>,
-  /// The groups to assign to user
+  /// The groups to assign to user. Refused for a workload user
+  /// (400 Bad Request), like `admin` and `super_admin`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
   /// User has full API access as an administrator.

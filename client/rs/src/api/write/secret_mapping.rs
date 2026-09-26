@@ -51,6 +51,8 @@ pub struct CreateSecretMapping {
   /// The mapping's place in the environment's fallback chain:
   /// local secrets first, then mappings by ascending position
   /// (creation order breaks ties), first match wins. Default: `0`.
+  /// At most `9223372036854775807` (the largest signed 64 bit
+  /// integer), else 400.
   pub position: Option<U64>,
   /// How variable names map onto the remote store.
   /// Default: `Map`.
@@ -108,7 +110,8 @@ pub struct UpdateSecretMapping {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<SecretProviderId>,
   /// Update the mapping's place in the environment's fallback
-  /// chain.
+  /// chain. At most `9223372036854775807` (the largest signed 64
+  /// bit integer), else 400.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub position: Option<U64>,
   /// Update how variable names map onto the remote store.

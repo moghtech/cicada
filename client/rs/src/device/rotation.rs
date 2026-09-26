@@ -20,8 +20,10 @@
 //!    authenticate. If Core does not accept it, the candidate is
 //!    dropped and the current key stays in use.
 //! 4. The candidate is committed: the previous key is kept at
-//!    `<key>.old`, the candidate renamed over the live path, and
-//!    every request from here on signs with the new key.
+//!    `<key>.old`, the candidate written over the live key file (an
+//!    atomic replace, or in place where the file can't be replaced,
+//!    like a single file bind mount), and every request from here on
+//!    signs with the new key.
 //! 5. Every other key of the device is retired on Core, the
 //!    previous one and any added meanwhile, in one transaction:
 //!    `RetireOtherDevicePublicKeys` keeps only the key its request is
@@ -58,7 +60,7 @@ use std::{
 };
 
 use mogh_error::anyhow::{self, Context as _, anyhow};
-use mogh_pki::PkiKind;
+use mogh_pki::{EncodedKeyPair, PkiKind, RotatableKeyPair};
 use tokio::sync::Notify;
 use tracing::{debug, error, info, instrument, warn};
 
@@ -285,13 +287,8 @@ impl Device {
     let client = self.client()?;
 
     // Step 5 / 6 of a rotation that committed but did not finish.
-    if let Some(retired) = keys.retired(PkiKind::OneWay)? {
-      if retired.public == keys.load().public {
-        // Interrupted between keeping the previous key and moving the
-        // candidate into place: nothing was switched, so there is
-        // nothing to retire and the candidate resumes below.
-        keys.finish_rotation()?;
-      } else {
+    match keys.retired(PkiKind::OneWay)? {
+      Some(retired) => {
         if self.shutting_down("retiring the previous key") {
           return Ok(());
         }
@@ -306,14 +303,29 @@ impl Device {
           return Ok(());
         }
       }
+      // No retired key, but a `<key>.old` may still be there holding
+      // the key in use (mogh_pki never reports that one as retired):
+      // a commit interrupted between keeping the previous key and
+      // switching to the candidate. Nothing was switched, so there
+      // is nothing to retire. Settled here (a no-op without one), so
+      // `resume` doesn't take it for a pending rotation: removed
+      // while the live key file holds that key too, otherwise kept
+      // (mogh_pki 2.0.2), as it may be the only copy on disk of the
+      // key in use (a switch whose in-place write failed midway).
+      // Kept, the rotation stays pending and resumes below, and its
+      // commit writes the live key file again. The rotation lock
+      // above keeps any commit from writing a real `.old` meanwhile.
+      None => keys.finish_rotation()?,
     }
     if resume && !keys.rotation_pending() {
       return Ok(());
     }
 
-    // Step 1 (or the candidate a previous run generated: `.old` is
-    // settled above, so a pending rotation means `.next`).
-    let resuming = keys.rotation_pending();
+    // Step 1, or the candidate a previous run generated. Pending
+    // may also mean a kept `.old` (above) without one: then the
+    // candidate is new, and never probed before it is registered
+    // (a refused probe counts against Core's auth rate limiter).
+    let resuming = candidate_waiting(keys);
     let rotation = keys.begin_rotation(PkiKind::OneWay)?;
     let candidate = rotation.candidate().clone();
     let previous = rotation.previous();
@@ -378,6 +390,18 @@ impl Device {
     );
     Ok(())
   }
+}
+
+/// Whether a candidate of an earlier run waits at `<key>.next`, for
+/// [RotatableKeyPair::begin_rotation] to resume. One holding the
+/// live key (left by a commit which switched to it) or unreadable
+/// is none: begin_rotation replaces it with a new candidate.
+fn candidate_waiting(keys: &RotatableKeyPair) -> bool {
+  keys.path().is_some_and(|path| {
+    let next = format!("{}.next", path.display());
+    EncodedKeyPair::from_file(PkiKind::OneWay, next)
+      .is_ok_and(|candidate| candidate.public != keys.load().public)
+  })
 }
 
 /// What the step 3 probe of a registered candidate decides.
@@ -635,6 +659,35 @@ mod tests {
     assert!(!sibling(&key, ".old").exists());
     assert!(!device.keys.rotation_pending());
     assert_eq!(std::fs::read(&key).unwrap(), live);
+  }
+
+  /// A commit whose switch failed midway (an in-place write of a
+  /// bind mounted key file) leaves the live file without the key in
+  /// use, and `<key>.old` as its only copy on disk: resuming must
+  /// keep it (mogh_pki 2.0.2), and take a new candidate through
+  /// registration rather than probe it (no Core needed to see both).
+  #[test]
+  fn the_only_copy_of_the_key_in_use_is_kept() {
+    let key = temp_key_path("rotation-only-copy");
+    let device = device(
+      &unreachable_core(),
+      format!("file:{}", key.display()),
+      None,
+    );
+    let in_use = std::fs::read(&key).unwrap();
+    let old = sibling(&key, ".old");
+    std::fs::copy(&key, &old).unwrap();
+    std::fs::write(&key, "partially written").unwrap();
+    assert!(!candidate_waiting(&device.keys));
+    let err = format!(
+      "{:#}",
+      device.rotate_resuming("test", true).unwrap_err()
+    );
+    assert!(err.contains("register the new public key"), "{err}");
+    assert_eq!(std::fs::read(&old).unwrap(), in_use);
+    assert!(device.keys.rotation_pending());
+    // The candidate generated meanwhile resumes next time.
+    assert!(candidate_waiting(&device.keys));
   }
 
   /// A committed rotation whose previous key is not retired yet:

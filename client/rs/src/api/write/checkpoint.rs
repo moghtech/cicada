@@ -62,7 +62,10 @@ pub type UpdateCheckpointResponse = CheckpointEntity;
 )]
 pub fn update_checkpoint_encryption_key() {}
 
-/// Update a checkpoint's encryption key. Response: [UpdateCheckpointEncryptionKeyResponse].
+/// Update a checkpoint's encryption key. Compare-and-swap on the
+/// envelope it read: a rotation committed in between makes this fail
+/// with 409 rather than reverting it; retry.
+/// Response: [UpdateCheckpointEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -95,7 +98,10 @@ pub type UpdateCheckpointEncryptionKeyResponse = CheckpointEntity;
 )]
 pub fn rotate_checkpoint_envelope_key() {}
 
-/// Rotate a checkpoint's envelope encryption key. Response: [RotateCheckpointEnvelopeKeyResponse].
+/// Rotate a checkpoint's envelope encryption key. Compare-and-swap
+/// on the envelope it read: a rotation committed in between (eg. a
+/// key-wide one) makes this fail with 409 rather than reverting it;
+/// retry. Response: [RotateCheckpointEnvelopeKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

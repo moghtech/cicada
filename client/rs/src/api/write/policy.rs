@@ -41,13 +41,19 @@ pub struct CreatePolicy {
   pub enabled: bool,
   /// The groups to which this policy applies.
   pub groups: Option<Vec<String>>,
-  /// Filesystems the groups can access.
+  /// Filesystems the groups can access. Duplicate ids are
+  /// ignored.
   pub filesystems: Option<Vec<FilesystemId>>,
   /// Grant every filesystem, current and future, bypassing
   /// `filesystems`.
   #[serde(default)]
   pub all_filesystems: bool,
-  /// Secret environments the groups can interpolate into files.
+  /// Secret environments the groups may read secrets in, values
+  /// included (secret reads, env file exports, Vault API reads,
+  /// interpolation into files), and with `secret_write` also
+  /// manage secrets in. A grant also covers what the environment
+  /// inherits from its ancestors, never its descendants.
+  /// Duplicate ids are ignored.
   pub environments: Option<Vec<EnvironmentId>>,
   /// Grant every environment, current and future, bypassing
   /// `environments`.
@@ -57,8 +63,9 @@ pub struct CreatePolicy {
   /// Otherwise access is read only.
   #[serde(default)]
   pub filesystem_write: bool,
-  /// Give the groups write access to secrets in the configured
-  /// environments (create / update / delete).
+  /// Let the groups create / update / delete secrets in the
+  /// granted environments. Otherwise the groups can read the
+  /// secrets, values included, but not change them.
   #[serde(default)]
   pub secret_write: bool,
 }
@@ -105,14 +112,19 @@ pub struct UpdatePolicy {
   /// The groups to which this policy applies.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub groups: Option<Vec<String>>,
-  /// Filesystems the groups can access.
+  /// Filesystems the groups can access, replacing the list.
+  /// Duplicate ids are ignored.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub filesystems: Option<Vec<FilesystemId>>,
   /// Grant every filesystem, current and future, bypassing
   /// `filesystems`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub all_filesystems: Option<bool>,
-  /// Secret environments the groups can interpolate into files.
+  /// Secret environments the groups may read secrets in (values
+  /// included) and, with `secret_write`, manage secrets in,
+  /// replacing the list. A grant also covers what the environment
+  /// inherits from its ancestors, never its descendants.
+  /// Duplicate ids are ignored.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub environments: Option<Vec<EnvironmentId>>,
   /// Grant every environment, current and future, bypassing
@@ -123,8 +135,9 @@ pub struct UpdatePolicy {
   /// Otherwise access is read only.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub filesystem_write: Option<bool>,
-  /// Give the groups write access to secrets in the configured
-  /// environments (create / update / delete).
+  /// Let the groups create / update / delete secrets in the
+  /// granted environments. Otherwise the groups can read the
+  /// secrets, values included, but not change them.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub secret_write: Option<bool>,
 }

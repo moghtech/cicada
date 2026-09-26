@@ -24,7 +24,8 @@ pub fn list_trusted_issuers() {}
 
 /// List the token issuers trusted for workload identity stored on
 /// the database, in creation order: the id the audit log names
-/// each by, next to its auth id. Admin only.
+/// each by, next to its auth id. Super admin only, like the
+/// issuers' management (and ListLoginProviders): 403 otherwise.
 ///
 /// The issuers' configuration is managed (and listed, by super
 /// admins) over the auth api: `issuer_id` joins a record with the

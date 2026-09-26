@@ -8,7 +8,8 @@
 //!
 //! The upgrade request authenticates exactly like an HTTP request:
 //! the Noise signature headers over the
-//! [prologue](crate::pki_auth_prologue) of `GET /ws`.
+//! [prologue](crate::pki_auth_prologue) of `GET /ws`, with the
+//! empty body.
 //!
 //! Frames are JSON text messages. [DeviceWsFrame::Read] /
 //! [DeviceWsFrame::Write] carry the same `{ "type": .., "params":

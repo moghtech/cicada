@@ -46,6 +46,8 @@ pub mod recovery_key;
 pub mod secret;
 pub mod secret_mapping;
 pub mod secret_provider;
+/// Key pairs users sign requests with.
+pub mod signing_key;
 /// Token issuers trusted for workload identity (audit log ids only).
 pub mod trusted_issuer;
 /// Call the Cicada API using API keys.
@@ -90,8 +92,9 @@ pub struct EncryptedData {
   pub data_nonce: String,
 }
 
-/// The types of clients which can
-/// authenticate with the Cicada API.
+/// The types of clients which can authenticate with the Cicada
+/// API, as a signed request names them in `X-API-TYPE`, and the
+/// actors of the audit trail.
 #[typeshare]
 #[derive(
   Debug,
@@ -109,11 +112,21 @@ pub struct EncryptedData {
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub enum ClientType {
+  /// A user: a session jwt, api key or api token, or a request
+  /// signed with one of the user's signing keys (`X-API-TYPE:
+  /// User`, the default when a signed request names no type).
   #[default]
   User,
+  /// A device, signing with one of its device keys.
   Device,
+  /// An onboarding key, signing the device registration.
   OnboardingKey,
+  /// A recovery key, signing a device's recovery.
   RecoveryKey,
+  /// Core itself, in the audit trail only: work done outside any
+  /// request (the startup sync of the workload users). Never a
+  /// credential, a signed request naming it is refused.
+  System,
 }
 
 /// Set the checkpointing mode for files

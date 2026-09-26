@@ -127,12 +127,15 @@ pub enum LogOperation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct LogActor {
-  /// The kind of client: User / Device / OnboardingKey.
+  /// The kind of client: User / Device / OnboardingKey /
+  /// RecoveryKey, or System for Core's own work outside any
+  /// request (the startup sync of the workload users).
   pub kind: ClientType,
-  /// The client id (a user / device / onboarding key id).
+  /// The client id (a user / device / onboarding key id). The nil
+  /// id (`system_000…`) for System.
   pub id: String,
   /// The username / device name / onboarding key name at request
-  /// time.
+  /// time. `Core` for System.
   pub name: String,
 }
 
@@ -155,6 +158,9 @@ pub struct LogTarget {
   /// The resource id, when the request referenced it by id.
   pub id: Option<String>,
   /// The resource name, when the request referenced it by name.
+  /// A name over 1024 bytes is stored cut, marked with `…` plus a
+  /// short hash of the full name, so distinct long names stay
+  /// distinct.
   pub name: Option<String>,
   /// The owning filesystem, for node targets.
   pub filesystem: Option<crate::entities::filesystem::FilesystemId>,
@@ -229,6 +235,7 @@ pub enum LogTargetKind {
   OnboardingKey,
   RecoveryKey,
   ApiKey,
+  SigningKey,
 }
 
 impl LogTargetKind {
@@ -243,7 +250,7 @@ impl LogTargetKind {
       node::NodeId, onboarding_key::OnboardingKeyId,
       policy::PolicyId, recovery_key::RecoveryKeyId,
       secret::SecretId, secret_mapping::SecretMappingId,
-      secret_provider::SecretProviderId,
+      secret_provider::SecretProviderId, signing_key::SigningKeyId,
       trusted_issuer::TrustedIssuerId, user::UserId,
     };
     match self {
@@ -267,6 +274,7 @@ impl LogTargetKind {
       LogTargetKind::OnboardingKey => Some(OnboardingKeyId::PREFIX),
       LogTargetKind::RecoveryKey => Some(RecoveryKeyId::PREFIX),
       LogTargetKind::ApiKey => Some(ApiKeyId::PREFIX),
+      LogTargetKind::SigningKey => Some(SigningKeyId::PREFIX),
     }
   }
 }
@@ -282,6 +290,8 @@ pub fn actor_id_prefix(kind: ClientType) -> &'static str {
     ClientType::Device => DeviceId::PREFIX,
     ClientType::OnboardingKey => OnboardingKeyId::PREFIX,
     ClientType::RecoveryKey => RecoveryKeyId::PREFIX,
+    // Core's own records: the nil id, `system_000…`.
+    ClientType::System => "system",
   }
 }
 

@@ -46,7 +46,8 @@ pub struct CreateNode {
   /// The name of the node. It becomes a path component on the
   /// devices mounting the filesystem, so it is trimmed and must
   /// be a single ordinary component. So not empty, not `.` or `..`,
-  /// and without `/` or NUL characters (400).
+  /// and without `/` or NUL characters (400). At most 255 bytes
+  /// (400).
   pub name: String,
   /// The file permission integer.
   /// Usually represented as octet like 0o644.
@@ -131,12 +132,16 @@ pub struct UpdateNode {
   /// The node id
   pub id: NodeId,
   /// parent inode number. The new parent must be an active folder
-  /// on the node's filesystem (404).
+  /// on the node's filesystem (404; an archived folder or a file
+  /// is a 400). A change of parent is a move, checked like
+  /// [MoveNode]: an archived node is not moved (400, restore it
+  /// first), nor a folder into its own subtree (400), and a move
+  /// racing another one may be a conflict (409, retry).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub parent: Option<U64>,
   /// The name of the node. Trimmed; it must be a single ordinary
   /// path component: not empty, not `.` or `..`, and without `/`
-  /// or NUL characters (400).
+  /// or NUL characters (400). At most 255 bytes (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The file permission integer.
@@ -308,7 +313,10 @@ pub type UpdateNodeDataBytesResponse = NodeEntity;
 )]
 pub fn rotate_node_envelope_key() {}
 
-/// Rotate a filesystem node's envelope encryption key. Response: [RotateNodeEnvelopeKeyResponse].
+/// Rotate a filesystem node's envelope encryption key. Compare-and-swap
+/// on the envelope it read: a content write (or re-key) committed in
+/// between makes this fail with 409 rather than reverting it; retry.
+/// Response: [RotateNodeEnvelopeKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -355,6 +363,14 @@ pub fn move_node() {}
 /// reports no rotation remainder (`unrotated_nodes`). A
 /// destination that has no key yet adopts the current default,
 /// like its first file write would.
+///
+/// An archived node is not moved (400, restore it first), nor a
+/// folder into its own subtree (400). Everything is checked under
+/// the move's locks, so a concurrent write on the same part of the
+/// tree is waited for and its result checked. Some such races are a
+/// conflict (409): read the tree again and retry. For example a
+/// node that another write moved to a different filesystem while
+/// this request was in flight.
 #[typeshare]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -418,7 +434,7 @@ pub struct CopyNode {
   pub id: NodeId,
   /// The name for the copy. Trimmed; it must be a single ordinary
   /// path component: not empty, not `.` or `..`, and without `/`
-  /// or NUL characters (400).
+  /// or NUL characters (400). At most 255 bytes (400).
   pub name: String,
   /// The destination parent inode, on the node's filesystem.
   /// Default: the source node's parent (copy alongside).
@@ -462,8 +478,13 @@ pub struct DeleteNode {
   /// The node id
   pub id: NodeId,
   /// Move the children of this node to another parent (an active
-  /// folder on an active filesystem, else 404).
-  /// Otherwise, all children will be recursively deleted.
+  /// folder on an active filesystem, else 404; an archived folder
+  /// or a file is a 400) before archiving it. Otherwise, all
+  /// children will be recursively deleted (archived along with
+  /// it). Checked like a [MoveNode]: a parent inside the folder
+  /// being deleted is a 400, and a race with a move of the folder
+  /// may be a conflict (409, retry). Ignored when the node is
+  /// already archived: its permanent delete takes the subtree.
   pub move_children: Option<U64>,
   /// Whether to interpolate secrets into returned file contents
   #[serde(default)]
@@ -549,6 +570,8 @@ pub fn restore_node() {}
 /// the restored node is renamed with a ` (restored)` suffix (before
 /// the file extension). If the parent folder no longer exists (or is
 /// itself archived), the node is restored to the filesystem root.
+/// A descendant purged, or the node moved to another filesystem,
+/// while the restore runs makes it fail with 409; retry.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -75,6 +75,8 @@ pub struct KeyProviderRecord {
   /// containing the Vault token, or the AppRole secret id when
   /// `credential_id` is set.
   /// Null when an inline credential is stored instead.
+  /// The credential file paths (this, `certificate_path`,
+  /// `certificate_key_path`) are set only by a super admin.
   pub token_path: Option<String>,
   /// For OvhKms providers:
   /// Path to a PEM file on the Core host containing the mTLS

@@ -120,12 +120,21 @@ pub struct UserEntity {
 /// `POST /auth/token`, and act as this user.
 ///
 /// There is one such user per rule, created on the rule's first
-/// use and deleted with the rule. Its `groups` and `admin` flag
-/// are the rule's, applied on every exchange, and cannot be edited
-/// on the user. It holds no login credential of its own (no
-/// password, 2FA, api keys or linked logins), and is never a super
-/// admin. Disabling the user refuses the tokens it was issued, its
-/// `cidr_whitelist` restricts where its workloads may come from.
+/// use and deleted with the rule. Its `groups`, `admin` flag and
+/// `enabled` state are the rule's, applied whenever the rule is
+/// saved (and at Core startup for the Core config's issuers), and
+/// cannot be edited on the user. Disabling the rule, or its whole
+/// issuer, disables the user: the tokens it was issued are refused
+/// on their next request, and it gets no new ones. Enabled again,
+/// the same user works again. It holds no login credential of its
+/// own (no password, 2FA, api keys or linked logins), and is never
+/// a super admin. Its `cidr_whitelist` (the admin's) restricts
+/// where its workloads may come from.
+///
+/// Narrowing a rule's `claims` only stops new exchanges: Cicada
+/// tokens carry no claims, so those issued to workloads the rule no
+/// longer matches keep acting as its user until they expire.
+/// Disable or remove the rule to cut them off.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

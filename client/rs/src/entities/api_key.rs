@@ -12,7 +12,8 @@ pub struct ApiKeyRecord {
   pub id: ApiKeyId,
   /// The user which this api key is for
   pub user: UserId,
-  /// Name of the api key
+  /// Name of the api key: not empty, at most 200 characters, and
+  /// unique among the owner's api keys.
   pub name: String,
   /// Unique key associated with secret
   pub key: String,

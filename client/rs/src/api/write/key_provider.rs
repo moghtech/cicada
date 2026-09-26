@@ -33,7 +33,9 @@ pub fn create_key_provider() {}
 /// is created (OvhKms has no permission-free probe: creating the
 /// first key exercises the KMS); create keys on it afterwards
 /// with [crate::api::write::CreateEncryptionKey].
-/// Admin only. Response: [CreateKeyProviderResponse].
+/// Admin only; the credential file path fields (`token_path`,
+/// `certificate_path`, `certificate_key_path`) take a super admin.
+/// Response: [CreateKeyProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -101,15 +103,24 @@ pub struct CreateKeyProvider {
   /// containing the Vault token, or the AppRole secret id when
   /// `credential_id` is set.
   /// Alternatively store the credential inline: see `credential`.
+  ///
+  /// The credential file path fields (this, `certificate_path`,
+  /// `certificate_key_path`) are super admin only (403 for other
+  /// admins): Core reads the files and sends their contents to
+  /// `endpoint` / `auth_endpoint`, so a path could otherwise pass
+  /// on any file Core can read, such as its own JWT secret,
+  /// database password or Disk key files.
   pub token_path: Option<String>,
   /// OvhKms kind only (one of `token_path` / `certificate_path`
   /// required). Path to a PEM file on the Core host containing the
   /// mTLS access certificate. May also hold the private key
   /// (combined PEM) when `certificate_key_path` is not set.
+  /// Super admin only (403), like `token_path`.
   pub certificate_path: Option<String>,
   /// OvhKms kind only (optional). Path to a PEM file on the Core
   /// host containing the private key for the mTLS access
   /// certificate, when it is not combined into `certificate_path`.
+  /// Super admin only (403), like `token_path`.
   pub certificate_key_path: Option<String>,
 }
 
@@ -139,10 +150,41 @@ pub fn update_key_provider() {}
 /// update is refused (400), also when concurrent updates together
 /// would leave none. An update keeping a stored inline credential
 /// part is refused (409, retry) when the stored credential changed
-/// since it was read. Changes apply the next time a key on
-/// the provider loads (keys already loaded stay cached;
-/// Uninitialize one to force a reload).
-/// Admin only.
+/// since it was read, or, when it sends `endpoint` /
+/// `auth_endpoint`, the endpoint moved since it was read (the kept
+/// part would reach an endpoint it was never entered for). A plain
+/// admin's update re-sending a connection field unchanged is refused
+/// (409, retry) when a concurrent update changed that field, so the
+/// stale value never reverts it. Changes
+/// apply the next time a key on the provider loads (keys already
+/// loaded stay cached; Uninitialize one to force a reload).
+/// Admin only; setting or changing a credential file path takes
+/// a super admin (403), clearing one (an empty string) does not.
+/// Changing anything but the name of a provider the app key (or a
+/// key holding a login provider's client secret) loads through,
+/// directly or down its chain, takes a super admin too (403): it
+/// decides whether the login providers' client secrets can be read.
+///
+/// Changing `endpoint`, or a Barbican provider's `auth_endpoint`,
+/// needs the credential again in the same request, since the
+/// stored one is never sent to a new endpoint (it could otherwise
+/// be pointed at a server that collects it). Sending the stored
+/// value back (compared trimmed) is no change and needs nothing.
+/// Either inline, as a non-empty `credential` (for OvhKms, a
+/// complete credential on its own: the token in `credential`, or
+/// `certificate` with its private key, combined or as
+/// `certificate_key`), with `encryption_key` when the provider is
+/// on files. With the endpoint moving, the stored OvhKms parts are
+/// not merged in: the parts sent replace the stored credential, so
+/// a token sent alone drops a stored certificate. Or, from a super
+/// admin, the credential file paths, even unchanged: every path
+/// the provider stores (`token_path`, `certificate_path`,
+/// `certificate_key_path`) sent again or cleared (an empty
+/// string), since one left out would still be sent to the new
+/// endpoint. Otherwise the update is refused (400, not naming a
+/// missing path). A plain admin cannot send a path (the stored
+/// one sent back is no change, but does not count), so re-enters
+/// the credential inline.
 /// Response: [UpdateKeyProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -159,10 +201,16 @@ pub struct UpdateKeyProvider {
   /// Update the KMS endpoint. No URL userinfo
   /// (`scheme://user:password@host`): 400, the credential belongs
   /// in `credential` / `token_path`.
+  ///
+  /// A new value (compared trimmed; the stored value sent back is
+  /// no change) needs the credential again in the same request,
+  /// else 400: see [UpdateKeyProvider].
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
   /// Barbican kind only. Update the Keystone identity endpoint.
-  /// No URL userinfo, like `endpoint`.
+  /// No URL userinfo, like `endpoint`. The application credential
+  /// secret is sent here, so a new value needs the credential again
+  /// in the same request too, else 400.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Keystone application credential id / Vault AppRole
@@ -188,7 +236,8 @@ pub struct UpdateKeyProvider {
   /// private key combined, or pass it via `certificate_key`. A
   /// partial update (only `credential` or only `certificate`)
   /// keeps the other stored part, unless it is explicitly cleared
-  /// with an empty string.
+  /// with an empty string or the update moves `endpoint` (the
+  /// parts sent then replace the stored credential).
   ///
   /// An empty string clears the stored certificate (and its
   /// private key), keeping the stored token.
@@ -210,18 +259,25 @@ pub struct UpdateKeyProvider {
   /// (OvhKms this or `certificate_path`, Barbican / Vault this),
   /// else 400. Only a path being set switches a provider holding
   /// an inline credential to files; clearing one does not.
+  ///
+  /// Setting or changing a credential file path (this,
+  /// `certificate_path`, `certificate_key_path`) is super admin
+  /// only (403 for other admins), like at create; any admin may
+  /// clear one.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
   /// OvhKms kind only. Update the path to the mTLS access
   /// certificate PEM file on the Core host. An empty string clears
   /// it: `token_path` must remain, and `certificate_key_path` be
-  /// cleared along with it (or unset), else 400.
+  /// cleared along with it (or unset), else 400. Setting or
+  /// changing it takes a super admin (403), like `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_path: Option<String>,
   /// OvhKms kind only. Update the path to the mTLS access
   /// certificate's private key PEM file on the Core host. An empty
   /// string clears it (the certificate PEM file then holds the
-  /// private key combined).
+  /// private key combined). Setting or changing it takes a super
+  /// admin (403), like `token_path`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub certificate_key_path: Option<String>,
 }
@@ -250,7 +306,9 @@ pub fn update_key_provider_encryption_key() {}
 /// master key. The key may be any kind whose own load chain does
 /// not pass through this provider (400 otherwise: the key would
 /// load through itself). No-op for providers using credential
-/// files. Admin only.
+/// files. Admin only; a super admin's (403) on a provider the app
+/// key, or a key holding a login provider's client secret, loads
+/// through (see [UpdateKeyProvider]).
 ///
 /// Compare-and-swap on the credential it read: an
 /// [UpdateKeyProvider] storing a fresh credential in between
@@ -291,7 +349,9 @@ pub fn rotate_key_provider_envelope_key() {}
 
 /// Re-encrypt a key provider's stored inline credential with a
 /// freshly generated envelope key. No-op for providers using
-/// credential files. Admin only.
+/// credential files. Admin only; a super admin's (403) on a
+/// provider the app key, or a key holding a login provider's client
+/// secret, loads through (see [UpdateKeyProvider]).
 ///
 /// Compare-and-swap on the credential it read: an
 /// [UpdateKeyProvider] storing a fresh credential in between

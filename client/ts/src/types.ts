@@ -125,8 +125,10 @@ export interface DeviceRecord {
 	 */
 	mounts?: MountInfo[];
 	/**
-	 * When the device last had a live connection (last inbound
-	 * frame; flushed periodically while connected).
+	 * When the device was last seen. With a websocket, its last
+	 * inbound frame (flushed periodically while connected and at
+	 * connect / disconnect); without one, its latest signed http
+	 * request (throttled).
 	 */
 	last_seen_at?: Iso8601Timestamp;
 	/**
@@ -154,7 +156,10 @@ export interface ApiKeyRecord {
 	id: ApiKeyId;
 	/** The user which this api key is for */
 	user: UserId;
-	/** Name of the api key */
+	/**
+	 * Name of the api key: not empty, at most 200 characters, and
+	 * unique among the owner's api keys.
+	 */
 	name: string;
 	/** Unique key associated with secret */
 	key: string;
@@ -301,7 +306,8 @@ export interface EncryptionKeyEntity {
 	kind: EncryptionKeyKind;
 	/**
 	 * For Disk keys:
-	 * Path to the key file on the Core host's local disk.
+	 * Path to the key file on the Core host's local disk. Only a
+	 * super admin sets it.
 	 */
 	path?: string;
 	/**
@@ -510,7 +516,8 @@ export interface FilesystemProviderRecord {
 	endpoint: string;
 	/**
 	 * Seconds between automatic syncs of the filesystems sourced
-	 * from this provider. 0 = manual Refresh only.
+	 * from this provider. 0 = manual Refresh only. At most
+	 * `3153600000` (100 years).
 	 */
 	poll_interval_secs: U64;
 	/**
@@ -529,7 +536,8 @@ export interface FilesystemProviderRecord {
 	/**
 	 * Path to a file on the Core host containing the https token,
 	 * read on use so it can be rotated externally. Null when an
-	 * inline credential is stored (or none is needed).
+	 * inline credential is stored (or none is needed). Only a super
+	 * admin sets it.
 	 */
 	token_path?: string;
 	/**
@@ -805,6 +813,8 @@ export interface KeyProviderRecord {
 	 * containing the Vault token, or the AppRole secret id when
 	 * `credential_id` is set.
 	 * Null when an inline credential is stored instead.
+	 * The credential file paths (this, `certificate_path`,
+	 * `certificate_key_path`) are set only by a super admin.
 	 */
 	token_path?: string;
 	/**
@@ -961,7 +971,10 @@ export type BatchDeleteOnboardingKeysResponse = OnboardingKeyRecord[];
 
 export type PolicyId = string;
 
-/** Give groups access to filesystems and nodes */
+/**
+ * Give groups access to filesystems and nodes, and to the
+ * secrets of secret environments.
+ */
 export interface PolicyRecord {
 	/** The unique policy id */
 	id: PolicyId;
@@ -972,7 +985,11 @@ export interface PolicyRecord {
 	/** The groups to which this policy applies. */
 	groups: string[];
 	/**
-	 * Secret environments the groups can interpolate into files.
+	 * Secret environments the groups may read secrets in, values
+	 * included (secret reads, env file exports, Vault API reads,
+	 * interpolation into files), and with `secret_write` also
+	 * manage secrets in. A grant also covers what the environment
+	 * inherits from its ancestors, never its descendants.
 	 * Bypassed by `all_environments`.
 	 */
 	environments: EnvironmentId[];
@@ -990,9 +1007,11 @@ export interface PolicyRecord {
 	 */
 	all_environments: boolean;
 	/**
-	 * Give the groups write access to secrets in the configured
-	 * environments (create / update / delete).
-	 * Otherwise secrets can only be interpolated.
+	 * Let the groups create / update / delete secrets in the
+	 * granted environments (`environments`, or
+	 * `all_environments`). Otherwise the groups can read the
+	 * secrets, values included (secret reads, env file exports,
+	 * Vault API reads, interpolation), but not change them.
 	 */
 	secret_write: boolean;
 	/**
@@ -1130,7 +1149,8 @@ export interface SecretMappingRecord {
 	/**
 	 * The mapping's place in the environment's fallback chain:
 	 * local secrets first, then mappings by ascending position
-	 * (creation order breaks ties), first match wins.
+	 * (creation order breaks ties), first match wins. At most
+	 * `9223372036854775807` (the largest signed 64 bit integer).
 	 */
 	position?: U64;
 	/**
@@ -1232,7 +1252,8 @@ export interface SecretProviderRecord {
 	 * For Vault providers (optional):
 	 * The AppRole role id. When set, the provider logs in through
 	 * `auth/approle/login` instead of using a static token, and
-	 * `token_path` holds the secret id.
+	 * the credential (inline, or the file at `token_path`) holds
+	 * the secret id.
 	 * For Barbican providers:
 	 * The Keystone application credential id (UUID).
 	 */
@@ -1255,12 +1276,14 @@ export interface SecretProviderRecord {
 	 * `credential_id` is set.
 	 * For Barbican providers, path to a file on the Core host
 	 * containing the application credential secret.
-	 * Null when an inline credential is stored instead.
+	 * Null when an inline credential is stored instead. Only a
+	 * super admin sets it.
 	 */
 	token_path?: string;
 	/**
 	 * How long fetched values are served from the Core memory
-	 * cache before being fetched again, in seconds.
+	 * cache before being fetched again, in seconds. At most
+	 * `9223372036854775807` (the largest signed 64 bit integer).
 	 */
 	cache_ttl_secs: U64;
 	/**
@@ -1323,6 +1346,53 @@ export interface SecretEntity {
 
 /** Response for [BatchDeleteSecrets]. */
 export type BatchDeleteSecretsResponse = SecretEntity[];
+
+export type SigningKeyId = string;
+
+/**
+ * A key pair a user signs requests with (the auth api's
+ * `CreateSigningKey`). The user keeps the private key and signs
+ * each request with it (`X-API-SIGNATURE` / `X-API-TIMESTAMP`,
+ * for Core's public key); Core keeps the public key only, and
+ * recognizes the signer by it.
+ */
+export interface SigningKeyRecord {
+	/** The unique signing key id */
+	id: SigningKeyId;
+	/** The user which this signing key is for */
+	user: UserId;
+	/**
+	 * Name of the signing key: not empty, at most 200 characters,
+	 * and unique among the owner's signing keys.
+	 */
+	name: string;
+	/**
+	 * The public key requests are signed with (base64 spki der).
+	 * Unique among every credential's public key (signing keys,
+	 * device keys, onboarding and recovery keys).
+	 */
+	public_key: string;
+	/**
+	 * Whether the signing key is enabled.
+	 * Disabled signing keys cannot access the api.
+	 */
+	enabled: boolean;
+	/** Expiry timestamp, or null for no expiry. */
+	expires_at?: Iso8601Timestamp;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which requests signed with this key are accepted, on top
+	 * of the owning user's whitelist. Empty means all ips allowed.
+	 */
+	cidr_whitelist?: string[];
+	/** Created at as ISO8601 timestamp. */
+	created_at: Iso8601Timestamp;
+	/** Updated at as ISO8601 timestamp. */
+	updated_at: Iso8601Timestamp;
+}
+
+/** Response for [BatchDeleteSigningKeys]. */
+export type BatchDeleteSigningKeysResponse = SigningKeyRecord[];
 
 export type ExternalLoginId = string;
 
@@ -1390,12 +1460,21 @@ export interface ExternalLoginRecord {
  * `POST /auth/token`, and act as this user.
  * 
  * There is one such user per rule, created on the rule's first
- * use and deleted with the rule. Its `groups` and `admin` flag
- * are the rule's, applied on every exchange, and cannot be edited
- * on the user. It holds no login credential of its own (no
- * password, 2FA, api keys or linked logins), and is never a super
- * admin. Disabling the user refuses the tokens it was issued, its
- * `cidr_whitelist` restricts where its workloads may come from.
+ * use and deleted with the rule. Its `groups`, `admin` flag and
+ * `enabled` state are the rule's, applied whenever the rule is
+ * saved (and at Core startup for the Core config's issuers), and
+ * cannot be edited on the user. Disabling the rule, or its whole
+ * issuer, disables the user: the tokens it was issued are refused
+ * on their next request, and it gets no new ones. Enabled again,
+ * the same user works again. It holds no login credential of its
+ * own (no password, 2FA, api keys or linked logins), and is never
+ * a super admin. Its `cidr_whitelist` (the admin's) restricts
+ * where its workloads may come from.
+ * 
+ * Narrowing a rule's `claims` only stops new exchanges: Cicada
+ * tokens carry no claims, so those issued to workloads the rule no
+ * longer matches keep acting as its user until they expire.
+ * Disable or remove the rule to cut them off.
  */
 export interface UserWorkload {
 	/**
@@ -1520,7 +1599,8 @@ export interface EncryptionKeyRecord {
 	kind: EncryptionKeyKind;
 	/**
 	 * For Disk keys:
-	 * Path to the key file on the Core host's local disk.
+	 * Path to the key file on the Core host's local disk. Only a
+	 * super admin sets it.
 	 */
 	path?: string;
 	/**
@@ -2121,14 +2201,29 @@ export enum LogOperation {
 }
 
 /**
- * The types of clients which can
- * authenticate with the Cicada API.
+ * The types of clients which can authenticate with the Cicada
+ * API, as a signed request names them in `X-API-TYPE`, and the
+ * actors of the audit trail.
  */
 export enum ClientType {
+	/**
+	 * A user: a session jwt, api key or api token, or a request
+	 * signed with one of the user's signing keys (`X-API-TYPE:
+	 * User`, the default when a signed request names no type).
+	 */
 	User = "User",
+	/** A device, signing with one of its device keys. */
 	Device = "Device",
+	/** An onboarding key, signing the device registration. */
 	OnboardingKey = "OnboardingKey",
+	/** A recovery key, signing a device's recovery. */
 	RecoveryKey = "RecoveryKey",
+	/**
+	 * Core itself, in the audit trail only: work done outside any
+	 * request (the startup sync of the workload users). Never a
+	 * credential, a signed request naming it is refused.
+	 */
+	System = "System",
 }
 
 /**
@@ -2137,13 +2232,20 @@ export enum ClientType {
  * actor (and survive renames) without a foreign key.
  */
 export interface LogActor {
-	/** The kind of client: User / Device / OnboardingKey. */
+	/**
+	 * The kind of client: User / Device / OnboardingKey /
+	 * RecoveryKey, or System for Core's own work outside any
+	 * request (the startup sync of the workload users).
+	 */
 	kind: ClientType;
-	/** The client id (a user / device / onboarding key id). */
+	/**
+	 * The client id (a user / device / onboarding key id). The nil
+	 * id (`system_000…`) for System.
+	 */
 	id: string;
 	/**
 	 * The username / device name / onboarding key name at request
-	 * time.
+	 * time. `Core` for System.
 	 */
 	name: string;
 }
@@ -2168,6 +2270,7 @@ export enum LogTargetKind {
 	OnboardingKey = "OnboardingKey",
 	RecoveryKey = "RecoveryKey",
 	ApiKey = "ApiKey",
+	SigningKey = "SigningKey",
 }
 
 /**
@@ -2212,7 +2315,12 @@ export interface LogTarget {
 	kind: LogTargetKind;
 	/** The resource id, when the request referenced it by id. */
 	id?: string;
-	/** The resource name, when the request referenced it by name. */
+	/**
+	 * The resource name, when the request referenced it by name.
+	 * A name over 1024 bytes is stored cut, marked with `…` plus a
+	 * short hash of the full name, so distinct long names stay
+	 * distinct.
+	 */
 	name?: string;
 	/** The owning filesystem, for node targets. */
 	filesystem?: FilesystemId;
@@ -2326,6 +2434,9 @@ export type ListSecretProvidersResponse = SecretProviderRecord[];
 
 /** Response for [ListSecrets]. */
 export type ListSecretsResponse = SecretListItem[];
+
+/** Response for [ListSigningKeys]. */
+export type ListSigningKeysResponse = SigningKeyRecord[];
 
 /**
  * The id of a token issuer trusted for workload identity, as
@@ -2531,6 +2642,9 @@ export type UpdateSecretProviderResponse = SecretProviderRecord;
 /** Response for [UpdateSecret]. */
 export type UpdateSecretResponse = SecretEntity;
 
+/** Response for [UpdateSigningKey]. */
+export type UpdateSigningKeyResponse = SigningKeyRecord;
+
 /** Response for [UpdateUser]. */
 export type UpdateUserResponse = UserEntity;
 
@@ -2557,6 +2671,8 @@ export interface AccessCounts {
 	enabled_policies: number;
 	/** Api keys across all users. */
 	api_keys: number;
+	/** Signing keys across all users. */
+	signing_keys?: number;
 }
 
 /** One day of [GetActivityResponse::buckets]. */
@@ -2609,7 +2725,8 @@ export interface AddDevicePublicKey {
 /**
  * Batch delete api keys. Response: [BatchDeleteApiKeysResponse].
  * 
- * Api keys are deleted by their owner or by an admin. Ids the
+ * Api keys are deleted by their owner or by an admin (a super
+ * admin's included: removal never grants anything). Ids the
  * caller may not manage are dropped from the batch rather than
  * failing it, so the response holds only the keys deleted.
  */
@@ -2777,6 +2894,22 @@ export interface BatchDeleteSecrets {
 }
 
 /**
+ * Batch delete signing keys. Response:
+ * [BatchDeleteSigningKeysResponse].
+ * 
+ * Signing keys are deleted by their owner or by an admin (a super
+ * admin's included: removal never grants anything). Ids the
+ * caller may not manage are dropped from the batch rather than
+ * failing it, so the response holds only the keys deleted. The
+ * owner can also delete a key by its public key with the auth
+ * api's `DeleteSigningKey`.
+ */
+export interface BatchDeleteSigningKeys {
+	/** The signing key IDs */
+	ids: SigningKeyId[];
+}
+
+/**
  * Batch delete users. Response: [BatchDeleteUsersResponse].
  * 
  * A batch containing the last enabled super admin is refused
@@ -2928,7 +3061,7 @@ export interface CopyNode {
 	/**
 	 * The name for the copy. Trimmed; it must be a single ordinary
 	 * path component: not empty, not `.` or `..`, and without `/`
-	 * or NUL characters (400).
+	 * or NUL characters (400). At most 255 bytes (400).
 	 */
 	name: string;
 	/**
@@ -3044,6 +3177,12 @@ export interface CreateEncryptionKey {
 	 * Refused (400) for Memory / Database keys and for External
 	 * keys on OvhKms / Barbican providers, which have no location
 	 * to name.
+	 * 
+	 * A Disk key's path is super admin only (403 for other
+	 * admins), so creating a Disk key takes a super admin: Core
+	 * reads (or writes) the file at the path, which could
+	 * otherwise name any file on the Core host. (A Vault
+	 * provider's KV location is not a host path: any admin.)
 	 */
 	path?: string;
 	/**
@@ -3093,7 +3232,8 @@ export interface CreateEnvironment {
 	 * / `..`, no `/` or NUL, and none of `+ , & | ; ? =` or a line
 	 * break: the separators of the environment lists and specs of
 	 * mount specs (`env=`), `CICADA_ENVIRONMENTS` and
-	 * `cicada://…?env=` paths, which have no escape (400).
+	 * `cicada://…?env=` paths, which have no escape (400). At most
+	 * 255 bytes (400).
 	 */
 	name: string;
 	/**
@@ -3121,13 +3261,16 @@ export interface CreateFilesystem {
 	 * without `/` or NUL characters (400). None of `, | ; ?` or a
 	 * line break either: they separate mount specs, their
 	 * parameters and hook selectors, and start the query of a
-	 * `cicada://` path (400).
+	 * `cicada://` path (400). At most 255 bytes (400).
 	 */
 	name: string;
 	/**
 	 * The default checkpointing mode
 	 * - `"Enabled"`
 	 * - `"Disabled"`
+	 * 
+	 * `"Inherit"` is refused (400): the filesystem is where its
+	 * nodes inherit from.
 	 */
 	checkpointing?: CheckpointingMode;
 	/**
@@ -3136,6 +3279,8 @@ export interface CreateFilesystem {
 	 * - `"CurlyBrackets"` (`{{SECRET}}`)
 	 * - `"EnvVar"` (`${SECRET}`)
 	 * - `"Disabled"`
+	 * 
+	 * `"Inherit"` is refused (400), like for `checkpointing`.
 	 */
 	interpolation?: InterpolationMode;
 	/**
@@ -3172,7 +3317,9 @@ export interface CreateFilesystem {
  * Point filesystems at its repositories afterwards with
  * [crate::api::write::CreateFilesystem] /
  * [crate::api::write::UpdateFilesystem] `source`.
- * Admin only. Response: [CreateFilesystemProviderResponse].
+ * Admin only; the fields naming a path on the Core host
+ * (`token_path`, an endpoint that is not an https URL) take a
+ * super admin. Response: [CreateFilesystemProviderResponse].
  */
 export interface CreateFilesystemProvider {
 	/** The name of the filesystem provider */
@@ -3189,6 +3336,11 @@ export interface CreateFilesystemProvider {
 	 * endpoint is served on to every client that can read a
 	 * filesystem sourced from the provider (as its `link`). Put
 	 * the token in `credential` / `token_path` instead.
+	 * 
+	 * An endpoint that is not an https URL (a local path or a
+	 * `file://` URL, which git clones straight off the Core host)
+	 * is super admin only (403 for other admins): it names a
+	 * location on the Core host.
 	 */
 	endpoint: string;
 	/**
@@ -3196,6 +3348,7 @@ export interface CreateFilesystemProvider {
 	 * from this provider; `0` syncs only on
 	 * [RefreshFilesystemProvider] /
 	 * [crate::api::write::RefreshFilesystem]. Default: `300`.
+	 * At most `3153600000` (100 years), else 400.
 	 */
 	poll_interval_secs?: U64;
 	/**
@@ -3214,6 +3367,12 @@ export interface CreateFilesystemProvider {
 	 * Path to a file on the Core host holding the https token,
 	 * read on use (so the file can be rotated externally). At most
 	 * one of `credential` / `token_path`.
+	 * 
+	 * Super admin only (403 for other admins): Core reads the file
+	 * and sends its contents to `endpoint` (as the git basic auth
+	 * password), so the path could otherwise pass on any file Core
+	 * can read, such as its own JWT secret, database password or
+	 * Disk key files.
 	 */
 	token_path?: string;
 }
@@ -3225,7 +3384,9 @@ export interface CreateFilesystemProvider {
  * is created (OvhKms has no permission-free probe: creating the
  * first key exercises the KMS); create keys on it afterwards
  * with [crate::api::write::CreateEncryptionKey].
- * Admin only. Response: [CreateKeyProviderResponse].
+ * Admin only; the credential file path fields (`token_path`,
+ * `certificate_path`, `certificate_key_path`) take a super admin.
+ * Response: [CreateKeyProviderResponse].
  */
 export interface CreateKeyProvider {
 	/** The name of the key provider */
@@ -3305,6 +3466,13 @@ export interface CreateKeyProvider {
 	 * containing the Vault token, or the AppRole secret id when
 	 * `credential_id` is set.
 	 * Alternatively store the credential inline: see `credential`.
+	 * 
+	 * The credential file path fields (this, `certificate_path`,
+	 * `certificate_key_path`) are super admin only (403 for other
+	 * admins): Core reads the files and sends their contents to
+	 * `endpoint` / `auth_endpoint`, so a path could otherwise pass
+	 * on any file Core can read, such as its own JWT secret,
+	 * database password or Disk key files.
 	 */
 	token_path?: string;
 	/**
@@ -3312,12 +3480,14 @@ export interface CreateKeyProvider {
 	 * required). Path to a PEM file on the Core host containing the
 	 * mTLS access certificate. May also hold the private key
 	 * (combined PEM) when `certificate_key_path` is not set.
+	 * Super admin only (403), like `token_path`.
 	 */
 	certificate_path?: string;
 	/**
 	 * OvhKms kind only (optional). Path to a PEM file on the Core
 	 * host containing the private key for the mTLS access
 	 * certificate, when it is not combined into `certificate_path`.
+	 * Super admin only (403), like `token_path`.
 	 */
 	certificate_key_path?: string;
 }
@@ -3339,7 +3509,8 @@ export interface CreateNode {
 	 * The name of the node. It becomes a path component on the
 	 * devices mounting the filesystem, so it is trimmed and must
 	 * be a single ordinary component. So not empty, not `.` or `..`,
-	 * and without `/` or NUL characters (400).
+	 * and without `/` or NUL characters (400). At most 255 bytes
+	 * (400).
 	 */
 	name: string;
 	/**
@@ -3458,14 +3629,24 @@ export interface CreatePolicy {
 	enabled: boolean;
 	/** The groups to which this policy applies. */
 	groups?: string[];
-	/** Filesystems the groups can access. */
+	/**
+	 * Filesystems the groups can access. Duplicate ids are
+	 * ignored.
+	 */
 	filesystems?: FilesystemId[];
 	/**
 	 * Grant every filesystem, current and future, bypassing
 	 * `filesystems`.
 	 */
 	all_filesystems?: boolean;
-	/** Secret environments the groups can interpolate into files. */
+	/**
+	 * Secret environments the groups may read secrets in, values
+	 * included (secret reads, env file exports, Vault API reads,
+	 * interpolation into files), and with `secret_write` also
+	 * manage secrets in. A grant also covers what the environment
+	 * inherits from its ancestors, never its descendants.
+	 * Duplicate ids are ignored.
+	 */
 	environments?: EnvironmentId[];
 	/**
 	 * Grant every environment, current and future, bypassing
@@ -3478,8 +3659,9 @@ export interface CreatePolicy {
 	 */
 	filesystem_write?: boolean;
 	/**
-	 * Give the groups write access to secrets in the configured
-	 * environments (create / update / delete).
+	 * Let the groups create / update / delete secrets in the
+	 * granted environments. Otherwise the groups can read the
+	 * secrets, values included, but not change them.
 	 */
 	secret_write?: boolean;
 }
@@ -3520,7 +3702,7 @@ export interface CreateSecret {
 	 * `export ` (400). No `:` either: it separates the name from the
 	 * missing value behaviour in interpolation references
 	 * (`[[NAME:-default]]`), so such a secret could never be
-	 * interpolated (400).
+	 * interpolated (400). At most 1024 bytes (400).
 	 */
 	name: string;
 	/**
@@ -3560,6 +3742,8 @@ export interface CreateSecretMapping {
 	 * The mapping's place in the environment's fallback chain:
 	 * local secrets first, then mappings by ascending position
 	 * (creation order breaks ties), first match wins. Default: `0`.
+	 * At most `9223372036854775807` (the largest signed 64 bit
+	 * integer), else 400.
 	 */
 	position?: U64;
 	/**
@@ -3589,7 +3773,8 @@ export interface CreateSecretMapping {
  * are verified against the remote store before the provider is
  * created; add mappings afterwards with
  * [crate::api::write::CreateSecretMapping].
- * Admin only. Response: [CreateSecretProviderResponse].
+ * Admin only; `token_path` takes a super admin.
+ * Response: [CreateSecretProviderResponse].
  */
 export interface CreateSecretProvider {
 	/** The name of the secret provider */
@@ -3616,8 +3801,9 @@ export interface CreateSecretProvider {
 	auth_endpoint?: string;
 	/**
 	 * For Vault kind (optional), the AppRole role id. The
-	 * provider then logs in through `auth/approle/login` and
-	 * `token_path` holds the secret id.
+	 * provider then logs in through `auth/approle/login` and the
+	 * credential (`credential` or the file at `token_path`) holds
+	 * the secret id.
 	 * For Barbican kind (required), the Keystone application
 	 * credential id (UUID).
 	 */
@@ -3640,12 +3826,19 @@ export interface CreateSecretProvider {
 	 * `credential` would hold inline, read on use (so the file can
 	 * be rotated externally). Exactly one of `credential` /
 	 * `token_path` is required.
+	 * 
+	 * Super admin only (403 for other admins): Core reads the file
+	 * and sends its contents to `endpoint` (the Vault token header,
+	 * the Barbican authentication body), so the path could
+	 * otherwise pass on any file Core can read, such as its own
+	 * JWT secret, database password or Disk key files.
 	 */
 	token_path?: string;
 	/**
 	 * How long fetched values are served from the Core memory
 	 * cache before being fetched again, in seconds.
-	 * Default: `120`.
+	 * Default: `120`. At most `9223372036854775807` (the largest
+	 * signed 64 bit integer), else 400.
 	 */
 	cache_ttl_secs?: U64;
 }
@@ -3815,8 +4008,13 @@ export interface DeleteNode {
 	id: NodeId;
 	/**
 	 * Move the children of this node to another parent (an active
-	 * folder on an active filesystem, else 404).
-	 * Otherwise, all children will be recursively deleted.
+	 * folder on an active filesystem, else 404; an archived folder
+	 * or a file is a 400) before archiving it. Otherwise, all
+	 * children will be recursively deleted (archived along with
+	 * it). Checked like a [MoveNode]: a parent inside the folder
+	 * being deleted is a 400, and a race with a move of the folder
+	 * may be a conflict (409, retry). Ignored when the node is
+	 * already archived: its permanent delete takes the subtree.
 	 */
 	move_children?: U64;
 	/** Whether to interpolate secrets into returned file contents */
@@ -4874,7 +5072,8 @@ export enum DeviceSortBy {
 	Enabled = "Enabled",
 	/**
 	 * Sort by live connection, connected devices first, then by
-	 * last seen (most recent first, never connected last).
+	 * [last seen](DeviceRecord::last_seen_at) (most recent first,
+	 * never seen last).
 	 */
 	Connected = "Connected",
 	/** Sort by creation time, newest first. */
@@ -5247,6 +5446,8 @@ export interface ListLogs {
 	 * the login providers and trusted issuers from the Core config
 	 * (a login through one targets it by name). Combine with
 	 * `target_kinds`, since names are only unique within a kind.
+	 * A name over 1024 bytes is recorded cut, marked with `…` plus
+	 * a short hash, so only that recorded form matches.
 	 * Empty: all names.
 	 */
 	target_names?: string[];
@@ -5609,9 +5810,62 @@ export interface ListSecrets {
 }
 
 /**
+ * The sortable [crate::api::read::ListSigningKeys] columns. The
+ * serialized variant names double as the UI table's column ids.
+ */
+export enum SigningKeySortBy {
+	/** Sort by name (case insensitive), A to Z. Default. */
+	Name = "Name",
+	/** Sort by the public key, A to Z. */
+	PublicKey = "PublicKey",
+	/** Sort by enabled, enabled keys first. */
+	Enabled = "Enabled",
+	/**
+	 * Sort by expiry, soonest first with never-expiring
+	 * keys last.
+	 */
+	ExpiresAt = "ExpiresAt",
+	/** Sort by creation time, newest first. */
+	CreatedAt = "CreatedAt",
+	/** Sort by last update time, most recent first. */
+	UpdatedAt = "UpdatedAt",
+}
+
+/**
+ * List the calling user's signing keys (created with the auth
+ * api's `CreateSigningKey`). Response: [ListSigningKeysResponse].
+ */
+export interface ListSigningKeys {
+	/**
+	 * Only list entries whose name contains every term as a
+	 * case insensitive substring. Empty: no name filter.
+	 */
+	terms?: string[];
+	/**
+	 * Paginate, with `limit` items per page. Default: `30`.
+	 * An explicit `0` disables pagination, returning all items.
+	 */
+	limit?: number;
+	/** The zero-indexed page to fetch. Default: `0` (the first page). */
+	page?: number;
+	/**
+	 * Sort the results by this column, so ordering stays accurate
+	 * across pages. Default: [SigningKeySortBy::Name].
+	 */
+	sort_by?: SigningKeySortBy;
+	/**
+	 * Sort descending (`true`) or ascending (`false`).
+	 * Default: the sort column's natural direction
+	 * (see [SigningKeySortBy]).
+	 */
+	sort_desc?: boolean;
+}
+
+/**
  * List the token issuers trusted for workload identity stored on
  * the database, in creation order: the id the audit log names
- * each by, next to its auth id. Admin only.
+ * each by, next to its auth id. Super admin only, like the
+ * issuers' management (and ListLoginProviders): 403 otherwise.
  * 
  * The issuers' configuration is managed (and listed, by super
  * admins) over the auth api: `issuer_id` joins a record with the
@@ -5677,6 +5931,14 @@ export interface ListUsers {
  * reports no rotation remainder (`unrotated_nodes`). A
  * destination that has no key yet adopts the current default,
  * like its first file write would.
+ * 
+ * An archived node is not moved (400, restore it first), nor a
+ * folder into its own subtree (400). Everything is checked under
+ * the move's locks, so a concurrent write on the same part of the
+ * tree is waited for and its result checked. Some such races are a
+ * conflict (409): read the tree again and retry. For example a
+ * node that another write moved to a different filesystem while
+ * this request was in flight.
  */
 export interface MoveNode {
 	/** The node id */
@@ -5835,6 +6097,8 @@ export interface RestoreKeyProvider {
  * the restored node is renamed with a ` (restored)` suffix (before
  * the file extension). If the parent folder no longer exists (or is
  * itself archived), the node is restored to the filesystem root.
+ * A descendant purged, or the node moved to another filesystem,
+ * while the restore runs makes it fail with 409; retry.
  */
 export interface RestoreNode {
 	/** The node id */
@@ -5908,7 +6172,12 @@ export interface RetireOtherDevicePublicKeysResponse {
 export interface RevokeApiToken {
 }
 
-/** Rotate a checkpoint's envelope encryption key. Response: [RotateCheckpointEnvelopeKeyResponse]. */
+/**
+ * Rotate a checkpoint's envelope encryption key. Compare-and-swap
+ * on the envelope it read: a rotation committed in between (eg. a
+ * key-wide one) makes this fail with 409 rather than reverting it;
+ * retry. Response: [RotateCheckpointEnvelopeKeyResponse].
+ */
 export interface RotateCheckpointEnvelopeKey {
 	/** The checkpoint id */
 	id: CheckpointId;
@@ -5931,7 +6200,12 @@ export interface RotateCheckpointEnvelopeKey {
  * pinning the old key. The default flag stays on `from`; the app
  * flag moves to `to` with the app secrets (every app secret
  * follows the app key). Super admin only when `from` is the app
- * key or holds any login provider's client secret.
+ * key, holds any login provider's client secret, or is on the
+ * load chain of either (it bootstraps a key provider they load
+ * through). Checked again at the write: a plain admin's rotation
+ * never moves a client secret, nor a TOTP secret off what became
+ * the app key meanwhile; those stay under `from` and the rotation
+ * answers 403 once everything else moved.
  * Admin only. Response: [RotateEncryptionKeyResponse].
  */
 export interface RotateEncryptionKey {
@@ -5993,7 +6267,9 @@ export interface RotateFilesystemProviderEnvelopeKey {
 /**
  * Re-encrypt a key provider's stored inline credential with a
  * freshly generated envelope key. No-op for providers using
- * credential files. Admin only.
+ * credential files. Admin only; a super admin's (403) on a
+ * provider the app key, or a key holding a login provider's client
+ * secret, loads through (see [UpdateKeyProvider]).
  * 
  * Compare-and-swap on the credential it read: an
  * [UpdateKeyProvider] storing a fresh credential in between
@@ -6025,7 +6301,12 @@ export interface RotateLoginProviderEnvelopeKey {
 	id: LoginProviderId;
 }
 
-/** Rotate a filesystem node's envelope encryption key. Response: [RotateNodeEnvelopeKeyResponse]. */
+/**
+ * Rotate a filesystem node's envelope encryption key. Compare-and-swap
+ * on the envelope it read: a content write (or re-key) committed in
+ * between makes this fail with 409 rather than reverting it; retry.
+ * Response: [RotateNodeEnvelopeKeyResponse].
+ */
 export interface RotateNodeEnvelopeKey {
 	/** The node id */
 	id: NodeId;
@@ -6039,7 +6320,12 @@ export interface RotateNodeEnvelopeKey {
 	environments?: string[];
 }
 
-/** Rotate a secret's envelope encryption key. Response: [RotateSecretEnvelopeKeyResponse]. */
+/**
+ * Rotate a secret's envelope encryption key. Compare-and-swap on
+ * the envelope it read: a value write (or re-key) committed in
+ * between makes this fail with 409 rather than reverting it; retry.
+ * Response: [RotateSecretEnvelopeKeyResponse].
+ */
 export interface RotateSecretEnvelopeKey {
 	/** The secret id */
 	id: SecretId;
@@ -6270,7 +6556,11 @@ export interface TestSecretProviderResponse {
  * Uninitialize an in-memory encryption key after it has been initialized.
  * Admin only; the app key takes a super admin, as unloading it
  * takes every app secret with it (TOTP logins, stored login
- * providers) until it is initialized again.
+ * providers) until it is initialized again. So does a key a login
+ * provider's client secret still rests under, and any key on the
+ * load chain of either (a bootstrap key of a key provider they
+ * load through): their providers show as disabled until it loads
+ * again.
  * Response: [UninitializeEncryptionKeyResponse].
  */
 export interface UninitializeEncryptionKey {
@@ -6293,12 +6583,19 @@ export interface UninitializeEncryptionKeyResponse {
  * Update an api key. Response: [UpdateApiKeyResponse].
  * 
  * The caller must own the api key, or be an admin. A non-admin
- * updating another user's key is refused (403 Forbidden).
+ * updating another user's key is refused (403 Forbidden). A
+ * super admin's key is a super admin's to update (it can manage
+ * login providers and trusted issuers): another admin may only
+ * disable it (`enabled: false` alone) or delete it, 403 otherwise.
  */
 export interface UpdateApiKey {
 	/** The api_key ID */
 	id: ApiKeyId;
-	/** The name of the api key */
+	/**
+	 * Rename the api key. Validated like the name the auth api's
+	 * `CreateApiKey` takes: not empty, at most 200 characters, and
+	 * unique among the owner's api keys (400 / 409 otherwise).
+	 */
 	name?: string;
 	/** Whether the api key is enabled / can onboard. */
 	enabled?: boolean;
@@ -6321,7 +6618,12 @@ export interface UpdateCheckpoint {
 	description?: string;
 }
 
-/** Update a checkpoint's encryption key. Response: [UpdateCheckpointEncryptionKeyResponse]. */
+/**
+ * Update a checkpoint's encryption key. Compare-and-swap on the
+ * envelope it read: a rotation committed in between makes this fail
+ * with 409 rather than reverting it; retry.
+ * Response: [UpdateCheckpointEncryptionKeyResponse].
+ */
 export interface UpdateCheckpointEncryptionKey {
 	/** The checkpoint id */
 	id: CheckpointId;
@@ -6363,7 +6665,13 @@ export interface UpdateDevice {
 	key_max_age_secs?: U64;
 }
 
-/** Update an encryption key. Response: [UpdateEncryptionKeyResponse]. */
+/**
+ * Update an encryption key. An archived key cannot be made the
+ * default or the app key (400), and a `default` / `app` flag
+ * change racing the key's archive fails with 409: the archive
+ * won, and an archived key holds neither flag.
+ * Response: [UpdateEncryptionKeyResponse].
+ */
 export interface UpdateEncryptionKey {
 	/** The encryption key ID */
 	id: EncryptionKeyId;
@@ -6378,6 +6686,9 @@ export interface UpdateEncryptionKey {
 	 * blob, like a pre-existing file at create time), else 400.
 	 * A typo would otherwise only surface at the next restart as
 	 * a key that no longer loads.
+	 * 
+	 * Super admin only (403 for other admins), like at create: it
+	 * names a file on the Core host.
 	 */
 	path?: string;
 	/**
@@ -6389,6 +6700,10 @@ export interface UpdateEncryptionKey {
 	 * or the next restart, when it loads through the new provider
 	 * and is verified as usual. Refused (400) when the new
 	 * provider's credential loads through this key (a loop).
+	 * 
+	 * Super admin only (403 for other admins) when the key guards
+	 * the login providers' client secrets: the app key, a key a
+	 * client secret rests under, or a key on either's load chain.
 	 */
 	provider?: KeyProviderId;
 	/**
@@ -6415,10 +6730,12 @@ export interface UpdateEncryptionKey {
 	 * `unrotated_app_secrets`) and errors; sending `true` again
 	 * moves the rest.
 	 * 
-	 * `false` unsets it and moves nothing: new app secrets then go
+	 * `false` unsets it and moves nothing: new TOTP secrets then go
 	 * under the default key if it loads by itself (no Memory key on
 	 * its provider chain), else the most recently created key which
-	 * does.
+	 * does. A login provider's client secret never takes that
+	 * fallback: storing one is refused (409) until an app key is
+	 * chosen again.
 	 * 
 	 * Super admin only whenever it changes the flag or moves
 	 * secrets (`true`, or `false` on the app key).
@@ -6477,8 +6794,9 @@ export interface UpdateEnvironment {
  * Each `NAME=value` line is one secret; `#` comment lines directly
  * above it are its description (one comment line per description
  * line, reset by blank lines). Secrets new to the environment are
- * created, existing ones only written — and audited — when their
- * value or description actually changed. Secrets missing from the
+ * created, held to the [CreateSecret] name rule (400), existing
+ * ones only written — and audited — when their value or
+ * description actually changed. Secrets missing from the
  * file are left alone unless `delete_unlisted` is set, which
  * deletes them with the usual archive-before-delete semantics.
  */
@@ -6521,12 +6839,16 @@ export interface UpdateFilesystem {
 	 * `<mount_root>/<name>`. None of `, | ; ?` or a line break
 	 * either: they separate mount specs, their parameters and hook
 	 * selectors, and start the query of a `cicada://` path (400).
+	 * At most 255 bytes (400).
 	 */
 	name?: string;
 	/**
 	 * The default checkpointing mode
 	 * - `"Enabled"`
 	 * - `"Disabled"`
+	 * 
+	 * `"Inherit"` is refused (400): the filesystem is where its
+	 * nodes inherit from.
 	 */
 	checkpointing?: CheckpointingMode;
 	/**
@@ -6535,6 +6857,8 @@ export interface UpdateFilesystem {
 	 * - `"CurlyBrackets"` (`{{SECRET}}`)
 	 * - `"EnvVar"` (`${SECRET}`)
 	 * - `"Disabled"`
+	 * 
+	 * `"Inherit"` is refused (400), like for `checkpointing`.
 	 */
 	interpolation?: InterpolationMode;
 	/**
@@ -6587,7 +6911,23 @@ export interface UpdateFilesystem {
  * Update a filesystem provider. Fields left null are unchanged.
  * Changes affecting how the repositories are reached (endpoint,
  * credential) trigger an immediate sync of the sourced
- * filesystems. Admin only.
+ * filesystems. Admin only; setting or changing a field that
+ * names a path on the Core host (`token_path`, an endpoint that
+ * is not an https URL) takes a super admin, clearing one does
+ * not.
+ * 
+ * Changing `endpoint` on a provider holding a credential needs
+ * it again in the same request, since the stored one is never
+ * sent to a new endpoint (it could otherwise be pointed at a
+ * server that collects it): a non-empty `credential`, or from a
+ * super admin `token_path`, even unchanged, or dropping it with
+ * `clear_credential: true` (nothing stored then reaches the new
+ * endpoint). Otherwise the update is refused (400). A plain admin
+ * cannot send a path (the stored one sent back is no change, but
+ * does not count), so re-enters the token inline. Sending the
+ * stored endpoint back is no change and needs nothing. A provider
+ * holding no credential (public repositories) changes its
+ * endpoint freely.
  * Response: [UpdateFilesystemProviderResponse].
  */
 export interface UpdateFilesystemProvider {
@@ -6599,11 +6939,21 @@ export interface UpdateFilesystemProvider {
 	 * Update the base URL. Cleartext `http://` and URL userinfo
 	 * (`https://<token>@github.com`) are refused with 400, like at
 	 * create: the token belongs in `credential` / `token_path`.
+	 * An endpoint that is not an https URL (a local path or a
+	 * `file://` URL) is super admin only (403), like at create.
+	 * 
+	 * A new value (compared trimmed, without a trailing `/`; the
+	 * stored value sent back is no change) on a provider holding a
+	 * credential needs `credential`, from a super admin
+	 * `token_path` (even unchanged), or `clear_credential: true` in
+	 * the same request, else 400: the stored credential is never
+	 * sent to a new endpoint.
 	 */
 	endpoint?: string;
 	/**
 	 * Update the automatic sync interval, in seconds
-	 * (`0` = manual Refresh only).
+	 * (`0` = manual Refresh only). At most `3153600000`
+	 * (100 years), else 400.
 	 */
 	poll_interval_secs?: U64;
 	/**
@@ -6623,12 +6973,16 @@ export interface UpdateFilesystemProvider {
 	/**
 	 * Update the path to the token file on the Core host,
 	 * switching the provider off (and clearing) any stored inline
-	 * credential. Cannot be combined with `credential`.
+	 * credential. Cannot be combined with `credential`. Super
+	 * admin only (403 for other admins), like at create.
 	 */
 	token_path?: string;
 	/**
 	 * Clear the credential entirely (public repositories): drops
-	 * any stored inline credential and `token_path`.
+	 * any stored inline credential and `token_path` (any admin).
+	 * Accepted alongside a new `endpoint` in place of the
+	 * credential, since nothing stored is left to reach it. Cannot
+	 * be combined with `credential` / `token_path` (400).
 	 */
 	clear_credential?: boolean;
 }
@@ -6660,10 +7014,41 @@ export interface UpdateFilesystemProviderEncryptionKey {
  * update is refused (400), also when concurrent updates together
  * would leave none. An update keeping a stored inline credential
  * part is refused (409, retry) when the stored credential changed
- * since it was read. Changes apply the next time a key on
- * the provider loads (keys already loaded stay cached;
- * Uninitialize one to force a reload).
- * Admin only.
+ * since it was read, or, when it sends `endpoint` /
+ * `auth_endpoint`, the endpoint moved since it was read (the kept
+ * part would reach an endpoint it was never entered for). A plain
+ * admin's update re-sending a connection field unchanged is refused
+ * (409, retry) when a concurrent update changed that field, so the
+ * stale value never reverts it. Changes
+ * apply the next time a key on the provider loads (keys already
+ * loaded stay cached; Uninitialize one to force a reload).
+ * Admin only; setting or changing a credential file path takes
+ * a super admin (403), clearing one (an empty string) does not.
+ * Changing anything but the name of a provider the app key (or a
+ * key holding a login provider's client secret) loads through,
+ * directly or down its chain, takes a super admin too (403): it
+ * decides whether the login providers' client secrets can be read.
+ * 
+ * Changing `endpoint`, or a Barbican provider's `auth_endpoint`,
+ * needs the credential again in the same request, since the
+ * stored one is never sent to a new endpoint (it could otherwise
+ * be pointed at a server that collects it). Sending the stored
+ * value back (compared trimmed) is no change and needs nothing.
+ * Either inline, as a non-empty `credential` (for OvhKms, a
+ * complete credential on its own: the token in `credential`, or
+ * `certificate` with its private key, combined or as
+ * `certificate_key`), with `encryption_key` when the provider is
+ * on files. With the endpoint moving, the stored OvhKms parts are
+ * not merged in: the parts sent replace the stored credential, so
+ * a token sent alone drops a stored certificate. Or, from a super
+ * admin, the credential file paths, even unchanged: every path
+ * the provider stores (`token_path`, `certificate_path`,
+ * `certificate_key_path`) sent again or cleared (an empty
+ * string), since one left out would still be sent to the new
+ * endpoint. Otherwise the update is refused (400, not naming a
+ * missing path). A plain admin cannot send a path (the stored
+ * one sent back is no change, but does not count), so re-enters
+ * the credential inline.
  * Response: [UpdateKeyProviderResponse].
  */
 export interface UpdateKeyProvider {
@@ -6675,11 +7060,17 @@ export interface UpdateKeyProvider {
 	 * Update the KMS endpoint. No URL userinfo
 	 * (`scheme://user:password@host`): 400, the credential belongs
 	 * in `credential` / `token_path`.
+	 * 
+	 * A new value (compared trimmed; the stored value sent back is
+	 * no change) needs the credential again in the same request,
+	 * else 400: see [UpdateKeyProvider].
 	 */
 	endpoint?: string;
 	/**
 	 * Barbican kind only. Update the Keystone identity endpoint.
-	 * No URL userinfo, like `endpoint`.
+	 * No URL userinfo, like `endpoint`. The application credential
+	 * secret is sent here, so a new value needs the credential again
+	 * in the same request too, else 400.
 	 */
 	auth_endpoint?: string;
 	/**
@@ -6708,7 +7099,8 @@ export interface UpdateKeyProvider {
 	 * private key combined, or pass it via `certificate_key`. A
 	 * partial update (only `credential` or only `certificate`)
 	 * keeps the other stored part, unless it is explicitly cleared
-	 * with an empty string.
+	 * with an empty string or the update moves `endpoint` (the
+	 * parts sent then replace the stored credential).
 	 * 
 	 * An empty string clears the stored certificate (and its
 	 * private key), keeping the stored token.
@@ -6731,20 +7123,27 @@ export interface UpdateKeyProvider {
 	 * (OvhKms this or `certificate_path`, Barbican / Vault this),
 	 * else 400. Only a path being set switches a provider holding
 	 * an inline credential to files; clearing one does not.
+	 * 
+	 * Setting or changing a credential file path (this,
+	 * `certificate_path`, `certificate_key_path`) is super admin
+	 * only (403 for other admins), like at create; any admin may
+	 * clear one.
 	 */
 	token_path?: string;
 	/**
 	 * OvhKms kind only. Update the path to the mTLS access
 	 * certificate PEM file on the Core host. An empty string clears
 	 * it: `token_path` must remain, and `certificate_key_path` be
-	 * cleared along with it (or unset), else 400.
+	 * cleared along with it (or unset), else 400. Setting or
+	 * changing it takes a super admin (403), like `token_path`.
 	 */
 	certificate_path?: string;
 	/**
 	 * OvhKms kind only. Update the path to the mTLS access
 	 * certificate's private key PEM file on the Core host. An empty
 	 * string clears it (the certificate PEM file then holds the
-	 * private key combined).
+	 * private key combined). Setting or changing it takes a super
+	 * admin (403), like `token_path`.
 	 */
 	certificate_key_path?: string;
 }
@@ -6755,7 +7154,9 @@ export interface UpdateKeyProvider {
  * master key. The key may be any kind whose own load chain does
  * not pass through this provider (400 otherwise: the key would
  * load through itself). No-op for providers using credential
- * files. Admin only.
+ * files. Admin only; a super admin's (403) on a provider the app
+ * key, or a key holding a login provider's client secret, loads
+ * through (see [UpdateKeyProvider]).
  * 
  * Compare-and-swap on the credential it read: an
  * [UpdateKeyProvider] storing a fresh credential in between
@@ -6776,13 +7177,17 @@ export interface UpdateNode {
 	id: NodeId;
 	/**
 	 * parent inode number. The new parent must be an active folder
-	 * on the node's filesystem (404).
+	 * on the node's filesystem (404; an archived folder or a file
+	 * is a 400). A change of parent is a move, checked like
+	 * [MoveNode]: an archived node is not moved (400, restore it
+	 * first), nor a folder into its own subtree (400), and a move
+	 * racing another one may be a conflict (409, retry).
 	 */
 	parent?: U64;
 	/**
 	 * The name of the node. Trimmed; it must be a single ordinary
 	 * path component: not empty, not `.` or `..`, and without `/`
-	 * or NUL characters (400).
+	 * or NUL characters (400). At most 255 bytes (400).
 	 */
 	name?: string;
 	/**
@@ -6930,14 +7335,23 @@ export interface UpdatePolicy {
 	enabled?: boolean;
 	/** The groups to which this policy applies. */
 	groups?: string[];
-	/** Filesystems the groups can access. */
+	/**
+	 * Filesystems the groups can access, replacing the list.
+	 * Duplicate ids are ignored.
+	 */
 	filesystems?: FilesystemId[];
 	/**
 	 * Grant every filesystem, current and future, bypassing
 	 * `filesystems`.
 	 */
 	all_filesystems?: boolean;
-	/** Secret environments the groups can interpolate into files. */
+	/**
+	 * Secret environments the groups may read secrets in (values
+	 * included) and, with `secret_write`, manage secrets in,
+	 * replacing the list. A grant also covers what the environment
+	 * inherits from its ancestors, never its descendants.
+	 * Duplicate ids are ignored.
+	 */
 	environments?: EnvironmentId[];
 	/**
 	 * Grant every environment, current and future, bypassing
@@ -6950,8 +7364,9 @@ export interface UpdatePolicy {
 	 */
 	filesystem_write?: boolean;
 	/**
-	 * Give the groups write access to secrets in the configured
-	 * environments (create / update / delete).
+	 * Let the groups create / update / delete secrets in the
+	 * granted environments. Otherwise the groups can read the
+	 * secrets, values included, but not change them.
 	 */
 	secret_write?: boolean;
 }
@@ -6965,7 +7380,8 @@ export interface UpdateSecret {
 	 * file syntax: not empty, no `=` or line breaks, and not
 	 * starting with `#` or `export ` (400). No `:` either: it
 	 * separates the name from the missing value behaviour in
-	 * interpolation references (`[[NAME:-default]]`) (400).
+	 * interpolation references (`[[NAME:-default]]`) (400). At
+	 * most 1024 bytes (400).
 	 */
 	name?: string;
 	/**
@@ -7005,7 +7421,8 @@ export interface UpdateSecretMapping {
 	provider?: SecretProviderId;
 	/**
 	 * Update the mapping's place in the environment's fallback
-	 * chain.
+	 * chain. At most `9223372036854775807` (the largest signed 64
+	 * bit integer), else 400.
 	 */
 	position?: U64;
 	/** Update how variable names map onto the remote store. */
@@ -7023,7 +7440,17 @@ export interface UpdateSecretMapping {
 /**
  * Update a secret provider. Fields left null are unchanged.
  * Updating drops the cached values of the provider's mappings.
- * Admin only.
+ * Admin only; setting `token_path` takes a super admin.
+ * 
+ * Changing `endpoint`, or a Barbican provider's `auth_endpoint`
+ * (the application credential secret is sent there), needs the
+ * credential again in the same request, since the stored one is
+ * never sent to a new endpoint (it could otherwise be pointed at
+ * a server that collects it): a non-empty `credential`, or from a
+ * super admin `token_path`, even unchanged. Otherwise the update
+ * is refused (400). A plain admin cannot send a path, so
+ * re-enters the credential inline. Sending the stored endpoint
+ * back (compared trimmed) is no change and needs nothing.
  * Response: [UpdateSecretProviderResponse].
  */
 export interface UpdateSecretProvider {
@@ -7035,11 +7462,18 @@ export interface UpdateSecretProvider {
 	 * Update the remote store endpoint. No URL userinfo
 	 * (`scheme://user:password@host`): 400, the credential belongs
 	 * in `credential` / `token_path`.
+	 * 
+	 * A new value (compared trimmed; the stored value sent back is
+	 * no change) needs `credential`, or from a super admin
+	 * `token_path` (even unchanged), in the same request, else 400:
+	 * the stored credential is never sent to a new endpoint.
 	 */
 	endpoint?: string;
 	/**
 	 * Barbican kind only. Update the Keystone identity endpoint.
-	 * No URL userinfo, like `endpoint`.
+	 * No URL userinfo, like `endpoint`. The application credential
+	 * secret is sent here, so a new value needs the credential
+	 * again in the same request too, like `endpoint`, else 400.
 	 */
 	auth_endpoint?: string;
 	/**
@@ -7064,12 +7498,19 @@ export interface UpdateSecretProvider {
 	/**
 	 * Update the path to the credential file on the Core host,
 	 * switching the provider off (and clearing) any stored inline
-	 * credential. Cannot be combined with `credential`.
+	 * credential. Cannot be combined with `credential`. Super
+	 * admin only (403 for other admins), like at create; storing an
+	 * inline `credential` instead clears it for any admin. Sent
+	 * unchanged by a super admin alongside a new `endpoint` /
+	 * `auth_endpoint`, it re-confirms the credential file for the
+	 * new endpoint; a plain admin may send the stored path back
+	 * (no change), but it does not count.
 	 */
 	token_path?: string;
 	/**
 	 * Update how long fetched values are served from the Core
-	 * memory cache, in seconds.
+	 * memory cache, in seconds. At most `9223372036854775807`
+	 * (the largest signed 64 bit integer), else 400.
 	 */
 	cache_ttl_secs?: U64;
 }
@@ -7093,6 +7534,37 @@ export interface UpdateSecretProviderEncryptionKey {
 }
 
 /**
+ * Update a signing key. Response: [UpdateSigningKeyResponse].
+ * 
+ * The caller must own the signing key, or be an admin. A
+ * non-admin updating another user's key is refused (403
+ * Forbidden). A super admin's key is a super admin's to update
+ * (it can manage login providers and trusted issuers): another
+ * admin may only disable it (`enabled: false` alone) or delete it,
+ * 403 otherwise. The public key can't change: create another key.
+ */
+export interface UpdateSigningKey {
+	/** The signing key ID */
+	id: SigningKeyId;
+	/**
+	 * Rename the signing key. Validated like the name the auth
+	 * api's `CreateSigningKey` takes: not empty, at most 200
+	 * characters, and unique among the owner's signing keys (400 /
+	 * 409 otherwise).
+	 */
+	name?: string;
+	/** Whether the signing key is enabled (can authenticate). */
+	enabled?: boolean;
+	/**
+	 * Source ip whitelist: CIDR ranges (`10.0.0.0/8`) or bare ips
+	 * from which requests signed with this key are accepted, on top
+	 * of the owning user's whitelist. Empty means all ips allowed.
+	 * Invalid entries are refused (400 Bad Request).
+	 */
+	cidr_whitelist?: string[];
+}
+
+/**
  * Update a user. Response: [UpdateUserResponse].
  * 
  * Requires admin. Users cannot disable themselves or change their
@@ -7107,10 +7579,15 @@ export interface UpdateUser {
 	username?: string;
 	/**
 	 * Whether user is enabled. Disabling the last enabled super
-	 * admin is refused (409 Conflict).
+	 * admin is refused (409 Conflict). Refused for a workload user
+	 * (400 Bad Request): its rule sets it, see
+	 * [UserWorkload](crate::entities::user::UserWorkload).
 	 */
 	enabled?: boolean;
-	/** The groups to assign to user */
+	/**
+	 * The groups to assign to user. Refused for a workload user
+	 * (400 Bad Request), like `admin` and `super_admin`.
+	 */
 	groups?: string[];
 	/**
 	 * User has full API access as an administrator.
@@ -7230,6 +7707,7 @@ export type ReadRequest =
 	| { type: "GetEncryptionKey", params: GetEncryptionKey }
 	| { type: "GetEncryptionKeyUsage", params: GetEncryptionKeyUsage }
 	| { type: "ListApiKeys", params: ListApiKeys }
+	| { type: "ListSigningKeys", params: ListSigningKeys }
 	| { type: "GetApiTokenInfo", params: GetApiTokenInfo }
 	| { type: "ListLogs", params: ListLogs }
 	| { type: "GetActivity", params: GetActivity };
@@ -7396,6 +7874,8 @@ export type WriteRequest =
 	| { type: "BatchDeletePolicies", params: BatchDeletePolicies }
 	| { type: "UpdateApiKey", params: UpdateApiKey }
 	| { type: "BatchDeleteApiKeys", params: BatchDeleteApiKeys }
+	| { type: "UpdateSigningKey", params: UpdateSigningKey }
+	| { type: "BatchDeleteSigningKeys", params: BatchDeleteSigningKeys }
 	| { type: "CreateApiToken", params: CreateApiToken }
 	| { type: "RenewApiToken", params: RenewApiToken }
 	| { type: "RevokeApiToken", params: RevokeApiToken };

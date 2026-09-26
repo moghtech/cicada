@@ -98,6 +98,8 @@ pub struct Env {
   pub cicada_disable_user_registration: Option<bool>,
   /// Override `reauthentication_window_seconds`
   pub cicada_reauthentication_window_seconds: Option<u64>,
+  /// Override `signed_request_timestamp_tolerance_ms`
+  pub cicada_signed_request_timestamp_tolerance_ms: Option<u64>,
   /// Override `enable_new_users`
   pub cicada_enable_new_users: Option<bool>,
   /// Override `lock_login_credentials_for`
@@ -186,6 +188,8 @@ pub struct Env {
   pub cicada_auth_rate_limit_window_seconds: Option<u64>,
   /// Override `trusted_proxies`
   pub cicada_trusted_proxies: Option<Vec<String>>,
+  /// Override `header_read_timeout_secs`
+  pub cicada_header_read_timeout_secs: Option<u64>,
 
   /// Override `cors_allowed_origins`
   pub cicada_cors_allowed_origins: Option<Vec<String>>,
@@ -319,8 +323,13 @@ pub struct CoreConfig {
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub lock_login_credentials_for: Vec<String>,
 
-  /// Optionally provide a specific jwt secret.
-  /// Passing nothing or an empty string will cause one to be generated.
+  /// Optionally provide a specific jwt secret, which signs and
+  /// verifies the session tokens: a random secret of at least 32
+  /// bytes (eg. `openssl rand -base64 48`). Anyone who knows or
+  /// guesses it can issue tokens for any user, and a shorter one can
+  /// be guessed offline from any token: Core logs a warning for it.
+  /// Passing nothing or an empty string will cause one to be generated
+  /// (sessions then end on restart).
   /// Default: "" (empty string)
   #[serde(default)]
   pub jwt_secret: String,
@@ -363,8 +372,11 @@ pub struct CoreConfig {
   /// of an issuer acts as its own user, with the rule's groups.
   ///
   /// Config file only. Every rule needs an `id` unique within its
-  /// issuer (`a-z A-Z 0-9 - _`). More issuers can be stored on the
-  /// database over the auth api by super admins.
+  /// issuer (`a-z A-Z 0-9 - _`): rules sharing one are refused, and
+  /// their user disabled. Changes reach the users of the rules at
+  /// the next start (a rule disabled there disables its user). More
+  /// issuers can be stored on the database over the auth api by
+  /// super admins.
   /// Default: none.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub trusted_issuers: Vec<TrustedIssuer>,
@@ -375,7 +387,13 @@ pub struct CoreConfig {
   /// seconds old: passwords, usernames, 2FA, linked logins, new api
   /// keys. Older sessions get `403` and have to log in again, so a
   /// leaked session token is not enough to take an account over
-  /// for good. The login provider / trusted issuer requests alone
+  /// for good. A session from token exchange (`/auth/token`, an
+  /// external login's `ExchangeExternalForJwt`, the Vault api's jwt
+  /// login) counts from when the provider authenticated the user
+  /// (its token's `auth_time`, else `iat`), not from the exchange,
+  /// and a browser external login from when the provider's callback
+  /// completed it, not from when the UI redeemed it. The login
+  /// provider / trusted issuer requests alone
   /// also take the api key of a super admin (Terraform, scripts),
   /// which has no login to be recent; the account requests refuse
   /// api keys (`403`) whatever this is set to. `0` disables the
@@ -383,6 +401,20 @@ pub struct CoreConfig {
   /// Default: `900` (15 minutes).
   #[serde(default = "default_reauthentication_window_seconds")]
   pub reauthentication_window_seconds: u64,
+
+  /// How far the `X-API-TIMESTAMP` of a signed request (a user's
+  /// signing key, a device, onboarding or recovery key) may be
+  /// from Core's clock, in milliseconds: the clock difference (plus
+  /// the latency of the request headers) signing clients may have.
+  /// The body must then arrive within this plus 30 seconds of the
+  /// timestamp (`408` otherwise), which is also how long a captured
+  /// request stays fresh: Core refuses the exact same signature a
+  /// second time within it (per Core instance), and a stale one
+  /// always. Raise it for clients
+  /// without a synchronized clock (NTP), at most `60000`.
+  /// Default: `1000`.
+  #[serde(default = "default_signed_request_timestamp_tolerance_ms")]
+  pub signed_request_timestamp_tolerance_ms: u64,
 
   // =================
   // = Rate Limiting =
@@ -409,9 +441,31 @@ pub struct CoreConfig {
   /// the keywords `private` (loopback + RFC 1918 / ULA ranges, the
   /// default when empty), `none` (never trust the headers) and
   /// `all` (trust every peer; only safe when Core is unreachable
-  /// except through the proxy).
+  /// except through the proxy). Every trusted proxy must append to
+  /// (or overwrite) `X-Forwarded-For`. ⚠️ `private` also trusts any
+  /// private peer which is no proxy: Docker's userland proxy
+  /// (published ports reached over IPv6), rootless Docker / Podman,
+  /// Kubernetes SNAT or a VPN hand Core connections from a private
+  /// address, whose headers the client sets. Use `none` when nothing
+  /// sits in front of Core.
   #[serde(default)]
   pub trusted_proxies: Vec<String>,
+
+  /// How many seconds Core waits for a client to send the headers
+  /// of a request before closing the connection, so clients can't
+  /// hold connections open by sending nothing, or their headers
+  /// slowly. Counted from the connection being accepted for the
+  /// first request, and on a kept alive http/1 connection from the
+  /// previous response, so idle kept alive connections are closed
+  /// after that long too. Behind a reverse proxy or load balancer
+  /// which keeps its connections to Core open longer than this
+  /// (Google Cloud's Application Load Balancer: 600 seconds), set
+  /// it above the proxy's backend keep alive (eg. `620`): the
+  /// proxy can otherwise send a request on a connection Core is
+  /// closing, and answer `502`. `0` waits without a limit.
+  /// Default: `30`.
+  #[serde(default = "default_header_read_timeout_secs")]
+  pub header_read_timeout_secs: u64,
 
   // =======
   // = CORS =
@@ -428,6 +482,10 @@ pub struct CoreConfig {
   /// Use SameSite=None (actually allows samesite) instead of SameSite=Lax.
   /// The third option, SameSite=Strict, won't work with external login,
   /// as the session cookie will be lost on redirect with auth provider.
+  /// SameSite=None requires a `Secure` cookie, so this only works when
+  /// `host` is https (or localhost). Only needed cross site: the UI
+  /// on another origin of the same site works without it. The
+  /// session cookie is host only (`__Host-id` on https).
   #[serde(default)]
   pub session_allow_cross_site: bool,
 
@@ -500,9 +558,9 @@ pub struct CoreConfig {
   #[serde(default = "default_ui_path")]
   pub ui_path: String,
 
-  /// Force the `index.html` to served with
-  /// 'Cache-Content: no-cache' header instead
-  /// of using content hash as ETag.
+  /// The `index.html` is always served with `Cache-Control:
+  /// no-cache` and a content hash ETag (revalidated on every load).
+  /// This drops the ETag, so it is downloaded in full every time.
   #[serde(default)]
   pub ui_index_force_no_cache: bool,
 }
@@ -539,12 +597,20 @@ fn default_reauthentication_window_seconds() -> u64 {
   15 * 60
 }
 
+fn default_signed_request_timestamp_tolerance_ms() -> u64 {
+  1_000
+}
+
 fn default_auth_rate_limit_max_attempts() -> u16 {
   5
 }
 
 fn default_auth_rate_limit_window_seconds() -> u64 {
   15
+}
+
+fn default_header_read_timeout_secs() -> u64 {
+  30
 }
 
 fn default_audit_log_retention_days() -> u32 {
@@ -586,12 +652,15 @@ impl Default for CoreConfig {
       trusted_issuers: Default::default(),
       reauthentication_window_seconds:
         default_reauthentication_window_seconds(),
+      signed_request_timestamp_tolerance_ms:
+        default_signed_request_timestamp_tolerance_ms(),
       auth_rate_limit_disabled: Default::default(),
       auth_rate_limit_max_attempts:
         default_auth_rate_limit_max_attempts(),
       auth_rate_limit_window_seconds:
         default_auth_rate_limit_window_seconds(),
       trusted_proxies: Default::default(),
+      header_read_timeout_secs: default_header_read_timeout_secs(),
       cors_allowed_origins: Default::default(),
       cors_allow_credentials: Default::default(),
       session_allow_cross_site: Default::default(),
@@ -638,6 +707,8 @@ impl CoreConfig {
       trusted_issuers: config.trusted_issuers,
       reauthentication_window_seconds: config
         .reauthentication_window_seconds,
+      signed_request_timestamp_tolerance_ms: config
+        .signed_request_timestamp_tolerance_ms,
       logging: config.logging,
       pretty_startup_config: config.pretty_startup_config,
       unsafe_unsanitized_startup_config: config
@@ -648,6 +719,7 @@ impl CoreConfig {
       auth_rate_limit_window_seconds: config
         .auth_rate_limit_window_seconds,
       trusted_proxies: config.trusted_proxies,
+      header_read_timeout_secs: config.header_read_timeout_secs,
       cors_allowed_origins: config.cors_allowed_origins,
       cors_allow_credentials: config.cors_allow_credentials,
       session_allow_cross_site: config.session_allow_cross_site,
@@ -888,6 +960,11 @@ impl mogh_server::ServerConfig for &CoreConfig {
         );
         mogh_server::TrustedProxies::None
       })
+  }
+  fn header_read_timeout(&self) -> Option<std::time::Duration> {
+    (self.header_read_timeout_secs != 0).then(|| {
+      std::time::Duration::from_secs(self.header_read_timeout_secs)
+    })
   }
 }
 

@@ -7,7 +7,7 @@
 //! - Information on configuring Cicada [Core][entities::config::core] and [Periphery][entities::config::periphery].
 //!
 
-use http::{Method, Uri};
+use http::Method;
 use mogh_error::anyhow;
 use mogh_pki::{Pkcs8PrivateKey, SpkiPublicKey};
 
@@ -28,6 +28,15 @@ pub mod ws;
 pub mod device;
 
 mod request;
+
+/// How much of an http request body Core reads: the signed body
+/// of a signed request (read before its signature is verified, the
+/// auth server's `signed_request_body_limit`), and axum's default
+/// body limit on the `/read` and `/write` JSON extractors. A larger
+/// body is refused `413` before any handler runs. The device
+/// websocket carries messages up to
+/// [MAX_MESSAGE_BYTES](crate::api::ws::MAX_MESSAGE_BYTES) instead.
+pub const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// The header a request carries its W3C trace context in
 /// (`mogh_logger::TRACEPARENT_HEADER`). Sent with the `logger`
@@ -84,6 +93,23 @@ impl CicadaClient {
       )?,
       core_public_key: self.core_public_key,
     })
+  }
+
+  /// Configure a client authenticating as the user owning the
+  /// signing key `private_key` (pkcs8, base64 der or pem: the
+  /// `private_key` the auth api's `CreateSigningKey` returns, or
+  /// one of a pair generated elsewhere whose public key was given
+  /// to it), then finish with [CicadaClientBuilder::build]. Every
+  /// request is signed with it (`X-API-TYPE: User`), the key itself
+  /// is never sent. [auth_manage](Self::auth_manage) is signed too:
+  /// Core lets a signing key do what an api key may there (the login
+  /// provider / trusted issuer management of a super admin, deleting
+  /// a key), not the account requests.
+  pub fn signing_key(
+    address: impl Into<String>,
+    private_key: &Pkcs8PrivateKey,
+  ) -> CicadaClientBuilder<'_> {
+    Self::builder(address, ClientType::User, private_key)
   }
 
   /// Configure a new cicada client for the given
@@ -206,12 +232,29 @@ pub fn http_address(address: &str) -> String {
   address.trim_end_matches('/').to_string()
 }
 
+/// What a request signature (a user's signing key, a device /
+/// onboarding key / recovery key) covers: `{METHOD}|{path_and_query}|{timestamp}|{sha256(body)}`,
+/// the scheme of mogh_auth_server's signed requests
+/// ([mogh_auth_client::signature::pki_auth_prologue]), which Core
+/// verifies them with. The body is the exact bytes sent (empty for
+/// the `GET /ws` upgrade), the path and query as Core receives them.
+///
+/// Since 0.19 (mogh_auth 5): 0.18 and earlier signed
+/// `{method}|{uri}|{timestamp}` without the body, which Core no
+/// longer accepts, and the other way around. Core and its devices
+/// upgrade together.
 pub fn pki_auth_prologue(
   method: &Method,
-  uri: &Uri,
+  path_and_query: &str,
   timestamp: i64,
+  body: &[u8],
 ) -> String {
-  format!("{method}|{uri}|{timestamp}")
+  mogh_auth_client::signature::pki_auth_prologue(
+    method.as_str(),
+    path_and_query,
+    timestamp,
+    body,
+  )
 }
 
 /// Possible client states based on

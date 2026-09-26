@@ -50,8 +50,10 @@ pub struct DeviceRecord {
   /// Live state, not persisted.
   #[serde(default)]
   pub mounts: Vec<MountInfo>,
-  /// When the device last had a live connection (last inbound
-  /// frame; flushed periodically while connected).
+  /// When the device was last seen. With a websocket, its last
+  /// inbound frame (flushed periodically while connected and at
+  /// connect / disconnect); without one, its latest signed http
+  /// request (throttled).
   #[serde(default)]
   #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
   pub last_seen_at: Option<Iso8601Timestamp>,
@@ -93,7 +95,8 @@ pub enum DeviceSortBy {
   /// Sort by enabled, enabled devices first.
   Enabled,
   /// Sort by live connection, connected devices first, then by
-  /// last seen (most recent first, never connected last).
+  /// [last seen](DeviceRecord::last_seen_at) (most recent first,
+  /// never seen last).
   Connected,
   /// Sort by creation time, newest first.
   CreatedAt,

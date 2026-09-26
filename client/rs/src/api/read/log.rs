@@ -65,6 +65,8 @@ pub struct ListLogs {
   /// the login providers and trusted issuers from the Core config
   /// (a login through one targets it by name). Combine with
   /// `target_kinds`, since names are only unique within a kind.
+  /// A name over 1024 bytes is recorded cut, marked with `…` plus
+  /// a short hash, so only that recorded form matches.
   /// Empty: all names.
   #[serde(default)]
   pub target_names: Vec<String>,

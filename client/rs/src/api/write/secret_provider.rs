@@ -33,7 +33,8 @@ pub fn create_secret_provider() {}
 /// are verified against the remote store before the provider is
 /// created; add mappings afterwards with
 /// [crate::api::write::CreateSecretMapping].
-/// Admin only. Response: [CreateSecretProviderResponse].
+/// Admin only; `token_path` takes a super admin.
+/// Response: [CreateSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -60,8 +61,9 @@ pub struct CreateSecretProvider {
   /// No URL userinfo, like `endpoint`.
   pub auth_endpoint: Option<String>,
   /// For Vault kind (optional), the AppRole role id. The
-  /// provider then logs in through `auth/approle/login` and
-  /// `token_path` holds the secret id.
+  /// provider then logs in through `auth/approle/login` and the
+  /// credential (`credential` or the file at `token_path`) holds
+  /// the secret id.
   /// For Barbican kind (required), the Keystone application
   /// credential id (UUID).
   pub credential_id: Option<String>,
@@ -78,10 +80,17 @@ pub struct CreateSecretProvider {
   /// `credential` would hold inline, read on use (so the file can
   /// be rotated externally). Exactly one of `credential` /
   /// `token_path` is required.
+  ///
+  /// Super admin only (403 for other admins): Core reads the file
+  /// and sends its contents to `endpoint` (the Vault token header,
+  /// the Barbican authentication body), so the path could
+  /// otherwise pass on any file Core can read, such as its own
+  /// JWT secret, database password or Disk key files.
   pub token_path: Option<String>,
   /// How long fetched values are served from the Core memory
   /// cache before being fetched again, in seconds.
-  /// Default: `120`.
+  /// Default: `120`. At most `9223372036854775807` (the largest
+  /// signed 64 bit integer), else 400.
   pub cache_ttl_secs: Option<U64>,
 }
 
@@ -106,7 +115,17 @@ pub fn update_secret_provider() {}
 
 /// Update a secret provider. Fields left null are unchanged.
 /// Updating drops the cached values of the provider's mappings.
-/// Admin only.
+/// Admin only; setting `token_path` takes a super admin.
+///
+/// Changing `endpoint`, or a Barbican provider's `auth_endpoint`
+/// (the application credential secret is sent there), needs the
+/// credential again in the same request, since the stored one is
+/// never sent to a new endpoint (it could otherwise be pointed at
+/// a server that collects it): a non-empty `credential`, or from a
+/// super admin `token_path`, even unchanged. Otherwise the update
+/// is refused (400). A plain admin cannot send a path, so
+/// re-enters the credential inline. Sending the stored endpoint
+/// back (compared trimmed) is no change and needs nothing.
 /// Response: [UpdateSecretProviderResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -123,10 +142,17 @@ pub struct UpdateSecretProvider {
   /// Update the remote store endpoint. No URL userinfo
   /// (`scheme://user:password@host`): 400, the credential belongs
   /// in `credential` / `token_path`.
+  ///
+  /// A new value (compared trimmed; the stored value sent back is
+  /// no change) needs `credential`, or from a super admin
+  /// `token_path` (even unchanged), in the same request, else 400:
+  /// the stored credential is never sent to a new endpoint.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub endpoint: Option<String>,
   /// Barbican kind only. Update the Keystone identity endpoint.
-  /// No URL userinfo, like `endpoint`.
+  /// No URL userinfo, like `endpoint`. The application credential
+  /// secret is sent here, so a new value needs the credential
+  /// again in the same request too, like `endpoint`, else 400.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub auth_endpoint: Option<String>,
   /// Update the Vault AppRole role id / Keystone application
@@ -147,11 +173,18 @@ pub struct UpdateSecretProvider {
   pub encryption_key: Option<EncryptionKeyId>,
   /// Update the path to the credential file on the Core host,
   /// switching the provider off (and clearing) any stored inline
-  /// credential. Cannot be combined with `credential`.
+  /// credential. Cannot be combined with `credential`. Super
+  /// admin only (403 for other admins), like at create; storing an
+  /// inline `credential` instead clears it for any admin. Sent
+  /// unchanged by a super admin alongside a new `endpoint` /
+  /// `auth_endpoint`, it re-confirms the credential file for the
+  /// new endpoint; a plain admin may send the stored path back
+  /// (no change), but it does not count.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub token_path: Option<String>,
   /// Update how long fetched values are served from the Core
-  /// memory cache, in seconds.
+  /// memory cache, in seconds. At most `9223372036854775807`
+  /// (the largest signed 64 bit integer), else 400.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub cache_ttl_secs: Option<U64>,
 }

@@ -25,7 +25,10 @@ pub fn update_api_key() {}
 /// Update an api key. Response: [UpdateApiKeyResponse].
 ///
 /// The caller must own the api key, or be an admin. A non-admin
-/// updating another user's key is refused (403 Forbidden).
+/// updating another user's key is refused (403 Forbidden). A
+/// super admin's key is a super admin's to update (it can manage
+/// login providers and trusted issuers): another admin may only
+/// disable it (`enabled: false` alone) or delete it, 403 otherwise.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -35,7 +38,9 @@ pub fn update_api_key() {}
 pub struct UpdateApiKey {
   /// The api_key ID
   pub id: ApiKeyId,
-  /// The name of the api key
+  /// Rename the api key. Validated like the name the auth api's
+  /// `CreateApiKey` takes: not empty, at most 200 characters, and
+  /// unique among the owner's api keys (400 / 409 otherwise).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// Whether the api key is enabled / can onboard.
@@ -70,7 +75,8 @@ pub fn batch_delete_api_keys() {}
 
 /// Batch delete api keys. Response: [BatchDeleteApiKeysResponse].
 ///
-/// Api keys are deleted by their owner or by an admin. Ids the
+/// Api keys are deleted by their owner or by an admin (a super
+/// admin's included: removal never grants anything). Ids the
 /// caller may not manage are dropped from the batch rather than
 /// failing it, so the response holds only the keys deleted.
 #[typeshare]

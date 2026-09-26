@@ -127,6 +127,8 @@ use crate::api::write;
     // API KEY
     write::update_api_key,
     write::batch_delete_api_keys,
+    write::update_signing_key,
+    write::batch_delete_signing_keys,
     // API TOKEN
     write::create_api_token,
     write::renew_api_token,

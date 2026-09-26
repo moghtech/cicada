@@ -346,10 +346,16 @@ impl Device {
   /// configured timeouts (nothing may hang a supervisor or a
   /// caller's thread) and honoring `core_tls_insecure_skip_verify`,
   /// so that a self-signed Core can be onboarded against.
+  ///
+  /// Idle connections are dropped after 20s, before Core closes
+  /// them: Core closes an idle kept-alive http/1 connection after
+  /// 30s (its header read timeout, mogh_server 2.1), and a request
+  /// sent on one just as it closes fails.
   pub(crate) fn reqwest_client(
     &self,
   ) -> anyhow::Result<crate::reqwest::blocking::Client> {
     crate::reqwest::blocking::Client::builder()
+      .pool_idle_timeout(Duration::from_secs(20))
       .connect_timeout(Duration::from_secs(
         self.config.core_connect_timeout_secs,
       ))

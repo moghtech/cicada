@@ -41,17 +41,22 @@ pub struct CreateFilesystem {
   /// without `/` or NUL characters (400). None of `, | ; ?` or a
   /// line break either: they separate mount specs, their
   /// parameters and hook selectors, and start the query of a
-  /// `cicada://` path (400).
+  /// `cicada://` path (400). At most 255 bytes (400).
   pub name: String,
   /// The default checkpointing mode
   /// - `"Enabled"`
   /// - `"Disabled"`
+  ///
+  /// `"Inherit"` is refused (400): the filesystem is where its
+  /// nodes inherit from.
   pub checkpointing: Option<CheckpointingMode>,
   /// The default interpolation mode
   /// - `"Brackets"` (`[[SECRET]]`)
   /// - `"CurlyBrackets"` (`{{SECRET}}`)
   /// - `"EnvVar"` (`${SECRET}`)
   /// - `"Disabled"`
+  ///
+  /// `"Inherit"` is refused (400), like for `checkpointing`.
   pub interpolation: Option<InterpolationMode>,
   /// The filesystem-wide encryption key for file data.
   /// Default: the current global default key, resolved and stored
@@ -108,11 +113,15 @@ pub struct UpdateFilesystem {
   /// `<mount_root>/<name>`. None of `, | ; ?` or a line break
   /// either: they separate mount specs, their parameters and hook
   /// selectors, and start the query of a `cicada://` path (400).
+  /// At most 255 bytes (400).
   #[serde(skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
   /// The default checkpointing mode
   /// - `"Enabled"`
   /// - `"Disabled"`
+  ///
+  /// `"Inherit"` is refused (400): the filesystem is where its
+  /// nodes inherit from.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub checkpointing: Option<CheckpointingMode>,
   /// The default interpolation mode
@@ -120,6 +129,8 @@ pub struct UpdateFilesystem {
   /// - `"CurlyBrackets"` (`{{SECRET}}`)
   /// - `"EnvVar"` (`${SECRET}`)
   /// - `"Disabled"`
+  ///
+  /// `"Inherit"` is refused (400), like for `checkpointing`.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub interpolation: Option<InterpolationMode>,
   /// Set the filesystem-wide encryption key. Every node on the

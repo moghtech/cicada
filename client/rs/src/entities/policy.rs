@@ -6,7 +6,8 @@ use crate::entities::{
   filesystem::FilesystemId,
 };
 
-/// Give groups access to filesystems and nodes
+/// Give groups access to filesystems and nodes, and to the
+/// secrets of secret environments.
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -19,7 +20,11 @@ pub struct PolicyRecord {
   pub enabled: bool,
   /// The groups to which this policy applies.
   pub groups: Vec<String>,
-  /// Secret environments the groups can interpolate into files.
+  /// Secret environments the groups may read secrets in, values
+  /// included (secret reads, env file exports, Vault API reads,
+  /// interpolation into files), and with `secret_write` also
+  /// manage secrets in. A grant also covers what the environment
+  /// inherits from its ancestors, never its descendants.
   /// Bypassed by `all_environments`.
   pub environments: Vec<EnvironmentId>,
   /// The current paths of `environments` (`app/prod`), index
@@ -31,9 +36,11 @@ pub struct PolicyRecord {
   /// `environments` list. The list is kept (but ignored) while
   /// this is on, so turning it back off restores it.
   pub all_environments: bool,
-  /// Give the groups write access to secrets in the configured
-  /// environments (create / update / delete).
-  /// Otherwise secrets can only be interpolated.
+  /// Let the groups create / update / delete secrets in the
+  /// granted environments (`environments`, or
+  /// `all_environments`). Otherwise the groups can read the
+  /// secrets, values included (secret reads, env file exports,
+  /// Vault API reads, interpolation), but not change them.
   pub secret_write: bool,
   /// Filesystems the groups can access.
   /// Bypassed by `all_filesystems`.

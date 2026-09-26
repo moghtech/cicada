@@ -20,6 +20,7 @@ mod recovery_key;
 mod secret;
 mod secret_mapping;
 mod secret_provider;
+mod signing_key;
 mod user;
 
 pub use api_key::*;
@@ -39,6 +40,7 @@ pub use recovery_key::*;
 pub use secret::*;
 pub use secret_mapping::*;
 pub use secret_provider::*;
+pub use signing_key::*;
 pub use user::*;
 
 //

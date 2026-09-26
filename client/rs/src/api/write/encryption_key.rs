@@ -66,6 +66,12 @@ pub struct CreateEncryptionKey {
   /// Refused (400) for Memory / Database keys and for External
   /// keys on OvhKms / Barbican providers, which have no location
   /// to name.
+  ///
+  /// A Disk key's path is super admin only (403 for other
+  /// admins), so creating a Disk key takes a super admin: Core
+  /// reads (or writes) the file at the path, which could
+  /// otherwise name any file on the Core host. (A Vault
+  /// provider's KV location is not a host path: any admin.)
   pub path: Option<String>,
   /// External kind (required): the key provider holding the KMS
   /// connection and credential the key is reached through. Its
@@ -115,7 +121,11 @@ pub type CreateEncryptionKeyResponse = EncryptionKeyRecord;
 )]
 pub fn update_encryption_key() {}
 
-/// Update an encryption key. Response: [UpdateEncryptionKeyResponse].
+/// Update an encryption key. An archived key cannot be made the
+/// default or the app key (400), and a `default` / `app` flag
+/// change racing the key's archive fails with 409: the archive
+/// won, and an archived key holds neither flag.
+/// Response: [UpdateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -136,6 +146,9 @@ pub struct UpdateEncryptionKey {
   /// blob, like a pre-existing file at create time), else 400.
   /// A typo would otherwise only surface at the next restart as
   /// a key that no longer loads.
+  ///
+  /// Super admin only (403 for other admins), like at create: it
+  /// names a file on the Core host.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub path: Option<String>,
   /// External kind only. Move the key onto another key provider
@@ -146,6 +159,10 @@ pub struct UpdateEncryptionKey {
   /// or the next restart, when it loads through the new provider
   /// and is verified as usual. Refused (400) when the new
   /// provider's credential loads through this key (a loop).
+  ///
+  /// Super admin only (403 for other admins) when the key guards
+  /// the login providers' client secrets: the app key, a key a
+  /// client secret rests under, or a key on either's load chain.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub provider: Option<KeyProviderId>,
   /// `true` makes this key the explicit default for newly
@@ -170,10 +187,12 @@ pub struct UpdateEncryptionKey {
   /// `unrotated_app_secrets`) and errors; sending `true` again
   /// moves the rest.
   ///
-  /// `false` unsets it and moves nothing: new app secrets then go
+  /// `false` unsets it and moves nothing: new TOTP secrets then go
   /// under the default key if it loads by itself (no Memory key on
   /// its provider chain), else the most recently created key which
-  /// does.
+  /// does. A login provider's client secret never takes that
+  /// fallback: storing one is refused (409) until an app key is
+  /// chosen again.
   ///
   /// Super admin only whenever it changes the flag or moves
   /// secrets (`true`, or `false` on the app key).
@@ -248,7 +267,11 @@ pub fn uninitialize_encryption_key() {}
 /// Uninitialize an in-memory encryption key after it has been initialized.
 /// Admin only; the app key takes a super admin, as unloading it
 /// takes every app secret with it (TOTP logins, stored login
-/// providers) until it is initialized again.
+/// providers) until it is initialized again. So does a key a login
+/// provider's client secret still rests under, and any key on the
+/// load chain of either (a bootstrap key of a key provider they
+/// load through): their providers show as disabled until it loads
+/// again.
 /// Response: [UninitializeEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
@@ -304,7 +327,12 @@ pub fn rotate_encryption_key() {}
 /// pinning the old key. The default flag stays on `from`; the app
 /// flag moves to `to` with the app secrets (every app secret
 /// follows the app key). Super admin only when `from` is the app
-/// key or holds any login provider's client secret.
+/// key, holds any login provider's client secret, or is on the
+/// load chain of either (it bootstraps a key provider they load
+/// through). Checked again at the write: a plain admin's rotation
+/// never moves a client secret, nor a TOTP secret off what became
+/// the app key meanwhile; those stay under `from` and the rotation
+/// answers 403 once everything else moved.
 /// Admin only. Response: [RotateEncryptionKeyResponse].
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, Resolve)]
