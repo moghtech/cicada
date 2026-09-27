@@ -1,6 +1,6 @@
 import { TablePagination } from "@/components/pagination";
 import { keepPreviousData } from "@tanstack/react-query";
-import { DataTable, SearchInput, SortableHeader } from "mogh_ui";
+import { DataTable, SearchInput } from "mogh_ui";
 import CreateEnvironment from "@/create/environment";
 import {
   useInvalidate,
@@ -9,7 +9,7 @@ import {
   useUser,
   useWrite,
 } from "@/lib/hooks";
-import { updatedAtColumn, useListPage } from "@/lib/list";
+import { useListPage } from "@/lib/list";
 import { Badge, Group, Text } from "@mantine/core";
 import { Types } from "cicada_client";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
@@ -77,11 +77,10 @@ const EnvironmentsPage = () => {
         selectOptions={selectOptions}
         columns={[
           {
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Name" />
-            ),
+            header: "Name",
             id: Types.EnvironmentSortBy.Name,
             accessorKey: "path",
+            enableSorting: false,
             cell: ({ row }) => (
               <EnvironmentLink
                 id={row.original.id}
@@ -98,13 +97,8 @@ const EnvironmentsPage = () => {
             ),
           },
           {
-            // The key column shows the key's name, which lives on
-            // another table: no server sort key, so not sortable.
-            header: ({ column }) => (
-              <SortableHeader column={column} title="Encryption Key" />
-            ),
+            header: "Encryption Key",
             accessorKey: "encryption_key",
-            enableSorting: false,
             cell: ({ row }) => (
               <Group gap="xs" wrap="nowrap">
                 {row.original.encryption_key && (
@@ -151,9 +145,12 @@ const EnvironmentsPage = () => {
               </Text>
             ),
           },
-          updatedAtColumn<Types.EnvironmentRecord>(
-            Types.EnvironmentSortBy.UpdatedAt,
-          ),
+          {
+            header: "Updated At",
+            accessorKey: "updated_at",
+            cell: ({ row }) =>
+              new Date(row.original.updated_at).toLocaleString(),
+          },
         ]}
       />
     );
