@@ -14,25 +14,32 @@ import {
 } from "@/lib/environment";
 import { Badge, Button, Group, Stack, Text } from "@mantine/core";
 import { notifications } from "@mantine/notifications";
-import { useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useQueryClient } from "@tanstack/react-query";
 import { Types } from "cicada_client";
 import {
+  DataTable,
   EntityHeader,
   EntityPage,
   PageBreadcrumbs,
   PageGuard,
+  SearchInput,
   Section,
+  SortableHeader,
 } from "mogh_ui";
 import { useNavigate, useParams } from "react-router-dom";
+import BatchDelete from "@/components/batch-delete";
 import ConfirmDelete from "@/components/confirm-delete";
 import ResourceSelector from "@/components/resource-selector";
 import ResourceLink, { EnvironmentLink } from "@/components/resource-link";
 import EnvironmentPath from "@/components/environment-path";
 import InfoRow from "@/components/info-row";
 import LogsSection from "@/components/logs-table";
+import { TablePagination } from "@/components/pagination";
+import CreateEnvironment from "@/create/environment";
+import { updatedAtColumn, useListPage } from "@/lib/list";
 import SecretsTable from "@/pages/environments/secrets";
 import SecretMappingsTable from "@/pages/environments/mappings";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 
 /** The environment's path (a root's path is its name). */
 const pathOf = (environment: Types.EnvironmentRecord) =>
@@ -232,16 +239,134 @@ export default function EnvironmentPage() {
   );
 }
 
-/** The environments nested directly under this one. */
+/** The environments nested directly under this one: the filter is
+ * fixed to the parent, and creates are locked under it. */
 function ChildrenSection({
   environment,
 }: {
   environment: Types.EnvironmentRecord;
 }) {
-  const { data, isPending } = useRead("ListEnvironments", {
-    parent: environment.id,
-    limit: 0,
+  const inv = useInvalidate();
+  const isAdmin = useUser().data?.admin ?? false;
+
+  const tableKey = "environment-children-table-v1";
+  const {
+    search,
+    setSearch,
+    page,
+    setPage,
+    params,
+    tableSortProps,
+    setSelected,
+    selectedIds,
+    selectOptions,
+  } = useListPage({
+    tableKey,
+    sortKeys: Object.values(Types.EnvironmentSortBy),
+    deps: [environment.id],
   });
+  const { data, isPending } = useRead(
+    "ListEnvironments",
+    { parent: environment.id, ...params },
+    { placeholderData: keepPreviousData },
+  );
+  const { mutateAsync: batchDelete } = useWrite("BatchDeleteEnvironments", {
+    onSuccess: (deleted) => {
+      notifications.show({
+        message: `Deleted ${deleted.length} environment${deleted.length === 1 ? "" : "s"}.`,
+        color: "green",
+      });
+      inv(["ListEnvironments"], ["ListSecrets"]);
+      setSelected({});
+    },
+  });
+
+  // Memoized on the (debounced) query result: search keystrokes
+  // re-render the page, but the table only re-renders when its
+  // rows or selection change.
+  const Table = useMemo(
+    () => (
+      <DataTable
+        tableKey={tableKey}
+        data={data ?? []}
+        {...tableSortProps}
+        selectOptions={selectOptions}
+        columns={[
+          {
+            // All rows are direct children, so the path order the
+            // key sorts by is their name order.
+            header: ({ column }) => (
+              <SortableHeader column={column} title="Name" />
+            ),
+            id: Types.EnvironmentSortBy.Name,
+            accessorKey: "path",
+            cell: ({ row }) => (
+              <EnvironmentLink
+                id={row.original.id}
+                path={pathOf(row.original)}
+              />
+            ),
+          },
+          {
+            header: "Encryption Key",
+            accessorKey: "encryption_key",
+            enableSorting: false,
+            cell: ({ row }) => (
+              <Group gap="xs" wrap="nowrap">
+                {row.original.encryption_key && (
+                  <ResourceLink
+                    type="EncryptionKey"
+                    id={row.original.encryption_key}
+                  />
+                )}
+                {Number(row.original.unrotated_secrets ?? 0) > 0 && (
+                  <Badge color="yellow" variant="light">
+                    {row.original.unrotated_secrets} unrotated
+                  </Badge>
+                )}
+              </Group>
+            ),
+          },
+          {
+            header: "Access",
+            accessorKey: "id",
+            enableSorting: false,
+            cell: ({ row }) =>
+              // Only granted environments are listed, so every
+              // row is at least readable.
+              row.original.write ? (
+                <Badge variant="light" color="green">
+                  Read / Write
+                </Badge>
+              ) : (
+                <Badge variant="light" color="blue">
+                  Read
+                </Badge>
+              ),
+          },
+          {
+            header: "Description",
+            accessorKey: "description",
+            enableSorting: false,
+            cell: ({ row }) => (
+              <Text className="text-ellipsis" maw={{ base: 200, lg: 300 }}>
+                {row.original.description || (
+                  <Text c="dimmed" span>
+                    No description
+                  </Text>
+                )}
+              </Text>
+            ),
+          },
+          updatedAtColumn<Types.EnvironmentRecord>(
+            Types.EnvironmentSortBy.UpdatedAt,
+          ),
+        ]}
+      />
+    ),
+    [data, selectOptions, tableSortProps],
+  );
+
   return (
     <Section
       title="Children"
@@ -250,19 +375,24 @@ function ChildrenSection({
       mt="md"
       isPending={isPending}
     >
-      {data?.length ? (
-        <Group gap="md">
-          {data.map((child) => (
-            <EnvironmentLink
-              key={child.id}
-              id={child.id}
-              path={pathOf(child)}
-            />
-          ))}
-        </Group>
-      ) : (
-        <Text c="dimmed">No child environments.</Text>
-      )}
+      <Group>
+        {isAdmin && <CreateEnvironment parent={environment.id} />}
+        {isAdmin && (
+          <BatchDelete
+            entity="Environment"
+            items={data}
+            selectedIds={selectedIds}
+            onDelete={(ids) => batchDelete({ ids })}
+            // Leaf names repeat across the tree: list full paths.
+            label={(child) => <EnvironmentPath path={pathOf(child)} />}
+            note="The environments move to the Archive, where they can be restored or permanently deleted. An archived environment stops resolving; its secrets stay put."
+          />
+        )}
+        <SearchInput value={search} onSearch={setSearch} />
+
+        <TablePagination page={page} setPage={setPage} count={data?.length} />
+      </Group>
+      {Table}
     </Section>
   );
 }
@@ -309,6 +439,7 @@ function Config({
       title="Configuration"
       icon={<ICONS.Config size="1.3rem" />}
       description="The parent environment this one inherits from (moving it moves its whole subtree, and changes every path in it), and the encryption key every local secret encrypts under (changing it rotates all secrets onto the new key)."
+      mt="md"
     >
       <Stack gap="md">
         <InfoRow label="Parent" align="center">

@@ -9,7 +9,13 @@ import { notifications } from "@mantine/notifications";
 import { Plus } from "lucide-react";
 import { useShiftKeyListener } from "mogh_ui";
 
-export default function CreateEnvironment() {
+export default function CreateEnvironment({
+  parent,
+}: {
+  /** Lock the new environment under this parent (the environment
+   * page's children section): the selector is fixed and hidden. */
+  parent?: string;
+}) {
   const [opened, { open, close, toggle }] = useDisclosure(false);
   useShiftKeyListener("N", () => open());
   return (
@@ -31,13 +37,19 @@ export default function CreateEnvironment() {
         mah="calc(100vh - 300px)"
         style={{ overflowY: "auto" }}
       >
-        <CreateEnvironmentForm close={close} />
+        <CreateEnvironmentForm close={close} lockedParent={parent} />
       </Popover.Dropdown>
     </Popover>
   );
 }
 
-function CreateEnvironmentForm({ close }: { close: () => void }) {
+function CreateEnvironmentForm({
+  close,
+  lockedParent,
+}: {
+  close: () => void;
+  lockedParent?: string;
+}) {
   const inv = useInvalidate();
   const { mutate, isPending } = useWrite("CreateEnvironment", {
     onSuccess: () => {
@@ -50,7 +62,7 @@ function CreateEnvironmentForm({ close }: { close: () => void }) {
     mode: "controlled",
     initialValues: {
       name: "",
-      parent: undefined as string | undefined,
+      parent: lockedParent as string | undefined,
       description: "",
       encryption_key: undefined as string | undefined,
     },
@@ -105,16 +117,18 @@ function CreateEnvironmentForm({ close }: { close: () => void }) {
         }
         key={form.key("name")}
       />
-      <ResourceSelector
-        type="Environment"
-        label="Parent"
-        description="Optional. The new environment inherits the parent's secrets and mappings beneath its own."
-        selected={parent}
-        onSelect={(id) => form.setFieldValue("parent", id || undefined)}
-        withinPortal={false}
-        clearable
-        placeholder="Root (no parent)"
-      />
+      {!lockedParent && (
+        <ResourceSelector
+          type="Environment"
+          label="Parent"
+          description="Optional. The new environment inherits the parent's secrets and mappings beneath its own."
+          selected={parent}
+          onSelect={(id) => form.setFieldValue("parent", id || undefined)}
+          withinPortal={false}
+          clearable
+          placeholder="Root (no parent)"
+        />
+      )}
       <TextInput
         {...form.getInputProps("description")}
         label="Description"

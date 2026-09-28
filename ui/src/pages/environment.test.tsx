@@ -146,10 +146,13 @@ function serve(forbidden: string[] = []) {
 const renderPage = (at: string) =>
   renderApp(<EnvironmentPage />, { path: "/environments/:environment", at });
 
-/** The Configuration section's rows. */
+/** The Configuration section's rows. The children table renders
+ * its "Encryption Key" column header as a `p` too, but inside a
+ * `th`; the row label is the one outside any header cell. */
 async function configRow(label: "Parent" | "Encryption Key") {
-  const cell = await screen.findByText(label, { selector: "p" });
-  return within(cell.parentElement as HTMLElement);
+  const cells = await screen.findAllByText(label, { selector: "p" });
+  const cell = cells.find((cell) => !cell.closest("th"));
+  return within(cell!.parentElement as HTMLElement);
 }
 
 /** Opens a ResourceSelector (by the label it shows) and picks the
