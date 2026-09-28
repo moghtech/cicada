@@ -127,8 +127,12 @@ func (r *filesystemResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "The filesystem-wide encryption key id (`enckey_...`): every file on the " +
 					"filesystem encrypts under it. Defaults to the global default encryption key, resolved at " +
-					"creation. Changing it rotates every file (and its checkpoints) on the filesystem onto the " +
-					"new key.",
+					"creation. Omitting it only orders the filesystem after the provider itself, so in an apply " +
+					"that also creates the intended default key the filesystem can be created first and silently " +
+					"land on whatever key exists at that moment; when keys and filesystems live in one " +
+					"configuration, reference the key id here (`cicada_encryption_key.<name>.id`) instead of " +
+					"relying on the default. Changing it rotates every file (and its checkpoints) on the " +
+					"filesystem onto the new key.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},

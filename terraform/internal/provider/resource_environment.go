@@ -125,8 +125,13 @@ func (r *environmentResource) Schema(_ context.Context, _ resource.SchemaRequest
 			},
 			"encryption_key": schema.StringAttribute{
 				MarkdownDescription: "Encryption key id (`enckey_...`) every secret in the environment " +
-					"encrypts under. Defaults to the global default encryption key. Changing it rotates " +
-					"every secret in the environment onto the new key.",
+					"encrypts under. Defaults to the global default encryption key, resolved at creation. " +
+					"Omitting it only orders the environment after the provider itself, so in an apply that " +
+					"also creates the intended default key the environment can be created first and silently " +
+					"land on whatever key exists at that moment; when keys and environments live in one " +
+					"configuration, reference the key id here (`cicada_encryption_key.<name>.id`) instead of " +
+					"relying on the default. Changing it rotates every secret in the environment onto the " +
+					"new key.",
 				Optional:      true,
 				Computed:      true,
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},

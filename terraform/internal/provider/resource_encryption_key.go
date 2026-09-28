@@ -285,7 +285,10 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 					"currently holding it. When no key is marked default, the most recently created " +
 					"active key is used. Set it on at most one managed key (two would take it off each " +
 					"other on every apply); a flag set outside Terraform on a managed key is taken back " +
-					"by the next apply unless the configuration sets it too.",
+					"by the next apply unless the configuration sets it too. The flag creates no ordering: " +
+					"environments and filesystems in the same apply that omit `encryption_key` resolve their " +
+					"default when they are created, which can be before this key exists — reference this " +
+					"key's id on them instead of relying on the flag.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
