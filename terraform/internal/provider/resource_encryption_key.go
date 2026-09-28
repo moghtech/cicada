@@ -90,6 +90,55 @@ func isExternalKeyKind(kind string) bool {
 	return kind == "External"
 }
 
+// inferExternalKind lets `kind` be omitted when `key_provider` is
+// set: a key on a provider can only be `External`. It only infers at
+// creation; an existing key keeps the kind in state (which the
+// framework has already copied into the plan), its kind being fixed,
+// so `key_provider` appearing on a non-External key is refused here
+// at plan time — without the explicit `kind = "External"` (a
+// replacement) the update could not apply it. A `Default` cannot do
+// this: it does not see the rest of the config.
+type inferExternalKind struct{}
+
+func (inferExternalKind) Description(context.Context) string {
+	return "Defaults kind to External when key_provider is set."
+}
+
+func (inferExternalKind) MarkdownDescription(context.Context) string {
+	return "Defaults `kind` to `External` when `key_provider` is set."
+}
+
+func (inferExternalKind) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, res *planmodifier.StringResponse) {
+	if !req.ConfigValue.IsNull() {
+		// Configured, possibly as a not-yet-known value: nothing to
+		// infer.
+		return
+	}
+	var keyProvider types.String
+	res.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("key_provider"), &keyProvider)...)
+	if res.Diagnostics.HasError() {
+		return
+	}
+	// Unknown counts as set: `key_provider` is usually a reference to
+	// a `cicada_key_provider` not created yet, and the inferred kind
+	// only depends on its presence.
+	keyProviderSet := !keyProvider.IsNull()
+	if !req.StateValue.IsNull() {
+		if keyProviderSet && !isExternalKeyKind(req.StateValue.ValueString()) {
+			res.Diagnostics.AddAttributeError(path.Root("key_provider"), "Key provider is only valid for External encryption keys",
+				fmt.Sprintf("The key is a `%s` key, and a key's kind is fixed: set `kind = \"External\"` explicitly to replace it with an `External` key on this provider.",
+					req.StateValue.ValueString()))
+		}
+		return
+	}
+	if !keyProviderSet {
+		res.Diagnostics.AddAttributeError(path.Root("kind"), "Kind is required without a key provider",
+			"`kind` can only be omitted when `key_provider` is set, making the key `External`.")
+		return
+	}
+	res.PlanValue = types.StringValue("External")
+}
+
 func (r *encryptionKeyResource) Metadata(_ context.Context, req resource.MetadataRequest, res *resource.MetadataResponse) {
 	res.TypeName = req.ProviderTypeName + "_encryption_key"
 }
@@ -104,7 +153,8 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"changing a `Disk` key's `path` needs a **super-admin** key (403 otherwise), so creating a " +
 			"`Disk` key does too: Core reads and writes the file it names.\n" +
 			"- `Database` keys are stored in the database row itself. This is an **unsafe development option**.\n" +
-			"- `External` keys live in the KMS of a `cicada_key_provider` (`key_provider`, required), which " +
+			"- `External` keys live in the KMS of a `cicada_key_provider` (`key_provider`, required; setting " +
+			"it is what makes a key `External`, so `kind` may be omitted), which " +
 			"holds the KMS connection and credential. The provider's kind (`OvhKms` / `Barbican` / `Vault` " +
 			"/ `Cicada`) decides the store and what the key's fields mean:\n" +
 			"  - `OvhKms`: the key is generated inside the OVHcloud KMS and wrapped with the service key " +
@@ -150,10 +200,18 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 				Required:            true,
 			},
 			"kind": schema.StringAttribute{
-				MarkdownDescription: "`Memory`, `Disk`, `Database` or `External` (a key living in the KMS of a `cicada_key_provider`).",
-				Required:            true,
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
-				Validators:          []validator.String{stringvalidator.OneOf(encryptionKeyKinds...)},
+				MarkdownDescription: "`Memory`, `Disk`, `Database` or `External` (a key living in the KMS of a " +
+					"`cicada_key_provider`). May be omitted when `key_provider` is set, which makes the key " +
+					"`External`; required for the other kinds, which nothing else tells apart.",
+				Optional: true,
+				Computed: true,
+				PlanModifiers: []planmodifier.String{
+					// The inference first: RequiresReplace compares the
+					// inferred value against state.
+					inferExternalKind{},
+					stringplanmodifier.RequiresReplace(),
+				},
+				Validators: []validator.String{stringvalidator.OneOf(encryptionKeyKinds...)},
 			},
 			"cipher": schema.StringAttribute{
 				MarkdownDescription: "The AEAD cipher new data under the key is encrypted with: `XChaCha20Poly1305` " +
@@ -204,11 +262,13 @@ func (r *encryptionKeyResource) Schema(_ context.Context, _ resource.SchemaReque
 			"key_provider": schema.StringAttribute{
 				MarkdownDescription: "`External` kind (required): the `cicada_key_provider` (`keyprov_...`) holding " +
 					"the KMS connection and credential; its kind (`OvhKms`, `Barbican`, `Vault` or `Cicada`) " +
-					"decides where the key lives. Can be changed in place to another provider of the same kind " +
+					"decides where the key lives. Setting it is what makes a key `External`, so `kind` may be " +
+					"omitted. Can be changed in place to another provider of the same kind " +
 					"(eg. the same Vault reached through a different credential; a `Cicada` key's wrapped blob " +
 					"only unwraps at the remote key that wrapped it, so the new provider must reach the same " +
 					"remote Core); the key's location on the KMS is unchanged.",
-				Optional: true,
+				Optional:   true,
+				Validators: []validator.String{noSurroundingSpace},
 			},
 			"key_id": schema.StringAttribute{
 				MarkdownDescription: "`External` kind on an `OvhKms` or `Cicada` provider (required there, " +
@@ -464,6 +524,14 @@ func (r *encryptionKeyResource) Update(ctx context.Context, req resource.UpdateR
 			return
 		}
 		body["provider"] = optString(plan.KeyProvider)
+	} else if !plan.KeyProvider.IsNull() {
+		// Mirror of the Create refusal, reachable with an explicit
+		// non-External `kind` (with `kind` omitted the plan modifier
+		// already refused): dropping `key_provider` from the request
+		// would let the read-back contradict the plan.
+		res.Diagnostics.AddAttributeError(path.Root("key_provider"), "Key provider is only valid for External encryption keys",
+			"Only `External` keys live on a key provider; a key's kind is fixed, so changing `kind` to `External` replaces the key.")
+		return
 	}
 	setsApp := appChanged && plan.App.ValueBool()
 	var key client.EncryptionKey

@@ -184,8 +184,8 @@ resource "cicada_environment_env_file" "prod" {
 # }
 #
 # resource "cicada_encryption_key" "vault" {
-#   name         = "tf-vault-key"
-#   kind         = "External"
+#   name = "tf-vault-key"
+#   # `key_provider` implies kind = "External" (fine to set explicitly).
 #   key_provider = cicada_key_provider.vault.id # a Vault provider
 #   # The KV v2 location holding the key: loaded when a secret with a
 #   # `key` field already exists there, written otherwise. Fixed at
