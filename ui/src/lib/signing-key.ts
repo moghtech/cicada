@@ -66,11 +66,7 @@ export type SnippetKind = "Environment" | "Terraform";
  * (clients fetch it from `/public_key` otherwise). */
 export function signingKeySnippet(
   kind: SnippetKind,
-  {
-    address,
-    privateKey,
-    corePublicKey,
-  }: { address: string; privateKey?: string; corePublicKey?: string },
+  { address, privateKey }: { address: string; privateKey?: string },
 ): string {
   if (kind === "Terraform") {
     return [
@@ -82,7 +78,6 @@ export function signingKeySnippet(
       privateKey
         ? `  signing_key     = var.cicada_signing_key`
         : `  signing_key     = file("cicada.key")`,
-      ...(corePublicKey ? [`  core_public_key = "${corePublicKey}"`] : []),
       `}`,
     ].join("\n");
   }
@@ -91,6 +86,5 @@ export function signingKeySnippet(
     privateKey
       ? `CICADA_SIGNING_KEY="${privateKey}"`
       : `CICADA_SIGNING_KEY="$(cat cicada.key)"`,
-    ...(corePublicKey ? [`CICADA_CORE_PUBLIC_KEY="${corePublicKey}"`] : []),
   ].join("\n");
 }

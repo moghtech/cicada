@@ -2,7 +2,7 @@ import { CopyButton, useManageAuth } from "mogh_ui";
 import { expiresTimestamp, type ExpiresOption } from "@/lib/expires";
 import CidrWhitelistInput from "@/components/cidr-whitelist-input";
 import InlineCode from "@/components/inline-code";
-import { useInvalidate, useRead } from "@/lib/hooks";
+import { useInvalidate } from "@/lib/hooks";
 import {
   publicKeyError,
   signingKeySnippet,
@@ -198,12 +198,10 @@ function CreatedSigningKey({
   created: Created;
   close: () => void;
 }) {
-  const corePublicKey = useRead("GetCoreInfo", {}).data?.public_key;
   const [snippetKind, setSnippetKind] = useState<SnippetKind>("Environment");
   const snippet = signingKeySnippet(snippetKind, {
     address: CICADA_BASE_URL,
     privateKey: created.private_key,
-    corePublicKey,
   });
   return (
     <Stack>
@@ -227,25 +225,9 @@ function CreatedSigningKey({
           <CopyButton content={created.private_key} label="private key" />
         </Group>
       )}
-      {corePublicKey && (
-        <Group gap="sm" wrap="nowrap">
-          <Text w={130} style={{ flexShrink: 0 }}>
-            Core public key
-          </Text>
-          <TextInput
-            value={corePublicKey}
-            w="100%"
-            readOnly
-            aria-label="Core public key"
-            styles={{ input: { fontFamily: "monospace" } }}
-          />
-          <CopyButton content={corePublicKey} label="Core public key" />
-        </Group>
-      )}
       <Text size="sm" c="dimmed">
-        Clients sign each request for Core's public key (served at{" "}
-        <InlineCode>/public_key</InlineCode>). Terraform and the Rust client
-        take the private key.
+        Clients sign each request with the private key to authenticate. The
+        private key itself is never transmitted directly.
       </Text>
       <Group justify="space-between">
         <SegmentedControl
