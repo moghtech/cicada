@@ -62,8 +62,7 @@ export type SnippetKind = "Environment" | "Terraform";
  * show: the environment the Terraform provider (and scripts) read,
  * or the provider block. `privateKey` is missing when the user
  * brought their own pair: the snippet then reads the key file the
- * form's openssl hint writes. `corePublicKey` pins Core's key
- * (clients fetch it from `/public_key` otherwise). */
+ * form's openssl hint writes. */
 export function signingKeySnippet(
   kind: SnippetKind,
   { address, privateKey }: { address: string; privateKey?: string },

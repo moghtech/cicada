@@ -11,13 +11,17 @@ import { useShiftKeyListener } from "mogh_ui";
 
 export default function CreateEnvironment({
   parent,
+  disableKeyboardShortcut,
 }: {
   /** Lock the new environment under this parent (the environment
    * page's children section): the selector is fixed and hidden. */
   parent?: string;
+  /** Skip the Shift+N shortcut, on a page where another create
+   * button holds it. */
+  disableKeyboardShortcut?: boolean;
 }) {
   const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
+  useShiftKeyListener("N", () => !disableKeyboardShortcut && open());
   return (
     <Popover
       opened={opened}

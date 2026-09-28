@@ -18,9 +18,13 @@ import BatchDelete from "@/components/batch-delete";
 const SecretMappingsTable = ({
   environment,
   provider,
+  disableCreateShortcut,
 }: {
   environment?: string;
   provider?: string;
+  /** Passed through to the create button's Shift+N, for a page
+   * where another create button holds the shortcut. */
+  disableCreateShortcut?: boolean;
 }) => {
   const inv = useInvalidate();
   const isAdmin = useUser().data?.admin ?? false;
@@ -149,7 +153,12 @@ const SecretMappingsTable = ({
   return (
     <>
       <Group>
-        {isAdmin && <CreateSecretMapping environment={environment} />}
+        {isAdmin && (
+          <CreateSecretMapping
+            environment={environment}
+            disableKeyboardShortcut={disableCreateShortcut}
+          />
+        )}
         {isAdmin && (
           <BatchDelete
             entity="Secret Mapping"

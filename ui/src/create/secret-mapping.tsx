@@ -49,13 +49,17 @@ const EMPTY_DRAFT: CreateSecretMappingValues = {
 
 export default function CreateSecretMapping({
   environment,
+  disableKeyboardShortcut,
 }: {
   /** Lock the mapping to this environment (the environment page's
    * mappings list): the selector is fixed and disabled. */
   environment?: string;
+  /** Skip the Shift+N shortcut, on a page where another create
+   * button holds it. */
+  disableKeyboardShortcut?: boolean;
 }) {
   const [opened, { open, close, toggle }] = useDisclosure(false);
-  useShiftKeyListener("N", () => open());
+  useShiftKeyListener("N", () => !disableKeyboardShortcut && open());
   // The dropdown unmounts on close, so the in-progress mapping
   // lives here (persisted) and is restored when reopened.
   const [draft, setDraft] = useLocalStorage<CreateSecretMappingValues>({

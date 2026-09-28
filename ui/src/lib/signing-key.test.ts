@@ -77,7 +77,6 @@ describe("signingKeySnippet", () => {
   const keys = {
     address: "https://cicada.test",
     privateKey: PRIVATE,
-    corePublicKey: PUBLIC,
   };
 
   it("exports the environment clients read", () => {
@@ -85,7 +84,6 @@ describe("signingKeySnippet", () => {
       [
         'CICADA_ADDRESS="https://cicada.test"',
         `CICADA_SIGNING_KEY="${PRIVATE}"`,
-        `CICADA_CORE_PUBLIC_KEY="${PUBLIC}"`,
       ].join("\n"),
     );
   });
@@ -95,14 +93,12 @@ describe("signingKeySnippet", () => {
       address: "https://cicada.test",
     });
     expect(snippet).toContain('CICADA_SIGNING_KEY="$(cat cicada.key)"');
-    expect(snippet).not.toContain("CICADA_CORE_PUBLIC_KEY");
   });
 
   it("writes the Terraform provider block, never the private key", () => {
     const snippet = signingKeySnippet("Terraform", keys);
     expect(snippet).toContain('address         = "https://cicada.test"');
     expect(snippet).toContain("signing_key     = var.cicada_signing_key");
-    expect(snippet).toContain(`core_public_key = "${PUBLIC}"`);
     expect(snippet).not.toContain(PRIVATE);
     expect(
       signingKeySnippet("Terraform", { address: "https://cicada.test" }),

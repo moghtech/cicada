@@ -214,7 +214,12 @@ export default function EnvironmentPage() {
             description="External sources for the environment. Secrets not defined locally fall through to the external mappings. The first mapping holding a matching secret name wins."
             mt="md"
           >
-            <SecretMappingsTable environment={environment.id} />
+            {/* Shift+N belongs to the secrets table's create above:
+                the page's other create buttons leave it alone. */}
+            <SecretMappingsTable
+              environment={environment.id}
+              disableCreateShortcut
+            />
           </Section>
 
           <ChildrenSection environment={environment} />
@@ -376,7 +381,9 @@ function ChildrenSection({
       isPending={isPending}
     >
       <Group>
-        {isAdmin && <CreateEnvironment parent={environment.id} />}
+        {isAdmin && (
+          <CreateEnvironment parent={environment.id} disableKeyboardShortcut />
+        )}
         {isAdmin && (
           <BatchDelete
             entity="Environment"

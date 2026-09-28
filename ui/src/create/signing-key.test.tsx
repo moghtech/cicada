@@ -30,12 +30,10 @@ vi.mock("cicada_client", async (importOriginal) => {
   };
 });
 
-// A throwaway X25519 pair, and Core's.
+// A throwaway X25519 pair.
 const PRIVATE =
   "MC4CAQAwBQYDK2VuBCIEIP8bd52uKstjL1QZat+i5Y/aABuKKexAWH2sPRlzXvsA";
 const PUBLIC = "MCowBQYDK2VuAyEAwRo9XrP09PWCyhRx4XU6CTS25fUbwYrhYRDHVidVOnw=";
-const CORE_PUBLIC =
-  "MCowBQYDK2VuAyEAzeht0snXPC7NAZFi+Q4/JN8XPi57G0mbXQmHQDgnEmA=";
 
 beforeAll(installDomShims);
 afterEach(() => {
@@ -45,7 +43,7 @@ afterEach(() => {
 async function openForm() {
   mocks.read.mockImplementation(async (type) => {
     if (type === "GetCoreInfo") {
-      return { title: "Cicada", public_key: CORE_PUBLIC };
+      return { title: "Cicada" };
     }
     throw new Error(`unexpected read ${type}`);
   });
@@ -63,7 +61,7 @@ const submit = () =>
 const publicKeyInput = () => screen.getByLabelText("Public key");
 
 describe("CreateSigningKey", () => {
-  it("shows a generated private key once, with Core's key and the snippet", async () => {
+  it("shows a generated private key once, with the snippet", async () => {
     mocks.manage.mockResolvedValue({ private_key: PRIVATE });
     await openForm();
     fireEvent.click(submit());
@@ -77,21 +75,17 @@ describe("CreateSigningKey", () => {
       }),
     );
     expect(await screen.findByLabelText("Private key")).toHaveValue(PRIVATE);
-    expect(await screen.findByLabelText("Core public key")).toHaveValue(
-      CORE_PUBLIC,
-    );
     expect(screen.getByText(/It cannot be retrieved again/)).toBeVisible();
     const snippet = screen.getByTestId("signing-key-snippet");
     expect(snippet).toHaveTextContent('CICADA_ADDRESS="http://cicada.test"');
     expect(snippet).toHaveTextContent(`CICADA_SIGNING_KEY="${PRIVATE}"`);
-    expect(snippet).toHaveTextContent(
-      `CICADA_CORE_PUBLIC_KEY="${CORE_PUBLIC}"`,
-    );
 
+    // The Terraform block reads the key from a variable: the
+    // private key itself never lands in Terraform files.
     fireEvent.click(screen.getByRole("radio", { name: "Terraform" }));
-    expect(screen.getByTestId("signing-key-snippet")).toHaveTextContent(
-      `core_public_key = "${CORE_PUBLIC}"`,
-    );
+    const terraform = screen.getByTestId("signing-key-snippet");
+    expect(terraform).toHaveTextContent("signing_key = var.cicada_signing_key");
+    expect(terraform).not.toHaveTextContent(PRIVATE);
   });
 
   it("sends a pasted public key, and shows no private key", async () => {
